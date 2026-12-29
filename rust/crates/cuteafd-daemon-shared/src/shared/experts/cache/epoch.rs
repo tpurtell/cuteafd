@@ -40,6 +40,17 @@ impl SwapEpoch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PromotionId(pub u64);
 
+/// Opaque token identifying one active round-level map snapshot pin (`#1520` Step 4 Option C3).
+///
+/// While at least one [`MapPinId`] is active in [`ReaderEpochTracker`]:
+/// - The pinned [`SwapEpoch`] participates in [`ReaderEpochTracker::min_active_epoch`] so no slot
+///   belonging to the pinned map can be reclaimed or overwritten by background repacks.
+/// - [`super::OnlineSwapCoordinator`] keeps `#1518` RDMA pulls and async GPU repacks running in
+///   parallel into unreferenced destination slots while deferring atomic map commits to the safe
+///   unpinned round boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MapPinId(pub u64);
+
 /// Physical local slot indices inside one partial layer's fixed FITQ 2.0 weight arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotBundle {
@@ -58,16 +69,20 @@ pub struct RetiringBundle {
     pub retire_after: SwapEpoch,
 }
 
-/// Non-blocking epoch tracker combining logical decode lanes and in-flight GPU step fences.
+/// Non-blocking epoch tracker combining logical decode lanes, round-level map snapshot pins, and
+/// in-flight GPU step fences.
 ///
-/// An idle lane holds `None` and NEVER blocks slot reclamation. An active lane or an in-flight
-/// GPU decode/verify step pins its `SwapEpoch` until it leaves / its non-blocking event fence
-/// reports complete.
+/// An idle lane holds `None` and NEVER blocks slot reclamation. An active lane, an active
+/// speculative round pin (`#1520` Step 4 Option C3), or an in-flight GPU decode/verify step pins
+/// its `SwapEpoch` until it leaves / unpins / its non-blocking event fence reports complete.
 #[derive(Debug)]
 pub struct ReaderEpochTracker {
     lanes: Vec<Option<SwapEpoch>>,
     /// FIFO of `(epoch_used_by_step, fence_id)` for GPU steps submitted on the engine stream.
     in_flight_steps: VecDeque<(SwapEpoch, u64)>,
+    /// Active round-level pinned-map reader leases across draft + verify + rollback/commit.
+    pinned_rounds: BTreeMap<MapPinId, SwapEpoch>,
+    next_pin_id: u64,
 }
 
 impl ReaderEpochTracker {
@@ -76,7 +91,38 @@ impl ReaderEpochTracker {
         Ok(Self {
             lanes: vec![None; num_lanes],
             in_flight_steps: VecDeque::new(),
+            pinned_rounds: BTreeMap::new(),
+            next_pin_id: 1,
         })
+    }
+
+    /// Pin `epoch` for a speculative draft+verify round, preventing slot reclamation for any slot
+    /// referenced by `epoch` until [`Self::unpin_round`] releases the returned [`MapPinId`].
+    pub fn pin_round(&mut self, epoch: SwapEpoch) -> MapPinId {
+        let id = MapPinId(self.next_pin_id);
+        self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
+        self.pinned_rounds.insert(id, epoch);
+        id
+    }
+
+    /// Release an active round-level map pin. Fails closed on an unknown or double-released token.
+    pub fn unpin_round(&mut self, id: MapPinId) -> Result<SwapEpoch> {
+        self.pinned_rounds
+            .remove(&id)
+            .with_context(|| format!("unknown or already-released map pin {id:?}"))
+    }
+
+    pub fn has_active_pins(&self) -> bool {
+        !self.pinned_rounds.is_empty()
+    }
+
+    pub fn active_pin_count(&self) -> usize {
+        self.pinned_rounds.len()
+    }
+
+    /// Smallest epoch pinned by any active speculative round, or `None` when unpinned.
+    pub fn pinned_epoch(&self) -> Option<SwapEpoch> {
+        self.pinned_rounds.values().copied().min()
     }
 
     pub fn lane_enter(&mut self, lane: usize, epoch: SwapEpoch) -> Result<()> {
@@ -128,18 +174,16 @@ impl ReaderEpochTracker {
         self.in_flight_steps.len()
     }
 
-    /// Smallest epoch still referenced by any active lane or uncompleted GPU step, or `None` if idle.
+    /// Smallest epoch still referenced by any active lane, active round pin, or uncompleted GPU
+    /// step, or `None` if idle.
     pub fn min_active_epoch(&self) -> Option<SwapEpoch> {
         let lane_min = self.lanes.iter().filter_map(|&e| e).min();
         let step_min = self.in_flight_steps.iter().map(|&(e, _)| e).min();
-        match (lane_min, step_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        let pin_min = self.pinned_rounds.values().copied().min();
+        [lane_min, step_min, pin_min].into_iter().flatten().min()
     }
 
-    /// Returns `true` iff no active lane or in-flight GPU step can still read `retire_after`.
+    /// Returns `true` iff no active lane, round pin, or in-flight GPU step can still read `retire_after`.
     pub fn is_retired(&self, retire_after: SwapEpoch) -> bool {
         self.min_active_epoch()
             .is_none_or(|min_active| min_active > retire_after)

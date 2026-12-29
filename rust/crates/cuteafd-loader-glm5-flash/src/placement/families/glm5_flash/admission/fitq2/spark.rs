@@ -533,12 +533,6 @@ fn solve_static_partial<'a>(
 
     let boundary = input.expert_swap_boundary;
     let online_mode = boundary.is_online();
-    ensure!(
-        !online_mode || !input.speculation,
-        "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (input.speculation=true) until \
-         Step 4 residency-independent combine preserves strict bitwise spec == decode invariance; \
-         use EXPERT_SWAP_BOUNDARY=static with a drafter"
-    );
     let routed_ids: Vec<usize> = (0..input.layers)
         .filter(|&layer| !input.cfg.dense[layer])
         .collect();

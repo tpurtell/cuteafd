@@ -39,6 +39,45 @@ pub fn serving_warning(
     )
 }
 
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// GLM-5.3-Flash for unmeasured cells.
+///
+/// `1×RTX + 2×Sparks` (`sparks == 2`) without drafting passed live GPU qualification in `#1520`
+/// Steps 2–3 (`static` and `on` without drafting), returning `None`. Untested Spark counts
+/// (`sparks != 2`) and drafting combinations (`static + draft` pending post-`#1533` verification
+/// and `on + draft` pending `#1520` Step 4 fixed-snapshot `R_t` verify-vs-serial-decode bitwise
+/// qualification) continue emitting `[UNQUALIFIED_WORK]`.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+    drafting: bool,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    if !boundary.is_enabled() {
+        return None;
+    }
+    if sparks == 2 && !drafting {
+        return None;
+    }
+    let suffix = if drafting { "+draft" } else { "" };
+    let detail = if boundary.is_online() && drafting {
+        if sparks == 2 {
+            "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY=on + drafting (DFlash2/dSpark) is implemented under #1520 Step 4 (Option C3) and pending live GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1520 Steps 2-3 qualified static and on without drafting on 1xRTX+2xSpark)"
+        } else {
+            "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without drafting (#1520 Steps 2-3); this Spark topology and on+draft combination await live GPU fixed-snapshot R_t qualification (#1520 Step 4)"
+        }
+    } else if drafting {
+        "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY=static + drafting is pending live GPU post-#1533 bitwise spec==decode qualification (#1520 Steps 2-3 qualified static and on without drafting on 1xRTX+2xSpark)"
+    } else {
+        "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without drafting (#1520 Steps 2-3); this Spark topology is unmeasured"
+    };
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        "glm5_flash",
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark{suffix}"),
+        detail,
+    ))
+}
+
 pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
     let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     ensure!(
@@ -2612,5 +2651,59 @@ mod tests {
             assert!(bad_input.plan_spark_count(&opts, 2, Some(0)).is_err(), "{label}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn glmf_expert_swap_unqualified_warning_keeps_unmeasured_draft_and_spark_cells() {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+
+        // `off` and `#1520` Steps 2-3 qualified `1xRTX + 2xSpark` without drafting are silent.
+        for (mode, sparks, drafting) in [
+            (ExpertSwapBoundary::Off, 2, false),
+            (ExpertSwapBoundary::Off, 2, true),
+            (ExpertSwapBoundary::Off, 4, true),
+            (ExpertSwapBoundary::Static, 2, false),
+            (ExpertSwapBoundary::On, 2, false),
+        ] {
+            assert!(
+                expert_swap_unqualified_warning(mode, sparks, drafting).is_none(),
+                "expected no expert_swap_boundary warning for ({mode}, sparks={sparks}, drafting={drafting})"
+            );
+        }
+
+        // `1xRTX + 2xSpark` `on + draft` emits `[UNQUALIFIED_WORK]` citing `#1520` Step 4 `R_t`.
+        let on_draft = expert_swap_unqualified_warning(ExpertSwapBoundary::On, 2, true)
+            .expect("on + draft on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK]");
+        assert_eq!(on_draft.area, "expert_swap_boundary");
+        assert_eq!(on_draft.family, "glm5_flash");
+        assert_eq!(on_draft.cell, "boundary=on/1xRTX+2xSpark+draft");
+        assert!(on_draft.detail.contains("#1520") && on_draft.detail.contains("R_t"), "{}", on_draft.detail);
+
+        // `1xRTX + 2xSpark` `static + draft` and untested Spark counts emit `[UNQUALIFIED_WORK]`.
+        let static_draft = expert_swap_unqualified_warning(ExpertSwapBoundary::Static, 2, true)
+            .expect("static + draft on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK]");
+        assert_eq!(static_draft.area, "expert_swap_boundary");
+        assert_eq!(static_draft.family, "glm5_flash");
+        assert_eq!(static_draft.cell, "boundary=static/1xRTX+2xSpark+draft");
+        assert!(static_draft.detail.contains("#1533"), "{}", static_draft.detail);
+
+        for (mode, sparks, drafting) in [
+            (ExpertSwapBoundary::Static, 1, false),
+            (ExpertSwapBoundary::Static, 4, false),
+            (ExpertSwapBoundary::On, 1, false),
+            (ExpertSwapBoundary::On, 4, false),
+            (ExpertSwapBoundary::On, 4, true),
+        ] {
+            let w = expert_swap_unqualified_warning(mode, sparks, drafting)
+                .expect("unmeasured Spark topology must emit [UNQUALIFIED_WORK]");
+            assert_eq!(w.area, "expert_swap_boundary");
+            assert_eq!(w.family, "glm5_flash");
+            assert!(w.cell.contains(&format!("{sparks}xSpark")));
+            assert_eq!(w.cell.contains("+draft"), drafting);
+            assert!(w.detail.contains("#1520"), "{}", w.detail);
+            if mode.is_online() && drafting {
+                assert!(w.detail.contains("R_t"), "{}", w.detail);
+            }
+        }
     }
 }

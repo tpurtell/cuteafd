@@ -56,9 +56,8 @@ pub struct Args {
     /// Partial-layer expert cache swap boundary (`#1520` / `#1574`): `off` (default, v10 whole-layer
     /// placement), `static` (balanced static partial startup fill over ungated `ClampedRelu2`
     /// FITQ 2.0 slots overlapped with masked Spark decode waves; prefill stays unmasked on Sparks),
-    /// or `on` (step-boundary lossless online expert swapping over `#1518` pull; non-speculative
-    /// `--mtp 0` only until Step 4 residency-independent combine preserves strict bitwise
-    /// `spec == decode` invariance). Unknown values fail closed.
+    /// or `on` (step-boundary lossless online expert swapping over `#1518` pull with Option C3
+    /// pinned-map MTP speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: ExpertSwapBoundary,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
@@ -101,7 +100,7 @@ pub struct Args {
     /// Decode/verify/MTP CUDA graphs (default `true`; pass `--decode-graphs false` for eager).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
-    /// Native 1-layer MoE MTP draft depth (0 disables speculation; default 3 with MTP weights, 0 for online expert swaps).
+    /// Native 1-layer MoE MTP draft depth (0 disables speculation; default 3 when MTP present).
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=MAX_MTP_DEPTH as i64))]
     pub mtp: Option<u8>,
     #[command(flatten)]
@@ -384,12 +383,6 @@ fn resolve_inner(
             }
             usize::from(depth)
         }
-        None if args.expert_swap_boundary.is_online() => {
-            if has_mtp && cfg.mtp.is_some() {
-                eprintln!("note: EXPERT_SWAP_BOUNDARY=on disables automatic MTP drafting");
-            }
-            0
-        }
         None => {
             if has_mtp && cfg.mtp.is_some() {
                 cfg.mtp.as_ref().map_or(MAX_MTP_DEPTH, |m| m.depth.min(MAX_MTP_DEPTH))
@@ -639,14 +632,6 @@ fn resolve_inner(
             return Err(OptionError::ExpertSwapBoundary(format!(
                 "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers"
             )));
-        }
-        if mode.is_online() && mtp > 0 {
-            return Err(OptionError::ExpertSwapBoundary(
-                "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting until Step 4 \
-                 residency-independent combine preserves strict bitwise spec == decode invariance; \
-                 pass --mtp 0 or use EXPERT_SWAP_BOUNDARY=static"
-                    .into(),
-            ));
         }
     } else if args.expert_static_budget_bytes.is_some()
         || args.expert_static_ranking_json.is_some()
@@ -1373,7 +1358,8 @@ pub(super) mod tests {
         );
         assert!(matches!(budget_off, Err(OptionError::ExpertSwapBoundary(_))));
 
-        // 4. `static` accepts MTP active on 1xRTX + 2 Sparks; `on` refuses active MTP and accepts `--mtp 0`.
+        // 4. Both `static` and `on` keep default MTP=3 and explicit `--mtp 0..=3` on 1xRTX + 2 Sparks
+        //    (`#1520` Step 4 Option C3, Decision #455).
         let st = resolve_for_checkpoint_view(
             &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "static"]),
             &cfg,
@@ -1388,14 +1374,12 @@ pub(super) mod tests {
 
         let mut online = parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on"]);
         let automatic = resolve_for_checkpoint_view(&online, &cfg, &view, true, 2, &slots_backend).unwrap();
-        assert_eq!(automatic.mtp, 0);
+        assert_eq!(automatic.expert_swap_boundary, ExpertSwapBoundary::On);
+        assert_eq!(automatic.mtp, 3);
         for depth in 1..=3 {
             online.mtp = Some(depth);
-            let explicit = resolve_for_checkpoint_view(&online, &cfg, &view, true, 2, &slots_backend);
-            assert!(
-                matches!(explicit, Err(OptionError::ExpertSwapBoundary(ref m)) if m.contains("MTP")),
-                "expected MTP refusal for --mtp {depth}, got {explicit:?}"
-            );
+            let explicit = resolve_for_checkpoint_view(&online, &cfg, &view, true, 2, &slots_backend).unwrap();
+            assert_eq!(explicit.mtp, usize::from(depth), "on mode must permit --mtp {depth}");
         }
         let on_no_mtp = resolve_for_checkpoint_view(
             &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on", "--mtp", "0"]),

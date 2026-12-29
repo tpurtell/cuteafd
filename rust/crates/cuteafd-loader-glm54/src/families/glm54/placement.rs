@@ -698,11 +698,6 @@ impl Glm54Inputs {
                     self.routed.len()
                 )));
             }
-            if pc.online.is_some() && self.draft.is_some() {
-                return Err(invalid(
-                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
-                ));
-            }
             if pc.workspace_rows == 0 || pc.workspace_rows > self.shape.most_rows() {
                 return Err(invalid(format!(
                     "partial expert cache workspace_rows {} outside 1..={}",

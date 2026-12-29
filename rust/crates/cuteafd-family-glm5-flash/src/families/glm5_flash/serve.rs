@@ -285,6 +285,23 @@ pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, view: &cuteafd_loa
     ))
 }
 
+/// Emit the structured `[UNQUALIFIED_WORK]` warning for unmeasured `EXPERT_SWAP_BOUNDARY` cells on GLM Flash.
+pub(super) fn emit_fitq2_expert_swap_warning(
+    args: &super::EngineArgs,
+    sparks: usize,
+    drafting: bool,
+) {
+    if let Some(warning) =
+        cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::expert_swap_unqualified_warning(
+            args.expert_swap_boundary,
+            sparks,
+            drafting,
+        )
+    {
+        warning.emit();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
@@ -388,6 +405,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         if opened.view.fitq2().is_some() {
             let sparks = if spark { args.peers.as_deref().map_or(0, |peers| peers.split(',').count()) } else { 0 };
             fitq2_serving_warning(&args, &opened.view, sparks)?.emit();
+            emit_fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some());
         }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
@@ -1565,6 +1583,28 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     free_kda: &mut Vec<i32>, free_slots: &mut Vec<usize>, trace: &mut Option<crate::shared::speculation_trace::Trace>)
     -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();
+    // Option C3 (`#1520` Step 4, Decision #455): pin the active resident-expert map snapshot
+    // across draft + verify + selection/rollback while `#1518` RDMA staging and async GPU repacks
+    // keep running continuously in parallel. RAII guard guarantees zero leaked pins on error.
+    engine.begin_online_expert_round();
+    struct GlmfExpertRoundGuard<'e, 'a> {
+        engine: &'e GlmfEngine<'a>,
+        armed: bool,
+    }
+    impl GlmfExpertRoundGuard<'_, '_> {
+        fn disarm(&mut self) {
+            if self.armed {
+                self.armed = false;
+                self.engine.end_online_expert_round();
+            }
+        }
+    }
+    impl Drop for GlmfExpertRoundGuard<'_, '_> {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+    let mut expert_round = GlmfExpertRoundGuard { engine, armed: true };
     let mut tally = console::Step::begin(lease.index());
     let (draft0, verify0, emit0) = (lane.draft_s, lane.verify_s, lane.emit_s);
     let engine_before = tally.live().then(|| *engine.profile.borrow());
@@ -1659,6 +1699,9 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     let mut rows: Vec<(&mut GlmfPlacement, usize)> = active.iter_mut().zip(&sequences)
         .map(|(a, s)| (&mut a.placement, s.len())).collect();
     lane.steps += 1;
+    // Pump any `#1518` RDMA pulls that landed during drafting straight into async GPU repack
+    // while keeping the active resident-expert map strictly pinned for verify.
+    engine.pump_online_expert_transfers()?;
     let timer = Instant::now();
     let want_forced_trace = trace.is_some();
     let mut raw_all_masks_none = vec![true; sequences.len()];
@@ -1753,6 +1796,9 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
         engine.seal_committed(&active.iter().zip(&starts).map(|(a, &start)| (&a.placement, start)).collect::<Vec<_>>())?;
     }
     let timer = Instant::now();
+    // Release the round-level map pin right before `Commit::publish` ticks the step-boundary
+    // swap coordinator; verify's non-blocking GPU completion fence protects evicted slots.
+    expert_round.disarm();
     lanes::commit(&mut Commit { engine, drafter, spec, commits: &round.commits, context: &round.context, kept: &round.requests,
         active: &mut *active }).await?;
     lane.verify_s += timer.elapsed().as_secs_f64();
@@ -2827,5 +2873,186 @@ mod constrained_spec_tests {
         assert!(turn.is_scheduler_attached());
         drop(_media);
         assert!(acquire_sidecar_turn(Some(&turn)).is_err());
+    }
+
+    #[test]
+    fn glm5_flash_decode_round_pins_expert_map_across_draft_pump_verify_and_unpins_before_commit() {
+        let round = include_str!("serve.rs")
+            .split_once("\nasync fn decode_round")
+            .unwrap()
+            .1
+            .split_once("\n#[cfg(test)]")
+            .unwrap()
+            .0;
+        let begin = round
+            .find("engine.begin_online_expert_round();")
+            .expect("begin_online_expert_round");
+        let draft = round.find("drafter.draft_device(").expect("draft_device");
+        let pump = round
+            .find("engine.pump_online_expert_transfers()?;")
+            .expect("pump_online_expert_transfers");
+        let verify = round.find("engine.verify_device(").expect("verify_device");
+        let disarm = round
+            .find("expert_round.disarm();")
+            .expect("expert_round.disarm");
+        let commit = round.find("lanes::commit(&mut Commit").expect("lanes::commit");
+        assert!(
+            begin < draft && draft < pump && pump < verify && verify < disarm && disarm < commit,
+            "GLM Flash Option C3 round order violated: begin={begin} draft={draft} pump={pump} verify={verify} disarm={disarm} commit={commit}"
+        );
+        assert!(
+            round.contains("impl Drop for GlmfExpertRoundGuard")
+                && round.contains("self.engine.end_online_expert_round();"),
+            "RAII GlmfExpertRoundGuard must release map pin on every error/cancel exit"
+        );
+    }
+
+    #[test]
+    fn glm5_flash_serve_emits_expert_swap_unqualified_warning_for_on_plus_draft() {
+        use clap::Parser;
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            engine: super::super::EngineArgs,
+        }
+        let make = |mode: &str| {
+            Cli::try_parse_from([
+                "glmf",
+                "--snapshot",
+                "/tmp/snap",
+                "--native-lib",
+                "/tmp/lib.so",
+                "--expert-swap-boundary",
+                mode,
+            ])
+            .unwrap()
+            .engine
+        };
+        assert_eq!(make("off").expert_swap_boundary, ExpertSwapBoundary::Off);
+
+        #[derive(Default)]
+        struct UnqualifiedCapture {
+            events: Arc<Mutex<Vec<(tracing::Level, BTreeMap<String, String>)>>>,
+        }
+        impl UnqualifiedCapture {
+            fn take(&self) -> Vec<(tracing::Level, BTreeMap<String, String>)> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+        struct CaptureSubscriber(Arc<Mutex<Vec<(tracing::Level, BTreeMap<String, String>)>>>);
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                    return;
+                }
+                struct Visitor(BTreeMap<String, String>);
+                impl tracing::field::Visit for Visitor {
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        self.0.insert(field.name().to_owned(), value.to_owned());
+                    }
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+                    }
+                }
+                let mut visitor = Visitor(BTreeMap::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let cap = UnqualifiedCapture::default();
+
+        // Qualified 1xRTX+2xSpark cells (`off`, `static` without draft, `on` without draft) MUST
+        // emit ZERO `[UNQUALIFIED_WORK]` tracing events through the startup helper.
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+            for (mode, sparks, drafting) in [
+                ("off", 2, false),
+                ("off", 4, true),
+                ("static", 2, false),
+                ("on", 2, false),
+            ] {
+                super::emit_fitq2_expert_swap_warning(&make(mode), sparks, drafting);
+            }
+        });
+        assert!(
+            cap.take().is_empty(),
+            "off and qualified 1xRTX+2xSpark without drafting must emit ZERO [UNQUALIFIED_WORK] warnings"
+        );
+
+        // Unmeasured cells (`on + draft` on 1xRTX+2xSpark, `static + draft` on 1xRTX+2xSpark, and
+        // `sparks != 2`) MUST emit actual WARN `[UNQUALIFIED_WORK]` tracing events.
+        for (mode, sparks, drafting, expected_cell, require_step4_rt) in [
+            ("on", 2, true, "boundary=on/1xRTX+2xSpark+draft", true),
+            ("static", 2, true, "boundary=static/1xRTX+2xSpark+draft", false),
+            ("static", 1, false, "boundary=static/1xRTX+1xSpark", false),
+            ("static", 4, false, "boundary=static/1xRTX+4xSpark", false),
+            ("on", 1, false, "boundary=on/1xRTX+1xSpark", false),
+            ("on", 4, false, "boundary=on/1xRTX+4xSpark", false),
+            ("on", 4, true, "boundary=on/1xRTX+4xSpark+draft", true),
+        ] {
+            tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+                super::emit_fitq2_expert_swap_warning(&make(mode), sparks, drafting);
+            });
+            let events = cap.take();
+            assert_eq!(
+                events.len(),
+                1,
+                "mode={mode} sparks={sparks} drafting={drafting} must emit 1 [UNQUALIFIED_WORK] tracing event"
+            );
+            let (level, fields) = &events[0];
+            assert_eq!(*level, tracing::Level::WARN);
+            assert_eq!(
+                fields.get("marker").map(String::as_str),
+                Some(UNQUALIFIED_WORK_MARKER)
+            );
+            assert_eq!(
+                fields.get("area").map(String::as_str),
+                Some("expert_swap_boundary")
+            );
+            assert_eq!(
+                fields.get("family").map(String::as_str),
+                Some("glm5_flash")
+            );
+            assert_eq!(fields.get("cell").map(String::as_str), Some(expected_cell));
+            let detail = fields.get("detail").map(String::as_str).unwrap_or("");
+            assert!(detail.contains("#1520"), "missing #1520 in detail: {detail}");
+            if require_step4_rt {
+                assert!(
+                    detail.contains("R_t"),
+                    "on + draft must cite fixed-snapshot R_t gate: {detail}"
+                );
+            }
+        }
+
+        let serve_src = include_str!("serve.rs")
+            .split_once("\nfn serve_loop")
+            .unwrap()
+            .1
+            .split_once("\n/// An admitted prompt")
+            .unwrap()
+            .0;
+        assert!(
+            serve_src.contains("emit_fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some());"),
+            "serve_loop must invoke emit_fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some()) directly"
+        );
     }
 }

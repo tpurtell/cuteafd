@@ -10408,7 +10408,8 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 .unwrap();
             assert!(!r.placement_supported, "{label} 0 Sparks must refuse {boundary}");
         }
-        // 6c. `on` + active MTP (`native_mtp_layers = 3`) refuses fail-closed!
+        // 6c. Option C3 (`#1520` Step 4, Decision #455): `on` + active MTP (`native_mtp_layers = 3`)
+        //     is admitted cleanly with zero `other` bytes and active online swap cache!
         let on_mtp = input
             .plan(&make_opts(
                 ExpertSwapBoundary::On,
@@ -10421,8 +10422,9 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             ))
             .unwrap();
         assert!(
-            !on_mtp.placement_supported,
-            "{label}: EXPERT_SWAP_BOUNDARY=on + MTP must fail closed"
+            on_mtp.placement_supported && on_mtp.fits,
+            "{label}: EXPERT_SWAP_BOUNDARY=on + MTP must fit cleanly: {:?}",
+            on_mtp.hints
         );
         // 6d. `RTX_EXPERT_LAYERS=all` / `Layers(moe_blocks)` refuses both `static` and `on`.
         for setting in [

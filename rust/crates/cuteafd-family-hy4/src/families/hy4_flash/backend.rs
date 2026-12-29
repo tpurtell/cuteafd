@@ -776,11 +776,6 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            !(speculative && self.engine.borrow().has_online_expert_cache()),
-            "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance"
-        );
         self.decode(sequences, speculative, pool, true)
     }
 
@@ -871,6 +866,18 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         // Step-boundary online expert cache tick (`#1520` / `#1572`, non-blocking).
         self.engine.borrow_mut().tick_online_expert_cache()?;
         Ok(())
+    }
+
+    fn begin_expert_round(&self) -> Result<()> {
+        self.engine.borrow_mut().begin_online_expert_round()
+    }
+
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.engine.borrow_mut().pump_online_expert_transfers()
+    }
+
+    fn end_expert_round(&self) {
+        self.engine.borrow_mut().end_online_expert_round();
     }
 
     fn cancel(&self, placement: &Hy4Placement) -> Result<()> {

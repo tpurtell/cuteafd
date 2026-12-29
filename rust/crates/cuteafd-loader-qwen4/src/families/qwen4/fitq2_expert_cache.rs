@@ -118,17 +118,40 @@ fn parse_expert_static_ranking(raw: &str, path: &Path) -> Result<BTreeMap<usize,
 }
 
 /// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
-/// Qwen4 MoE until `#1577` live GPU qualification clears it.
+/// Qwen4 MoE for unmeasured cells.
+///
+/// `1×RTX + 2×Sparks` (`sparks == 2`) passed all live GPU qualification gates in `#1577` for
+/// `static` (with or without drafting) and `on` (without drafting), returning `None`. Untested
+/// Spark counts (`sparks != 2`) and `on + draft` (`DFlash2` / `MTP`) continue emitting
+/// `[UNQUALIFIED_WORK]` until `#1520` Step 4 live GPU fixed-snapshot `R_t` verify-vs-serial-decode
+/// qualification clears them.
 pub fn expert_swap_unqualified_warning(
     boundary: ExpertSwapBoundary,
     sparks: usize,
-) -> UnqualifiedWorkWarning {
-    UnqualifiedWorkWarning::new(
+    drafting: bool,
+) -> Option<UnqualifiedWorkWarning> {
+    if !boundary.is_enabled() {
+        return None;
+    }
+    if sparks == 2 && !(boundary.is_online() && drafting) {
+        return None;
+    }
+    let suffix = if drafting { "+draft" } else { "" };
+    let detail = if boundary.is_online() && drafting {
+        if sparks == 2 {
+            "Qwen4 MoE EXPERT_SWAP_BOUNDARY=on + drafting (DFlash2/MTP) is implemented under #1520 Step 4 (Option C3) and pending live GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1577 qualified static with/without drafting and on without drafting on 1xRTX+2xSpark)"
+        } else {
+            "Qwen4 MoE EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without on+draft (#1577); this Spark topology and on+draft combination await live GPU fixed-snapshot R_t qualification (#1520 Step 4)"
+        }
+    } else {
+        "Qwen4 MoE EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark (#1577); this Spark topology is unmeasured"
+    };
+    Some(UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         "qwen4_moe",
-        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
-        "Qwen4 MoE EXPERT_SWAP_BOUNDARY is implemented under #1576 and pending live GPU qualification (#1577)",
-    )
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark{suffix}"),
+        detail,
+    ))
 }
 
 /// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
@@ -283,7 +306,7 @@ pub fn validate_qwen4_expert_swap(
     catalog: &Qwen4Fitq2Catalog,
     topology: &Qwen4Fitq2Topology,
     tile_order: Option<ExpertTileOrder>,
-    has_draft: bool,
+    _has_draft: bool,
     swap: &Qwen4ExpertSwapOptions,
 ) -> Result<()> {
     let boundary = swap.boundary;
@@ -326,12 +349,6 @@ pub fn validate_qwen4_expert_swap(
             topology.spark_ranks,
             part0.ep_world,
             part0.tp_world
-        );
-        ensure!(
-            !has_draft,
-            "Qwen4 MoE EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (DFlash2 / native MTP) \
-             until Step 4 residency-independent combine preserves strict bitwise spec == decode \
-             invariance; disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
         );
     }
     Ok(())
@@ -1005,16 +1022,56 @@ mod tests {
     }
 
     #[test]
-    fn unqualified_work_warning_cites_1577_and_qwen4_moe() {
-        let w = expert_swap_unqualified_warning(ExpertSwapBoundary::Static, 2);
-        assert_eq!(w.area, "expert_swap_boundary");
-        assert_eq!(w.family, "qwen4_moe");
-        assert!(w.cell.contains("static") && w.cell.contains("2xSpark"));
-        assert!(w.detail.contains("#1576") && w.detail.contains("#1577"));
-        let formatted = w.format();
-        assert!(formatted.contains("[UNQUALIFIED_WORK]"));
-        assert!(formatted.contains("family=qwen4_moe"));
-        assert!(formatted.contains("#1577"));
+    fn unqualified_work_warning_drops_qualified_1x2_and_keeps_unmeasured_cells() {
+        // `#1577`: 1xRTX + 2xSpark is qualified for `static` (with/without drafting) and `on`
+        // without drafting; `off` is always silent.
+        for (mode, sparks, drafting) in [
+            (ExpertSwapBoundary::Off, 2, false),
+            (ExpertSwapBoundary::Off, 2, true),
+            (ExpertSwapBoundary::Off, 4, true),
+            (ExpertSwapBoundary::Static, 2, false),
+            (ExpertSwapBoundary::Static, 2, true),
+            (ExpertSwapBoundary::On, 2, false),
+        ] {
+            assert!(
+                expert_swap_unqualified_warning(mode, sparks, drafting).is_none(),
+                "qualified/off cell ({mode}, sparks={sparks}, drafting={drafting}) must emit no [UNQUALIFIED_WORK] warning"
+            );
+        }
+
+        // `on + draft` on 1xRTX+2xSpark emits `[UNQUALIFIED_WORK]` citing `#1520` Step 4 fixed-snapshot
+        // `R_t` live GPU qualification AND `#1577`.
+        let on_draft = expert_swap_unqualified_warning(ExpertSwapBoundary::On, 2, true)
+            .expect("on + draft on 1xRTX+2xSpark must retain [UNQUALIFIED_WORK] until live-qualified");
+        assert_eq!(on_draft.area, "expert_swap_boundary");
+        assert_eq!(on_draft.family, "qwen4_moe");
+        assert_eq!(on_draft.cell, "boundary=on/1xRTX+2xSpark+draft");
+        assert!(on_draft.detail.contains("#1520") && on_draft.detail.contains("R_t"), "{}", on_draft.detail);
+        assert!(on_draft.detail.contains("#1577"), "{}", on_draft.detail);
+
+        // Still-unmeasured Spark topologies (1x1, 1x4, 1x8, with or without drafting) emit `[UNQUALIFIED_WORK]`.
+        for (mode, sparks, drafting) in [
+            (ExpertSwapBoundary::Static, 1, false),
+            (ExpertSwapBoundary::Static, 4, false),
+            (ExpertSwapBoundary::Static, 8, true),
+            (ExpertSwapBoundary::On, 1, false),
+            (ExpertSwapBoundary::On, 4, false),
+            (ExpertSwapBoundary::On, 4, true),
+        ] {
+            let w = expert_swap_unqualified_warning(mode, sparks, drafting)
+                .expect("unmeasured Spark topology must emit [UNQUALIFIED_WORK]");
+            assert_eq!(w.area, "expert_swap_boundary");
+            assert_eq!(w.family, "qwen4_moe");
+            assert!(w.cell.contains(&format!("{sparks}xSpark")));
+            assert_eq!(w.cell.contains("+draft"), drafting);
+            assert!(w.detail.contains("#1577"));
+            if mode.is_online() && drafting {
+                assert!(w.detail.contains("#1520") && w.detail.contains("R_t"), "{}", w.detail);
+            }
+            let formatted = w.format();
+            assert!(formatted.contains("[UNQUALIFIED_WORK]"));
+            assert!(formatted.contains("family=qwen4_moe"));
+        }
     }
 
     #[test]
@@ -1110,8 +1167,9 @@ mod tests {
             "off must have zero 'other' bytes"
         );
 
-        // 2) `static` on 1xRTX + 2 Sparks (and 8 Sparks EP2xTP4): preserves `off` KV pool,
-        //    emits `[UNQUALIFIED_WORK]` citing #1577, charges exact `other_bytes == 0` owners.
+        // 2) `static` on 1xRTX + 2 Sparks (qualified `#1577`, zero `expert_swap_boundary` warning)
+        //    and 4/8 Sparks (still emits `[UNQUALIFIED_WORK]`): preserves `off` KV pool and charges
+        //    exact `other_bytes == 0` owners.
         for sparks in [2usize, 4, 8] {
             let stat = run_plan(1, sparks, &|l| {
                 l.expert_swap_boundary = ExpertSwapBoundary::Static;
@@ -1119,13 +1177,17 @@ mod tests {
             assert!(stat.fits, "static ({sparks} Sparks) must fit: {:?}", stat.hints);
             let stat_mem = stat.memory_layout.as_ref().context("static memory_layout")?;
             assert_eq!(stat_mem.pool_tokens, off_mem.pool_tokens);
-            assert!(
-                stat.unqualified_work_warnings.iter().any(|w| {
-                    w.area == "expert_swap_boundary"
-                        && w.family == "qwen4_moe"
-                        && w.detail.contains("#1577")
-                }),
-                "static ({sparks} Sparks) must emit [UNQUALIFIED_WORK] citing #1577"
+            let has_warning = stat.unqualified_work_warnings.iter().any(|w| {
+                w.area == "expert_swap_boundary"
+                    && w.family == "qwen4_moe"
+                    && w.detail.contains("#1577")
+            });
+            assert_eq!(
+                has_warning,
+                sparks != 2,
+                "static ({sparks} Sparks): expected warning={}, got {:?}",
+                sparks != 2,
+                stat.unqualified_work_warnings
             );
             assert!(
                 stat_mem
@@ -1160,8 +1222,8 @@ mod tests {
         }
 
         // 3) `on` on 1xRTX + 2 Sparks with bounded GPU VRAM (~4 GiB slack above `off`, leaving
-        //    remote layers genuinely partial): emits `[UNQUALIFIED_WORK]` citing #1577, charges
-        //    `OWNER_PULL_AREA` on RTX 0 and `OWNER_REMOTE_ARENA_EXPERT_EXPORT` +
+        //    remote layers genuinely partial): qualified by `#1577` (zero `expert_swap_boundary`
+        //    warning!), charges `OWNER_PULL_AREA` on RTX 0 and `OWNER_REMOTE_ARENA_EXPERT_EXPORT` +
         //    `OWNER_REMOTE_ARENA_REGISTRATION` on Sparks.
         let partial_rtx_bytes = off_mem.devices[0].used_bytes() + (4u64 << 30);
         let on_partial = run_plan(1, 2, &|l| {
@@ -1170,12 +1232,12 @@ mod tests {
         })?;
         assert!(on_partial.fits, "on_partial must fit: {:?}", on_partial.hints);
         assert!(
-            on_partial.unqualified_work_warnings.iter().any(|w| {
-                w.area == "expert_swap_boundary"
-                    && w.family == "qwen4_moe"
-                    && w.detail.contains("#1577")
-            }),
-            "on_partial must emit [UNQUALIFIED_WORK] citing #1577"
+            on_partial
+                .unqualified_work_warnings
+                .iter()
+                .all(|w| w.area != "expert_swap_boundary"),
+            "qualified 1xRTX+2xSpark on_partial must emit ZERO expert_swap_boundary warnings: {:?}",
+            on_partial.unqualified_work_warnings
         );
         let on_mem = on_partial.memory_layout.as_ref().context("on memory_layout")?;
         for dev in &on_mem.devices {
@@ -1313,13 +1375,66 @@ mod tests {
         assert!(!ep2_on.fits && !ep2_on.placement_supported);
         assert!(ep2_on.hints.iter().any(|h| h.what.contains("pure-TP Spark topology")));
 
-        // 6e) `on` + native MTP
+        // 6e) Option C3 (`#1520` Step 4, Decision #455): `on` + native MTP no longer fails on
+        //     online-paging speculative refusal (only fails on missing MTP fixture tensors/programs).
         let mtp_on = run_plan(1, 2, &|l| {
             l.expert_swap_boundary = ExpertSwapBoundary::On;
             l.native_mtp_layers = 2;
         })?;
-        assert!(!mtp_on.fits && !mtp_on.placement_supported);
-        assert!(mtp_on.hints.iter().any(|h| h.what.contains("refuses speculative drafting")));
+        assert!(
+            mtp_on.hints.iter().all(|h| !h.what.contains("refuses speculative drafting")),
+            "on + native MTP must not hit online-paging speculative refusal: {:?}",
+            mtp_on.hints
+        );
+
+        // 6f) `1xRTX + 2xSpark` + external DFlash2: `static + DFlash2` is qualified (`#1577`, ZERO
+        //     `expert_swap_boundary` warning), while `on + DFlash2` retains `[UNQUALIFIED_WORK]`
+        //     until `#1520` Step 4 live GPU fixed-snapshot `R_t` qualification passes.
+        let draft_dir = tempfile::tempdir()?;
+        std::fs::write(
+            draft_dir.path().join("config.json"),
+            include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"),
+        )?;
+        let static_dflash = run_plan(1, 2, &|l| {
+            l.expert_swap_boundary = ExpertSwapBoundary::Static;
+            l.qwen4_moe_drafter_snapshot = Some(draft_dir.path().to_path_buf());
+        })?;
+        assert!(
+            static_dflash.fits && static_dflash.placement_supported,
+            "static + DFlash2 must fit cleanly: {:?}",
+            static_dflash.hints
+        );
+        assert!(
+            static_dflash
+                .unqualified_work_warnings
+                .iter()
+                .all(|w| w.area != "expert_swap_boundary"),
+            "qualified 1xRTX+2xSpark static + DFlash2 (#1577) must emit ZERO expert_swap_boundary warning: {:?}",
+            static_dflash.unqualified_work_warnings
+        );
+        let on_dflash = run_plan(1, 2, &|l| {
+            l.expert_swap_boundary = ExpertSwapBoundary::On;
+            l.qwen4_moe_drafter_snapshot = Some(draft_dir.path().to_path_buf());
+        })?;
+        assert!(
+            on_dflash.fits && on_dflash.placement_supported,
+            "on + DFlash2 must fit cleanly: {:?}",
+            on_dflash.hints
+        );
+        let on_dflash_warn = on_dflash
+            .unqualified_work_warnings
+            .iter()
+            .find(|w| w.area == "expert_swap_boundary")
+            .context("1xRTX+2xSpark on + DFlash2 must emit [UNQUALIFIED_WORK]")?;
+        assert_eq!(on_dflash_warn.family, "qwen4_moe");
+        assert!(on_dflash_warn.cell.contains("+draft"), "{}", on_dflash_warn.cell);
+        assert!(
+            on_dflash_warn.detail.contains("#1520")
+                && on_dflash_warn.detail.contains("R_t")
+                && on_dflash_warn.detail.contains("#1577"),
+            "{}",
+            on_dflash_warn.detail
+        );
 
         // 6g) N64Major tile order fails closed
         let n64_kit = tempfile::tempdir()?;

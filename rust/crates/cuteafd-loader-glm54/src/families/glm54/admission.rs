@@ -307,12 +307,6 @@ pub fn admit_with_boundary(
             "GLM-5.4 EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",
             launch.bank.tile_order
         );
-        ensure!(
-            inputs.draft.is_none(),
-            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
-        );
     }
     if let Onboard::Layers(p) = onboard {
         ensure!(

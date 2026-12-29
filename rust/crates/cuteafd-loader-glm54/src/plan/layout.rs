@@ -91,12 +91,6 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         decode_rows: report.decode_rows as usize, prefill_rows: prefill.unit_rows as usize, waves: prefill.waves as usize, context,
         sequences, prefill: options.fitq_prefill, decode: options.fitq_decode })?;
     let snapshot = drafter(options)?;
-    ensure!(
-        !options.expert_swap_boundary.is_online() || snapshot.is_none(),
-        "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-         residency-independent combine preserves strict bitwise spec == decode invariance; \
-         disable the drafter (--no-speculator / --speculator off) or use EXPERT_SWAP_BOUNDARY=static"
-    );
     // Card 0 already has the embedding, the head and the exchange with the Sparks.
     let home = if gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
     let draft_sequences = usize::try_from(options.glm_draft_sequences())?;

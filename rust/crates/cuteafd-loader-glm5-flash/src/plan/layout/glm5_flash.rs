@@ -102,7 +102,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     let mut pool = 0;
     let mut waste = Vec::new();
     let mut fitq_sparks = Vec::new();
-    let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet)> {
+    let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet, bool)> {
         // The launch's NoPE latent records (`MLA_KV_CACHE`) size the pool.
         let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
         let fp8 = cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8;
@@ -392,12 +392,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             baselines.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: 0 }));
         }
         let speculation = draft > 0 || !draft_tp2.is_empty();
-        anyhow::ensure!(
-            !options.expert_swap_boundary.is_online() || !speculation,
-            "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
-        );
         let mut inputs = glmf::GlmfInputs { native_core: core_charge.as_ref(), decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
         resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && core.projections.is_empty(), gpus: baselines, pending_code,
             headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks, prefill_lanes: lanes, prefill_rows: rows,
@@ -580,11 +574,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
         // The Sparks decode native FITQ 2.0 packages alone in INT8.
         if fitq.is_none() { options.fitq_decode.opt_in().check_spark_layers(!working.spark_layers.is_empty())?; }
-        Ok((placed, working))
+        Ok((placed, working, speculation))
     })();
     let mut selected = None;
     match admitted {
-        Ok((placed, working)) => {
+        Ok((placed, working, speculation)) => {
             report.replay_records = Some(if options.glmf_shared_replay
                 || (options.glmf_auto_replay && cuteafd_core::launch_settings::glmf_replay_records(None, None, ranks, options.pool_tokens.filter(|&n| n > 0).is_none(), working.spark_ranks > 0).value == "shared") {
                 "shared"
@@ -598,6 +592,14 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 );
                 notes.push(warning.format());
                 report.unqualified_work_warnings.push(warning);
+                if let Some(swap_warning) = fitq2::expert_swap_unqualified_warning(
+                    options.expert_swap_boundary,
+                    working.spark_ranks,
+                    speculation,
+                ) {
+                    notes.push(swap_warning.format());
+                    report.unqualified_work_warnings.push(swap_warning);
+                }
             }
             report.solver_placement = Some(placed.clone());
             pool = placed.pool_tokens;

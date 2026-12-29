@@ -3393,11 +3393,6 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             self.resolved.decode_rows
         );
         let speculative = step.mode == VerifyMode::Verify;
-        ensure!(
-            !(speculative && self.experts.has_online_expert_cache()),
-            "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative verify until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance"
-        );
         let seq_args: Vec<(usize, usize, &[u32], usize)> = sequences
             .iter()
             .map(|(p, toks)| (p.slot, p.len, p.pages.as_slice(), toks.len()))
@@ -3534,6 +3529,22 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 Err(error)
             }
         }
+    }
+
+    fn begin_online_expert_round(&mut self) {
+        self.experts.begin_online_expert_round();
+    }
+
+    fn pump_online_expert_transfers(&mut self) -> Result<()> {
+        self.experts.pump_online_expert_transfers()
+    }
+
+    fn end_online_expert_round(&mut self) {
+        self.experts.end_online_expert_round();
+    }
+
+    fn tick_online_expert_cache(&mut self) -> Result<()> {
+        self.experts.tick_online_expert_cache()
     }
 }
 

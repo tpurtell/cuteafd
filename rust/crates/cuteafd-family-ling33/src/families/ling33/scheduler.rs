@@ -710,11 +710,6 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     }
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            !(speculative && self.host.borrow().has_online_expert_cache()),
-            "Ling-3.3 EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance"
-        );
         ensure!(!speculative || self.drafts(), "Ling-3.3 has no drafter");
         // Without a drafter a row is final as soon as it has run; the scheduler accepts every one of them.
         self.step(sequences, pool, speculative, false).map(Some)
@@ -767,6 +762,22 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         // `#1518` pull scheduling (zero `stream.drain()`). Routed through `self.guarded` so a
         // CUDA completion-event query failure terminates and drains the backend cleanly.
         self.guarded(|host| host.tick_online_expert_cache())
+    }
+
+    fn begin_expert_round(&self) -> Result<()> {
+        // Validate live + spark_waves health BEFORE acquiring the map pin so a guarded postcheck
+        // failure can never leak a pin before the caller constructs `ExpertRoundGuard`.
+        self.guarded(|_| Ok(()))?;
+        self.host.borrow_mut().begin_online_expert_round();
+        Ok(())
+    }
+
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.guarded(|host| host.pump_online_expert_transfers())
+    }
+
+    fn end_expert_round(&self) {
+        self.host.borrow_mut().end_online_expert_round();
     }
 }
 

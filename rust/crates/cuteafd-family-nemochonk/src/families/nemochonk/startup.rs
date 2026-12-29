@@ -1933,10 +1933,6 @@ pub(super) fn with_runtime<T>(
 
     let device0 = devices[0];
     let partial_expert_cache = if let Some(cache) = partial_cache.as_ref() {
-        ensure!(
-            cache.online.is_none() || !drafting,
-            "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting"
-        );
         let trunk_ref = trunk_experts.as_ref().context(
             "NemoChonk partial expert cache requires mounted RTX trunk expert lane on GPU 0",
         )?;

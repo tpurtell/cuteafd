@@ -6,7 +6,7 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    ExpertCodePair, Fitq2LayerDeviceTarget, GpuRepackExecutor, MasterLayerInit,
+    ExpertCodePair, Fitq2LayerDeviceTarget, GpuRepackExecutor, MapPinId, MasterLayerInit,
     MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig, OnlineSwapCoordinator,
     PullTransportClient, RepackDestOwner, RouteDeltaBatch, SwapEpoch, TickSummary,
     WaveRouteObserver,
@@ -78,6 +78,8 @@ pub struct OnlineStepDriver<'a> {
     next_step_fence_id: u64,
     active_step_events: BTreeMap<u64, usize>,
     free_step_event_slots: VecDeque<usize>,
+    /// Stack of active round-level map snapshot pins (`#1520` Step 4 Option C3).
+    round_pins: Vec<MapPinId>,
     delta_scratch: RouteDeltaBatch,
     last_log_ns: u64,
 }
@@ -295,6 +297,7 @@ impl<'a> OnlineStepDriver<'a> {
             next_step_fence_id: 1,
             active_step_events: BTreeMap::new(),
             free_step_event_slots: (0..ring_depth).collect(),
+            round_pins: Vec::new(),
             delta_scratch: Default::default(),
             last_log_ns: start_ns,
         }))
@@ -320,6 +323,44 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.repack().drain_shutdown()
     }
 
+    /// Pin the active resident-expert map snapshot across one speculative draft + verify +
+    /// rollback/commit round (`#1520` Step 4 Option C3).
+    ///
+    /// Background `#1518` pulls and async GPU repacks continue running in parallel while pinned;
+    /// atomic map publication defers cleanly until [`Self::end_spec_round`] + boundary [`Self::tick`].
+    pub fn begin_spec_round(&mut self) -> SwapEpoch {
+        let (pin, epoch) = self.coordinator.begin_spec_round();
+        self.round_pins.push(pin);
+        epoch
+    }
+
+    /// Release the most recently acquired round-level map pin. Returns `Ok(None)` if no round pin
+    /// is active (safe for RAII teardown / cancel paths).
+    pub fn end_spec_round(&mut self) -> Result<Option<SwapEpoch>> {
+        let Some(pin) = self.round_pins.pop() else {
+            return Ok(None);
+        };
+        self.coordinator.end_spec_round(pin).map(Some)
+    }
+
+    /// Explicit-token round pin API for callers managing pinned map lifetimes directly.
+    pub fn pin_map(&mut self) -> (MapPinId, SwapEpoch) {
+        self.coordinator.begin_spec_round()
+    }
+
+    /// Explicit-token round unpin API (fails closed on unknown or double-released tokens).
+    pub fn unpin_map(&mut self, pin: MapPinId) -> Result<SwapEpoch> {
+        self.coordinator.end_spec_round(pin)
+    }
+
+    pub fn is_map_pinned(&self) -> bool {
+        self.coordinator.is_map_pinned()
+    }
+
+    pub fn ready_commit_count(&self) -> usize {
+        self.coordinator.ready_commit_count()
+    }
+
     fn poll_step_event(&mut self, fence_id: u64) -> Result<bool> {
         let Some(&slot) = self.active_step_events.get(&fence_id) else {
             return Ok(true);
@@ -334,10 +375,21 @@ impl<'a> OnlineStepDriver<'a> {
         Ok(done)
     }
 
+    /// Non-blocking mid-round `#1518` transfer pump: advances completed pulls straight into async
+    /// GPU repacks, frees staging slots of completed repacks into `ready_commits`, and schedules
+    /// new `#1518` pulls WITHOUT mutating the active resident-expert map or advancing `global_epoch`.
+    pub fn pump_transfers(&mut self) -> Result<TickSummary> {
+        self.tick_inner(false)
+    }
+
     /// Legal step-boundary hook: drains lock-free route deltas, polls finished step/repack fences
-    /// without blocking, commits ready swaps atomically into `MasterResidentTable`, and schedules
-    /// new `#1518` pulls. Zero `stream.drain()` stalls.
+    /// without blocking, commits ready swaps atomically into `MasterResidentTable` (when unpinned),
+    /// and schedules new `#1518` pulls. Zero `stream.drain()` stalls.
     pub fn tick(&mut self) -> Result<TickSummary> {
+        self.tick_inner(true)
+    }
+
+    fn tick_inner(&mut self, allow_commit: bool) -> Result<TickSummary> {
         let now = now_ns();
         self.observer.drain_deltas(&mut self.delta_scratch);
         let deltas = &self.delta_scratch;
@@ -345,7 +397,7 @@ impl<'a> OnlineStepDriver<'a> {
         let step_events = &self.step_events;
         let active_step_events = &mut self.active_step_events;
         let free_step_event_slots = &mut self.free_step_event_slots;
-        let summary = self.coordinator.tick(now, Some(deltas), |fence_id| {
+        let poll_fence = |fence_id| {
             let Some(&slot) = active_step_events.get(&fence_id) else {
                 return Ok(true);
             };
@@ -357,7 +409,13 @@ impl<'a> OnlineStepDriver<'a> {
                 free_step_event_slots.push_back(slot);
             }
             Ok(done)
-        })?;
+        };
+        let summary = if allow_commit {
+            self.coordinator.tick(now, Some(deltas), poll_fence)?
+        } else {
+            self.coordinator
+                .pump_transfers(now, Some(deltas), poll_fence)?
+        };
         let should_log = summary.slots_quarantined > 0
             || (summary.transport_down && self.last_log_ns == 0)
             || now.saturating_sub(self.last_log_ns) >= ONLINE_TELEMETRY_LOG_INTERVAL_NS;
@@ -369,6 +427,8 @@ impl<'a> OnlineStepDriver<'a> {
                 epoch = t.current_epoch,
                 swaps_requested = t.swaps_requested,
                 swaps_committed = t.swaps_committed,
+                swaps_deferred_by_pin = t.swaps_deferred_by_pin,
+                ready_commits_pending = t.ready_commits_pending,
                 pull_failed_link = t.pull_failed_link,
                 pull_failed_starved = t.pull_failed_starved,
                 pull_failed_stalled = t.pull_failed_stalled,
@@ -512,6 +572,8 @@ impl Drop for OnlineStepDriver<'_> {
             epoch = t.current_epoch,
             swaps_requested = t.swaps_requested,
             swaps_committed = t.swaps_committed,
+            swaps_deferred_by_pin = t.swaps_deferred_by_pin,
+            ready_commits_pending = t.ready_commits_pending,
             pull_failed_link = t.pull_failed_link,
             slots_quarantined = t.slots_quarantined,
             hit_rate = t.hit_rate(),

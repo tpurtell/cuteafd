@@ -598,10 +598,6 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     };
     let preparer = still.as_ref().map(|processor| processor.preparer());
     let partial = if let Some(cache) = &planned.admitted.partial_expert_cache {
-        ensure!(
-            cache.online.is_none() || planned.inputs.draft.is_none(),
-            "Ling-3.3 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
-        );
         let OnCards::Fitq(ref lanes) = experts else {
             anyhow::bail!("Ling-3.3 partial expert cache requires FITQ 2.0 experts on GPU 0");
         };

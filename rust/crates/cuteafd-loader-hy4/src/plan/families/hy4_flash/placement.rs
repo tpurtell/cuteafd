@@ -387,16 +387,6 @@ pub(super) fn layout(
             report.refuse_placement(what.clone(), "Use 1, 2, or 4 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.");
             return empty(vec![what]);
         }
-        if mode.is_online() && opts.hy4_dfly2 {
-            let what = "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (DFly2) until \
-                 Step 4 residency-independent combine preserves strict bitwise spec == decode invariance"
-                .to_string();
-            report.refuse_placement(
-                what.clone(),
-                "Disable DFly2 (--speculator off / SPECULATOR=off) or use EXPERT_SWAP_BOUNDARY=static.",
-            );
-            return empty(vec![what]);
-        }
     }
     // Without this, the plan below would quietly leave the Sparks out.
     if model.fitq2.is_some() && remote_world > 0 && !SPARK_WORLDS.contains(&remote_world) {
@@ -673,7 +663,7 @@ fn layout_for_experts(
             report.refuse_placement(
                 detail,
                 if opts.expert_swap_boundary.is_enabled() {
-                    "Use 1×RTX + 1/2/4 Sparks on a FITQ 2.0 checkpoint (without DFly2 for EXPERT_SWAP_BOUNDARY=on), or set EXPERT_SWAP_BOUNDARY=off."
+                    "Use 1×RTX + 1/2/4 Sparks on a FITQ 2.0 checkpoint, or set EXPERT_SWAP_BOUNDARY=off."
                 } else if launch.is_some() {
                     "Add Spark ranks or a card, or lower POOL_TOKENS, PREFILL_ROWS or DECODE_ROWS."
                 } else {
@@ -822,11 +812,11 @@ fn layout_for_experts(
         }
     }
 
-    if opts.expert_swap_boundary.is_enabled() {
-        let warning = crate::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
-            opts.expert_swap_boundary,
-            ranks,
-        );
+    if let Some(warning) = crate::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
+        opts.expert_swap_boundary,
+        ranks,
+        inputs.draft.is_some(),
+    ) {
         notes.push(warning.format());
         report.unqualified_work_warnings.push(warning);
     }

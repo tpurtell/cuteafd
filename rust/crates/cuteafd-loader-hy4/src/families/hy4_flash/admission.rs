@@ -1046,12 +1046,6 @@ pub fn admit_with_boundary(
             "Hy4-flash EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",
             launch.bank.tile_order
         );
-        ensure!(
-            inputs.draft.is_none(),
-            "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (DFly2) until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable DFly2 (--dfly2=false / SPECULATOR=off) or use EXPERT_SWAP_BOUNDARY=static"
-        );
     }
     if let Onboard::Layers(p) = onboard {
         ensure!(

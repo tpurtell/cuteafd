@@ -1923,7 +1923,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             args.attention.core_view,
         )?;
     }
-    let paging_override = paging_draft_setting(&args, family, &cfg);
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     validate_plan_kv_tier(&args, family)?;
@@ -1942,9 +1941,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
-    if let Some(selection) = paging_override {
-        settings.insert("speculator".into(), setting(selection));
-    } else if family == "glm5_flash" {
+    if family == "glm5_flash" {
         settings.insert("speculator".into(), setting(cuteafd_core::launch_settings::glmf_speculator(
             (requested_speculator != "auto" || args.explicit_settings.contains("speculator")).then_some(requested_speculator.as_str()), cfg.get("SPECULATOR").map(String::as_str))));
     }
@@ -2589,52 +2586,8 @@ fn apply_declared_native_mtp_policy(
     Ok(())
 }
 
-const PAGING_DRAFT_NOTE: &str = "EXPERT_SWAP_BOUNDARY=on disables automatic drafting";
-
-fn paging_draft_setting(args: &PlanArgs, family: &str,
-    cfg: &std::collections::BTreeMap<String, String>) -> Option<cuteafd_core::launch_settings::Resolved<&'static str>> {
-    use cuteafd_core::launch_settings::selected;
-    if !args.expert_swap_boundary.is_online()
-        || !cuteafd_loader_plan::plan::EXPERT_SWAP_BOUNDARY_FAMILIES.contains(&family)
-        || args.speculator != "auto" || args.no_speculator || args.include_speculator
-        || args.drafter_snapshot.is_some() || args.role.as_deref() == Some("drafter")
-        || cfg.get("SPECULATOR_MODEL_ID").is_some_and(|model| !model.is_empty())
-    {
-        return None;
-    }
-    // GLM Flash lets an explicit CLI auto override the configuration.
-    let automatic = if family == "glm5_flash" {
-        args.explicit_settings.contains("speculator")
-            || cfg.get("SPECULATOR").is_none_or(|v| v.is_empty() || v == "auto")
-    } else {
-        cfg.get("SPECULATOR").map_or_else(|| !cfg.contains_key("DSPARK"), |v| v == "auto")
-    };
-    if !automatic {
-        return None;
-    }
-    if matches!(family, "nemochonk" | "qwen4_moe") {
-        if args.native_mtp_layers == 0 {
-            return None;
-        }
-        // Qwen4 MoE auto may otherwise select DFlash2 or no draft on FITQ layouts.
-        if args.explicit_settings.contains("native_mtp_layers") {
-            return Some(selected(Some("mtp"), None, "mtp", ""));
-        }
-    }
-    Some(selected(None, None, "off", PAGING_DRAFT_NOTE))
-}
-
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
-    // Decide before probing default drafter files. Later inventory/layout passes see off.
-    if let Some(selection) = paging_draft_setting(args, family, cfg) {
-        args.speculator = selection.value.into();
-        if args.speculator == "off" {
-            eprintln!("note: {PAGING_DRAFT_NOTE}");
-            args.native_mtp_layers = 0;
-            return Ok(());
-        }
-    }
     let family_entry = cuteafd_loader::plan::family_registry::by_id(family);
     let declared_mtp = family_entry.and_then(|entry| entry.native_mtp());
     if family == "kimi_k3" {
@@ -3403,54 +3356,64 @@ mod tests {
     }
 
     #[test]
-    fn online_expert_swaps_disable_only_automatic_drafting() {
+    fn online_expert_swaps_keep_normal_automatic_and_explicit_drafting() {
         use cuteafd_core::expert_cache::ExpertSwapBoundary::{Off, On, Static};
         let target = tempfile::tempdir().unwrap();
         let dir = target.path();
         let empty = std::collections::BTreeMap::new();
+        std::fs::write(dir.join("config.json"), hy4_flash_serving_config(true).to_string()).unwrap();
+
+        // Option C3 (`#1520` Step 4, Decision #455): `off`, `static`, and `on` share identical
+        // automatic and explicit speculator resolution across all 6 FITQ 2.0 paging families.
+        for mode in [Off, Static, On] {
+            let mut glm54_req = args(dir, 1, false);
+            glm54_req.expert_swap_boundary = mode;
+            resolve_speculator(&mut glm54_req, dir, "glm54", &empty).unwrap();
+            assert_eq!(glm54_req.speculator, "dflash2", "{mode}");
+
+            let mut hy4_req = args(dir, 1, false);
+            hy4_req.expert_swap_boundary = mode;
+            resolve_speculator(&mut hy4_req, dir, "hy4_flash", &empty).unwrap();
+            assert_eq!(hy4_req.speculator, "dfly2", "{mode}");
+
+            let mut glmf_req = args(dir, 1, false);
+            glmf_req.expert_swap_boundary = mode;
+            glmf_req.hf_home = Some(dir.to_owned());
+            let error = resolve_speculator(&mut glmf_req, dir, "glm5_flash", &empty).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("default drafter"),
+                "{mode}: expected default drafter probe, got {error:#}"
+            );
+
+            let mut qwen_req = args(dir, 1, false);
+            qwen_req.expert_swap_boundary = mode;
+            resolve_speculator(&mut qwen_req, dir, "qwen4_moe", &empty).unwrap();
+            assert_eq!(qwen_req.speculator, "off", "{mode}");
+            let mut qwen_mtp = args(dir, 1, false);
+            qwen_mtp.expert_swap_boundary = mode;
+            qwen_mtp.speculator = "mtp".into();
+            resolve_speculator(&mut qwen_mtp, dir, "qwen4_moe", &empty).unwrap();
+            assert_eq!(qwen_mtp.speculator, "mtp", "{mode}");
+            assert_eq!(qwen_mtp.native_mtp_layers, 3, "{mode}");
+
+            let mut ling_req = args(dir, 1, false);
+            ling_req.expert_swap_boundary = mode;
+            ling_req.drafter_snapshot = Some(dir.join("draft"));
+            resolve_speculator(&mut ling_req, dir, "ling33", &empty).unwrap();
+            assert_eq!(ling_req.speculator, "dspark", "{mode}");
+        }
+
+        // Explicit named speculators remain preserved under `on`.
         for (family, named) in [
             ("glm5_flash", "dflash2"), ("glm54", "dflash2"), ("hy4_flash", "dfly2"),
             ("ling33", "dspark"), ("qwen4_moe", "mtp"), ("qwen4_moe", "dflash2"),
         ] {
             let mut request = args(dir, 1, false);
             request.expert_swap_boundary = On;
-            request.hf_home = Some(dir.to_owned());
-            for config in [empty.clone(), std::collections::BTreeMap::from([("SPECULATOR".into(), "auto".into())])] {
-                let mut auto = request.clone();
-                resolve_speculator(&mut auto, dir, family, &config).unwrap();
-                assert_eq!(auto.speculator, "off", "{family}");
-                assert_eq!(auto.native_mtp_layers, 0, "{family}");
-                assert!(paging_draft_setting(&auto, family, &config).is_none());
-            }
-            // Leave named requests intact for the family's placement refusal.
             let config = std::collections::BTreeMap::from([("SPECULATOR".into(), named.into())]);
             resolve_speculator(&mut request, dir, family, &config).unwrap();
             assert_eq!(request.speculator, named, "{family}");
         }
-        std::fs::write(dir.join("config.json"), hy4_flash_serving_config(true).to_string()).unwrap();
-        for mode in [Off, Static] {
-            let mut request = args(dir, 1, false);
-            request.expert_swap_boundary = mode;
-            resolve_speculator(&mut request, dir, "glm54", &empty).unwrap();
-            assert_eq!(request.speculator, "dflash2");
-            request.speculator = "auto".into();
-            resolve_speculator(&mut request, dir, "hy4_flash", &empty).unwrap();
-            assert_eq!(request.speculator, "dfly2");
-            request.speculator = "auto".into();
-            request.hf_home = Some(dir.to_owned());
-            let error = resolve_speculator(&mut request, dir, "glm5_flash", &empty).unwrap_err();
-            assert!(format!("{error:#}").contains("default drafter"));
-        }
-        let mut request = args(dir, 1, false);
-        request.expert_swap_boundary = On;
-        for (family, expected) in [("deepseek_v41", "dspark"), ("hy4", "dfly2"), ("qwen4", "auto")] {
-            let mut other = request.clone();
-            resolve_speculator(&mut other, dir, family, &empty).unwrap();
-            assert_eq!(other.speculator, expected, "{family}");
-        }
-        request.drafter_snapshot = Some(dir.join("draft"));
-        resolve_speculator(&mut request, dir, "ling33", &empty).unwrap();
-        assert_eq!(request.speculator, "dspark");
     }
 
     #[test]
@@ -3469,34 +3432,30 @@ mod tests {
             (request, cfg)
         };
         let on = [("EXPERT_SWAP_BOUNDARY", "on")];
-        // CLI and environment sources are both recorded in explicit_settings.
-        let (request, cfg) = parse(&["--expert-swap-boundary", "static"], &on);
+        let (request, _) = parse(&["--expert-swap-boundary", "static"], &on);
         assert!(!request.expert_swap_boundary.is_online());
-        assert!(paging_draft_setting(&request, "glm54", &cfg).is_none());
         let (mut request, cfg) = parse(&["--expert-swap-boundary", "on", "--speculator", "auto"],
             &[("EXPERT_SWAP_BOUNDARY", "off"), ("SPECULATOR", "dspark")]);
-        let selection = setting(paging_draft_setting(&request, "glm5_flash", &cfg).unwrap());
-        resolve_speculator(&mut request, dir, "glm5_flash", &cfg).unwrap();
-        assert_eq!(selection.value, serde_json::json!("off"));
-        assert_eq!(selection.provenance, format!("auto: {PAGING_DRAFT_NOTE}"));
-        assert_eq!(request.speculator, "off");
+        assert!(request.expert_swap_boundary.is_online());
+        request.hf_home = Some(dir.to_owned());
+        let error = resolve_speculator(&mut request, dir, "glm5_flash", &cfg).unwrap_err();
+        assert!(format!("{error:#}").contains("default drafter"));
         for (flags, expected) in [
+            (&[][..], "dflash2"),
             (&["--include-speculator"][..], "dflash2"),
             (&["--speculator", "dflash2"][..], "dflash2"),
             (&["--no-speculator"][..], "off"),
         ] {
             let (mut request, cfg) = parse(flags, &on);
             assert!(request.expert_swap_boundary.is_online());
-            assert!(paging_draft_setting(&request, "glm54", &cfg).is_none());
             resolve_speculator(&mut request, dir, "glm54", &cfg).unwrap();
             assert_eq!(request.speculator, expected);
         }
         let (mut request, cfg) = parse(&[], &[on[0], ("SPECULATOR", "off")]);
-        assert!(paging_draft_setting(&request, "glm5_flash", &cfg).is_none());
         resolve_speculator(&mut request, dir, "glm5_flash", &cfg).unwrap();
         assert_eq!(request.speculator, "off");
         for depth in ["0", "2"] {
-            let (mut request, cfg) = parse(&["--native-mtp-layers", depth], &on);
+            let (mut request, cfg) = parse(&["--speculator", "mtp", "--native-mtp-layers", depth], &on);
             resolve_speculator(&mut request, dir, "qwen4_moe", &cfg).unwrap();
             assert_eq!(request.speculator, if depth == "0" { "off" } else { "mtp" });
             assert_eq!(request.native_mtp_layers.to_string(), depth);
@@ -3514,30 +3473,28 @@ mod tests {
             with_index.path().join("consolidated.safetensors.index.json"),
             r#"{"weight_map":{"mtp_linear.weight":"consolidated-0001-of-0001.safetensors"}}"#,
         ).unwrap();
-        for (selected, expected, depth) in [("auto", "off", 0), ("mtp", "mtp", 3)] {
-            let mut request = args(with_index.path(), 4, false);
-            request.expert_swap_boundary = cuteafd_core::expert_cache::ExpertSwapBoundary::On;
-            request.speculator = selected.into();
-            resolve_speculator(&mut request, with_index.path(), "nemochonk", &Default::default()).unwrap();
-            assert_eq!(request.speculator, expected);
-            assert_eq!(request.native_mtp_layers, depth);
-        }
         use cuteafd_core::expert_cache::ExpertSwapBoundary::{Off, On, Static};
         let empty = std::collections::BTreeMap::new();
-        for mode in [Off, Static] {
+        for mode in [Off, Static, On] {
             let mut request = args(with_index.path(), 4, false);
             request.expert_swap_boundary = mode;
             resolve_speculator(&mut request, with_index.path(), "nemochonk", &empty).unwrap();
-            assert_eq!(request.speculator, "mtp");
-            assert_eq!(request.native_mtp_layers, 3);
+            assert_eq!(request.speculator, "mtp", "{mode}");
+            assert_eq!(request.native_mtp_layers, 3, "{mode}");
+        }
+        for (selected, expected, depth) in [("auto", "mtp", 3), ("mtp", "mtp", 3), ("off", "off", 0)] {
+            let mut request = args(with_index.path(), 4, false);
+            request.expert_swap_boundary = On;
+            request.speculator = selected.into();
+            resolve_speculator(&mut request, with_index.path(), "nemochonk", &empty).unwrap();
+            assert_eq!(request.speculator, expected);
+            assert_eq!(request.native_mtp_layers, depth);
         }
         for depth in [0, 2, 99] {
             let mut request = args(with_index.path(), 4, false);
             request.expert_swap_boundary = On;
             request.explicit_settings.insert("native_mtp_layers".into());
             request.native_mtp_layers = depth;
-            let selection = paging_draft_setting(&request, "nemochonk", &empty);
-            assert_eq!(selection.map(|s| s.value), (depth > 0).then_some("mtp"));
             let result = resolve_speculator(&mut request, with_index.path(), "nemochonk", &empty);
             if depth == 99 {
                 assert!(result.unwrap_err().to_string().contains("SPECULATOR_DEPTH"));

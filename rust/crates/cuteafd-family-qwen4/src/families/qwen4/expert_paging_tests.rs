@@ -506,17 +506,46 @@ fn qwen4_expert_swap_live_admission_reconciliation_and_unqualified_warning() -> 
         available: 200u64 << 30,
     };
 
-    // 1) Verify `[UNQUALIFIED_WORK]` tracing target emission when enabled vs silent when `off`.
+    // 1) Verify `[UNQUALIFIED_WORK]` tracing target is SILENT on qualified 1xRTX+2xSpark cells
+    //    (`#1577`: static with/without drafting, on without drafting) and continues emitting on
+    //    `1xRTX+2xSpark` `on + draft` (`#1520` Step 4 fixed-snapshot `R_t`) and unmeasured Spark
+    //    topologies (e.g. 4 Sparks).
     {
         let cap = UnqualifiedCapture::default();
         tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
-            for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                expert_swap_unqualified_warning(mode, 2).emit();
+            for (mode, drafting) in [
+                (ExpertSwapBoundary::Static, false),
+                (ExpertSwapBoundary::Static, true),
+                (ExpertSwapBoundary::On, false),
+            ] {
+                if let Some(w) = expert_swap_unqualified_warning(mode, 2, drafting) {
+                    w.emit();
+                }
+            }
+        });
+        assert!(
+            cap.take().is_empty(),
+            "qualified 1xRTX+2xSpark (#1577) cells must emit ZERO [UNQUALIFIED_WORK] warnings"
+        );
+
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+            for (mode, sparks, drafting) in [
+                (ExpertSwapBoundary::On, 2, true),
+                (ExpertSwapBoundary::Static, 4, false),
+                (ExpertSwapBoundary::On, 4, false),
+            ] {
+                if let Some(w) = expert_swap_unqualified_warning(mode, sparks, drafting) {
+                    w.emit();
+                }
             }
         });
         let events = cap.take();
-        assert_eq!(events.len(), 2);
-        for (ev, expected_mode) in events.iter().zip(["static", "on"]) {
+        assert_eq!(events.len(), 3);
+        for (ev, (expected_mode, expected_cell_frag, expect_step4)) in events.iter().zip([
+            ("on", "2xSpark+draft", true),
+            ("static", "4xSpark", false),
+            ("on", "4xSpark", false),
+        ]) {
             assert_eq!(
                 ev.get("marker").map(String::as_str),
                 Some(UNQUALIFIED_WORK_MARKER)
@@ -528,13 +557,20 @@ fn qwen4_expert_swap_live_admission_reconciliation_and_unqualified_warning() -> 
             assert_eq!(ev.get("family").map(String::as_str), Some("qwen4_moe"));
             assert!(
                 ev.get("cell")
-                    .is_some_and(|c| c.contains(expected_mode) && c.contains("2xSpark")),
+                    .is_some_and(|c| c.contains(expected_mode) && c.contains(expected_cell_frag)),
                 "{ev:?}"
             );
             assert!(
                 ev.get("detail").is_some_and(|d| d.contains("#1577")),
                 "{ev:?}"
             );
+            if expect_step4 {
+                assert!(
+                    ev.get("detail")
+                        .is_some_and(|d| d.contains("#1520") && d.contains("R_t")),
+                    "{ev:?}"
+                );
+            }
         }
     }
 

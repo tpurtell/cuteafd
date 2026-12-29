@@ -1069,8 +1069,9 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
     assert_eq!(tight_cache.plan.ledger.other_bytes, 0);
 
     // 3) Online mode (`EXPERT_SWAP_BOUNDARY=on`):
-    //    a) Refuses active drafter fail-closed (`draft.is_some()`).
-    let draft_err = admit_with_boundary(
+    //    a) Option C3 (`#1520` Step 4, Decision #455): admits active drafter (`draft.is_some()`)
+    //       cleanly with exact named owners and `other_bytes == 0`.
+    let (on_draft_inputs, on_draft_admitted) = admit_with_boundary(
         &launch,
         base_inputs.clone(),
         Onboard::Auto,
@@ -1080,10 +1081,15 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
             budget_bytes: Some(2 * GIB),
             ranking: None,
         },
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
+    )?;
+    assert!(
+        on_draft_admitted
+            .partial_expert_cache
+            .as_ref()
+            .is_some_and(|c| c.online.is_some()),
+        "EXPERT_SWAP_BOUNDARY=on + drafter must populate online partial cache"
+    );
+    assert!(on_draft_inputs.draft.is_some());
 
     //    b) Without drafter, admits partial layers with exact named owners + `other_bytes == 0`.
     let mut no_draft_inputs = base_inputs.clone();

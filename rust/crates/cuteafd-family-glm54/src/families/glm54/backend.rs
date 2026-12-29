@@ -620,11 +620,6 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            !(speculative && self.host.borrow().has_online_expert_cache()),
-            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance"
-        );
         ensure!(!speculative || self.drafts(), "GLM-5.4 has no drafter");
         self.decode(sequences, pool).map(Some)
     }
@@ -710,6 +705,22 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         // Routed through `self.guarded` so any CUDA event query failure marks the backend failed and drains streams.
         self.guarded(|host| host.tick_online_expert_cache())?;
         Ok(())
+    }
+
+    fn begin_expert_round(&self) -> Result<()> {
+        // Validate live + spark_waves health BEFORE acquiring the map pin so a guarded postcheck
+        // failure can never leak a pin before the caller constructs `ExpertRoundGuard`.
+        self.guarded(|_| Ok(()))?;
+        self.host.borrow_mut().begin_online_expert_round();
+        Ok(())
+    }
+
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.guarded(|host| host.pump_online_expert_transfers())
+    }
+
+    fn end_expert_round(&self) {
+        self.host.borrow_mut().end_online_expert_round();
     }
 }
 

@@ -92,8 +92,8 @@ pub struct EngineArgs {
     /// placement), `static` (balanced static partial startup fill on Qwen4 MoE native FITQ 2.0
     /// 1xRTX + Sparks, overlapped with masked Spark decode waves; prefill stays unmasked on Sparks),
     /// or `on` (step-boundary lossless online expert swapping over `#1518` pull on 1xRTX + 1/2/4
-    /// pure-TP Sparks; non-speculative only until Step 4 residency-independent combine preserves
-    /// strict bitwise `spec == decode` invariance). Unknown values and non-FITQ2 checkpoints fail closed.
+    /// pure-TP Sparks with Option C3 pinned-map speculative drafting). Unknown values and non-FITQ2
+    /// checkpoints fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
@@ -3820,8 +3820,13 @@ impl Opened {
         {
             warning.emit();
         }
+        let drafting = external_drafter.is_some() || draft.is_some();
         if let Some(cache) = partial_expert_cache.as_ref() {
-            expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world).emit();
+            if let Some(warning) =
+                expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world, drafting)
+            {
+                warning.emit();
+            }
         }
         if let Some(drafter) = draft_admission {
             crate::shared::draft::report::publish(admission::fitq2_drafter_report(

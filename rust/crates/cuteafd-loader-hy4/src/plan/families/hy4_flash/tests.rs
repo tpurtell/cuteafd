@@ -2090,7 +2090,9 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         assert!(dev.items.iter().all(|i| i.group != OWNER_LANE_META && i.group != OWNER_SPLIT_WORK && i.group != OWNER_PULL_AREA));
     }
 
-    // 2) `static` and `on` plan across valid Spark worlds [1, 2, 4] with `other_bytes == 0` and `#1573` warning.
+    // 2) `static` and `on` plan across valid Spark worlds [1, 2, 4] with `other_bytes == 0`;
+    //    `sparks == 2` (`#1573` qualified) emits ZERO `expert_swap_boundary` warning while
+    //    unmeasured Spark counts (`1`, `4`) still emit `[UNQUALIFIED_WORK]` citing `#1573`.
     for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
         for sparks in [1usize, 2, 4] {
             let report = fitq_input.plan(&make_plan_opts(
@@ -2111,10 +2113,19 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             let warn = report
                 .unqualified_work_warnings
                 .iter()
-                .find(|w| w.area == "expert_swap_boundary")
-                .with_context(|| format!("mode={mode} sparks={sparks} missing [UNQUALIFIED_WORK] warning"))?;
-            assert_eq!(warn.family, "hy4_flash");
-            assert!(warn.detail.contains("#1573"), "warning must cite #1573: {}", warn.detail);
+                .find(|w| w.area == "expert_swap_boundary");
+            if sparks == 2 {
+                assert!(
+                    warn.is_none(),
+                    "qualified 1xRTX+2xSpark (#1573) mode={mode} must emit ZERO expert_swap_boundary warning: {warn:?}"
+                );
+            } else {
+                let warn = warn.with_context(|| {
+                    format!("mode={mode} sparks={sparks} missing [UNQUALIFIED_WORK] warning")
+                })?;
+                assert_eq!(warn.family, "hy4_flash");
+                assert!(warn.detail.contains("#1573"), "warning must cite #1573: {}", warn.detail);
+            }
             let mem = report.memory_layout.as_ref().expect("memory layout");
             assert!(
                 mem.notes.iter().any(|n| n.contains(&format!("EXPERT_SWAP_BOUNDARY={mode}"))),
@@ -2198,33 +2209,56 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         spark0.items
     );
 
-    // 4) `static` + DFly2 is allowed; `on` + DFly2 fails closed.
-    let static_dfly = fitq_input.plan(&make_plan_opts(
-        1,
-        2,
-        ExpertSwapBoundary::Static,
-        Some(OnboardSetting::Layers(0)),
-        true,
-        EngramPlacementMode::Local,
-        120 << 30,
-        Some(512 * 1024),
-    ))?;
-    assert!(static_dfly.fits && static_dfly.placement_supported, "{:?}", static_dfly.hints);
-    let on_dfly = fitq_input.plan(&make_plan_opts(
-        1,
-        2,
-        ExpertSwapBoundary::On,
-        Some(OnboardSetting::Layers(0)),
-        true,
-        EngramPlacementMode::Local,
-        120 << 30,
-        Some(512 * 1024),
-    ))?;
-    assert!(
-        !on_dfly.placement_supported && on_dfly.hints.iter().any(|h| h.what.contains("DFly2")),
-        "on + DFly2 must fail closed: {:?}",
-        on_dfly.hints
-    );
+    // 4) Option C3 (`#1520` Step 4, Decision #455): BOTH `static` and `on` admit DFly2 cleanly.
+    for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let dfly = fitq_input.plan(&make_plan_opts(
+            1,
+            2,
+            mode,
+            Some(OnboardSetting::Layers(0)),
+            true,
+            EngramPlacementMode::Local,
+            120 << 30,
+            Some(512 * 1024),
+        ))?;
+        assert!(
+            dfly.fits && dfly.placement_supported,
+            "mode={mode} + DFly2 must fit cleanly: {:?}",
+            dfly.hints
+        );
+        let warn = dfly
+            .unqualified_work_warnings
+            .iter()
+            .find(|w| w.area == "expert_swap_boundary");
+        if mode.is_online() {
+            assert!(
+                warn.is_some_and(|w| {
+                    w.cell.contains("+dfly2")
+                        && w.detail.contains("#1573")
+                        && w.detail.contains("#1520")
+                        && w.detail.contains("R_t")
+                }),
+                "on + DFly2 on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK] citing #1520 fixed-snapshot R_t gate: {warn:?}"
+            );
+            let gpu0 = dfly
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::Rtx && d.index == 0)
+                .unwrap();
+            assert!(
+                gpu0.items.iter().any(|i| i.group == OWNER_PULL_AREA && i.bytes > 0),
+                "on + DFly2 must charge {OWNER_PULL_AREA} on GPU 0"
+            );
+        } else {
+            assert!(
+                warn.is_none(),
+                "static + DFly2 on qualified 1xRTX+2xSpark (#1573) must emit ZERO warning: {warn:?}"
+            );
+        }
+    }
 
     // 5) Fail-closed refusals: TP2, 0 Sparks, 3 Sparks, RTX_EXPERT_LAYERS=all / 41, and EXL3 checkpoint.
     for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {

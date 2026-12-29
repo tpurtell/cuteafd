@@ -68,9 +68,8 @@ pub struct EngineArgs {
     /// Partial-layer expert cache swap boundary (`#1520` / `#1567`): `off` (default, v10 whole-layer
     /// placement), `static` (balanced static partial startup fill prioritizing looped layers,
     /// overlapped with masked Spark decode waves; prefill stays unmasked on Sparks), or `on`
-    /// (step-boundary lossless online expert swapping over `#1518` pull; non-speculative only until
-    /// Step 4 residency-independent combine preserves strict bitwise `spec == decode` invariance).
-    /// Unknown values fail closed.
+    /// (step-boundary lossless online expert swapping over `#1518` pull with Option C3 pinned-map
+    /// speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
@@ -153,14 +152,6 @@ impl EngineArgs {
                 !matches!(self.rtx_expert_layers, OnboardSetting::All),
                 "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
             );
-            if mode.is_online() {
-                ensure!(
-                    self.draft.is_none(),
-                    "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft) until \
-                     Step 4 residency-independent combine preserves strict bitwise spec == decode \
-                     invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
-                );
-            }
         } else {
             ensure!(
                 self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),
