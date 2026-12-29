@@ -2477,7 +2477,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         (Some(entry), Some(_)) if args.native_mtp_layers > 0 => entry.has_native_mtp_weights(snapshot)?,
         _ => false,
     };
-    let lfm3_without = (family == "lfm3").then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
+    // --include-speculator asks for the drafter by name: where it does not run, its own refusal gives the reason.
+    let lfm3_without = (family == "lfm3" && !args.include_speculator).then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
         args.rtx, args.kv.lfm3.full.bms_layout().is_some())).flatten();
     let default = match family {
         "minimax_m3" | "inkling2" | "ergo" => "dspark",
@@ -2548,7 +2549,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             cfg.get("SPECULATOR").map(String::as_str), mimo_drafter_available(args, snapshot, cfg)).value;
     }
     // Nobody chose: no flag, no config value and no named drafter.
-    let automatic = !args.no_speculator && !args.include_speculator && args.drafter_snapshot.is_none()
+    let automatic = !args.no_speculator && args.drafter_snapshot.is_none()
         && args.speculator == "auto" && cfg.get("SPECULATOR").is_none_or(|value| value == "auto");
     if args.speculator == "auto" {
         args.speculator = cfg.get("SPECULATOR").cloned().unwrap_or_else(|| {
@@ -5374,6 +5375,11 @@ mod tests {
             let mut disabled = request(keys, &empty);
             disabled.no_speculator = true;
             assert_eq!(resolved(disabled).unwrap(), "off");
+            for chosen in ["", "SPECULATOR=auto\n", "SPECULATOR=off\n"] {
+                let mut included = request(&format!("{keys}{chosen}"), &empty);
+                included.include_speculator = true;
+                assert_eq!(resolved(included).unwrap(), "dflash2", "--include-speculator: {keys}{chosen}");
+            }
         }
         // The plan takes the pinned drafter from the HF home, opens it, and says how to go on without it.
         plan(request("", &installed)).unwrap();
@@ -5385,6 +5391,14 @@ mod tests {
         plan(request("RTX_GPUS=2\n", &empty)).unwrap();
         assert!(plan(request("RTX_GPUS=2\nSPECULATOR=dflash2\n", &installed)).unwrap_err().contains("split by vocabulary rows"));
         assert!(plan(request("GQA_KV_CACHE=i4m\nSPECULATOR=dflash2\n", &installed)).unwrap_err().contains(draft::NO_BMS));
+        for (keys, reason) in [("RTX_GPUS=2\n", "split by vocabulary rows"), ("GQA_KV_CACHE=i4m\n", draft::NO_BMS)] {
+            for chosen in ["", "SPECULATOR=off\n"] {
+                let mut included = request(&format!("{keys}{chosen}"), &installed);
+                included.include_speculator = true;
+                let refused = plan(included).unwrap_err();
+                assert!(refused.contains(reason), "--include-speculator: {keys}{chosen}{refused}");
+            }
+        }
         let mut named = request("RTX_GPUS=2\n", &empty);
         named.drafter_snapshot = Some(cuteafd_loader_io::model_cache_dir(&installed, draft::MODEL).join("snapshots").join(draft::REVISION));
         assert!(plan(named).unwrap_err().contains("split by vocabulary rows"));
