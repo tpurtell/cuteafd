@@ -2073,6 +2073,20 @@ int cuteafd_v41_sparse_attention_split(void) { return 0; }
 int cuteafd_v41_index_scores_initialize(void) { return 0; }
 int cuteafd_v41_index_scores(void) { return 0; }
 int cuteafd_v41_index_scores_overlay(void) { return 0; }
+int cuteafd_v41_selection_initialize(void) { return 0; }
+int cuteafd_v41_selection_validate(const void *plan) { return plan ? 0 : 1; }
+static int fixture_v41_selection_handle;
+int cuteafd_v41_selection_bind(void *stream, void **out) {
+    int dev = -1;
+    if (!stream || !out || cuteafd_cuda_stream_device(stream, &dev) != 0 || dev != current_device)
+        return 1;
+    *out = &fixture_v41_selection_handle;
+    return 0;
+}
+void cuteafd_v41_selection_unbind(void *bound) { (void)bound; }
+int cuteafd_v41_selection_launch_bound(const void *plan, const void *bound) {
+    return (plan && bound == &fixture_v41_selection_handle) ? 0 : 1;
+}
 int cuteafd_v41_index_causal512(void) { return 0; }
 int cuteafd_v41_index_top512(void) { return 0; }
 int cuteafd_v41_index_top2048_blocks(void) { return 0; }
