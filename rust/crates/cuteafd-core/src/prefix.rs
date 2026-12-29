@@ -503,6 +503,75 @@ pub fn mark_slots_with_host(lanes: u64, entries: u64, slot_bytes: u64, budget_by
     else { mark_slots_for(lanes, entries, slot_bytes, budget_bytes) }
 }
 
+/// `PREFIX_CACHE_MARK_MIB` without a setting. A deployment plan may raise it ([`PrefixMarks::resolve`]).
+pub const DEFAULT_MARK_BUDGET_BYTES: u64 = 2 << 30;
+
+/// What a planner sized the prefix marks of its cards with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixMarks {
+    pub lanes: u64,
+    /// Retained snapshots per bank (prompts, turns).
+    pub entries: u64,
+    /// What one mark counts for against the budget.
+    pub mark_bytes: u64,
+    pub slots: u64,
+}
+
+impl PrefixMarks {
+    /// The pool that earns one mark beyond [`Self::lane_marks`].
+    const POOL_TOKENS_PER_MARK: u64 = 128 << 10;
+    /// The part of the pool that marks beyond the default budget may cost, in percent.
+    const POOL_SHARE: u64 = 10;
+    /// The same up to [`Self::lane_marks`]: with fewer, active requests displace the marks of all others, and pages
+    /// whose mark is gone cannot be used again.
+    const LANE_POOL_SHARE: u64 = 20;
+    /// What a launch may have less than its plan, as a divisor of the context.
+    const CONTEXT_MARGIN: u64 = 100;
+
+    /// Two marks per lane, and two to write into.
+    pub fn lane_marks(&self) -> u64 { self.lanes.max(1).saturating_mul(2).saturating_add(2) }
+
+    /// The marks a pool of `pool_tokens` can use: what the retained snapshots take, at most one more than the lanes need
+    /// per 128 Ki tokens, and never fewer than the default budget holds.
+    pub fn wanted(&self, pool_tokens: u64) -> u64 {
+        let retained = self.entries.saturating_mul(2).saturating_add(2);
+        self.slots.max(retained.min(self.lane_marks().saturating_add(pool_tokens / Self::POOL_TOKENS_PER_MARK)))
+    }
+
+    /// The budget that holds `slots` marks, in whole MiB.
+    pub fn budget_mib(&self, slots: u64) -> u64 { slots.saturating_mul(self.mark_bytes).div_ceil(1 << 20) }
+
+    /// The number of marks for an automatic budget. `pool_tokens` is the pool beside [`Self::slots`], and `pool_with`
+    /// plans the launch with another number: the pool it leaves, or `None` if anything else than the pool would change.
+    /// The largest number up to [`Self::wanted`] that costs at most a tenth of the pool; if that is less than the lanes
+    /// need, their number at up to a fifth. A full `context` must still fit.
+    pub fn resolve<E>(&self, pool_tokens: u64, context: u64,
+        mut pool_with: impl FnMut(u64) -> Result<Option<u64>, E>) -> Result<u64, E> {
+        let floor = context.saturating_add(context / Self::CONTEXT_MARGIN).min(pool_tokens);
+        let affordable = |left: Option<u64>, share: u64| left.is_some_and(|left| left >= floor
+            && u128::from(pool_tokens.saturating_sub(left)) * 100 <= u128::from(pool_tokens) * u128::from(share));
+        let wanted = self.wanted(pool_tokens);
+        if self.entries == 0 || wanted <= self.slots { return Ok(self.slots); }
+        let left = pool_with(wanted)?;
+        if affordable(left, Self::POOL_SHARE) { return Ok(wanted); }
+        // Every mark costs about the same, so the first cost names the place to look; page rounding moves it a little.
+        let guess = left.filter(|&left| left < pool_tokens).map(|left|
+            self.slots + (wanted - self.slots) * (pool_tokens * Self::POOL_SHARE / 100) / (pool_tokens - left));
+        let (mut most, mut refused) = (self.slots, wanted);
+        for probe in [guess, guess.map(|guess| guess + 1)].into_iter().flatten() {
+            if probe <= most || probe >= refused { continue; }
+            if affordable(pool_with(probe)?, Self::POOL_SHARE) { most = probe } else { refused = probe }
+        }
+        while refused - most > 1 {
+            let probe = most + (refused - most) / 2;
+            if affordable(pool_with(probe)?, Self::POOL_SHARE) { most = probe } else { refused = probe }
+        }
+        let lanes = self.lane_marks().min(wanted);
+        if most < lanes && affordable(pool_with(lanes)?, Self::LANE_POOL_SHARE) { return Ok(lanes); }
+        Ok(most)
+    }
+}
+
 /// Whether prefix marks hold the drafter's context (`--prefix-draft`), so that a request that goes on from a snapshot
 /// drafts with what the drafter had seen. Without it the drafter starts empty at the restored row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1415,6 +1484,59 @@ mod staging_tests {
             assert_eq!(mark_slots_for(c, 0, 1024, u64::MAX), 0);
         }
     }
+    /// Resolves an automatic budget where every mark takes `per_mark` tokens of the pool; also returns the plans it took.
+    fn resolve_marks(marks: PrefixMarks, pool: u64, context: u64, per_mark: f64) -> (u64, usize) {
+        let mut plans = 0;
+        let slots = marks.resolve(pool, context, |slots| {
+            plans += 1;
+            let left = pool.saturating_sub(((slots - marks.slots) as f64 * per_mark) as u64);
+            Ok::<_, std::convert::Infallible>(Some(left / 256 * 256))
+        }).unwrap();
+        (slots, plans)
+    }
+
+    #[test]
+    fn an_automatic_mark_budget_follows_the_pool_within_its_share() {
+        let marks = |mark_bytes, slots| PrefixMarks { lanes: 32, entries: 40, mark_bytes, slots };
+        // The pool pays for all marks the snapshots take: one plan answers it.
+        let nemo = marks(59_187_200, 36);
+        assert_eq!(nemo.wanted(3_395_904), 82);
+        assert_eq!(resolve_marks(nemo, 3_395_904, 1 << 20, 7_473.), (81, 2));
+        assert_eq!(resolve_marks(marks(64_544_416, 33), 6_958_080, 262_144, 5_846.), (82, 1));
+        // Few marks fit a tenth of the pool, and the lanes' number costs more than a fifth: stay at the tenth.
+        assert_eq!(resolve_marks(marks(273_546_000, 7), 2_508_032, 1 << 20, 44_113.).0, 12);
+        // A tenth holds fewer than the lanes need, a fifth holds them.
+        let images = marks(59_187_200, 36);
+        assert_eq!(resolve_marks(images, 1_400_000, 1 << 20, 7_473.).0, 66);
+        // The same, but then a full context would no longer fit.
+        assert_eq!(resolve_marks(images, 1_400_000, 1_180_000, 7_473.).0, 54);
+        // Marks that already hold what is retained never ask for another plan.
+        assert_eq!(resolve_marks(marks(1_724_416, 82), 15_044_800, 1 << 20, 272.), (82, 0));
+        assert_eq!(resolve_marks(PrefixMarks { entries: 0, slots: 0, ..nemo }, 3_395_904, 1 << 20, 7_473.), (0, 0));
+        assert_eq!(resolve_marks(PrefixMarks { entries: 8, ..nemo }, 3_395_904, 1 << 20, 7_473.), (36, 0));
+        // A small pool wants no more marks than the lanes need.
+        assert_eq!(nemo.wanted(65_536), 66);
+        assert_eq!(nemo.wanted(131_072), 67);
+    }
+
+    #[test]
+    fn an_automatic_mark_budget_keeps_what_the_launch_already_has() {
+        let marks = PrefixMarks { lanes: 32, entries: 40, mark_bytes: 59_187_200, slots: 36 };
+        // Every larger number would move an expert layer, or does not fit at all.
+        assert_eq!(marks.resolve(3_395_904, 1 << 20, |_| Ok::<_, ()>(None)), Ok(36));
+        // Some fit before the first layer moves.
+        assert_eq!(marks.resolve(3_395_904, 1 << 20, |slots| Ok::<_, ()>((slots <= 50).then_some(3_300_000))), Ok(50));
+        // The pool is smaller than one context: no mark may shrink it.
+        assert_eq!(resolve_marks(marks, 900_000, 1 << 20, 7_473.).0, 36);
+        // A fixed pool beside free memory costs nothing.
+        assert_eq!(resolve_marks(marks, 1 << 20, 1 << 20, 0.), (74, 1));
+        assert_eq!(marks.resolve(3_395_904, 1 << 20, |_| Err::<Option<u64>, _>("planner")), Err("planner"));
+        for slots in [0, 1, 36, 66, 82] {
+            let budget = marks.budget_mib(slots) << 20;
+            assert_eq!(mark_slots_for(32, 40, marks.mark_bytes, budget), slots, "the budget names the number exactly");
+        }
+    }
+
     #[test]
     fn marks_keep_the_drafter_with_a_host_tier_unless_told_otherwise() {
         for (text, with, without) in [("auto", true, false), ("on", true, true), ("off", false, false)] {

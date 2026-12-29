@@ -558,6 +558,8 @@ pub struct Ling33Inputs {
     /// Per-card state layouts (KDA state/conv, CSA 1,680 B tails, KDA/CSA replay, marks).
     pub states: Vec<StateLayout>,
     pub mark_slots: usize,
+    /// What one of them counts for against the mark budget.
+    pub mark_bytes: u64,
     /// What loading the weights takes with every placement: the reader of a mount, or the receivers of a push's dense weights.
     pub weight_load: Vec<Allocation>,
     /// The rest of a push. `None` for a mounted checkpoint.

@@ -7236,6 +7236,64 @@ fn glm5_flash_layout_reserves_the_mark_arena_its_server_allocates() {
     assert_eq!(marks(&plan(dir.path(), &knobs(1, 0)).unwrap().memory_layout.unwrap()), 0);
 }
 
+/// Without `PREFIX_CACHE_MARK_MIB` the plan gives marks a tenth of the pool, on one card and on two of different size, and
+/// is then the plan of that budget as a setting. What is set, staged for a host tier, or cannot pay stays as it was.
+#[test]
+fn an_unset_mark_budget_takes_its_share_of_the_pool_and_nothing_else() {
+    use cuteafd_core::memory_layout::Category;
+    use cuteafd_loader_plan::plan::prefix_marks::plan_automatic;
+    let mut config = glm5_flash_config(45);
+    config["text_config"]["layer_types"] = json!((0..45)
+        .map(|l| if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect::<Vec<_>>());
+    let tensors = glm5_flash_tensors(&config);
+    let dir = snapshot(config, &tensors);
+    let options = |rtx: &[u64], edit: &dyn Fn(&mut layout::LayoutOptions)| {
+        let mut layout = layout::LayoutOptions { host_memory: Some(SimulatedHost::raptor().host_ram), drafter_bytes: 256 << 20,
+            rtx_bytes: rtx.to_vec(), concurrency: 16, pool_tokens: Some(0), host_cache_bytes: Some(0), ..Default::default() };
+        edit(&mut layout);
+        PlanOptions { layout: Some(layout), attention_placement: Some(AttentionPlacement::Heads), ..sparks(4) }
+    };
+    let pool = |report: &PlanReport| report.memory_layout.as_ref().unwrap().pool_tokens;
+    let marks = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices.iter()
+        .map(|device| device.by_category().get(&Category::Prefix).copied().unwrap_or(0)).sum::<u64>();
+    let text = |report: &PlanReport| serde_json::to_value(report.memory_layout.as_ref().unwrap()).unwrap();
+    let with_slots = |options: &PlanOptions, slots: u64| {
+        let mut options = options.clone();
+        let layout = options.layout.as_mut().unwrap();
+        layout.mimo_prefix_mark_bytes = layout.planned_marks.get().unwrap().budget_mib(slots) << 20;
+        plan(dir.path(), &options).unwrap()
+    };
+    for rtx in [&[96u64 << 30][..], &[96 << 30, 96 << 30], &[96 << 30, 80 << 30]] {
+        let options = options(rtx, &|_| {});
+        let default = plan(dir.path(), &options).unwrap();
+        let (report, raised) = plan_automatic(&options, |options| plan(dir.path(), options)).unwrap();
+        let raised = raised.unwrap_or_else(|| panic!("{rtx:?}: no more than the default"));
+        assert_eq!((raised.default_slots, raised.default_pool_tokens), (14, pool(&default)), "{rtx:?}");
+        assert!(raised.slots > 14 && raised.slots <= 42, "{rtx:?}: {raised:?}");
+        assert_eq!(marks(&report) * 14, marks(&default) * raised.slots, "{rtx:?}: whole marks on every card");
+        assert_eq!((report.onboard_layers, report.spark_ranks), (default.onboard_layers, default.spark_ranks), "{rtx:?}");
+        // As a setting, the budget gives the same plan: what the server admits is what was priced.
+        assert_eq!(text(&with_slots(&options, raised.slots)), text(&report), "{rtx:?}");
+        // The largest number that costs a tenth: one more would cost more, or the lanes' number at a fifth.
+        let cost = |report: &PlanReport| (pool(&default) - pool(report)) as f64 / pool(&default) as f64;
+        if cost(&report) > 0.1 {
+            assert!(raised.slots == 34 && cost(&report) <= 0.2, "{rtx:?}: {raised:?}");
+        } else if raised.slots < 42 {
+            assert!(cost(&with_slots(&options, raised.slots + 1)) > 0.1, "{rtx:?}: {raised:?}");
+        }
+    }
+    // A set count, a host tier, marks in the pool and no retention keep their plan and never ask for a second.
+    for (name, edit) in [("slots", (&|l: &mut layout::LayoutOptions| l.prefix_slots = Some(7)) as &dyn Fn(&mut layout::LayoutOptions)),
+        ("host", &|l| l.host_cache_bytes = None), ("pool marks", &|l| l.glmf_pool_marks = true),
+        ("no entries", &|l| l.mimo_prefix_entries = 0)] {
+        let options = options(&[96 << 30], edit);
+        let mut plans = 0;
+        let (report, raised) = plan_automatic(&options, |options| { plans += 1; plan(dir.path(), options) }).unwrap();
+        assert_eq!((raised, plans), (None, 1), "{name}");
+        assert_eq!(text(&report), text(&plan(dir.path(), &options).unwrap()), "{name}");
+    }
+}
+
 /// `--prefix-marks pool` for GLM 5.3 Flash: no mark arena, and the units pool marks reserve
 /// (`GLMF_POOL_MARK_RESERVED_UNITS`, never handed out) charged beside the pool, so the pool the
 /// layout admits is the pool requests can use.

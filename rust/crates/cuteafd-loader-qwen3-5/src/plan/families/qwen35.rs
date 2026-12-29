@@ -272,8 +272,8 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
         else { geometry.resolve(options.host_cache_bytes, cfg.max_context as u64,
             options.resolved_concurrency("qwen3_5"), host.0, chunk)
             .context("dense host prefix quota")? };
-    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(options.resolved_concurrency("qwen3_5"),
-        options.prefix_entries("qwen3_5"), mark as u64, options.mimo_prefix_mark_bytes, quota > 0));
+    let marks = options.prefix_mark_slots(options.resolved_concurrency("qwen3_5"),
+        options.prefix_entries("qwen3_5"), mark as u64, quota > 0);
     let buffers = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, usize::try_from(marks)?, options.dense_qwen_kv)?;
     let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;
     if ranks == 2 {

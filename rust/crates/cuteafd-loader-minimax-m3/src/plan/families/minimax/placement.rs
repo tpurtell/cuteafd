@@ -160,6 +160,13 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Ok(inputs) => inputs,
         Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
     };
+    // A drafter's mark ends with the open BMS page, which is small beside its window; its own count decides.
+    let mark_bytes = inputs.drafter.as_ref().map_or_else(|| crate::families::minimax_m3::admission::bms_mark_segments(cfg,
+        opts.minimax_kv, attention == AttentionPlacement::Heads, gpus).iter().map(|segment| segment.bytes() as u64).sum(),
+        |drafter| drafter.native.mark_bytes as u64);
+    opts.record_marks(sequences, opts.prefix_entries("minimax_m3"), mark_bytes,
+        inputs.drafter.as_ref().map_or(inputs.bms_marks, |drafter| drafter.native.marks) as u64,
+        inputs.host_prefix.quota_bytes > 0);
     if kv_tier.uses_host_ddr5() && inputs.host_prefix.quota_bytes == 0 {
         report.refuse_placement(
             format!(

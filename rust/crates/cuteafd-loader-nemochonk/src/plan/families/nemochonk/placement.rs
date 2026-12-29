@@ -502,6 +502,7 @@ fn solve(
     )?;
     let host_prefix = prefix.host_prefix;
     let marks = opts.prefix_slots.unwrap_or(prefix.marks);
+    opts.record_marks(slots, entries, slot_bytes, marks, host_prefix.is_some());
     if opts.kv_tier.is_enabled() {
         ensure!(
             marks > 0,
@@ -1063,6 +1064,7 @@ pub(super) fn solve_fitq2(
     )?;
     let host_prefix = prefix.host_prefix;
     let marks = opts.prefix_slots.unwrap_or(prefix.marks);
+    opts.record_marks(slots, entries, slot_bytes, marks, host_prefix.is_some());
     if opts.kv_tier.is_enabled() {
         ensure!(
             marks > 0,

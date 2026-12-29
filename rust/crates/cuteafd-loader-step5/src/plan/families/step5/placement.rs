@@ -194,6 +194,8 @@ pub(super) fn layout(
         report.vision, opts.vision_replicas, &crate::placement::families::step5::budgets(&inputs)?,
         opts.media_cache_bytes.unwrap_or(256 << 20))?;
     let admitted = admission::admit_mtp_with_contract(input.checkpoint(), &inputs, opts.native_mtp_layers, &contract)?;
+    opts.record_marks(sequences as u64, opts.prefix_entries("step5"), admitted.host_geometry.mark_bytes,
+        admitted.marks as u64, admitted.host_cache_bytes > 0);
     for rank in 0..coordinators {
         let layout = super::coordinator::RankWeightLayout::from_contract(&contract, &model.cfg, rank,
             coordinators, Some(&admitted.ownership))?;

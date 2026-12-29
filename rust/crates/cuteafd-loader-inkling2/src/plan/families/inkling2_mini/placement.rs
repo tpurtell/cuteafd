@@ -172,6 +172,8 @@ pub(super) fn layout(
             return empty(notes);
         }
     };
+    opts.record_marks(sequences, opts.prefix_entries("inkling2_mini"), inputs.prefix_mark_bytes, inputs.prefix_mark_slots as u64,
+        inputs.host_prefix.quota_bytes > 0);
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Inkling 2 Mini RTX expert package unavailable: {reason}"));
     }

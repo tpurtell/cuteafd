@@ -465,8 +465,7 @@ fn placement(input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanRepo
         );
     }
     let host_stages_marks = host.prefix_quota > 0 && !options.kv_tier.is_enabled();
-    let mark_slots = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
-        entries, mark, options.mimo_prefix_mark_bytes, host_stages_marks));
+    let mark_slots = options.prefix_mark_slots(shape.concurrency, entries, mark, host_stages_marks);
     if options.kv_tier.is_enabled() {
         anyhow::ensure!(
             mark_slots > 0,
@@ -1084,8 +1083,7 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
         );
     }
     let host_stages_marks = host_owners.prefix_quota > 0 && !options.kv_tier.is_enabled();
-    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(concurrency,
-        entries, mark_bytes, options.mimo_prefix_mark_bytes, host_stages_marks));
+    let marks = options.prefix_mark_slots(concurrency, entries, mark_bytes, host_stages_marks);
     if options.kv_tier.is_enabled() {
         anyhow::ensure!(
             marks > 0,

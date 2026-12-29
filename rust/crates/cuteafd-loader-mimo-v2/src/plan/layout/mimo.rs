@@ -388,8 +388,7 @@ pub(super) fn profile(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, option
     let host_total = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?.0;
     let host_active = options.prefix_entries("mimo_v2") > 0
         && host_geom.host_tier_active(options.host_cache_bytes, host_total, host_geom.chunk_bytes());
-    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-        concurrency, options.prefix_entries("mimo_v2"), mark, options.mimo_prefix_mark_bytes, host_active));
+    let marks = options.prefix_mark_slots(concurrency, options.prefix_entries("mimo_v2"), mark, host_active);
     let decode = MimoDecodeCapacity::for_rows(options.decode_rows as usize)?;
     let graphs = decode_graph::graph_layout_for(&cfg, ranks, spark_ranks > 0, options.decode_graphs, decode)?;
     let mut runtime = Vec::new();

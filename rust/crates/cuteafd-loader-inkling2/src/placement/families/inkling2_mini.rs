@@ -80,6 +80,8 @@ pub struct MiniInputs {
     pub prefix_entries: u64,
     pub prefix_mark_budget: u64,
     pub prefix_mark_slots: usize,
+    /// What one of them counts for against the mark budget.
+    pub prefix_mark_bytes: u64,
     pub target: MiniTargetWeights,
     pub routed: Vec<usize>,
     pub experts: Vec<MiniLayerExperts>,

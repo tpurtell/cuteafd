@@ -144,6 +144,8 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
         kv_tier: options.kv_tier,
     })?;
+    options.record_marks(sequences as u64, options.prefix_entries(ID), inputs.mark_bytes, inputs.mark_slots as u64,
+        inputs.host_prefix.quota_bytes > 0);
     if let Some(draft) = &inputs.draft {
         let drafter = &draft.drafter;
         let shapes = drafter.config.bf16_projection_shapes(drafter.representation);

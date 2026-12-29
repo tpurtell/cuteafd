@@ -269,6 +269,8 @@ pub struct LayoutOptions {
     /// serving.
     pub mimo_prefix_entries: u64,
     pub mimo_prefix_mark_bytes: u64,
+    /// What the planner sized its marks with; see [`super::prefix_marks`].
+    pub planned_marks: super::prefix_marks::PlannedMarks,
     pub prefix_draft: cuteafd_core::prefix::PrefixDraft,
     /// MiMo target rings (zero derives concurrency).
     pub mimo_rings: u64,
@@ -485,6 +487,21 @@ impl LayoutOptions {
         } else { self.mimo_prefix_entries }
     }
 
+    /// The marks a planner reserves on the cards: [`Self::prefix_slots`], or what the budget holds. `host` says that a
+    /// host tier keeps the marks and the cards only stage them.
+    pub fn prefix_mark_slots(&self, lanes: u64, entries: u64, mark_bytes: u64, host: bool) -> u64 {
+        if let Some(slots) = self.prefix_slots { return slots; }
+        let slots = cuteafd_core::prefix::mark_slots_with_host(lanes, entries, mark_bytes, self.mimo_prefix_mark_bytes, host);
+        self.record_marks(lanes, entries, mark_bytes, slots, host);
+        slots
+    }
+
+    /// Notes what a planner sized its marks with where the count comes from the family's own admission.
+    pub fn record_marks(&self, lanes: u64, entries: u64, mark_bytes: u64, slots: u64, host: bool) {
+        let open = !host && entries > 0 && mark_bytes > 0 && self.prefix_slots.is_none() && !self.kv_tier.is_enabled();
+        self.planned_marks.set(open.then_some(cuteafd_core::prefix::PrefixMarks { lanes, entries, mark_bytes, slots }));
+    }
+
     /// Whether `family`'s prefix marks hold the drafter's context, if it can keep it.
     ///
     /// Under `KV_TIER != off`, consults [`cuteafd_core::prefix::family_kv_tier_vaults_draft_rings`]:
@@ -598,7 +615,8 @@ impl Default for LayoutOptions {
             glmf_mark_lanes: None,
             prefix_slots: None,
             mimo_prefix_entries: u64::MAX,
-            mimo_prefix_mark_bytes: 2 * GIB,
+            mimo_prefix_mark_bytes: cuteafd_core::prefix::DEFAULT_MARK_BUDGET_BYTES,
+            planned_marks: Default::default(),
             prefix_draft: Default::default(),
             mimo_rings: 0,
             mimo_swa_kv: cuteafd_loader_placement::family_options::MimoKvFormats::default().sliding,

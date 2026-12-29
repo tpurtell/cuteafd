@@ -263,7 +263,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 glmf_mark_lanes: args.mark_lanes,
                 prefix_slots: args.prefix_slots,
                 mimo_prefix_entries: args.prefix_cache_entries.unwrap_or(u64::MAX),
-                mimo_prefix_mark_bytes: args.prefix_cache_mark_mib.checked_mul(1 << 20)
+                mimo_prefix_mark_bytes: args.prefix_cache_mark_mib
+                    .map_or(Some(cuteafd_core::prefix::DEFAULT_MARK_BUDGET_BYTES), |mib| mib.checked_mul(1 << 20))
                     .ok_or_else(|| PlanError::InvalidOption { option: "--prefix-cache-mark-mib", reason: "byte budget overflows".into() })?,
                 prefix_draft: args.prefix_draft,
                 mimo_rings: args.mimo_rings,
@@ -1086,6 +1087,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("vision") { if let Some(value) = get("VISION") { args.vision = value.parse().map_err(anyhow::Error::msg)?; } }
     resolve_plan_audio_config(args, cfg)?;
+    if let (None, Some(mib)) = (args.prefix_cache_mark_mib, get("PREFIX_CACHE_MARK_MIB")) {
+        args.prefix_cache_mark_mib = Some(mib.parse().context("PREFIX_CACHE_MARK_MIB is a number of MiB")?);
+    }
     if !args.explicit_settings.contains("prefix_draft") {
         if let Some(value) = get("PREFIX_DRAFT") { args.prefix_draft = value.parse().map_err(|error| anyhow::anyhow!("PREFIX_DRAFT: {error}"))?; }
     }
@@ -2216,7 +2220,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         else { print!("{}", cuteafd_loader_plan::plan::spark_range::render(&columns)); }
         return Ok(());
     }
-    let mut report = input.plan_spark_count(&options, args.available_sparks, args.spark_ranks)?;
+    let (mut report, mark_mib) = plan_marks(&args, &options, |options|
+        input.plan_spark_count(options, args.available_sparks, args.spark_ranks))?;
+    if let Some(mark_mib) = mark_mib { settings.insert("prefix_cache_mark_mib".into(), setting(mark_mib)); }
     if let Some(decision) = &report.exl3_decode {
         settings.insert("exl3_decode".into(), setting(exl3_decode_setting(&args, decision)));
     }
@@ -2266,6 +2272,17 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; "));
     }
     Ok(())
+}
+
+/// Plans with the mark budget as set. Without a setting the plan may raise it, and names what it raised it to: the
+/// server has to get that value, because it does not resolve one itself.
+fn plan_marks(args: &PlanArgs, options: &PlanOptions,
+    plan: impl Fn(&PlanOptions) -> std::result::Result<cuteafd_loader_plan::plan::PlanReport, PlanError>)
+    -> Result<(cuteafd_loader_plan::plan::PlanReport, Option<cuteafd_core::launch_settings::Resolved<u64>>)> {
+    if args.prefix_cache_mark_mib.is_some() { return Ok((plan(options)?, None)); }
+    let (report, raised) = cuteafd_loader_plan::plan::prefix_marks::plan_automatic(options, plan)?;
+    let pool = report.memory_layout.as_ref().map_or(0, |layout| layout.pool_tokens);
+    Ok((report, raised.map(|raised| cuteafd_core::launch_settings::selected(None, None, raised.mib, &raised.rule(pool)))))
 }
 
 /// The vision policy to plan: GLM 5.3 Flash's automatic vision is off when serve-glmf would serve
@@ -7020,7 +7037,7 @@ mod tests {
             engram_warm: false,
             media_cache_bytes: None,
             prefix_cache_entries: None,
-            prefix_cache_mark_mib: 2048,
+            prefix_cache_mark_mib: None,
             prefix_draft: Default::default(),
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
@@ -9199,6 +9216,26 @@ mod tests {
         assert_eq!(planned(&[]), served(default_sequences, 20, 2048));
         // Host-off retention remains budgeted separately from the C active state slots.
         assert_eq!(planned(&["--host-cache-bytes", "0", "--concurrency", "16"]), (cuteafd_core::prefix::mark_slots_for(16, 20, mark, 2048 << 20) * mark, state(16)));
+        // Only a budget that is not set follows the pool. 2048 as a setting is 2048, and 0 is none.
+        let marks_of = |extra: &[&str]| {
+            use clap::Parser;
+            let argv = ["cuteafd", "plan", model.as_str(), "--layout", "--spark-ranks", "4", "--rtx", "1", "--gpu-memory-cap",
+                "96GiB", "--pool-tokens", "0", "--drafter-gib", "2", "--host-cache-bytes", "0", "--concurrency", "16"];
+            let cli = crate::cli::Cli::try_parse_from(argv.into_iter().chain(extra.iter().copied())).unwrap();
+            let crate::cli::Commands::Plan(mut args) = cli.command else { panic!("plan") };
+            args.memory = cli.memory;
+            let (report, setting) = plan_marks(&args, &options(&args).unwrap(), |options| plan(std::path::Path::new(&model), options)).unwrap();
+            let bytes = report.memory_layout.unwrap().devices[0].items.iter().filter(|i| i.group == "marks").map(|i| i.bytes).sum::<u64>();
+            (bytes / mark, setting)
+        };
+        assert_eq!(marks_of(&["--prefix-cache-mark-mib", "2048"]), (14, None));
+        assert_eq!(marks_of(&["--prefix-cache-mark-mib", "0"]), (0, None));
+        assert_eq!(marks_of(&["--prefix-cache-entries", "0"]), (0, None));
+        let (slots, raised) = marks_of(&[]);
+        let raised = raised.expect("the pool pays for more than 14 marks");
+        assert!(slots > 14 && raised.value == (slots * mark).div_ceil(1 << 20), "{slots} {raised:?}");
+        assert!(raised.provenance.starts_with(&format!("auto: {slots} prefix marks instead of 14, for ")), "{raised:?}");
+        assert_eq!(marks_of(&["--prefix-cache-mark-mib", &raised.value.to_string()]), (slots, None));
         // The other knobs serve-glmf gets reach the layout as given.
         let custom = layout(&["--concurrency", "16", "--state-slots", "16", "--mark-lanes", "16",
             "--prefix-cache-entries", "6", "--prefix-cache-mark-mib", "1971", "--replay-records", "shared"]);

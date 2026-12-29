@@ -383,6 +383,12 @@ impl Hy4Inputs {
         self.pool.maximum_tokens().div_ceil(self.page_rows())
     }
 
+    /// The cache of all layers, as one card would hold it.
+    pub fn model_cache(&self, unit_rows: usize) -> Result<CacheLayout, Refusal> {
+        CacheLayout::for_unit(&self.cfg, self.kv_format, self.swa_format, self.sequences as usize,
+            self.cfg.sparse_layers().len(), self.cfg.swa_layers().len(), unit_rows).map_err(refusal)
+    }
+
     /// Exact homogeneous single-GPU `#1519` KV vault component specs (`(group_banks, KvBankPage)`)
     /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1-to-1 across 1x RTX, 2x RTX
     /// ContextSplit (Parity), 2x RTX Heads (Uniform), and 2x RTX Layers (Uniform per-GPU split),
@@ -416,16 +422,7 @@ impl Hy4Inputs {
         }
         let unit_rows = usize::try_from(self.prefill.rows.max(u64::from(self.decode_rows)))
             .map_err(|_| Refusal::Overflow("Hy4-flash Spark KV unit rows"))?;
-        let cache = CacheLayout::for_unit(
-            &self.cfg,
-            self.kv_format,
-            self.swa_format,
-            self.sequences as usize,
-            self.cfg.sparse_layers().len(),
-            self.cfg.swa_layers().len(),
-            unit_rows,
-        )
-        .map_err(refusal)?;
+        let cache = self.model_cache(unit_rows)?;
         if cache.dsa_kv_page_bytes == 0 || cache.dsa_kv_page_bytes % PAGE_ROWS != 0 {
             return Err(invalid(format!(
                 "Hy4-flash DSA KV page bytes ({}) must be a positive multiple of {PAGE_ROWS}",

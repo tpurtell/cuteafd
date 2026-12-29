@@ -5459,6 +5459,12 @@ audio_encoder_hash=""
     family_args+=(--mtp "$nemochonk_mtp_depth")
   fi
   resolve_exl3_decode "$deployment_json"
+  # Without PREFIX_CACHE_MARK_MIB the plan may give prefix marks a part of the pool: serve the budget it priced.
+  planned_mark_mib="$(jq -r '.resolved_settings.prefix_cache_mark_mib.value // empty' <<<"$deployment_json")"
+  if [[ -n "$planned_mark_mib" && -z "$(get PREFIX_CACHE_MARK_MIB)" ]]; then
+    family_args+=(--prefix-cache-mark-mib "$planned_mark_mib")
+    echo "PREFIX_CACHE_MARK_MIB=auto -> $planned_mark_mib ($(jq -r '.resolved_settings.prefix_cache_mark_mib.provenance' <<<"$deployment_json"))" >&2
+  fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then
     [[ "$(jq -er '.resolved_settings.mla_kv_cache.value' <<<"$deployment_json")" == "$ernie_kv" ]] ||

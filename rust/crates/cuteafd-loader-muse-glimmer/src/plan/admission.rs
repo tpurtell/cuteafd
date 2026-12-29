@@ -1707,6 +1707,7 @@ pub fn solve_with_sms(
         opts.mimo_prefix_mark_bytes,
         host_prefix.is_some(),
     );
+    opts.record_marks(slots, entries, host.mark_bytes, marks, host_prefix.is_some());
     let mut pool_facts =
         placement::PoolFacts::new(context, opts.pool_tokens.filter(|n| *n > 0), PAGE_ROWS);
     pool_facts.encoding_limit = Some(u32::MAX as u64);
