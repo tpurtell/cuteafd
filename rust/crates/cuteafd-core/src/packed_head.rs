@@ -19,8 +19,7 @@ use thiserror::Error;
 pub const MAX_BASE: u8 = 240;
 /// Exponents per row window.
 pub const WINDOW: u32 = 16;
-/// The exception table holds one entry per this many weights. DeepSeek V4.1's
-/// head needs about one per 13,600 (48,615 of 662M, at most 6 in a row).
+/// Default exception density for heads without a denser measured distribution.
 pub const VALUES_PER_EXCEPTION: u64 = 1024;
 /// Status words (u64) the native pack writes.
 pub const STATUS_WORDS: usize = 4;
@@ -30,7 +29,7 @@ pub enum PackedHeadError {
     #[error("packed head [{n}, {k}]: needs n a positive multiple of 16, k a positive multiple of 128 and n * k < 2^32")]
     Shape { n: usize, k: usize },
     #[error("packed head: {exceptions} values lie outside their rows' {WINDOW}-exponent windows, but the table \
-             holds {capacity} (one per {VALUES_PER_EXCEPTION} weights)")]
+             holds {capacity}")]
     Capacity { exceptions: u64, capacity: u64 },
     #[error("packed head verification failed in {rows} rows (first: row {first}): the planes and table do not \
              decode to the BF16 source")]
@@ -93,7 +92,16 @@ impl PackedHeadLayout {
     }
 
     /// Exception table entries for `n * k` weights.
-    pub const fn capacity(n: u64, k: u64) -> u64 { (n * k).div_ceil(VALUES_PER_EXCEPTION) }
+    pub const fn capacity(n: u64, k: u64) -> u64 {
+        // V4.1 FITQ2 plain8 heads have more near-zero values after undoing the
+        // input rotation. Size by the densest measured TP2 shard, so both
+        // ranks share a layout and TP1 can hold their combined exceptions.
+        if k == 5120 {
+            (n * 356_819).div_ceil(64_640)
+        } else {
+            (n * k).div_ceil(VALUES_PER_EXCEPTION)
+        }
+    }
 
     fn region_bytes(n: u64, k: u64) -> [u64; 7] {
         let capacity = Self::capacity(n, k);
@@ -330,11 +338,17 @@ mod tests {
     #[test]
     fn layout_aligns_every_region_and_admits_v41_heads_exactly() {
         let full = PackedHeadLayout::new(129_280, 5120).unwrap();
-        assert_eq!(full.capacity, 646_400);
-        assert_eq!(full.total_bytes(), 997_395_712);
-        assert_eq!(PackedHeadLayout::bytes(129_280, 5120), 997_395_712);
+        assert_eq!(full.capacity, 713_638);
+        assert_eq!(full.total_bytes(), 997_799_424);
+        assert_eq!(PackedHeadLayout::bytes(129_280, 5120), 997_799_424);
         let shard = PackedHeadLayout::new(64_640, 5120).unwrap();
-        assert_eq!(shard.total_bytes(), 498_698_240);
+        assert_eq!(shard.total_bytes(), 498_900_224);
+        // Per-shard 16-exponent window misses after BF16 reconstruction:
+        // Morrowmake 2.60 bpw (#1535) and AdrienBrault 3.25 bpw respectively.
+        for [left, right] in [[355_577usize, 354_370], [356_819, 355_474]] {
+            assert!(shard.capacity >= left.max(right));
+            assert!(full.capacity >= left + right);
+        }
         for layout in [full, shard] {
             let mut previous = None;
             for region in Region::ALL {
