@@ -1,4 +1,4 @@
-"""Bound only kache v3 packs and manifests. Expiry is a recoverable miss."""
+"""Bound kache v3 packs, manifests and abandoned staging files. Expiry is a recoverable miss."""
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -18,7 +18,8 @@ def plan(cap_bytes, mount=MOUNT, *, created=None):
         raise ValueError('expected a positive integer cap')
     if not os.path.ismount(mount):
         raise ValueError(f'SparkNest not mounted at {mount}')
-    root = mount / 'build-cache/kache/artifacts/aarch64/v3'
+    cache = mount / 'build-cache/kache'
+    root = cache / 'artifacts/aarch64/v3'
     device = mount.stat().st_dev
 
     def directory(path):
@@ -33,7 +34,13 @@ def plan(cap_bytes, mount=MOUNT, *, created=None):
     current = mount
     for part in root.relative_to(mount).parts:
         current /= part
-        directory(current)
+        try:
+            directory(current)
+        except FileNotFoundError:
+            # A killed first publisher may leave only the staging directory.
+            if current == cache or cache not in current.parents:
+                raise
+            break
 
     # Group orphaned objects too. Use the newest timestamp in each pair to
     # protect a recent publication even when its counterpart is much older.
@@ -62,6 +69,28 @@ def plan(cap_bytes, mount=MOUNT, *, created=None):
     total = remaining = sum(entry['bytes'] for entry in entries.values())
     cutoff = created - 86400
     candidates = []
+    # tempfile::NamedTempFile uses .tmp + six alphanumerics. Never follow
+    # links or sweep arbitrary dotfiles. Keep recent stages out of the plan
+    # entirely, so ordinary in-flight renames do not invalidate a review.
+    staging = cache / '.kache-tmp'
+    try:
+        directory(staging)
+    except FileNotFoundError:
+        pass
+    else:
+        for obj in sorted(staging.iterdir()):
+            if not re.fullmatch(r'\.tmp[A-Za-z0-9]{6}', obj.name):
+                raise ValueError(f'unrecognized staging file: {obj}')
+            try:
+                info = obj.lstat()
+            except FileNotFoundError:
+                continue
+            if info.st_dev != device or not stat.S_ISREG(info.st_mode):
+                raise ValueError(f'indirect staging file: {obj}')
+            if info.st_mtime < cutoff:
+                candidates.append(dict(staging=True, mtime=info.st_mtime, bytes=info.st_size,
+                                       objects=[str(obj.relative_to(cache))], versions=[_version(info)]))
+
     for identity in sorted(entries, key=lambda key: (entries[key]['mtime'], key)):
         entry = entries[identity]
         if remaining <= cap_bytes or entry['mtime'] >= cutoff:
@@ -117,7 +146,7 @@ def _apply(review, audit, agent, mount):
             with ExitStack() as pair:
                 objects = []
                 for name, version in zip(entry['objects'], entry['versions'], strict=True):
-                    path = root / name
+                    path = (root.parents[2] if entry.get("staging") else root) / name
                     fd, parents = agent._open_rel_dir_fd(base, path.parent.parts, collect_inodes=True)
                     pair.callback(os.close, fd)
                     if any(dev != device for dev, _ in parents) or version[0] != device:

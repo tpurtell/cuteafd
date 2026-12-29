@@ -195,6 +195,10 @@ export PYO3_PYTHON=python3
 export PYTHONPATH="$source_dir/third_party/sparkinfer:$source_dir/python/reference/cuteafd_reference:$source_dir/python/reference${PYTHONPATH:+:$PYTHONPATH}"
 source "$(dirname "${BASH_SOURCE[0]}")/compiler-cache.sh"
 cuteafd_compiler_cache_setup "$build_dir"
+# Finish uploads while the supervising subreaper still sees a live phase.
+if [[ -n "${CUTEAFD_KACHE_IMMUTABLE_SHA256:-}" && "${CUTEAFD_KACHE_MODE:-}" == enabled ]]; then
+  trap cuteafd_kache_drain EXIT
+fi
 # kache restores hardlinks; plain and cached Cargo must not share outputs.
 export CARGO_TARGET_DIR="$build_dir/cargo-target$( [[ "${CUTEAFD_KACHE_MODE:-disabled}" != enabled ]] || printf -- '-kache' )"
 # Host CPU targets (scripts/build/host-isa.sh): a WIP slot builds only the ISA

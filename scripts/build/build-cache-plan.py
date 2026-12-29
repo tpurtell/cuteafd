@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +19,45 @@ spec.loader.exec_module(filesystem)
 spec = importlib.util.spec_from_file_location("kache_max_size", Path(__file__).with_name("kache-max-size.py"))
 kache_max_size = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kache_max_size)
+
+
+# kache d4a92dcb2033a39bce39d95d5935ad836d3beef2, aarch64-unknown-linux-gnu,
+# --release --locked with rustc 1.98.1. Stock 1.0.0 has the same version.
+IMMUTABLE_SHA = "d8103e9e85643d81b64cd70243e7426c13bf571e0ec7061410f94ac5e4046477"
+NEST = Path("/mnt/sparknest/build-cache/kache")
+ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
+
+
+def spark_kache_binary(root: Path, requested: str) -> Path | None:
+    host = platform.node().split(".")[0]
+    remote = os.environ.get("CUTEAFD_KACHE_REMOTE", str(NEST) if host in ROCE else "")
+    if not remote:
+        return None
+    binary = root / "tools/aarch64" / IMMUTABLE_SHA / "kache" if requested == "1" else Path(requested)
+    try:
+        if remote != str(NEST):
+            raise ValueError(f"expected {NEST}")
+        if (not binary.is_absolute() or binary.is_symlink() or "," in str(binary)
+                or not binary.is_file() or not os.access(binary, os.X_OK)):
+            raise ValueError(f"missing immutable kache at {binary}")
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != IMMUTABLE_SHA:
+            raise ValueError(f"unverified kache at {binary}")
+    except (OSError, ValueError) as error:
+        print(f"warning: Spark kache L2 unavailable ({error}), keeping L1", file=sys.stderr)
+        return None
+    return binary
+
+
+def spark_kache_ready() -> bool:
+    # Never create a directory on the backing disk when FUSE is missing.
+    try:
+        subprocess.run(["timeout", "-k", "1", "3", "bash", "-ec",
+                        '[[ -d "$1" && -w "$1" && $(realpath "$1") == "$1" && '
+                        '$(findmnt -no FSTYPE -T "$1") == fuse.sparknest ]]', "bash", str(NEST)], check=True)
+    except (OSError, subprocess.SubprocessError):
+        print("warning: SparkNest kache mount unavailable, keeping L1", file=sys.stderr)
+        return False
+    return True
 
 
 def nvme_cache(path: Path) -> None:
@@ -43,6 +83,7 @@ def main() -> int:
     parser.add_argument("--container-home", required=True)
     parser.add_argument("--toolchain", required=True)
     parser.add_argument("--mode", choices=("prepare", "dry"), default="prepare")
+    parser.add_argument("--spark-wip", action="store_true")
     parser.add_argument("--arch", default=platform.machine())
     args = parser.parse_args()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(args.arch, args.arch)
@@ -138,9 +179,20 @@ def main() -> int:
     argv.extend(["-e", "CUTEAFD_KACHE=", "-e", "CUTEAFD_SCCACHE_CUDA=0", "-e", "CUTEAFD_KACHE_REMOTE="])
     if enabled and os.environ.get("CUTEAFD_KACHE", "1"):
         requested = os.environ.get("CUTEAFD_KACHE", "1")
+        binary = spark_kache_binary(root, requested) if args.spark_wip and arch == "aarch64" else None
         wrapper = "/opt/cuteafd-kache"
         available = True
-        if requested != "1":
+        if binary and not spark_kache_ready():
+            # Preserve the desired identity for reuse without exposing an
+            # unverified mount or switching a newly created container to L2.
+            argv.extend(["--label", f"io.cuteafd.kache-l2-deferred={IMMUTABLE_SHA}"])
+            binary = None
+        if binary:
+            argv.extend(["--mount", f"type=bind,src={binary},dst={wrapper},readonly",
+                         "--mount", f"type=bind,src={NEST},dst=/opt/cuteafd-kache-remote",
+                         "-e", "CUTEAFD_KACHE_REMOTE=/opt/cuteafd-kache-remote",
+                         "-e", f"CUTEAFD_KACHE_IMMUTABLE_SHA256={IMMUTABLE_SHA}"])
+        elif requested != "1":
             executable = shutil.which(requested)
             available = executable is not None
             if available:
