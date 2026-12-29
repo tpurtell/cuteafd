@@ -68,7 +68,27 @@ pub fn read_expert_catalog_with_families(
         }
     }
     if config.get("model_type").and_then(serde_json::Value::as_str) == Some("bailing_moe_v3_vl") {
-        anyhow::bail!("Ling-3.2-flash is no longer supported; serve inclusionAI/Ling-3.3-flash");
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{
+            ling_model, LingModel, LING33_DRAFTER,
+        };
+        match ling_model(config) {
+            Some(LingModel::Flash33) => {
+                if checkpoint.is_some_and(|cp| cp.view.as_ref().is_some_and(|v| v.fitq2().is_some()))
+                    || cuteafd_loader_io::formats::fitq2::detected(config)
+                {
+                    anyhow::bail!(
+                        "Ling-3.3-flash FITQ 2.0 checkpoints use their own FITQ catalog rather than the generic Spark expert catalog"
+                    );
+                }
+                anyhow::bail!(
+                    "Ling-3.3-flash has no generic Spark expert catalog reader in this family set"
+                );
+            }
+            Some(LingModel::Drafter33) => anyhow::bail!("{LING33_DRAFTER}"),
+            None => {
+                anyhow::bail!("Ling-3.2-flash is no longer supported; serve inclusionAI/Ling-3.3-flash");
+            }
+        }
     }
     if config.get("text_config").is_some() {
         return match checkpoint.filter(|_| is_v41_exl3(config)) {
@@ -261,4 +281,116 @@ fn checkpoint_spark_recipe_impl_with_family(
         selected = Some((contract.package, recipe));
     }
     selected.map(|(_, recipe)| recipe).context("Spark admission: missing routed expert storage recipe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::family::{ConfigError, Family, FamilyModel, Hint, RuntimeStatus};
+    use crate::plan::spec::{ModelSpec, TensorRole};
+    use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel, LING33_DRAFTER};
+    use serde_json::{json, Value};
+
+    struct Ling33FitqPassThrough;
+
+    impl Family for Ling33FitqPassThrough {
+        fn id(&self) -> &'static str {
+            "ling33"
+        }
+        fn runtime(&self) -> RuntimeStatus {
+            RuntimeStatus::Planned
+        }
+        fn detect(&self, _: &Checkpoint) -> bool {
+            false
+        }
+        fn open(&self, _: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
+            Err(ConfigError("stub".into()))
+        }
+        fn classify(&self, _: &ModelSpec, _: &str) -> Option<TensorRole> {
+            None
+        }
+        fn component_hint(&self, _: Component) -> Option<Hint> {
+            None
+        }
+        fn matches_expert_catalog_config(&self, config: &Value) -> bool {
+            ling_model(config) == Some(LingModel::Flash33)
+        }
+        fn read_expert_catalog(
+            &self,
+            _: &Path,
+            _: &Value,
+            _: Option<&Checkpoint>,
+        ) -> Option<Result<OfficialV41Catalog>> {
+            None
+        }
+    }
+
+    static LING33_STUB: Ling33FitqPassThrough = Ling33FitqPassThrough;
+
+    #[test]
+    fn bailing_moe_v3_vl_catalog_distinguishes_ling33_from_retired_ling32_and_guards_v41_fallback() {
+        let missing = Path::new("/nonexistent/ling-catalog-test");
+        let ling32 = json!({
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": {"model_type": "bailing_hybrid"}
+        });
+        let ling33_fitq = json!({
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": {"model_type": "bailing_hybrid", "index_compress_ratio": 4},
+            "quantization_config": {"quant_method": "fitq"}
+        });
+        let ling33_plain = json!({
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": {"model_type": "bailing_hybrid", "index_compress_ratio": 4}
+        });
+        let ling33_drafter = json!({
+            "model_type": "bailing_moe_v3_vl",
+            "dspark_config": {},
+            "text_config": {"model_type": "bailing_hybrid", "index_compress_ratio": 4}
+        });
+        let v41 = json!({
+            "model_type": "deepseek_v41",
+            "text_config": {}
+        });
+
+        let err32 = read_expert_catalog_with_families(missing, &ling32, None, &[&LING33_STUB])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err32.contains("Ling-3.2-flash is no longer supported"),
+            "unexpected Ling-3.2 error: {err32}"
+        );
+
+        let err33_fitq = read_expert_catalog_with_families(missing, &ling33_fitq, None, &[&LING33_STUB])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err33_fitq.contains("Ling-3.3-flash FITQ 2.0") && !err33_fitq.contains("Ling-3.2-flash"),
+            "Ling-3.3 FITQ mislabeled: {err33_fitq}"
+        );
+
+        let err33_plain = read_expert_catalog_with_families(missing, &ling33_plain, None, &[&LING33_STUB])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err33_plain.contains("Ling-3.3-flash")
+                && err33_plain.contains("generic Spark expert catalog")
+                && !err33_plain.contains("Ling-3.2-flash"),
+            "Ling-3.3 generic request mislabeled: {err33_plain}"
+        );
+
+        let err_drafter = read_expert_catalog_with_families(missing, &ling33_drafter, None, &[])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err_drafter, LING33_DRAFTER);
+
+        // Non-bailing `text_config` still reaches the DeepSeek V4.1 fallback path (fails on missing snapshot, not a Ling message).
+        let err_v41 = format!("{:#}", read_expert_catalog_with_families(missing, &v41, None, &[]).unwrap_err());
+        assert!(
+            !err_v41.contains("Ling-3.2-flash")
+                && !err_v41.contains("Ling-3.3-flash")
+                && !err_v41.contains("does not know model_type"),
+            "V4.1 fallback guard broken: {err_v41}"
+        );
+    }
 }

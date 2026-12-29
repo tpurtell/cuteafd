@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Run from the checkout under a durable gpu0 or gpu1 lease. The build directory
-# contains the full native runtime with Ling d72 and paired vision, DSL runtime, clip_oracle test
-# executable, diagnostic CPU clip.rgb and clip.json, build commit (HEAD) and
-# SHA256SUMS, prepared without GPU locks.
+# contains the full native runtime with Ling d72 and paired vision, DSL runtime,
+# clip_oracle test executable (`cargo test --manifest-path rust/Cargo.toml --locked
+# -p cuteafd-family-ling33 --test clip_oracle --no-run`), diagnostic CPU clip.rgb
+# and clip.json, build commit (HEAD) and SHA256SUMS, prepared without GPU locks.
 set -euo pipefail
-[[ $# == 3 || $# == 4 ]] || { echo "usage: $0 GPU_INDEX BUILD_DIR NEW_WORK_OUTPUT [3.2|3.3]" >&2; exit 2; }
-version=${4:-3.2}
+[[ $# == 3 || $# == 4 ]] || { echo "usage: $0 GPU_INDEX BUILD_DIR NEW_WORK_OUTPUT [3.3]" >&2; exit 2; }
+version=${4:-3.3}
 case "$version" in
-  3.2) revision=e3042e5f03c61d012b1574a0956bb03b16f464fc ;;
   3.3) revision=dc830a57e4d00d675978946b7a48f33115a6af6c ;;
+  3.2) echo "Ling-3.2-flash is no longer supported; qualify Ling-3.3-flash (3.3)" >&2; exit 2 ;;
   *) echo "Unsupported Ling version $version" >&2; exit 2 ;;
 esac
 gpu=$1

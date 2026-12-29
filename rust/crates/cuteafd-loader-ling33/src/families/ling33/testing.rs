@@ -2086,6 +2086,16 @@ mod tests {
 
         // Verify 0-Spark gather + admit_by_route run cleanly (no Sparks required, per T7 §1.5!).
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let fitq_catalog_err = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+            &view,
+            &FAMILIES,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fitq_catalog_err.contains("Ling-3.3-flash FITQ 2.0") && !fitq_catalog_err.contains("Ling-3.2-flash"),
+            "unexpected FITQ generic catalog error: {fitq_catalog_err}"
+        );
         let catalog = Arc::new(Catalog::open(&view).unwrap());
         let launch = Launch::open(
             &view,
