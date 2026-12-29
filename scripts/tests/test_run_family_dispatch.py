@@ -2116,6 +2116,10 @@ if os.environ.get("STUB_PLAN_EXL3_DECODE"):
     # A plan of a checkpoint with INT8 decode reports what EXL3_DECODE resolved to.
     decoded, why = os.environ["STUB_PLAN_EXL3_DECODE"].split("|")
     deployment["resolved_settings"]["exl3_decode"] = {"value": decoded, "provenance": why}
+if os.environ.get("STUB_PLAN_MARK_MIB") and value("--prefix-cache-mark-mib") is None:
+    # Without a set budget a plan may give prefix marks a part of the pool.
+    budget, why = os.environ["STUB_PLAN_MARK_MIB"].split("|")
+    deployment["resolved_settings"]["prefix_cache_mark_mib"] = {"value": int(budget), "provenance": why}
 if family == "glm5_flash":
     deployment["replay_records"] = report["replay_records"] = deployment["resolved_settings"]["replay_records"]["value"]
 deployment.update(json.loads(os.environ["STUB_DEPLOYMENT_OVERRIDES"]))
@@ -3242,6 +3246,21 @@ def test_the_server_gets_the_whole_answer_to_a_partly_automatic_request(tmp_path
     result, plans, served = _qwen4_fitq2_launch(tmp_path, f"EXL3_DECODE={asked}\n", f"{planned}|auto: int8")
     assert all(plan[plan.index("--exl3-decode") + 1] == asked for plan in plans), plans
     assert served == [f"CUTEAFD_EXL3_DECODE={planned}"], "the container command has the plan's answer once"
+
+
+@pytest.mark.parametrize("configured,planned,served", [("", "4629|auto: 82 prefix marks instead of 36", ["4629"]), ("", "", []),
+    ("PREFIX_CACHE_MARK_MIB=2048\n", "4629|auto", ["2048"]), ("PREFIX_CACHE_MARK_MIB=0\n", "4629|auto", ["0"])])
+def test_the_server_gets_the_mark_budget_its_plan_priced(tmp_path, configured, planned, served):
+    config = _qwen4_moe_config()
+    result = _family_launch_result(tmp_path, config, "test/qwen4-moe", QWEN_MOE_1RTX_LOCAL + "VISION=off\nSPECULATOR=off\n" + configured,
+                                   physical_gpus=(0,), root_launcher=True, extra_env={"STUB_PLAN_MARK_MIB": planned})
+    assert result.returncode == 0, result.stderr
+    words = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line).replace("\\", "").split()
+    assert [words[i + 1] for i, word in enumerate(words) if word == "--prefix-cache-mark-mib"] == served
+    line = "PREFIX_CACHE_MARK_MIB=auto -> 4629 (auto: 82 prefix marks instead of 36)"
+    assert (line in result.stderr) == bool(planned and not configured), result.stderr
+    asked = [plan[plan.index("--prefix-cache-mark-mib") + 1] for plan in _deployment_plans(result) if "--prefix-cache-mark-mib" in plan]
+    assert set(asked) == ({configured.split("=")[1].strip()} if configured else set())
 
 
 @pytest.mark.parametrize("value", ["exact", "int8", "core:int8", "core:exact,rtx:int8"])
