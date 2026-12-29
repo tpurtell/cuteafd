@@ -1,4 +1,4 @@
-//! Private build integration of the prewarmed fused selector with real index waves.
+//! Fused MXFP4 scoring and Top-512 selection for V4.1 prefill.
 use super::*;
 #[cfg(test)]
 use cuteafd_ffi::v41_selection::Module;
@@ -170,7 +170,7 @@ impl IndexSelectionWave<'_> {
             unsafe { binding.launch(&descriptor, stream)? };
             static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
             FIRST[descriptor.mode as usize].call_once(|| {
-                tracing::info!(mode = ?descriptor.mode, "private Top-512 enqueue");
+                tracing::info!(mode = ?descriptor.mode, "V4.1 fused Top-512 enqueue");
             });
         }
         ensure!(end == rows, "incomplete fused score group coverage");
@@ -184,7 +184,7 @@ fn grouped_windows_reuse_admitted_planes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUTEAFD_NATIVE_LIB built with CUTEAFD_V41_PREFILL_TOP512, no GPU"]
+#[ignore = "requires a V4.1 coordinator CUTEAFD_NATIVE_LIB, no GPU"]
 fn grouped_windows_pass_native_abi() -> Result<()> {
     // SAFETY: the test supplies the trusted, ABI-matched coordinator artifact.
     let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };

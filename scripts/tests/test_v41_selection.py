@@ -1,4 +1,4 @@
-"""CPU-only ABI and publication tests for the private V4.1 prefill selector."""
+"""CPU-only ABI and publication tests for the fused V4.1 prefill selector."""
 import hashlib
 import json
 from pathlib import Path

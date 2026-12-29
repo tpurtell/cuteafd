@@ -2096,7 +2096,6 @@ pub(super) fn preload(
     catalog: &cuteafd_loader_placement::OfficialV41Catalog,
 ) -> Result<()> {
     use super::*;
-    #[cfg(feature = "private-top512")]
     lib.v41_selector()?.preload()?;
     // FITQ owners bind their dense and routed packages in the same measured window.
     if catalog.fitq2().is_some() { return Ok(()); }

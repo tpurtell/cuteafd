@@ -1,4 +1,4 @@
-//! Private prefill selection in the coordinator native library.
+//! Fused prefill selection in the coordinator native library.
 use crate::{cuda_status_to_result, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
@@ -56,7 +56,7 @@ impl crate::NativeLibrary {
             .get_or_init(|| {
                 Module::resolve(&self.lib).map_err(|e| {
                     format!(
-                        "{} lacks the V4.1 prefill selector (CUTEAFD_V41_PREFILL_TOP512): {e}",
+                        "{} lacks the V4.1 prefill selector (requires V4.1 coordinator AOT): {e}",
                         self.loaded_path.display()
                     )
                 })

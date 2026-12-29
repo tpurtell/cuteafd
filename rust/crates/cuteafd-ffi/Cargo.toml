@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-private-top512 = []
 test-support = []
 
 [dependencies]

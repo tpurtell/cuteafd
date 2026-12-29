@@ -1,7 +1,7 @@
 # The verified coordinator pin must supply the complete selector. Fail at
 # configure time before scheduling any exports for an unsupported revision.
 if(NOT EXISTS "${CUTEAFD_SPARKINFER_SOURCE_DIR}/b12x/attention/dsa_indexer/_v41_top512.py")
-  message(FATAL_ERROR "CUTEAFD_V41_PREFILL_TOP512 requires a verified SparkInfer pin with _v41_top512")
+  message(FATAL_ERROR "V4.1 prefill selection requires a verified SparkInfer pin with _v41_top512")
 endif()
 set(selection_dir "${CMAKE_CURRENT_BINARY_DIR}/v41_selection")
 set(selection_exporter "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_v41_selection_aot.py")

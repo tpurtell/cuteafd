@@ -1,4 +1,4 @@
-"""Export the four private V4.1 SM120 prefill selection variants."""
+"""Export the four fused V4.1 SM120 prefill selection variants."""
 
 import argparse
 import fcntl

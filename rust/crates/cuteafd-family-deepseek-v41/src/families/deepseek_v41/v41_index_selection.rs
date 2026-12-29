@@ -11,7 +11,6 @@ use cuteafd_ffi::{
 };
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 
-#[cfg(feature = "private-top512")]
 mod fused;
 
 #[cfg(test)]
@@ -189,7 +188,6 @@ impl IndexSelectionOutput<'_> {
 /// diagnostic AsyncAudit (including its pinned per-layer snapshots).
 pub struct IndexSelectionStorage<'a> {
     // Drop the binding after the storage drain but before its borrowed stream.
-    #[cfg(feature = "private-top512")]
     fused: Option<Rc<cuteafd_ffi::v41_selection::Binding<'a>>>,
     guard: Rc<ScratchGuard<'a>>,
     retained_blocks: bool,
@@ -284,7 +282,6 @@ impl<'a> IndexSelectionWave<'a> {
         let sizes = Self::sizes(unit)?;
         let stream = Rc::new(LoadStream { library, raw: library.cuda_stream_create()? });
         Ok(Rc::new(IndexSelectionStorage {
-            #[cfg(feature = "private-top512")]
             // SAFETY: every storage retains this writer until after binding drop.
             // The library owns the module and stays ready through graph teardown.
             fused: match step {
@@ -344,7 +341,6 @@ impl<'a> IndexSelectionWave<'a> {
             else { Ok(allocation.clone()) }
         }).collect::<Result<_>>()?;
         Ok(Rc::new(IndexSelectionStorage {
-            #[cfg(feature = "private-top512")]
             fused: source.fused.clone(),
             guard: source.guard.clone(), retained_blocks: false, step: source.step,
             stream: source.stream.clone(), buffers, rows: source.rows, unit: source.unit,
@@ -758,15 +754,11 @@ impl<'a> IndexSelectionWave<'a> {
                 self.acquire_scratch()?;
             }
         }
-        #[cfg(feature = "private-top512")]
         let binding = self.storage.fused.as_ref().filter(|_| {
             fused::eligible(width, tiles, use_candidates, self.audit || self.async_audit.is_some(),
                 forced_eager, groups.len())
         }).cloned();
-        #[cfg(feature = "private-top512")]
         let fused = binding.is_some();
-        #[cfg(not(feature = "private-top512"))]
-        let fused = false;
         if !fused && defer {
             // SAFETY: this layer owns its staging region until the stream drains.
             unsafe {
@@ -782,7 +774,6 @@ impl<'a> IndexSelectionWave<'a> {
             self.storage.stream.library.copy_h2d(lengths, &staged[rows * 48..rows * 56])?;
         }
         let enqueue = |wave: &Self| {
-            #[cfg(feature = "private-top512")]
             if let Some(binding) = binding.as_deref() {
                 // Fold the upload into the token graph (base clear + kernel). Fused
                 // scoring reads lengths from metadata, never the separate plane.
