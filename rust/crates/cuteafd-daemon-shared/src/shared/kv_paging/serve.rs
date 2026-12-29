@@ -2517,17 +2517,8 @@ impl PrefixFamilyPageMapper {
             vec![devs]
         };
 
-        // Exhaustively verify every physical page matches its linear template and boundary pages
-        // keep exact per-segment GPU ownership.
-        let mut boundary_pages = BTreeSet::new();
-        boundary_pages.insert(0usize);
-        if layout.pages > 1 {
-            boundary_pages.insert(1);
-            boundary_pages.insert(layout.pages - 1);
-        }
-        if layout.pages > 2 {
-            boundary_pages.insert(layout.pages - 2);
-        }
+        // Exhaustively verify every physical page matches its linear template and keeps exact
+        // per-segment GPU ownership.
         for page in 0..layout.pages {
             let page_u32 = u32::try_from(page)
                 .map_err(|_| KvPagingError::Overflow("prefix_mapper_page_u32"))?;
@@ -2551,7 +2542,6 @@ impl PrefixFamilyPageMapper {
                     tmpl.len()
                 )));
             }
-            let check_dev = boundary_pages.contains(&page);
             for (seg_idx, (actual, lin)) in got.iter().zip(tmpl.iter()).enumerate() {
                 let expected = lin
                     .range_for(local)
@@ -2561,7 +2551,7 @@ impl PrefixFamilyPageMapper {
                         "page {page_u32} segment {seg_idx} is non-linear (got {actual:?}, expected {expected:?})"
                     )));
                 }
-                if check_dev && page >= templates.len() {
+                if page >= templates.len() {
                     let dev = resolve_device(*actual)?;
                     let expected_dev = template_devices[tmpl_idx][seg_idx];
                     if dev != expected_dev {

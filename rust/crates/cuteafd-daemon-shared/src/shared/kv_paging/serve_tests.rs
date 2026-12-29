@@ -6321,3 +6321,171 @@ fn kv_tier_spark_factory_fail_closed_matrix() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Review #5418 Finding 1 regression: `PrefixFamilyPageMapper::from_family_with_devices` must
+/// validate per-segment GPU ownership on EVERY physical page (including interior pages outside
+/// `{0, 1, N-2, N-1}`) for both Uniform and Parity layouts so an interior segment owned by a
+/// different GPU cannot silently emit store/fetch requests with the wrong `device_id`/token.
+#[test]
+fn prefix_family_page_mapper_rejects_interior_page_gpu_mismatch() -> anyhow::Result<()> {
+    use cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES;
+
+    struct LinearMockFamily {
+        layout: FamilyLayout,
+        even_base: u64,
+        odd_base: u64,
+        seg_bytes: usize,
+    }
+    impl PrefixFamily<()> for LinearMockFamily {
+        type Placement = ServingPlacement;
+        fn layout(&self) -> FamilyLayout { self.layout }
+        fn kv_tier_spec(&self) -> cuteafd_core::prefix::FamilyKvTierSpec {
+            cuteafd_core::prefix::FamilyKvTierSpec::supported_spark_and_host_ddr5(
+                "mock_linear",
+                cuteafd_core::prefix::KvTierPageKind::StandardPagedKv,
+                PAGE_ROWS as u16,
+                self.layout.page_owners == PageOwners::Parity,
+                false,
+            )
+        }
+        fn pages<'p>(&self, p: &'p ServingPlacement) -> &'p [u32] { &p.pages }
+        fn commit_point(&self, p: &ServingPlacement) -> usize { p.len }
+        fn capture(&self, _: MarkSlot, _: &ServingPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+        fn restore(&self, _: Option<MarkSlot>, p: &mut ServingPlacement, len: usize) -> Result<(), BoxError> {
+            p.len = len;
+            Ok(())
+        }
+        fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+        fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+        fn page_device(&self, page: u32) -> Option<u8> {
+            (self.layout.page_owners == PageOwners::Parity).then_some((page & 1) as u8)
+        }
+        fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+            if self.layout.page_owners == PageOwners::Parity {
+                let base = if page & 1 == 0 { self.even_base } else { self.odd_base };
+                let local = (page >> 1) as u64;
+                vec![DeviceRange {
+                    addr: base + local * self.seg_bytes as u64,
+                    bytes: self.seg_bytes,
+                }]
+            } else {
+                vec![DeviceRange {
+                    addr: self.even_base + (page as u64) * self.seg_bytes as u64,
+                    bytes: self.seg_bytes,
+                }]
+            }
+        }
+        fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+    }
+
+    let seg_bytes = 4096usize;
+    let base0 = 0x4000_0000u64;
+    let base1 = 0x5000_0000u64;
+
+    // 1. Uniform 6-page layout (pages 0..6; pages 2 and 3 are strictly interior outside {0,1,4,5}).
+    //    Register [0..2] on GPU 0, interior page [2] on GPU 1, and [3..6] on GPU 0 inside a real
+    //    RemoteArenaCopyEngine so address linearity holds yet interior page 2 crosses GPUs.
+    let uniform_family = LinearMockFamily {
+        layout: FamilyLayout {
+            open_page: OpenPageRows::NoBmsPages,
+            page_rows: PAGE_ROWS,
+            pages: 6,
+            page_bytes: seg_bytes,
+            mark_bytes: 0,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+            rule: ReuseRule::EXACT,
+            mark_store: MarkStore::Arena,
+            page_owners: PageOwners::Uniform,
+        },
+        even_base: base0,
+        odd_base: base1,
+        seg_bytes,
+    };
+    let (engine_bad, _, _) = make_mock_cluster_with_retained(
+        2,
+        REMOTE_ARENA_THP_BYTES,
+        &[
+            (base0, 2 * seg_bytes, 0, false),
+            (base0 + (2 * seg_bytes) as u64, seg_bytes, 1, false),
+            (base0 + (3 * seg_bytes) as u64, 3 * seg_bytes, 0, false),
+        ],
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
+    let err_uniform = PrefixFamilyPageMapper::from_family_with_devices(&uniform_family, |r| {
+        engine_bad
+            .device_id_for_range(r)
+            .map_err(|e| KvPagingError::Rejected(format!("{e:#}")))
+    })
+    .err()
+    .expect("interior page 2 GPU ownership mismatch on Uniform layout must fail closed");
+    assert!(
+        matches!(&err_uniform, KvPagingError::InvalidConfig(msg)
+            if msg.contains("page 2") && msg.contains("GPU ownership 1") && msg.contains("template GPU 0")),
+        "unexpected Uniform interior-page error: {err_uniform:?}"
+    );
+
+    // Same 6-page Uniform layout succeeds when all 6 pages reside on GPU 0.
+    let (engine_ok, _, _) = make_mock_cluster_with_retained(
+        2,
+        REMOTE_ARENA_THP_BYTES,
+        &[(base0, 6 * seg_bytes, 0, false)],
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
+    let ok_uniform = PrefixFamilyPageMapper::from_family_with_devices(&uniform_family, |r| {
+        engine_ok
+            .device_id_for_range(r)
+            .map_err(|e| KvPagingError::Rejected(format!("{e:#}")))
+    })?;
+    assert_eq!(ok_uniform.device_ids(), &[0]);
+
+    // 2. Parity 8-page layout (pages 0..8; pages 2..=5 are strictly interior outside {0,1,6,7}).
+    //    Even pages 0, 2, 6 live on GPU 0, odd pages 1, 3, 5, 7 live on GPU 1, while interior even
+    //    page 4 (local=2) lives on GPU 1.
+    let parity_family = LinearMockFamily {
+        layout: FamilyLayout {
+            open_page: OpenPageRows::NoBmsPages,
+            page_rows: PAGE_ROWS,
+            pages: 8,
+            page_bytes: seg_bytes,
+            mark_bytes: 0,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+            rule: ReuseRule::EXACT,
+            mark_store: MarkStore::Arena,
+            page_owners: PageOwners::Parity,
+        },
+        even_base: base0,
+        odd_base: base1,
+        seg_bytes,
+    };
+    let interior_even_addr = base0 + (2 * seg_bytes) as u64;
+    let err_parity = PrefixFamilyPageMapper::from_family_with_devices(&parity_family, |r| {
+        if r.addr == interior_even_addr {
+            Ok(1)
+        } else if r.addr >= base1 {
+            Ok(1)
+        } else {
+            Ok(0)
+        }
+    })
+    .err()
+    .expect("interior even page 4 GPU ownership mismatch on Parity layout must fail closed");
+    assert!(
+        matches!(&err_parity, KvPagingError::InvalidConfig(msg)
+            if msg.contains("page 4") && msg.contains("GPU ownership 1") && msg.contains("template GPU 0")),
+        "unexpected Parity interior-page error: {err_parity:?}"
+    );
+
+    // Same 8-page Parity layout succeeds when all even pages are GPU 0 and all odd pages are GPU 1.
+    let ok_parity = PrefixFamilyPageMapper::from_family_with_devices(&parity_family, |r| {
+        Ok(if r.addr >= base1 { 1 } else { 0 })
+    })?;
+    assert_eq!(ok_parity.device_ids(), &[0, 1]);
+
+    Ok(())
+}

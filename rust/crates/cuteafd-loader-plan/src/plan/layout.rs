@@ -37,10 +37,17 @@ pub fn plan_spark_kv_tier_for_solved(
         ranks > 0,
         "KV_TIER=spark / spark-ddr5 requires at least one Spark rank (got 0)"
     );
+    anyhow::ensure!(
+        ranks <= cuteafd_core::MAX_SPARK_WORLD,
+        "KV_TIER=spark / spark-ddr5 Spark rank count {ranks} exceeds MAX_SPARK_WORLD ({})",
+        cuteafd_core::MAX_SPARK_WORLD
+    );
     let mut leftovers = Vec::with_capacity(ranks);
     for rank in 0..ranks {
+        let spark_rank = u8::try_from(rank)
+            .map_err(|_| anyhow::anyhow!("Spark rank {rank} exceeds u8"))?;
         let location = Location {
-            device: Device::Spark(rank as u8),
+            device: Device::Spark(spark_rank),
             domain: Domain::Managed,
         };
         let budget = solved
@@ -2251,5 +2258,108 @@ mod spark_capacity_tests {
         options.apply_spark_capacities(&mut budgets);
         assert!(budgets.iter().all(|budget| budget.physical_bytes == 82 << 30 && budget.logical_bytes == 82 << 30));
         assert_eq!(options.spark_capacity(7), 82 << 30);
+    }
+
+    #[test]
+    fn plan_spark_kv_tier_rejects_ranks_above_max_spark_world() {
+        use cuteafd_core::remote_arena::KvBankPage;
+        use cuteafd_loader_placement::placement::planner::{
+            Baseline, Budget, Context, Decisions, Device, Domain, Facts, Location, Operation,
+            PhaseOrder, Pin, PrefillShape, Request, ResolvedPlan,
+        };
+
+        let budgets: Vec<Budget> = (0..cuteafd_core::MAX_SPARK_WORLD)
+            .map(|rank| Budget {
+                id: format!("spark{rank}"),
+                locations: vec![Location {
+                    device: Device::Spark(rank as u8),
+                    domain: Domain::Managed,
+                }],
+                physical_bytes: 16 << 30,
+                logical_bytes: 16 << 30,
+                headroom: 0,
+                baseline: Baseline::Forecast {
+                    occupied: 0,
+                    source: "test".into(),
+                    assumed: false,
+                },
+            })
+            .collect();
+        let solved = ResolvedPlan {
+            pool_policy: None,
+            encoder_diagnostics: Vec::new(),
+            request: Request {
+                context: Context::automatic(8192),
+                pool: Pin::Auto,
+                onboard: Pin::Auto,
+                prefill: Pin::Auto,
+                operation: Operation::Serving,
+                resident_weight_limit: None,
+                spark_reply_formats: Default::default(),
+            },
+            decisions: Decisions {
+                attention: Vec::new(),
+                onboard_layers: Vec::new(),
+                expert_homes: Default::default(),
+                embedding: None,
+                draft_home: None,
+                draft_traffic_bytes_per_cycle: 0,
+                head_home: None,
+                intake_home: None,
+                encoder: None,
+                prefill: PrefillShape { rows: 2048, waves: 1 },
+                lanes: 1,
+                spark_reply_formats: None,
+            },
+            pool_tokens: 8192,
+            pool_page_rows: 64,
+            budgets,
+            facts: Facts {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                resident_weights: Vec::new(),
+                allocations: Vec::new(),
+                deferred: Vec::new(),
+                sequential: Vec::new(),
+                reservations: Vec::new(),
+                allowances: Vec::new(),
+                driver_page_tables: Vec::new(),
+                allocation_granularity: Vec::new(),
+            },
+            phases: Vec::new(),
+        };
+        let components = [(
+            4u32,
+            KvBankPage {
+                page_bytes: 64 * 656,
+                records_per_page: 64,
+                record_bytes: 656,
+                format_version: 1,
+                bms: None,
+            },
+        )];
+
+        assert!(
+            plan_spark_kv_tier_for_solved(&solved, 0, 64, &components, Some(4096)).is_err(),
+            "ranks == 0 must fail closed"
+        );
+        for bad_ranks in [cuteafd_core::MAX_SPARK_WORLD + 1, 256, 257] {
+            let err = plan_spark_kv_tier_for_solved(
+                &solved,
+                bad_ranks,
+                64,
+                &components,
+                Some(4096),
+            )
+            .expect_err("ranks > MAX_SPARK_WORLD must fail closed without u8 wraparound");
+            assert!(
+                format!("{err:#}").contains("MAX_SPARK_WORLD"),
+                "unexpected error for ranks={bad_ranks}: {err:#}"
+            );
+        }
+
+        let ok = plan_spark_kv_tier_for_solved(&solved, 2, 64, &components, Some(4096))
+            .expect("valid Spark rank count must plan cleanly");
+        assert!(ok.per_rank_arena_bytes > 0);
+        assert_eq!(ok.spark_plan.per_rank_accounting.other_bytes(), 0);
     }
 }

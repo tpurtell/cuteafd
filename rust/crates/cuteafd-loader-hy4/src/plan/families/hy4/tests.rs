@@ -1509,3 +1509,223 @@ fn hy4_kv_tier_off_spark_and_spark_ddr5_admission_and_zero_other_bytes() -> anyh
     assert!(!zero_ddr5.placement_supported || !zero_ddr5.fits, "spark-ddr5 with HOST_CACHE_BYTES=0 must fail closed");
     Ok(())
 }
+
+/// Review #5418 Finding 3 regression: for 2-GPU `AttentionPlacement::Layers`, `spark_kv_components`
+/// must derive per-GPU bank counts from actual `LayerMode::Whole` ownership (39+39 KV layers and
+/// 11+10 full-indexer layers for 78-layer Hy4), NOT advertise two full 78+21 replicas, and the
+/// resulting Spark admission plan must keep `other_bytes == 0`.
+#[test]
+fn hy4_spark_kv_components_2gpu_layers_matches_per_gpu_split_and_zero_other_bytes(
+) -> anyhow::Result<()> {
+    use crate::families::hy4::admission::{self, Coordinator, FactsRequest};
+    use crate::placement::families::hy4 as hy4_place;
+    use cuteafd_core::memory_layout::{Category, DeviceKind, DeviceLayout};
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+    use cuteafd_loader_placement::placement::planner::{
+        Device, Domain, Location, Operation, PrefillShape,
+    };
+    use cuteafd_loader_placement::placement::{LayerMode, Onboard};
+
+    let (dir, manifest) = synthetic_hy4_snapshot_with_dfly2();
+    let selected = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+        dir.path(),
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+    )?;
+    let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+    let checkpoint = input.checkpoint();
+    let catalog = input.expert_catalog()?;
+    let model = Model::open(checkpoint)?;
+    let cfg = &model.cfg;
+
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    let gather = |gpus: usize, attention: AttentionPlacement| {
+        admission::gather(&FactsRequest {
+            checkpoint,
+            catalog,
+            cfg,
+            model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8,
+            dfly2: false,
+            tp2_dflash: false,
+            manifest_path: Some(&manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+            attention,
+            spark_ranks: 4,
+            spark_bytes: vec![120 << 30; 4],
+            prefill,
+            decode_rows: hy4_place::DECODE_ROWS,
+            context_tokens: 0,
+            pool_tokens: None,
+            target_pool_tokens: Some(16_384),
+            sequences: 16,
+            host: (512 << 30, 400 << 30),
+            host_cache_bytes: Some(0),
+            prefix_entries: 64,
+            prefix_mark_budget: 0,
+            prefix_slots: None,
+            replies,
+            decode_graphs: true,
+            decode_graph_buckets: Default::default(),
+            expert_usage: false,
+            resident_weight_limit: None,
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+        })
+    };
+
+    let cache = CacheLayout::new(MlaKvLayout::Fp8, cfg.layers, cfg.index_cache.full_count())?;
+    let expected_kv_bytes = cache.kv_page_bytes as u64;
+    let expected_idx_bytes = cache.index_page_bytes as u64;
+
+    // 1. 1-GPU Uniform: single (78 KV, 21 idx) pair.
+    let single = gather(1, AttentionPlacement::Heads)?;
+    let single_comps = single.spark_kv_components()?;
+    assert_eq!(
+        single_comps.iter().map(|(b, p)| (*b, p.page_bytes)).collect::<Vec<_>>(),
+        vec![(78, expected_kv_bytes), (21, expected_idx_bytes)]
+    );
+
+    // 2. 2-GPU ContextSplit (Parity): each physical page lives on 1 GPU -> single (78 KV, 21 idx).
+    let ctx = gather(2, AttentionPlacement::Context)?;
+    let ctx_comps = ctx.spark_kv_components()?;
+    assert_eq!(
+        ctx_comps.iter().map(|(b, p)| (*b, p.page_bytes)).collect::<Vec<_>>(),
+        vec![(78, expected_kv_bytes), (21, expected_idx_bytes)]
+    );
+
+    // 3. 2-GPU Heads (Uniform): both GPUs hold full replicated KV + idx -> 2 x (78, 21).
+    let heads = gather(2, AttentionPlacement::Heads)?;
+    let heads_comps = heads.spark_kv_components()?;
+    assert_eq!(
+        heads_comps.iter().map(|(b, p)| (*b, p.page_bytes)).collect::<Vec<_>>(),
+        vec![
+            (78, expected_kv_bytes),
+            (21, expected_idx_bytes),
+            (78, expected_kv_bytes),
+            (21, expected_idx_bytes),
+        ]
+    );
+
+    // 4. 2-GPU Layers (Uniform): each GPU owns ONLY its `LayerMode::Whole` subset
+    //    (GPU 0: layers 0..39 -> 39 KV + 11 full-indexer; GPU 1: layers 39..78 -> 39 KV + 10 full-indexer).
+    let mut layers_inputs = heads.clone();
+    layers_inputs.placement = AttentionPlacement::Layers;
+    layers_inputs.modes = hy4_place::layer_modes(cfg, 2, AttentionPlacement::Layers);
+    layers_inputs.dmabuf_kv = true;
+
+    let expected_gpu0_kv = layers_inputs
+        .modes
+        .iter()
+        .filter(|m| matches!(m, LayerMode::Whole { gpu: 0, .. }))
+        .count() as u32;
+    let expected_gpu1_kv = layers_inputs
+        .modes
+        .iter()
+        .filter(|m| matches!(m, LayerMode::Whole { gpu: 1, .. }))
+        .count() as u32;
+    let expected_gpu0_idx = layers_inputs
+        .modes
+        .iter()
+        .enumerate()
+        .filter(|&(l, m)| matches!(m, LayerMode::Whole { gpu: 0, .. }) && cfg.is_full_indexer(l))
+        .count() as u32;
+    let expected_gpu1_idx = layers_inputs
+        .modes
+        .iter()
+        .enumerate()
+        .filter(|&(l, m)| matches!(m, LayerMode::Whole { gpu: 1, .. }) && cfg.is_full_indexer(l))
+        .count() as u32;
+    assert_eq!((expected_gpu0_kv, expected_gpu1_kv), (39, 39));
+    assert_eq!((expected_gpu0_idx, expected_gpu1_idx), (11, 10));
+
+    let layers_comps = layers_inputs.spark_kv_components()?;
+    assert_eq!(
+        layers_comps.iter().map(|(b, p)| (*b, p.page_bytes)).collect::<Vec<_>>(),
+        vec![
+            (expected_gpu0_kv, expected_kv_bytes),
+            (expected_gpu0_idx, expected_idx_bytes),
+            (expected_gpu1_kv, expected_kv_bytes),
+            (expected_gpu1_idx, expected_idx_bytes),
+        ]
+    );
+
+    // Total per-unit payload bytes under Layers equals 1x model (half of Heads's replicated 2x).
+    let unit_bytes = |comps: &[(u32, cuteafd_core::remote_arena::KvBankPage)]| -> u64 {
+        comps.iter().map(|(b, p)| u64::from(*b) * p.page_bytes).sum()
+    };
+    assert_eq!(unit_bytes(&layers_comps), unit_bytes(&single_comps));
+    assert_eq!(unit_bytes(&heads_comps), 2 * unit_bytes(&layers_comps));
+
+    // Solve the shared contract planner for 2-GPU Layers and run Spark KV-tier admission +
+    // device ledger attachment, asserting exact component bank counts and `other_bytes == 0`.
+    let solve_req = hy4_place::request(
+        layers_inputs.context,
+        None,
+        Onboard::Auto,
+        prefill,
+        Operation::Serving,
+        layers_inputs.resident_weight_limit,
+        replies,
+    );
+    let solved = cuteafd_loader_placement::placement::sampled_baseline::solve_prepared(
+        solve_req,
+        layers_inputs.budgets.clone(),
+        &layers_inputs,
+        &layers_inputs.pool,
+        "Hy4",
+    )?;
+    let spark_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+        &solved,
+        4,
+        PAGE_ROWS as u16,
+        &layers_comps,
+        Some(16_384),
+    )?;
+    assert_eq!(
+        spark_plan.component_layouts.iter().map(|l| l.group_banks()).collect::<Vec<_>>(),
+        vec![expected_gpu0_kv, expected_gpu0_idx, expected_gpu1_kv, expected_gpu1_idx]
+    );
+    assert!(spark_plan.per_rank_arena_bytes > 0);
+    assert!(spark_plan.per_rank_registration_bytes > 0);
+    assert_eq!(spark_plan.spark_plan.per_rank_accounting.other_bytes(), 0);
+
+    let mut spark_devices: Vec<DeviceLayout> = (0..4)
+        .map(|rank| {
+            let location = Location {
+                device: Device::Spark(rank as u8),
+                domain: Domain::Managed,
+            };
+            Ok::<_, anyhow::Error>(DeviceLayout {
+                kind: DeviceKind::Spark,
+                index: rank as u32,
+                capacity_bytes: 120 << 30,
+                worker_budget_bytes: 120 << 30,
+                kv_tokens: 0,
+                items: solved.items(location)?,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut spark_devices, &spark_plan);
+    for d in &spark_devices {
+        let kv_item = d
+            .items
+            .iter()
+            .find(|i| i.group == OWNER_REMOTE_ARENA_KV)
+            .expect("remote-arena/kv item");
+        let reg_item = d
+            .items
+            .iter()
+            .find(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION)
+            .expect("remote-arena/registration item");
+        assert_eq!(kv_item.category, Category::Prefix);
+        assert_eq!(reg_item.category, Category::Transport);
+        assert_eq!(kv_item.bytes, spark_plan.per_rank_arena_bytes);
+        assert_eq!(reg_item.bytes, spark_plan.per_rank_registration_bytes);
+        assert!(d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+    }
+    Ok(())
+}
