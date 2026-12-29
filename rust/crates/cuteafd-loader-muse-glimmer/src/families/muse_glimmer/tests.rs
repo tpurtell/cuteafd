@@ -146,6 +146,7 @@ fn mixed_dense_fitq_codes_preserve_native_extents_and_require_each_program() -> 
         }
     })?;
     let ck = Checkpoint::open(dir.path())?;
+    deployment(dir.path(), true, true)?;
     let fq6_only = glimmer_manifest(true, true, 1, true);
     for (rank, ranks) in [(0, 1), (0, 2), (1, 2)] {
         let layout = ck.weights(rank, ranks)?;
@@ -176,7 +177,7 @@ fn dense_fitq2_k6() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fixture(dir.path())?;
     let ck = Checkpoint::open(dir.path())?;
-    deployment(dir.path(), true)?;
+    deployment(dir.path(), true, false)?;
     for ranks in [1, 2] {
         let weights = ck.weights(ranks - 1, ranks)?;
         assert_eq!(weights.dense.len(), 52 * 8);
@@ -189,7 +190,7 @@ fn dense_fitq2_k6() -> Result<()> {
 #[test]
 #[ignore = "requires cached meta-models/Muse-Glimmer-1.5-30B snapshot"]
 fn native_bf16() -> Result<()> {
-    deployment(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?), false)?;
+    deployment(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?), false, false)?;
     let ck = Checkpoint::open(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?))?;
     let one = ck.weights(0, 1)?;
     let a = ck.weights(0, 2)?;
@@ -206,7 +207,7 @@ fn native_bf16() -> Result<()> {
     Ok(())
 }
 
-fn deployment(path: &Path, fitq: bool) -> Result<()> {
+fn deployment(path: &Path, fitq: bool, expect_dense_warning: bool) -> Result<()> {
     use cuteafd_loader_plan::plan::{
         deployment::{DeploymentOptions, DeploymentSpec},
         testing::{env::SimCluster, BudgetedPlanInput},
@@ -236,6 +237,15 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
         assert!(report.host_budget_bytes > 0);
         assert!(report.encoder.as_ref().unwrap().vision_on());
         assert_eq!(report.fitq2.is_some(), fitq);
+        let mut warnings = report.unqualified_work_warnings.iter().filter(|w| w.area == "fitq_dense");
+        if expect_dense_warning {
+            let warning = warnings.next().expect("unqualified Glimmer dense codes");
+            assert_eq!(warning.family, "muse_glimmer");
+            assert!(warning.cell.starts_with(&format!("tp={ranks},codes=")));
+            assert!(warning.cell.contains("fitq_fq0p75"));
+            assert!(warning.cell.contains("fitq_plain8"));
+        }
+        assert!(warnings.next().is_none());
         if let Some(inventory) = report.fitq2 {
             assert_eq!(inventory.routed_bytes, 0);
             assert_eq!(inventory.resident_accounting.unwrap().other_bytes, 0);
