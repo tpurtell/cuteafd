@@ -163,10 +163,13 @@ def tensor_gain(pair, bound):
 def a4(x, fixed=False, gain=None):
     f = x.float().unflatten(-1, (-1, 16))
     peak = f.abs().amax(-1, keepdim=True)
-    d = 1 / 32 if fixed else (peak.amax(-2, keepdim=True) / 2688).clamp_min(2.**-126)
+    # Device divisors preserve FP32 division. A scalar reciprocal rounded
+    # before multiplication can flip an E4M3 or E2M1 midpoint.
+    d = 1 / 32 if fixed else (peak.amax(-2, keepdim=True) / peak.new_full((1,), 2688.)).clamp_min(2.**-126)
     if gain is not None:
         d = 1 / gain
-    s = ((peak / d) / 6).clamp(0 if gain is None else 1 / 64, 448).to(F8).float()
+    scale = (peak / d) / peak.new_full((1,), 6.)
+    s = scale.clamp(0 if gain is None else 1 / 64, 448).to(F8).float()
     z = torch.where(s > 0, (f / d) / s, 0.)
     table = z.new_tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
     midpoint = (table[1:] + table[:-1]) * .5
