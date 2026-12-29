@@ -299,6 +299,7 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_sparse_checkpoint, patterned_bytes,
     };
+    use cuteafd_loader_io::formats::fitq2::{FITQ2_PLAIN8_MARKER, FITQ2_PLAIN8_TILE_BYTES};
     use cuteafd_loader_placement::{
         formats::fitq2::ExpertTileOrder,
         plan::checkpoint::{CheckpointView, CoreView},
@@ -568,25 +569,19 @@ mod tests {
                 shard: 0,
             });
         }
-        generate_sparse_checkpoint(
-            dir.path(),
-            2,
-            cfg.layers,
-            None,
-            &[
-                ("signs.2048", 2048, layer, 1),
-                ("signs.512", 512, layer, 1),
-                ("signs.4096", 4096, layer, 0),
-            ],
-            &linears,
-            &exact,
-        );
-        fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_vec(&qwen4_moe_fitq2_config())?,
-        )?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let plan = MtpNative::plan(&view, MtpNativeFormat::Fitq, order, device.id)?;
+        let fitq_plan = |linears: &[FixtureLinearSpec], exact: &[_]| -> Result<_> {
+            generate_sparse_checkpoint(
+                dir.path(), 2, cfg.layers, None,
+                &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
+                  ("signs.4096", 4096, layer, 0)],
+                linears, exact,
+            );
+            fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let plan = MtpNative::plan(&view, MtpNativeFormat::Fitq, order, device.id)?;
+            Ok((view, plan))
+        };
+        let (view, plan) = fitq_plan(&linears, &exact)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &plan)?;
         assert_eq!(plan.dense().len(), 10);
         assert_eq!(plan.programs, SlotPrograms { class: SlotClass::M, c6_decode: false });
@@ -656,21 +651,36 @@ mod tests {
         let MtpFeedback::Split([SplitWeights::Trellis(hidden), SplitWeights::Trellis(embed)]) = &draft.weights.feedback else {
             panic!()
         };
-        assert_eq!((hidden.bits, embed.bits), (8, 4));
+        assert_eq!((hidden.bits, embed.bits), (FITQ2_PLAIN8_MARKER as usize, 4));
         let SplitWeights::Trellis(q) = draft.weights.layer.split("q")? else { panic!() };
         assert_eq!(q.bits, cuteafd_loader_io::formats::exl3_storage::FITQ_FQ0P75);
         let mut tiles = vec![0; fc.tiles_bytes];
         cuteafd_loader_io::formats::fitq2::stage_dense_plain8_shard_into(
             &raw, fc.global_shape, fc.side, fc.rank, fc.ranks, &mut tiles,
         )?;
-        assert_ne!(tiles, raw);
         let payload = read(&hidden.payload)?;
+        // Check the first 16x16 tile independently of the stager. Each lane
+        // interleaves four bytes from rows r and r+8 at the same column.
+        let first_tile: [u8; FITQ2_PLAIN8_TILE_BYTES] = std::array::from_fn(|i| {
+            let row = i / 32 + (i / 4 % 2) * 8;
+            let col = (i / 8 % 4) * 4 + i % 4;
+            raw[row * cfg.hidden + col]
+        });
+        assert_eq!(&payload[..first_tile.len()], &first_tile);
         assert_eq!(&payload[..fc.tiles_bytes], tiles);
         assert_eq!(&payload[fc.tiles_bytes..], scales);
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
         assert_eq!(draft.experts.max_rows(), 2048);
         assert_eq!(draft.experts.device().id, device.id);
         drop(draft);
+
+        // Uniform feedback keeps its own code while Q and the rest of the body differ.
+        linears.iter_mut().find(|p| p.record_name == "mtp.fc_hidden.weight").unwrap().code = "fq4".into();
+        let (_, uniform_pair) = fitq_plan(&linears, &exact)?;
+        let w = mount(&uniform_pair, device, std::ptr::null_mut())?;
+        assert_eq!(w.residency(cfg.hidden)?, "fitq2-dense");
+        assert_eq!(w.feedback.format(), "fq4");
+        drop(w);
 
         // New encodes keep the residual feedback pair exact. The body still
         // needs trellis scratch even when no split feedback programs exist.
@@ -680,15 +690,7 @@ mod tests {
         for name in names {
             exact.push((name, "BF16", vec![cfg.hidden, cfg.hidden], layer, "mtp", 0));
         }
-        generate_sparse_checkpoint(
-            dir.path(), 2, cfg.layers, None,
-            &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
-              ("signs.4096", 4096, layer, 0)],
-            &linears, &exact,
-        );
-        fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let mixed = MtpNative::plan(&view, MtpNativeFormat::Fitq, order, device.id)?;
+        let (view, mixed) = fitq_plan(&linears, &exact)?;
         assert!(!mixed.split_feedback());
         assert_eq!(mixed.dense().len(), 8);
         assert!(mixed.arena().payload_bytes() > plan.arena().payload_bytes());
@@ -715,15 +717,7 @@ mod tests {
         for (index, linear) in linears.iter_mut().filter(|p| p.record_name.contains(".experts.")).enumerate() {
             linear.code = ["fq1p25", "fq1p75", "fq2"][index / 3 % 3].into();
         }
-        generate_sparse_checkpoint(
-            dir.path(), 2, cfg.layers, None,
-            &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
-              ("signs.4096", 4096, layer, 0)],
-            &linears, &exact,
-        );
-        fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let slots = MtpNative::plan(&view, MtpNativeFormat::Fitq, order, device.id)?;
+        let (view, slots) = fitq_plan(&linears, &exact)?;
         assert_eq!(slots.programs, SlotPrograms { class: SlotClass::M, c6_decode: true });
         assert_eq!(slots.routed.tiers.len(), 3);
         let other = tempfile::tempdir_in(fixture.directory())?;

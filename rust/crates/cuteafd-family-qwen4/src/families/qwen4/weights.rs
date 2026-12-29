@@ -360,7 +360,8 @@ pub enum MtpFeedback<'a> {
 }
 
 impl MtpFeedback<'_> {
-    /// Both projections use the same representation, but their FITQ codes can differ.
+    /// Format of the hidden and embedding feedback pair alone. A uniform pair
+    /// reports its code even when [`MtpWeights::residency`] reports a mixed draft.
     pub fn format(&self) -> &'static str {
         match self {
             Self::Fused(_) => "bf16",
@@ -373,9 +374,12 @@ impl MtpFeedback<'_> {
 }
 
 fn trellis_format(w: &CoreWeights<'_>) -> &'static str {
-    use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::code_kind};
+    use cuteafd_loader_io::formats::{
+        exl3_storage::Exl3Codebook,
+        fitq2::{FITQ2_PLAIN8_KIND, FITQ2_PLAIN8_MARKER, slots::code_kind},
+    };
     match (w.codebook, w.bits) {
-        (Exl3Codebook::FitqF32, 8) => "plain8",
+        (Exl3Codebook::FitqF32, marker) if marker == FITQ2_PLAIN8_MARKER as usize => FITQ2_PLAIN8_KIND,
         (Exl3Codebook::FitqF32, marker) => code_kind(marker).unwrap_or("unsupported"),
         (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 6) => "k6",
         (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 8) => "k8",
@@ -410,6 +414,9 @@ impl<'a> MtpWeights<'a> {
         self.layer.bytes() + self.envelope().into_iter().map(|(_, t)| t.buffer.bytes).sum::<usize>()
     }
 
+    /// Validate the draft and report its dense core format. For FITQ, any
+    /// difference among the layer and split feedback codes yields `fitq2-dense`.
+    /// Fused BF16 feedback is reported separately by [`MtpFeedback::format`].
     pub fn residency(&self, hidden: usize) -> Result<&'static str> {
         if !self.layer.compact() {
             ensure!(matches!(self.feedback, MtpFeedback::Fused(_)), "split MTP feedback requires a compact layer");

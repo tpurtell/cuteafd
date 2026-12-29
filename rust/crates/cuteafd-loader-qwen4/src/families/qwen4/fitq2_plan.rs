@@ -4764,7 +4764,8 @@ mod tests {
         }
         assert!(entry.a8_stacks.iter().any(|key| key.codebook() == "fitq_t4" && key.widths() == [512, 512]));
         assert!(!entry.a8_stacks.iter().any(|key| key.codebook() == "fitq_fq0p75"));
-        for (slot, rows) in entry.projections.iter().zip([64, 129]) {
+        let [decode, prefill] = &entry.projections;
+        for (slot, rows) in [(decode, 64), (prefill, 129)] {
             let scratch = slot.chain().unwrap();
             assert_eq!(scratch.extents["fused"], fused_scratch_bytes(rows, 2048, 2048)?);
             assert!(scratch.extents["a8"] > 0);
