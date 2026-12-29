@@ -51,6 +51,7 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
 
         let fixture = Fixture::build_with_live_rows()?;
         let library = Arc::new(fixture.load()?);
+        fixture.enable_f32_add_event(&library)?;
         let ids = deployment.args.devices();
         for &id in &ids { fixture.configure_memory(&library, id, 96 << 30)?; }
         fixture.configure_device_flags(&library, 0)?;

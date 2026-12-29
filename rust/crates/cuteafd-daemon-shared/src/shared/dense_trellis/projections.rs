@@ -488,6 +488,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn encoded_partial(&self, weight: &CoreWeights<'_>, shape: [usize; 2], live: Option<Live>, rows: usize,
         input: Buffer, sum: Buffer, stream: *mut c_void) -> Result<()> {
+        check_input_split(weight.side, weight.shape, shape)?;
         let input = view(input, 0, rows * shape[0] * 2)?;
         let sum = view(sum, 0, rows * shape[1] * 4)?;
         self.core(weight, shape, live, rows, input, sum, stream)
@@ -496,18 +497,17 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     /// Apply the encoded output transform once, after adding both FP32 partials in rank order.
     ///
     /// # Safety
-    /// As for [`Self::join`]. The sum must be disjoint from both partials.
+    /// As for [`Self::join`]. The sum must be disjoint from both partials, `output` and `weight.svh`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn join_encoded_partials(&self, add: &cuteafd_ffi::F32Add<'_>, weight: &CoreWeights<'_>, shape: [usize; 2],
         rows: usize, parts: [Buffer; 2], sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
+        check_input_split(weight.side, weight.shape, shape)?;
         let count = rows * shape[1];
         let sum = view(sum, 0, count * 4)?;
         let output = view(output, 0, count * 2)?;
         let program = &self.of(shape, weight)?.0.program;
         program.preflight_output_live(rows, sum, weight.svh.buffer, output, None)?;
-        // SAFETY: caller orders both inputs on this stream and retains the buffers through drain.
-        unsafe { add.launch(parts[0], parts[1], sum, count, stream)?; }
-        Ok(program.output(rows, sum, weight.svh.buffer, output, stream)?)
+        Ok(program.reduce_f32_output(add, rows, parts[0], parts[1], sum, weight.svh.buffer, output, stream)?)
     }
 
     /// This GPU's half of a matrix split by its inputs, for [`Self::join`]. An encoded matrix gives BF16 in `output`, before the
@@ -657,6 +657,12 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     }
 }
 
+fn check_input_split(side: TrellisSide, stored: [usize; 2], [k, n]: [usize; 2]) -> Result<()> {
+    ensure!(side == TrellisSide::Input && stored == [n, k],
+        "encoded partial requires an input split of shape [{n}, {k}], got {side:?} {stored:?}");
+    Ok(())
+}
+
 fn exact_prefill_row_cap(
     prefill_dense: bool,
     encoded_caps: impl IntoIterator<Item = usize>,
@@ -673,7 +679,7 @@ fn exact_prefill_row_cap(
 
 #[cfg(test)]
 mod tests {
-    use super::exact_prefill_row_cap;
+    use super::{check_input_split, exact_prefill_row_cap, TrellisSide};
 
     #[test]
     fn exact_prefill_row_cap_includes_plain8_rot64_decode_switch() {
@@ -682,5 +688,14 @@ mod tests {
         assert_eq!(exact_prefill_row_cap(false, [64, 256], [128]), Some(64));
         assert_eq!(exact_prefill_row_cap(false, [], [128]), Some(128));
         assert_eq!(exact_prefill_row_cap(false, [], []), Some(usize::MAX));
+    }
+
+    #[test]
+    fn encoded_partials_require_the_local_input_split() {
+        let shape = [8192, 6144];
+        assert!(check_input_split(TrellisSide::Input, [6144, 8192], shape).is_ok());
+        assert!(check_input_split(TrellisSide::Output, [6144, 8192], shape).is_err());
+        assert!(check_input_split(TrellisSide::Input, [6144, 16384], shape).is_err());
+        assert!(check_input_split(TrellisSide::Input, [3072, 8192], shape).is_err());
     }
 }

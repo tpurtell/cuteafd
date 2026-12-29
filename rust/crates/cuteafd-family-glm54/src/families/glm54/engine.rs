@@ -1006,10 +1006,32 @@ mod tests {
             for phase in [Phase::Decode, Phase::Prefill] {
                 let schedule = if gpus == 1 { Schedule::new(&cfg, &plan, &[]) } else { Schedule::pair(&cfg, &plan, &[], phase) };
                 if gpus == 2 {
+                    use super::super::schedule::Kernel;
+                    let mut attention_live = false;
                     for (at, op) in schedule.ops.iter().enumerate() {
-                        if let Op::ProjectHalf { layer, matrix: Matrix::O, .. } = op {
-                            assert!(matches!(schedule.ops.get(at + 1),
-                                Some(Op::Join { join: Join::Matrix { layer: next, matrix: Matrix::O }, output: Buf::Delta }) if next == layer));
+                        match op {
+                            Op::Program { kernel, pointers, .. } => {
+                                for &(name, buf) in pointers {
+                                    if buf != Buf::Attention { continue; }
+                                    if name == "out" {
+                                        assert!(matches!(kernel, Kernel::Combine | Kernel::Attention | Kernel::LoopAttention));
+                                        attention_live = true;
+                                    } else {
+                                        assert!(attention_live, "read of clobbered Attention at {at}");
+                                    }
+                                }
+                            }
+                            Op::ProjectHalf { layer, matrix: Matrix::O, input: Buf::Values, .. } => {
+                                assert!(matches!(schedule.ops[..at].last(), Some(Op::Program { kernel: Kernel::Values, pointers, .. })
+                                    if pointers.contains(&("a", Buf::Attention)) && pointers.contains(&("out", Buf::Values))));
+                                assert!(matches!(schedule.ops.get(at + 1),
+                                    Some(Op::Join { join: Join::Matrix { layer: next, matrix: Matrix::O }, output: Buf::Delta }) if next == layer));
+                                attention_live = false;
+                            }
+                            Op::ProjectHalf { matrix: Matrix::O, .. } => panic!("O must read Values"),
+                            Op::Project { input, .. } | Op::ProjectHalf { input, .. } | Op::ProjectPair { input, .. } =>
+                                assert!(attention_live || *input != Buf::Attention, "read of clobbered Attention at {at}"),
+                            _ => {}
                         }
                     }
                 }
