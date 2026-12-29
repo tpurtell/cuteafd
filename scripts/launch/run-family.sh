@@ -5265,11 +5265,10 @@ audio_encoder_hash=""
       family_args+=(--spark-memory-samples "$spark_memory_samples")
     fi
   }
-  # Only the layout knows whether Sparks will actually host experts. Check routed
-  # INT8 programs with cold budgets before stopping a working deployment (#912).
+  # Only the deployment plan sees the selected MC view, dense programs and
+  # actual expert layout. Check those before stopping a working deployment (#912).
   check_restart_layout=0
-  if ((restart && !dry_run)) && [[ "$family" == glm5_flash || "$family" == qwen4_moe ]] &&
-      [[ "$fitq_prefill" == int8 || "$fitq_prefill" == *rtx:int8* || "$fitq_prefill" == *sparks:int8* ]]; then
+  if ((restart && !dry_run)) && [[ "$family" == glm5_flash || "$family" == qwen4_moe ]] && [[ "$fitq_prefill" == *int8* ]]; then
     check_restart_layout=1
   else
     if ((restart && !dry_run)); then restart_generic_services; fi
@@ -5361,6 +5360,8 @@ audio_encoder_hash=""
     rm -f "$preflight_err"
     [[ -z "$preflight_stderr" ]] || printf '%s\n' "$preflight_stderr" >&2
     if refusal="$(grep -F -e 'EXL3_PREFILL=int8 needs int8 prefill programs' \
+        -e 'needs an int8 dense core' \
+        -e 'MUL1 dense INT8 prefill requires CORE_VIEW=' -e 'the dense trellis package has no MUL1 A8 prefill programs' \
         -e 'int8 prefill needs this export' -e 'only some of the INT8 prefill programs' \
         -e 'MUL1 int8 prefill runs programs of the form' -e 'export activations differ from routed prefill int8' \
         <<<"$preflight_hints"$'\n'"$preflight_stderr")"; then

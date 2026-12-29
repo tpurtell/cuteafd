@@ -3613,12 +3613,27 @@ def test_parts_the_plan_refuses_are_refused_before_a_restart_stops_anything(tmp_
     assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
 
 
-@pytest.mark.parametrize("value", ["int8", "rtx:int8"])
-def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value):
+def test_restart_preserves_workers_when_checkpoint_lacks_int8_dense_core(tmp_path):
+    config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4}}
+    refusal = "test/glmf: EXL3_PREFILL=core:int8 needs an int8 dense core"
+    result = _family_launch_result(tmp_path, config, "test/glmf", EXL3_PREFILL_KEYS + "EXL3_PREFILL=core:int8\n",
+                                   restart=True, extra_env={"STUB_COLD_PLAN": json.dumps({"error": refusal})})
+    assert result.returncode != 0 and refusal in result.stderr, result.stderr
+    _nothing_stopped(result)
+    assert len(_deployment_plans(result)) == 1
+
+
+@pytest.mark.parametrize("value,view,why", [
+    ("int8", "original", "EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"),
+    ("rtx:int8", "original", "EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"),
+    ("core:int8", "original", "MUL1 dense INT8 prefill requires CORE_VIEW=k6-compact or k8-compact"),
+    ("core:int8,rtx:exact", "k6-compact", "int8 prefill: the dense trellis package has no MUL1 A8 prefill programs"),
+])
+def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value, view, why):
     config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4, "codebook": "mul1"}}
-    keys = EXL3_PREFILL_KEYS + f"RTX_EXPERT_LAYERS=0\nEXL3_PREFILL={value}\n"
-    refusal = "test/glmf: EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"
-    cold = {"error": refusal} if value == "int8" else {"fits": False, "hints": [{"what": refusal}]}
+    keys = EXL3_PREFILL_KEYS + f"RTX_EXPERT_LAYERS=0\nEXL3_PREFILL={value}\nCORE_VIEW={view}\n"
+    refusal = f"test/glmf: {why}"
+    cold = {"error": refusal} if value in ("int8", "core:int8") else {"fits": False, "hints": [{"what": refusal}]}
     result = _family_launch_result(tmp_path, config, "test/glmf", keys, restart=True,
         extra_env={"STUB_COLD_PLAN": json.dumps(cold)})
     assert result.returncode != 0 and refusal in result.stderr, result.stderr
@@ -3626,6 +3641,7 @@ def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value
     assert "cuteafd-phase0-tcp-expertd-h0" not in result.stderr
     plan, = _deployment_plans(result)
     assert plan[plan.index("--spark-ranks") + 1] == "2" and plan[plan.index("--exl3-prefill") + 1] == value
+    assert plan[plan.index("--core-view") + 1] == view
     probe = next(line for line in result.stderr.splitlines() if "--resolve-settings-only" in line)
     assert _kv_flag(probe, "--speculator") == "off"
     assert _kv_flag(probe, "--config") == "/run/cuteafd-kv-check.config"

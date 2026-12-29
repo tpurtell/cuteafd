@@ -150,7 +150,7 @@ impl Request {
         }
         Ok(self)
     }
-    /// What a FITQ dense core runs. No other core has int8 programs.
+    /// What a FITQ dense core runs.
     pub fn fitq_core(self) -> Policy {
         if self.modes().0 == Mode::Exact { Policy::Exact } else { Policy::Int8 }
     }
@@ -257,6 +257,19 @@ impl Request {
                  and 8 Sparks have no int8 kernel)"))),
             routed => Ok(routed),
         }
+    }
+    /// MC variants share a routed codebook, but only the compact trellis views have a MUL1 dense core.
+    /// Plain `int8` can run just the experts. A named `core:int8` must also run the dense programs.
+    pub fn check_selected(self, snapshot: &std::path::Path, family: &str,
+        codebook: Option<cuteafd_loader_io::Exl3Codebook>, mc_view: Option<super::checkpoint::CoreView>) -> anyhow::Result<()> {
+        self.check_checkpoint(snapshot, family, codebook)?;
+        if let (Self::Parts { core: Mode::Int8, .. }, Some(cuteafd_loader_io::Exl3Codebook::Mul1), Some(view)) =
+            (self, codebook, mc_view) {
+            anyhow::ensure!(view.compact(), "{}: {KEY}={self} refused for {family} CORE_VIEW={view}: \
+                MUL1 dense INT8 prefill requires CORE_VIEW=k6-compact or k8-compact",
+                super::checkpoint::model_name(snapshot));
+        }
+        Ok(())
     }
     /// The check every plan and every engine makes before anything else (#898): `int8` is refused, with the name of
     /// the model at `snapshot`, where no package could have the programs for it. That is any family without an int8
@@ -592,6 +605,24 @@ mod tests {
         assert_eq!(Request::Parts { core: M::Exact, routed: M::Auto }.for_v41_sparks(0).unwrap(), Request::Auto);
         assert_eq!(routed_only.for_v41_sparks(3).unwrap(), Request::Int8);
         assert!(routed_only.for_v41_sparks(4).unwrap_err().to_string().contains("not for 4"));
+    }
+
+    #[test]
+    fn mul1_named_core_int8_requires_a_trellis_mc_view() {
+        use crate::plan::checkpoint::CoreView::{Fp8Compact, K6Compact, K8Compact, Original};
+        let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
+        let check = |request: &str, view| request.parse::<Request>().unwrap()
+            .check_selected(snapshot, "glm5_flash", Some(cuteafd_loader_io::Exl3Codebook::Mul1), view);
+        for (request, view) in [("core:int8", Original), ("core:int8,rtx:int8", Fp8Compact)] {
+            let reason = check(request, Some(view)).unwrap_err().to_string();
+            assert!(reason.contains("org/Model: EXL3_PREFILL=core:int8")
+                && reason.contains(&format!("CORE_VIEW={view}")) && reason.contains("k6-compact or k8-compact"), "{reason}");
+        }
+        for view in [Some(K6Compact), Some(K8Compact), None] {
+            check("core:int8", view).unwrap();
+        }
+        check("int8", Some(Original)).unwrap();
+        check("rtx:int8", Some(Fp8Compact)).unwrap();
     }
 
     /// Of a per-part request, the routed part takes the plain check and `core:int8` needs a dense int8 core: FITQ's or

@@ -344,6 +344,14 @@ pub(super) fn check_mc_layout_admits_exl3_owners(quant: &Quant) -> anyhow::Resul
         "{codebook} K{bits}: {:?}", missing.hints.iter().map(|h| (&h.what, &h.how))
             .filter(|(w, _)| !w.contains("other than")).collect::<Vec<_>>());
     testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+    if codebook == "mul1" {
+        // The original MC view has MUL1 experts and a BF16 core. It used to accept
+        // a named INT8 core request and silently run that core at 16 bits.
+        let request = "core:int8".parse::<Request>().map_err(anyhow::Error::msg)?;
+        let asked = input.plan(&options(1, &manifest, request))?;
+        assert!(!asked.native_serving_admitted && asked.hints.iter().any(|h|
+            h.what.contains("EXL3_PREFILL=core:int8") && h.what.contains("CORE_VIEW=original")), "{:?}", asked.hints);
+    }
     // MCG/MUL1 K2 has no FITQ prefill to compare: one policy keeps the sweep short.
     let policies = if bits == 4 { &[Request::Auto, Request::Exact][..] } else { &[Request::Auto] };
     let mut workspace = Vec::new();
