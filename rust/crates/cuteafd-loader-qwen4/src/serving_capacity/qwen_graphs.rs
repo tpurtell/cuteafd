@@ -362,10 +362,47 @@ pub fn qwen4_moe_b15_resolve_reserve(key: QwenGraphShapeKey, rank: usize, live: 
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
-/// The head split's working set for Qwen4 MoE, calculated until its own live 2x RTX census:
-/// 82 per-rank graphs (40 layers x 2 halves + PLE + exit on rank 0; 80 on rank 1) against
-/// the measured 40-layer single-rank `MOE_SINGLE_WORKING_SET` (exact) or
-/// `MOE_LIVE_SINGLE_WORKING_SET` (live, 41 segments), scaled 2x with 4 MiB capture headroom.
+/// Measured SM120 exact-row full-card working sets for `qwen4_moe` `ATTENTION_PLACEMENT=heads`
+/// (`DECODE_GRAPH_BUCKETS=off`, `qwen4_moe.segment`, `Scope::Local`, 40 layers -> 82 segments/shape
+/// on rank 0 [40 Attention + 40 Ffn + 2 Finish] and 80 segments/shape on rank 1 [40 Attention + 40
+/// Ffn], BF16 core + W8A8 FP8 experts, empty startup prewarm, lazy capture under the shared
+/// default donor rule).
+///
+/// Calibrated from the donor-off 2x RTX PRO 6000 Blackwell census (`#42286`, `bede387fb569`,
+/// `GPU_GRAPH_RESERVE=4GiB`, `Qwen4-35B-A3B-FP8`, `GQA_KV_CACHE=fp8`, `C=1..16` short + long
+/// `>2051` sparse GQA, `0` evictions, `0` donor rekeys, `0` repeated keys, `other_bytes == 0`):
+/// - With `scheduler::exact_row_shape` bounding exact-row speculative verify shapes (both DFlash2
+///   and native MTP) to `1..=8` and multiples of 4 above (`22` verify widths in `1..=64`):
+///   * Plain decode (`spec=off`, `13` rows): `138 / 132 MiB` (`1,126 / 1,100` execs).
+///   * DFlash2 `history` (`21` rows, short + long): `226 / 222 MiB` (`1,872 / 1,830` execs).
+///   * DFlash2 `fixed=7` (`22/22` widths, short + long): `248 / 242 MiB` (`2,035 / 1,990` execs;
+///     `127,787 / 127,515 B/exec`).
+/// - Largest settled step-boundary arena delta (`#41851` `s2`/`s3`/`s6` and `#42286` `a4`):
+///   `14 MiB` on rank 0 (`14,680,064 B`) and `12 MiB` on rank 1 (`12,582,912 B`). Recording
+///   `capture_growth = step_growth` follows `DeviceCache::apply_soft_pressure`'s settled-boundary
+///   accounting (same convention as `nemochonk_graphs.rs`), seeding `growth_headroom = 28 / 24 MiB`
+///   so soft-cap margin never shrinks below `census_soft` (`344 / 338 MiB`; hard `372 / 362 MiB`).
+const MOE_HEADS_EXACT_WORKING_SET: [cuteafd_loader_placement::placement::graph_reserve::WorkingSet; 2] = [
+    cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
+        w1: 248 << 20,
+        step_growth: 14 << 20,
+        capture_growth: 14 << 20,
+    },
+    cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
+        w1: 242 << 20,
+        step_growth: 12 << 20,
+        capture_growth: 12 << 20,
+    },
+];
+
+/// The head split's working set for Qwen4 MoE:
+/// - `live = false` (`DECODE_GRAPH_BUCKETS=off`): returns the measured SM120 2x RTX full-card
+///   working set `MOE_HEADS_EXACT_WORKING_SET` (rank 0: `248/14/14 MiB` -> `344/28/372 MiB`
+///   soft/headroom/hard; rank 1: `242/12/12 MiB` -> `338/24/362 MiB`).
+/// - `live = true` (`DECODE_GRAPH_BUCKETS=on`): retains the 8-rung bucketed working set
+///   (`MOE_LIVE_SINGLE_WORKING_SET` scaled `82/41 = 2x` -> `36 MiB` W1, `132/8/140 MiB`
+///   soft/headroom/hard; `#42286` `a0` measured `86 / 88 MiB` charged across all 8 rungs short +
+///   long with `0` late captures and `0` repeats).
 pub fn qwen4_moe_heads_working_set(
     rank: usize,
     live: bool,
@@ -373,11 +410,13 @@ pub fn qwen4_moe_heads_working_set(
     if rank >= crate::families::qwen4::head_split::RANKS {
         return None;
     }
-    let measured = if live { MOE_LIVE_SINGLE_WORKING_SET } else { MOE_SINGLE_WORKING_SET };
+    if !live {
+        return Some(MOE_HEADS_EXACT_WORKING_SET[rank]);
+    }
     let scale = |bytes: u64| (bytes * 82).div_ceil(41);
     Some(cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
-        w1: scale(measured.w1),
-        step_growth: scale(measured.step_growth),
+        w1: scale(MOE_LIVE_SINGLE_WORKING_SET.w1),
+        step_growth: scale(MOE_LIVE_SINGLE_WORKING_SET.step_growth),
         capture_growth: 4 << 20,
     })
 }
@@ -540,17 +579,30 @@ mod owner_graph_tests {
     #[test]
     fn qwen4_moe_heads_reserve_prices_exact_and_live_and_refuses_rank2() -> anyhow::Result<()> {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            // Measured SM120 2x RTX heads exact-row working sets (`buckets=off`, #1630):
+            // rank 0: W1=248 MiB, step=14 MiB, capture=14 MiB -> soft 344 MiB, headroom 28 MiB, hard 372 MiB.
+            // rank 1: W1=242 MiB, step=12 MiB, capture=12 MiB -> soft 338 MiB, headroom 24 MiB, hard 362 MiB.
+            // Bucketed (`buckets=on`): unchanged 36 MiB W1 -> soft 132 MiB, headroom 8 MiB, hard 140 MiB/rank.
+            let expected_exact = [
+                (248u64 << 20, 14u64 << 20, 344u64 << 20, 28u64 << 20, 372u64 << 20),
+                (242u64 << 20, 12u64 << 20, 338u64 << 20, 24u64 << 20, 362u64 << 20),
+            ];
             for key in [QwenGraphShapeKey::Dual0Spark, QwenGraphShapeKey::DualSparks] {
-                for rank in 0..2 {
+                for (rank, (w1, growth, soft, headroom, hard)) in expected_exact.into_iter().enumerate() {
+                    let ws_exact = qwen4_moe_heads_working_set(rank, false).unwrap();
+                    assert_eq!((ws_exact.w1, ws_exact.step_growth, ws_exact.capture_growth), (w1, growth, growth), "{key:?} rank={rank}");
                     let exact = qwen4_moe_heads_resolve_reserve(key, rank, false)?;
                     let live = qwen4_moe_heads_resolve_reserve(key, rank, true)?;
+                    let layers = qwen4_moe_resolve_reserve(key, rank)?;
                     assert!(exact.bytes > live.bytes, "{key:?} rank={rank}: exact {} must exceed live {}", exact.bytes, live.bytes);
-                    assert_eq!(exact.growth_headroom, Some(8 << 20), "{key:?} rank={rank} exact headroom");
-                    assert_eq!(live.growth_headroom, Some(8 << 20), "{key:?} rank={rank} live headroom");
-                    assert_eq!(exact.bytes, exact.base_bytes + (8 << 20));
-                    assert_eq!(live.bytes, live.base_bytes + (8 << 20));
-                    assert_eq!(exact.bytes, 180 << 20, "{key:?} rank={rank} exact hard cap");
-                    assert_eq!(live.bytes, 140 << 20, "{key:?} rank={rank} live hard cap");
+                    assert!(exact.bytes > layers.bytes, "{key:?} rank={rank}: heads exact {} must exceed layers exact {}", exact.bytes, layers.bytes);
+                    assert_eq!((exact.base_bytes, exact.growth_headroom, exact.bytes), (soft, Some(headroom), hard), "{key:?} rank={rank} exact");
+                    assert_eq!((live.base_bytes, live.growth_headroom, live.bytes), (132 << 20, Some(8 << 20), 140 << 20), "{key:?} rank={rank} live");
+                    // Explicit user total overrides preserve rank-specific settled-boundary headroom.
+                    let user = cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(
+                        Some("512MiB"), None, None, rank, ws_exact,
+                    )?;
+                    assert_eq!((user.base_bytes, user.growth_headroom, user.bytes), ((512 << 20) - headroom, Some(headroom), 512 << 20));
                 }
                 assert!(matches!(
                     qwen4_moe_heads_resolve_reserve(key, 2, false),
@@ -562,6 +614,7 @@ mod owner_graph_tests {
                 ));
             }
             assert!(qwen4_moe_heads_working_set(2, false).is_none());
+            assert!(qwen4_moe_heads_working_set(2, true).is_none());
             for single in [QwenGraphShapeKey::Single0Spark, QwenGraphShapeKey::SingleSparks] {
                 assert!(matches!(
                     qwen4_moe_heads_resolve_reserve(single, 0, false),

@@ -8157,4 +8157,77 @@ pub mod tests {
         assert!(recipe(&model, &s_128, sampled_budgets(&s_128), &expert, &core_exact).is_err());
         Ok(())
     }
+
+    #[test]
+    fn qwen4_moe_graph_reserve_matrix_covers_heads_layers_buckets_and_drafters() -> Result<()> {
+        use crate::serving_capacity::qwen_graphs::{qwen4_moe_resolve_reserve_for_cut, QwenGraphShapeKey};
+        let (_dir, expert, base_core, model) = fixture()?;
+        let core_exact = base_core.with_head_split_exports(false);
+        let core_live = base_core.with_live_and_bms_exports().with_head_split_exports(true);
+
+        // Cover `heads` vs `layers` x `buckets=on` vs `buckets=off` x `off` / `DFlash2` / `MTP`
+        // (draft policy fixed vs history shares the same admitted shape & full-card reserve).
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+            for attention in [AttentionPlacement::Heads, AttentionPlacement::Layers] {
+                for live_core in [false, true] {
+                    // 2x RTX layers has no calibrated live-core working set (fails closed).
+                    if attention == AttentionPlacement::Layers && live_core {
+                        let mut s = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+                        s.attention = attention;
+                        s.graphs = true;
+                        s.live_core = true;
+                        let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_live)?
+                            .admit()
+                            .unwrap_err();
+                        assert!(err.to_string().contains("uncalibrated"), "layers+live must fail closed: {err:#}");
+                        continue;
+                    }
+                    let core = if live_core { &core_live } else { &core_exact };
+                    for (label, mtp, dflash2) in [("off", false, false), ("dflash2", false, true), ("mtp", true, false)] {
+                        let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
+                        s.attention = attention;
+                        s.graphs = true;
+                        s.live_core = live_core;
+                        let mut plan = recipe(&model, &s, sampled_budgets(&s), &expert, core)?;
+                        if dflash2 {
+                            plan = plan.with_drafter(b15_test_drafter(&model, &s)?)?;
+                        }
+                        let solved = plan.admit()?;
+                        let exec = plan.execution(&solved)?;
+                        let actual: Vec<u64> = exec.graph_reserves.iter().map(|r| r.bytes).collect();
+                        let softs: Vec<u64> = exec.graph_reserves.iter().map(|r| r.base_bytes).collect();
+                        let headrooms: Vec<Option<u64>> = exec.graph_reserves.iter().map(|r| r.growth_headroom).collect();
+                        match (attention, live_core) {
+                            (AttentionPlacement::Heads, false) => {
+                                assert_eq!(actual, vec![372 << 20, 362 << 20], "heads exact {label}");
+                                assert_eq!(softs, vec![344 << 20, 338 << 20], "heads exact soft {label}");
+                                assert_eq!(headrooms, vec![Some(28 << 20), Some(24 << 20)], "heads exact headroom {label}");
+                            }
+                            (AttentionPlacement::Heads, true) => {
+                                assert_eq!(actual, vec![140 << 20, 140 << 20], "heads live {label} must stay 140 MiB");
+                                assert_eq!(softs, vec![132 << 20, 132 << 20], "heads live soft {label}");
+                                assert_eq!(headrooms, vec![Some(8 << 20), Some(8 << 20)], "heads live headroom {label}");
+                            }
+                            (AttentionPlacement::Layers, false) => {
+                                let cut = exec.owners.iter().position(|&owner| owner == 1);
+                                let expected: Vec<u64> = (0..2)
+                                    .map(|r| qwen4_moe_resolve_reserve_for_cut(QwenGraphShapeKey::Dual0Spark, r, cut).unwrap().bytes)
+                                    .collect();
+                                assert_eq!(actual, expected, "layers exact {label} cut={cut:?}");
+                            }
+                            _ => unreachable!(),
+                        }
+                        for rank in 0u8..2 {
+                            let items = solved.items(Location::coordinator(rank))?;
+                            let bd = cuteafd_loader_placement::placement::reserve::breakdown(
+                                format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+                            );
+                            assert_eq!(bd.other_bytes, 0, "{attention:?} live={live_core} {label} rtx{rank}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
 }

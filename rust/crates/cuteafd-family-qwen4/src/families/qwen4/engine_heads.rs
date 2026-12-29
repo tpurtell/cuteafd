@@ -2772,10 +2772,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Regression for #52642 [IMPORTANT 1]: `configure_graph_cache` for Qwen4 MoE `heads` must
-    /// resolve through admitted `moe_graph_reserves` (140 MiB bucketed, 180 MiB exact, or
-    /// admitted trial cap), never FlashNext's `qwen_heads_resolve_reserve` (164 MiB), and must
-    /// enforce identical trial-ticket / census-owner checks to whole-layer MoE.
+    /// Regression for #52642 [IMPORTANT 1] & #1630: `configure_graph_cache` for Qwen4 MoE `heads`
+    /// must resolve through admitted `moe_graph_reserves` (140 MiB/rank bucketed, 372/362 MiB
+    /// measured exact-row, or admitted trial cap), never FlashNext's `qwen_heads_resolve_reserve`
+    /// (164 MiB), and must enforce identical trial-ticket / census-owner checks to whole-layer MoE.
     #[test]
     fn qwen4_moe_head_split_graph_cache_uses_admitted_moe_reserves_and_trial_caps() -> Result<()> {
         use crate::families::qwen4::graph_census::{CensusOwner, LiveTrialTicket};
@@ -2844,16 +2844,17 @@ pub(super) mod tests {
             assert_eq!(engine.configure_graph_cache()?, vec![140 << 20, 140 << 20]);
             drop(engine);
 
-            // 3. Exact (Off): exact admitted exact-row reserve (180 MiB/rank, NOT FlashNext 164 MiB).
+            // 3. Exact (Off): exact admitted exact-row reserve (372/362 MiB, NOT FlashNext 164 MiB).
             let mut engine = fresh_engine()?;
             let exact_reserves = [0, 1]
                 .map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, false).unwrap())
                 .to_vec();
-            assert_eq!(exact_reserves[0].bytes, 180 << 20);
+            assert_eq!(exact_reserves[0].bytes, 372 << 20);
+            assert_eq!(exact_reserves[1].bytes, 362 << 20);
             engine.moe_graph_reserves = Some(exact_reserves);
             engine.configure_buckets(DecodeGraphBuckets::Off, false, None)?;
             assert!(!engine.bucketed);
-            assert_eq!(engine.configure_graph_cache()?, vec![180 << 20, 180 << 20]);
+            assert_eq!(engine.configure_graph_cache()?, vec![372 << 20, 362 << 20]);
             drop(engine);
 
             // 4. Exact (Off) with trial cap rejects a live trial ticket, and honors exact trial reserve.

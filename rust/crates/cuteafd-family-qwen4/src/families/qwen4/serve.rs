@@ -704,9 +704,12 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
         self.engine.last_verify_rows(rows, speculative)
     }
-    // A seven-draft block over exact-row graphs would capture a graph set per row count.
+    // Exact-row graphs capture a separate graph set per verify row count; bound
+    // every speculative drafter (DFlash2 and native MTP, including history and
+    // copy-drafting) to 1..=8 and multiples of 4 above, keeping every anchor
+    // (same shared rule as `nemochonk::scheduler::verify_row_shape`).
     fn verify_row_shape(&self, rows: usize, anchors: usize) -> usize {
-        if self.block() && self.engine.exact_row_graphs() { scheduler::exact_row_shape(rows, anchors) } else { rows }
+        verify_row_shape_for(self.engine.exact_row_graphs(), rows, anchors)
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         self.engine.verify_attention_trace(contexts, rows)
@@ -776,6 +779,55 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
             elastic.shutdown(cache, family)?;
         }
         Ok(())
+    }
+}
+
+fn verify_row_shape_for(exact_row_graphs: bool, rows: usize, anchors: usize) -> usize {
+    if exact_row_graphs { scheduler::exact_row_shape(rows, anchors) } else { rows }
+}
+
+#[cfg(test)]
+mod verify_row_shape_tests {
+    use super::verify_row_shape_for;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn exact_row_graphs_bound_all_speculative_modes_and_preserve_buckets_on() {
+        // buckets=on (`exact_row_graphs = false`): every row count passes through unmodified.
+        for anchors in 1..=16 {
+            for rows in anchors..=64 {
+                assert_eq!(verify_row_shape_for(false, rows, anchors), rows, "buckets=on rows={rows} anchors={anchors}");
+            }
+        }
+        // buckets=off (`exact_row_graphs = true`): plain decode (`rows == anchors`) is preserved,
+        // and both DFlash2 and native MTP (fixed, history, copy-drafting) share the exact bounded
+        // verify shape set {1..=8} U {multiples of 4 in 8..=64} (plus anchors when >8).
+        for anchors in 1..=16 {
+            assert_eq!(verify_row_shape_for(true, anchors, anchors), anchors, "plain decode anchors={anchors}");
+        }
+        // C=1..2 (MTP=3 up to 8 rows, DFlash2 single-request block <=8) are untouched.
+        for rows in 1..=8 {
+            assert_eq!(verify_row_shape_for(true, rows, 1), rows);
+            if rows >= 2 { assert_eq!(verify_row_shape_for(true, rows, 2), rows); }
+        }
+        // Fixed MTP=3 at C=4 (16), C=8 (32), C=16 (64) are already multiples of 4 -> untouched.
+        for (anchors, rows) in [(4, 16), (8, 32), (16, 64)] {
+            assert_eq!(verify_row_shape_for(true, rows, anchors), rows);
+        }
+        // History / copy-drafting MTP or DFlash2 across C=1..=8 collapses 1..=64 into exactly 22 shapes.
+        let verify_shapes: BTreeSet<_> = (1..=8)
+            .flat_map(|anchors| (anchors..=64).map(move |rows| verify_row_shape_for(true, rows, anchors)))
+            .collect();
+        let expected: BTreeSet<usize> = (1..=8).chain((12..=64).step_by(4)).collect();
+        assert_eq!(verify_shapes, expected);
+        assert_eq!(verify_shapes.len(), 22);
+        // Never drops below anchor count for any concurrency 1..=16.
+        for anchors in 1..=16 {
+            for rows in anchors..=64 {
+                let shaped = verify_row_shape_for(true, rows, anchors);
+                assert!(shaped >= anchors && shaped <= rows, "rows={rows} anchors={anchors} shaped={shaped}");
+            }
+        }
     }
 }
 
