@@ -872,50 +872,7 @@ pub struct Fitq2Catalog {
     pub exact_shards: BTreeMap<String, (String, SafetensorsTensorMetadata)>,
 }
 
-/// Naming convention of one ungated NemoChonk routed expert layer (`w1`/`w2` legacy vs stock `fitq`
-/// `gate_up`/`down` or `up`/`down`, with or without `.weight` suffix).
-#[derive(Clone, Copy)]
-enum RoutedPairStyle {
-    LegacyW1W2,
-    GateUpDownBare,
-    GateUpDownWeight,
-    UpDownBare,
-    UpDownWeight,
-}
-
-impl RoutedPairStyle {
-    fn detect(manifest: &Manifest, layer_prefix: &str) -> Result<Self> {
-        let candidates = [
-            (Self::LegacyW1W2, "w1.weight"),
-            (Self::GateUpDownBare, "gate_up"),
-            (Self::GateUpDownWeight, "gate_up.weight"),
-            (Self::UpDownBare, "up"),
-            (Self::UpDownWeight, "up.weight"),
-        ];
-        for (style, fc1_suffix) in candidates {
-            if manifest
-                .records
-                .contains_key(&format!("{layer_prefix}.experts.0.{fc1_suffix}"))
-            {
-                return Ok(style);
-            }
-        }
-        bail!(
-            "NemoChonk FITQ 2.0 checkpoint lacks routed expert 0 under {layer_prefix}.experts.0.* \
-             (expected w1.weight, gate_up, gate_up.weight, up, or up.weight)"
-        )
-    }
-
-    const fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::LegacyW1W2 => ("w1.weight", "w2.weight"),
-            Self::GateUpDownBare => ("gate_up", "down"),
-            Self::GateUpDownWeight => ("gate_up.weight", "down.weight"),
-            Self::UpDownBare => ("up", "down"),
-            Self::UpDownWeight => ("up.weight", "down.weight"),
-        }
-    }
-}
+use cuteafd_loader_placement::formats::fitq2::NemoChonkRoutedPair as RoutedPairStyle;
 
 impl Fitq2Catalog {
     /// Open and exhaustively audit a native FITQ 2.0 NemoChonk checkpoint view.
@@ -2851,37 +2808,6 @@ pub fn fitq2_package_tile_order_for_entries(
     resolved.context("NemoChonk FITQ 2.0 routed packages resolved zero capacities")
 }
 
-/// Read and enforce one consistent Option-C [`ExpertTileOrder`] across every required
-/// capacity manifest inside one SM121 Spark rank's FITQ 2.0 package directory.
-pub fn fitq2_spark_package_tile_order(
-    package: &Path,
-    geometry: cuteafd_core::ExpertGeometry,
-    executions: &cuteafd_core::SparkExecutions,
-    programs: RoutedPrograms,
-) -> Result<ExpertTileOrder> {
-    programs.check_spark_executions(executions)?;
-    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
-    let mut resolved: Option<ExpertTileOrder> = None;
-    for cap in programs.capacities(row_policy, executions.capacity() as usize)? {
-        let path = package.join(programs.export(cap)).join("v41_exl3.json");
-        let doc: Value = read_json_file(&path).with_context(|| {
-            format!(
-                "reading NemoChonk FITQ 2.0 Spark routed manifest {}",
-                path.display()
-            )
-        })?;
-        let order = parse_fitq2_routed_layout(&doc)
-            .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
-        merge_consistent_tile_order(&mut resolved, order, &path, "Spark")?;
-    }
-    resolved.with_context(|| {
-        format!(
-            "NemoChonk FITQ 2.0 Spark routed package {} resolved zero capacities",
-            package.display()
-        )
-    })
-}
-
 fn validate_relative_artifact_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path> {
     ensure!(!raw.is_empty(), "{label} path must be non-empty");
     let rel = Path::new(raw);
@@ -4025,14 +3951,10 @@ pub fn verify_fitq2_program_bank_with_partial(
     let moe_blocks = cfg.moe_blocks();
     let moe_layers = moe_blocks.len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
-        let spark_has_ragged = moe_blocks[req.onboard_layers..]
+        let spark_modes: BTreeSet<_> = moe_blocks[req.onboard_layers..]
             .iter()
-            .any(|&b| catalog.sublayer_is_ragged(cfg.blocks[b].mixer_sublayer));
-        ensure!(
-            !spark_has_ragged,
-            "NemoChonk FITQ 2.0 ragged Spark offload is not yet supported (scoped to PR 4 / #1615); \
-             serve locally on 2x RTX (0 Sparks)"
-        );
+            .map(|&b| catalog.sublayer_is_ragged(cfg.blocks[b].mixer_sublayer))
+            .collect();
         let split = cuteafd_core::tp_units::fitq_spark_split(req.sparks, cfg.moe.expert_hidden_dim)
             .map_err(|_| anyhow::anyhow!(
                 "NemoChonk FITQ 2.0 supports 1..=8 Sparks, got {}",
@@ -4059,41 +3981,44 @@ pub fn verify_fitq2_program_bank_with_partial(
         if pkg_root_has_spark_layouts(&trunk_pkg_dir, req.sparks)? {
             for rank in 0..req.sparks {
                 let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
-                for &cap in &caps {
-                    let export_dir = layout_dir.join(programs.export(cap));
-                    let path = export_dir.join("v41_exl3.json");
-                    let doc: Value = read_json_file(&path).with_context(|| {
-                        format!(
-                            "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
-                            path.display()
-                        )
-                    })?;
-                    verify_fitq2_routed_manifest_with_experts(
-                        &doc,
-                        cfg,
-                        trunk_tiers,
-                        Some(expected_inter),
-                        compiled_experts,
-                        Some([12, 1]),
-                        Some(catalog.a8_block),
-                        req.fitq_prefill,
-                        decode,
-                        Some(cap),
-                    )
-                    .with_context(|| format!("verifying {}", path.display()))?;
-                    let order = parse_fitq2_routed_layout(&doc)
-                        .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-                    merge_consistent_tile_order(
-                        &mut spark_tile_order,
-                        order,
-                        &path,
-                        "Spark routed export",
-                    )?;
-                    verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
-                        .with_context(|| {
-                            format!("verifying Spark routed export {}", export_dir.display())
+                for &ragged in &spark_modes {
+                    for &cap in &caps {
+                        let export_dir = layout_dir.join(programs.export_for(cap, ragged));
+                        let path = export_dir.join("v41_exl3.json");
+                        let doc: Value = read_json_file(&path).with_context(|| {
+                            format!(
+                                "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
+                                path.display()
+                            )
                         })?;
-                    spark_routed_manifests_verified += 1;
+                        verify_fitq2_routed_manifest_with_experts_ragged(
+                            &doc,
+                            cfg,
+                            trunk_tiers,
+                            Some(expected_inter),
+                            compiled_experts,
+                            Some([12, 1]),
+                            Some(catalog.a8_block),
+                            req.fitq_prefill,
+                            decode,
+                            Some(cap),
+                            ragged,
+                        )
+                        .with_context(|| format!("verifying {}", path.display()))?;
+                        let order = parse_fitq2_routed_layout(&doc)
+                            .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+                        merge_consistent_tile_order(
+                            &mut spark_tile_order,
+                            order,
+                            &path,
+                            "Spark routed export",
+                        )?;
+                        verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
+                            .with_context(|| {
+                                format!("verifying Spark routed export {}", export_dir.display())
+                            })?;
+                        spark_routed_manifests_verified += 1;
+                    }
                 }
             }
             spark_bank_verified_locally = true;

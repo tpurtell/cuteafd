@@ -1114,26 +1114,6 @@ impl Family for NemoChonk {
             )),
             ..Default::default()
         };
-        if sparks > 0 && catalog.has_ragged_trunk_layers() {
-            let accounting = resident_accounting(&exact, &dense, &[])?;
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: format!(
-                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to PR 4 / #1615)"
-                    ),
-                    how: "Serve locally on 2x RTX (0 Sparks) until PR 4 (#1615) adds ragged Spark mount and SparkNest push.".into(),
-                }],
-                deployment: base_deployment(catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj),
-            }));
-        }
         let routed_world = if sparks == 0 { ctx.inventory.routed_tp } else { sparks };
         let routed_ep = ctx.inventory.routed_ep;
         let routed_tp = ctx.inventory.routed_tp;

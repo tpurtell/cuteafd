@@ -298,7 +298,7 @@ impl<'a> WarmModules<'a> {
         let active: Vec<&ExpertPackage> =
             ExpertPackage::held(&packages, &selected_layers).into_iter().map(|(entry, _)| entry).collect();
         for entry in &active {
-            Exl3Worker::validate_exports(&entry.package, config.capacity, config.rank, exports)?;
+            Exl3Worker::validate_exports_for(&entry.package, config.capacity, config.rank, exports, entry.ragged)?;
         }
         let (staged_layers, rank_plan) = source.plan_rank_staging(config, tile_order)?;
         {
@@ -314,7 +314,7 @@ impl<'a> WarmModules<'a> {
                     .collect();
                 let mut pkg_modules = Vec::with_capacity(caps.len());
                 for &cap in &caps {
-                    let cap_dir = exports.directory(&entry.package, cap);
+                    let cap_dir = exports.directory_for(&entry.package, cap, entry.ragged);
                     Exl3Execution::validate_planned_residencies(&cap_dir, &entry_residencies, entry.geometry)?;
                     // SAFETY: every SM121 Option-C manifest and residency was validated above; no arenas allocated.
                     pkg_modules.push(unsafe { Exl3Modules::load(library, &cap_dir, input_format)? });

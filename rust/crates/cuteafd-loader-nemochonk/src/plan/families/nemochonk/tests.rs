@@ -677,7 +677,7 @@ fn plan_options(gpus: usize, sparks: usize, concurrency: u64, decode_rows: u32) 
 }
 
 #[cfg(test)]
-fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
+fn assert_device_owners_zero_other(report: &PlanReport, label: &str) {
     let mem = report
         .memory_layout
         .as_ref()
@@ -713,6 +713,11 @@ fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
             device.capacity_bytes
         );
     }
+}
+
+#[cfg(test)]
+fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
+    assert_device_owners_zero_other(report, label);
     let ledger = report
         .phase_ledger
         .as_ref()
@@ -4828,7 +4833,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             pointers.extend(["fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids",
                 "block_expert_ids", "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr",
                 "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace", "intermediate_rotations_ptr",
-                "up_suh_ptr", "trellis_lut_ptr"].map(String::from));
+                "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr"].map(String::from));
             let mut scalars: Vec<String> = ["total_experts", "active_m", "grid_x"].map(Into::into).into();
             for name in ["code", "gate_experts", "up_experts", "fc2_experts"] {
                 scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
@@ -4888,7 +4893,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 split.width,
                 compiled_experts,
                 [12, 1],
-                false,
+                emit_ragged,
             );
         }
     }
@@ -11768,7 +11773,7 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         &cat_tp2,
         &Fitq2BankFixtureOpts {
             rtx_worlds: vec![2],
-            spark_worlds: vec![],
+            spark_worlds: vec![2],
             include_mtp: false,
             ..Default::default()
         },
@@ -11871,8 +11876,7 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on ragged must fail closed");
     }
 
-    // 3b. Missing `-ragged` AOT exports must fail closed cleanly with `--fitq-ragged` hint,
-    //     and Spark offload on ragged layers must fail closed cleanly citing PR 4 (#1615).
+    // 3b. Missing `-ragged` AOT exports must fail closed with a `--fitq-ragged` hint.
     let no_ragged_bank_dir = tempfile::tempdir().unwrap();
     let no_ragged_manifest = write_synthetic_nemochonk_fitq2_program_bank(
         no_ragged_bank_dir.path(),
@@ -11911,16 +11915,12 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         layout.host_cache_bytes = Some(0);
         layout.workspace_manifest = Some(bank_manifest.clone());
     }
-    let spark_refusal = input.plan(&spark_opts).unwrap();
-    assert!(
-        !spark_refusal.placement_supported && !spark_refusal.executable(),
-        "ragged Spark offload must fail closed until PR 4 (#1615)"
-    );
-    assert!(
-        spark_refusal.hints.iter().any(|h| h.what.contains("#1615")),
-        "ragged Spark refusal must cite #1615: {:?}",
-        spark_refusal.hints
-    );
+    // Leave both compact and full layers on the Sparks even when every layer fits on RTX.
+    spark_opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(2));
+    let spark_report = input.plan(&spark_opts).unwrap();
+    assert!(spark_report.placement_supported && spark_report.executable(), "{:?}", spark_report.hints);
+    assert_eq!(spark_report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+    assert_device_owners_zero_other(&spark_report, "ragged Spark");
 
     // 4. Structural catalog fail-closed checks on tiny ragged NemoChonk fixture:
     //    (a) 128 * full_blocks != cfg.moe.expert_hidden_dim fails closed;
@@ -11974,7 +11974,7 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
 /// - End-to-end `2x RTX PRO 6000` (0 Sparks, `--mtp 0`) `PlanInput::plan` -> `Serving` with
 ///   exact KV pool tokens & per-rank VRAM;
 /// - Fail-closed on `--mtp 3` (Option 1: quantized MTP pair projections), `EXPERT_SWAP_BOUNDARY != off`,
-///   `sparks > 0` (PR 4 `#1615`), and missing `-ragged` AOT exports.
+///   and missing `-ragged` AOT exports.
 #[test]
 fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_and_kv_pool() {
     use crate::families::nemochonk::fitq2::{plan_trunk_routed_staging, Fitq2Catalog};
@@ -12062,7 +12062,7 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
             &cat,
             &Fitq2BankFixtureOpts {
                 rtx_worlds: vec![2],
-                spark_worlds: vec![],
+                spark_worlds: vec![2],
                 include_mtp: false,
                 ..Default::default()
             },
@@ -12113,7 +12113,7 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
             );
         }
 
-        // Fail-closed checks on real package: --mtp 3, EXPERT_SWAP_BOUNDARY=static|on, 2 Sparks, missing -ragged.
+        // Fail-closed checks on real package: --mtp 3, EXPERT_SWAP_BOUNDARY=static|on, missing -ragged.
         let mut mtp_opts = opts.clone();
         mtp_opts.layout.as_mut().unwrap().native_mtp_layers = 3;
         assert!(!input.plan(&mtp_opts).unwrap().placement_supported, "{label}: --mtp 3 must fail closed");
@@ -12132,8 +12132,11 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
             layout.host_cache_bytes = Some(0);
             layout.workspace_manifest = Some(bank_manifest.clone());
         }
+        spark_opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(2));
         let spark_r = input.plan(&spark_opts).unwrap();
-        assert!(!spark_r.placement_supported && spark_r.hints.iter().any(|h| h.what.contains("#1615")));
+        assert!(spark_r.placement_supported && spark_r.executable(), "{label}: {:?}", spark_r.hints);
+        assert_eq!(spark_r.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+        assert_device_owners_zero_other(&spark_r, label);
 
         let no_ragged_dir = tempfile::tempdir().unwrap();
         let no_ragged_manifest = write_synthetic_nemochonk_fitq2_program_bank(

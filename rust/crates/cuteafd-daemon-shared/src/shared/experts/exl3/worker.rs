@@ -513,11 +513,16 @@ impl<'a> Exl3Worker<'a> {
     /// including that each export carries the requested decode schedule.
     pub fn validate_exports(directory: &Path, capacity: u32, rank: usize, exports: Exl3Exports)
         -> Result<()> {
+        Self::validate_exports_for(directory, capacity, rank, exports, false)
+    }
+
+    pub(crate) fn validate_exports_for(directory: &Path, capacity: u32, rank: usize, exports: Exl3Exports,
+        ragged: bool) -> Result<()> {
         ensure!(rank < 8, "EXL3 worker rank must be 0..7");
         exports.validate(Exl3RowPolicy::active())?;
         for c in exports.capacities(capacity)? {
-            exports.check_export(directory, c)?;
-            Exl3Execution::validate_artifact(&exports.directory(directory, c))?;
+            exports.check_export_for(directory, c, ragged)?;
+            Exl3Execution::validate_artifact(&exports.directory_for(directory, c, ragged))?;
         }
         Ok(())
     }
@@ -578,7 +583,7 @@ impl<'a> Exl3Worker<'a> {
         let capacities = exports.capacities(capacity)?;
         let mut paths = Vec::with_capacity(packages.len());
         for entry in packages {
-            let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(&entry.package, c)).collect();
+            let directories: Vec<_> = capacities.iter().map(|&c| exports.directory_for(&entry.package, c, entry.ragged)).collect();
             Exl3ReductionPlan::new(&directories)?;
             paths.push(directories);
         }
@@ -884,7 +889,7 @@ impl<'a> Exl3Worker<'a> {
         let mut reduction_plans = Vec::with_capacity(active.len());
         let mut paths = Vec::with_capacity(active.len());
         for (entry, _) in &active {
-            let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(&entry.package, c)).collect();
+            let directories: Vec<_> = capacities.iter().map(|&c| exports.directory_for(&entry.package, c, entry.ragged)).collect();
             reduction_plans.push(Exl3ReductionPlan::new(&directories)?);
             paths.push(directories);
         }
@@ -912,7 +917,7 @@ impl<'a> Exl3Worker<'a> {
                 let module = match pkg_modules.as_mut() {
                     Some(pm) => pm.next().context("missing warmed EXL3 capacity")?,
                     // SAFETY: validated trusted packages on the current owner device.
-                    None => unsafe { Exl3Modules::load(library, &exports.directory(&entry.package, c), input_format)? },
+                    None => unsafe { Exl3Modules::load(library, &exports.directory_for(&entry.package, c, entry.ragged), input_format)? },
                 };
                 // SAFETY: this worker serializes all executions sharing the arena.
                 let execution = unsafe {

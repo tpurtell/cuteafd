@@ -8,6 +8,7 @@
 //! routed expert restaging) in the lanes of the staging [`ring`], and writes
 //! directly into preplanned arena views with zero retained dense or planar copies.
 mod ring;
+pub(crate) use ring::{fill_routed_scales, routed_tiles};
 pub use ring::{Fitq2Stager, StagingTimes};
 
 use crate::shared::{
@@ -1856,16 +1857,19 @@ mod tests {
     /// (trailing zero-fill AFTER splitting: `0.0_f32` `s_row`, copy of a real staged tile
     /// of the same code, and `+1.0_f16` (`0x3c00`) intermediate signs) for both `InputMajor`
     /// and `N64Major`, across planar (`fq2p5`), `fq4`, and `fq6`, plus fail-closed checks
-    /// for bad real `s_row`, `n_e < world`, and SparkNest push.
+    /// for bad real `s_row` and SparkNest push parity, including empty compact rank slices.
     #[test]
     fn ragged_must1_split_first_and_must2_trailing_zero_fill_both_tile_orders() -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::{
             fixture::{linear_record, signs_record, write_package},
             RaggedExpertShard, RAGGED_FEATURE, SIGN_POS_F16_BITS,
         };
-        use cuteafd_loader_placement::{
-            formats::fitq2::plan_routed_layer_staging,
-            push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
+        use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging;
+        use crate::shared::{experts::service::sparknest_namespace, memory::push_fitq2::check_landing_at};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let push = |dir: &std::path::Path, plan: &RoutedLayerStaging| {
+            check_landing_at(dir, dir, std::slice::from_ref(plan), &library)
         };
 
         let make_pos_srow = |n: usize, seed: u32| -> Vec<u8> {
@@ -1956,6 +1960,7 @@ mod tests {
                     "layers": { "3": { "full_blocks": 4, "blocks": blocks.to_vec() } }
                 });
             });
+            sparknest_namespace(dir.path())?;
             Ok((dir, raw))
         };
 
@@ -1983,19 +1988,7 @@ mod tests {
                 })?;
                 assert!(!emitted_tables.iter().any(|n| n == "ragged_map"));
 
-                // SparkNest push must refuse trailing-filled layers in PR 1/PR 3.
-                let arena_bytes = plan.arena_layout("routed")?.bytes() as u64;
-                let push_err = Fitq2RoutedSigns::plan(&[&plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
-                    .err()
-                    .expect("Fitq2RoutedSigns::plan must fail closed on ragged trailing zero-fill");
-                assert!(push_err.to_string().contains("ragged FITQ 2.0 trailing zero-fill"), "{push_err:#}");
-                let mut builder = Builder::new(dir.path(), vec![arena_bytes * 2]);
-                let mat_err = builder
-                    .fitq2_routed_matrices(dir.path(), &[&plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
-                    .err()
-                    .expect("Builder::fitq2_routed_matrices must fail closed on ragged trailing zero-fill");
-                assert!(mat_err.to_string().contains("ragged FITQ 2.0 trailing zero-fill"), "{mat_err:#}");
-
+                push(dir.path(), &plan)?;
                 let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
                 stager.routed_layer(&plan, &mut sink)?;
                 sink.verify_complete()?;
@@ -2107,6 +2100,8 @@ mod tests {
             let bad_view = CheckpointView::select(bad_dir.path(), CoreView::Original)?;
             let plan = plan_routed_layer_staging(&bad_view, "layers.3", 2, 0, false, true, ExpertTileOrder::InputMajor)?;
             assert!(!plan.is_ragged());
+            let err = push(bad_dir.path(), &plan).expect_err("invalid pushed s_row");
+            assert!(format!("{err:#}").contains("not normal and positive"), "{label}: {err:#}");
             let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
             let err = stage_routed_layer(bad_dir.path(), &plan, &mut sink)
                 .err()
@@ -2135,7 +2130,7 @@ mod tests {
         // - e=2 (fq6, n_e=4): rank 0 has 2 blocks, rank 1 has 2 blocks
         // Verifies prefix-sum offsets, 3*E ragged_map upload via routed_initial_words, 16B empty
         // stubs, zeroed intermediate_rotations tails, rank-asymmetric TP2 arenas, PR 2's
-        // validate_ragged_map, and fail-closed on spark=true / N64Major / SparkNest push!
+        // validate_ragged_map, and SparkNest parity on RTX and Spark.
         {
             use crate::shared::experts::exl3::{
                 execution::validate_ragged_map,
@@ -2148,13 +2143,14 @@ mod tests {
             let cview = CheckpointView::select(cdir.path(), CoreView::Original)?;
             let mut cstager = Fitq2Stager::new(cdir.path());
 
-            // Fail closed on Spark (PR 4 #1615) and N64Major for compact ragged layers.
-            let spark_err = format!(
-                "{:#}",
-                plan_routed_layer_staging(&cview, "layers.3", 2, 0, true, false, ExpertTileOrder::InputMajor)
-                    .unwrap_err()
-            );
-            assert!(spark_err.contains("#1615"), "spark compact ragged must cite #1615: {spark_err}");
+            // Both Spark tile orders include rank 1's empty expert slice.
+            for rank in [0usize, 1] {
+                for order in [ExpertTileOrder::InputMajor, ExpertTileOrder::N64Major] {
+                    let plan = plan_routed_layer_staging(&cview, "layers.3", 2, rank, true, true, order)?;
+                    assert!(plan.is_ragged());
+                    push(cdir.path(), &plan)?;
+                }
+            }
             assert!(
                 plan_routed_layer_staging(&cview, "layers.3", 2, 0, false, false, ExpertTileOrder::N64Major).is_err(),
                 "compact ragged must reject N64Major"
@@ -2183,24 +2179,15 @@ mod tests {
                 })?;
                 assert_eq!(emitted.get("ragged_map").map(Vec::as_slice), Some(rmap.as_slice()));
 
-                // SparkNest push refuses compact ragged layers citing PR 4 #1615.
-                let arena_bytes = plan.arena_layout("routed")?.bytes() as u64;
-                let sign_err = format!(
-                    "{:#}",
-                    Fitq2RoutedSigns::plan(&[plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
-                        .err()
-                        .expect("compact ragged Fitq2RoutedSigns::plan must fail closed")
+                push(cdir.path(), plan)?;
+                let layer = V41Exl3Layer::Backbone(3);
+                let verify = |plan| crate::shared::experts::exl3::fitq2::verify_fitq2_layer_identity(
+                    layer, plan, Some(&cview),
                 );
-                assert!(sign_err.contains("#1615"), "rank={rank}: {sign_err}");
-                let mut builder = Builder::new(cdir.path(), vec![arena_bytes * 2]);
-                let mat_err = format!(
-                    "{:#}",
-                    builder
-                        .fitq2_routed_matrices(cdir.path(), &[plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
-                        .err()
-                        .expect("compact ragged Builder::fitq2_routed_matrices must fail closed")
-                );
-                assert!(mat_err.contains("#1615"), "rank={rank}: {mat_err}");
+                verify(plan)?;
+                let mut wrong = plan.clone();
+                wrong.ragged_map.as_mut().unwrap()[plan.experts] ^= 1;
+                assert!(verify(&wrong).is_err(), "stale map must not bind");
 
                 // Stage into HostArenaSink and verify full coverage + exact zeroed tails.
                 let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);

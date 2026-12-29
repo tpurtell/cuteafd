@@ -206,7 +206,7 @@ fn convert<'a>(job: &StagingJob<'a>, source: &[u8], out: &mut [u8]) -> Result<Ve
             StagingOp::RoutedTiles(p) => {
                 if unit.out == 0 { put(p.tiles_buffer.as_str().into(), p.tiles_offset, stored); }
                 else {
-                    routed_tiles(p, src, dst).with_context(|| p.record_name.clone())?;
+                    routed_tiles(p, p.global_shape[0] / 16 * p.tile_bytes, src, dst).with_context(|| p.record_name.clone())?;
                     put(p.tiles_buffer.as_str().into(), p.tiles_offset, converted);
                 }
             }
@@ -216,16 +216,7 @@ fn convert<'a>(job: &StagingJob<'a>, source: &[u8], out: &mut [u8]) -> Result<Ve
                 if unit.out == 0 {
                     put(p.srow_buffer.as_str().into(), p.srow_offset, stored);
                 } else {
-                    ensure!(
-                        src.len() <= dst.len() && src.len() % 4 == 0 && dst.len() % 4 == 0,
-                        "{}: invalid ragged s_row staging extent (src={}, dst={})",
-                        p.record_name,
-                        src.len(),
-                        dst.len()
-                    );
-                    validate_fitq_row_scale(&p.record_name, src, Exl3Codebook::FitqF32)?;
-                    dst[..src.len()].copy_from_slice(src);
-                    dst[src.len()..].fill(0);
+                    fill_routed_scales(p, src, dst)?;
                     put(p.srow_buffer.as_str().into(), p.srow_offset, converted);
                 }
             }
@@ -302,13 +293,24 @@ fn stage_words(marker: u32, transform: TileWordTransform, tile: usize, src: &[u8
     Ok(())
 }
 
-/// `src` runs from the rank's first tile to its last, with the other ranks' tiles between its rows.
-/// When `p.has_trailing_zero_fill()` is true (MUST 2 `ZeroFilledFull`), stages the real split
-/// blocks first and fills trailing N-tiles (FC1) or K-tiles (Down) with a copy of a real staged
-/// tile from this same expert/projection (guaranteed valid codebook stream for `p.marker`).
-fn routed_tiles(p: &RoutedProjectionSource, src: &[u8], dst: &mut [u8]) -> Result<()> {
+/// Only the real rows are checked against the on-disk scale contract. The padded
+/// rows are zero by construction, for both mounted and pushed projections.
+pub(crate) fn fill_routed_scales(p: &RoutedProjectionSource, src: &[u8], dst: &mut [u8]) -> Result<()> {
+    ensure!(
+        src.len() <= dst.len() && src.len() % 4 == 0 && dst.len() % 4 == 0,
+        "{}: invalid ragged s_row staging extent (src={}, dst={})", p.record_name, src.len(), dst.len()
+    );
+    validate_fitq_row_scale(&p.record_name, src, Exl3Codebook::FitqF32)?;
+    dst[..src.len()].copy_from_slice(src);
+    dst[src.len()..].fill(0);
+    Ok(())
+}
+
+/// `src` starts at this rank's first tile. The stride includes the other ranks'
+/// tiles for mount. Push delivers only this rank's real tiles, in consecutive rows.
+/// Padded positions use the first real staged tile of the same projection.
+pub(crate) fn routed_tiles(p: &RoutedProjectionSource, stride: usize, src: &[u8], dst: &mut [u8]) -> Result<()> {
     let tile = p.tile_bytes;
-    let stride = p.global_shape[0] / 16 * tile;
     let real_n_tiles = p.n_tile_range.len();
     let real_k_tiles = p.k_tile_range.len();
     let local_n_tiles = p.local_shape[0] / 16;
