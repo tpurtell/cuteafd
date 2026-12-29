@@ -2663,7 +2663,7 @@ impl Opened {
             let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
                 &self.cfg,
                 &exec.owners,
-                false,
+                plan.shape.attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
                 args.kv_format,
             )?;
             Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
@@ -2735,7 +2735,7 @@ impl Opened {
                         let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
                             &self.cfg,
                             &exec.owners,
-                            false,
+                            plan.shape.attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
                             args.kv_format,
                         )?;
                         spark_kv_plan = Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
