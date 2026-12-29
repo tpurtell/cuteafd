@@ -33,6 +33,7 @@ use cuteafd_loader_io::{
         },
         fitq2::{self as io_fitq2, slots::SlotPrograms, A8Block, Bf16Rows, Kind, Manifest, Record},
     },
+    media::vision_contracts::pixtral::NemoChonkPixtralContract,
     read_json_file, RoutedExpertShape, SafetensorsTensorMetadata,
 };
 use cuteafd_loader_placement::{
@@ -52,13 +53,12 @@ use cuteafd_loader_placement::{
         },
         trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout},
     },
-    media::still_tower::{StillTowerInventory, StillTowerKind},
+    media::still_tower::StillTowerInventory,
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
         fitq_decode::{self, RoutedPrograms},
         fitq_prefill,
     },
-    serving_capacity::WeightArenaLayout,
 };
 use serde_json::Value;
 
@@ -821,9 +821,6 @@ pub struct Fitq2Catalog {
     pub has_mtp: bool,
     pub mtp_routed_is_fitq2: bool,
     pub has_vision: bool,
-    /// True iff the bundled Pixtral vision tower contains native FITQ 2.0 `Kind::NativeVisionFq6`
-    /// records (PR 1 requires `VISION=off` / `VISION=auto` -> off until `#1616` implements execution).
-    pub vision_is_fitq2_fq6: bool,
     /// True iff `tok_embeddings.weight` is stored as `Kind::Int8Row` (`Bf16Rows` load decode).
     /// Note: NemoChonk does not yet track a `Phase::Load` host staging ledger (`MountLoad` /
     /// `fitq2_lanes`) in `placement/families/nemochonk.rs`; runtime staging records
@@ -846,7 +843,7 @@ pub struct Fitq2Catalog {
     /// `InputRotated` head, exact BF16 trunk DSA `wk`/`wv`, and native MXFP4 MTP experts when `!mtp_routed_is_fitq2`).
     pub exact_tensors: Vec<(String, Vec<usize>, u64)>,
     /// Logical `SafetensorsTensorMetadata` (with physical `byte_offset`/`byte_length`) for every
-    /// `Kind::Exact` record, used for Pixtral validation and direct physical-offset staging.
+    /// `Kind::Exact` record, used for direct physical-offset staging.
     pub exact_headers: Vec<SafetensorsTensorMetadata>,
     /// Logical `name -> (shard_filename, logical_meta_with_physical_offset)` for `RankWeights`.
     pub exact_shards: BTreeMap<String, (String, SafetensorsTensorMetadata)>,
@@ -1067,7 +1064,7 @@ impl Fitq2Catalog {
 
         // 3. Validate native exact tensors, load-decoded Bf16Rows tensors (`int8row` embedding,
         //    `InputRotated` head), exact BF16 trunk DSA `wk`/`wv`, and optional Pixtral vision
-        //    (pure exact BF16 OR stock FITQ 2.0 mixed BF16 + `NativeVisionFq6`).
+        //    (exact BF16, or `fq6` matrices decoded to BF16 while loading).
         let mtp_form = if has_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
         let exact_contract = expected_exact_contract(cfg, mtp_form, has_vision);
         let mut exact_tensors = Vec::with_capacity(exact_contract.len() + 32);
@@ -1075,7 +1072,6 @@ impl Fitq2Catalog {
         let mut exact_shards = BTreeMap::new();
         let mut embedding_is_int8row = false;
         let mut head_is_input_rotated = false;
-        let mut vision_is_fitq2_fq6 = false;
 
         // 3a. Optional `InputRotated` output head (`Bf16Rows` load decode, whole BF16 on `head_rank`).
         if !core_projections.contains_key("output") {
@@ -1124,7 +1120,7 @@ impl Fitq2Catalog {
         }
 
         // 3c. Expected exact contract entries (with Int8Row embedding, quantized MTP linears, and
-        //     mixed BF16 + NativeVisionFq6 vision accepted cleanly).
+        //     load-decoded `fq6` vision matrices accepted cleanly).
         for (name, (dtype, shape)) in &exact_contract {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             if core_projections.contains_key(stem) {
@@ -1153,18 +1149,13 @@ impl Fitq2Catalog {
             }
             if has_vision
                 && weights::is_vision_tensor(name)
-                && matches!(rec.kind, Kind::NativeVisionFq6 { .. })
+                && matches!(rec.kind, Kind::Decoded { .. })
             {
                 ensure!(
-                    shape.len() == 2 && *dtype == DType::Bf16 && name.ends_with(".weight"),
-                    "{name}: NativeVisionFq6 is only valid on 2D BF16 vision linear weights"
-                );
-                ensure!(
                     rec.shape == *shape,
-                    "{name}: NativeVisionFq6 shape {:?} differs from expected {shape:?}",
+                    "{name}: vision matrix shape {:?} differs from expected {shape:?}",
                     rec.shape
                 );
-                vision_is_fitq2_fq6 = true;
                 accounted.insert(name.clone());
                 continue;
             }
@@ -1286,7 +1277,7 @@ impl Fitq2Catalog {
         }
 
         // 5. Exhaustive audit: every remaining record in `manifest.records` must be a valid
-        //    `Kind::Signs` record (block 128 for core/routed; valid bitset for native fq6 vision);
+        //    `Kind::Signs` record of block 128;
         //    zero stray or unvalidated records allowed.
         for (name, rec) in &manifest.records {
             if accounted.contains(name) {
@@ -1297,9 +1288,8 @@ impl Fitq2Catalog {
                     let [n] = rec.shape.as_slice() else {
                         bail!("{name}: invalid FITQ 2.0 signs shape {:?}", rec.shape);
                     };
-                    let allow_non128_vision = vision_is_fitq2_fq6 && *n > 0;
                     ensure!(
-                        (*n > 0 && *n % FITQ2_ROTATION_WIDTH == 0) || allow_non128_vision,
+                        *n > 0 && *n % FITQ2_ROTATION_WIDTH == 0,
                         "{name}: FITQ 2.0 signs length {n} must be a multiple of {FITQ2_ROTATION_WIDTH}"
                     );
                     let bits = rec
@@ -1358,7 +1348,6 @@ impl Fitq2Catalog {
             has_mtp,
             mtp_routed_is_fitq2,
             has_vision,
-            vision_is_fitq2_fq6,
             embedding_is_int8row,
             head_is_input_rotated,
             is_ragged,
@@ -1461,42 +1450,24 @@ impl Fitq2Catalog {
         }
     }
 
-    /// Build the exact bundled Pixtral 30L `StillTowerInventory` from the validated logical
-    /// FITQ 2.0 exact headers (never relying on opaque physical safetensors part names).
+    /// The bundled Pixtral tower, resident as BF16; its `fq6` matrices are decoded while loading.
+    /// Its settings are those of `params.json`, which the view's config carries.
     pub fn vision_inventory(
         &self,
         cfg: &NemoChonkConfig,
-        config: &Value,
+        view: &CheckpointView,
     ) -> Result<Option<StillTowerInventory>> {
-        if !self.has_vision || self.vision_is_fitq2_fq6 {
+        if !self.has_vision {
             return Ok(None);
         }
         let vis = cfg
             .vision
             .as_ref()
             .context("NemoChonk FITQ 2.0 vision inventory requires vision_encoder config")?;
-        use cuteafd_loader_io::media::vision_contracts::pixtral;
-        let contract = pixtral::NemoChonkPixtralContract::from_params(config)?;
-        contract.validate_tensors(self.exact_headers.iter())?;
-        let max_output_rows = vis.max_merged_tokens();
-        let limit = contract.max_merged_tokens();
-        ensure!(
-            (1..=limit).contains(&max_output_rows),
-            "Pixtral still tower merged rows {max_output_rows} outside 1..={limit}"
-        );
-        let arena = WeightArenaLayout::new("nemochonk/vision", contract.resident_regions())?;
-        ensure!(
-            arena.bytes() as u64 == contract.resident_weight_bytes(),
-            "Pixtral packed vision arena differs from contract"
-        );
-        let scratch = pixtral::scratch_bytes(max_output_rows as u64, contract.lm_hidden)?;
-        Ok(Some(StillTowerInventory {
-            kind: StillTowerKind::Pixtral,
-            arena,
-            scratch,
-            max_output_rows,
-            decoded_host_bytes: 0,
-        }))
+        let contract = NemoChonkPixtralContract::from_params(&view.config()?)?;
+        let manifest = view.fitq2().context("NemoChonk FITQ 2.0 vision inventory requires a manifest")?;
+        let host = contract.check_fitq2(manifest)?;
+        StillTowerInventory::pixtral(&contract, vis.max_merged_tokens(), host).map(Some)
     }
 }
 

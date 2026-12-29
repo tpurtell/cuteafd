@@ -8,6 +8,7 @@ use cuteafd_core::DType;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use crate::formats::fitq2::{Bf16Rows, Kind, Manifest, Record, FITQ2_FQ6_MARKER};
 use crate::SafetensorsTensorMetadata;
 
 /// Native tower selector (`cuteafd_ffi::vision::MISTRAL_RESERVED`).
@@ -69,6 +70,22 @@ pub fn is_vision_tensor(name: &str) -> bool {
         || name == "vision_language_adapter.w_out.weight"
 }
 
+/// The matrices that a FITQ 2.0 package may store as `fq6`, as patterns of
+/// [`Forms::decoded`](crate::formats::fitq2::Forms::decoded): they are decoded to BF16 while loading.
+/// The patch convolution and the norms are always BF16.
+pub const DECODED_MATRICES: &[&str] = &[
+    "vision_encoder.transformer.layers.*.attention.wq.weight",
+    "vision_encoder.transformer.layers.*.attention.wk.weight",
+    "vision_encoder.transformer.layers.*.attention.wv.weight",
+    "vision_encoder.transformer.layers.*.attention.wo.weight",
+    "vision_encoder.transformer.layers.*.feed_forward.w1.weight",
+    "vision_encoder.transformer.layers.*.feed_forward.w2.weight",
+    "vision_encoder.transformer.layers.*.feed_forward.w3.weight",
+    "patch_merger.merging_layer.weight",
+    "vision_language_adapter.w_in.weight",
+    "vision_language_adapter.w_out.weight",
+];
+
 /// Validated Pixtral 30L contract parsed from NemoChonk's `params.json`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NemoChonkPixtralContract {
@@ -95,6 +112,7 @@ impl NemoChonkPixtralContract {
             ("intermediate_size", INTERMEDIATE),
             ("patch_size", PATCH),
             ("spatial_merge_size", MERGE),
+            ("num_channels", 3),
         ] {
             let got = v.get(name).and_then(Value::as_u64);
             ensure!(
@@ -102,33 +120,27 @@ impl NemoChonkPixtralContract {
                 "NemoChonk vision_encoder.{name}={got:?}; expected {expected}"
             );
         }
-        let channels = v.get("num_channels").and_then(Value::as_u64).unwrap_or(3);
-        ensure!(channels == 3, "NemoChonk vision_encoder.num_channels={channels}; expected 3");
         let rope_theta = v.get("rope_theta").and_then(Value::as_f64);
         ensure!(
             rope_theta == Some(10000.0),
             "NemoChonk vision_encoder.rope_theta={rope_theta:?}; expected 10000.0"
         );
-        let pre_norm = v
-            .get("add_pre_mm_projector_layer_norm")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let flag = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_bool)
+                .with_context(|| format!("NemoChonk params.json lacks vision_encoder.{k}"))
+        };
+        let pre_norm = flag("add_pre_mm_projector_layer_norm")?;
         ensure!(
             pre_norm,
             "NemoChonk Pixtral tower requires add_pre_mm_projector_layer_norm=true"
         );
-        let adapter_bias = v
-            .get("adapter_bias")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let adapter_bias = flag("adapter_bias")?;
         ensure!(
             !adapter_bias,
             "NemoChonk Pixtral tower requires adapter_bias=false"
         );
-        let tanh_gelu = v
-            .get("projector_gelu_tanh_approximate")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let tanh_gelu = flag("projector_gelu_tanh_approximate")?;
         let lm_hidden = config
             .get("dim")
             .and_then(Value::as_u64)
@@ -146,14 +158,10 @@ impl NemoChonkPixtralContract {
             (norm_eps - 1e-5).abs() < 1e-12,
             "NemoChonk Pixtral norm_eps={norm_eps}; expected 1e-5"
         );
-        let image_size = v
-            .get("image_size")
-            .and_then(Value::as_u64)
-            .context("NemoChonk vision_encoder lacks image_size")?;
         let max_image_size = v
             .get("max_image_size")
             .and_then(Value::as_u64)
-            .unwrap_or(image_size);
+            .context("NemoChonk params.json lacks vision_encoder.max_image_size")?;
         let max_image_size = usize::try_from(max_image_size).context("max_image_size overflow")?;
         let cell = PATCH * MERGE;
         ensure!(
@@ -165,7 +173,7 @@ impl NemoChonkPixtralContract {
             let raw = v
                 .get(k)
                 .and_then(Value::as_u64)
-                .with_context(|| format!("NemoChonk vision_encoder lacks {k}"))?;
+                .with_context(|| format!("NemoChonk params.json lacks vision_encoder.{k}"))?;
             u32::try_from(raw).with_context(|| format!("NemoChonk vision_encoder.{k} overflows u32"))
         };
         let image_token_id = token_id("image_token_id")?;
@@ -253,6 +261,86 @@ impl NemoChonkPixtralContract {
         regions.push((format!("tok_embeddings.weight[{}]", self.image_end_token_id), row_bytes));
         regions.push(("rotary.inv_freq".into(), (HEAD_DIM / 2) * 4));
         regions
+    }
+
+    /// Check the tower of a FITQ 2.0 package: exact BF16 tensors and `fq6` matrices that become BF16
+    /// while loading. Any other code, rotation, shape or part size is refused by name. Returns the
+    /// largest host workspace of one matrix decoder; the resident tower is the BF16 one either way.
+    pub fn check_fitq2(&self, manifest: &Manifest) -> Result<u64> {
+        let part = |name: &str, record: &Record, field: &str, bytes: usize| {
+            let part = record.parts.get(field).with_context(|| format!("{name}: missing part {field}"))?;
+            ensure!(
+                part.byte_length == bytes as u64 && (field != "data" || part.dtype == DType::Bf16),
+                "{name}: part {field} has {} B of {:?}; expected {bytes} B{}",
+                part.byte_length,
+                part.dtype,
+                if field == "data" { " of BF16" } else { "" }
+            );
+            Ok(())
+        };
+        let mut host = 0;
+        let expected = self.tower_tensors();
+        for (name, shape) in &expected {
+            let record = manifest
+                .records
+                .get(name)
+                .with_context(|| format!("missing Pixtral vision tensor {name}"))?;
+            ensure!(record.shape == *shape, "{name}: shape {:?}; expected {shape:?}", record.shape);
+            match &record.kind {
+                Kind::Exact => {
+                    part(name, record, "data", shape.iter().product::<usize>() * 2)?;
+                }
+                Kind::Decoded { marker: FITQ2_FQ6_MARKER, rot_in: 128, rot_out: 1, sign_in } => {
+                    ensure!(shape.len() == 2, "{name}: only the tower's matrices may be fq6");
+                    let (rows, cols) = (shape[0], shape[1]);
+                    part(name, record, "streams", rows * cols * 6 / 8)?;
+                    part(name, record, "s_row", rows * 4)?;
+                    let signs = manifest
+                        .records
+                        .get(sign_in)
+                        .with_context(|| format!("{name}: missing input signs {sign_in}"))?;
+                    ensure!(
+                        signs.kind == Kind::Signs && signs.shape == [cols],
+                        "{name}: input signs {sign_in} do not hold {cols} values"
+                    );
+                    part(sign_in, signs, "bits", cols / 8)?;
+                    host = host.max(Bf16Rows::host_bytes(&record.kind, [rows, cols])?);
+                }
+                kind => anyhow::bail!(
+                    "{name}: the Pixtral tower loads exact BF16 tensors and fq6 matrices with rotations 128 and 1, not {kind:?}"
+                ),
+            }
+        }
+        let found = manifest.records.keys().filter(|name| is_vision_tensor(name)).count();
+        ensure!(
+            found == expected.len(),
+            "unexpected Pixtral vision tensor count: found {found}, expected {}",
+            expected.len()
+        );
+        let name = "tok_embeddings.weight";
+        let embedding = manifest.records.get(name).with_context(|| format!("missing {name} for the image marker rows"))?;
+        ensure!(
+            matches!(embedding.kind, Kind::Exact | Kind::Int8Row),
+            "{name}: the image marker rows need BF16 or int8row, not {:?}",
+            embedding.kind
+        );
+        let vocab = embedding.shape.first().copied().unwrap_or(0);
+        ensure!(
+            embedding.shape == [vocab, self.lm_hidden]
+                && (self.image_break_token_id.max(self.image_end_token_id) as usize) < vocab,
+            "{name}: shape {:?} does not hold markers [{}, {}] of width {}",
+            embedding.shape,
+            self.image_break_token_id,
+            self.image_end_token_id,
+            self.lm_hidden
+        );
+        if embedding.kind == Kind::Exact {
+            part(name, embedding, "data", vocab * self.lm_hidden * 2)?;
+        } else {
+            part(name, embedding, "scale", vocab * 2)?;
+            part(name, embedding, "u8", vocab * self.lm_hidden)?;
+        }
+        Ok(host as u64)
     }
 
     /// Exact 256-byte aligned resident weight arena bytes, matching `NativeVision::required`
@@ -435,5 +523,136 @@ mod tests {
         assert_eq!(c1536.max_merged_tokens(), 3025);
         assert_eq!(c1536.max_span_tokens(), 3080);
         assert_eq!(c1536.merged_capacity(3080), 3025);
+    }
+
+    #[test]
+    fn every_setting_must_be_in_params_json_and_the_error_names_it() {
+        for key in [
+            "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads", "patch_size",
+            "spatial_merge_size", "num_channels", "max_image_size", "rope_theta", "add_pre_mm_projector_layer_norm",
+            "adapter_bias", "projector_gelu_tanh_approximate", "image_token_id", "image_break_token_id",
+            "image_end_token_id",
+        ] {
+            let mut params = sample_params(5632);
+            params["vision_encoder"].as_object_mut().unwrap().remove(key).unwrap();
+            let error = format!("{:#}", NemoChonkPixtralContract::from_params(&params).unwrap_err());
+            assert!(error.contains(key), "{key}: {error}");
+        }
+    }
+
+    const GATES: [&str; 2] = [
+        "vision_encoder.transformer.layers.1.feed_forward.w1.weight",
+        "vision_encoder.transformer.layers.2.feed_forward.w1.weight",
+    ];
+
+    /// The records of a package whose matrices are `fq6` except `exact`.
+    fn stored(contract: &NemoChonkPixtralContract, exact: &[&str]) -> Manifest {
+        let record = |kind: Kind, shape: &[usize], parts: &[(&str, DType, usize)]| Record {
+            kind,
+            shape: shape.to_vec(),
+            layer: -1,
+            role: "vision".into(),
+            shard: "model.safetensors".into(),
+            parts: parts
+                .iter()
+                .map(|(field, dtype, bytes)| {
+                    let part = SafetensorsTensorMetadata {
+                        name: (*field).into(),
+                        dtype: dtype.clone(),
+                        shape: vec![*bytes],
+                        byte_offset: 0,
+                        byte_length: *bytes as u64,
+                    };
+                    ((*field).to_owned(), part)
+                })
+                .collect(),
+        };
+        let mut records = std::collections::BTreeMap::new();
+        for (name, shape) in contract.tower_tensors() {
+            if shape.len() == 2 && !exact.contains(&name.as_str()) {
+                let sign_in = format!("VISION.in.{name}");
+                records.insert(sign_in.clone(), record(Kind::Signs, &shape[1..], &[("bits", DType::from_safetensors("U32"), shape[1] / 8)]));
+                let kind = Kind::Decoded { marker: FITQ2_FQ6_MARKER, rot_in: 128, rot_out: 1, sign_in };
+                let parts = [("streams", DType::from_safetensors("U32"), shape[0] * shape[1] / 4 * 3), ("s_row", DType::F32, shape[0] * 4)];
+                records.insert(name, record(kind, &shape, &parts));
+            } else {
+                let bytes = shape.iter().product::<usize>() * 2;
+                records.insert(name, record(Kind::Exact, &shape, &[("data", DType::Bf16, bytes)]));
+            }
+        }
+        let lm = contract.lm_hidden;
+        records.insert(
+            "tok_embeddings.weight".into(),
+            record(Kind::Int8Row, &[64, lm], &[("scale", DType::F16, 128), ("u8", DType::U8, 64 * lm)]),
+        );
+        Manifest {
+            records,
+            shards: vec![],
+            a8: crate::formats::fitq2::A8Block::Default,
+            weights_sha256: String::new(),
+            addendum: None,
+            names_layers: "layers.".into(),
+            names_experts: "experts".into(),
+            ragged: None,
+        }
+    }
+
+    #[test]
+    fn stored_tower_may_mix_formats_and_decodes_within_one_matrix_workspace() {
+        for lm in [3072, 5632] {
+            let contract = NemoChonkPixtralContract::from_params(&sample_params(lm)).unwrap();
+            let kind = Kind::Decoded { marker: FITQ2_FQ6_MARKER, rot_in: 128, rot_out: 1, sign_in: "x".into() };
+            let widest = [[2048, 2048], [6144, 2048], [2048, 6144], [2048, 8192], [lm, 2048], [lm, lm]]
+                .map(|shape| Bf16Rows::host_bytes(&kind, shape).unwrap());
+            assert_eq!(contract.check_fitq2(&stored(&contract, &GATES)).unwrap(), *widest.iter().max().unwrap() as u64);
+            let all: Vec<_> = contract.tower_tensors().into_iter().map(|t| t.0).collect();
+            let all: Vec<_> = all.iter().map(String::as_str).collect();
+            assert_eq!(contract.check_fitq2(&stored(&contract, &all)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn stored_tower_refuses_every_other_record_by_name() {
+        let contract = NemoChonkPixtralContract::from_params(&sample_params(5632)).unwrap();
+        let refuse = |name: &str, edit: &dyn Fn(&mut Manifest)| {
+            let mut manifest = stored(&contract, &GATES);
+            edit(&mut manifest);
+            let error = format!("{:#}", contract.check_fitq2(&manifest).unwrap_err());
+            assert!(error.contains(name), "{name}: {error}");
+        };
+        let up = "vision_encoder.transformer.layers.1.feed_forward.w3.weight";
+        let norm = "vision_encoder.transformer.layers.1.ffn_norm.weight";
+        let sign = format!("VISION.in.{up}");
+        // A neighbour's format or sizes.
+        refuse(GATES[0], &|m| {
+            let kind = m.records[up].kind.clone();
+            m.records.get_mut(GATES[0]).unwrap().kind = kind;
+        });
+        refuse(up, &|m| m.records.get_mut(up).unwrap().kind = Kind::Exact);
+        refuse(up, &|m| m.records.get_mut(up).unwrap().shape = vec![2048, 6144]);
+        refuse(up, &|m| m.records.get_mut(up).unwrap().parts.get_mut("streams").unwrap().byte_length -= 96);
+        refuse(up, &|m| m.records.get_mut(up).unwrap().parts.get_mut("s_row").unwrap().byte_length -= 4);
+        refuse(GATES[0], &|m| m.records.get_mut(GATES[0]).unwrap().parts.get_mut("data").unwrap().dtype = DType::F16);
+        // Another code or rotation.
+        for (marker, rot_in, rot_out) in [(1035, 128, 1), (FITQ2_FQ6_MARKER, 16, 1), (FITQ2_FQ6_MARKER, 128, 64)] {
+            refuse(up, &|m| {
+                m.records.get_mut(up).unwrap().kind = Kind::Decoded { marker, rot_in, rot_out, sign_in: sign.clone() };
+            });
+        }
+        refuse(up, &|m| m.records.get_mut(up).unwrap().kind = Kind::Linear { marker: FITQ2_FQ6_MARKER, sign_in: sign.clone() });
+        refuse(norm, &|m| {
+            let kind = m.records[up].kind.clone();
+            m.records.get_mut(norm).unwrap().kind = kind;
+        });
+        // Missing and surplus records.
+        refuse(&sign, &|m| drop(m.records.remove(&sign)));
+        refuse(&sign, &|m| m.records.get_mut(&sign).unwrap().shape = vec![1024]);
+        refuse(norm, &|m| drop(m.records.remove(norm)));
+        refuse("tensor count", &|m| {
+            let record = m.records[norm].clone();
+            m.records.insert("vision_encoder.extra.weight".into(), record);
+        });
+        refuse("tok_embeddings.weight", &|m| drop(m.records.remove("tok_embeddings.weight")));
+        refuse("tok_embeddings.weight", &|m| m.records.get_mut("tok_embeddings.weight").unwrap().shape = vec![13, 5632]);
     }
 }

@@ -3838,6 +3838,8 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
     }
     cfg_json["quantization_config"] = qcfg;
     let cfg = NemoChonkConfig::from_params(&cfg_json).expect("valid NemoChonk FITQ 2.0 config");
+    // Packages carry the release's params.json beside config.json; the tower reads only that one.
+    std::fs::write(dir.join("params.json"), serde_json::to_vec(base_params).unwrap()).unwrap();
     std::fs::write(
         dir.join("config.json"),
         serde_json::to_vec(&cfg_json).unwrap(),
@@ -5548,7 +5550,7 @@ mod fitq2_native_tests {
             assert_eq!(cat.mtp_expert_backend().is_exl3(), mtp_fitq2);
             assert!(!cat.core_projections.is_empty());
             assert_eq!(cat.routed_manifest.experts.layers, cfg.n_layers);
-            assert_eq!(cat.vision_inventory(&cfg, &checkpoint.config).unwrap().is_some(), with_vision);
+            assert_eq!(cat.vision_inventory(&cfg, &view).unwrap().is_some(), with_vision);
 
             // NEMOCHONK.open + has_native_mtp_weights + fail-closed read_expert_catalog.
             let _model = NEMOCHONK
@@ -11691,11 +11693,11 @@ pub fn write_real_package_ragged_nemochonk_snapshot(
 ///   `Int8Row` embedding, `InputRotated` head (`Bf16Rows`), exact BF16 trunk DSA `wk`/`wv`,
 ///   mixed core codes (`fq4p5..fq6`, `plain8`), stock ungated bare `gate_up`/`down`, ragged
 ///   intermediate widths (`13..=56` blocks across 36 MoE layers + `mtp.0` `rec.layer == -1`),
-///   quantized `fq6` MTP pair projections, and mixed 211-`NativeVisionFq6` + 65-`Exact` vision;
+///   quantized `fq6` MTP pair projections, and a vision tower of 211 load-decoded `fq6` + 65 `Exact` records;
 /// - Plans 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, BOTH `--mtp 0` and `--mtp 3` (native `fq6`
 ///   MTP pair projections + standalone BF16 `weights_proj`/`gate`), `VISION=off` & `VISION=auto`
 ///   cleanly (`fits == true`, `executable() == true`, **`other_bytes == 0`**);
-/// - Fails closed on `VISION=rtx|spark` (`#1616`), `EXPERT_SWAP_BOUNDARY=static|on`, missing
+/// - Plans `VISION=auto|rtx` with the tower resident as BF16 (`#1616`); fails closed on `EXPERT_SWAP_BOUNDARY=static|on`, missing
 ///   dense trellis row policies for any of the 4 quantized MTP projections, mismatched
 ///   `128 * full_blocks != expert_hidden_dim`, and unlisted uniformly shrunk layers.
 #[test]
@@ -11734,11 +11736,11 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
     let manifest = view.fitq2().expect("FITQ 2.0 ragged manifest");
     assert_eq!(manifest.ragged.as_ref().unwrap().layers.len(), 37);
 
-    // Verify exact 211 NativeVisionFq6 + 65 Exact = 276 vision records.
+    // Verify exact 211 load-decoded fq6 + 65 Exact = 276 vision records.
     let vis_fq6 = manifest
         .records
         .values()
-        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
+        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::Decoded { .. }))
         .count();
     let vis_exact = manifest
         .records
@@ -11751,9 +11753,10 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
     assert!(cat_tp2.is_ragged);
     assert!(cat_tp2.embedding_is_int8row);
     assert!(cat_tp2.head_is_input_rotated);
-    assert!(cat_tp2.vision_is_fitq2_fq6);
     assert!(cat_tp2.has_mtp && cat_tp2.mtp_routed_is_fitq2 && cat_tp2.has_vision);
-    assert!(cat_tp2.vision_inventory(&cfg, &view.config().unwrap()).unwrap().is_none());
+    let tower = cat_tp2.vision_inventory(&cfg, &view).unwrap().expect("the fq6 tower's inventory");
+    assert_eq!(tower.arena.bytes(), 3_394_304_256, "the tower is resident as BF16");
+    assert!(tower.decoded_host_bytes > 0);
     assert!(!cat_tp2.core_projections.contains_key("output"));
 
     // All 4 MTP pair/indexer/LatentMoE projections stay packed native `fq6` (NEVER decompressed via
@@ -11863,7 +11866,7 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
     };
 
     for mtp_depth in [0usize, 3] {
-        for vision_mode in [MediaMode::Off, MediaMode::Auto] {
+        for vision_mode in [MediaMode::Off, MediaMode::Auto, MediaMode::Rtx(None)] {
             let report = input
                 .plan(&make_opts(mtp_depth, vision_mode, ExpertSwapBoundary::Off))
                 .unwrap();
@@ -11878,7 +11881,7 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
                 "2x RTX PRO 6000 --mtp {mtp_depth} vision={vision_mode:?} must fit and execute: {:?}",
                 report.hints
             );
-            assert!(report.encoder.as_ref().is_none_or(|e| !e.vision_on()));
+            assert_eq!(report.encoder.as_ref().is_some_and(|e| e.vision_on()), vision_mode != MediaMode::Off);
             let acc = report
                 .fitq2
                 .as_ref()
@@ -11962,18 +11965,7 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
         "missing MTP dense policy must fail closed cleanly: {missing_mtp_err}"
     );
 
-    // 3. Fail-closed checks: explicit VISION=rtx|spark (#1616), EXPERT_SWAP_BOUNDARY=static|on.
-    for bad_vision in [MediaMode::Rtx(None), MediaMode::Spark(None)] {
-        let r = input
-            .plan(&make_opts(0, bad_vision, ExpertSwapBoundary::Off))
-            .unwrap();
-        assert!(!r.placement_supported, "explicit vision={bad_vision:?} must fail closed");
-        assert!(
-            r.hints.iter().any(|h| h.what.contains("#1616")),
-            "vision={bad_vision:?} refusal should cite #1616: {:?}",
-            r.hints
-        );
-    }
+    // 3. Fail-closed checks: EXPERT_SWAP_BOUNDARY=static|on.
     for bad_swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
         let r = input
             .plan(&make_opts(0, MediaMode::Off, bad_swap))

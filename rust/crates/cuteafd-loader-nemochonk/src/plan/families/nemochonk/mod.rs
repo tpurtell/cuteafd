@@ -1106,7 +1106,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 mtp,
-                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
+                catalog.has_vision,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),
@@ -1276,23 +1276,6 @@ impl Family for NemoChonk {
             .layout
             .as_ref()
             .map_or(default_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
-        if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616)".into(),
-                    how: "Pass --vision off (or --vision auto) to serve text-only until #1616 adds FITQ 2.0 vision execution.".into(),
-                }],
-                deployment: base_deployment(planned_mtp),
-            }));
-        }
         let manifest_path = decode_manifest(ctx.options.layout.as_ref());
         let decision = match catalog.resolve_decode(
             &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
@@ -1488,7 +1471,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 outcome.mtp,
-                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
+                catalog.has_vision,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),

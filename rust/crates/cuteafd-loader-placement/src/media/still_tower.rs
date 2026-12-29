@@ -44,18 +44,24 @@ pub struct StillTowerInventory {
 }
 
 impl StillTowerInventory {
+    /// NemoChonk's Pixtral tower, resident as BF16. `decoded_host_bytes` is the workspace that a FITQ 2.0
+    /// package needs to decode one of its matrices.
+    pub fn pixtral(contract: &cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract,
+        max_output_rows: usize, decoded_host_bytes: u64) -> Result<Self> {
+        let limit = contract.max_merged_tokens();
+        ensure!((1..=limit).contains(&max_output_rows), "Pixtral still tower merged rows {max_output_rows} outside 1..={limit}");
+        let arena = WeightArenaLayout::new("nemochonk/vision", contract.resident_regions())?;
+        ensure!(arena.bytes() as u64 == contract.resident_weight_bytes(), "Pixtral packed vision arena differs from contract");
+        let scratch = cuteafd_loader_io::media::vision_contracts::pixtral::scratch_bytes(max_output_rows as u64, contract.lm_hidden)?;
+        Ok(Self { kind: StillTowerKind::Pixtral, arena, scratch, max_output_rows, decoded_host_bytes })
+    }
+
     pub fn from_checkpoint(checkpoint: &Checkpoint, max_output_rows: usize) -> Result<Self> {
         if checkpoint.model_type().is_none() && checkpoint.config.get("vision_encoder").is_some() {
             use cuteafd_loader_io::media::vision_contracts::pixtral;
             let contract = pixtral::NemoChonkPixtralContract::from_params(&checkpoint.config)?;
             contract.validate_tensors(checkpoint.tensors.iter().map(|t| &t.meta))?;
-            let limit = contract.max_merged_tokens();
-            ensure!((1..=limit).contains(&max_output_rows), "Pixtral still tower merged rows outside 1..={limit}");
-            let arena = WeightArenaLayout::new("nemochonk/vision", contract.resident_regions())?;
-            ensure!(arena.bytes() as u64 == contract.resident_weight_bytes(),
-                "Pixtral packed vision arena differs from contract");
-            let scratch = pixtral::scratch_bytes(max_output_rows as u64, contract.lm_hidden)?;
-            return Ok(Self { kind: StillTowerKind::Pixtral, arena, scratch, max_output_rows, decoded_host_bytes: 0 });
+            return Self::pixtral(&contract, max_output_rows, 0);
         }
         if matches!(checkpoint.model_type(), Some("inkling2" | "inkling2_loop" | "step5_vl")) {
             use cuteafd_loader_io::media::perception_vision::{PerceptionGeometry, PerceptionKind};

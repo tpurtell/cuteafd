@@ -373,6 +373,20 @@ type Create = unsafe extern "C" fn(
 ) -> i32;
 type Upload = unsafe extern "C" fn(*mut c_void, u64, *const u8, u64) -> i32;
 type Observer = unsafe extern "C" fn(*mut c_void, i32, *const c_void, i32, i32, i32) -> i32;
+/// What [`observe_stage`] hands on, and the error that stopped it.
+struct Observed<'a> {
+    observe: &'a mut dyn FnMut(i32, *const c_void, usize, usize) -> Result<(), VisionError>,
+    failed: Option<VisionError>,
+}
+unsafe extern "C" fn observe_stage(context: *mut c_void, stage: i32, data: *const c_void,
+    rows: i32, width: i32, _column: i32) -> i32 {
+    // SAFETY: `context` is the live `Observed` of the synchronous encode that calls this.
+    let context = unsafe { &mut *context.cast::<Observed>() };
+    match (context.observe)(stage, data, rows.max(0) as usize, width.max(0) as usize) {
+        Ok(()) => 0,
+        Err(error) => { context.failed = Some(error); 1 }
+    }
+}
 type Encode = unsafe extern "C" fn(
     *mut c_void,
     *const u8,
@@ -637,6 +651,29 @@ impl NativeVision {
         lut: &[f32; 768],
         output: &mut [u16],
     ) -> Result<(), VisionError> {
+        self.encode_with(rgb, grid, lut, output, None, std::ptr::null_mut())
+    }
+
+    /// Qualification only: [`Self::encode_into`] that hands the tower's stages to `observe`. The
+    /// device memory it names is valid during the call.
+    pub fn encode_observed(
+        &mut self,
+        rgb: &[u8],
+        grid: [usize; 2],
+        lut: &[f32; 768],
+        output: &mut [u16],
+        observe: &mut dyn FnMut(i32, *const c_void, usize, usize) -> Result<(), VisionError>,
+    ) -> Result<(), VisionError> {
+        let mut context = Observed { observe, failed: None };
+        let status = self.encode_with(rgb, grid, lut, output, Some(observe_stage), (&mut context as *mut Observed).cast());
+        match context.failed {
+            Some(error) => Err(error),
+            None => status,
+        }
+    }
+
+    fn encode_with(&mut self, rgb: &[u8], grid: [usize; 2], lut: &[f32; 768], output: &mut [u16],
+        observer: Option<Observer>, context: *mut c_void) -> Result<(), VisionError> {
         let [h, w] = grid;
         let patches = h
             .checked_mul(w)
@@ -654,7 +691,7 @@ impl NativeVision {
                 "vision RGB/grid/output extent mismatch",
             ));
         }
-        // SAFETY: validated host extents stay live through synchronous encode.
+        // SAFETY: validated host extents and the observer's context stay live through synchronous encode.
         // Native owner serializes its stream and drains on success and errors.
         check(unsafe {
             (self.encode)(
@@ -666,8 +703,8 @@ impl NativeVision {
                 w as i32,
                 output.as_mut_ptr(),
                 std::mem::size_of_val(output) as u64,
-                None,
-                std::ptr::null_mut(),
+                observer,
+                context,
             )
         })
     }
@@ -790,31 +827,18 @@ impl NativeVision {
         output: &mut [u16],
         observe: &mut dyn FnMut(i32, *const c_void, usize, usize) -> Result<(), VisionError>,
     ) -> Result<(), VisionError> {
-        struct Context<'a> {
-            observe: &'a mut dyn FnMut(i32, *const c_void, usize, usize) -> Result<(), VisionError>,
-            failed: Option<VisionError>,
-        }
-        unsafe extern "C" fn trampoline(context: *mut c_void, stage: i32, data: *const c_void,
-            rows: i32, width: i32, _column: i32) -> i32 {
-            // SAFETY: `context` is the live `Context` below for the synchronous encode.
-            let context = unsafe { &mut *context.cast::<Context>() };
-            match (context.observe)(stage, data, rows.max(0) as usize, width.max(0) as usize) {
-                Ok(()) => 0,
-                Err(error) => { context.failed = Some(error); 1 }
-            }
-        }
         if !self.batch || grids.is_empty() || grids.len() > Self::MAX_BATCH {
             return Err(VisionError::InvalidInput("observed batch requires a batch-capable tower"));
         }
         let packed: Vec<i32> = grids.iter().flat_map(|&[h, w]| [h as i32, w as i32]).collect();
-        let mut context = Context { observe, failed: None };
+        let mut context = Observed { observe, failed: None };
         // SAFETY: host buffers and the observer context outlive the synchronous call;
         // native validates every extent and drains before each observer callback.
         let status = unsafe {
             let encode = self._library.get::<EncodeBatch>(b"cuteafd_vision_encode_batch")?;
             encode(self.owner, rgb.as_ptr(), rgb.len() as u64, lut.as_ptr(), packed.as_ptr(), grids.len() as i32,
-                output.as_mut_ptr(), std::mem::size_of_val(output) as u64, Some(trampoline),
-                (&mut context as *mut Context).cast())
+                output.as_mut_ptr(), std::mem::size_of_val(output) as u64, Some(observe_stage),
+                (&mut context as *mut Observed).cast())
         };
         if let Some(error) = context.failed { return Err(error); }
         check(status)

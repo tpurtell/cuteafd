@@ -378,11 +378,6 @@ fn resolve_inner(
         },
     )?;
     let fitq2_manifest = view.and_then(|v| v.fitq2());
-    let vision_is_fitq2_fq6 = fitq2_manifest.is_some_and(|m| {
-        m.records
-            .values()
-            .any(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
-    });
     let mtp = match args.mtp {
         Some(0) => 0,
         Some(depth) => {
@@ -412,7 +407,7 @@ fn resolve_inner(
     let vision = match args.media.vision {
         MediaMode::Off => MediaMode::Off,
         MediaMode::Auto => {
-            if cfg.vision.is_some() && !vision_is_fitq2_fq6 {
+            if cfg.vision.is_some() {
                 MediaMode::Auto
             } else {
                 MediaMode::Off
@@ -421,13 +416,6 @@ fn resolve_inner(
         explicit @ (MediaMode::Rtx(_) | MediaMode::Spark(_)) => {
             if cfg.vision.is_none() {
                 return Err(OptionError::MissingVision);
-            }
-            if vision_is_fitq2_fq6 {
-                return Err(OptionError::VisionPlacement(
-                    "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported \
-                     (pending #1616); pass --vision off or --vision auto"
-                        .into(),
-                ));
             }
             explicit
         }
@@ -1562,8 +1550,8 @@ pub(super) mod tests {
             tiers: vec![FITQ_FQ1P25, FITQ_Q3K2P5, FITQ_Q3K4P5],
         };
 
-        // 1. `--mtp 0 --vision off` and `--mtp 0 --vision auto` succeed (auto resolves to Off).
-        for vis_flag in ["off", "auto"] {
+        // 1. `--mtp 0 --vision off` and `--mtp 0 --vision auto` succeed with an fq6 tower.
+        for (vis_flag, mode) in [("off", MediaMode::Off), ("auto", MediaMode::Auto)] {
             let resolved = resolve_for_checkpoint_view(
                 &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", vis_flag]),
                 &cfg,
@@ -1574,12 +1562,12 @@ pub(super) mod tests {
             )
             .unwrap_or_else(|e| panic!("--mtp 0 --vision {vis_flag}: {e}"));
             assert_eq!(resolved.mtp, 0);
-            assert_eq!(resolved.vision, MediaMode::Off);
+            assert_eq!(resolved.vision, mode);
         }
 
-        // 2. Explicit `--vision rtx` and `--vision spark` fail closed citing #1616.
+        // 2. So do explicit `--vision rtx` and `--vision spark` (#1616).
         for vis_flag in ["rtx", "spark"] {
-            let err = resolve_for_checkpoint_view(
+            let resolved = resolve_for_checkpoint_view(
                 &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", vis_flag]),
                 &cfg,
                 &view,
@@ -1587,11 +1575,8 @@ pub(super) mod tests {
                 2,
                 &routed,
             )
-            .unwrap_err();
-            assert!(
-                matches!(err, OptionError::VisionPlacement(ref m) if m.contains("#1616")),
-                "expected VisionPlacement #1616 for --vision {vis_flag}, got {err:?}"
-            );
+            .unwrap_or_else(|e| panic!("--mtp 0 --vision {vis_flag}: {e}"));
+            assert!(matches!(resolved.vision, MediaMode::Rtx(_) | MediaMode::Spark(_)));
         }
 
         // 3. Omitted `--mtp` defaults to MTP on (`3`) and explicit `--mtp 1|2|3` resolves cleanly
@@ -1607,7 +1592,7 @@ pub(super) mod tests {
             )
             .unwrap_or_else(|e| panic!("omitted --mtp with --vision {vis_flag} must succeed: {e}"));
             assert_eq!(omitted.mtp, 3);
-            assert_eq!(omitted.vision, MediaMode::Off);
+            assert_eq!(omitted.vision == MediaMode::Off, vis_flag == "off");
         }
         for depth in [1usize, 2, 3] {
             let depth_s = depth.to_string();
