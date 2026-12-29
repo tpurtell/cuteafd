@@ -65,9 +65,9 @@ struct Launch<'e, 'a> {
     engine: &'e Engine<'a>,
 }
 
-/// Admission and engine with the drafter's rings stored as `kv_cache`, a pool of `pool` tokens and the prefix cache of
+/// Admission and engine with the drafter's rings stored as `kv_cache`, a context and a pool of so many tokens and the prefix cache of
 /// `flags`, for `test`. With `bytes` the fixture's memory is real and copies move its bytes.
-fn launch<T>(kv_cache: Ring, slots: usize, head_rows: usize, pool: u64, flags: &[&str], bytes: bool,
+fn launch<T>(kv_cache: Ring, slots: usize, head_rows: usize, [context, pool]: [u64; 2], flags: &[&str], bytes: bool,
     test: impl FnOnce(Launch<'_, '_>) -> Result<T>) -> Result<T> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -97,7 +97,7 @@ fn launch<T>(kv_cache: Ring, slots: usize, head_rows: usize, pool: u64, flags: &
         prefix_rings: prefix.keeps_draft(), sms: library.sm_count()? })?;
     let graphs = [placement::graph_reserve::disabled(0)];
     let admitted = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| admission::solve(&checkpoint,
-        admission::Settings { formats, context: p::Context::pinned(8192), pool: Some(pool), slots, rows: 256,
+        admission::Settings { formats, context: p::Context::pinned(context), pool: Some(pool), slots, rows: 256,
             head_rows, prefix: &prefix, selector: SelectPlacement::Device, graphs: &graphs, drafter: Some(&drafter) },
         &[(90 << 30, 96 << 30)], None, HostMemory { total: 128 << 30, available: 96 << 30 }, scratch))?;
 
@@ -118,7 +118,7 @@ fn launch<T>(kv_cache: Ring, slots: usize, head_rows: usize, pool: u64, flags: &
 /// rings, which are the same in the plan and on the card.
 fn planned_and_kept(kv_cache: Ring, slots: usize, head_rows: usize) -> Result<u64> {
     let entries = slots.to_string();
-    launch(kv_cache, slots, head_rows, 32768, &["--host-cache-bytes", "0", "--prefix-cache-entries", &entries], false, reconciled)
+    launch(kv_cache, slots, head_rows, [8192, 32768], &["--host-cache-bytes", "0", "--prefix-cache-entries", &entries], false, reconciled)
 }
 
 fn reconciled(Launch { drafter, admitted, engine, .. }: Launch<'_, '_>) -> Result<u64> {
@@ -240,10 +240,17 @@ impl Rings<'_, '_> {
     }
 }
 
-/// A server with `prefix_draft` whose memory is real, with a host tier of 1 GiB or without one.
+/// A server with `prefix_draft` whose memory is real, with a host tier or without one.
 fn with_rings(kv_cache: Ring, head_rows: usize, host_tier: bool, prefix_draft: &str, test: impl FnOnce(&mut Rings<'_, '_>, usize, &admission::Admitted) -> Result<()>)
     -> Result<()> {
-    launch(kv_cache, 3, head_rows, 16384, &["--prefix-cache-entries", "8", "--host-cache-bytes", if host_tier { "1073741824" } else { "0" }, "--host-cache-min-tokens", "1",
+    with_rings_and_pool(kv_cache, head_rows, [8192, 16384], host_tier, prefix_draft, test)
+}
+
+fn with_rings_and_pool(kv_cache: Ring, head_rows: usize, size: [u64; 2], host_tier: bool, prefix_draft: &str,
+    test: impl FnOnce(&mut Rings<'_, '_>, usize, &admission::Admitted) -> Result<()>) -> Result<()> {
+    // Main memory is taken in chunks of 256 MiB: 128,000 rows need four, and their mark a fifth.
+    let host_bytes = if size[0] > 8192 { "2147483648" } else { "1073741824" };
+    launch(kv_cache, 3, head_rows, size, &["--prefix-cache-entries", "8", "--host-cache-bytes", if host_tier { host_bytes } else { "0" }, "--host-cache-min-tokens", "1",
         "--prefix-draft", prefix_draft], true, |Launch { library, drafter, admitted, engine }| {
         let prefix = engine.prefix()?;
         let cache = &engine.ranks[0].cache;
@@ -354,6 +361,51 @@ fn a_mark_the_drafter_has_not_read_up_to_has_no_rings() -> Result<()> {
     Ok(())
 }
 
+/// The drafter reads rows up to 127,999. A mark at 128,000 still has its rings. One a row later has none: the target
+/// comes back as it was, and the drafter starts cold, with no block left that it could draft.
+#[test]
+fn a_mark_past_the_drafters_last_position_restores_the_target_alone() -> Result<()> {
+    for host_tier in [false, true] {
+        with_rings_and_pool(Ring::Fp8, 64, [131_072, 163_840], host_tier, "on", |rings, mark_rings, _| {
+            let spec = rings.engine.ranks[0].spec.as_ref().context("drafter")?;
+            let (positions, block) = (spec.positions, spec.block());
+            let cache = std::rc::Rc::clone(&rings.engine.ranks[0].cache);
+            for (turn, (len, kept)) in [(128_000, Some((125_952, 128_000))), (128_001, None)].into_iter().enumerate() {
+                let tokens: Vec<u32> = (0..len as u32).map(|token| token % 1000 + 1000 * turn as u32).collect();
+                let source = rings.cold(0, len)?;
+                // What the last prefill call, of 2,048 rows and more, gives the drafter to read.
+                let rows = draft::prefill_context(0, 125_000, len - 125_000, positions);
+                assert_eq!(rows.last().context("rows")?.position, 127_999);
+                rings.has_read(0, rows[0].position..128_000)?;
+                rings.write(0, &pattern(turn, mark_rings))?;
+                let state = |slot: usize| -> Result<Vec<_>> { cache.layout.mark_copies(slot, len)?.into_iter()
+                    .map(|(live, _)| crate::shared::prefix::view(cache.live.buffer, live.start, live.len())).collect() };
+                for (n, part) in state(0)?.into_iter().enumerate() { rings.library.copy_h2d(part, &pattern(turn + n, part.bytes))?; }
+                let target = rings.prefix.copies.read(&state(0)?)?;
+                rings.mark(&tokens, &source)?;
+                for pages_too in if host_tier { &[false, true][..] } else { &[false] } {
+                    if *pages_too { rings.leave_the_card()?; }
+                    // Another request in that slot had read just as far.
+                    rings.has_read(1, 125_952..len)?;
+                    rings.write(1, &pattern(9, mark_rings))?;
+                    let (placement, host) = rings.follow_up(&tokens, 1)?;
+                    assert_eq!((host, rings.prefix.ring_span(&placement, len)?), (host_tier, kept), "at {len}, pages {pages_too}");
+                    assert!(rings.prefix.copies.read(&state(1)?)? == target, "another target state at {len}");
+                    assert!(rings.read(1)? == pattern(if kept.is_some() { turn } else { 9 }, mark_rings), "other ring bytes at {len}");
+                    let mut seq = crate::shared::draft::state::DraftState::default();
+                    draft::restored(&mut seq, len, rings.prefix.ring_span(&placement, len)?);
+                    assert_eq!((seq.ready, seq.valid_from), (false, kept.map_or(len, |(first, _)| first)));
+                    assert_eq!(cuteafd_loader_lfm3::families::lfm3::draft::drafts_at(len, block, positions), 0);
+                    rings.cache.release(&rings.prefix, &placement.pages)?;
+                }
+                rings.cache.clear(&rings.prefix)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// `KV_TIER=host-ddr5` moves whole marks, and with them the rings and what they hold.
 #[test]
 fn a_vaulted_snapshot_brings_its_rings_back() -> Result<()> {
@@ -415,7 +467,7 @@ fn a_vaulted_snapshot_brings_its_rings_back() -> Result<()> {
 /// those of the target alone.
 #[test]
 fn without_prefix_draft_marks_are_those_of_the_target() -> Result<()> {
-    let marks = |flags: &[&str]| launch(Ring::Fp8, 4, 64, 32768, flags, false, |Launch { drafter, admitted, engine, .. }| {
+    let marks = |flags: &[&str]| launch(Ring::Fp8, 4, 64, [8192, 32768], flags, false, |Launch { drafter, admitted, engine, .. }| {
         let owned = admitted.plan.facts.allocations.iter().find(|owner| owner.id == "lfm3.r0.marks").map_or(0, |owner| owner.bytes);
         let prefix = engine.prefix()?;
         Ok((drafter.mark_rings, admitted.capacity.marks, owned as usize, prefix.layout().mark_bytes,
