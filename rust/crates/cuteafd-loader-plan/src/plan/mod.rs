@@ -1174,7 +1174,8 @@ impl PlanInput {
     }
 }
 
-const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 6] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe"];
+/// Families with a planner adapter for expert swapping.
+pub const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 6] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe"];
 
 fn check_expert_swap_boundary_family(
     family: &str,
