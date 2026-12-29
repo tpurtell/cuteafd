@@ -337,8 +337,14 @@ impl DenseCore {
                         }
                         continue;
                     }
-                    // The key projection stands for both parts of the joined matrix.
-                    Role::Layer { operand: Operand::IndexWeights, .. } => continue,
+                    // When `wk` is exact BF16, `wk` stands for both parts of the joined `[160, 6144]` matrix.
+                    // When `wk` is natively FITQ-encoded, `weights_proj` stays standalone BF16 `[32, 6144]`.
+                    Role::Layer { layer, operand: Operand::IndexWeights } => {
+                        if catalog.layer(layer, Operand::IndexK)?.stored.device_dtype().is_some() {
+                            continue;
+                        }
+                        bf16([share[0], share[1]], false);
+                    }
                     Role::Layer { layer, operand: Operand::IndexK } => {
                         let weights = catalog.layer(layer, Operand::IndexWeights)?;
                         ensure!(weights.stored == tensor.stored && weights.shape[1] == share[1],

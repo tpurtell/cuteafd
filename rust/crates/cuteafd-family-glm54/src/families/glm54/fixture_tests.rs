@@ -106,9 +106,11 @@ impl Deployment {
                     || name.ends_with(".self_attn.kv_b_proj.weight")
                     || name.contains(".mlp.shared_experts.")
                     || name.ends_with(".layers.0.mlp.down_proj.weight")
-                    || name.ends_with(".layers.1.self_attn.o_proj.weight"))
+                    || name.ends_with(".layers.1.self_attn.o_proj.weight")
+                    || name.ends_with(".layers.0.self_attn.indexer.wk.weight")
+                    || name.ends_with(".layers.0.self_attn.indexer.wq_b.weight"))
         };
-        testing::write_stock_fitq2(&cfg, &model, protect_auto, |_| "fq6", testing::expert_code, false, |_| {});
+        testing::write_stock_fitq2_with(&cfg, &model, protect_auto, |_| "fq6", testing::expert_code, false, true, |_| {});
         let view = CheckpointView::select(&model, CoreView::Original)?;
         let catalog = testing::open(cfg.clone(), &view)?;
         let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);

@@ -50,9 +50,10 @@ pub enum Operand {
     IndexWeights,
     Router,
     RouterBias,
-    /// `gate`, `up` and `down` of the dense MLP, of the shared expert, or of one routed expert.
+    /// `gate`, `up`, fused `gate_up`, and `down` of the dense MLP, of the shared expert, or of one routed expert.
     Gate,
     Up,
+    GateUp,
     Down,
     /// The built-in drafter only: the norms of its two inputs, their projection and the norm before the head.
     DraftEmbeddingNorm,
@@ -106,9 +107,16 @@ pub(super) const LAYER: [(Operand, &str); 20] = [
     (Operand::DraftHeadNorm, "shared_head.norm.weight"),
 ];
 
-/// The matrices of a dense MLP, the shared expert or a routed expert.
+/// The matrices of a dense MLP, the shared expert or a split-form routed expert.
 pub(super) const FFN: [(Operand, &str); 3] =
     [(Operand::Gate, "gate_proj.weight"), (Operand::Up, "up_proj.weight"), (Operand::Down, "down_proj.weight")];
+
+/// A stock FITQ 2.0 fused routed expert's two records (`fitq/format/records.py`).
+pub(super) const EXPERT_FUSED: [(Operand, &str); 2] = [(Operand::GateUp, "gate_up"), (Operand::Down, "down")];
+
+fn expert_operand(leaf: &str) -> Option<Operand> {
+    operand(&EXPERT_FUSED, leaf).or_else(|| operand(&FFN, leaf))
+}
 
 fn leaf(table: &[(Operand, &'static str)], operand: Operand) -> Option<&'static str> {
     table.iter().find(|(o, _)| *o == operand).map(|(_, leaf)| *leaf)
@@ -131,9 +139,14 @@ fn expert_leaf(layer: usize, expert: usize, leaf: &str) -> String {
     format!("{LAYERS}{layer}.mlp.experts.{expert}.{leaf}")
 }
 
-/// The name of a routed expert's matrix. It has `Gate`, `Up` and `Down`; any other operand is an error.
+/// The name of a routed expert's matrix. Split checkpoints use `Gate`, `Up`, `Down`; fused stock
+/// FITQ 2.0 checkpoints use `GateUp` (`gate_up`) and `down`.
 pub fn expert_tensor(layer: usize, expert: usize, operand: Operand) -> Result<String> {
-    let leaf = leaf(&FFN, operand).with_context(|| format!("a routed expert has no {operand:?}, only Gate, Up and Down"))?;
+    let leaf = if operand == Operand::GateUp {
+        "gate_up"
+    } else {
+        leaf(&FFN, operand).with_context(|| format!("a routed expert has no {operand:?}, only Gate, Up, GateUp and Down"))?
+    };
     Ok(expert_leaf(layer, expert, leaf))
 }
 
@@ -159,7 +172,7 @@ pub fn role(name: &str) -> Option<Role> {
     let layer = layer.parse().ok()?;
     if let Some(rest) = leaf.strip_prefix("mlp.experts.") {
         let (expert, leaf) = rest.split_once('.')?;
-        return Some(Role::Expert { layer, expert: expert.parse().ok()?, operand: operand(&FFN, leaf)? });
+        return Some(Role::Expert { layer, expert: expert.parse().ok()?, operand: expert_operand(leaf)? });
     }
     let operand = operand(&LAYER, leaf).or_else(|| {
         operand(&FFN, leaf.strip_prefix("mlp.shared_experts.").or_else(|| leaf.strip_prefix("mlp."))?)
@@ -167,8 +180,14 @@ pub fn role(name: &str) -> Option<Role> {
     Some(Role::Layer { layer, operand })
 }
 
-/// Every tensor `config.json` calls for.
+/// Every tensor `config.json` calls for (split-expert form, for legacy fixtures).
 pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
+    expected_with(cfg, false)
+}
+
+/// Every tensor `config.json` calls for, with either fused (`gate_up`/`down`) or split
+/// (`gate_proj.weight`/`up_proj.weight`/`down_proj.weight`) routed experts.
+pub(super) fn expected_with(cfg: &GlmLoopConfig, fused_experts: bool) -> BTreeMap<String, Expected> {
     let mut out = BTreeMap::new();
     let mut add = |name: String, role, shape: &[usize], forms| {
         out.insert(name, Expected { role, shape: shape.to_vec(), forms });
@@ -200,9 +219,10 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
             if draft { Forms::Core } else { Forms::Bf16 });
         put(Operand::O, &[h, cfg.heads * cfg.v_head_dim], Forms::Core);
         if draft || cfg.indexer[layer] {
-            let idx_linear = if draft { Forms::Core } else { Forms::Bf16 };
-            put(Operand::IndexQ, &[cfg.index_heads * cfg.index_head_dim, cfg.q_lora_rank], idx_linear);
-            put(Operand::IndexK, &[cfg.index_head_dim, h], idx_linear);
+            // Stock FITQ 2.0 (--protect auto) may encode looped-region indexer.wk and indexer.wq_b
+            // natively (e.g. fq4 rot_in=rot_out=128) while keeping other layers exact BF16.
+            put(Operand::IndexQ, &[cfg.index_heads * cfg.index_head_dim, cfg.q_lora_rank], Forms::Core);
+            put(Operand::IndexK, &[cfg.index_head_dim, h], Forms::Core);
             put(Operand::IndexKNorm, &[cfg.index_head_dim], Forms::Bf16);
             put(Operand::IndexKNormBias, &[cfg.index_head_dim], Forms::Bf16);
             put(Operand::IndexWeights, &[cfg.index_heads, h], Forms::Bf16);
@@ -225,9 +245,16 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
         }
         if !cfg.is_moe(layer) { continue; }
         for expert in 0..cfg.experts {
-            for (operand, leaf) in FFN {
-                let shape = if operand == Operand::Down { [h, cfg.moe_intermediate] } else { [cfg.moe_intermediate, h] };
-                add(expert_leaf(layer, expert, leaf), Role::Expert { layer, expert, operand }, &shape, Forms::Expert);
+            if fused_experts {
+                add(expert_leaf(layer, expert, "gate_up"), Role::Expert { layer, expert, operand: Operand::GateUp },
+                    &[2 * cfg.moe_intermediate, h], Forms::Expert);
+                add(expert_leaf(layer, expert, "down"), Role::Expert { layer, expert, operand: Operand::Down },
+                    &[h, cfg.moe_intermediate], Forms::Expert);
+            } else {
+                for (operand, leaf) in FFN {
+                    let shape = if operand == Operand::Down { [h, cfg.moe_intermediate] } else { [cfg.moe_intermediate, h] };
+                    add(expert_leaf(layer, expert, leaf), Role::Expert { layer, expert, operand }, &shape, Forms::Expert);
+                }
             }
         }
     }
@@ -245,7 +272,7 @@ pub fn core_split(stem: &str, attention: AttentionPlacement) -> Option<CoreSplit
     match role(&format!("{stem}.weight"))? {
         Role::Head => Some(CoreSplit::Whole),
         Role::Layer { operand, .. } => match operand {
-            Operand::QA => Some(CoreSplit::Whole),
+            Operand::QA | Operand::IndexQ | Operand::IndexK => Some(CoreSplit::Whole),
             Operand::QB | Operand::O if whole => Some(CoreSplit::Whole),
             Operand::QB | Operand::Gate | Operand::Up => Some(CoreSplit::Output),
             Operand::O | Operand::Down => Some(CoreSplit::Input),
@@ -278,7 +305,8 @@ impl Catalog {
     }
 
     pub(super) fn from_manifest(cfg: GlmLoopConfig, manifest: &Manifest) -> Result<Self> {
-        let tensors = fitq::tensors(FAMILY, manifest, expected(&cfg), stored)?;
+        let fused_experts = manifest.records.contains_key(&expert_leaf(cfg.first_moe_layer, 0, "gate_up"));
+        let tensors = fitq::tensors(FAMILY, manifest, expected_with(&cfg, fused_experts), stored)?;
         Ok(Self { cfg, tensors })
     }
 
@@ -291,6 +319,12 @@ impl Catalog {
     }
 
     pub fn expert(&self, layer: usize, expert: usize, operand: Operand) -> Result<&Tensor> {
+        if operand == Operand::Down {
+            let fused = expert_leaf(layer, expert, "down");
+            if let Some(found) = self.tensors.get(&fused) {
+                return Ok(found);
+            }
+        }
         self.get(&expert_tensor(layer, expert, operand)?)
     }
 

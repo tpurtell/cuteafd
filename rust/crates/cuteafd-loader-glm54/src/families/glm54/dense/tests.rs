@@ -453,3 +453,66 @@ fn native_non128_glm54_reconciles_admission_saves_vram_and_fails_closed() {
         "GLM-5.4 Catalog must reject QKV rot_in=16 mismatch, got: {cat_err}"
     );
 }
+
+#[test]
+fn encoded_loop_indexer_requires_fq4_dense_and_standalone_weights_proj_bf16() {
+    let full = crate::families::glm54::GlmLoopConfig::from_hf(&testing::config()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let loop_idx = |name: &str| {
+        [26usize, 30, 34, 38, 42, 46, 50].iter().any(|l| {
+            name == format!("model.language_model.layers.{l}.self_attn.indexer.wk.weight")
+                || name == format!("model.language_model.layers.{l}.self_attn.indexer.wq_b.weight")
+        })
+    };
+    let keep = |name: &str| {
+        if name.contains(".layers.78.") { return false; }
+        name.ends_with(".self_attn.q_a_proj.weight")
+            || name.ends_with(".self_attn.kv_a_proj_with_mqa.weight")
+            || name.ends_with(".self_attn.kv_b_proj.weight")
+            || name.contains(".mlp.shared_experts.")
+            || ((name.ends_with(".self_attn.indexer.wk.weight") || name.ends_with(".self_attn.indexer.wq_b.weight"))
+                && !loop_idx(name))
+    };
+    testing::write_stock_fitq2_with(
+        &full,
+        dir.path(),
+        keep,
+        |n| if loop_idx(n) { "fq4" } else { "fq6" },
+        testing::expert_code,
+        false,
+        true,
+        |_| {},
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let pkg = Package { catalog: Catalog::open(&view).unwrap(), view, _dir: dir };
+    let programs = testing::dense_programs_with(&["fq4"]);
+
+    for gpus in [1, 2] {
+        let core = pkg.resolve(gpus, INT8, &programs).unwrap();
+        assert!(core.programs.contains("draft_bf16_k6144_n32"));
+        assert!(core.programs.contains("draft_bf16_k6144_n32_live"));
+        assert!(core.programs.contains("draft_bf16_k6144_n160"));
+        assert!(core.programs.iter().any(|p| p.contains("k6144_n128") && p.contains("fitq_t4")));
+        assert!(core.programs.iter().any(|p| p.contains("k2048_n4096") && p.contains("fitq_t4")));
+        for card in &core.cards {
+            // Non-looped layer 0 keeps joined `kw` ([160, 6144] BF16); looped layer 26 uses standalone `weights_proj` ([32, 6144]).
+            assert_eq!(card.arena.view("model.language_model.layers.0.self_attn.indexer.kw").unwrap().bytes(), 160 * 6144 * 2);
+            assert!(card.arena.view("model.language_model.layers.0.self_attn.indexer.weights_proj.weight").is_none());
+            assert!(card.arena.view("model.language_model.layers.26.self_attn.indexer.kw").is_none());
+            assert_eq!(card.arena.view("model.language_model.layers.26.self_attn.indexer.weights_proj.weight").unwrap().bytes(), 32 * 6144 * 2);
+        }
+    }
+
+    // Fail closed if standalone `draft_bf16_k6144_n32` is missing.
+    let mut no_weights = programs.clone();
+    no_weights["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "draft_bf16_k6144_n32");
+    let err = pkg.resolve(1, INT8, &no_weights).unwrap_err().to_string();
+    assert!(err.contains("indexer.weights_proj.weight") && err.contains("BF16 K6144 N32"), "{err}");
+
+    // Fail closed if `fitq_t4` `(6144, 128, 1)` is missing.
+    let mut no_wk = programs.clone();
+    no_wk["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
+        .retain(|p| !(p["input_features"] == 6144 && p["output_features"] == 128 && p["codebook"] == "fitq_t4"));
+    let err = pkg.resolve(1, INT8, &no_wk).unwrap_err().to_string();
+    assert!(err.contains("indexer.wk.weight") && err.contains("fitq_t4 K6144 N128"), "{err}");
+}

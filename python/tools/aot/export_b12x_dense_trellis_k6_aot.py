@@ -64,9 +64,14 @@ GLM_SHAPES = (
     ("glm_shared_down_tp2", 1024, 6144, 2),
     ("glm_lm_head", 6144, 154880, 1),
 )
-# GLM-5.4 has GLM-5.3's matrices, but its packages are FITQ 2.0 only. Its kv_a stays BF16: 576 outputs are no multiple
-# of the 128-row rotation. Its own family keeps the FITQ programs out of GLM-5.3 builds.
-GLM54_SHAPES = tuple((name.replace("glm_", "glm54_", 1), *shape) for name, *shape in GLM_SHAPES if name != "glm_kv_a_padded")
+# GLM-5.4 has GLM-5.3's matrices, plus its full-indexer linears (`wq_b` 2048->4096 and `wk` 6144->128, which stock
+# FITQ 2.0 encodes natively on looped-region layers). Its kv_a stays BF16/decoded: 576 outputs are no multiple of the
+# 128-row rotation. Its own family keeps the FITQ programs out of GLM-5.3 builds.
+GLM54_SHAPES = (
+    *tuple((name.replace("glm_", "glm54_", 1), *shape) for name, *shape in GLM_SHAPES if name != "glm_kv_a_padded"),
+    ("glm54_index_q", 2048, 4096, 1),
+    ("glm54_index_k", 6144, 128, 1),
+)
 # GLM Flash is NoPE: kv_a is N512, not the padded N640 GLM/Kimi operand.
 # Gate/up and q/k/v remain independently calibrated projections.
 GLMF_SHAPES = (

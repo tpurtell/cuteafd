@@ -4425,15 +4425,22 @@ def build_worklist(args, props):
                   lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32"))
                  for n, k in sorted(native_attention_bf16_f32_shapes())]
         if "glm54" in geometries or "glm54_tp2" in geometries:
-            # Of GLM 5.4's own BF16 matrices, those the shared list has no program for.
+            # Of GLM 5.4's own BF16 matrices, add those the shared list lacks and raise any
+            # draft-only row ceiling (2048) on shared entries that GLM 5.4 runs in prefill.
             import glm54_programs
-            existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+            existing = {suffix: i for i, (family, suffix, *_) in enumerate(work) if family == "draft_bf16"}
             wanted = {(f"k{k}_n{n}" + ("_f32" if output == "f32" else ""), k, n, output)
                       for name in glm54_programs.FAMILIES if name in geometries
                       for k, n, output in glm54_programs.bf16_shapes(name)}
-            work += [("draft_bf16", suffix, "bf16_projection", {"max_rows": args.prefill_rows},
-                      lambda k=k, n=n, output=output: compile_draft_bf16_projection(k, n, output))
-                     for suffix, k, n, output in sorted(wanted) if suffix not in existing]
+            for suffix, k, n, output in sorted(wanted):
+                if suffix in existing:
+                    i = existing[suffix]
+                    family, s, op, params, factory = work[i]
+                    if params["max_rows"] < args.prefill_rows:
+                        work[i] = (family, s, op, {**params, "max_rows": args.prefill_rows}, factory)
+                else:
+                    work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": args.prefill_rows},
+                                 lambda k=k, n=n, output=output: compile_draft_bf16_projection(k, n, output)))
     elif "minimax" in geometries:
         # Native decoder projections use MXFP8; only context fusion is BF16.
         work.append(("draft_bf16", "k30720_n6144", "bf16_projection", {"max_rows": 2048},

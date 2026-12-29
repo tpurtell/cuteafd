@@ -60,6 +60,8 @@ pub fn matrix(cfg: &GlmLoopConfig, layer: usize, matrix: Matrix) -> String {
             let key = name(Operand::IndexK);
             format!("{}{INDEX_KW}", key.strip_suffix("wk.weight").expect("the indexer's key projection"))
         }
+        Matrix::IndexK => name(Operand::IndexK),
+        Matrix::IndexWeights => name(Operand::IndexWeights),
         Matrix::Gate => name(Operand::Gate),
         Matrix::Up => name(Operand::Up),
         Matrix::Down => name(Operand::Down),
@@ -77,6 +79,8 @@ pub fn matrix_shape(cfg: &GlmLoopConfig, layer: usize, matrix: Matrix, gpus: usi
         Matrix::O => [heads * cfg.v_head_dim, cfg.hidden],
         Matrix::IndexQ => [cfg.q_lora_rank, cfg.index_heads * cfg.index_head_dim],
         Matrix::IndexKw => [cfg.hidden, cfg.index_head_dim + cfg.index_heads],
+        Matrix::IndexK => [cfg.hidden, cfg.index_head_dim],
+        Matrix::IndexWeights => [cfg.hidden, cfg.index_heads],
         Matrix::Gate | Matrix::Up => [cfg.hidden, inter],
         Matrix::Down => [inter, cfg.hidden],
     }
@@ -316,6 +320,12 @@ impl<'a> Weights<'a> {
     pub fn weight(&self, weight: Weight) -> Result<Buffer> { self.buffer(&region(&self.cfg, weight)) }
 
     pub fn matrix(&self, layer: usize, which: Matrix) -> Result<Loaded<'_, 'a>> { self.named(&matrix(&self.cfg, layer, which)) }
+
+    /// Whether `layer`'s `indexer.wk` is stored as a native FITQ encoded matrix (kept separate from `weights_proj`).
+    pub fn is_encoded_index_k(&self, layer: usize) -> bool {
+        let name = layer_tensor(&self.cfg, layer, Operand::IndexK);
+        self.encoded.contains_key(name.strip_suffix(".weight").unwrap_or(&name))
+    }
 
     pub fn head(&self) -> Result<Loaded<'_, 'a>> { self.named(catalog::HEAD) }
 

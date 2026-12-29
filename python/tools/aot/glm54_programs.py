@@ -35,13 +35,15 @@ def geometries(family: str) -> dict:
 
 def bf16_shapes(family: str) -> set:
     """``(K, N, output)`` of the core and indexer matrices of one card, as shared ``draft_bf16``
-    projections. ``o`` split over two cards gives FP32 partials; ``down`` is always encoded there."""
+    projections. On two cards ``o`` and ``down`` may be exact BF16 ordered-K16 partials."""
     g, whole = geometries(family)[""], family == "glm54"
     h, q, inters = g.hidden, g.q_lora_rank, (g.dense_inter, g.moe_inter)
+    o_outputs = ("bf16",) if whole else ("bf16", "f32")
     return {(h, q, "bf16"), (h, g.latent_dim, "bf16"), (q, g.heads * g.qk_head_dim, "bf16"),
-            (g.heads * g.v_head_dim, h, "bf16" if whole else "f32"), (q, g.index_heads * g.index_head_dim, "bf16"),
-            (h, g.index_head_dim + g.index_heads, "bf16"), *((h, inter, "bf16") for inter in inters),
-            *((inter, h, "bf16") for inter in inters if whole)}
+            *((g.heads * g.v_head_dim, h, out) for out in o_outputs),
+            (q, g.index_heads * g.index_head_dim, "bf16"),
+            (h, g.index_head_dim + g.index_heads, "bf16"), (h, g.index_heads, "bf16"),
+            *((h, inter, "bf16") for inter in inters), *((inter, h, "bf16") for inter in inters)}
 
 
 def _topk(compile_, g, **kwargs):
