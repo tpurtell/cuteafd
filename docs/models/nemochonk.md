@@ -44,6 +44,10 @@ The routed INT8 decode programs have now run and passed live smoke and `PREFILL_
 two RTX cards (both 3.4-bit ragged Flash packages), while Sparks and formal fidelity qualification remain open; launches
 that use them still emit `[UNQUALIFIED_WORK]` warnings until the measured table records passed card and Spark runs.
 
+On two RTX cards every DSA attention layer sits whole on one card, half of them on each. The MTP drafter lies on the
+second card, so without Sparks the planner moves attention layers with their KV to the first card when that gives a
+larger KV pool. The plan and the server log name the split. Without the drafter the halves stay as they are.
+
 The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
 more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit
 Flash package on 2 RTX without Sparks, MTP and INT8 decode, prompts of about 11,500 tokens with 9,300 in front of the

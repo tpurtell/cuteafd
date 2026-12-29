@@ -872,6 +872,26 @@ mod tests {
         Ok(())
     }
 
+    /// Pages and marks of both cards match the plan wherever the attention layers sit, and the pool is the same size (#1634).
+    #[test]
+    fn moved_attention_layers_allocate_what_the_plan_charges() -> Result<()> {
+        for dsa in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I4m] {
+            let kv = NemoChonkKvFormats { dsa, draft: GqaPlaneKvLayout::Bf16 };
+            let mut whole = None;
+            for cfg in cache::dsa_splits(&nano_config(), true) {
+                let gdp = GdpStateLayout::new(&cfg, 2, 16, 4, 64, true)?;
+                let cards = [DsaPageLayout::new(&cfg, 0, 2, dsa, 64)?, DsaPageLayout::new(&cfg, 1, 2, dsa, 64)?];
+                let (layout, _) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &[(&gdp, &cards[0]), (&gdp, &cards[1])])?;
+                for block in 0..cfg.blocks.len() {
+                    let owner = cache::dsa_owner(&cfg, block, 2);
+                    assert_eq!([0, 1].map(|rank| cards[rank].owns_kv(block)), [owner == Some(0), owner == Some(1)]);
+                }
+                assert_eq!(*whole.get_or_insert((layout.page_bytes, layout.mark_bytes)), (layout.page_bytes, layout.mark_bytes));
+            }
+        }
+        Ok(())
+    }
+
     /// `#1521` PR 7: verifies NemoChonk `NemoChonkPrefix::kv_tier_spec()`,
     /// `DsaPageLayout::allocate_with_dmabuf` (including non-4KiB-multiple `pages = 3` where
     /// `KvRows::new` requires exact sliced view while `kv_owners` retains 4 KiB dma-buf backing),

@@ -823,6 +823,66 @@ fn bms_target_charges_only_owned_layers_and_keeps_native_mtp_separate() {
 }
 
 #[test]
+fn dsa_layers_move_from_card_1_to_card_0_only_where_asked() {
+    for (params, blocks) in [(nano_params_json(), 8usize), (flash_params_json(), 12)] {
+        let cfg = NemoChonkConfig::from_params(&params).unwrap();
+        let owners = |cfg: &NemoChonkConfig, ranks| -> Vec<usize> {
+            (0..cfg.blocks.len()).filter_map(|b| cache::dsa_owner(cfg, b, ranks)).collect()
+        };
+        assert_eq!(cache::dsa_splits(&cfg, false), [cfg.clone()], "nothing moves unless it may");
+        let balanced: Vec<usize> = (0..blocks).map(|i| i % 2).collect();
+        assert_eq!(owners(&cfg, 2), balanced);
+        let splits = cache::dsa_splits(&cfg, true);
+        assert_eq!(splits.len(), blocks / 2, "card 1 keeps one layer");
+        let total = |cfg: &NemoChonkConfig| (0..2).map(|rank| DsaPages::new(cfg, rank, 2, GqaRowServingLayout::Fp8).unwrap().page_bytes()).sum::<u64>();
+        for (moved, split) in splits.iter().enumerate() {
+            assert_eq!(split.dsa_moved, moved);
+            assert_eq!(cache::dsa_layers_per_card(split), [blocks / 2 + moved, blocks / 2 - moved]);
+            let expected: Vec<usize> = (0..blocks).map(|i| usize::from(i % 2 == 1 && i / 2 >= moved)).collect();
+            assert_eq!(owners(split, 2), expected);
+            assert_eq!(owners(split, 1), vec![0; blocks]);
+            assert_eq!(total(split), total(&cfg));
+        }
+    }
+}
+
+#[test]
+fn placement_picks_the_dsa_split_with_the_largest_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(), &nano_params_json(), &|_, e, full| if e % 2 == 0 { full - 1 } else { full }, true, true, false, &|_| {},
+    );
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let core = crate::families::nemochonk::fitq2::Fitq2Catalog::open(&cfg, &view, 2).unwrap().core_mode;
+    let inventory = |mtp, gpus| super::placement::header_inventory_for(&cfg, &input, core, mtp, gpus, 0).unwrap();
+    assert!(inventory(false, 2).moved_targets.is_empty(), "no drafter, no move");
+    assert!(inventory(true, 1).moved_targets.is_empty(), "one card, no move");
+    let inv = inventory(true, 2);
+    assert_eq!(inv.moved_targets.len(), 3);
+    let bytes = |targets: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout]| [targets[0].bytes(), targets[1].bytes()];
+    let mut before = bytes(&inv.targets);
+    for targets in &inv.moved_targets {
+        let now = bytes(targets);
+        assert!(now[0] > before[0] && now[1] < before[1], "a moved layer takes its weights along: {before:?} -> {now:?}");
+        before = now;
+    }
+    let choose = |results: [Result<(bool, u64), &'static str>; 4]| {
+        crate::placement::families::nemochonk::place_dsa(&cfg, &inv, |cfg, seen| {
+            let expected = if cfg.dsa_moved == 0 { &inv.targets } else { &inv.moved_targets[cfg.dsa_moved - 1] };
+            assert_eq!(&seen.targets, expected);
+            results[cfg.dsa_moved]
+        }, |&key| key).map(|(cfg, _, key)| (cfg.dsa_moved, key))
+    };
+    let at = |pool| Ok((false, pool));
+    assert_eq!(choose([at(5), at(7), at(9), at(8)]), Ok((2, (false, 9))));
+    assert_eq!(choose([at(7), at(7), at(7), at(7)]), Ok((0, (false, 7))), "a tie moves nothing");
+    assert_eq!(choose([Err("full"), Err("full"), at(7), at(7)]), Ok((2, (false, 7))), "only as many as fit needs");
+    assert_eq!(choose([Err("balanced"), Err("1"), Err("2"), Err("3")]), Err("balanced"));
+    assert_eq!(choose([Ok((true, 5)), Ok((true, 6)), at(9), at(9)]), Ok((1, (true, 6))), "images before pool");
+}
+
+#[test]
 fn exact_rfc_42b_kv_indexer_and_gdp_state_math() {
     let nano = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
     let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
@@ -8739,7 +8799,7 @@ mod fitq2_native_tests {
         assert!(dep_spark.spark_roles[0].encoder.is_some());
         assert!(dep_spark.spark_roles[1].encoder.is_none());
 
-        // 2. 2x RTX + 0 Sparks with VISION=auto places Pixtral on rtx0.
+        // 2. 2x RTX + 0 Sparks with VISION=auto places Pixtral on the card that leaves the larger pool (#1634).
         let report_rtx = input.plan(&make_opts(2, 0, MediaMode::Auto)).unwrap();
         assert_eq!(report_rtx.runtime, Some(RuntimeStatus::Serving), "{:?}", report_rtx.hints);
         assert!(report_rtx.fits && report_rtx.executable(), "{:?}", report_rtx.hints);
@@ -8747,15 +8807,15 @@ mod fitq2_native_tests {
             .encoder
             .as_ref()
             .expect("2xRTX+0Sparks FITQ 2.0 vision=auto must populate report.encoder");
-        assert_eq!(rtx_enc.kind, EncoderKind::Rtx { gpu: 0 });
-        assert!(report_rtx.bytes_by_owner.contains_key("rtx0 vision"));
+        let EncoderKind::Rtx { gpu } = rtx_enc.kind else { panic!("{:?}", rtx_enc.kind) };
+        assert!(report_rtx.bytes_by_owner.contains_key(&format!("rtx{gpu} vision")));
         let dep_opts_rtx = DeploymentOptions {
             rtx_gpus: 2,
             speculator: "auto".into(),
             ..Default::default()
         };
         let dep_rtx = DeploymentSpec::from_report(&report_rtx, &dep_opts_rtx).unwrap();
-        assert_eq!(dep_rtx.encoder.map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
+        assert_eq!(dep_rtx.encoder.map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu }));
 
         // 3. VISION=off leaves no active encoder and changes encoder_plan_hash vs VISION=auto.
         let report_off = input.plan(&make_opts(1, 2, MediaMode::Off)).unwrap();
@@ -12346,6 +12406,10 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
                     "{label} mtp={mtp_depth}: rtx1 MTP items mismatch: {:?}",
                     rtx1.items
                 );
+                // Beside the drafter, attention layers move to card 0 and the pool holds a whole 1M context (#1634).
+                let split = mem.notes.iter().find(|n| n.starts_with("DSA attention layers:"));
+                assert_eq!(split.is_some(), mtp_depth > 0, "{label}: {split:?}");
+                assert!(split.is_none_or(|s| !s.contains("(0 moved") && mem.pool_tokens > 1 << 20), "{label}: {} tokens, {split:?}", mem.pool_tokens);
                 let gib = (1u64 << 30) as f64;
                 eprintln!(
                     "REAL_SPARKNEST {label} (mtp={mtp_depth} decode_graphs={decode_graphs}): filled={filled_count} ragged={ragged_count} mtp_ragged={} \
@@ -12366,6 +12430,14 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
                 );
             }
         }
+
+        let mut image_opts = opts.clone();
+        image_opts.vision = MediaMode::Auto;
+        image_opts.layout.as_mut().unwrap().native_mtp_layers = 3;
+        let report = input.plan(&image_opts).unwrap();
+        assert!(report.fits && report.executable(), "{label} mtp=3 vision=auto: {:?}", report.hints);
+        assert!(report.encoder.as_ref().is_some_and(|e| e.vision_on()), "{label}: images stay on beside MTP");
+        assert!(report.memory_layout.unwrap().pool_tokens > 1 << 20, "{label}: a whole 1M context with MTP and images");
 
         // Fail-closed checks on real package: EXPERT_SWAP_BOUNDARY=static|on, 2 Sparks, missing -ragged.
         for swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
@@ -12788,7 +12860,12 @@ fn nemochonk_fitq2_drafter_capacity_refusal_names_mtp_off_only_when_trunk_fits()
     let floor_off = rtx1_used(&base_off).saturating_sub(rtx1_kv(&base_off));
     let floor_on = rtx1_used(&base_on).saturating_sub(rtx1_kv(&base_on));
     assert!(floor_on > floor_off + (4u64 << 30), "MTP drafter must add >4 GiB on rtx1");
-    let tight_budget = floor_off + (floor_on - floor_off) / 2;
+    // Attention layers may move to card 0 beside the drafter (#1634): go down until no split fits.
+    let mut tight_budget = floor_off + (floor_on - floor_off) / 2;
+    while input.plan(&make_opts(tight_budget, 3)).unwrap().fits {
+        tight_budget -= 512 << 20;
+        assert!(tight_budget > floor_off, "the drafter must stop fitting before the trunk does");
+    }
 
     let fits_off = input.plan(&make_opts(tight_budget, 0)).unwrap();
     assert!(

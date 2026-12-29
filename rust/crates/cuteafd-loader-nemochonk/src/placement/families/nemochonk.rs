@@ -385,6 +385,8 @@ pub struct Inventory {
     pub fp8_core: BTreeMap<String, [usize; 2]>,
     /// Trunk core arena per coordinator GPU.
     pub targets: Vec<WeightArenaLayout>,
+    /// [`Self::targets`] with 1, 2, ... attention layers moved to card 0; empty where none may move (#1634).
+    pub moved_targets: Vec<Vec<WeightArenaLayout>>,
     /// Routed MoE blocks in onboarding order (`routed[..n]` onboard onto RTX).
     pub routed: Vec<RoutedLayer>,
     /// Native 1-layer MTP core arena and its routed-experts arena (both on head GPU).
@@ -2264,6 +2266,39 @@ pub fn fits_without_mtp(
     s_no_mtp.mtp_expert_workspace = None;
     s_no_mtp.mtp_trellis_scratch = None;
     solve(cfg, &inv_no_mtp, &s_no_mtp, budgets).is_ok()
+}
+
+/// Choose how many attention layers sit on card 0 (#1634), for the planner and for server startup.
+///
+/// The drafter lies on card 1 and the KV pool has the same length on both cards, so card 0 has room to spare.
+/// `solve` runs once per split of `inv` ([`cache::dsa_splits`]). The highest `rank` wins; a tie, such as a pinned
+/// pool, keeps the fewest moves. Refused splits are skipped; if all are refused, the balanced split's error counts.
+pub fn place_dsa<T, E, K: Ord>(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    mut solve: impl FnMut(&NemoChonkConfig, &Inventory) -> Result<T, E>,
+    rank: impl Fn(&T) -> K,
+) -> Result<(NemoChonkConfig, Inventory, T), E> {
+    let mut best = solve(cfg, inv).map(|solved| (cfg.clone(), inv.clone(), solved));
+    for (cfg, targets) in cache::dsa_splits(cfg, true).into_iter().skip(1).zip(&inv.moved_targets) {
+        let inv = Inventory { targets: targets.clone(), ..inv.clone() };
+        let Ok(solved) = solve(&cfg, &inv) else { continue };
+        if best.as_ref().map_or(true, |(_, _, held)| rank(&solved) > rank(held)) {
+            best = Ok((cfg, inv, solved));
+        }
+    }
+    best
+}
+
+/// What [`place_dsa`] prefers: images on the cards first, then the larger KV pool.
+pub fn dsa_rank(plan: &p::ResolvedPlan, encoder: Option<&EncoderPlacement>) -> (bool, u64) {
+    (encoder.is_some_and(EncoderPlacement::vision_on), plan.pool_tokens)
+}
+
+/// The chosen split in one line, for the plan and the server log.
+pub fn dsa_split_note(cfg: &NemoChonkConfig) -> String {
+    let [card0, card1] = cache::dsa_layers_per_card(cfg);
+    format!("DSA attention layers: {card0} on rtx0, {card1} on rtx1 ({} moved off the MTP drafter's card)", cfg.dsa_moved)
 }
 
 fn solve_inner(

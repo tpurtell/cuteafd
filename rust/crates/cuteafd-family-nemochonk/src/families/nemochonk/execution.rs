@@ -4325,6 +4325,10 @@ pub(super) mod tests {
 
         // Nano 2-wave packed (straddling + disjoint)
         drive(&nano_config(), 28, 2, &[(0, 100), (64, 300), (0, 80)], 256)?;
+        // Flash with every expert layer on the cards, wherever the attention layers sit (#1634)
+        for cfg in cache::dsa_splits(&flash_config(), true) {
+            drive(&cfg, 36, 2, &[(0, 120), (0, 320), (128, 60)], 256)?;
+        }
         // Flash 2-wave & 3-wave hybrid Spark packed (straddling + disjoint)
         drive(&flash_config(), 22, 2, &[(0, 120), (0, 320), (128, 60)], 256)?;
         drive(&flash_config(), 22, 3, &[(0, 90), (0, 420), (64, 150), (0, 40)], 256)?;
