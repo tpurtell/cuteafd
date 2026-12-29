@@ -217,6 +217,9 @@ pub enum Job {
     /// Native `#1405` FITQ 2.0 `fq6` vision tile chunk (`<= STEP_BYTES`, whole 192 B tiles):
     /// applies `FITQ2_FQ6_STAGED_ORDER` interleave and uploads into `dst` (zero BF16 weight cache).
     Fitq2VisionFq6Tiles { dst: CuteafdDeviceBuffer },
+    /// FITQ 2.0 FP32 row scales (`s_row`, 4-byte aligned, `<= STEP_BYTES`): validates every F32
+    /// scale is finite (`is_finite()`, failing closed on `NaN` / `±Inf`) before uploading to `dst`.
+    Fitq2FiniteF32Scales { dst: CuteafdDeviceBuffer },
     /// FITQ 2.0 1-bit sign bitset unpacked to F16 (`0x3c00`/`0xbc00`) for `range` of `total` signs.
     Fitq2SignsF16 { range: Range<usize>, total: usize, dst: CuteafdDeviceBuffer },
     /// FITQ 2.0 dense projection tile chunk (`<= STEP_BYTES`): retiles `plain8` (marker 8) or
@@ -737,6 +740,22 @@ impl Step {
                         &mut out,
                     )?;
                     load_timing::upload(dst.bytes, || library.copy_h2d(dst, &out))?;
+                }
+                Job::Fitq2FiniteF32Scales { dst } => {
+                    let bytes = self.bytes();
+                    ensure!(
+                        dst.device_id == self.device
+                            && bytes == dst.bytes
+                            && bytes > 0
+                            && bytes % 4 == 0,
+                        "FITQ 2.0 finite F32 scales job extent/device mismatch"
+                    );
+                    let name = self.rects.first().map_or("s_row", |r| r.name.as_str());
+                    for (row, chunk) in staged[..bytes].chunks_exact(4).enumerate() {
+                        let v = f32::from_le_bytes(chunk.try_into().unwrap());
+                        ensure!(v.is_finite(), "{name}: non-finite vision s_row[{row}] = {v}");
+                    }
+                    load_timing::upload(bytes, || library.copy_h2d(dst, &staged[..bytes]))?;
                 }
                 Job::Fitq2SignsF16 { ref range, total, dst } => {
                     ensure!(

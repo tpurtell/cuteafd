@@ -23,13 +23,19 @@ pub struct Fitq2Fq6VisionSpec {
     pub has_bias: bool,
 }
 
-/// Canonical program export name for `spec`.
-pub fn program_name(spec: Fitq2Fq6VisionSpec) -> String {
+/// Canonical program export name for `spec` with explicit output dtype (`"bf16"` or `"f32"`).
+pub fn program_name_with_dtype(spec: Fitq2Fq6VisionSpec, output_dtype: &str) -> String {
     let bias_tag = if spec.has_bias { "bias" } else { "nobias" };
+    let dtype_tag = if output_dtype == "f32" { "_f32" } else { "" };
     format!(
-        "fitq2_fq6_vision_k{}_n{}_r{}_{}_{bias_tag}",
+        "fitq2_fq6_vision_k{}_n{}_r{}_{}{dtype_tag}_{bias_tag}",
         spec.k, spec.n, spec.rot_in, spec.precision
     )
+}
+
+/// Canonical program export name for `spec` (BF16 output).
+pub fn program_name(spec: Fitq2Fq6VisionSpec) -> String {
+    program_name_with_dtype(spec, "bf16")
 }
 
 /// Exact packed `#1405` payload bytes (`[K/16, N/16, 48]` u32 tiles + FP32 `s_row[N]`).
@@ -97,17 +103,22 @@ pub fn scratch_bytes(rows: usize, k: usize, n: usize, precision: &str) -> Result
     }
 }
 
-/// Fail-closed ABI & geometry validator for one `#1405` `fq6` vision `ProgramSpec`.
+/// Fail-closed ABI & geometry validator for one `#1405` `fq6` vision `ProgramSpec` with explicit output dtype.
 /// Returns `(compiled_max_rows, required_scratch_bytes)` on success.
-pub fn validate_spec(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> Result<(usize, usize)> {
+pub fn validate_spec_with_dtype(
+    spec: &ProgramSpec,
+    want: Fitq2Fq6VisionSpec,
+    output_dtype: &str,
+) -> Result<(usize, usize)> {
     ensure!(
         matches!(want.rot_in, 16 | 128)
+            && matches!(output_dtype, "bf16" | "f32")
             && want.k > 0
             && want.n > 0
             && want.k % want.rot_in == 0
             && want.n % 16 == 0
             && want.min_rows > 0,
-        "invalid requested fq6 vision spec {want:?}"
+        "invalid requested fq6 vision spec {want:?} (output_dtype={output_dtype:?})"
     );
     let g = &spec.geometry;
     let name = &spec.name;
@@ -117,16 +128,8 @@ pub fn validate_spec(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> Result<(us
         g["abi_version"]
     );
     ensure!(
-        g["kind"].as_str() == Some("fq6")
-            && g["rot_in"].as_u64() == Some(want.rot_in as u64)
-            && g["rot_out"].as_u64() == Some(1)
-            && g["input_features"].as_u64() == Some(want.k as u64)
-            && g["output_features"].as_u64() == Some(want.n as u64)
-            && g["precision"].as_str() == Some(want.precision)
-            && g["output_dtype"].as_str() == Some("bf16")
-            && g["has_bias"].as_bool() == Some(want.has_bias)
-            && g.get("live_rows").is_none_or(|v| v == false),
-        "{name}: fq6 vision geometry {g} differs from expected {want:?}"
+        geometry_matches_value_with_dtype(g, want, output_dtype),
+        "{name}: fq6 vision geometry {g} differs from expected {want:?} (output_dtype={output_dtype})"
     );
     let max_rows = g["max_rows"]
         .as_u64()
@@ -166,18 +169,33 @@ pub fn validate_spec(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> Result<(us
     Ok((max_rows, expected_scratch))
 }
 
-/// Shared geometry predicate used by both runtime program resolution (`Fitq2Fq6VisionProgram::load`)
-/// and plan-time manifest gating (`owners::require_fitq2_vision_programs`).
-pub fn geometry_matches_value(g: &serde_json::Value, want: Fitq2Fq6VisionSpec) -> bool {
+/// Fail-closed ABI & geometry validator for one `#1405` `fq6` vision `ProgramSpec` (BF16 output).
+/// Returns `(compiled_max_rows, required_scratch_bytes)` on success.
+pub fn validate_spec(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> Result<(usize, usize)> {
+    validate_spec_with_dtype(spec, want, "bf16")
+}
+
+/// Shared geometry predicate with explicit output dtype (`"bf16"` or `"f32"`).
+pub fn geometry_matches_value_with_dtype(
+    g: &serde_json::Value,
+    want: Fitq2Fq6VisionSpec,
+    output_dtype: &str,
+) -> bool {
     g["kind"].as_str() == Some("fq6")
         && g["rot_in"].as_u64() == Some(want.rot_in as u64)
         && g["rot_out"].as_u64() == Some(1)
         && g["input_features"].as_u64() == Some(want.k as u64)
         && g["output_features"].as_u64() == Some(want.n as u64)
         && g["precision"].as_str() == Some(want.precision)
-        && g["output_dtype"].as_str() == Some("bf16")
+        && g["output_dtype"].as_str() == Some(output_dtype)
         && g["has_bias"].as_bool() == Some(want.has_bias)
         && g.get("live_rows").is_none_or(|v| v == false)
+}
+
+/// Shared geometry predicate used by both runtime program resolution (`Fitq2Fq6VisionProgram::load`)
+/// and plan-time manifest gating (`owners::require_fitq2_vision_programs`).
+pub fn geometry_matches_value(g: &serde_json::Value, want: Fitq2Fq6VisionSpec) -> bool {
+    geometry_matches_value_with_dtype(g, want, "bf16")
 }
 
 fn spec_matches_geometry(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> bool {
@@ -525,6 +543,45 @@ mod tests {
             &canonical,
         )?;
         assert_eq!(chosen, "valid_vision_alias");
+        Ok(())
+    }
+
+    #[test]
+    fn validate_spec_with_f32_dtype_accepts_ling33_rot16_and_glm54_shapes() -> Result<()> {
+        let shapes = [
+            // Ling-3.3 qwen3_moe_vit + linear_proj (including rot_in=16 linear_fc2).
+            (1152usize, 3456usize, 128usize, 4096usize),
+            (1152, 1152, 128, 4096),
+            (1152, 4304, 128, 4096),
+            (4304, 1152, 16, 4096),
+            (4608, 4096, 128, 4096),
+            (4096, 4096, 128, 4096),
+            // GLM-5.4 blocks + merger.
+            (1024, 3072, 128, 4096),
+            (1024, 4096, 128, 4096),
+            (4096, 1024, 128, 4096),
+            (6144, 6144, 128, 1024),
+            (6144, 10240, 128, 1024),
+            (10240, 6144, 128, 1024),
+        ];
+        for (k, n, rot_in, max_rows) in shapes {
+            let want = Fitq2Fq6VisionSpec {
+                k,
+                n,
+                rot_in,
+                min_rows: max_rows,
+                precision: "a8",
+                has_bias: false,
+            };
+            let mut spec = mock_spec(want, max_rows);
+            spec.name = program_name_with_dtype(want, "f32");
+            spec.geometry["output_dtype"] = serde_json::json!("f32");
+            let (cap, sb) = validate_spec_with_dtype(&spec, want, "f32")?;
+            assert_eq!(cap, max_rows);
+            assert_eq!(sb, scratch_bytes(max_rows, k, n, "a8")?);
+            // BF16 validator rejects F32 output spec (fail-closed).
+            assert!(validate_spec(&spec, want).is_err());
+        }
         Ok(())
     }
 }

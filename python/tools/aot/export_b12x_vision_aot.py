@@ -2,6 +2,7 @@
 """Export shared BF16 vision operations by tower geometry, offline."""
 from pathlib import Path
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -44,6 +45,67 @@ def perception_names(kind):
             "pe_patches_p14","pe_conv_lower_h1536","pe_conv_lower_h3072","pe_quick_gelu_h8960",
             "biased_projection_h13824_o3072","biased_projection_h27648_o6144","pe_patch_projection_h6144_o4096"]
     return ["vision_"+name for name in names]
+
+
+# Native #1405 packed fq6 vision linear shapes (K, N, rot_in, max_rows) for
+# Ling-3.3 (vision_qwen.cuh, CHUNK=4096) and GLM-5.4 (vision_glm.cuh, CHUNK=4096 / MERGER=1024).
+FITQ2_VISION_SPECS = {
+    "ling33": (
+        (1152, 3456, 128, 4096),
+        (1152, 1152, 128, 4096),
+        (1152, 4304, 128, 4096),
+        (4304, 1152, 16, 4096),
+        (4608, 4096, 128, 4096),
+        (4096, 4096, 128, 4096),
+    ),
+    "glm54": (
+        (1024, 3072, 128, 4096),
+        (1024, 1024, 128, 4096),
+        (1024, 4096, 128, 4096),
+        (4096, 1024, 128, 4096),
+        (6144, 6144, 128, 1024),
+        (6144, 10240, 128, 1024),
+        (10240, 6144, 128, 1024),
+    ),
+}
+
+
+def fitq2_vision_names(family):
+    """CMake and the exporter share one #1405 fq6 vision program inventory per family."""
+    if family not in FITQ2_VISION_SPECS:
+        raise ValueError(f"unknown fitq2 vision family: {family!r}")
+    return [
+        f"vision_fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_a8_f32_nobias"
+        for k, n, rot_in, _ in FITQ2_VISION_SPECS[family]
+    ]
+
+
+def _compile_fitq2_fq6_vision(k, n, rot_in, max_rows):
+    from b12x.integration.cuteafd.fitq2_non128 import compile_fitq2_fq6_vision_aot
+    return compile_fitq2_fq6_vision_aot(
+        input_features=k,
+        output_features=n,
+        rot_in=rot_in,
+        max_rows=max_rows,
+        precision="a8",
+        output_dtype="f32",
+        has_bias=False,
+    )
+
+
+def fitq2_vision_builders(family):
+    """Build native #1405 packed fq6 vision linear AOT thunks for Ling-3.3 or GLM-5.4."""
+    if family not in FITQ2_VISION_SPECS:
+        raise ValueError(f"unknown fitq2 vision family: {family!r}")
+    result = {
+        f"fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_a8_f32_nobias": functools.partial(
+            _compile_fitq2_fq6_vision, k, n, rot_in, max_rows
+        )
+        for k, n, rot_in, max_rows in FITQ2_VISION_SPECS[family]
+    }
+    if [f"vision_{name}" for name in result] != fitq2_vision_names(family):
+        raise ValueError("fitq2 vision declaration inventory differs from CMake")
+    return result
 
 
 def tile_for_head_dim(head_dim):
@@ -98,12 +160,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--capability", type=int, choices=(120, 121))
-    parser.add_argument("--group", choices=("legacy", "pointwise", "attention", "transformer", "perception", "tower"), default="legacy")
+    parser.add_argument("--group", choices=("legacy", "pointwise", "attention", "transformer", "perception", "tower", "fitq2_vision"), default="legacy")
     parser.add_argument("--list-transformer-programs", action="store_true")
     parser.add_argument("--perception", choices=("inkling2","inkling2_mini","step5"))
     parser.add_argument("--list-perception-programs", action="store_true")
     parser.add_argument("--tower", choices=("kimi","minimax","hy4f","hy4","glm54"))
     parser.add_argument("--list-tower-programs", action="store_true")
+    parser.add_argument("--fitq2-vision", choices=("ling33", "glm54"))
+    parser.add_argument("--list-fitq2-vision-programs", action="store_true")
     parser.add_argument("--head-dim", type=int, default=96)
     parser.add_argument("--hidden", type=int, default=1536)
     parser.add_argument("--bf16-products", action="store_true")
@@ -124,6 +188,10 @@ def main():
         if args.tower is None:parser.error("--list-tower-programs needs --tower")
         from vision_tower_programs import names
         print(";".join(names(args.tower)))
+        return
+    if args.list_fitq2_vision_programs:
+        if args.fitq2_vision is None:parser.error("--list-fitq2-vision-programs needs --fitq2-vision")
+        print(";".join(fitq2_vision_names(args.fitq2_vision)))
         return
     if args.output_dir is None or args.capability is None:
         parser.error("--output-dir and --capability are required for export")
@@ -148,6 +216,9 @@ def main():
         elif args.group == "perception":
             if args.perception is None:parser.error("--group perception needs --perception")
             declarations = perception_builders(args.perception)
+        elif args.group == "fitq2_vision":
+            if args.fitq2_vision is None:parser.error("--group fitq2_vision needs --fitq2-vision")
+            declarations = fitq2_vision_builders(args.fitq2_vision)
         else:
             declarations = builders(args.group, head_dim=args.head_dim, hidden=args.hidden,
                 bf16_products=args.bf16_products, learned_position=args.learned_position,

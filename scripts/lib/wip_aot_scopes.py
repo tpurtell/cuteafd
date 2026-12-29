@@ -511,13 +511,20 @@ _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
-# Stock fitq v2.0.1 Forms::decoded patterns for Ling-3.3-flash (#1404, T4 #1394 / T9 #1401):
-# 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
+# Stock fitq v2.0.1 Forms::decoded / native #1405 non-128x128 patterns for Ling-3.3-flash
+# (#1404/#1405) and GLM-5.4 (#1405):
+# - Ling-3.3: 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
+# - GLM-5.4: 78 kv_a matrices (plain8/fq6 rot_in=128 rot_out=64) + 124 vision matrices (fq6 rot_in=128 rot_out=1).
 _LING33_KVA_RE = re.compile(r'^model\.layers\.\d+\.attention\.kv_a_proj_with_mqa\.weight\Z')
 _LING33_VISION_DECODED_RE = re.compile(
     r'^(?:model\.visual\.pos_embed\.weight'
     r'|model\.visual\.blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.linear_fc[12])\.weight'
     r'|linear_proj\.[02]\.weight)\Z'
+)
+_GLM54_KVA_RE = re.compile(r'^model\.language_model\.layers\.\d+\.self_attn\.kv_a_proj_with_mqa\.weight\Z')
+_GLM54_VISION_DECODED_RE = re.compile(
+    r'^model\.visual\.(?:blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate|up|down)_proj)'
+    r'|merger\.(?:proj|(?:gate|up|down)_proj))\.weight\Z'
 )
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
@@ -881,8 +888,47 @@ def fitq2_native_scope(family, values) -> str:
                         f'Ling-3.3-flash decoded vision matrix {name} in {manifest_path} requires tile_order={_FITQ2_TILE_ORDER!r}'
                     )
                 continue
+        if family == 'glm54' and not routed and kind in ('packed', 'plain8'):
+            if _GLM54_KVA_RE.match(name):
+                shape = record.get('shape')
+                if (record.get('rot_in') != _FITQ2_ROTATION or record.get('rot_out') != 64
+                        or not isinstance(shape, list) or len(shape) != 2
+                        or any(type(d) is not int or d <= 0 for d in shape)
+                        or shape[0] % 64 != 0 or shape[1] % _FITQ2_ROTATION != 0):
+                    raise ValueError(
+                        f'GLM-5.4 kv_a {name} in {manifest_path} requires '
+                        f'rot_in={_FITQ2_ROTATION} rot_out=64 with [64*, 128*] shape, got {record!r}'
+                    )
+                parts = record.get('parts')
+                req = ('streams' if kind == 'packed' else 'u8', 's_row', 'out_signs')
+                if not isinstance(parts, dict) or any(not isinstance(parts.get(k), str) or not parts[k] for k in req):
+                    raise ValueError(f'GLM-5.4 kv_a {name} in {manifest_path} is missing required parts {req}')
+                if kind == 'packed' and record.get('tile_order') != _FITQ2_TILE_ORDER:
+                    raise ValueError(
+                        f'GLM-5.4 kv_a {name} in {manifest_path} requires tile_order={_FITQ2_TILE_ORDER!r}'
+                    )
+                continue
+            if _GLM54_VISION_DECODED_RE.match(name):
+                shape = record.get('shape')
+                if (record.get('rot_in') != _FITQ2_ROTATION or record.get('rot_out') != 1
+                        or not isinstance(shape, list) or len(shape) != 2
+                        or any(type(d) is not int or d <= 0 for d in shape)
+                        or shape[0] % 16 != 0 or shape[1] % _FITQ2_ROTATION != 0):
+                    raise ValueError(
+                        f'GLM-5.4 vision matrix {name} in {manifest_path} requires '
+                        f'rot_in={_FITQ2_ROTATION} rot_out=1 with [16*, 128*] shape, got {record!r}'
+                    )
+                parts = record.get('parts')
+                req = ('streams' if kind == 'packed' else 'u8', 's_row')
+                if not isinstance(parts, dict) or any(not isinstance(parts.get(k), str) or not parts[k] for k in req):
+                    raise ValueError(f'GLM-5.4 vision matrix {name} in {manifest_path} is missing required parts {req}')
+                if kind == 'packed' and record.get('tile_order') != _FITQ2_TILE_ORDER:
+                    raise ValueError(
+                        f'GLM-5.4 vision matrix {name} in {manifest_path} requires tile_order={_FITQ2_TILE_ORDER!r}'
+                    )
+                continue
         # These loaders decode input-only rotated heads to BF16 at load time.
-        plain_output = (family in ('hy4_flash', 'glm5_flash', 'ling33') and name == names['head']
+        plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33') and name == names['head']
                         and record.get('rot_out') == 1)
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')

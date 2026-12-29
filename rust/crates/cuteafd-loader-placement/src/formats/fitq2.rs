@@ -777,6 +777,138 @@ pub fn dense_staging_arena_layout(
     WeightArenaLayout::new(id, regions)
 }
 
+/// Authoritative staged-weight layout descriptor for one native `#1405` `plain8` (`rot_in=128, rot_out=64`)
+/// dense projection (such as `kv_a_proj_with_mqa`) held whole on one coordinator card.
+///
+/// Stored in its native N64-major packed representation (`[N/64, K/16, 4, 256]` u8 tiles followed by
+/// trailing FP32 `s_row[N]` in `<stem>.trellis`, plus F16 `suh[K]` in `<stem>.suh` and F16 `svh[N]`
+/// in `<stem>.svh`). Never expands a persistent dense BF16 weight cache.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Plain8Rot64Staging {
+    pub record_name: String,
+    pub stem: String,
+    pub shape: [usize; 2],
+    pub sign_in_record: String,
+    pub u8_part: PhysicalPart,
+    pub s_row_part: PhysicalPart,
+    pub out_signs_part: PhysicalPart,
+    pub in_signs_part: PhysicalPart,
+    pub tiles_bytes: usize,
+    pub row_scales_bytes: usize,
+    pub payload_bytes: usize,
+    pub input_signs_bytes: usize,
+    pub output_signs_bytes: usize,
+    pub resident_bytes: usize,
+    /// Bounded 64-row streaming staging host bytes (`2 * 64 * K` bytes for read + retile strip).
+    pub transient_staging_bytes: usize,
+}
+
+impl Plain8Rot64Staging {
+    pub fn arena_regions(&self) -> Vec<(String, usize)> {
+        vec![
+            (format!("{}.trellis", self.stem), self.payload_bytes),
+            (format!("{}.suh", self.stem), self.input_signs_bytes),
+            (format!("{}.svh", self.stem), self.output_signs_bytes),
+        ]
+    }
+
+    pub fn matrix_bytes(&self) -> MatrixBytes {
+        MatrixBytes {
+            tiles: self.tiles_bytes as u64,
+            row_scales: self.row_scales_bytes as u64,
+            input_signs: self.input_signs_bytes as u64,
+            output_signs: self.output_signs_bytes as u64,
+        }
+    }
+}
+
+/// Plan native `#1405` `plain8` (`rot_in=128, rot_out=64`) staging descriptors for every active
+/// backbone [`Kind::Plain8Rot64`] record accepted by `select`.
+pub fn plan_plain8_rot64_staging(
+    view: &CheckpointView,
+    select: impl Fn(&str) -> bool,
+) -> Result<Vec<Plain8Rot64Staging>> {
+    use cuteafd_loader_io::formats::fitq2::{
+        plain8_rot64_payload_bytes, plain8_rot64_suh_bytes, plain8_rot64_svh_bytes,
+        plain8_rot64_tiles_bytes, validate_plain8_rot64_geometry,
+    };
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let count = layers(view)?;
+    let mut staged = Vec::new();
+    for (name, record) in &manifest.records {
+        let Kind::Plain8Rot64 { sign_in } = &record.kind else {
+            continue;
+        };
+        if mtp(name, count) || routed(name) || !select(name) {
+            continue;
+        }
+        let &[n, k] = record.shape.as_slice() else {
+            bail!("{name}: invalid plain8 rot_out=64 shape {:?}", record.shape);
+        };
+        validate_plain8_rot64_geometry(k, n).with_context(|| name.clone())?;
+        let u8_part = PhysicalPart::from_record(record, "u8")?;
+        let s_row_part = PhysicalPart::from_record(record, "s_row")?;
+        let out_signs_part = PhysicalPart::from_record(record, "out_signs")?;
+        let sign_record = manifest
+            .records
+            .get(sign_in)
+            .with_context(|| format!("{name}: missing sign_in record {sign_in}"))?;
+        let in_signs_part = PhysicalPart::from_record(sign_record, "bits")?;
+        let tiles_bytes = plain8_rot64_tiles_bytes(k, n)?;
+        let row_scales_bytes = n.checked_mul(4).context("plain8 rot64 s_row overflow")?;
+        let payload_bytes = plain8_rot64_payload_bytes(k, n)?;
+        let input_signs_bytes = plain8_rot64_suh_bytes(k)?;
+        let output_signs_bytes = plain8_rot64_svh_bytes(n)?;
+        ensure!(
+            u8_part.byte_length == tiles_bytes as u64
+                && s_row_part.byte_length == row_scales_bytes as u64,
+            "{name}: plain8 rot64 physical parts disagree with geometry [{n}, {k}]"
+        );
+        let resident_bytes = payload_bytes
+            .checked_add(input_signs_bytes)
+            .and_then(|v| v.checked_add(output_signs_bytes))
+            .context("plain8 rot64 resident bytes overflow")?;
+        // Streaming 64-row strips: one input strip + one retiled output strip (64 * K each),
+        // or the F16 sign/scale staging vector when wider.
+        let strip_bytes = 64usize
+            .checked_mul(k)
+            .and_then(|b| b.checked_mul(2))
+            .context("plain8 rot64 strip staging overflow")?;
+        let transient_staging_bytes = strip_bytes
+            .max(row_scales_bytes)
+            .max(input_signs_bytes)
+            .max(output_signs_bytes);
+        let stem = name.strip_suffix(".weight").unwrap_or(name).to_owned();
+        staged.push(Plain8Rot64Staging {
+            record_name: name.clone(),
+            stem,
+            shape: [n, k],
+            sign_in_record: sign_in.clone(),
+            u8_part,
+            s_row_part,
+            out_signs_part,
+            in_signs_part,
+            tiles_bytes,
+            row_scales_bytes,
+            payload_bytes,
+            input_signs_bytes,
+            output_signs_bytes,
+            resident_bytes,
+            transient_staging_bytes,
+        });
+    }
+    Ok(staged)
+}
+
+/// Peak transient host staging bytes across sequentially staged [`Plain8Rot64Staging`] matrices.
+pub fn plain8_rot64_peak_transient_bytes(staging: &[Plain8Rot64Staging]) -> u64 {
+    staging
+        .iter()
+        .map(|s| s.transient_staging_bytes as u64)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Logical projection role inside a routed MoE expert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

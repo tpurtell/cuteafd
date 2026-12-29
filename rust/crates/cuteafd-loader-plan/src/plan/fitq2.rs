@@ -195,9 +195,13 @@ pub fn components<'a>(
             Kind::Linear { marker, sign_in }
             | Kind::InputRotated { marker, sign_in }
             | Kind::Decoded { marker, sign_in, .. }
-            | Kind::NativeVisionFq6 { marker, sign_in } => {
+            | Kind::NativeVisionFq6 { marker, sign_in, .. } => {
                 if signs.insert(sign_in) { add(&manifest.records[sign_in]); }
                 format!("FITQ {}", code_name(*marker))
+            }
+            Kind::Plain8Rot64 { sign_in } => {
+                if signs.insert(sign_in) { add(&manifest.records[sign_in]); }
+                "FITQ plain8 (rot_out=64)".into()
             }
             Kind::Int8Row => "int8row".into(),
             Kind::PackedRow { marker, .. } => format!("packedrow ({})", code_name(*marker)),
@@ -571,6 +575,7 @@ fn inventory(
             | Kind::InputRotated { sign_in, .. }
             | Kind::Decoded { sign_in, .. }
             | Kind::NativeVisionFq6 { sign_in, .. }
+            | Kind::Plain8Rot64 { sign_in }
                 if !mtp(name, count) => Some(sign_in),
             _ => None,
         })
@@ -586,6 +591,7 @@ fn inventory(
             | Kind::InputRotated { .. }
             | Kind::Decoded { .. }
             | Kind::NativeVisionFq6 { .. }
+            | Kind::Plain8Rot64 { .. }
             | Kind::Int8Row
             | Kind::PackedRow { .. } => &mut inventory.dense_bytes,
             Kind::Unused => &mut inventory.inactive_bytes,

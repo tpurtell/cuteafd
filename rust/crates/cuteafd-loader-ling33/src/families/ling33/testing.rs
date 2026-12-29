@@ -182,18 +182,20 @@ pub fn write_stock_package(
                 let sign = ensure_sign(k, 128);
                 linear_extents("plain8", [n, k], [128, 1], &sign)
             }
-            (Forms::DecodedBf16, Role::Layer { operand: Operand::KvA, .. }) => {
+            (Forms::KvA | Forms::DecodedBf16, Role::Layer { operand: Operand::KvA, .. }) => {
                 let [n, k] = shape[..] else { unreachable!("{name}") };
                 let sign = ensure_sign(k, 128);
                 linear_extents("plain8", [n, k], [128, 64], &sign)
             }
-            (Forms::DecodedBf16, Role::Vision) => {
+            (Forms::VisionFq6 | Forms::DecodedBf16, Role::Vision) => {
                 let [n, k] = shape[..] else { unreachable!("{name}") };
                 let rot_in = if name.ends_with("mlp.linear_fc2.weight") { 16 } else { 128 };
                 let sign = ensure_sign(k, rot_in);
-                linear_extents("fq6", [n, k], [rot_in, 1], &sign)
+                let (mut rec, parts) = linear_extents("fq6", [n, k], [rot_in, 1], &sign);
+                rec["role"] = json!("vision");
+                (rec, parts)
             }
-            (Forms::DecodedBf16, _) => exact("BF16"),
+            (Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6, _) => exact("BF16"),
             (Forms::Core, _) => {
                 let [n, k] = shape[..] else { unreachable!("{name}") };
                 let sign = ensure_sign(k, 128);
@@ -3356,5 +3358,248 @@ mod tests {
             lo.ling33_drafter_snapshot = Some(std::path::PathBuf::from("/tmp/ling33-dspark"));
         });
         assert!(!on_draft.fits && refusal(&on_draft).contains("refuses speculative drafting"), "{}", refusal(&on_draft));
+    }
+
+    fn append_ling33_plain8_rot64_programs(programs: &mut Value) {
+        use cuteafd_ffi::fitq2_plain8::{
+            program_name, scratch_bytes, Fitq2Plain8Phase, Fitq2Plain8Rot64Spec,
+            PLAIN8_ROT64_DECODE_MAX_ROWS_A16,
+        };
+        let (k, n) = (4096usize, 576usize);
+        let arr = programs["programs"].as_array_mut().unwrap();
+        for (phase, precision, max_rows, live_rows) in [
+            (Fitq2Plain8Phase::Decode, "a16", PLAIN8_ROT64_DECODE_MAX_ROWS_A16, false),
+            (Fitq2Plain8Phase::Decode, "a16", PLAIN8_ROT64_DECODE_MAX_ROWS_A16, true),
+            (Fitq2Plain8Phase::Prefill, "a8", 4096usize, false),
+            (Fitq2Plain8Phase::Prefill, "a16", 4096usize, false),
+        ] {
+            let spec = Fitq2Plain8Rot64Spec {
+                k,
+                n,
+                phase,
+                min_rows: max_rows,
+                precision,
+                output_dtype: "bf16",
+                prerotated: false,
+                live_rows,
+            };
+            let mut ptrs = vec!["x", "payload", "suh", "svh", "scratch", "output"];
+            if live_rows {
+                ptrs.push("live_rows_ptr");
+            }
+            let scratch = scratch_bytes(max_rows, k, n, phase, precision, false).unwrap();
+            let mut geom = json!({
+                "abi_version": 1,
+                "kind": "plain8",
+                "rot_in": 128,
+                "rot_out": 64,
+                "phase": phase.as_str(),
+                "precision": precision,
+                "input_features": k,
+                "output_features": n,
+                "max_rows": max_rows,
+                "output_dtype": "bf16",
+                "prerotated": false,
+                "exact_row_cap": max_rows,
+            });
+            if live_rows {
+                geom["live_rows"] = json!(true);
+            }
+            arr.push(json!({
+                "name": program_name(spec),
+                "capacity_rows": max_rows,
+                "geometry": geom,
+                "pointers": ptrs.into_iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
+                "scratch_bytes_at_capacity": {"scratch": scratch},
+            }));
+        }
+    }
+
+    #[test]
+    fn native_non128_ling33_reconciles_admission_saves_551_mib_and_fails_closed() {
+        use cuteafd_loader_io::formats::fitq2::{plain8_rot64_payload_bytes, Kind};
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+
+        let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_stock_package(dir.path(), |_| "fq6", |_| "fq4", |_| {});
+
+        // 1. Default view keeps Bf16Rows unchanged (`has_native_non128 == false`).
+        let legacy_view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let legacy_cat = Catalog::open(&legacy_view).unwrap();
+        assert!(!legacy_cat.has_native_non128());
+
+        // 2. Native `#1405` view routes 9 kv_a -> Plain8Rot64 and 110 vision GEMMs -> NativeVisionFq6
+        //    (including `linear_fc2` rot_in=16), keeping `pos_embed.weight` as Decoded lookup table.
+        let native_view =
+            CheckpointView::select_with_native_non128(dir.path(), CoreView::Original, true).unwrap();
+        let native_cat = Catalog::open(&native_view).unwrap();
+        assert!(native_cat.has_native_non128());
+        let records = &native_view.fitq2().unwrap().records;
+        let kva7 = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
+        assert!(matches!(records[kva7].kind, Kind::Plain8Rot64 { .. }));
+        assert!(matches!(
+            records["model.visual.blocks.0.mlp.linear_fc2.weight"].kind,
+            Kind::NativeVisionFq6 { rot_in: 16, .. }
+        ));
+        assert!(matches!(
+            records["model.visual.blocks.0.attn.qkv.weight"].kind,
+            Kind::NativeVisionFq6 { rot_in: 128, .. }
+        ));
+        assert!(matches!(
+            records["model.visual.pos_embed.weight"].kind,
+            Kind::Decoded { .. }
+        ));
+
+        let base_programs = dense_programs_of(&cfg, true);
+        let mut native_programs = base_programs.clone();
+        append_ling33_plain8_rot64_programs(&mut native_programs);
+        let precision = crate::families::ling33::dense::DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+        let step_shape = |gpus: usize, owners: MlaOwners| StepShape {
+            gpus,
+            gpu: 0,
+            owners,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            waves: 1,
+            context: 32768,
+            sequences: 8,
+        };
+
+        // 3. Fail-closed when `fitq2_plain8_rot64_*` symbols are missing from PROGRAMS.json.
+        let err = DenseCore::resolve(
+            &native_cat,
+            &native_view,
+            &base_programs,
+            &step_shape(1, MlaOwners::ByTurns),
+            precision,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("fitq2_plain8_rot64_decode_k4096_n576_a16"),
+            "missing plain8_rot64 program must fail closed with canonical name: {err}"
+        );
+
+        // 4. Exact packed arena savings (-20.22 MiB kv_a + -531.05 MiB vision = -551.27 MiB)
+        //    and exact named admission (`other_bytes == 0`) on TP1 and TP2.
+        let legacy_tp1 = DenseCore::resolve(
+            &legacy_cat,
+            &legacy_view,
+            &base_programs,
+            &step_shape(1, MlaOwners::ByTurns),
+            precision,
+        )
+        .unwrap();
+        let native_tp1 = DenseCore::resolve(
+            &native_cat,
+            &native_view,
+            &native_programs,
+            &step_shape(1, MlaOwners::ByTurns),
+            precision,
+        )
+        .unwrap();
+        assert_eq!(native_tp1.cards[0].plain8_rot64.len(), 9);
+        assert!(native_tp1.cards[0].plain8_rot64_scratch > 0);
+        // Zero BF16 kv_a retained; packed .trellis/.suh/.svh present instead.
+        assert!(native_tp1.cards[0].arena.view(kva7).is_none());
+        let stem = kva7.strip_suffix(".weight").unwrap();
+        assert_eq!(
+            native_tp1.cards[0].arena.view(&format!("{stem}.trellis")).unwrap().bytes(),
+            plain8_rot64_payload_bytes(4096, 576).unwrap()
+        );
+        assert_eq!(native_tp1.cards[0].arena.view(&format!("{stem}.suh")).unwrap().bytes(), 4096 * 2);
+        assert_eq!(native_tp1.cards[0].arena.view(&format!("{stem}.svh")).unwrap().bytes(), 576 * 2);
+
+        let kva_saved_bytes = legacy_tp1.cards[0].arena.bytes() - native_tp1.cards[0].arena.bytes();
+        let kva_saved_mib = kva_saved_bytes as f64 / (1024.0 * 1024.0);
+        assert!(
+            (kva_saved_mib - 20.22).abs() < 0.15,
+            "Ling-3.3 kv_a packed arena savings must be ~20.22 MiB, got {kva_saved_mib:.2} MiB"
+        );
+
+        let (legacy_vis, legacy_vis_scratch) =
+            crate::families::ling33::catalog::vision_arena_and_scratch_for_view(Some(&legacy_view), 4096).unwrap();
+        let (native_vis, native_vis_scratch) =
+            crate::families::ling33::catalog::vision_arena_and_scratch_for_view(Some(&native_view), 4096).unwrap();
+        let vis_saved_bytes = legacy_vis.bytes() - native_vis.bytes();
+        let vis_saved_mib = vis_saved_bytes as f64 / (1024.0 * 1024.0);
+        assert!(
+            (vis_saved_mib - 531.05).abs() < 0.25,
+            "Ling-3.3 vision fq6 arena savings must be ~531.05 MiB, got {vis_saved_mib:.2} MiB"
+        );
+        let total_saved_mib = (kva_saved_bytes + vis_saved_bytes) as f64 / (1024.0 * 1024.0);
+        assert!(
+            (total_saved_mib - 551.27).abs() < 0.35,
+            "Ling-3.3 combined #1405 VRAM savings must match REPORT.md (~551.27 MiB), got {total_saved_mib:.2} MiB"
+        );
+        assert!(native_vis_scratch.view("fitq2_scratch").is_some());
+        assert!(legacy_vis_scratch.view("fitq2_scratch").is_none());
+
+        // Exact named memory admission reconciliation (`total_resident_bytes == arena.bytes()`, zero unaccounted bytes) on TP1 and TP2.
+        for gpus in [1, 2] {
+            let owners = MlaOwners::ByTurns;
+            let core = DenseCore::resolve(
+                &native_cat,
+                &native_view,
+                &native_programs,
+                &step_shape(gpus, owners),
+                precision,
+            )
+            .unwrap();
+            for (gpu, card) in core.cards.iter().enumerate() {
+                assert!(card.plain8_rot64_scratch > 0, "TP{gpus} card {gpu} missing plain8_rot64_scratch");
+                let accounting = cuteafd_loader_placement::placement::fitq2_admission::card_accounting_with_plain8_rot64(
+                    &card.arena,
+                    &card.staging,
+                    &card.plain8_rot64,
+                    &[],
+                    "undersized Ling-3.3 dense arena",
+                )
+                .unwrap();
+                assert_eq!(accounting.total_resident_bytes, card.arena.bytes() as u64);
+                assert!(accounting.dense_matrix_bytes.tiles > 0);
+            }
+        }
+
+        // 5. Non-FITQ official FP8 checkpoint stays clean with `select_with_native_non128(..., true)`.
+        let fp8_dir = tempfile::tempdir().unwrap();
+        write_official_snapshot(fp8_dir.path());
+        let fp8_view = CheckpointView::select_with_native_non128(fp8_dir.path(), CoreView::Original, true).unwrap();
+        let fp8_cat = Catalog::open(&fp8_view).unwrap();
+        assert!(!fp8_cat.has_native_non128());
+
+        // 6. Rotation mismatch on native fq6 vision GEMM: QKV with rot_in=16 fails closed in Catalog
+        //    and vision arena sizing, while stock linear_fc2 with rot_in=16 succeeds above.
+        let mut bad_manifest = native_view.fitq2().unwrap().clone();
+        let qkv_name = "model.visual.blocks.0.attn.qkv.weight";
+        let sign_in = match &bad_manifest.records[qkv_name].kind {
+            Kind::NativeVisionFq6 { sign_in, .. } => sign_in.clone(),
+            other => panic!("expected NativeVisionFq6 for {qkv_name}, got {other:?}"),
+        };
+        bad_manifest.records.get_mut(qkv_name).unwrap().kind = Kind::NativeVisionFq6 {
+            marker: cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_MARKER,
+            rot_in: 16,
+            sign_in,
+        };
+        let cat_err = Catalog::from_manifest(cfg, &bad_manifest).unwrap_err().to_string();
+        assert!(
+            cat_err.contains(qkv_name) && cat_err.contains("rot_in=128") && cat_err.contains("rot_in=16"),
+            "Catalog must reject QKV rot_in=16 mismatch, got: {cat_err}"
+        );
+        let vis_err = cuteafd_loader_placement::media::ling::vision_arena_and_scratch_from_manifest(
+            Some(&bad_manifest),
+            4096,
+            "ling33.vision.weights",
+            "ling33.vision.scratch",
+            "Ling-3.3 vision merged",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            vis_err.contains(qkv_name) && vis_err.contains("rot_in=128") && vis_err.contains("rot_in=16"),
+            "vision arena sizing must reject QKV rot_in=16 mismatch, got: {vis_err}"
+        );
     }
 }

@@ -1,10 +1,21 @@
 //! Runs the matrices of a family's launch list in the form its checkpoint stores them: encoded, FP8 or BF16, one at a time or
 //! several over one input, whole or as a GPU's half. The family names its matrices and says which ones its list uses.
 use super::{codebook, retain_partial, retain_partial_live, CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
-use crate::shared::{experts::rtx::combine::{ExchangeDtype, FusedCombine}, memory::{device::{Allocation, Device}, Tag}, prefix::view};
+use crate::shared::{
+    experts::rtx::combine::{ExchangeDtype, FusedCombine},
+    fitq2_staging::Plain8Rot64Weights,
+    memory::{device::{Allocation, Device}, Tag},
+    prefix::view,
+};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_ffi::{dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS}, DecodeStepHeaderDeviceRef as Header, draft_projection::{DraftProjections, ProjectionOutput, ProjectionSchedule}, native_attention::Fp8Projections, programs::Programs, Bf16F32Add, CuteafdDeviceBuffer as Buffer,
-    F32Bf16Narrow};
+use cuteafd_ffi::{
+    dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS},
+    draft_projection::{DraftProjections, ProjectionOutput, ProjectionSchedule},
+    fitq2_plain8::{Fitq2Plain8Phase, Fitq2Plain8Rot64Program, Fitq2Plain8Rot64Spec},
+    native_attention::Fp8Projections,
+    programs::Programs,
+    Bf16F32Add, CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef as Header, F32Bf16Narrow,
+};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::{formats::trellis_core::ProjectionScratchLayout, plan::fitq_prefill::Policy};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, fmt::Debug};
@@ -12,6 +23,7 @@ use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, fmt::Debug};
 /// A matrix as the card holds it.
 pub enum Loaded<'w, 'a> {
     Encoded(&'w CoreWeights<'a>),
+    Plain8Rot64(&'w Plain8Rot64Weights<'a>),
     Bf16(Buffer),
     Fp8(Fp8Matrix),
 }
@@ -47,6 +59,8 @@ pub struct Plan<'p, M> {
     pub scratch: Option<&'p ProjectionScratchLayout>,
     /// Bytes of the scratch that all FP8 matrices share. 0 without one.
     pub fp8_scratch: usize,
+    /// Bytes of the scratch that native `#1405` `plain8` `rot_out=64` matrices share. 0 without one.
+    pub plain8_rot64_scratch: usize,
     /// The outputs of the widest such launch, side by side.
     pub joined_bytes: usize,
     pub prefill: Policy,
@@ -153,9 +167,136 @@ impl<'a> Fp8<'a> {
     }
 }
 
+/// Bound `#1405` native packed `plain8` (`rot_in=128, rot_out=64`) decode/prefill programs
+/// and their shared scratch allocation.
+struct Plain8Rot64Runner<'a> {
+    programs: BTreeMap<(usize, usize), Plain8Rot64Shape<'a>>,
+    scratch: Allocation<'a>,
+}
+
+struct Plain8Rot64Shape<'a> {
+    decode: Fitq2Plain8Rot64Program<'a>,
+    decode_live: Fitq2Plain8Rot64Program<'a>,
+    prefill: Fitq2Plain8Rot64Program<'a>,
+}
+
+impl<'a> Plain8Rot64Runner<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        device: Device<'a>,
+        programs: &'a Programs<'a>,
+        family: &str,
+        shapes: &BTreeSet<(usize, usize)>,
+        scratch_bytes: usize,
+        tag: Tag,
+        prefill: Policy,
+        rows: usize,
+        buckets: &[usize],
+    ) -> Result<Self> {
+        let decode_rows = buckets
+            .iter()
+            .copied()
+            .max()
+            .with_context(|| format!("{family} has no decode rows"))?;
+        let prefill_precision = if prefill.dense() { "a8" } else { "a16" };
+        let mut bound = BTreeMap::new();
+        for &(k, n) in shapes {
+            let decode_spec = Fitq2Plain8Rot64Spec {
+                k,
+                n,
+                phase: Fitq2Plain8Phase::Decode,
+                precision: "a16",
+                output_dtype: "bf16",
+                prerotated: false,
+                live_rows: false,
+                min_rows: decode_rows,
+            };
+            let decode_live_spec = Fitq2Plain8Rot64Spec { live_rows: true, ..decode_spec };
+            let prefill_spec = Fitq2Plain8Rot64Spec {
+                k,
+                n,
+                phase: Fitq2Plain8Phase::Prefill,
+                precision: prefill_precision,
+                output_dtype: "bf16",
+                prerotated: false,
+                live_rows: false,
+                min_rows: rows,
+            };
+            let (decode, decode_live, prefill_prog) = device.run(|| {
+                Ok((
+                    Fitq2Plain8Rot64Program::load(programs, decode_spec)?,
+                    Fitq2Plain8Rot64Program::load(programs, decode_live_spec)?,
+                    Fitq2Plain8Rot64Program::load(programs, prefill_spec)?,
+                ))
+            })?;
+            let needed = decode
+                .scratch_bytes()
+                .max(decode_live.scratch_bytes())
+                .max(prefill_prog.scratch_bytes());
+            ensure!(
+                needed <= scratch_bytes,
+                "{family}'s plan has {scratch_bytes} bytes of plain8_rot64 scratch for K{k} N{n} that takes {needed}"
+            );
+            bound.insert(
+                (k, n),
+                Plain8Rot64Shape {
+                    decode,
+                    decode_live,
+                    prefill: prefill_prog,
+                },
+            );
+        }
+        Ok(Self {
+            programs: bound,
+            scratch: Allocation::new(device, scratch_bytes, tag)?,
+        })
+    }
+
+    /// # Safety
+    /// Same safety contract as [`Projections::launch`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch(
+        &self,
+        weight: &Plain8Rot64Weights<'_>,
+        [k, n]: [usize; 2],
+        live: Option<Live>,
+        rows: usize,
+        input: Buffer,
+        output: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let shape = self
+            .programs
+            .get(&(k, n))
+            .with_context(|| format!("no plain8_rot64 program for K{k} N{n}"))?;
+        let (prog, live_ptr) = match live {
+            Some(live) => (&shape.decode_live, Some(live.all.live_rows_ptr() as *mut c_void)),
+            None if rows <= shape.decode.max_rows() && rows <= shape.decode.exact_row_cap() => {
+                (&shape.decode, None)
+            }
+            None => (&shape.prefill, None),
+        };
+        // SAFETY: caller's contract; `Fitq2Plain8Rot64Program::launch` validates buffer extents and device id.
+        unsafe {
+            prog.launch(
+                Buffer { bytes: rows * k * 2, ..input },
+                weight.payload.buffer,
+                Some(weight.suh.buffer),
+                weight.svh.buffer,
+                self.scratch.buffer,
+                output,
+                live_ptr,
+                rows,
+                stream,
+            )
+        }
+    }
+}
+
 pub struct Projections<'a, M> {
     bf16: DraftProjections<'a>,
     fp8: Option<Fp8<'a>>,
+    plain8_rot64: Option<Plain8Rot64Runner<'a>>,
     encoded: BTreeMap<Key, Projection<'a>>,
     /// Shared by all encoded matrices: they run one after the other on one stream.
     scratch: Option<ProjectionScratch<'a>>,
@@ -173,15 +314,20 @@ pub struct Projections<'a, M> {
 impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     /// The programs are loaded on `device`.
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, weights: &impl Matrices<'a, Matrix = M>, plan: Plan<'_, M>) -> Result<Self> {
-        let Plan { family, stacked: several, scratch_tag, joined_tag, matrices, stacks: stacked, scratch: layout, fp8_scratch, joined_bytes, prefill, decode, gpus,
+        let Plan { family, stacked: several, scratch_tag, joined_tag, matrices, stacks: stacked, scratch: layout, fp8_scratch, plain8_rot64_scratch, joined_bytes, prefill, decode, gpus,
             rows, buckets, optional_bf16_live } = plan;
         let twins = |what: &str, missing: Vec<String>| twins(family, what, missing);
-        let (mut exact, mut fp8) = (BTreeSet::new(), [BTreeSet::new(), BTreeSet::new()]);
+        let (mut exact, mut fp8, mut plain8_shapes) = (BTreeSet::new(), [BTreeSet::new(), BTreeSet::new()], BTreeSet::new());
         let mut encoded = BTreeMap::new();
         for ((layer, matrix), [k, n]) in matrices {
             let weights = match weights.matrix(layer, matrix)? {
                 Loaded::Bf16(_) => { exact.insert((k, n)); continue; }
                 Loaded::Fp8(found) => { fp8[usize::from(found.output == ProjectionOutput::F32)].insert((k, n)); continue; }
+                Loaded::Plain8Rot64(found) => {
+                    ensure!(found.shape == [n, k], "layer {layer} {matrix:?} has plain8_rot64 {:?} instead of {:?}", found.shape, [n, k]);
+                    plain8_shapes.insert((k, n));
+                    continue;
+                }
                 Loaded::Encoded(weights) => weights,
             };
             ensure!(weights.shape == [n, k], "layer {layer} {matrix:?} has {:?} instead of {:?}", weights.shape, [n, k]);
@@ -208,6 +354,22 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         ensure!(scratch.is_some() || encoded.is_empty(), "{family}'s plan has no scratch for its encoded matrices");
         let fp8 = (!fp8.iter().all(BTreeSet::is_empty)).then(|| Fp8::load(device, programs, family, &fp8, fp8_scratch, scratch_tag, rows, buckets, gpus)
             .with_context(|| format!("{family}'s FP8 matrices"))).transpose()?;
+        let plain8_rot64 = (!plain8_shapes.is_empty())
+            .then(|| {
+                Plain8Rot64Runner::load(
+                    device,
+                    programs,
+                    family,
+                    &plain8_shapes,
+                    plain8_rot64_scratch,
+                    scratch_tag,
+                    prefill,
+                    rows,
+                    buckets,
+                )
+                .with_context(|| format!("{family}'s plain8 rot_out=64 matrices"))
+            })
+            .transpose()?;
         let mut stacks = BTreeMap::new();
         for key in stacked.values() {
             if stacks.contains_key(key) { continue; }
@@ -220,7 +382,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
         let joined = (!stacks.is_empty()).then(|| Allocation::new(device, joined_bytes, joined_tag)).transpose()?;
         let halves = (gpus == 2).then(|| device.run(|| Ok((device.library.f32_bf16_narrow()?, device.library.bf16_f32_add()?)))).transpose()?;
-        Ok(Self { bf16, fp8, encoded, scratch, stacked, stacks, joined, prefill, decode, halves })
+        Ok(Self { bf16, fp8, plain8_rot64, encoded, scratch, stacked, stacks, joined, prefill, decode, halves })
     }
 
     /// Rows up to which a 16-bit prefill gives a row the same bits whatever the rows of its unit: the smallest `exact_row_cap`
@@ -230,11 +392,13 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         (!self.prefill.dense()).then(|| self.encoded.values().map(|projection| projection.program.exact_row_cap()).min().unwrap_or(usize::MAX))
     }
 
-    /// What it has allocated: the `scratch` of the encoded matrices, the `fp8_scratch` and the `joined` outputs.
+    /// What it has allocated: the `scratch` of the encoded matrices, the `fp8_scratch`,
+    /// `plain8_rot64_scratch`, and the `joined` outputs.
     pub fn allocated(&self) -> impl Iterator<Item = (&'static str, Buffer)> + '_ {
         let fp8 = self.fp8.iter().map(|fp8| ("fp8_scratch", fp8.scratch.raw_buffer()));
+        let plain8 = self.plain8_rot64.iter().map(|p| ("plain8_rot64_scratch", p.scratch.raw_buffer()));
         let scratch = self.scratch.iter().flat_map(|scratch| scratch._owners.values()).map(|owner| ("scratch", owner.raw_buffer()));
-        scratch.chain(fp8).chain(self.joined.iter().map(|owner| ("joined", owner.raw_buffer())))
+        scratch.chain(fp8).chain(plain8).chain(self.joined.iter().map(|owner| ("joined", owner.raw_buffer())))
     }
 
     /// The named parts of the scratch.
@@ -333,6 +497,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
                 // SAFETY: the caller's contract; the extents were checked.
                 Ok(unsafe { self.bf16.launch_live(input.ptr, weight.ptr, output, rows, shape[0], shape[1], live_ptr, stream)? })
             }
+            Loaded::Plain8Rot64(_) => bail!("layer {layer} {matrix:?}: plain8_rot64 matrices cannot be input-split"),
             Loaded::Encoded(weight) => {
                 let to = written(count * 2)?;
                 self.core(weight, shape, live, rows, input, sum, stream)?;
@@ -354,6 +519,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         Ok(match weights.matrix(layer, matrix)? {
             Loaded::Encoded(_) | Loaded::Bf16(_) => (half, 2),
             Loaded::Fp8(_) => (sum, 4),
+            Loaded::Plain8Rot64(_) => bail!("layer {layer} {matrix:?}: plain8_rot64 matrices cannot be input-split"),
         })
     }
 
@@ -381,6 +547,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
                 unsafe { add.launch(a, b, sum, count, stream)?; }
                 retain_partial(narrow, sum, out, count, stream)
             }
+            Loaded::Plain8Rot64(_) => bail!("layer {layer} {matrix:?}: plain8_rot64 matrices cannot be input-split"),
             Loaded::Encoded(weight) => {
                 let (_, add) = self.halves.as_ref().context("a half on one GPU")?;
                 self.of(shape, weight)?.0.reduced(add, rows, of(halves[0], count * 2)?, of(halves[1], count * 2)?, of(sum, count * 4)?, weight,
@@ -424,6 +591,13 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
             }
             // SAFETY: the caller's contract; the extents were checked.
             Loaded::Fp8(matrix) => unsafe { self.fp8()?.launch(&matrix, shape, live, rows, input, output, stream) },
+            // SAFETY: the caller's contract; `Plain8Rot64Runner::launch` checks buffer extents and device id.
+            Loaded::Plain8Rot64(weight) => unsafe {
+                self.plain8_rot64
+                    .as_ref()
+                    .context("no programs for a plain8 rot_out=64 matrix")?
+                    .launch(weight, shape, live, rows, input, output, stream)
+            },
             Loaded::Encoded(weight) => {
                 let (projection, scratch) = self.of(shape, weight).with_context(|| format!("layer {layer} {matrix:?}"))?;
                 if weight.side == TrellisSide::Input {

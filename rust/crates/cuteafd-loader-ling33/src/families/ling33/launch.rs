@@ -576,9 +576,10 @@ impl Launch {
         staged: &[(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)],
     ) -> Result<ResidentAccounting> {
         let card = &self.dense.cards[0];
-        fitq2_admission::card_accounting(
+        fitq2_admission::card_accounting_with_plain8_rot64(
             &card.arena,
             &card.staging,
+            &card.plain8_rot64,
             staged,
             "Ling-3.3-flash dense arena is smaller than its encoded matrices",
         )

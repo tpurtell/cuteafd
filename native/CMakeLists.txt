@@ -56,6 +56,8 @@ endif()
 
 option(CUTEAFD_ENABLE_CUDA "Build CUDA kernels and CUDA-backed ABI functions" OFF)
 option(CUTEAFD_ENABLE_VISION_ATTENTION_AOT "Build shared Qwen/GLM BF16 vision attention" OFF)
+option(CUTEAFD_ENABLE_FITQ2_VISION_AOT "Export native #1405 FITQ 2.0 fq6 vision AOT programs for Ling-3.3 and GLM-5.4" OFF)
+option(CUTEAFD_ENABLE_FITQ2_NON128_AOT "Export native #1405 FITQ 2.0 plain8 rot_out=64 (Ling-3.3, GLM-5.4) and V4.1 fq6 vision AOT programs" OFF)
 option(CUTEAFD_ENABLE_AUDIO_AOT "Build bundled MiMo FP32 and Muse BF16 PCM audio towers" OFF)
 option(CUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT "Build full RTX backbone expert kernels alongside dSpark" OFF)
 option(CUTEAFD_EXPORT_LINEINFO "Keep source line info in AOT exports (profiling; checkout-path dependent)" OFF)

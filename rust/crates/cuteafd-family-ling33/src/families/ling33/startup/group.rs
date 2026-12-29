@@ -220,7 +220,7 @@ pub struct Pushed {
 /// for that reader. `None` for a mounted snapshot.
 pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted) -> Result<Option<Pushed>> {
     // Only the RTX tower uses a push receiver. Spark replicas always decode their own mounted snapshot.
-    let tower = || TowerSpec::ling_still(launch.view.snapshot(), VISION_MAX_MERGED_ROWS)?.push_host_staging();
+    let tower = || TowerSpec::ling_still_view(&launch.view, VISION_MAX_MERGED_ROWS)?.push_host_staging();
     Ok(policy.plan(|| match launch.shape.gpus {
         1 => price(launch, inputs, prior, tower, Transfer::Single),
         2 => price(launch, inputs, prior, tower, Transfer::Pair),

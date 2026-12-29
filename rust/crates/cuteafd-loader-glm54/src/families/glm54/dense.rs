@@ -5,10 +5,14 @@
 use super::{catalog::{self, core_split, Operand, Role}, programs::{lists, Twins}, step::StepShape, Catalog, Tensor};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
+use cuteafd_ffi::fitq2_plain8::{
+    program_name as plain8_rot64_program_name, validate_manifest_entry as validate_plain8_rot64,
+    Fitq2Plain8Phase, Fitq2Plain8Rot64Spec,
+};
 use cuteafd_ffi::{live_program_name, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
     validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS}};
 use cuteafd_loader_io::formats::fitq2::Bf16Rows;
-use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProgramKey, DenseProjectionStaging};
+use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProgramKey, DenseProjectionStaging, Plain8Rot64Staging};
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -30,6 +34,10 @@ pub struct DenseCard {
     pub arena: WeightArenaLayout,
     /// Where the encoded matrices are read from.
     pub staging: Vec<DenseProjectionStaging>,
+    /// Native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense matrices (`kv_a_proj_with_mqa`) staged packed on this card.
+    pub plain8_rot64: Vec<Plain8Rot64Staging>,
+    /// Shared scratch bytes for native `#1405` `plain8` `rot_out=64` decode/prefill programs (`0` when absent).
+    pub plain8_rot64_scratch: usize,
     /// Scratch that all encoded matrices of the layers share.
     pub scratch: Option<ProjectionScratchLayout>,
     /// Scratch of the encoded LM head. Card 0 only.
@@ -213,8 +221,83 @@ impl DenseCore {
                 }
             }
             let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
+            let trunk_layers = catalog.cfg.layers;
+            let plain8_rot64 = catalog.plain8_rot64_staging(view, |name| {
+                catalog.get(name).map(|t| t.role).ok().is_some_and(|r| {
+                    matches!(r, Role::Layer { layer, .. } if layer < trunk_layers)
+                })
+            })?;
+            let mut plain8_rot64_scratch = 0usize;
+            let prefill_plain8_precision = if precision.prefill.dense() { "a8" } else { "a16" };
+            let mut plain8_shapes = BTreeSet::<(usize, usize)>::new();
+            for matrix in &plain8_rot64 {
+                let [n, k] = matrix.shape;
+                if !plain8_shapes.insert((k, n)) {
+                    continue;
+                }
+                let decode_spec = Fitq2Plain8Rot64Spec {
+                    k,
+                    n,
+                    phase: Fitq2Plain8Phase::Decode,
+                    precision: "a16",
+                    output_dtype: "bf16",
+                    prerotated: false,
+                    live_rows: false,
+                    min_rows: shape.decode_rows,
+                };
+                let decode_live_spec = Fitq2Plain8Rot64Spec { live_rows: true, ..decode_spec };
+                let prefill_spec = Fitq2Plain8Rot64Spec {
+                    k,
+                    n,
+                    phase: Fitq2Plain8Phase::Prefill,
+                    precision: prefill_plain8_precision,
+                    output_dtype: "bf16",
+                    prerotated: false,
+                    live_rows: false,
+                    min_rows: shape.most_rows(),
+                };
+                match (
+                    validate_plain8_rot64(programs, decode_spec),
+                    validate_plain8_rot64(programs, prefill_spec),
+                ) {
+                    (Ok((dec_name, _, dec_scratch)), Ok((pre_name, _, pre_scratch))) => {
+                        let live_res = match twins {
+                            Twins::Listed => validate_plain8_rot64(programs, decode_live_spec)
+                                .map(|(name, _, scratch)| (name, scratch)),
+                            Twins::Planned => Ok((plain8_rot64_program_name(decode_live_spec), dec_scratch)),
+                        };
+                        match live_res {
+                            Ok((live_name, live_scratch)) => {
+                                out.programs.insert(dec_name);
+                                out.programs.insert(live_name);
+                                out.programs.insert(pre_name);
+                                plain8_rot64_scratch = plain8_rot64_scratch
+                                    .max(dec_scratch)
+                                    .max(live_scratch)
+                                    .max(pre_scratch);
+                            }
+                            Err(error) => {
+                                refused.insert(
+                                    matrix.record_name.clone(),
+                                    format!("(plain8_rot64 live K{k} N{n}): {error:#}"),
+                                );
+                            }
+                        }
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        refused.insert(
+                            matrix.record_name.clone(),
+                            format!("(plain8_rot64 K{k} N{n}): {error:#}"),
+                        );
+                    }
+                }
+            }
             let mut decoded_host_bytes = 0usize;
-            let mut regions: Vec<(String, usize)> = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect();
+            let mut regions: Vec<(String, usize)> = staging
+                .iter()
+                .flat_map(DenseProjectionStaging::arena_regions)
+                .chain(plain8_rot64.iter().flat_map(Plain8Rot64Staging::arena_regions))
+                .collect();
             for (name, tensor) in dense(catalog) {
                 let Some(dtype) = tensor.stored.device_dtype() else { continue };
                 let Some(share) = exact_share(name, tensor, gpu, gpus)? else { continue };
@@ -277,7 +360,7 @@ impl DenseCore {
             regions.push(("cos_sin".into(), shape.context * catalog.cfg.qk_rope_head_dim * 4));
             out.cards.push(DenseCard {
                 arena: WeightArenaLayout::new(format!("glm54.weights.{gpu}"), regions)?,
-                staging, scratch, head_scratch, stacks: stacked, joined_bytes, decoded_host_bytes,
+                staging, plain8_rot64, plain8_rot64_scratch, scratch, head_scratch, stacks: stacked, joined_bytes, decoded_host_bytes,
             });
         }
         if let Some((tensor, reason)) = refused.first_key_value() {

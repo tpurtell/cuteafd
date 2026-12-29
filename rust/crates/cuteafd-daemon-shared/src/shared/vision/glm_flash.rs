@@ -12,6 +12,35 @@ use std::{
 
 /// `geometry_reserved` bit 0 of native tower 3: SwiGLU without a clamp.
 const UNCLAMPED_SWIGLU: u32 = 1;
+/// `geometry_reserved` bit 1 of native tower 3: native `#1405` packed `fq6` vision GEMMs
+/// (124-bit per-matrix mask stored in `merger_extra[5]` and `merger_extra[7]`).
+const GLM54_FITQ2_FQ6: u32 = 2;
+
+/// Canonical 0..124 bit index for GLM-5.4 vision GEMMs in `merger_extra[5]` (0..64) and `merger_extra[7]` (64..124).
+pub fn glm54_gemm_bit_index(leaf: &str) -> Option<usize> {
+    match leaf {
+        "merger.proj.weight" => return Some(120),
+        "merger.gate_proj.weight" => return Some(121),
+        "merger.up_proj.weight" => return Some(122),
+        "merger.down_proj.weight" => return Some(123),
+        _ => {}
+    }
+    let rest = leaf.strip_prefix("blocks.")?;
+    let (block, tail) = rest.split_once('.')?;
+    let i: usize = block.parse().ok()?;
+    if i >= 24 {
+        return None;
+    }
+    let slot = match tail {
+        "attn.qkv.weight" => 0,
+        "attn.proj.weight" => 1,
+        "mlp.gate_proj.weight" => 2,
+        "mlp.up_proj.weight" => 3,
+        "mlp.down_proj.weight" => 4,
+        _ => return None,
+    };
+    Some(5 * i + slot)
+}
 
 fn validate(tower: &GlmTower, config: &serde_json::Value, max_tokens: usize) -> Result<()> {
     tower.validate(config).map_err(|error| VisionError::Unsupported(error.to_string()))?;
@@ -57,6 +86,7 @@ impl TowerSpec {
                         10_240,
                         |name| name.starts_with("model.visual."),
                         |name| GLM54.is_decoded_matrix(name),
+                        |name| GLM54.is_decoded_matrix(name).then_some(128),
                     )
                     .map_err(|error| VisionError::Unsupported(format!("{error:#}")))?;
                     ((!sources.is_empty()).then(|| Arc::new(sources)), catalog)
@@ -78,12 +108,36 @@ impl TowerSpec {
             };
         let mut reads = Vec::new();
         let mut cursor = 0usize;
+        let mut fq6_mask_lo = 0u64;
+        let mut fq6_mask_hi = 0u64;
+        let fitq_ref = fitq_sources.as_deref();
         let mut put = |name: &str, shape: &[usize], vector: bool, align: bool| -> Result<u64> {
             let full = format!("model.visual.{name}");
             let (path, metadata) = tensors
                 .get(full.as_str())
                 .ok_or_else(|| VisionError::Unsupported(format!("missing {full}")))?;
-            if metadata.dtype != DType::Bf16
+            let is_native_fq6 = fitq_ref.is_some_and(|s| s.is_native_fq6(&full));
+            if is_native_fq6 {
+                let bit = glm54_gemm_bit_index(name).ok_or_else(|| {
+                    VisionError::Unsupported(format!("{full}: not an eligible GLM-5.4 native fq6 vision GEMM"))
+                })?;
+                let &[rows, cols] = shape else {
+                    return Err(VisionError::Unsupported(format!("{full}: native fq6 vision tensor is not 2D")));
+                };
+                let region_bytes = cuteafd_loader_io::formats::fitq2::fq6_vision_region_bytes(cols, rows)
+                    .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+                if vector || metadata.shape != shape || metadata.byte_length != region_bytes as u64 {
+                    return Err(VisionError::Unsupported(format!(
+                        "{full}: invalid native fq6 region {:?} ({} bytes vs {region_bytes})",
+                        metadata.shape, metadata.byte_length
+                    )));
+                }
+                if bit < 64 {
+                    fq6_mask_lo |= 1u64 << bit;
+                } else {
+                    fq6_mask_hi |= 1u64 << (bit - 64);
+                }
+            } else if metadata.dtype != DType::Bf16
                 || metadata.shape != shape
                 || metadata.byte_length != (shape.iter().product::<usize>() * 2) as u64
             {
@@ -92,7 +146,7 @@ impl TowerSpec {
                     metadata.dtype, metadata.shape
                 )));
             }
-            if align {
+            if align || is_native_fq6 {
                 cursor = (cursor + 255) & !255;
             }
             let destination = cursor;
@@ -174,6 +228,11 @@ impl TowerSpec {
         put("merger.up_proj.weight", &[10240, width], false, false)?;
         native.merger_extra[6] = put("merger.down_proj.weight", &[width, 10240], false, true)?;
         drop(put);
+        if (fq6_mask_lo | fq6_mask_hi) != 0 {
+            native.geometry_reserved |= GLM54_FITQ2_FQ6;
+            native.merger_extra[5] = fq6_mask_lo;
+            native.merger_extra[7] = fq6_mask_hi;
+        }
         if reads.len() != tensors.len() {
             return Err(VisionError::Unsupported(
                 "unmapped GLM vision tensors; update tower loader".into(),
@@ -539,6 +598,7 @@ mod tests {
             10_240,
             |n| n.starts_with("model.visual."),
             |n| GLM54.is_decoded_matrix(n),
+            |n| GLM54.is_decoded_matrix(n).then_some(128),
         )?;
         let mut expected = Vec::new();
         let mut reads = Vec::new();
@@ -588,6 +648,289 @@ mod tests {
             pushed[start..start + out.len()].copy_from_slice(&out);
         }
         anyhow::ensure!(pushed == mounted, "pushed GLM-5.4 fq6 vision differs from mounted bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn native_fq6_glm54_vision_descriptor_mask_mount_and_push_parity() -> anyhow::Result<()> {
+        use crate::shared::vision::push::Contribution;
+        use cuteafd_loader_glm54::families::glm54::{testing, GlmLoopConfig};
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        use cuteafd_loader_io::formats::fitq2::{
+            fq6_vision_region_bytes, fq6_vision_suh_offset, fq6_vision_tiles_bytes,
+            stage_fq6_tiles_into, unpack_signs_f16_range_into, Forms, Manifest, INDEX, MANIFEST,
+        };
+        use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+
+        // 1. Full 347-tensor GLM-5.4 stock package with `native_non128 = true`.
+        let dir = tempfile::tempdir()?;
+        let full = GlmLoopConfig::from_hf(&testing::config())?;
+        testing::write_stock_fitq2(&full, dir.path(), |_| false, |_| "fq6", testing::expert_code, false, |_| {});
+        let legacy_view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let native_view = CheckpointView::select_with_native_non128(dir.path(), CoreView::Original, true)?;
+        let legacy_spec = TowerSpec::glm54_view(&legacy_view, 8000)?;
+        let native_spec = TowerSpec::glm54_view(&native_view, 8000)?;
+
+        assert_eq!(native_spec.native.geometry_reserved, UNCLAMPED_SWIGLU | GLM54_FITQ2_FQ6);
+        assert_eq!(native_spec.native.merger_width, 6144);
+        // All 124 vision GEMMs set in the 124-bit mask (bits 0..64 in [5], bits 64..124 in [7]).
+        assert_eq!(native_spec.native.merger_extra[5], u64::MAX);
+        assert_eq!(native_spec.native.merger_extra[7], (1u64 << 60) - 1);
+        assert_eq!(native_spec.decoded_host_bytes(false), 0);
+        assert_ne!(
+            legacy_spec.encoder_id("rev-1405", 120),
+            native_spec.encoder_id("rev-1405", 120),
+            "encoder_id must distinguish native fq6 from decoded BF16"
+        );
+        let native_ckpt = cuteafd_loader_placement::plan::Checkpoint::open_view(&native_view)?;
+        let inv = StillTowerInventory::from_checkpoint(&native_ckpt, 8000)?;
+        assert_eq!(native_spec.native.weight_bytes, inv.arena.bytes() as u64);
+        assert_eq!(inv.decoded_host_bytes, 0);
+
+        // 2. Real byte-for-byte mount (`stream_weights`) vs SparkNest push (`Contribution::prepare`)
+        //    vs reference packed `[staged tiles || f32 s_row || pad256 || f16 suh || pad256]`
+        //    on GLM-5.4's widest 10240-col merger GEMM.
+        let mini = tempfile::tempdir()?;
+        const DOWN_NAME: &str = "model.visual.merger.down_proj.weight";
+        let (rows, cols) = (256usize, 10_240usize);
+        let sign_name = "VISION.in.model.visual.merger.down_proj";
+        let (sign_rec, sign_parts) = signs_record(cols, 128, 13);
+        let (mut down_rec, down_parts) = linear_record("fq6", [rows, cols], [128, 1], sign_name, 77);
+        down_rec["role"] = serde_json::json!("vision");
+        let raw_streams = down_parts.iter().find(|p| p.0 == "streams").unwrap().3.clone();
+        let raw_s_row = down_parts.iter().find(|p| p.0 == "s_row").unwrap().3.clone();
+        let raw_sign_bits = sign_parts[0].3.clone();
+        write_package(
+            mini.path(),
+            config54(),
+            vec![
+                (sign_name, -1, (sign_rec, sign_parts)),
+                (DOWN_NAME, -1, (down_rec, down_parts)),
+            ],
+            |_| {},
+        );
+        let manifest = Manifest::read(
+            mini.path(),
+            Forms { native_fq6_vision: true, ..Default::default() },
+            &std::fs::read(mini.path().join(MANIFEST))?,
+            &std::fs::read(mini.path().join(INDEX))?,
+            None,
+        )?;
+        let (source, catalog) = super::super::ling_fitq::Sources::open_from_manifest(
+            mini.path(),
+            &manifest,
+            10_240,
+            |n| n.starts_with("model.visual."),
+            |n| GLM54.is_decoded_matrix(n),
+            |n| GLM54.is_decoded_matrix(n).then_some(128),
+        )?;
+        let (path, meta) = catalog.get(DOWN_NAME).unwrap().clone();
+        let region = fq6_vision_region_bytes(cols, rows)?;
+        let tiles_len = fq6_vision_tiles_bytes(cols, rows)?;
+        let suh_off = fq6_vision_suh_offset(cols, rows)?;
+        assert_eq!(meta.byte_length as usize, region);
+
+        let mut expected = vec![0u8; region];
+        stage_fq6_tiles_into(&raw_streams, &mut expected[..tiles_len])?;
+        expected[tiles_len..tiles_len + rows * 4].copy_from_slice(&raw_s_row);
+        unpack_signs_f16_range_into(&raw_sign_bits, cols, 0..cols, &mut expected[suh_off..suh_off + cols * 2])?;
+
+        let mut spec = TowerSpec::from_parts(
+            VisionSpec { weight_bytes: region as u64, ..Default::default() },
+            vec![TensorRead { path, metadata: meta, destination: 0, transform: ReadTransform::Direct }],
+        )?;
+        spec.ling_fitq = Some(Arc::new(source));
+
+        let mut mounted = vec![0xA5u8; region];
+        spec.stream_weights(256 * 1024, |offset, bytes| {
+            let start = offset as usize;
+            mounted[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })?;
+        assert_eq!(mounted, expected, "mounted GLM-5.4 native fq6 region differs from reference layout");
+
+        // SparkNest push path parity via real DenseArena replay over a 0xA5-initialized buffer.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1usize << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let alloc = crate::shared::memory::DeviceAllocation::new(
+            &library,
+            region,
+            crate::shared::memory::TEST,
+        )?;
+        library.copy_h2d(alloc.buffer, &vec![0xA5u8; region])?;
+        let records = Contribution::prepare(
+            0,
+            Some((&spec, alloc.buffer.ptr as usize)),
+            None,
+            None,
+            None,
+        )?
+        .records();
+        let layout = crate::shared::experts::rtx::dense::RankLayout::new(
+            records.operands,
+            records.steps,
+            0,
+        )?
+        .with_media(&records.media)?;
+        assert_eq!(spec.push_host_staging()?, layout.host_staging);
+        crate::shared::experts::rtx::dense::testing::replay(device, layout, mini.path(), 1, 0)?;
+        let mut pushed = vec![0x5Au8; region];
+        library.copy_d2h_quiescent(&mut pushed, alloc.buffer)?;
+        assert_eq!(pushed, expected, "pushed GLM-5.4 native fq6 region differs from reference layout");
+        assert_eq!(pushed, mounted, "pushed GLM-5.4 native fq6 region differs from mounted bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn native_fq6_glm54_rejects_rot16_mismatch_and_nonfinite_s_row_on_mount_and_push() -> anyhow::Result<()> {
+        use crate::shared::vision::push::Contribution;
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        use cuteafd_loader_io::formats::fitq2::{
+            fq6_vision_region_bytes, Forms, Manifest, INDEX, MANIFEST,
+        };
+
+        // 1. Rotation mismatch: GLM-5.4 QKV [3072, 1024] with consistent block-16 signs (`rot_in=16`)
+        //    must fail closed at runtime before staging because vision_glm.cuh dispatches r128.
+        const QKV_NAME: &str = "model.visual.blocks.0.attn.qkv.weight";
+        let bad_rot_dir = tempfile::tempdir()?;
+        let (srec, sparts) = signs_record(1024, 16, 19);
+        let (mut qkv_rec, qkv_parts) =
+            linear_record("fq6", [3072, 1024], [16, 1], "VISION.in.qkv16", 23);
+        qkv_rec["role"] = serde_json::json!("vision");
+        write_package(
+            bad_rot_dir.path(),
+            config54(),
+            vec![
+                ("VISION.in.qkv16", -1, (srec, sparts)),
+                (QKV_NAME, -1, (qkv_rec, qkv_parts)),
+            ],
+            |_| {},
+        );
+        let bad_rot_manifest = Manifest::read(
+            bad_rot_dir.path(),
+            Forms { native_fq6_vision: true, ..Default::default() },
+            &std::fs::read(bad_rot_dir.path().join(MANIFEST))?,
+            &std::fs::read(bad_rot_dir.path().join(INDEX))?,
+            None,
+        )?;
+        let rot_err = super::super::ling_fitq::Sources::open_from_manifest(
+            bad_rot_dir.path(),
+            &bad_rot_manifest,
+            10_240,
+            |n| n.starts_with("model.visual."),
+            |n| GLM54.is_decoded_matrix(n),
+            |n| GLM54.is_decoded_matrix(n).then_some(128),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            rot_err.contains(QKV_NAME) && rot_err.contains("rot_in=128") && rot_err.contains("rot_in=16"),
+            "GLM-5.4 must reject rot_in=16 vision GEMM, got: {rot_err}"
+        );
+
+        // 2. Non-finite s_row rejection (NaN, +Inf, -Inf) on BOTH mount and push.
+        const DOWN_NAME: &str = "model.visual.merger.down_proj.weight";
+        let (rows, cols) = (256usize, 10_240usize);
+        let region = fq6_vision_region_bytes(cols, rows)?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1usize << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+
+        for (label, bad_scale) in [
+            ("NaN", f32::NAN),
+            ("+Inf", f32::INFINITY),
+            ("-Inf", f32::NEG_INFINITY),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let sign_name = "VISION.in.model.visual.merger.down_proj";
+            let (sign_rec, sign_parts) = signs_record(cols, 128, 13);
+            let (mut down_rec, mut down_parts) =
+                linear_record("fq6", [rows, cols], [128, 1], sign_name, 77);
+            down_rec["role"] = serde_json::json!("vision");
+            let s_row_part = down_parts.iter_mut().find(|p| p.0 == "s_row").unwrap();
+            s_row_part.3[16..20].copy_from_slice(&bad_scale.to_le_bytes());
+            write_package(
+                dir.path(),
+                config54(),
+                vec![
+                    (sign_name, -1, (sign_rec, sign_parts)),
+                    (DOWN_NAME, -1, (down_rec, down_parts)),
+                ],
+                |_| {},
+            );
+            let manifest = Manifest::read(
+                dir.path(),
+                Forms { native_fq6_vision: true, ..Default::default() },
+                &std::fs::read(dir.path().join(MANIFEST))?,
+                &std::fs::read(dir.path().join(INDEX))?,
+                None,
+            )?;
+            let (source, catalog) = super::super::ling_fitq::Sources::open_from_manifest(
+                dir.path(),
+                &manifest,
+                10_240,
+                |n| n.starts_with("model.visual."),
+                |n| GLM54.is_decoded_matrix(n),
+                |n| GLM54.is_decoded_matrix(n).then_some(128),
+            )?;
+            let (path, meta) = catalog.get(DOWN_NAME).unwrap().clone();
+            let mut spec = TowerSpec::from_parts(
+                VisionSpec { weight_bytes: region as u64, ..Default::default() },
+                vec![TensorRead { path, metadata: meta, destination: 0, transform: ReadTransform::Direct }],
+            )?;
+            spec.ling_fitq = Some(Arc::new(source));
+
+            let mount_err = spec
+                .stream_weights(256 * 1024, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                mount_err.contains("non-finite"),
+                "GLM-5.4 mount must reject {label} s_row, got: {mount_err}"
+            );
+
+            let alloc = crate::shared::memory::DeviceAllocation::new(
+                &library,
+                region,
+                crate::shared::memory::TEST,
+            )?;
+            let records = Contribution::prepare(
+                0,
+                Some((&spec, alloc.buffer.ptr as usize)),
+                None,
+                None,
+                None,
+            )?
+            .records();
+            let layout = crate::shared::experts::rtx::dense::RankLayout::new(
+                records.operands,
+                records.steps,
+                0,
+            )?
+            .with_media(&records.media)?;
+            let push_err = format!(
+                "{:#}",
+                crate::shared::experts::rtx::dense::testing::replay(
+                    device,
+                    layout,
+                    dir.path(),
+                    1,
+                    0,
+                )
+                .unwrap_err()
+            );
+            assert!(
+                push_err.contains("non-finite"),
+                "GLM-5.4 push must reject {label} s_row, got: {push_err}"
+            );
+        }
         Ok(())
     }
 }

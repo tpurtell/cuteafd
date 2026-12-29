@@ -1223,7 +1223,7 @@ const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
 /// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
 const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
-const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, unused: None, decoded: &[
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
 
 /// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
@@ -1463,6 +1463,7 @@ fn native_fq6_vision_opt_in_and_fail_closed_matrix() -> Result<()> {
             rec.kind,
             Kind::NativeVisionFq6 {
                 marker: crate::formats::fitq2::FITQ2_FQ6_MARKER,
+                rot_in: 128,
                 sign_in: SIGN_IN.to_owned(),
             }
         );
@@ -1499,6 +1500,69 @@ fn native_fq6_vision_opt_in_and_fail_closed_matrix() -> Result<()> {
         |_| {},
     );
     assert!(open_package(bad_role.path(), native_forms).is_err());
+
+    // Native #1405: rot_in=16 linear_fc2 ([1152, 4304] / scaled [16, 48]), plain8 rot_out=64 kv_a
+    // ([64, 128]), and pos_embed staying Kind::Decoded alongside NativeVisionFq6.
+    const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
+    const POS_EMBED: &str = "model.visual.pos_embed.weight";
+    const FC1: &str = "model.visual.blocks.0.mlp.linear_fc1.weight";
+    const FC2: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
+    const SIGN_16: &str = "VISION.in.fc2.16";
+    let ling_native = Forms {
+        native_fq6_vision: true,
+        native_plain8_rot64: true,
+        decoded: &[POS_EMBED],
+        ..Forms::default()
+    };
+    let ling_dir = tempfile::tempdir()?;
+    write_package(
+        ling_dir.path(),
+        json!({}),
+        vec![
+            (SIGN_IN, -1, signs_record(128, 128, 51)),
+            (SIGN_16, -1, signs_record(48, 16, 52)),
+            (KV_A, 7, linear_record("plain8", [64, 128], [128, 64], SIGN_IN, 53)),
+            (POS_EMBED, -1, linear_record("fq6", [128, 128], [128, 1], SIGN_IN, 54)),
+            (FC1, -1, linear_record("fq6", [48, 128], [128, 1], SIGN_IN, 55)),
+            (FC2, -1, linear_record("fq6", [16, 48], [16, 1], SIGN_16, 56)),
+        ],
+        |root| {
+            for name in [POS_EMBED, FC1, FC2] {
+                root["tensors"][name]["role"] = json!("vision");
+            }
+        },
+    );
+    let ling_manifest = open_package(ling_dir.path(), ling_native)?;
+    assert_eq!(
+        ling_manifest.records[KV_A].kind,
+        Kind::Plain8Rot64 { sign_in: SIGN_IN.to_owned() }
+    );
+    assert!(ling_manifest.records[KV_A].kind.encoding().is_none());
+    assert!(Bf16Rows::open(ling_dir.path(), &ling_manifest, KV_A).is_err());
+    assert_eq!(
+        ling_manifest.records[FC1].kind,
+        Kind::NativeVisionFq6 {
+            marker: crate::formats::fitq2::FITQ2_FQ6_MARKER,
+            rot_in: 128,
+            sign_in: SIGN_IN.to_owned(),
+        }
+    );
+    assert_eq!(
+        ling_manifest.records[FC2].kind,
+        Kind::NativeVisionFq6 {
+            marker: crate::formats::fitq2::FITQ2_FQ6_MARKER,
+            rot_in: 16,
+            sign_in: SIGN_16.to_owned(),
+        }
+    );
+    assert!(Bf16Rows::open(ling_dir.path(), &ling_manifest, FC2).is_err());
+    assert!(matches!(
+        ling_manifest.records[POS_EMBED].kind,
+        Kind::Decoded { marker, rot_in: 128, rot_out: 1, .. } if marker == crate::formats::fitq2::FITQ2_FQ6_MARKER
+    ));
+    assert!(Bf16Rows::open(ling_dir.path(), &ling_manifest, POS_EMBED).is_ok());
+    // Fail closed: default Forms refuses plain8 rot_out=64 without opt-in.
+    assert!(open_package(ling_dir.path(), Forms::default()).is_err());
     Ok(())
 }
 

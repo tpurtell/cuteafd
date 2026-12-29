@@ -1,4 +1,4 @@
-//! Native `#1405` packed `fq6` (`rot_in=128, rot_out=1`) vision payload staging
+//! Native `#1405` packed `fq6` (`rot_in in {16, 128}, rot_out=1`) vision payload staging
 //! and scratch formulas matching SparkInfer `b12x/gemm/trellis_linear/_fitq2_non128.py`
 //! and `b12x/integration/cuteafd/fitq2_non128.py`.
 //!
@@ -7,11 +7,20 @@
 use super::transform::{stage_fq6_tiles_into, FITQ2_FQ6_TILE_BYTES};
 use anyhow::{ensure, Context, Result};
 
+/// Validate `#1405` `fq6` vision geometry (`rot_in in {16, 128}`, `K % rot_in == 0`, `N % 16 == 0`).
+pub fn validate_fq6_vision_geometry(k: usize, n: usize, rot_in: usize) -> Result<()> {
+    ensure!(
+        matches!(rot_in, 16 | 128) && k > 0 && n > 0 && k % rot_in == 0 && n % 16 == 0,
+        "native fq6 vision requires rot_in in {{16, 128}}, K%rot_in==0, N%16==0 (got K={k}, N={n}, rot_in={rot_in})"
+    );
+    Ok(())
+}
+
 /// Exact byte length of the `[K/16, N/16, 48]` `u32` `fq6` tiles for an `[N, K]` matrix.
 pub fn fq6_vision_tiles_bytes(k: usize, n: usize) -> Result<usize> {
     ensure!(
-        k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0,
-        "native fq6 vision requires positive H128-aligned geometry (K={k}, N={n})"
+        k > 0 && n > 0 && k % 16 == 0 && n % 16 == 0,
+        "native fq6 vision requires positive 16-aligned geometry (K={k}, N={n})"
     );
     (k / 16)
         .checked_mul(n / 16)
@@ -32,10 +41,30 @@ pub fn fq6_vision_payload_bytes(k: usize, n: usize) -> Result<usize> {
 /// Exact byte length of the unpacked F16 `suh[K]` input sign vector (`2 * K`).
 pub fn fq6_vision_suh_bytes(k: usize) -> Result<usize> {
     ensure!(
-        k > 0 && k % 128 == 0,
-        "native fq6 vision suh requires positive H128-aligned K={k}"
+        k > 0 && k % 16 == 0,
+        "native fq6 vision suh requires positive 16-aligned K={k}"
     );
     k.checked_mul(2).context("fq6 vision suh bytes overflow")
+}
+
+/// Byte offset of F16 `suh[K]` within a single packed vision weight region `[payload || pad256 || suh]`.
+pub fn fq6_vision_suh_offset(k: usize, n: usize) -> Result<usize> {
+    fq6_vision_payload_bytes(k, n)?
+        .checked_next_multiple_of(256)
+        .context("fq6 vision suh offset overflow")
+}
+
+/// Exact byte length of one single-region packed `#1405` vision weight (`[payload || pad256 || suh || pad256]`)
+/// used by `vision_qwen.cuh` (Ling-3.3) and `vision_glm.cuh` (GLM-5.4) so both `payload` and `suh`
+/// are 256-byte aligned inside one packed weight arena without changing `cuteafd_vision_spec` ABI.
+pub fn fq6_vision_region_bytes(k: usize, n: usize) -> Result<usize> {
+    let suh_off = fq6_vision_suh_offset(k, n)?;
+    let suh_aligned = fq6_vision_suh_bytes(k)?
+        .checked_next_multiple_of(256)
+        .context("fq6 vision suh alignment overflow")?;
+    suh_off
+        .checked_add(suh_aligned)
+        .context("fq6 vision region bytes overflow")
 }
 
 /// Exact scratch byte length for SparkInfer `Fitq2Fq6Vision` (`_fitq2_non128.py::fq6_vision_scratch_bytes`).
@@ -93,7 +122,7 @@ pub fn fq6_vision_scratch_bytes(rows: usize, k: usize, n: usize, a8: bool) -> Re
     }
 }
 
-/// Canonical AOT export name for one native `#1405` `fq6` vision linear program.
+/// Canonical AOT export name for one native `#1405` `fq6` vision linear program (BF16 output).
 pub fn fq6_vision_program_name(
     k: usize,
     n: usize,
@@ -101,8 +130,71 @@ pub fn fq6_vision_program_name(
     precision: &str,
     has_bias: bool,
 ) -> String {
+    fq6_vision_program_name_with_dtype(k, n, rot_in, precision, "bf16", has_bias)
+}
+
+/// Canonical AOT export name for one native `#1405` `fq6` vision linear program with explicit output dtype (`bf16` or `f32`).
+pub fn fq6_vision_program_name_with_dtype(
+    k: usize,
+    n: usize,
+    rot_in: usize,
+    precision: &str,
+    output_dtype: &str,
+    has_bias: bool,
+) -> String {
     let bias_tag = if has_bias { "bias" } else { "nobias" };
-    format!("fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_{precision}_{bias_tag}")
+    let dtype_tag = if output_dtype == "f32" { "_f32" } else { "" };
+    format!("fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_{precision}{dtype_tag}_{bias_tag}")
+}
+
+/// Shared `#1405` `fq6` scratch bytes for Ling-3.3 `qwen3_moe_vit` + `linear_proj` (`CHUNK=4096`).
+/// Exact max over the 6 vision GEMM shapes at `rows = min(4 * max_output_rows, 4096)` (blocks) and
+/// `min(max_output_rows, 4096)` (projector), matching `vision_qwen.cuh`.
+pub fn ling33_vision_fq6_scratch_bytes(max_output_rows: usize, a8: bool) -> Result<usize> {
+    ensure!(
+        (1..=4096).contains(&max_output_rows),
+        "Ling-3.3 vision max_output_rows={max_output_rows} outside 1..=4096"
+    );
+    let block_rows = (max_output_rows * 4).min(4096);
+    let proj_rows = max_output_rows.min(4096);
+    let shapes = [
+        (block_rows, 1152usize, 3456usize),
+        (block_rows, 1152, 1152),
+        (block_rows, 1152, 4304),
+        (block_rows, 4304, 1152),
+        (proj_rows, 4608, 4096),
+        (proj_rows, 4096, 4096),
+    ];
+    let mut peak = 0usize;
+    for (rows, k, n) in shapes {
+        peak = peak.max(fq6_vision_scratch_bytes(rows, k, n, a8)?);
+    }
+    Ok(peak)
+}
+
+/// Shared `#1405` `fq6` scratch bytes for GLM-5.4 `glm_loop` vision tower (`CHUNK=4096`, `GLM_MERGER_CHUNK=1024`).
+/// Exact max over all 7 vision GEMM shapes, matching `vision_glm.cuh`.
+pub fn glm54_vision_fq6_scratch_bytes(max_output_rows: usize, a8: bool) -> Result<usize> {
+    ensure!(
+        (1..=8000).contains(&max_output_rows),
+        "GLM-5.4 vision max_output_rows={max_output_rows} outside 1..=8000"
+    );
+    let block_rows = (max_output_rows * 4).min(4096);
+    let merger_rows = max_output_rows.min(1024);
+    let shapes = [
+        (block_rows, 1024usize, 3072usize),
+        (block_rows, 1024, 1024),
+        (block_rows, 1024, 4096),
+        (block_rows, 4096, 1024),
+        (merger_rows, 6144, 6144),
+        (merger_rows, 6144, 10240),
+        (merger_rows, 10240, 6144),
+    ];
+    let mut peak = 0usize;
+    for (rows, k, n) in shapes {
+        peak = peak.max(fq6_vision_scratch_bytes(rows, k, n, a8)?);
+    }
+    Ok(peak)
 }
 
 /// Stage stock `input_major` planar `fq6` streams and FP32 `s_row[N]` into the
@@ -223,9 +315,65 @@ mod tests {
         assert!(stage_fq6_vision_payload_into(&planar, &bad_srow, k, n, &mut staged).is_err());
         bad_srow[12..16].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert!(stage_fq6_vision_payload_into(&planar, &bad_srow, k, n, &mut staged).is_err());
-        // Misaligned dimensions fail closed.
-        assert!(fq6_vision_payload_bytes(112, 128).is_err());
-        assert!(fq6_vision_suh_bytes(64).is_err());
+        // Misaligned dimensions fail closed (non-16-aligned or invalid rot_in).
+        assert!(fq6_vision_payload_bytes(110, 128).is_err());
+        assert!(fq6_vision_suh_bytes(62).is_err());
+        assert!(validate_fq6_vision_geometry(4304, 1152, 128).is_err());
+        assert!(validate_fq6_vision_geometry(4304, 1152, 16).is_ok());
+        assert!(validate_fq6_vision_geometry(1152, 4304, 128).is_ok());
+        assert!(validate_fq6_vision_geometry(1152, 1152, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ling33_and_glm54_vision_fq6_savings_and_scratch_match_report() -> Result<()> {
+        // Ling-3.3 110 vision GEMMs: 27 * (qkv, proj, fc1, fc2[rot_in=16]) + linear_proj.{0,2}.
+        let ling_shapes = [
+            (1152usize, 3456usize, 128usize, 27usize),
+            (1152, 1152, 128, 27),
+            (1152, 4304, 128, 27),
+            (4304, 1152, 16, 27),
+            (4608, 4096, 128, 1),
+            (4096, 4096, 128, 1),
+        ];
+        let mut ling_packed = 0usize;
+        let mut ling_bf16 = 0usize;
+        for (k, n, rot_in, copies) in ling_shapes {
+            validate_fq6_vision_geometry(k, n, rot_in)?;
+            ling_packed += copies * (fq6_vision_payload_bytes(k, n)? + fq6_vision_suh_bytes(k)?);
+            ling_bf16 += copies * (k * n * 2);
+        }
+        // Exact match to REPORT.md: 852.05 MiB BF16 -> 321.00 MiB packed = 531.05 MiB saved.
+        assert_eq!(ling_bf16, 893_444_096);
+        assert_eq!(ling_packed, 336_597_664);
+        let saved_mib = (ling_bf16 - ling_packed) as f64 / (1024.0 * 1024.0);
+        assert!((saved_mib - 531.05).abs() < 0.01, "saved={saved_mib:.2} MiB");
+        // Scratch peak for Ling-3.3 at 4096 merged rows is linear_proj.0 (4608x4096 @ 4096 rows):
+        // part=256*4*4096*4=16_777_216 + xq=4096*4608=18_874_368 + xs=36*4096*4=589_824 = 36_241_408 B.
+        assert_eq!(ling33_vision_fq6_scratch_bytes(4096, true)?, 36_241_408);
+
+        // GLM-5.4 124 vision GEMMs: 24 * (qkv, proj, gate, up, down) + merger.(proj, gate, up, down).
+        let glm_shapes = [
+            (1024usize, 3072usize, 24usize),
+            (1024, 1024, 24),
+            (1024, 4096, 48), // gate + up
+            (4096, 1024, 24),
+            (6144, 6144, 1),
+            (6144, 10240, 2), // gate + up
+            (10240, 6144, 1),
+        ];
+        let mut glm_packed = 0usize;
+        let mut glm_bf16 = 0usize;
+        for (k, n, copies) in glm_shapes {
+            validate_fq6_vision_geometry(k, n, 128)?;
+            glm_packed += copies * (fq6_vision_payload_bytes(k, n)? + fq6_vision_suh_bytes(k)?);
+            glm_bf16 += copies * (k * n * 2);
+        }
+        assert_eq!(glm_bf16, 1_258_291_200);
+        assert!(glm_bf16 - glm_packed > 745 * 1024 * 1024);
+        // Scratch peak for GLM-5.4 is merger gate/up (6144x10240 @ 1024 rows):
+        // part=256*4*10240*4=41_943_040 + xq=1024*6144=6_291_456 + xs=48*1024*4=196_608 = 48_431_104 B.
+        assert_eq!(glm54_vision_fq6_scratch_bytes(8000, true)?, 48_431_104);
         Ok(())
     }
 }

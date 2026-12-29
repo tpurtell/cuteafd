@@ -30,11 +30,16 @@ use cuteafd_ffi::native_attention::{
     validate_decode_package_geometry as validate_fp8_decode,
     validate_static_prefill_package_geometry as validate_fp8_prefill,
 };
+use cuteafd_ffi::fitq2_plain8::{
+    program_name as plain8_rot64_program_name, validate_manifest_entry as validate_plain8_rot64,
+    Fitq2Plain8Phase, Fitq2Plain8Rot64Spec,
+};
 use cuteafd_ffi::live_program_name;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::formats::fitq2::{
-    dense_codes_hint, exact_batch_peak_transient_bytes, DenseProgramKey, DenseProjectionStaging,
-    ExactTensorStaging, EXACT_STREAM_CHUNK_BYTES,
+    dense_codes_hint, exact_batch_peak_transient_bytes, plain8_rot64_peak_transient_bytes,
+    DenseProgramKey, DenseProjectionStaging, ExactTensorStaging, Plain8Rot64Staging,
+    EXACT_STREAM_CHUNK_BYTES,
 };
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -90,6 +95,10 @@ pub struct DenseCard {
     pub fp8_scratch: usize,
     /// Encoded dense matrices staged on this card (`plan_dense_staging`).
     pub staging: Vec<DenseProjectionStaging>,
+    /// Native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense matrices (`kv_a_proj_with_mqa`) staged packed on this card.
+    pub plain8_rot64: Vec<Plain8Rot64Staging>,
+    /// Shared scratch bytes for native `#1405` `plain8` `rot_out=64` decode/prefill programs (`0` when absent).
+    pub plain8_rot64_scratch: usize,
     /// Shared scratch for all encoded dense matrices of the layers.
     pub scratch: Option<ProjectionScratchLayout>,
     /// Scratch for an encoded `Kind::Linear` LM head (card 0 only; `None` when head is BF16/decoded).
@@ -696,9 +705,83 @@ impl DenseCore {
                 &mut refused_no_int8,
             )?;
 
+            let plain8_rot64 = catalog.plain8_rot64_staging(view, |name| {
+                catalog
+                    .get(name)
+                    .map(|t| t.role)
+                    .ok()
+                    .is_some_and(|r| card_owns_role(catalog, r, gpu, gpus, shape.owners))
+            })?;
+            let mut plain8_rot64_scratch = 0usize;
+            let prefill_plain8_precision = if precision.prefill.dense() { "a8" } else { "a16" };
+            let mut plain8_shapes = BTreeSet::<(usize, usize)>::new();
+            for matrix in &plain8_rot64 {
+                let [n, k] = matrix.shape;
+                if !plain8_shapes.insert((k, n)) {
+                    continue;
+                }
+                let decode_spec = Fitq2Plain8Rot64Spec {
+                    k,
+                    n,
+                    phase: Fitq2Plain8Phase::Decode,
+                    precision: "a16",
+                    output_dtype: "bf16",
+                    prerotated: false,
+                    live_rows: false,
+                    min_rows: shape.decode_rows,
+                };
+                let decode_live_spec = Fitq2Plain8Rot64Spec { live_rows: true, ..decode_spec };
+                let prefill_spec = Fitq2Plain8Rot64Spec {
+                    k,
+                    n,
+                    phase: Fitq2Plain8Phase::Prefill,
+                    precision: prefill_plain8_precision,
+                    output_dtype: "bf16",
+                    prerotated: false,
+                    live_rows: false,
+                    min_rows: shape.most_rows(),
+                };
+                match (
+                    validate_plain8_rot64(programs, decode_spec),
+                    validate_plain8_rot64(programs, prefill_spec),
+                ) {
+                    (Ok((dec_name, _, dec_scratch)), Ok((pre_name, _, pre_scratch))) => {
+                        let live_res = match twins {
+                            Twins::Listed => validate_plain8_rot64(programs, decode_live_spec)
+                                .map(|(name, _, scratch)| (name, scratch)),
+                            Twins::Planned => Ok((plain8_rot64_program_name(decode_live_spec), dec_scratch)),
+                        };
+                        match live_res {
+                            Ok((live_name, live_scratch)) => {
+                                out.programs.insert(dec_name);
+                                out.programs.insert(live_name);
+                                out.programs.insert(pre_name);
+                                plain8_rot64_scratch = plain8_rot64_scratch
+                                    .max(dec_scratch)
+                                    .max(live_scratch)
+                                    .max(pre_scratch);
+                            }
+                            Err(error) => {
+                                refused_fatal.insert(
+                                    matrix.record_name.clone(),
+                                    format!("(plain8_rot64 live K{k} N{n}): {error:#}"),
+                                );
+                            }
+                        }
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        refused_fatal.insert(
+                            matrix.record_name.clone(),
+                            format!("(plain8_rot64 K{k} N{n}): {error:#}"),
+                        );
+                    }
+                }
+            }
+
             let mut regions: Vec<(String, usize)> = staging
                 .iter()
                 .flat_map(DenseProjectionStaging::arena_regions)
+                .chain(plain8_rot64.iter().flat_map(Plain8Rot64Staging::arena_regions))
                 .collect();
             let mut decoded_names = Vec::new();
             let mut exact_staging = Vec::new();
@@ -878,12 +961,15 @@ impl DenseCore {
             exact_staging.sort_by(|a, b| (&a.part.shard, a.part.byte_offset).cmp(&(&b.part.shard, b.part.byte_offset)));
             let exact_mount_host_bytes = exact_batch_peak_transient_bytes(&exact_staging)?
                 .checked_add(convert_scratch as u64)
-                .context("Ling-3.3-flash exact mount staging overflow")?;
+                .context("Ling-3.3-flash exact mount staging overflow")?
+                .max(plain8_rot64_peak_transient_bytes(&plain8_rot64));
             out.cards.push(DenseCard {
                 arena: WeightArenaLayout::new(format!("ling33.weights.{gpu}"), regions)?,
                 fp8,
                 fp8_scratch,
                 staging,
+                plain8_rot64,
+                plain8_rot64_scratch,
                 scratch,
                 head_scratch,
                 stacks: stacked,

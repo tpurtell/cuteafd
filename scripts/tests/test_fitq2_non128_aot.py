@@ -1,0 +1,208 @@
+"""Contract tests for native #1405 FITQ 2.0 non-128x128 AOT export, CMake gating, and WIP scope validation."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python" / "tools" / "aot"))
+sys.path.insert(0, str(ROOT / "python" / "tools" / "lib"))
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+
+import export_b12x_dsv4_aot as dsv4_aot
+import export_b12x_vision_aot as vision_aot
+import wip_aot_scopes as scopes
+
+
+def test_fitq2_vision_inventory_matches_cuda_headers():
+    """Every Ling-3.3 and GLM-5.4 vision fq6 stem in vision_{qwen,glm}.cuh matches the exporter inventory."""
+    qwen_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_qwen.cuh").read_text(encoding="utf-8")
+    glm_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_glm.cuh").read_text(encoding="utf-8")
+
+    ling33_names = vision_aot.fitq2_vision_names("ling33")
+    glm54_names = vision_aot.fitq2_vision_names("glm54")
+    assert len(ling33_names) == 6
+    assert len(glm54_names) == 7
+
+    # Exact CLI listing matches Python inventory (used by vision_attention.cmake).
+    for family, expected in (("ling33", ling33_names), ("glm54", glm54_names)):
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                str(ROOT / "python" / "tools" / "aot" / "export_b12x_vision_aot.py"),
+                "--list-fitq2-vision-programs",
+                "--fitq2-vision",
+                family,
+            ],
+            text=True,
+        ).strip()
+        assert out.split(";") == expected
+        builders = vision_aot.fitq2_vision_builders(family)
+        assert [f"vision_{k}" for k in builders] == expected
+
+    # Every literal program name in vision_qwen.cuh and vision_glm.cuh is covered verbatim.
+    qwen_literals = set(re.findall(r'"(vision_fitq2_fq6_vision_[^"]+)"', qwen_cuh))
+    glm_literals = set(re.findall(r'"(vision_fitq2_fq6_vision_[^"]+)"', glm_cuh))
+    assert qwen_literals == set(ling33_names)
+    assert glm_literals == set(glm54_names)
+    assert "vision_fitq2_fq6_vision_k4304_n1152_r16_a8_f32_nobias" in qwen_literals
+
+
+def test_fitq2_non128_dsv4_worklist_stems_and_default_off():
+    """dsv4 AOT exporter keeps --fitq2-non128 off by default and emits exact Rust-canonical stems when enabled."""
+    args_default = dsv4_aot.parse_args(["--output-dir", "/tmp/out", "--geometry", "ling33,dense_trellis_k6"])
+    assert args_default.fitq2_non128 is False
+
+    args_on = dsv4_aot.parse_args(
+        ["--output-dir", "/tmp/out", "--geometry", "ling33,dense_trellis_k6", "--fitq2-non128"]
+    )
+    assert args_on.fitq2_non128 is True
+
+    ling_work = dsv4_aot.fitq2_non128_work(("ling33",), ("ling33", "dense_trellis_k6"))
+    ling_stems = [dsv4_aot.program_stem(f, s, o) for f, s, o, *_ in ling_work]
+    assert ling_stems == [
+        "fitq2_plain8_rot64_decode_k4096_n576_a16",
+        "fitq2_plain8_rot64_decode_k4096_n576_a16_live",
+        "fitq2_plain8_rot64_prefill_k4096_n576_a8",
+        "fitq2_plain8_rot64_prefill_k4096_n576_a16",
+    ]
+
+    glm_work = dsv4_aot.fitq2_non128_work(("glm54",), ("glm54", "glm54_tp2", "dense_trellis_k6"))
+    glm_stems = [dsv4_aot.program_stem(f, s, o) for f, s, o, *_ in glm_work]
+    assert glm_stems == [
+        "fitq2_plain8_rot64_decode_k6144_n576_a16",
+        "fitq2_plain8_rot64_decode_k6144_n576_a16_live",
+        "fitq2_plain8_rot64_prefill_k6144_n576_a8",
+        "fitq2_plain8_rot64_prefill_k6144_n576_a16",
+    ]
+
+    v41_work = dsv4_aot.fitq2_non128_work(("v41",), ("dense_trellis_k6",))
+    v41_stems = [dsv4_aot.program_stem(f, s, o) for f, s, o, *_ in v41_work]
+    assert v41_stems == [
+        "fitq2_fq6_vision_k1024_n3072_r128_a8_bias",
+        "fitq2_fq6_vision_k1024_n1024_r128_a8_bias",
+        "fitq2_fq6_vision_k1024_n5632_r128_a8_nobias",
+        "fitq2_fq6_vision_k2816_n1024_r128_a8_nobias",
+        "fitq2_fq6_vision_k9216_n5120_r128_a8_bias",
+        "fitq2_fq6_vision_k5120_n5120_r128_a8_bias",
+    ]
+
+
+def test_cmake_options_default_off_and_wired():
+    cmakelists = (ROOT / "native" / "CMakeLists.txt").read_text(encoding="utf-8")
+    vision_cmake = (ROOT / "native" / "cmake" / "shared" / "vision_attention.cmake").read_text(encoding="utf-8")
+    dsv4_cmake = (ROOT / "native" / "cmake" / "shared" / "dsv4_programs.cmake").read_text(encoding="utf-8")
+
+    assert re.search(r"option\(CUTEAFD_ENABLE_FITQ2_VISION_AOT\s+\"[^\"]+\"\s+OFF\)", cmakelists)
+    assert re.search(r"option\(CUTEAFD_ENABLE_FITQ2_NON128_AOT\s+\"[^\"]+\"\s+OFF\)", cmakelists)
+    assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)" in vision_cmake
+    assert "fitq2_${family}" in vision_cmake
+    assert "if(CUTEAFD_ENABLE_FITQ2_NON128_AOT)" in dsv4_cmake
+    assert "--fitq2-non128" in dsv4_cmake
+
+
+def test_wip_aot_scopes_accepts_glm54_kva_and_vision_and_rejects_bad_rot_out(tmp_path: Path):
+    """GLM-5.4 FITQ 2.0 scope accepts kv_a (rot_out=64), 124 vision GEMMs (rot_out=1), and rot_out=1 head."""
+    def write_glm54_pkg(pkg_dir: Path, *, kva_rot_out: int = 64, vision_rot_out: int = 1, kva_kind: str = "plain8"):
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "config.json").write_text(json.dumps({
+            "model_type": "glm_loop",
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0.1",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            },
+            "text_config": {"num_hidden_layers": 2},
+        }), encoding="utf-8")
+        kva_parts = {"u8": "kva.u8", "s_row": "kva.s", "out_signs": "kva.os"} if kva_kind == "plain8" else {
+            "streams": "kva.st", "s_row": "kva.s", "out_signs": "kva.os"
+        }
+        kva_rec = {
+            "kind": kva_kind,
+            "shape": [576, 6144],
+            "rot_in": 128,
+            "rot_out": kva_rot_out,
+            "parts": kva_parts,
+        }
+        if kva_kind == "packed":
+            kva_rec["code"] = "fq6"
+            kva_rec["tile_order"] = "input_major"
+        manifest = {
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": {
+                "snapshot": "test-glm54",
+                "partial": None,
+                "names": {
+                    "embedding": "model.language_model.embed_tokens.weight",
+                    "head": "lm_head.weight",
+                    "layers": "model.language_model.layers",
+                    "experts": "mlp.experts",
+                },
+            },
+            "tensors": {
+                "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight": kva_rec,
+                "model.visual.blocks.0.attn.qkv.weight": {
+                    "kind": "packed",
+                    "code": "fq6",
+                    "tile_order": "input_major",
+                    "shape": [3072, 1024],
+                    "rot_in": 128,
+                    "rot_out": vision_rot_out,
+                    "parts": {"streams": "v.st", "s_row": "v.s"},
+                },
+                "model.visual.merger.down_proj.weight": {
+                    "kind": "packed",
+                    "code": "fq6",
+                    "tile_order": "input_major",
+                    "shape": [6144, 10240],
+                    "rot_in": 128,
+                    "rot_out": vision_rot_out,
+                    "parts": {"streams": "m.st", "s_row": "m.s"},
+                },
+                "lm_head.weight": {
+                    "kind": "packed",
+                    "code": "fq6",
+                    "tile_order": "input_major",
+                    "shape": [154880, 6144],
+                    "rot_in": 128,
+                    "rot_out": 1,
+                    "parts": {"streams": "h.st", "s_row": "h.s"},
+                },
+                "model.language_model.layers.1.mlp.experts.0.gate_proj.weight": {
+                    "kind": "packed",
+                    "code": "fq3",
+                    "tile_order": "input_major",
+                    "shape": [2048, 6144],
+                    "rot_in": 128,
+                    "rot_out": 128,
+                    "parts": {"streams": "e.st", "s_row": "e.s", "out_signs": "e.os"},
+                },
+            },
+        }
+        (pkg_dir / "fitq_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    ok_plain8 = tmp_path / "ok_plain8"
+    write_glm54_pkg(ok_plain8, kva_kind="plain8")
+    assert scopes.fitq2_native_scope("glm54", {"MODEL_ID": str(ok_plain8)}).endswith("-fitq")
+
+    ok_packed = tmp_path / "ok_packed"
+    write_glm54_pkg(ok_packed, kva_kind="packed")
+    assert scopes.fitq2_native_scope("glm54", {"MODEL_ID": str(ok_packed)}).endswith("-fitq")
+
+    bad_kva = tmp_path / "bad_kva"
+    write_glm54_pkg(bad_kva, kva_rot_out=32)
+    with pytest.raises(ValueError, match="rot_out=64"):
+        scopes.fitq2_native_scope("glm54", {"MODEL_ID": str(bad_kva)})
+
+    bad_vis = tmp_path / "bad_vis"
+    write_glm54_pkg(bad_vis, vision_rot_out=64)
+    with pytest.raises(ValueError, match="rot_out=1"):
+        scopes.fitq2_native_scope("glm54", {"MODEL_ID": str(bad_vis)})

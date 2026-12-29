@@ -5,7 +5,7 @@
 //! [`StateLayout`], [`StepLayout`], [`DenseCore`], [`Launch`], and [`Ling33Vision`].
 use super::{
     cache::{mla_owner, CacheLayout, KdaState, MlaOwners, StateLayout, PAGE_ROWS},
-    catalog::{vision_arena_and_scratch, VISION_MAX_MERGED_ROWS},
+    catalog::{vision_arena_and_scratch_for_view, VISION_MAX_MERGED_ROWS},
     dense::DenseCore,
     draft::{DraftHome, Ling33Drafter},
     launch::{CardExperts, SparkCharge},
@@ -70,10 +70,21 @@ impl Ling33Vision {
         media_cache: u64,
         decoded_host_bytes: u64,
     ) -> anyhow::Result<Option<Self>> {
+        Self::planned_for_view(None, mode, replicas, budgets, media_cache, decoded_host_bytes)
+    }
+
+    pub fn planned_for_view(
+        view: Option<&cuteafd_loader_placement::plan::checkpoint::CheckpointView>,
+        mode: MediaMode,
+        replicas: usize,
+        budgets: &[Budget],
+        media_cache: u64,
+        decoded_host_bytes: u64,
+    ) -> anyhow::Result<Option<Self>> {
         if mode == MediaMode::Off {
             return Ok(None);
         }
-        let (weights, scratch) = vision_arena_and_scratch(VISION_MAX_MERGED_ROWS)?;
+        let (weights, scratch) = vision_arena_and_scratch_for_view(view, VISION_MAX_MERGED_ROWS)?;
         let mut hardware = EncoderHardware { v41: false, gpus: Vec::new(), sparks: Vec::new() };
         for budget in budgets {
             for location in &budget.locations {
@@ -818,6 +829,13 @@ impl Ling33Inputs {
             card.fp8_scratch,
             Category::Workspace,
             "scratch of the FP8 dense matrices",
+        );
+        add(
+            format!("ling33.dense.{gpu}.plain8_rot64_scratch"),
+            location,
+            card.plain8_rot64_scratch,
+            Category::Workspace,
+            "scratch of native plain8 rot_out=64 dense matrices",
         );
         if let Some(scratch) = &card.head_scratch {
             for (name, bytes) in scratch.storage().map_err(refusal)?.owners {

@@ -430,6 +430,7 @@ impl<'a> Host<'a> {
         Ok(match lead.weights.head()? {
             Loaded::Bf16(_) => None,
             Loaded::Fp8(_) => bail!("Ling-3.3 has no FP8 LM head"),
+            Loaded::Plain8Rot64(_) => bail!("Ling-3.3 has no plain8_rot64 LM head"),
             Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, lead.stream.device, lead.stream.raw,
                 card.head_scratch.as_ref().context("Ling-3.3's plan has no scratch for its LM head")?, Tag::workspace("ling33/head"))?, logit_rows)),
         })

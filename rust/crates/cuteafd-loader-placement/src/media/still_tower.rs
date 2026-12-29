@@ -52,9 +52,11 @@ impl StillTowerInventory {
         if checkpoint.model_type() == Some("glm_loop") {
             use cuteafd_loader_io::media::vision_contracts::glm::{glm54_scratch_bytes, GLM54, ROTARY_BYTES};
             GLM54.validate(&checkpoint.config)?;
-            let (regions, decoded_host_bytes) = if let Some(manifest) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
+            let (regions, decoded_host_bytes, has_native_fq6) = if let Some(manifest) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
                 use cuteafd_core::DType;
-                use cuteafd_loader_io::formats::fitq2::{tile_needs_fq6_interleave, Bf16Rows, Kind};
+                use cuteafd_loader_io::formats::fitq2::{
+                    fq6_vision_region_bytes, tile_needs_fq6_interleave, Bf16Rows, Kind,
+                };
                 let expected = GLM54.tensors();
                 let vision_count = manifest.records.iter()
                     .filter(|(name, rec)| name.starts_with("model.visual.") && rec.kind != Kind::Signs)
@@ -63,18 +65,20 @@ impl StillTowerInventory {
                     "GLM resident tower needs {} tensors, found {}", expected.len(), vision_count);
                 let mut regions = Vec::with_capacity(expected.len() + 1);
                 let mut decode_peak = 0u64;
+                let mut any_native_fq6 = false;
                 for (leaf, shape) in expected {
                     let full = format!("model.visual.{leaf}");
                     let record = manifest.records.get(&full)
                         .with_context(|| format!("missing {full}"))?;
                     let bytes = shape.iter().product::<usize>() * 2;
                     ensure!(record.shape == shape, "{full}: expected shape {shape:?}, found {:?}", record.shape);
-                    match &record.kind {
+                    let resident_bytes = match &record.kind {
                         Kind::Exact => {
                             let data = record.parts.get("data")
                                 .with_context(|| format!("{full}: missing exact vision data"))?;
                             ensure!(data.dtype == DType::Bf16 && data.byte_length == bytes as u64,
                                 "{full} needs BF16 {shape:?}");
+                            if shape.len() == 1 { 2 * bytes } else { bytes }
                         }
                         Kind::Decoded { marker, rot_out, sign_in, .. } => {
                             ensure!(GLM54.is_decoded_matrix(&full),
@@ -89,18 +93,44 @@ impl StillTowerInventory {
                             ensure!(signs.kind == Kind::Signs && signs.shape == [cols],
                                 "{full}: invalid vision input signs {sign_in}");
                             decode_peak = decode_peak.max(Bf16Rows::host_bytes(&record.kind, [rows, cols])? as u64);
+                            bytes
+                        }
+                        Kind::NativeVisionFq6 { marker, rot_in, sign_in } => {
+                            ensure!(GLM54.is_decoded_matrix(&full),
+                                "{full}: unexpected native fq6 GLM-5.4 vision tensor");
+                            ensure!(*rot_in == 128 && tile_needs_fq6_interleave(*marker),
+                                "{full}: expected rot_in=128 fq6 vision");
+                            let [rows, cols] = shape[..] else {
+                                anyhow::bail!("{full}: native fq6 vision tensor is not 2D");
+                            };
+                            let signs = manifest.records.get(sign_in)
+                                .with_context(|| format!("{full}: missing vision signs {sign_in}"))?;
+                            ensure!(signs.kind == Kind::Signs && signs.shape == [cols],
+                                "{full}: invalid vision input signs {sign_in}");
+                            any_native_fq6 = true;
+                            fq6_vision_region_bytes(cols, rows)?
                         }
                         other => anyhow::bail!("{full}: unsupported GLM-5.4 vision record kind {other:?}"),
-                    }
-                    regions.push((full, if shape.len() == 1 { 2 * bytes } else { bytes }));
+                    };
+                    regions.push((full, resident_bytes));
                 }
                 regions.push(("rotary.inv_freq".into(), ROTARY_BYTES));
-                (regions, decode_peak)
+                (regions, decode_peak, any_native_fq6)
             } else {
-                (GLM54.resident_regions(checkpoint.tensors.iter().map(|tensor| (tensor.meta.name.as_str(), &tensor.meta)))?, 0)
+                (GLM54.resident_regions(checkpoint.tensors.iter().map(|tensor| (tensor.meta.name.as_str(), &tensor.meta)))?, 0, false)
             };
+            let mut scratch = glm54_scratch_bytes(max_output_rows)?;
+            if has_native_fq6 {
+                let extra = cuteafd_loader_io::formats::fitq2::glm54_vision_fq6_scratch_bytes(
+                    max_output_rows,
+                    true,
+                )?;
+                scratch = scratch
+                    .checked_add(extra.next_multiple_of(256) as u64)
+                    .context("GLM-5.4 native fq6 vision scratch overflow")?;
+            }
             return Ok(Self { kind: StillTowerKind::Glm54, arena: WeightArenaLayout::new("glm54/vision", regions)?,
-                scratch: glm54_scratch_bytes(max_output_rows)?, max_output_rows, decoded_host_bytes });
+                scratch, max_output_rows, decoded_host_bytes });
         }
         let tensors=checkpoint.tensors.iter().map(|tensor| &tensor.meta);
         let (kind,id,regions,constant_bytes,limit)=match checkpoint.model_type() {

@@ -61,7 +61,7 @@ struct Owner {
   int32_t *hw_row = nullptr, *hw_col = nullptr, *col = nullptr, *inverse = nullptr;
   int32_t *pos_indices = nullptr, *cu_seqlens = nullptr;
   float *pos_weights = nullptr, *lse = nullptr;
-  void *attention = nullptr, *workspace = nullptr, *window_attention = nullptr;
+  void *attention = nullptr, *workspace = nullptr, *window_attention = nullptr, *fitq2_scratch = nullptr;
   uint16_t *muse_x = nullptr, *muse_xt = nullptr, *muse_qkv = nullptr;
   uint16_t *muse_proj = nullptr, *muse_cos = nullptr, *muse_sin = nullptr;
   uint16_t *muse_adapter = nullptr;
@@ -213,6 +213,26 @@ int mha_dynamic_attention(Owner* o,int n) {
   return cudaErrorNotSupported;
 #endif
 }
+// Native #1405 packed fq6 vision helpers matching cuteafd-loader-io::formats::fitq2::vision_fq6.
+size_t fq6_vision_payload_bytes(size_t k, size_t n) {
+  return (k / 16) * (n / 16) * 192 + n * 4;
+}
+size_t fq6_vision_suh_offset(size_t k, size_t n) {
+  return aligned(fq6_vision_payload_bytes(k, n));
+}
+size_t fq6_vision_region_bytes(size_t k, size_t n) {
+  return fq6_vision_suh_offset(k, n) + aligned(k * 2);
+}
+size_t fq6_vision_scratch_bytes_a8(size_t rows, size_t k, size_t n) {
+  const size_t k_pad128 = ((k + 127) / 128) * 128;
+  const size_t num_kb128 = k_pad128 / 128;
+  const size_t sk_rows = rows < 256 ? rows : 256;
+  const size_t max_sk = num_kb128 >= 4 ? 4 : (num_kb128 >= 2 ? 2 : 1);
+  const size_t part_bytes = max_sk > 1 ? aligned(sk_rows * max_sk * n * 4) : 0;
+  const size_t xq_bytes = aligned(rows * k_pad128);
+  const size_t xs_bytes = aligned(num_kb128 * rows * 4);
+  return part_bytes + xq_bytes + xs_bytes;
+}
 #include "vision_qwen.cuh"
 #if __has_include("vision_glm.cuh")
 #include "vision_glm.cuh"
@@ -343,7 +363,12 @@ static int32_t vision_create_impl(const cuteafd_vision_spec* s, int32_t device, 
     e=cuteafd_vision_attention_create_entry(s->head_dim,0,group,&o->attention);if(e)return fail(e);
   } else if(s->abi_version==2 || s->perception) {
     const char* group=s->perception ? (s->reserved==6 ? (s->output_width==2304 ? "pe_inkling2_mini" : "pe_inkling2") : "pe_step5") :
-      (s->reserved==5 ? "muse" : (s->reserved==4 ? "pixtral" : s->reserved==3 && s->merger_width==6144 ? "tower_glm54" : ""));
+      (s->reserved==5 ? "muse" : (s->reserved==4 ? "pixtral" :
+        ling33_has_fq6(*s) ? "fitq2_ling33" :
+#ifdef CUTEAFD_HAVE_GLM_VISION
+        glm54_has_fq6(*s) ? "fitq2_glm54" :
+#endif
+        s->reserved==3 && s->merger_width==6144 ? "tower_glm54" : ""));
     e=cuteafd_vision_attention_create_entry(s->head_dim,0,group,&o->attention);if(e)return fail(e);
     if(s->reserved==5) {
       e=cuteafd_vision_attention_create_entry(s->head_dim,1,group,&o->window_attention);if(e)return fail(e);

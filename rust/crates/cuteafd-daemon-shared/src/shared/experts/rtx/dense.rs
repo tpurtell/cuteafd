@@ -213,7 +213,9 @@ impl RankLayout {
                     | Job::NarrowF32Bf16 { dst, .. }
                     | Job::FitqVision { dst, .. }
                     | Job::Fitq2VisionFq6Tiles { dst }
-                    | Job::Fitq2SignsF16 { dst, .. } = job
+                    | Job::Fitq2FiniteF32Scales { dst }
+                    | Job::Fitq2SignsF16 { dst, .. }
+                    | Job::Zero { dst } = job
                     {
                         targets.insert((dst.ptr as usize, dst.bytes));
                     }

@@ -56,7 +56,9 @@ impl SentBuf {
 
 enum SentJob {
     Fitq2VisionFq6Tiles { dst: SentBuf },
+    Fitq2FiniteF32Scales { dst: SentBuf },
     Fitq2SignsF16 { range: std::ops::Range<usize>, total: usize, dst: SentBuf },
+    Zero { dst: SentBuf },
 }
 
 struct SentStep {
@@ -123,7 +125,7 @@ impl Contribution {
             }
             for read in &spec.reads {
                 if let Some(source)=spec.ling_fitq.as_ref() {
-                    if source.append(read,device,address,spec.native.weight_bytes as usize,&mut out.records.steps)? {
+                    if source.append(read,device,address,spec.native.weight_bytes as usize,&mut out.records)? {
                         continue;
                     }
                 }
@@ -158,8 +160,10 @@ impl Contribution {
         let steps = records.steps.into_iter().map(|step| -> Result<SentStep> {
             let jobs = step.jobs.into_iter().map(|job| match job {
                 Job::Fitq2VisionFq6Tiles { dst } => Ok(SentJob::Fitq2VisionFq6Tiles { dst: SentBuf::from_buf(dst) }),
+                Job::Fitq2FiniteF32Scales { dst } => Ok(SentJob::Fitq2FiniteF32Scales { dst: SentBuf::from_buf(dst) }),
                 Job::Fitq2SignsF16 { range, total, dst } => Ok(SentJob::Fitq2SignsF16 { range, total, dst: SentBuf::from_buf(dst) }),
-                _ => anyhow::bail!("sent media records support only Fitq2VisionFq6Tiles and Fitq2SignsF16 steps"),
+                Job::Zero { dst } => Ok(SentJob::Zero { dst: SentBuf::from_buf(dst) }),
+                _ => anyhow::bail!("sent media records support only Fitq2VisionFq6Tiles, Fitq2FiniteF32Scales, Fitq2SignsF16, and Zero steps"),
             }).collect::<Result<Vec<_>>>()?;
             Ok(SentStep { device: step.device, rects: step.rects, jobs })
         }).collect::<Result<Vec<_>>>()?;
@@ -178,7 +182,9 @@ impl Contribution {
                 rects: step.rects,
                 jobs: step.jobs.into_iter().map(|job| match job {
                     SentJob::Fitq2VisionFq6Tiles { dst } => Job::Fitq2VisionFq6Tiles { dst: dst.into_buf() },
+                    SentJob::Fitq2FiniteF32Scales { dst } => Job::Fitq2FiniteF32Scales { dst: dst.into_buf() },
                     SentJob::Fitq2SignsF16 { range, total, dst } => Job::Fitq2SignsF16 { range, total, dst: dst.into_buf() },
+                    SentJob::Zero { dst } => Job::Zero { dst: dst.into_buf() },
                 }).collect(),
             }).collect(),
             ..Default::default()
@@ -238,7 +244,9 @@ fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -
                 | Job::NarrowF32Bf16 { dst, .. }
                 | Job::FitqVision { dst, .. }
                 | Job::Fitq2VisionFq6Tiles { dst }
-                | Job::Fitq2SignsF16 { dst, .. } => add(dst, dst.bytes)?,
+                | Job::Fitq2FiniteF32Scales { dst }
+                | Job::Fitq2SignsF16 { dst, .. }
+                | Job::Zero { dst } => add(dst, dst.bytes)?,
                 _ => anyhow::bail!("unexpected media transform"),
             }
         }

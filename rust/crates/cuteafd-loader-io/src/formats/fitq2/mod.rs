@@ -12,13 +12,25 @@ pub use rows::{
     decode_int8row_row, decode_packedrow_fq6_piece, decode_packedrow_fq6_qvalues,
     decode_packedrow_fq6_row,
 };
+pub mod plain8_rot64;
+pub use plain8_rot64::{
+    plain8_rot64_decode_program_name, plain8_rot64_decode_scratch_bytes,
+    plain8_rot64_decode_splits, plain8_rot64_payload_bytes, plain8_rot64_prefill_program_name,
+    plain8_rot64_prefill_scratch_bytes, plain8_rot64_suh_bytes, plain8_rot64_svh_bytes,
+    plain8_rot64_tiles_bytes, stage_plain8_n64_payload_into, stage_plain8_n64_strip_into,
+    stage_plain8_n64_tiles_into, unstage_plain8_n64_tiles_into, validate_plain8_rot64_geometry,
+    validate_plain8_s_row_f32, PLAIN8_ROT64_DECODE_MAX_ROWS_A16, PLAIN8_ROT64_DECODE_MAX_ROWS_A8,
+    PLAIN8_ROT64_PREFILL_SK_MAX_ROWS, PLAIN8_ROT64_STRIP_ROWS,
+};
 pub mod slots;
 mod storage;
 pub mod transform;
 pub mod vision_fq6;
 pub use vision_fq6::{
-    fq6_vision_payload_bytes, fq6_vision_program_name, fq6_vision_scratch_bytes,
-    fq6_vision_suh_bytes, fq6_vision_tiles_bytes, stage_fq6_vision_payload_into,
+    fq6_vision_payload_bytes, fq6_vision_program_name, fq6_vision_program_name_with_dtype,
+    fq6_vision_region_bytes, fq6_vision_scratch_bytes, fq6_vision_suh_bytes, fq6_vision_suh_offset,
+    fq6_vision_tiles_bytes, glm54_vision_fq6_scratch_bytes, ling33_vision_fq6_scratch_bytes,
+    stage_fq6_vision_payload_into, validate_fq6_vision_geometry,
 };
 pub use transform::{
     check_n64_major_geometry, check_plain8_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
@@ -114,10 +126,14 @@ pub enum Kind {
     /// (currently `fq6`, marker `1046`) and one F16 scale per row. Stores the validated manifest
     /// FP32 `unit` bit pattern (`unit_bits`). Never eagerly loaded into host RAM.
     PackedRow { marker: u32, unit_bits: u32 },
-    /// Native `#1405` packed `fq6` vision linear (`role: "vision"`, `rot_in=128`, `rot_out=1`,
-    /// H128-aligned `[N, K]`). Staged directly as packed `fq6` tiles + trailing FP32 `s_row`
-    /// and F16 `suh` (zero BF16 weight cache); [`Kind::encoding`] intentionally returns `None`.
-    NativeVisionFq6 { marker: u32, sign_in: String },
+    /// Native `#1405` packed `fq6` vision linear (`role: "vision"`, `rot_in in {16, 128}`, `rot_out=1`,
+    /// 16-aligned `[N, K]` with `K % rot_in == 0`). Staged directly as packed `fq6` tiles + trailing
+    /// FP32 `s_row` and F16 `suh` (zero BF16 weight cache); [`Kind::encoding`] intentionally returns `None`.
+    NativeVisionFq6 { marker: u32, rot_in: usize, sign_in: String },
+    /// Native `#1405` packed `plain8` linear with `rot_in=128, rot_out=64` (`K % 128 == 0`, `N % 64 == 0`,
+    /// e.g. `kv_a_proj_with_mqa`). Staged directly as N64-major lane-order `u8` tiles + trailing FP32
+    /// `s_row` + F16 `suh`/`svh` (zero BF16 weight cache); [`Kind::encoding`] intentionally returns `None`.
+    Plain8Rot64 { sign_in: String },
     /// Stored, but never read: an encoded matrix of a part the engine takes from another checkpoint, or
     /// the input signs that only such matrices use.
     Unused,
@@ -157,9 +173,12 @@ pub struct Forms {
     /// Page-cache-backed lookup tables (`role: "table"`, e.g. DeepSeek V4.1 Engram) stored as
     /// `int8row` ([`Kind::Int8Row`]) or `packedrow` (`fq6`, [`Kind::PackedRow`]).
     pub mapped_tables: bool,
-    /// Native `#1405` packed `fq6` (`rot_in=128, rot_out=1`) vision matrices (`role: "vision"`),
+    /// Native `#1405` packed `fq6` (`rot_in in {16, 128}, rot_out=1`) vision matrices (`role: "vision"`),
     /// read as [`Kind::NativeVisionFq6`] and never expanded to a persistent BF16 cache.
     pub native_fq6_vision: bool,
+    /// Native `#1405` packed `plain8` (`rot_in=128, rot_out=64`, e.g. `kv_a_proj_with_mqa`),
+    /// read as [`Kind::Plain8Rot64`] and never expanded to a persistent BF16 cache.
+    pub native_plain8_rot64: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
     pub unused: Option<&'static str>,
     /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
@@ -192,23 +211,39 @@ struct Package<'a> {
     forms: Forms,
     /// Input signs that only unused matrices link to.
     unused_signs: BTreeSet<&'a str>,
-    /// Input signs that a decoded matrix links to. An encoded one that shares them still asks for blocks of 128.
+    /// Input signs that a decoded matrix or non-128 native vision matrix (`rot_in=16`) links to.
+    /// An H128-encoded matrix that shares them still validates `block == 128`.
     decoded_signs: BTreeSet<&'a str>,
+}
+
+fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
+    name != head
+        && record["kind"] == "packed"
+        && record["rot_out"] == 1
+        && (record["role"] == "vision"
+            || name.starts_with("model.visual.")
+            || name.starts_with("linear_proj.")
+            || name.starts_with("visual."))
 }
 
 impl<'a> Package<'a> {
     fn new(root: &'a Value, forms: Forms) -> Self {
         let tensors = &root["tensors"];
+        let name = |key: &str| root["meta"]["names"][key].as_str().unwrap_or_default();
+        let head = name("head");
         let (mut unused_signs, mut used, mut decoded_signs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        for (name, record) in tensors.as_object().into_iter().flatten() {
+        for (tensor_name, record) in tensors.as_object().into_iter().flatten() {
             if let Some(link) = record["sign_in"].as_str() {
-                if forms.unused(name) { &mut unused_signs } else { &mut used }.insert(link);
-                if forms.decoded(name) { decoded_signs.insert(link); }
+                if forms.unused(tensor_name) { &mut unused_signs } else { &mut used }.insert(link);
+                if forms.decoded(tensor_name)
+                    || (forms.native_fq6_vision && is_native_vision_candidate(tensor_name, record, head))
+                {
+                    decoded_signs.insert(link);
+                }
             }
         }
-        let name = |key: &str| root["meta"]["names"][key].as_str().unwrap_or_default();
         unused_signs.retain(|link| !used.contains(link));
-        Self { tensors, embedding: name("embedding"), head: name("head"), forms, unused_signs, decoded_signs }
+        Self { tensors, embedding: name("embedding"), head, forms, unused_signs, decoded_signs }
     }
 }
 #[derive(Debug, Clone)]
@@ -318,25 +353,42 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
-            let (rot_in, rot_out, native_vision) = if unused || decoded {
+            let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
+            let vision_candidate = package.forms.native_fq6_vision
+                && !head
+                && is_native_vision_candidate(name, r, package.head);
+            let plain8_r64 = !unused
+                && package.forms.native_plain8_rot64
+                && !head
+                && !vision_candidate
+                && kind == "plain8"
+                && r["rot_in"] == 128
+                && r["rot_out"] == 64;
+            let (rot_in, rot_out, native_vision, native_plain8_rot64) = if plain8_r64 {
+                validate_plain8_rot64_geometry(*k, *n)?;
+                (128, 64, false, true)
+            } else if unused || decoded {
                 ensure!(*n > 0 && *k > 0 && n % 16 == 0 && k % 16 == 0, "invalid linear shape {shape:?}");
                 let blocks = (rotation(r, "rot_in", *k)?, rotation(r, "rot_out", *n)?);
                 ensure!(unused || rows::rotates([blocks.0, blocks.1]),
                     "no decoder for rot_in={} rot_out={}", blocks.0, blocks.1);
-                (blocks.0, blocks.1, false)
+                (blocks.0, blocks.1, false, false)
             } else {
-                check_slice(*n, *k)?;
-                let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
-                let vision = package.forms.native_fq6_vision
-                    && !head
-                    && kind == "packed"
-                    && r["role"] == "vision"
-                    && r["rot_out"] == 1;
-                ensure!(
-                    r["rot_in"] == 128 && (r["rot_out"] == 128 || head || vision),
-                    "FITQ requires rot_in=rot_out=128, found rot_in={} rot_out={}", r["rot_in"], r["rot_out"]
-                );
-                (128, if head || vision { 1 } else { 128 }, vision)
+                if vision_candidate {
+                    let ri = r["rot_in"]
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    validate_fq6_vision_geometry(*k, *n, ri)?;
+                    (ri, 1, true, false)
+                } else {
+                    check_slice(*n, *k)?;
+                    ensure!(
+                        r["rot_in"] == 128 && (r["rot_out"] == 128 || head),
+                        "FITQ requires rot_in=rot_out=128, found rot_in={} rot_out={}", r["rot_in"], r["rot_out"]
+                    );
+                    (128, if head { 1 } else { 128 }, false, false)
+                }
             };
             let link = if rot_in == 1 {
                 ensure!(r["sign_in"].is_null(), "input signs without an input rotation");
@@ -384,6 +436,8 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let sign_in = link.to_owned();
             let kind = if unused {
                 Kind::Unused
+            } else if native_plain8_rot64 {
+                Kind::Plain8Rot64 { sign_in }
             } else if decoded {
                 ensure!(rows::decodes(marker), "no decoder for code {}", r["code"]);
                 Kind::Decoded { marker, rot_in, rot_out, sign_in }
@@ -393,7 +447,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                     "native vision requires fq6 (marker {FITQ2_FQ6_MARKER}), found {}",
                     r["code"]
                 );
-                Kind::NativeVisionFq6 { marker, sign_in }
+                Kind::NativeVisionFq6 { marker, rot_in, sign_in }
             } else if rot_out == 1 {
                 ensure!(rows::decodes(marker), "a head without output rotation has no decoder for code {}", r["code"]);
                 Kind::InputRotated { marker, sign_in }

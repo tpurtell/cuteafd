@@ -20,14 +20,15 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     fitq2::{
         Bf16Rows, DECODE_ROWS, Kind, Record, RotatedRows, fitq2_marker_tile_bytes,
-        retile_plain8_tile_from_rows, stage_tile_words_into, unpack_signs_f16_range_into,
+        retile_plain8_tile_from_rows, stage_plain8_n64_strip_into, stage_tile_words_into,
+        unpack_signs_f16_range_into,
     },
 };
 use cuteafd_loader_placement::{
     formats::{
         fitq2::{
             DenseProjectionStaging as Projection, DenseTileTransform as Transform, PhysicalPart,
-            plan_dense_staging,
+            Plain8Rot64Staging, plan_dense_staging, plan_plain8_rot64_staging,
         },
         trellis_core::CoreSplit,
     },
@@ -118,6 +119,7 @@ struct Recipe {
     snapshot: PathBuf,
     exact: Vec<(Rect, usize)>,
     projections: Vec<(Projection, usize)>,
+    plain8_rot64: Vec<(Plain8Rot64Staging, usize)>,
     signs: Vec<Signs>,
     tail: usize,
     pinned: usize,
@@ -212,7 +214,7 @@ impl Recipe {
                     "svh",
                 ),
             ] {
-                let key = (&part.shard, part.byte_offset, part.byte_length);
+                let key = (part.shard.clone(), part.byte_offset, part.byte_length);
                 let i = *index.entry(key).or_insert(signs.len());
                 if i == signs.len() {
                     let end = tail
@@ -251,6 +253,51 @@ impl Recipe {
                 (p, start)
             })
             .collect();
+        let mut plain8_rot64 = Vec::new();
+        if headers.is_none() && view.fitq2().is_some() {
+            let candidates = plan_plain8_rot64_staging(view, |name| {
+                let stem = name.strip_suffix(".weight").unwrap_or(name);
+                layout.view(&format!("{stem}.trellis")).is_some()
+            })?;
+            for p in candidates {
+                for (name, bytes) in p.arena_regions() {
+                    ensure!(
+                        layout.view(&name).is_some_and(|v| v.bytes() == bytes)
+                            && encoded.insert(name.clone()),
+                        "missing, duplicate or wrong-sized FITQ plain8_rot64 view {name}"
+                    );
+                }
+                for (part, total, suffix) in [
+                    (&p.in_signs_part, p.shape[1], "suh"),
+                    (&p.out_signs_part, p.shape[0], "svh"),
+                ] {
+                    let key = (part.shard.clone(), part.byte_offset, part.byte_length);
+                    let i = *index.entry(key).or_insert(signs.len());
+                    if i == signs.len() {
+                        let end = tail
+                            .checked_add(usize::try_from(part.byte_length)?)
+                            .context("FITQ plain8_rot64 sign tail overflow")?;
+                        signs.push(Signs {
+                            part: part.clone(),
+                            total,
+                            packed: tail..end,
+                            writes: Vec::new(),
+                        });
+                        tail = end;
+                    }
+                    let sign = &mut signs[i];
+                    ensure!(sign.total == total, "inconsistent FITQ plain8_rot64 sign identity");
+                    let target = layout.view(&format!("{}.{suffix}", p.stem)).unwrap();
+                    sign.writes.push((0..total, target.offset()));
+                    pinned = pinned.max(total * 2);
+                }
+                let start = layout
+                    .view(&format!("{}.trellis", p.stem))
+                    .unwrap()
+                    .offset();
+                plain8_rot64.push((p, start));
+            }
+        }
         for sign in &mut signs {
             sign.writes
                 .sort_unstable_by_key(|(band, _)| (band.start, band.end));
@@ -354,11 +401,14 @@ impl Recipe {
             snapshot: view.snapshot().to_owned(),
             exact: Vec::new(),
             projections: transforms,
+            plain8_rot64,
             signs,
             tail,
             pinned,
         };
-        recipe.pinned = pinned.max(push_finish::window(push_finish::WINDOW, recipe.reordered().map(|piece| Ok(piece?.0)))?);
+        recipe.pinned = pinned
+            .max(push_finish::window(push_finish::WINDOW, recipe.reordered().map(|piece| Ok(piece?.0)))?)
+            .max(push_finish::window(push_finish::WINDOW, recipe.reordered_plain8_rot64().map(|piece| Ok(piece.0)))?);
         if let Some(ranges) = row_ranges {
             ensure!(recipe.matrices.len() == ranges.len(), "missing FITQ row matrix");
         } else if let Some(selected) = selected {
@@ -407,6 +457,20 @@ impl Recipe {
                         + p.sign_in_record.capacity()
                         + p.output_bands.capacity() * size_of::<Range<usize>>()
                         + part(&p.weights_part)
+                        + part(&p.s_row_part)
+                        + part(&p.in_signs_part)
+                        + part(&p.out_signs_part)
+                })
+                .sum::<usize>()
+            + self.plain8_rot64.capacity() * size_of::<(Plain8Rot64Staging, usize)>()
+            + self
+                .plain8_rot64
+                .iter()
+                .map(|(p, _)| {
+                    p.record_name.capacity()
+                        + p.stem.capacity()
+                        + p.sign_in_record.capacity()
+                        + part(&p.u8_part)
                         + part(&p.s_row_part)
                         + part(&p.in_signs_part)
                         + part(&p.out_signs_part)
@@ -554,7 +618,44 @@ impl Recipe {
                 "incomplete FITQ dense projection"
             );
         }
+        for (p, start) in &self.plain8_rot64 {
+            let weights = source(&p.u8_part)?;
+            let scales = source(&p.s_row_part)?;
+            b.contiguous(
+                &weights,
+                0,
+                p.tiles_bytes as u64,
+                Destination {
+                    rank,
+                    offset: offset(*start)?,
+                    bytes: p.tiles_bytes as u64,
+                },
+            )?;
+            b.contiguous(
+                &scales,
+                0,
+                p.row_scales_bytes as u64,
+                Destination {
+                    rank,
+                    offset: offset(*start + p.tiles_bytes)?,
+                    bytes: p.row_scales_bytes as u64,
+                },
+            )?;
+        }
         Ok(())
+    }
+
+    /// 64-row strips of native `#1405` `plain8` (`rot_in=128, rot_out=64`) matrices rewritten in place
+    /// from row-major `[64, K]` to N64-major lane-order `[K/16, 4, 256]` tiles.
+    fn reordered_plain8_rot64(&self) -> impl Iterator<Item = (Piece, usize)> + '_ {
+        self.plain8_rot64.iter().flat_map(|(p, start)| {
+            let [n, k] = p.shape;
+            let strip_bytes = 64 * k;
+            (0..(n / 64)).map(move |strip_idx| {
+                let at = start + strip_idx * strip_bytes;
+                (Piece { at, read: strip_bytes, write: strip_bytes }, k)
+            })
+        })
     }
 
     /// The tiles that need another order than the package's, in the blocks that one thread takes at a time.
@@ -818,6 +919,61 @@ impl PushDestination for Receiver<'_, '_> {
                     })
                 })
             })?;
+            if !recipe.plain8_rot64.is_empty() {
+                let scale_bytes: usize = recipe
+                    .plain8_rot64
+                    .iter()
+                    .map(|(p, _)| p.row_scales_bytes)
+                    .sum();
+                step(id, "core: plain8 rot64 scales", scale_bytes, || -> Result<()> {
+                    let buf = scratch.bytes_mut();
+                    let chunk_cap = buf.len() & !3;
+                    ensure!(
+                        chunk_cap >= 4,
+                        "plain8 rot64 scale validation scratch too small"
+                    );
+                    for (p, start) in &recipe.plain8_rot64 {
+                        let base = start + p.tiles_bytes;
+                        let total = p.row_scales_bytes;
+                        ensure!(
+                            total == p.shape[0] * 4,
+                            "{}: invalid plain8 rot64 s_row extent",
+                            p.record_name
+                        );
+                        let mut at = 0usize;
+                        while at < total {
+                            let take = (total - at).min(chunk_cap);
+                            let src = arena.buffer(base + at..base + at + take)?;
+                            if let Err(err) = stream.copy_d2h(&mut buf[..take], src) {
+                                stream.drain_or_abort("FITQ plain8 rot64 scale readback");
+                                return Err(err);
+                            }
+                            for (i, word) in buf[..take].chunks_exact(4).enumerate() {
+                                let row = at / 4 + i;
+                                let v = f32::from_le_bytes(word.try_into().unwrap());
+                                ensure!(
+                                    v.is_finite(),
+                                    "{}: non-finite plain8 rot64 s_row[{row}] = {v}",
+                                    p.record_name
+                                );
+                            }
+                            at += take;
+                        }
+                    }
+                    Ok(())
+                })?;
+                let bytes: usize = recipe.plain8_rot64.iter().map(|(p, _)| p.tiles_bytes).sum();
+                step(id, "core: plain8 rot64 tiles", bytes, || {
+                    push_finish::rewrite(
+                        arena,
+                        &stream,
+                        &mut scratch,
+                        push_finish::WINDOW,
+                        recipe.reordered_plain8_rot64().map(Ok),
+                        |k, raw, out| stage_plain8_n64_strip_into(raw, *k, out),
+                    )
+                })?;
+            }
             stream.destroy()
         })?);
         Ok(())
@@ -1601,6 +1757,148 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
         let mut data = vec![0; target.bytes()];
         library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
         ensure!(data == mounted.view_bytes(name)?, "{name} differs");
+    }
+    Ok(())
+}
+
+/// Native `#1405` `plain8` (`rot_in=128, rot_out=64`) `kv_a` push path matches mounted staging
+/// byte-for-byte and rejects non-finite F32 `s_row` (`NaN`, `+Inf`, `-Inf`) identically on BOTH
+/// mount and push before publishing the arena.
+#[test]
+fn pushed_plain8_rot64_matches_mounted_and_rejects_nonfinite_scales() -> Result<()> {
+    use crate::shared::fitq2_staging::{HostArenaSink, stage_dense_projections, stage_plain8_rot64};
+    use cuteafd_loader_io::formats::fitq2::{
+        Forms,
+        fixture::{linear_record, signs_record, write_package},
+    };
+    const Q_A: &str = "model.language_model.layers.0.self_attn.q_a_proj";
+    const KV_A: &str = "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let device = Device { library: &library, id: 0 };
+
+    let write_case = |snapshot: &std::path::Path, bad_scale: Option<f32>| -> Result<()> {
+        let (n, k) = (192usize, 256usize);
+        let (mut kva_rec, mut kva_parts) = linear_record("plain8", [n, k], [128, 64], "L0.in", 13);
+        kva_rec["role"] = serde_json::json!("core");
+        if let Some(bad) = bad_scale {
+            let s_row = kva_parts.iter_mut().find(|p| p.0 == "s_row").unwrap();
+            s_row.3[20..24].copy_from_slice(&bad.to_le_bytes());
+        }
+        write_package(
+            snapshot,
+            serde_json::json!({"num_hidden_layers": 1}),
+            vec![
+                ("L0.in", 0, signs_record(k, 128, 11)),
+                (&format!("{Q_A}.weight"), 0, linear_record("fq6", [128, k], [128, 128], "L0.in", 12)),
+                (KV_A, 0, (kva_rec, kva_parts)),
+            ],
+            |_| {},
+        );
+        for (path, name, value) in [
+            (snapshot.to_owned(), c"user.sparknest.cluster", &br#"{"me":"coordinator"}"#[..]),
+            (snapshot.join("model.safetensors"), c"user.sparknest.hosts", b"coordinator"),
+        ] {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: both strings end in NUL, and the value is one live buffer of this length.
+            let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+            ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    let forms = Forms { native_plain8_rot64: true, ..Forms::default() };
+
+    // 1. Positive parity case: mount vs push byte-for-byte on `.trellis`, `.suh`, `.svh`.
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    write_case(dir.path(), None)?;
+    let view = CheckpointView::select_with_forms(dir.path(), forms)?;
+    let manifest = view.fitq2().context("manifest")?;
+    let expected: BTreeMap<String, Vec<usize>> = manifest
+        .records
+        .iter()
+        .map(|(name, record)| (name.clone(), record.shape.clone()))
+        .collect();
+    let split = |stem: &str| (stem == Q_A).then_some(CoreSplit::Whole);
+    let staging = plan_dense_staging(&view, &expected, &[6, 8], 0, 1, split)?;
+    let plain8 = plan_plain8_rot64_staging(&view, |_| true)?;
+    ensure!(plain8.len() == 1);
+    let mut regions: Vec<(String, usize)> = staging.iter().flat_map(Projection::arena_regions).collect();
+    regions.extend(plain8.iter().flat_map(Plain8Rot64Staging::arena_regions));
+    let layout = WeightArenaLayout::new("plain8-rot64", regions)?;
+
+    let mut mounted = HostArenaSink::new(layout.clone());
+    stage_dense_projections(dir.path(), &staging, &mut mounted)?;
+    stage_plain8_rot64(dir.path(), &plain8, &mut mounted)?;
+    mounted.verify_complete()?;
+
+    let contract = || DenseContract { expected: &expected, widths: &[6, 8], selection: None, split: &split, headers: None };
+    let [demand] = host_demand(&view, std::slice::from_ref(&layout).try_into()?, Some(&contract()))?;
+    let budget = demand.staging.bytes()?;
+    let mut outputs = [None];
+    let (plans, receivers) = prepare(&view, [layout.clone()], [device], Some(contract()), [budget], &mut outputs)?;
+    let (root, _) = namespace(dir.path())?;
+    for (plan, receiver) in plans.iter().zip(receivers) {
+        land_receiver(&root, device, &layout, plan, receiver)?;
+    }
+    let [output] = outputs;
+    let arena = output.context("missing plain8_rot64 delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+    for (name, target) in layout.views() {
+        let mut data = vec![0x5Au8; target.bytes()];
+        library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+        ensure!(data == mounted.view_bytes(name)?, "{name} differs between push and mount");
+    }
+
+    // 2. Negative cases: NaN, +Inf, -Inf in s_row MUST fail closed on BOTH mount AND push.
+    for (label, bad_scale) in [
+        ("NaN", f32::NAN),
+        ("+Inf", f32::INFINITY),
+        ("-Inf", f32::NEG_INFINITY),
+    ] {
+        let bad_dir = tempfile::tempdir_in(fixture.directory())?;
+        write_case(bad_dir.path(), Some(bad_scale))?;
+        let bad_view = CheckpointView::select_with_forms(bad_dir.path(), forms)?;
+        let bad_plain8 = plan_plain8_rot64_staging(&bad_view, |_| true)?;
+        let bad_staging = plan_dense_staging(&bad_view, &expected, &[6, 8], 0, 1, split)?;
+
+        let mut mount_sink = HostArenaSink::new(layout.clone());
+        stage_dense_projections(bad_dir.path(), &bad_staging, &mut mount_sink)?;
+        let mount_err = stage_plain8_rot64(bad_dir.path(), &bad_plain8, &mut mount_sink)
+            .unwrap_err()
+            .to_string();
+        ensure!(
+            mount_err.contains("non-finite"),
+            "mount must reject {label} plain8 rot64 s_row, got: {mount_err}"
+        );
+
+        let mut bad_out = [None];
+        let [bad_demand] = host_demand(&bad_view, std::slice::from_ref(&layout).try_into()?, Some(&contract()))?;
+        let (bad_plans, bad_receivers) = prepare(
+            &bad_view,
+            [layout.clone()],
+            [device],
+            Some(contract()),
+            [bad_demand.staging.bytes()?],
+            &mut bad_out,
+        )?;
+        let (bad_root, _) = namespace(bad_dir.path())?;
+        let push_err = land_receiver(
+            &bad_root,
+            device,
+            &layout,
+            &bad_plans[0],
+            bad_receivers.into_iter().next().unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            push_err.contains("non-finite"),
+            "push must reject {label} plain8 rot64 s_row, got: {push_err}"
+        );
+        ensure!(
+            bad_out[0].is_none(),
+            "failed {label} push must not publish ReadyArena"
+        );
     }
     Ok(())
 }

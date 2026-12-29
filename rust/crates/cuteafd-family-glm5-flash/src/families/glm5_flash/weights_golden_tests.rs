@@ -490,6 +490,7 @@ fn installed_pushed_operands_match_the_mount_golden() -> Result<()> {
                     Job::BlockFp8Scales { .. } | Job::NarrowI64I32 { .. } => panic!("GLM Flash must not record V4 scale or router-ID jobs"),
                     Job::FitqVision { .. }
                     | Job::Fitq2VisionFq6Tiles { .. }
+                    | Job::Fitq2FiniteF32Scales { .. }
                     | Job::Fitq2SignsF16 { .. }
                     | Job::Fitq2DenseTiles { .. }
                     | Job::Fitq2Int8Rows { .. } => panic!("GLM Flash records no FITQ dense/vision jobs") };

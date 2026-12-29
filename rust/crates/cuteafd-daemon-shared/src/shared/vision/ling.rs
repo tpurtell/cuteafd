@@ -8,18 +8,47 @@ use cuteafd_loader_ling3::families::ling3::vision::{
 impl TowerSpec {
     /// Bundled Bailing tower. Ling-3.2 still requires explicit qualification.
     pub fn ling_still(snapshot: &Path, max_tokens: usize) -> Result<Self> {
+        Self::ling_still_with_manifest(snapshot, None, max_tokens)
+    }
+
+    /// Bundled Bailing tower from an already-selected [`CheckpointView`] (honoring opt-in
+    /// `#1405` native packed `fq6` vision GEMMs when `view` was selected with `--fitq2-native-non128`).
+    pub fn ling_still_view(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        max_tokens: usize,
+    ) -> Result<Self> {
+        Self::ling_still_with_manifest(view.snapshot(), view.fitq2(), max_tokens)
+    }
+
+    fn ling_still_with_manifest(
+        snapshot: &Path,
+        manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+        max_tokens: usize,
+    ) -> Result<Self> {
         let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
         let (source, mut tensors) = if ling_model(&cfg) == Some(LingModel::Flash33)
             && cuteafd_loader_io::formats::fitq2::detected(&cfg) {
-            let (source, tensors) = ling_fitq::Sources::open(snapshot)
-                .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+            let (source, tensors) = match manifest {
+                Some(m) => ling_fitq::Sources::from_manifest(snapshot, m),
+                None => ling_fitq::Sources::open(snapshot),
+            }
+            .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
             (Some(Arc::new(source)), tensors)
         } else {
             (None, tower_catalog_matching(snapshot, is_vision_tensor)?)
         };
-        let plan = LingVisionPlan::from_headers(&cfg, tensors.values().map(|(_, m)| m), max_tokens)
-            .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+        let native_fq6 = source
+            .as_ref()
+            .map(|s| s.native_fq6_names())
+            .unwrap_or_default();
+        let plan = LingVisionPlan::from_headers_with_native_fq6(
+            &cfg,
+            tensors.values().map(|(_, m)| m),
+            max_tokens,
+            &native_fq6,
+        )
+        .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
         let native = plan
             .descriptor()
             .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
@@ -33,7 +62,7 @@ impl TowerSpec {
                 VisionError::Unsupported(format!("missing Ling arena view for {name}"))
             })?;
             let transform = match read.transform {
-                VisionReadTransform::DirectBf16 => ReadTransform::Direct,
+                VisionReadTransform::DirectBf16 | VisionReadTransform::NativeFq6 => ReadTransform::Direct,
                 VisionReadTransform::VectorF32 => ReadTransform::Bf16ToF32,
             };
             if transform.resident_bytes(&read.metadata)? != view.bytes() {

@@ -20,11 +20,42 @@ use cuteafd_loader_placement::media::ling::{HIDDEN, INTERMEDIATE, MERGE_WIDTH, O
 use cuteafd_loader_placement::media::ling::BLAS_BYTES;
 
 /// A source region stays BF16, except a bias/LN vector may be widened exactly
-/// to F32 for the Qwen-style helpers. No matrix conversion.
+/// to F32 for the Qwen-style helpers, or a 2D GEMM weight may remain natively
+/// packed `#1405` FITQ 2.0 `fq6` (`[payload || pad256 || f16 suh || pad256]`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VisionReadTransform {
     DirectBf16,
     VectorF32,
+    NativeFq6,
+}
+
+/// `geometry_reserved` bit 1 on `LING_STILL`: native `#1405` packed `fq6` vision GEMMs
+/// (110-bit per-matrix mask in `merger_extra[0..2]`).
+pub const LING33_FITQ2_FQ6: u32 = 2;
+
+/// Canonical 0..110 bit index for Ling-3.3 vision GEMM matrices in `merger_extra[0..2]`.
+/// Excludes `model.visual.pos_embed.weight` (lookup table) and `patch_embed.proj.weight` (Conv3D).
+pub fn ling33_gemm_bit_index(name: &str) -> Option<usize> {
+    if name == "linear_proj.0.weight" {
+        return Some(108);
+    }
+    if name == "linear_proj.2.weight" {
+        return Some(109);
+    }
+    let rest = name.strip_prefix("model.visual.blocks.")?;
+    let (block, leaf) = rest.split_once('.')?;
+    let i: usize = block.parse().ok()?;
+    if i >= 27 {
+        return None;
+    }
+    let slot = match leaf {
+        "attn.qkv.weight" => 0,
+        "attn.proj.weight" => 1,
+        "mlp.linear_fc1.weight" => 2,
+        "mlp.linear_fc2.weight" => 3,
+        _ => return None,
+    };
+    Some(4 * i + slot)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,11 +166,37 @@ impl LingVisionPlan {
                 .with_context(|| format!("missing {name}"))?;
             Ok(u64::try_from(region.offset())?)
         };
+        let mut fq6_mask_lo = 0u64;
+        let mut fq6_mask_hi = 0u64;
+        for read in &self.reads {
+            if read.transform == VisionReadTransform::NativeFq6 {
+                let bit = ling33_gemm_bit_index(&read.metadata.name).with_context(|| {
+                    format!("{}: not an eligible Ling-3.3 native fq6 vision GEMM", read.metadata.name)
+                })?;
+                if bit < 64 {
+                    fq6_mask_lo |= 1u64 << bit;
+                } else {
+                    fq6_mask_hi |= 1u64 << (bit - 64);
+                }
+            }
+        }
+        let has_native_fq6 = (fq6_mask_lo | fq6_mask_hi) != 0;
+        ensure!(
+            !has_native_fq6 || self.model == LingModel::Flash33,
+            "native fq6 vision GEMMs are only supported on Ling-3.3"
+        );
+        let mut merger_extra = [NO_VISION_OFFSET; 8];
+        if has_native_fq6 {
+            merger_extra[0] = fq6_mask_lo;
+            merger_extra[1] = fq6_mask_hi;
+        }
         let mut spec = VisionSpec {
             abi_version: 2,
             reserved: LING_STILL,
-            // Ling-3.3 sums the four BF16 position products in FP32.
-            geometry_reserved: u32::from(self.model == LingModel::Flash33),
+            // Ling-3.3 sums the four BF16 position products in FP32 (bit 0) and optionally
+            // executes native #1405 packed fq6 vision GEMMs (bit 1).
+            geometry_reserved: u32::from(self.model == LingModel::Flash33)
+                | if has_native_fq6 { LING33_FITQ2_FQ6 } else { 0 },
             max_tokens: u32::try_from(self.max_output_rows)?,
             output_width: self.projector.output_width,
             weight_bytes: u64::try_from(self.weights.bytes())?,
@@ -161,7 +218,7 @@ impl LingVisionPlan {
             merger_fc1_bias: self.projector.fc1_bias,
             merger_fc2: self.projector.fc2,
             merger_fc2_bias: self.projector.fc2_bias,
-            merger_extra: [NO_VISION_OFFSET; 8],
+            merger_extra,
             q_norm: vec![NO_VISION_OFFSET; 27],
             k_norm: vec![NO_VISION_OFFSET; 27],
             ..Default::default()
@@ -197,6 +254,20 @@ impl LingVisionPlan {
         headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
         max_output_rows: usize,
     ) -> Result<Self> {
+        Self::from_headers_with_native_fq6(config, headers, max_output_rows, &std::collections::BTreeSet::new())
+    }
+
+    /// Like [`Self::from_headers`], keeping the named vision GEMMs in native `#1405` packed `fq6`
+    /// storage (`fq6_vision_region_bytes`) and reserving the shared `fitq2_scratch` region before `blas`.
+    pub fn from_headers_with_native_fq6<'a>(
+        config: &Value,
+        headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+        max_output_rows: usize,
+        native_fq6: &std::collections::BTreeSet<String>,
+    ) -> Result<Self> {
+        use cuteafd_loader_io::formats::fitq2::{
+            fq6_vision_region_bytes, ling33_vision_fq6_scratch_bytes,
+        };
         let cfg = LingMediaConfig::from_hf(config)?;
         let v = &cfg.vision;
         let raw = &config["vision_config"];
@@ -220,7 +291,27 @@ impl LingVisionPlan {
                     .is_some_and(Vec::is_empty),
             "unsupported Ling vision geometry, activation or merger"
         );
-        let scratch = tower_scratch(max_output_rows)?;
+        for name in native_fq6 {
+            ensure!(
+                ling33_gemm_bit_index(name).is_some(),
+                "{name}: not an eligible Ling-3.3 native fq6 vision GEMM"
+            );
+        }
+        let fitq2_scratch = if native_fq6.is_empty() {
+            0
+        } else {
+            ensure!(
+                cfg.model == LingModel::Flash33,
+                "native fq6 vision GEMMs require Ling-3.3"
+            );
+            ling33_vision_fq6_scratch_bytes(max_output_rows, true)?
+        };
+        let scratch = cuteafd_loader_placement::media::ling::tower_scratch_with_fitq2(
+            max_output_rows,
+            "ling3.vision.scratch",
+            "Ling still",
+            fitq2_scratch,
+        )?;
         let mut by_name = BTreeMap::new();
         for metadata in headers.into_iter().filter(|m| is_vision_tensor(&m.name)) {
             ensure!(
@@ -236,32 +327,48 @@ impl LingVisionPlan {
             let metadata = by_name
                 .remove(name.as_str())
                 .with_context(|| format!("missing {name}"))?;
-            let bytes = shape
-                .iter()
-                .try_fold(2usize, |n, &dim| n.checked_mul(dim))
-                .context("Ling vision tensor extent overflow")?;
-            let source_bytes = u64::try_from(bytes)?;
-            ensure!(
-                metadata.dtype == DType::Bf16
-                    && metadata.shape == shape
-                    && metadata.byte_length == source_bytes
-                    && metadata.byte_offset.checked_add(source_bytes).is_some(),
-                "{name}: expected BF16 {shape:?} and a valid {bytes}-byte source extent"
-            );
+            let is_fq6 = native_fq6.contains(&name);
+            let (source_bytes, transform, resident) = if is_fq6 {
+                let &[rows, cols] = shape.as_slice() else {
+                    anyhow::bail!("{name}: native fq6 vision tensor is not 2D");
+                };
+                let region_bytes = fq6_vision_region_bytes(cols, rows)?;
+                let expected_len = u64::try_from(region_bytes)?;
+                ensure!(
+                    metadata.shape == shape && metadata.byte_length == expected_len,
+                    "{name}: expected native fq6 {shape:?} with {region_bytes}-byte packed region"
+                );
+                (expected_len, VisionReadTransform::NativeFq6, region_bytes)
+            } else {
+                let bytes = shape
+                    .iter()
+                    .try_fold(2usize, |n, &dim| n.checked_mul(dim))
+                    .context("Ling vision tensor extent overflow")?;
+                let source_bytes = u64::try_from(bytes)?;
+                ensure!(
+                    metadata.dtype == DType::Bf16
+                        && metadata.shape == shape
+                        && metadata.byte_length == source_bytes
+                        && metadata.byte_offset.checked_add(source_bytes).is_some(),
+                    "{name}: expected BF16 {shape:?} and a valid {bytes}-byte source extent"
+                );
+                let transform = if shape.len() == 1 {
+                    VisionReadTransform::VectorF32
+                } else {
+                    VisionReadTransform::DirectBf16
+                };
+                let resident = match transform {
+                    VisionReadTransform::DirectBf16 => bytes,
+                    VisionReadTransform::VectorF32 => bytes
+                        .checked_mul(2)
+                        .context("Ling vision vector extent overflow")?,
+                    VisionReadTransform::NativeFq6 => unreachable!(),
+                };
+                (source_bytes, transform, resident)
+            };
             payload = payload
                 .checked_add(source_bytes)
                 .context("Ling vision payload overflow")?;
-            let transform = if shape.len() == 1 {
-                VisionReadTransform::VectorF32
-            } else {
-                VisionReadTransform::DirectBf16
-            };
-            let resident = match transform {
-                VisionReadTransform::DirectBf16 => bytes,
-                VisionReadTransform::VectorF32 => bytes
-                    .checked_mul(2)
-                    .context("Ling vision vector extent overflow")?,
-            };
             regions.push((name, resident));
             reads.push(VisionRead {
                 metadata: metadata.clone(),

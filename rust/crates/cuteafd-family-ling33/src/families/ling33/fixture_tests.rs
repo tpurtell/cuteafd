@@ -67,7 +67,8 @@ pub(in crate::families::ling33) struct Setup {
 /// Use the same per-card program and scratch resolution as the full catalog.
 fn dense_card(manifest: &Value, planned: &Planned, shape: &StepShape, precision: DensePrecision) -> Result<DenseCard> {
     let plan = DenseCard::resolve_staging(&planned.staging, manifest, shape, precision, Twins::Listed)?;
-    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), fp8: planned.fp8.clone(),
+    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), plain8_rot64: Vec::new(),
+        plain8_rot64_scratch: 0, fp8: planned.fp8.clone(),
         fp8_scratch: if planned.fp8.is_empty() { 0 } else { FP8_SCRATCH }, scratch: plan.scratch, head_scratch: plan.head_scratch,
         stacks: plan.stacks, unstacked_pairs: plan.unstacked_pairs, joined_bytes: plan.joined_bytes,
         decoded_host_bytes: 0, exact_mount_host_bytes: 0 })

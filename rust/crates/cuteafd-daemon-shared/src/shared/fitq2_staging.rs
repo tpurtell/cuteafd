@@ -24,7 +24,10 @@ use cuteafd_loader_io::formats::{
 };
 use cuteafd_loader_placement::{
     formats::{
-        fitq2::{DenseProjectionStaging, ExactTensorStaging, PhysicalPart, RoutedLayerStaging},
+        fitq2::{
+            DenseProjectionStaging, ExactTensorStaging, PhysicalPart, Plain8Rot64Staging,
+            RoutedLayerStaging,
+        },
         fitq2_jobs::{dense_units, exact_units, routed_units},
     },
     serving_capacity::WeightArenaLayout,
@@ -517,6 +520,120 @@ pub fn take_dense_weights<'a>(
         );
     }
     Ok(out)
+}
+
+/// Owned immutable device views for one native `#1405` packed `plain8` (`rot_in=128, rot_out=64`)
+/// dense projection (`kv_a_proj_with_mqa`), backed directly by the preplanned weight arena.
+pub struct Plain8Rot64Weights<'a> {
+    pub payload: Allocation<'a>,
+    pub suh: Allocation<'a>,
+    pub svh: Allocation<'a>,
+    /// Logical `[N, K]` shape.
+    pub shape: [usize; 2],
+}
+
+/// Consume native `#1405` `plain8` (`rot_in=128, rot_out=64`) views after a combined staging pass.
+pub fn take_plain8_rot64_weights<'a>(
+    plans: &[Plain8Rot64Staging],
+    allocations: &mut BTreeMap<String, Allocation<'a>>,
+) -> Result<BTreeMap<String, Plain8Rot64Weights<'a>>> {
+    let mut out = BTreeMap::new();
+    for plan in plans {
+        let payload = allocations
+            .remove(&format!("{}.trellis", plan.stem))
+            .with_context(|| format!("{}: missing staged plain8 rot64 trellis allocation", plan.stem))?;
+        let suh = allocations
+            .remove(&format!("{}.suh", plan.stem))
+            .with_context(|| format!("{}: missing staged plain8 rot64 suh allocation", plan.stem))?;
+        let svh = allocations
+            .remove(&format!("{}.svh", plan.stem))
+            .with_context(|| format!("{}: missing staged plain8 rot64 svh allocation", plan.stem))?;
+        ensure!(
+            payload.buffer.bytes == plan.payload_bytes
+                && suh.buffer.bytes == plan.input_signs_bytes
+                && svh.buffer.bytes == plan.output_signs_bytes,
+            "{}: staged plain8 rot64 allocation sizes differ from plan",
+            plan.stem
+        );
+        out.insert(
+            plan.stem.clone(),
+            Plain8Rot64Weights {
+                payload,
+                suh,
+                svh,
+                shape: plan.shape,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Stream native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense projections into `sink`
+/// in bounded 64-row strips (`64 * K` bytes read + `64 * K` bytes staged) without ever
+/// retaining dense BF16 weights.
+pub fn stage_plain8_rot64(
+    snapshot: &Path,
+    plans: &[Plain8Rot64Staging],
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<StagingStats> {
+    use cuteafd_loader_io::formats::fitq2::{
+        stage_plain8_n64_strip_into, unpack_signs_f16_range_into,
+    };
+    let mut reader = Fitq2SourceReader::new(snapshot);
+    let mut peak_transient_bytes = 0usize;
+    let mut raw_strip = Vec::new();
+    let mut staged_strip = Vec::new();
+    let mut signs_packed = Vec::new();
+    let mut signs_f16 = Vec::new();
+    let mut s_row = Vec::new();
+    for plan in plans {
+        let [n, k] = plan.shape;
+        ensure!(
+            n % 64 == 0 && k % 128 == 0,
+            "{}: invalid plain8 rot64 shape [{n}, {k}]",
+            plan.record_name
+        );
+        let trellis_view = format!("{}.trellis", plan.stem);
+        let strip_bytes = 64usize
+            .checked_mul(k)
+            .context("plain8 rot64 strip bytes overflow")?;
+        raw_strip.resize(strip_bytes, 0);
+        staged_strip.resize(strip_bytes, 0);
+        peak_transient_bytes = peak_transient_bytes.max(strip_bytes * 2);
+        for strip_idx in 0..(n / 64) {
+            let off = strip_idx * strip_bytes;
+            reader.read_exact_at(&plan.u8_part, off as u64, &mut raw_strip)?;
+            stage_plain8_n64_strip_into(&raw_strip, k, &mut staged_strip)?;
+            sink.write_view(&trellis_view, off, &staged_strip)?;
+        }
+        s_row.resize(plan.row_scales_bytes, 0);
+        reader.read_exact_at(&plan.s_row_part, 0, &mut s_row)?;
+        for (row, chunk) in s_row.chunks_exact(4).enumerate() {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            ensure!(
+                v.is_finite(),
+                "{}: non-finite plain8 rot64 s_row[{row}] = {v}",
+                plan.record_name
+            );
+        }
+        peak_transient_bytes = peak_transient_bytes.max(s_row.len());
+        sink.write_view(&trellis_view, plan.tiles_bytes, &s_row)?;
+
+        // Unpack input signs `suh[K]` and output signs `svh[N]` to native F16 vectors.
+        for (part, total, out_bytes, suffix) in [
+            (&plan.in_signs_part, k, plan.input_signs_bytes, "suh"),
+            (&plan.out_signs_part, n, plan.output_signs_bytes, "svh"),
+        ] {
+            let packed_len = usize::try_from(part.byte_length)?;
+            signs_packed.resize(packed_len, 0);
+            reader.read_exact_at(part, 0, &mut signs_packed)?;
+            signs_f16.resize(out_bytes, 0);
+            unpack_signs_f16_range_into(&signs_packed, total, 0..total, &mut signs_f16)?;
+            peak_transient_bytes = peak_transient_bytes.max(out_bytes);
+            sink.write_view(&format!("{}.{suffix}", plan.stem), 0, &signs_f16)?;
+        }
+    }
+    Ok(StagingStats { peak_transient_bytes })
 }
 
 /// Diagnostic summary returned after a staging pass (zero resident data retained).
@@ -1581,6 +1698,138 @@ mod tests {
         assert_eq!(&readback[..64], &[0x11u8; 64]);
         assert_eq!(&readback[64..128], &[0x22u8; 64]);
         assert_eq!(&readback[128..256], &[0x33u8; 128]);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_plain8_rot64_round_trips_packed_tiles_scales_and_signs_in_host_arena() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::{
+            plain8_rot64_payload_bytes, plain8_rot64_tiles_bytes, unstage_plain8_n64_tiles_into,
+            unpack_signs_f16_into,
+        };
+        use cuteafd_loader_io::formats::fitq2::fixture::{
+            linear_record, signs_record, write_package,
+        };
+        use cuteafd_loader_placement::formats::fitq2::plan_plain8_rot64_staging;
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+
+        let dir = tempfile::tempdir()?;
+        let (n, k) = (192usize, 256usize); // 3 N64 strips, K%128==0, N%64==0
+        let tensor_name = "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
+        let sign_in = "L0.in.core.k256";
+        let (sign_rec, sign_parts) = signs_record(k, 128, 17);
+        let (mut lin_rec, lin_parts) = linear_record("plain8", [n, k], [128, 64], sign_in, 99);
+        lin_rec["role"] = serde_json::json!("core");
+        let raw_u8 = lin_parts.iter().find(|p| p.0 == "u8").unwrap().3.clone();
+        let raw_s_row = lin_parts.iter().find(|p| p.0 == "s_row").unwrap().3.clone();
+        let raw_in_bits = sign_parts[0].3.clone();
+        let raw_out_bits = lin_parts.iter().find(|p| p.0 == "out_signs").unwrap().3.clone();
+
+        let cfg = serde_json::json!({
+            "model_type": "glm_loop",
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0.1",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            },
+            "text_config": {"num_hidden_layers": 2},
+        });
+        write_package(
+            dir.path(),
+            cfg,
+            vec![
+                (sign_in, 0, (sign_rec, sign_parts)),
+                (tensor_name, 0, (lin_rec, lin_parts)),
+            ],
+            |m| {
+                m["meta"]["names"] = serde_json::json!({
+                    "embedding": "model.language_model.embed_tokens.weight",
+                    "head": "lm_head.weight",
+                    "layers": "model.language_model.layers",
+                    "experts": "mlp.experts",
+                });
+            },
+        );
+        let view = CheckpointView::select_with_native_non128(dir.path(), CoreView::Original, true)?;
+        let planned = plan_plain8_rot64_staging(&view, |_| true)?;
+        assert_eq!(planned.len(), 1);
+        let item = &planned[0];
+        let layout = WeightArenaLayout::new("test/plain8_rot64", item.arena_regions())?;
+        let mut sink = HostArenaSink::new(layout);
+        stage_plain8_rot64(dir.path(), &planned, &mut sink)?;
+        sink.verify_complete()?;
+
+        let trellis = sink.view_bytes(&format!("{}.trellis", item.stem))?;
+        let suh = sink.view_bytes(&format!("{}.suh", item.stem))?;
+        let svh = sink.view_bytes(&format!("{}.svh", item.stem))?;
+        assert_eq!(trellis.len(), plain8_rot64_payload_bytes(k, n)?);
+        let tiles_len = plain8_rot64_tiles_bytes(k, n)?;
+        assert_eq!(&trellis[tiles_len..], raw_s_row.as_slice());
+
+        // Round-trip all N64-major lane-order tiles back to row-major u8 and compare byte-for-byte.
+        let mut recovered = vec![0u8; n * k];
+        unstage_plain8_n64_tiles_into(&trellis[..tiles_len], k, n, &mut recovered)?;
+        assert_eq!(recovered, raw_u8, "plain8 rot64 tile round-trip mismatch");
+        let mut expected_suh = vec![0u8; k * 2];
+        unpack_signs_f16_into(&raw_in_bits, k, &mut expected_suh)?;
+        let mut expected_svh = vec![0u8; n * 2];
+        unpack_signs_f16_into(&raw_out_bits, n, &mut expected_svh)?;
+        assert_eq!(suh, expected_suh.as_slice());
+        assert_eq!(svh, expected_svh.as_slice());
+
+        // Non-finite s_row (NaN, +Inf, -Inf) must fail closed on mount staging.
+        for (label, bad_scale) in [
+            ("NaN", f32::NAN),
+            ("+Inf", f32::INFINITY),
+            ("-Inf", f32::NEG_INFINITY),
+        ] {
+            let bad_dir = tempfile::tempdir()?;
+            let (s_rec, s_parts) = signs_record(k, 128, 17);
+            let (mut l_rec, mut l_parts) = linear_record("plain8", [n, k], [128, 64], sign_in, 99);
+            l_rec["role"] = serde_json::json!("core");
+            let s_row_part = l_parts.iter_mut().find(|p| p.0 == "s_row").unwrap();
+            s_row_part.3[12..16].copy_from_slice(&bad_scale.to_le_bytes());
+            let bad_cfg = serde_json::json!({
+                "model_type": "glm_loop",
+                "quantization_config": {
+                    "quant_method": "fitq",
+                    "version": "2.0.1",
+                    "tile_order": "input_major",
+                    "manifest": "fitq_manifest.json",
+                },
+                "text_config": {"num_hidden_layers": 2},
+            });
+            write_package(
+                bad_dir.path(),
+                bad_cfg,
+                vec![
+                    (sign_in, 0, (s_rec, s_parts)),
+                    (tensor_name, 0, (l_rec, l_parts)),
+                ],
+                |m| {
+                    m["meta"]["names"] = serde_json::json!({
+                        "embedding": "model.language_model.embed_tokens.weight",
+                        "head": "lm_head.weight",
+                        "layers": "model.language_model.layers",
+                        "experts": "mlp.experts",
+                    });
+                },
+            );
+            let bad_view =
+                CheckpointView::select_with_native_non128(bad_dir.path(), CoreView::Original, true)?;
+            let bad_planned = plan_plain8_rot64_staging(&bad_view, |_| true)?;
+            let bad_layout =
+                WeightArenaLayout::new("test/plain8_rot64_bad", bad_planned[0].arena_regions())?;
+            let mut bad_sink = HostArenaSink::new(bad_layout);
+            let err = stage_plain8_rot64(bad_dir.path(), &bad_planned, &mut bad_sink)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("non-finite"),
+                "stage_plain8_rot64 must reject {label} s_row, got: {err}"
+            );
+        }
         Ok(())
     }
 }
