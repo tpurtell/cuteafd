@@ -176,15 +176,16 @@ machine was busy with other work. All requests together, in tokens per second:
 | Requests at once | Without drafter | With drafter |
 | --- | --- | --- |
 | 1: maths / code / chat | 58.7 / 61.1 / 59.5 | 219.8 / 251.5 / 110.3 |
-| 16 | 541.8 | 569.6 (+5%) |
+| 16 | 541.8 | 569.6 |
 | 40 | 764.0 | 675.8 (-12%) |
 
-**On this layout a server that is always full with about 40 requests is faster with `SPECULATOR=off`.** The 40 answers
-were the same with and without the drafter. These answers are shorter than those of the table above and to other questions, so the two
+At 16 requests the two starts wrote almost the same number of tokens (4,539 without and 4,535 with the drafter), but not the same
+answers, so the difference is only a hint. The 40 requests were one batch of short answers, the same with and without the drafter,
+and faster without it. A queue that stays full was not measured; `SPECULATOR=off` is worth a try there. These answers are shorter than those of the table above and to other questions, so the two
 tables don't compare the packages.
 
-**Not measured:** the 2-bit package with Sparks, one RTX with 4 Sparks, the 4-bit package with more than 16 requests at once, and more
-than 40 with any package.
+**Not measured:** the 2-bit package with Sparks, one RTX with 4 Sparks, the 4-bit package with more than 16 requests at once, more than 40
+with any package, and a queue that stays full.
 
 What it costs with every option at its default, planned at commit `7e2089c301` with the published packages and `VISION=auto`, not measured:
 
