@@ -92,6 +92,12 @@ impl Exl3Exports {
         else { self.schedule.directory(root, capacity) }
     }
 
+    /// Uniform and compact layers share a package root but load different exports.
+    pub(crate) fn directory_for(self, root: &Path, capacity: u32, ragged: bool) -> PathBuf {
+        if ragged { root.join(self.programs().export_for(capacity, true)) }
+        else { self.directory(root, capacity) }
+    }
+
     pub fn validate(self, row_policy: Exl3RowPolicy) -> Result<()> {
         ensure!(!self.int8_decode || self.schedule == Exl3Schedule::Default,
             "Spark INT8 decode cannot use the 16-bit GB10 decode schedule");
@@ -99,7 +105,11 @@ impl Exl3Exports {
     }
 
     /// The package's variant label of a capacity's export.
-    fn label(self, capacity: u32) -> Option<&'static str> {
+    fn label(self, capacity: u32, ragged: bool) -> Option<&'static str> {
+        if ragged {
+            return Some(if self.programs().a8_decode(capacity) { "a8-decode-ragged" }
+                else if self.prefill.a8(capacity) { "a8-ragged" } else { "ragged" });
+        }
         if self.programs().a8_decode(capacity) { Some("a8-decode") }
         else if self.prefill.a8(capacity) { Some("a8") }
         else { self.schedule.scheduled(capacity).then_some(self.schedule.name()) }
@@ -119,12 +129,16 @@ impl Exl3Exports {
     /// carry the selected activations. Standalone explicit directories retain
     /// the scheduled/default label check.
     pub fn check_export(self, root: &Path, capacity: u32) -> Result<()> {
+        self.check_export_for(root, capacity, false)
+    }
+
+    pub(crate) fn check_export_for(self, root: &Path, capacity: u32, ragged: bool) -> Result<()> {
         #[derive(Deserialize)]
         struct Record {
             #[serde(default)]
             decode_schedule: Option<String>,
         }
-        let directory = self.directory(root, capacity);
+        let directory = self.directory_for(root, capacity, ragged);
         if self.prefill.a8(capacity) && !directory.join("v41_exl3.json").try_exists()? {
             // Name the tiers the package does ship at this capacity, if its A16 export says.
             let shipped = std::fs::read(Exl3Prefill::A16.directory(root, capacity).join("v41_exl3.json")).ok()
@@ -140,8 +154,8 @@ impl Exl3Exports {
             else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
         let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if self.int8_decode || !manifest["exl3_slots"].is_null() {
-            self.programs().check_export(capacity, &manifest)
+        if ragged || self.int8_decode || !manifest["exl3_slots"].is_null() {
+            self.programs().check_export_for(capacity, &manifest, ragged)
         } else {
             self.prefill.check_export(capacity, &manifest)
         }.with_context(|| directory.display().to_string())?;
@@ -152,6 +166,7 @@ impl Exl3Exports {
             #[derive(Deserialize)]
             struct Variant {
                 directory: String,
+                ragged: Option<bool>,
                 schedule: Option<String>,
                 decode_schedule: Option<String>,
             }
@@ -170,7 +185,8 @@ impl Exl3Exports {
             ensure!(variants.next().is_none(), "duplicate EXL3 package variant {relative}");
             // An A8 prefill sibling has no decode schedule (standalone validation and the
             // packager's verifier refuse one), even when package and export agree on it.
-            ensure!(variant.schedule.as_deref() == self.label(capacity)
+            ensure!(variant.schedule.as_deref() == self.label(capacity, ragged)
+                && variant.ragged == ragged.then_some(true)
                 && variant.decode_schedule == meta.decode_schedule
                 && (!scheduled || meta.decode_schedule.is_some())
                 && (!self.prefill.a8(capacity) || meta.decode_schedule.is_none()),

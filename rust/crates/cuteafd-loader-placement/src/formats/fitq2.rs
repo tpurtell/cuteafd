@@ -22,7 +22,7 @@ use cuteafd_loader_io::{
         fitq2::{
             check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes,
             slots::code_kind, tile_word_transform, Kind, Manifest, RaggedExpertShard,
-            RaggedLayerSummary, Record, TileWordTransform, RAGGED_FILLED_THRESHOLD_PCT,
+            RaggedLayerSummary, Record, TileWordTransform,
             RAGGED_MAX_BLOCKS, RAGGED_MAX_OFFSET,
         },
     },
@@ -933,6 +933,51 @@ impl RoutedProjectionKind {
     }
 }
 
+/// Naming convention of one ungated NemoChonk routed expert layer (`w1`/`w2` legacy vs stock `fitq`
+/// `gate_up`/`down` or `up`/`down`, with or without `.weight` suffix).
+#[derive(Clone, Copy)]
+pub enum NemoChonkRoutedPair {
+    LegacyW1W2,
+    GateUpDownBare,
+    GateUpDownWeight,
+    UpDownBare,
+    UpDownWeight,
+}
+
+impl NemoChonkRoutedPair {
+    pub fn detect(manifest: &Manifest, layer_prefix: &str) -> Result<Self> {
+        let candidates = [
+            (Self::LegacyW1W2, "w1.weight"),
+            (Self::GateUpDownBare, "gate_up"),
+            (Self::GateUpDownWeight, "gate_up.weight"),
+            (Self::UpDownBare, "up"),
+            (Self::UpDownWeight, "up.weight"),
+        ];
+        for (style, fc1_suffix) in candidates {
+            if manifest
+                .records
+                .contains_key(&format!("{layer_prefix}.experts.0.{fc1_suffix}"))
+            {
+                return Ok(style);
+            }
+        }
+        bail!(
+            "NemoChonk FITQ 2.0 checkpoint lacks routed expert 0 under {layer_prefix}.experts.0.* \
+             (expected w1.weight, gate_up, gate_up.weight, up, or up.weight)"
+        )
+    }
+
+    pub const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LegacyW1W2 => ("w1.weight", "w2.weight"),
+            Self::GateUpDownBare => ("gate_up", "down"),
+            Self::GateUpDownWeight => ("gate_up.weight", "down.weight"),
+            Self::UpDownBare => ("up", "down"),
+            Self::UpDownWeight => ("up.weight", "down.weight"),
+        }
+    }
+}
+
 /// Exact source-to-arena staging descriptor for one routed expert projection on one rank.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RoutedProjectionSource {
@@ -970,6 +1015,29 @@ pub struct RoutedProjectionSource {
 }
 
 impl RoutedProjectionSource {
+    /// Source payload of this rank, excluding any rows/columns synthesized at load.
+    /// Signs use the same split as the tiles, even when the rotation table has a fixed stride.
+    pub fn routed_payload_bytes(&self) -> Result<(usize, usize)> {
+        let (k, n) = (&self.k_tile_range, &self.n_tile_range);
+        let [rows, cols] = self.local_shape;
+        ensure!(
+            self.tile_bytes > 0
+                && k.start <= k.end && n.start <= n.end
+                && k.end <= self.global_shape[1] / 16 && n.end <= self.global_shape[0] / 16
+                && self.in_sign_range == (k.start * 16..k.end * 16)
+                && self.out_sign_range == (n.start * 16..n.end * 16)
+                && self.s_row_range == self.out_sign_range
+                && cols % 16 == 0 && rows % 16 == 0
+                && k.len() <= cols / 16 && n.len() <= rows / 16
+                && (if self.kind.is_down() { n.len() == rows / 16 } else { k.len() == cols / 16 })
+                && (cols / 16).checked_mul(rows / 16).and_then(|v| v.checked_mul(self.tile_bytes)) == Some(self.tiles_bytes)
+                && rows.checked_mul(4) == Some(self.row_scales_bytes)
+                && (self.tiles_bytes == 0 || (!k.is_empty() && !n.is_empty())),
+            "{}: invalid FITQ routed payload extent", self.record_name
+        );
+        Ok((k.len() * n.len() * self.tile_bytes, self.s_row_range.len() * 4))
+    }
+
     /// True iff this projection reads fewer real source rows/columns than its resident
     /// `local_shape` and appends MUST 2 trailing zero-fill blocks (`ZeroFilledFull`).
     pub fn has_trailing_zero_fill(&self) -> bool {
@@ -1667,16 +1735,11 @@ fn plan_routed_layer_staging_inner(
     }
     if use_ragged {
         ensure!(
-            !spark,
-            "{layer_prefix}: ragged FITQ 2.0 Spark offload (<{RAGGED_FILLED_THRESHOLD_PCT}% kept width) \
-             is not yet enabled (pending #1615); serve on RTX or keep Spark offload for non-ragged packages"
-        );
-        ensure!(
             !is_partial,
             "{layer_prefix}: partial-residency EXPERT_SWAP_BOUNDARY does not support ragged FITQ 2.0 layers"
         );
         ensure!(
-            tile_order == ExpertTileOrder::InputMajor,
+            spark || tile_order == ExpertTileOrder::InputMajor,
             "{layer_prefix}: ragged FITQ 2.0 RTX staging requires InputMajor tile order (got {tile_order:?})"
         );
     }
