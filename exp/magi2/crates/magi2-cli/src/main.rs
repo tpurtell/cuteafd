@@ -121,6 +121,42 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         mock_cpu_smoke: bool,
     },
+    /// Run the async HTTP server (`/v1/videos`, `/v1/videos/{id}`, `/v1/videos/{id}/content`, `/v1/videos/edits`).
+    Serve {
+        /// Listen address (e.g. `127.0.0.1:8090`).
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        bind: String,
+        /// Optional path to `DAGroup-PKU/RBA-MAGI-2-NVFP4` directory (required for production mode).
+        #[arg(long)]
+        model: Option<String>,
+        /// Companion M2CP IPC endpoint (`unix:///tmp/magi2-companion.sock` or `tcp://spark0:7799`).
+        #[arg(long)]
+        companion_endpoint: Option<String>,
+        /// Directory for generated MP4s and request-scoped uploads.
+        #[arg(long, default_value = "/tmp/magi2-serve-storage")]
+        storage_dir: String,
+        /// Bounded async job queue capacity.
+        #[arg(long, default_value_t = 16)]
+        max_queued_jobs: usize,
+        /// Coordinator RTX count (`1` or `2`).
+        #[arg(long, default_value_t = 2)]
+        rtx: u8,
+        /// Spark worker count (default `6`).
+        #[arg(long, default_value_t = 6)]
+        sparks: u8,
+        /// Local RTX MoE head count (`4` for `4+12`, `0` for `0+16`).
+        #[arg(long, default_value_t = 4)]
+        heads_rtx: u8,
+        /// Optional Spark-distributed attention Q head count (`0`, `16`, `32`, `48`).
+        #[arg(long, default_value_t = 0)]
+        spark_attn_heads: u8,
+        /// Default attention transport/compute precision (`bf16`, `fp8_e4m3`, `nvfp4`).
+        #[arg(long, default_value = "fp8_e4m3")]
+        attention_precision: String,
+        /// Explicit opt-in mock CPU/fabric backend for dev/smoke testing (NEVER enabled silently!).
+        #[arg(long, default_value_t = false)]
+        mock_fabric_backend: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -211,6 +247,51 @@ fn main() -> Result<()> {
             edit_feather_px,
             mock_cpu_smoke,
         })?,
+        Commands::Serve {
+            bind,
+            model,
+            companion_endpoint,
+            storage_dir,
+            max_queued_jobs,
+            rtx,
+            sparks,
+            heads_rtx,
+            spark_attn_heads,
+            attention_precision,
+            mock_fabric_backend,
+        } => {
+            let addr: std::net::SocketAddr = bind.parse()?;
+            let prec = magi2_core::AttentionPrecision::parse_str(&attention_precision)?;
+            let topo = magi2_fabric::ClusterTopology {
+                rtx_count: rtx,
+                spark_count: sparks,
+                heads_rtx,
+                spark_attn_heads,
+                attention_precision: prec,
+                wave_cap: magi2_core::memory_ledger::DEFAULT_WAVE_CAP,
+            };
+            let backend: std::sync::Arc<dyn magi2_serve::ServeBackend> = if mock_fabric_backend {
+                std::sync::Arc::new(magi2_serve::MockFabricServeBackend::new(
+                    topo,
+                    companion_endpoint,
+                ))
+            } else {
+                std::sync::Arc::new(magi2_serve::ProductionMagi2Backend::new(
+                    model.map(std::path::PathBuf::from),
+                    companion_endpoint,
+                    false,
+                    topo,
+                ))
+            };
+            let cfg = magi2_serve::ServeConfig {
+                storage_dir: std::path::PathBuf::from(storage_dir),
+                max_queued_jobs,
+                default_attention_precision: prec,
+            };
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(magi2_serve::serve_tcp(addr, cfg, backend))?;
+            return Ok(());
+        }
     };
     println!("{output}");
     Ok(())

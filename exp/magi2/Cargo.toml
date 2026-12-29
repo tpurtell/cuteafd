@@ -3,6 +3,8 @@ resolver = "2"
 members = [
   "crates/magi2-core",
   "crates/magi2-dit",
+  "crates/magi2-fabric",
+  "crates/magi2-serve",
   "crates/magi2-transport",
   "crates/magi2-afd-worker",
   "crates/magi2-cli",
@@ -15,15 +17,23 @@ repository = "https://github.com/tpurtell/cuteafd"
 
 [workspace.dependencies]
 anyhow = "1"
+axum = { version = "0.7", features = ["macros"] }
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+http = "1"
+http-body-util = "0.1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.dev]
 debug = "line-tables-only"
