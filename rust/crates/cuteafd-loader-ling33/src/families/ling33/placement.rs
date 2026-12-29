@@ -203,10 +203,7 @@ impl Ling33Vision {
             scratch: scratch.bytes() as u64,
             copies: replicas,
         };
-        let mut candidates = encoder::candidates(&request, &hardware);
-        if mode == MediaMode::Auto && request.weights > 0 {
-            candidates.push(encoder::auto_off(&request, &hardware));
-        }
+        let candidates = encoder::candidates_or_off(&request, &hardware);
         anyhow::ensure!(!candidates.is_empty(), "Ling-3.3 vision tower has no candidate device");
         Ok(Some(Self { weights, scratch, candidates, media_cache, decoded_host_bytes }))
     }

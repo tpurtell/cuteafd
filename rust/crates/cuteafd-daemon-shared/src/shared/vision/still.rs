@@ -68,7 +68,7 @@ impl Ready {
     ) -> Result<Self> {
         use super::{EncoderService,TowerSpec,local::LocalEncoder,remote::RemoteEncoder};
         use crate::shared::qwen::Encoder;
-        if let Some(off)=placement.as_ref().filter(|p|!p.vision_on() && p.shortfall>0) {
+        if let Some(off)=placement.as_ref().filter(|p|p.turned_off()) {
             let hint=off.auto_off_hint("VISION");
             tracing::warn!("{} {}",hint.what,hint.how);
         }

@@ -1107,6 +1107,10 @@ fn media_auto_off_disables_component_bytes(input: &testing::BudgetedPlanInput) {
     assert_eq!(off.encoder.as_ref().unwrap().kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Off);
     assert_eq!(off.audio_encoder.as_ref().unwrap().kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Off);
     assert_eq!(off.memory_layout.as_ref().unwrap().pool_tokens, 4096);
+    for option in ["VISION", "AUDIO"] {
+        assert_eq!(off.hints.iter().filter(|hint| hint.what.starts_with(&format!("{option}=auto turned the tower off"))).count(), 1,
+            "{:?}", off.hints);
+    }
     assert!(plan::render(&off).contains("Muse axial/window attention"));
     assert!(off.disabled_media_bytes > 0, "{:?}", off.hints);
     for component in [Component::Vision, Component::Audio] {

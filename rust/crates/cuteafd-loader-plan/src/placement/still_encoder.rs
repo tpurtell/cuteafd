@@ -68,10 +68,7 @@ impl StillEncoder {
         hardware: &EncoderHardware, media_cache: u64) -> Result<Self,Refusal> {
         let request=EncoderRequest {mode,weights:inventory.arena.bytes() as u64,
             scratch:inventory.scratch,copies:replicas};
-        let mut candidates=encoder::candidates(&request,hardware);
-        if mode==MediaMode::Auto && request.weights>0 {
-            candidates.push(encoder::auto_off(&request,hardware));
-        }
+        let candidates=encoder::candidates_or_off(&request,hardware);
         if candidates.is_empty() {return Err(Refusal::InvalidFact("still encoder has no candidate device".into()));}
         Ok(Self {inventory,candidates,media_cache,load_host:0,rtx_mount_decode:true})
     }

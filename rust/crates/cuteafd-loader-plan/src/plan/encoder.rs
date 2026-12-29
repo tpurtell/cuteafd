@@ -44,25 +44,30 @@ impl EncoderPlacement {
         }
     }
 
-    /// Record why `auto` runs without this tower: the solver's closest refused placement and the bytes it lacks.
+    /// Record why `auto` runs without the vision tower. Bytes appear only if the solver knows them exactly.
     pub fn declined(&mut self, solved: &ResolvedPlan) {
-        if let Some((refusal, missing)) = solved.encoder_diagnostics.iter().filter(|(_, missing)| *missing > 0)
-            .min_by_key(|(_, missing)| *missing) {
-            self.reason = format!("no tower placement fits beside the KV pool floor; closest: {refusal}");
+        self.reason = format!("{NO_ROOM} beside the KV pool floor");
+        if let Some((why, missing)) = solved.encoder_diagnostics.first() {
+            self.reason = format!("{}: {why}", self.reason);
             self.shortfall = *missing;
-        } else if !solved.encoder_diagnostics.is_empty() {
-            self.reason = solved.encoder_diagnostics.iter().map(|(refusal, _)| refusal.as_str()).collect::<Vec<_>>().join("; ");
         }
     }
 
-    /// What to tell the user when `<option>=auto` turned a tower off for lack of memory.
+    /// Whether `auto` turned this tower off for lack of memory.
+    pub fn turned_off(&self) -> bool {
+        !self.vision_on() && (self.shortfall > 0 || self.reason.starts_with(NO_ROOM))
+    }
+
+    /// What to tell the user then. The reason names the missing bytes if they are known.
     pub fn auto_off_hint(&self, option: &str) -> Hint {
-        let missing = if self.shortfall > 0 { format!("{} bytes missing; ", self.shortfall) } else { String::new() };
-        Hint { what: format!("{option}=auto turned the tower off: {missing}{}", self.reason),
+        Hint { what: format!("{option}=auto turned the tower off: {}", self.reason),
             how: format!("Free memory; or {option}=spark with a Spark that has room, if the model can place its tower there; \
                 or a smaller KV pool (KV_MIN_TOKENS, POOL_TOKENS) or KV format; or fewer DECODE_ROWS or PREFILL_ROWS.") }
     }
 }
+
+/// How the reason of a tower that `auto` turned off begins.
+pub const NO_ROOM: &str = "no tower placement fits";
 
 /// The candidate the solver chose. If `auto` chose to run without the tower, it carries why.
 pub fn admitted(candidates: &[EncoderPlacement], solved: &ResolvedPlan) -> Option<EncoderPlacement> {
@@ -73,14 +78,17 @@ pub fn admitted(candidates: &[EncoderPlacement], solved: &ResolvedPlan) -> Optio
     Some(chosen)
 }
 
-/// The last candidate of `auto`: no tower. The solver only refuses towers it was offered, so a tower larger than every
-/// card already carries its shortfall here.
-pub fn auto_off(request: &EncoderRequest, hardware: &EncoderHardware) -> EncoderPlacement {
-    let required = request.weights.saturating_add(request.scratch);
-    let room = hardware.gpus.iter().map(|gpu| gpu.free_bytes).max().unwrap_or(0);
-    EncoderPlacement { kind: EncoderKind::Off, weights: 0, scratch: 0, replicas: Vec::new(),
-        reason: format!("no tower placement fits beside the KV pool floor; the tower takes {required} bytes, a card has {room}"),
-        shortfall: required.saturating_sub(room) }
+/// `candidates`, and for `auto` the choice to run without the tower. A card is always among them, even one too small
+/// for the tower: the solver says what is missing only for placements it was offered.
+pub fn candidates_or_off(request: &EncoderRequest, hardware: &EncoderHardware) -> Vec<EncoderPlacement> {
+    let mut all = candidates(request, hardware);
+    if request.mode == MediaMode::Auto && request.weights > 0 {
+        if !all.iter().any(|tower| matches!(tower.kind, EncoderKind::Rtx { .. })) {
+            all.extend(candidates(&EncoderRequest { mode: MediaMode::Rtx(None), ..request.clone() }, hardware));
+        }
+        all.push(encoder_placement(MediaMode::Off, hardware, 0, 0, 1));
+    }
+    all
 }
 
 /// The solver's options for an ordered candidate list; a recipe that places the vision and audio
@@ -336,6 +344,39 @@ mod tests {
         EncoderHardware { v41: false, gpus: (0..gpus).map(|_| EncoderGpuBudget { free_bytes: gib * GIB, kv_target_bytes: 8 * GIB }).collect(),
             sparks: (0..sparks).map(|rank| EncoderSparkBudget { rank, host: format!("spark{rank}"), idle: false, expert_bytes: (10 - rank as u64) * GIB, free_bytes: 20 * GIB }).collect() }
     }
+    /// A tower larger than the card is still offered there, or the solver could not say what is missing.
+    #[test]
+    fn auto_offers_a_card_that_is_too_small() {
+        let kinds = |mode, gib| candidates_or_off(&EncoderRequest { mode, weights: 5 * GIB, scratch: GIB, copies: 1 }, &hw(1, 0, gib))
+            .into_iter().map(|tower| tower.kind).collect::<Vec<_>>();
+        for gib in [2, 10, 96] {
+            assert_eq!(kinds(MediaMode::Auto, gib), [EncoderKind::Rtx { gpu: 0 }, EncoderKind::Off], "{gib} GiB");
+        }
+        assert_eq!(kinds(MediaMode::Off, 96), [EncoderKind::Off]);
+    }
+
+    /// `resolve_encoder` sets the audio mode to off along with the tower. The plan says so all the same, and leaves
+    /// out the bytes: that layout's pool would take some of any added memory first.
+    #[test]
+    fn a_declined_audio_tower_is_named_after_its_mode_became_off() {
+        use crate::plan::{deployment::tests::minimal_report, layout::{resolve_encoder, LayoutOptions, Towers}};
+        use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
+        for (mode, hinted) in [(MediaMode::Auto, true), (MediaMode::Off, false)] {
+            let mut report = minimal_report("mimo_v2", 0);
+            report.audio = mode;
+            let towers = Towers { name: "test", vision: Ok((0, 0)), v41: false, audio: Ok((4 * GIB, GIB)) };
+            let mut card = [DeviceLayout { kind: DeviceKind::Rtx, index: 0, capacity_bytes: 3 * GIB, worker_budget_bytes: 0,
+                kv_tokens: 0, items: vec![] }];
+            resolve_encoder(&mut report, &towers, &mut card, &mut [], &[0], &LayoutOptions::default(), &mut Vec::new());
+            assert_eq!(report.audio, MediaMode::Off);
+            report.hint_declined_towers();
+            let said = report.hints.iter().filter(|hint| hint.what.starts_with("AUDIO=auto turned the tower off")).collect::<Vec<_>>();
+            assert_eq!(said.len(), usize::from(hinted), "{:?}", report.hints);
+            assert!(said.iter().all(|hint| !hint.what.contains("bytes")), "{said:?}");
+            assert_eq!(report.hints.len(), said.len());
+        }
+    }
+
     #[test]
     fn rtx_default_owner_matches_placement_policy() {
         for gpus in [1, 2] {

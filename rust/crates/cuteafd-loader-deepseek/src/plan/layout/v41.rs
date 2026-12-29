@@ -325,12 +325,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     } else {
         (0, 0)
     };
-    let mut encoders = encoder_candidates(report, options, &devices[..ranks], &sparks,
+    let encoders = encoder_candidates(report, options, &devices[..ranks], &sparks,
         vision_weights, vision_scratch);
-    if report.vision == cuteafd_loader_plan::plan::MediaMode::Auto && vision_weights > 0 {
-        encoders.push(cuteafd_loader_plan::plan::encoder::encoder_placement(cuteafd_loader_plan::plan::MediaMode::Off,
-            &encoder_hardware(true, &devices[..ranks], &sparks, options), 0, 0, 1));
-    }
     if encoders.is_empty() { anyhow::bail!("requested bundled encoder has no executable device"); }
     let header_refs = checkpoint.tensors.iter().map(|tensor| &tensor.meta).collect::<Vec<_>>();
     let prefill_shape = PrefillShape { rows, waves: slots as u64 };
@@ -696,7 +692,7 @@ fn encoder_hardware(v41: bool, devices: &[DeviceLayout], sparks: &[DeviceLayout]
 
 fn encoder_candidates(report: &PlanReport, options: &LayoutOptions, devices: &[DeviceLayout],
     sparks: &[DeviceLayout], weights: u64, scratch: u64) -> Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement> {
-    cuteafd_loader_plan::plan::encoder::candidates(&cuteafd_loader_plan::plan::encoder::EncoderRequest { mode: report.vision,
+    cuteafd_loader_plan::plan::encoder::candidates_or_off(&cuteafd_loader_plan::plan::encoder::EncoderRequest { mode: report.vision,
         weights, scratch, copies: options.vision_replicas },
         &encoder_hardware(true, devices, sparks, options))
 }

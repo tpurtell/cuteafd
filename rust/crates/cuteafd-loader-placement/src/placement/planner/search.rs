@@ -892,6 +892,33 @@ impl Search<'_> {
         }
         Ok(false)
     }
+    /// What keeps every assignment of `domains` out at `pages`: the budget that would make room for one with the fewest
+    /// more bytes, and that number, found with this search's own feasibility rule. Without a number if no budget alone would.
+    fn missing(&self, domains: &[Vec<usize>], pages: u64) -> Result<(String, u64), Refusal> {
+        const UNBOUNDED: u64 = 1 << 60;
+        let mut least: Option<(u64, &str)> = None;
+        for (index, budget) in self.budgets.iter().enumerate() {
+            let fits_with = |more: u64| -> Result<bool, Refusal> {
+                let mut budgets = self.budgets.to_vec();
+                let grown = &mut budgets[index];
+                grown.physical_bytes += more;
+                grown.logical_bytes += more;
+                if let Baseline::Sampled { free, .. } = &mut grown.baseline { *free += more; }
+                Search { contract: self.contract, costs: self.costs, budgets: &budgets, exact: self.exact,
+                    gpu_differences: BTreeMap::new(), assignments: 0, last: Refusal::Unsupported }
+                    .feasible(domains.to_vec(), pages)
+            };
+            let (mut short, mut enough) = (0, least.map_or(UNBOUNDED, |(bytes, _)| bytes));
+            if !fits_with(enough)? { continue; }
+            while enough - short > 1 {
+                let middle = short + (enough - short) / 2;
+                if fits_with(middle)? { enough = middle } else { short = middle }
+            }
+            if least.is_none_or(|(bytes, _)| enough < bytes) { least = Some((enough, &budget.id)); }
+        }
+        Ok(least.map_or_else(|| ("more memory on one device alone is not enough".into(), 0),
+            |(bytes, budget)| (format!("{bytes} bytes missing on {budget}"), bytes)))
+    }
     fn maximum(
         &mut self,
         mut domains: Vec<Vec<usize>>,
@@ -1212,6 +1239,7 @@ pub fn solve_prepared(
     // Automatic vision is decided at the minimum viable pool (or the exact
     // pin). Once enabled, choose its placement and maximize the pool normally.
     // Explicit modes have no competing on/off candidates.
+    let mut encoder_diagnostics = Vec::new();
     if let Some((variable, Variable::Encoder(candidates))) = contract.variables.iter().enumerate()
         .find(|(_, variable)| matches!(variable, Variable::Encoder(_)))
     {
@@ -1225,6 +1253,7 @@ pub fn solve_prepared(
             if search.feasible(preferred.clone(), floor)? {
                 domains = preferred;
             } else {
+                encoder_diagnostics.push(search.missing(&preferred, floor)?);
                 domains[variable].retain(|&option| !candidates[option].vision_on);
             }
         }
@@ -1298,14 +1327,11 @@ pub fn solve_prepared(
             "component cost vectors differ from exact phase evaluator".into(),
         ));
     }
-    // Diagnose alternatives with the selected topology. For rejected vision,
-    // show the shortfall at the admission floor, not at the larger text pool.
-    let mut encoder_diagnostics = Vec::new();
+    // Diagnose the other alternatives with the selected topology. Rejected vision was
+    // decided over every topology at the admission floor, and diagnosed there.
     for (variable, domain) in contract.variables.iter().enumerate() {
-        let Variable::Encoder(candidates) = domain else { continue; };
+        if !matches!(domain, Variable::Encoder(_)) || !encoder_diagnostics.is_empty() { continue; }
         for option in 0..selected[variable] {
-            let diagnostic_pages = if candidates[option].vision_on && !candidates[selected[variable]].vision_on
-                && matches!(request.pool, Pin::Auto) { minimum.max(multiple) } else { pages };
             let mut alternative = selected.clone();
             alternative[variable] = option;
             if contract.requires.iter().any(|rule| alternative[rule.when.variable] == rule.when.option
@@ -1313,11 +1339,11 @@ pub fn solve_prepared(
                 encoder_diagnostics.push((format!("encoder candidate {option}: no active Spark worker at the admitted onboarding"), 0));
                 continue;
             }
-            let alternate_facts = contract.facts(&alternative, diagnostic_pages)?;
+            let alternate_facts = contract.facts(&alternative, pages)?;
             let mut refusal = evaluate(&alternate_facts, &budgets).err();
             if refusal.is_none() {
                 if let Some(limit) = request.resident_weight_limit {
-                    refusal = costs.weights(&alternative, diagnostic_pages)?.iter().enumerate().find_map(|(gpu, required)|
+                    refusal = costs.weights(&alternative, pages)?.iter().enumerate().find_map(|(gpu, required)|
                         (required.0 > limit.0).then_some(Refusal::ResidentWeightLimit {
                             gpu: gpu as u8, required: required.0, limit: limit.0 }));
                 }

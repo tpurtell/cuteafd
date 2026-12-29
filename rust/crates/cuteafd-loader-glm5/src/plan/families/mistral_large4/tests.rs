@@ -606,8 +606,7 @@ fn auto_vision_can_disable_inside_joint_ml4_capacity_solve() {
     let encoder = report.encoder.as_ref().unwrap();
     assert_eq!(encoder.kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Off);
     assert!(encoder.shortfall > 0);
-    assert!(encoder.reason.contains("during"), "{}", encoder.reason);
-    assert!(encoder.reason.contains("short by"), "{}", encoder.reason);
+    assert!(encoder.reason.contains(&format!("{} bytes missing on rtx", encoder.shortfall)), "{}", encoder.reason);
     assert!(report.memory_layout.as_ref().unwrap().notes.iter().any(|note| note.contains(&encoder.reason)));
     assert!(report.host_ledger.is_none());
     // An explicit placement never uses the Auto-only Off candidate.

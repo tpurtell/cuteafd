@@ -470,14 +470,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 EncoderSparkBudget { rank, host: format!("spark{rank}"),
                     idle: false, expert_bytes: 0, free_bytes }
             }).collect() };
-        let request = EncoderRequest { mode: report.vision, weights, scratch, copies: options.vision_replicas };
-        process.encoders = encoder::candidates(&request, &hardware);
+        process.encoders = encoder::candidates_or_off(&EncoderRequest { mode: report.vision, weights, scratch,
+            copies: options.vision_replicas }, &hardware);
         process.physical_sparks = process.encoders.iter().flat_map(|encoder| encoder.spark_ranks())
             .max().map_or(spark_ranks, |rank| spark_ranks.max(rank + 1));
         process.spark_rank_caps = options.spark_capacities(process.physical_sparks);
-        if report.vision == cuteafd_loader_plan::plan::MediaMode::Auto && weights > 0 {
-            process.encoders.push(encoder::auto_off(&request, &hardware));
-        }
         anyhow::ensure!(!process.encoders.is_empty(), "requested Flash encoder has no executable owner");
         process.media_cache_bytes = options.media_cache_bytes.unwrap_or((8 << 30).min(host.0 / 20));
         process.serving(&inputs, quota, geometry.chunk_bytes().min(quota), embedding, 0)?;

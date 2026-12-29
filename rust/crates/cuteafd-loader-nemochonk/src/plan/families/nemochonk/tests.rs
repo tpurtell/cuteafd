@@ -11889,6 +11889,8 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
         assert!(hint.how.contains(way_out), "{hint:?}");
     }
     assert!(on_cards(MediaMode::Off, card).hints.is_empty());
+    let nearly = on_cards(MediaMode::Auto, card + tower_off.shortfall - (64 << 20));
+    assert!(!nearly.encoder.as_ref().unwrap().vision_on(), "the named bytes are not too many");
     let roomy = on_cards(MediaMode::Auto, card + tower_off.shortfall + (64 << 20));
     assert!(roomy.encoder.as_ref().unwrap().vision_on() && roomy.hints.is_empty(), "{:?}", roomy.hints);
 

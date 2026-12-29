@@ -885,17 +885,14 @@ impl MuseRecipe<'_> {
                 rank_items.extend(items.iter().cloned());
             }
         }
-        let disabled = |placement: &mut EncoderPlacement, mode: MediaMode| {
-            use cuteafd_loader_plan::plan::encoder::EncoderKind;
-            if mode != MediaMode::Auto || placement.kind != EncoderKind::Off || placement.weights > 0 {
-                return;
-            }
-            placement.declined(solved);
-        };
-        let mut vision = vision;
-        let mut audio = audio;
-        disabled(&mut vision, self.modes.0);
-        disabled(&mut audio, self.modes.1);
+        // Only the vision tower's missing bytes are known: audio gives way to a larger pool and more layers on the cards.
+        let (mut vision, mut audio) = (vision, audio);
+        if self.modes.0 == MediaMode::Auto && !vision.vision_on() && self.encoders.iter().any(|(tower, _)| tower.vision_on()) {
+            vision.declined(solved);
+        }
+        if self.modes.1 == MediaMode::Auto && !audio.vision_on() && self.encoders.iter().any(|(_, tower)| tower.vision_on()) {
+            audio.reason = format!("{} in the chosen layout", cuteafd_loader_plan::plan::encoder::NO_ROOM);
+        }
         Ok(MediaAdmission { vision, audio, spark_items })
     }
 }

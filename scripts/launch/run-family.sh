@@ -5593,7 +5593,9 @@ if kind=="spark":
     print("spark:"+str(k["rank"]),h,",".join(map(str,ranks)))
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-")
 elif kind=="off" and sys.argv[1]=="auto":
-    if e and e.get("shortfall",0): print("audio auto disabled: "+e["reason"],file=sys.stderr)
+    if e and e.get("reason"):
+        ways=[h["how"] for h in p.get("hints") or [] if isinstance(h,dict) and h["what"].startswith("AUDIO=auto turned")]
+        print("audio auto disabled: "+". ".join([e["reason"]]+ways[:1]),file=sys.stderr)
     print("off",h,"-")
 else: raise ValueError("enabled audio has no launchable admitted owner")
 ' "$audio" "$(printf '%s\n' "${spark_audio_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" <<<"$plan_json")"

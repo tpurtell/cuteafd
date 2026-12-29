@@ -9773,6 +9773,9 @@ mod tests {
         let dropped = plan(&whole, MediaMode::Auto, &[tight], Some(1 << 20))?;
         assert!(dropped.fits && kind(&dropped) == Some(EncoderKind::Off), "{}", hints(&dropped));
         assert!(dropped.encoder.as_ref().unwrap().reason.contains("does not fit beside this launch"), "{:?}", dropped.encoder);
+        // This solve counts pool units, not missing bytes: the hint gives the reason alone.
+        let hint = dropped.hints.iter().find(|hint| hint.what.starts_with("VISION=auto turned the tower off")).context("no hint")?;
+        assert!(hint.what.contains("does not fit beside this launch") && !hint.what.contains("bytes missing"), "{hint:?}");
         assert!(tower_bytes(&dropped, 0).is_empty());
         let refused = plan(&whole, rtx(0), &[tight], Some(1 << 20))?;
         assert!(!refused.fits && hints(&refused).contains("VISION=rtx:0: the vision tower (1332301128 bytes) does not fit"),
