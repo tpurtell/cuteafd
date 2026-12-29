@@ -3065,10 +3065,10 @@ impl<'a> Hy4Engine<'a> {
     /// finished fences, commits ready swaps, and schedules new `#1518` pulls. Fails closed if the
     /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.
     pub fn tick_online_expert_cache(&mut self) -> Result<()> {
+        self.require_live()?;
         if self.partial_cache.is_none() {
             return Ok(());
         }
-        self.require_live()?;
         let lead_device = self.ranks[0].device;
         let partial = self.partial_cache.as_mut().expect("partial cache present");
         if let Err(err) = lead_device.run(|| partial.tick()) {
@@ -8503,9 +8503,15 @@ mod tests {
             .split("    /// Orderly terminal retirement")
             .next()
             .unwrap();
+        let live_at = tick
+            .find("self.require_live()?;")
+            .expect("tick_online_expert_cache must check self.require_live()?");
+        let none_at = tick
+            .find("self.partial_cache.is_none()")
+            .expect("tick_online_expert_cache must check self.partial_cache.is_none()");
         assert!(
-            tick.contains("self.require_live()?;") && tick.contains("self.terminate();"),
-            "tick_online_expert_cache must refuse terminal engines and terminate on tick failure"
+            live_at < none_at && tick.contains("self.terminate();"),
+            "tick_online_expert_cache must check require_live() before partial_cache.is_none() and terminate on tick failure"
         );
     }
 
