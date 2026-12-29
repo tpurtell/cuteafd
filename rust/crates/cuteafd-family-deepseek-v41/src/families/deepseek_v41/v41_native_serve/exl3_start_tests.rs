@@ -168,7 +168,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
                 let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?, prefill)?;
                 let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode, Policy::Exact)?, prefill)?;
                 verify(1, slot * slots + lane * usize::from(lanes));
-                let arena = |rows, unit, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, step, policy.into());
+                let arena = |rows, unit, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, step, policy);
                 verify(2, arena(reserve, unit, Step::Prefill)? + usize::from(lanes) * arena(decode, decode, Step::Decode)?);
             }
         }

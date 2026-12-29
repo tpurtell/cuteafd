@@ -157,31 +157,28 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core(),
         (ranks == 2).then(|| std::array::from_fn(|layer| usize::from(layer >= 20))),
         gpu_embedding, mode, false, false)?;
-    let mut decode = v41::owners::FitqDecode::default();
-    if exl3 || fitq2_core {
+    let read_package = || -> Result<serde_json::Value> {
         let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
-        let package: serde_json::Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}", manifest.display()))?;
-        if fitq2_core {
-            decode = v41::owners::FitqDecode::resolve(catalog, options.fitq_decode, &package, &target_layout, decode_rows as usize)?
-                .with_prefill(v41::dense_precision(launch), &package, &target_layout, catalog, rows as usize)?;
-            programs.require_fitq2_target(&package, &target_layout, catalog.exl3_core(), rows as usize, decode_rows as usize)?;
-        } else {
-            programs.require_trellis_programs(&package)?;
-        }
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", manifest.display()))
+    };
+    let decode = if fitq2_core {
+        let package = read_package()?;
+        let decode = v41::owners::FitqDecode::resolve(catalog, options.fitq_decode, &package, &target_layout, decode_rows as usize)?
+            .with_prefill(v41::dense_precision(launch), &package, &target_layout, catalog, rows as usize)?;
+        programs.require_fitq2_target(&package, &target_layout, catalog.exl3_core(), rows as usize, decode_rows as usize)?;
         if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty())
             && report.vision != cuteafd_loader_plan::plan::MediaMode::Off
         {
             v41::owners::require_fitq2_vision_programs(&package, 9216)?;
         }
-    }
-    if !fitq2_core {
+        decode
+    } else {
         let modes = v41::launch_decode(catalog, options.fitq_decode, options.decode_rows, spark_ranks)?;
         if modes.int8() {
             report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode: modes, why_exact: None });
         }
-        decode = v41::owners::FitqDecode::routed_only(modes);
-    }
+        v41::owners::FitqDecode::routed_only(modes)
+    };
     let programs = programs.with_fitq_decode(decode.clone());
     let target = programs.target(decode_rows, lanes, span, rows, ranks, slots,
         shape.concurrency, mode, window_batch)?;
@@ -288,6 +285,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
     let mut reserves = Vec::new();
+    // Report missing routed and draft packages before dense trellises on legacy EXL3.
+    if exl3 && !fitq2_core {
+        programs.require_trellis_programs(&read_package()?)?;
+    }
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
         let arch = ArchContext::coordinator(total, None);
