@@ -2990,6 +2990,34 @@ class PackageProfileTests(unittest.TestCase):
             (out / 'manifest.json').write_text(json.dumps(manifest))
             package.verify(out)
 
+    def test_mul1_rtx_prefill_preserves_native_routing_and_decoder_tiers(self):
+        for geometry, bits in [('glmf', (3, 4)), ('qwen4moe', (4, 5))]:
+            with tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), 'coordinator', bits, geometry=geometry, profiles=('rtx-tp2',),
+                    capacities=(128, 256), codebook='mul1')
+                for index, variant in enumerate(manifest['variants']):
+                    name = variant['directory'] + '/v41_exl3.json'
+                    path = out / name
+                    original = path.read_bytes()
+                    changes = []
+                    if geometry == 'qwen4moe':
+                        changes.append(dict(bits=[2, 3]))
+                    if variant['capacity'] > 128:
+                        changes += [dict(input_format='e4m3_k32'), dict(experts=512), dict(swiglu_limit=7.0),
+                                    dict(requires_route_preparation=False), dict(activation='situ')]
+                    for change in changes:
+                        # Change both records and refresh the digest to exercise semantic verification.
+                        signed = json.loads(json.dumps(manifest))
+                        signed['variants'][index].update(change)
+                        path.write_text(json.dumps({**json.loads(original), **change}))
+                        signed['files'][name] = dict(bytes=path.stat().st_size, sha256=package.digest(path))
+                        (out / 'manifest.json').write_text(json.dumps(signed))
+                        with self.subTest(geometry=geometry, name=name, change=change), self.assertRaisesRegex(
+                                ValueError, 'MUL1'):
+                            package.verify(out)
+                    path.write_bytes(original)
+
     def test_mul1_rtx_ships_fc2_int8_prefill_only(self):
         for geometry, bits in [('glmf', (3, 4)), ('qwen4moe', (2, 3)), ('qwen4moe', (4, 5))]:
             with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:

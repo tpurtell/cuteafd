@@ -95,6 +95,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     required = set()
     required_segments = set()
     mul1_twins = {}
+    mul1_rtx_bits = None
     mul1_decode = manifest.get('mul1_a8_decode', False)
     if 'mul1_a8_decode' in manifest and (mul1_decode is not True or package_codebook != 'mul1'
             or manifest.get('geometry') != 'v41' or 'mul1_a8_qualification' in manifest):
@@ -384,22 +385,33 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if variant.get('activations', 'a16') != meta.get('activations', 'a16'):
             raise ValueError(f'EXL3 variant activations mismatch: {directory}')
         # The MUL1 `a8` sibling (#898) of a WS capacity has its own contract: the form, and no FITQ record.
-        if qualify:
-            geometry = manifest['geometry']
-            if (layout not in ('rtx-tp1', 'rtx-tp2') or compact or segments
-                    or layout not in manifest['requested_layouts']
-                    or meta['capacity'] not in manifest['requested_capacities']
-                    or meta['bits'] != manifest['mul1_a8_qualification']
-                    or (meta['experts'], meta['top_k']) != GEOMETRIES[geometry][2:]
+        geometry = manifest['geometry']
+        native_a8 = mul1_a8_export(
+            geometry, package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
+            meta['intermediate'], meta['capacity'], role=manifest['role'])
+        if (geometry in MUL1_RTX_A8_WIDTHS and manifest['role'] == 'coordinator'
+                and package_codebook == 'mul1' and slot_class is None):
+            # Decode and both prefill arms consume the same resident packed experts.
+            if mul1_rtx_bits is None:
+                mul1_rtx_bits = meta['bits']
+            elif meta['bits'] != mul1_rtx_bits:
+                raise ValueError(f'EXL3 inconsistent MUL1 decoder tiers: {directory}')
+        if qualify and (layout not in ('rtx-tp1', 'rtx-tp2') or compact or segments
+                        or layout not in manifest['requested_layouts']
+                        or meta['capacity'] not in manifest['requested_capacities']
+                        or meta['bits'] != manifest['mul1_a8_qualification']):
+            raise ValueError(f'EXL3 invalid MUL1 A8 qualification profile: {directory}')
+        if qualify or (native_a8 and geometry in MUL1_RTX_A8_WIDTHS):
+            if ((meta['experts'], meta['top_k']) != GEOMETRIES[geometry][2:]
                     or meta.get('activation', 'silu') != activation(geometry)
                     or meta.get('swiglu_limit') != swiglu_limit(geometry)
                     or meta.get('input_format', 'bf16') != 'bf16' or meta['output_dtype'] != 'fp32'
                     or meta.get('activations', 'a16') not in ('a16', 'a8')
                     or (meta['capacity'] > 128 and (
                         meta.get('direct') is not False or meta.get('requires_route_preparation') is not True
-                        or meta.get('warp_specialized') is not True or meta.get('decode_schedule') is not None
-                        or not meta.get('objects')))):
-                raise ValueError(f'EXL3 invalid MUL1 A8 qualification profile: {directory}')
+                        or (qualify and meta.get('warp_specialized') is not True)
+                        or meta.get('decode_schedule') is not None or not meta.get('objects')))):
+                raise ValueError(f'EXL3 invalid MUL1 RTX routing profile: {directory}')
             if meta['capacity'] > 128:
                 check_mul1_fc2(meta, directory)
         a8_decode = 'a8_decode' in meta
@@ -407,11 +419,6 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 invalid {package_codebook.upper()} INT8 decode contract: {directory}')
         if a8_decode:
             a8_decode_capacities.setdefault(directory.split('/', 1)[0], set()).add(meta['capacity'])
-        native_a8 = mul1_a8_export(
-            manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
-            meta['intermediate'], meta['capacity'], role=manifest['role'])
-        if native_a8 and manifest['geometry'] in MUL1_RTX_A8_WIDTHS and not qualify:
-            check_mul1_fc2(meta, directory)
         mul1_a8 = a8 and not a8_decode and meta.get('codebook') == 'mul1'
         if (meta.get('a8_form') is not None) != mul1_a8 or (mul1_a8 and (
                 meta['a8_form'] != MUL1_A8_FORM or 'fitq_ws_a8' in meta
