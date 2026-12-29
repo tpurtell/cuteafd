@@ -1148,3 +1148,289 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
     }
     Ok(())
 }
+
+/// `#1571` live bug regression on Ling-3.3 (`pinned_layers > 0`, `workspace_rows = most_rows()`
+/// binding `m256-a8` `fitq_ws_a8` across both `Unclamped` and `Clamp10` packages):
+/// 1. Mixed `[Backbone(4) whole, Backbone(14) partial 0..60, Backbone(64) partial 0..60]` succeeds
+///    through BOTH `experts::mount_card_partial` AND `experts::adopt_card_partial` (SparkNest push)
+///    when resident experts `0..60` share one `sign_in` and uncached slots `60..511` are zeroed.
+/// 2. Decode launches (`rows = 1, 64`) succeed on all three layers; `A8Prefill` (`rows = 256`)
+///    succeeds on pinned whole `Backbone(4)` and fails closed on partial `Backbone(14)` and
+///    `Backbone(64)`.
+/// 3. Negative fail-closed check: when two *resident* experts on partial `Backbone(14)` have
+///    differing SUH rows, `adopt_card_partial` fails closed with the `one-SUH` error.
+#[test]
+fn ling33_pinned_plus_partial_a8_prefill_bind_succeeds_for_uniform_and_fails_closed_for_ragged_residents()
+-> Result<()> {
+    use crate::shared::{
+        experts::rtx::exl3::fitq2::RtxRoutedPreflight,
+        memory::{
+            device::Stream,
+            push_fitq2::RoutedPush,
+            weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena},
+        },
+    };
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_ffi::expert_usage::UsagePhase;
+    use cuteafd_loader_ling33::families::ling33::{
+        catalog::Catalog,
+        routed::{GEOMETRY, RoutedBank, RoutedRequest},
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::{plan_routed_layer_staging, rank_arena_layout},
+        plan::{fitq_decode, fitq_prefill},
+        push_load::{
+            builder::{Builder, test_helpers::land},
+            namespace,
+        },
+    };
+
+    const WS_ROWS: usize = 256;
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) {
+        ensure!(set == GEOMETRY, "geometry {set:?}");
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    let device = Device { library: &library, id: 0 };
+
+    let pkg_dir = tempfile::tempdir_in(fixture.directory())?;
+    testing::write_stock_package(pkg_dir.path(), testing::dense_code_4bpw, testing::expert_code_2bpw, |_| {});
+    let view = CheckpointView::select(pkg_dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let routed = catalog.routed_programs(&view)?;
+
+    let build = tempfile::tempdir_in(fixture.directory())?;
+    let programs = testing::write_routed_packages(build.path(), routed, &[1], &[2], true);
+    let bank = RoutedBank::open(
+        &view,
+        &catalog,
+        &RoutedRequest {
+            programs: &programs,
+            cards: 1,
+            sparks: 0,
+            rows: WS_ROWS,
+            decode_rows: 64,
+            prefill: fitq_prefill::Request::Auto,
+            decode: fitq_decode::Request::AUTO,
+        },
+    )?;
+    assert_eq!(bank.programs.prefill, fitq_prefill::Policy::Int8);
+    let _modules = install_card_programs(&bank)?;
+
+    // Build unified card staging: Backbone(4) pinned whole, Backbone(14) partial 0..60 (Unclamped),
+    // Backbone(64) partial 0..60 (Clamp10 — all layers in Clamp10 package are partial!).
+    let selected: Vec<usize> = (0..60).collect();
+    let layer4 = plan_routed_layer_staging(
+        &view,
+        "model.layers.4.mlp",
+        1,
+        0,
+        false,
+        true,
+        bank.tile_order,
+    )?;
+    let layer14 = plan_partial_routed_layer_staging(
+        &view,
+        "model.layers.14.mlp",
+        1,
+        0,
+        false,
+        true,
+        bank.tile_order,
+        &selected,
+    )?;
+    let layer64 = plan_partial_routed_layer_staging(
+        &view,
+        "model.layers.64.mlp",
+        1,
+        0,
+        false,
+        true,
+        bank.tile_order,
+        &selected,
+    )?;
+    assert!(!layer4.is_partial_residency());
+    assert!(layer14.is_partial_residency() && layer64.is_partial_residency());
+
+    let layers = vec![(4usize, layer4), (14, layer14), (64, layer64)];
+    let packages = bank.card_packages(&catalog.cfg);
+    let check = RtxRoutedPreflight::check_packages(
+        &view,
+        &packages,
+        [0, 1],
+        0,
+        WS_ROWS,
+        bank.programs,
+        bank.tile_order,
+        &layers,
+        usize::MAX,
+    )?;
+    let card = experts::CardExperts { layers: layers.clone(), check };
+
+    // 1) Direct mount path (`mount_card_partial`) must bind m256-a8 without crashing on row 60.
+    let mut mounted_lane = experts::mount_card_partial(device, &view, &bank, card.clone(), WS_ROWS)?;
+    let stream = Stream::new(device)?;
+    let plane = |bytes: usize| Allocation::new(device, WS_ROWS * bytes, TEST);
+    let (wire, ids, weights) = (
+        plane(ExpertGeometry::LING33_UNCLAMPED.hidden as usize * 33 / 32)?,
+        plane(32)?,
+        plane(32)?,
+    );
+    let routes = Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr };
+    // Decode succeeds on pinned whole layer 4 AND both partial layers 14 and 64.
+    for layer in [4usize, 14, 64] {
+        for rows in [1usize, 64] {
+            // SAFETY: live device buffers covering `WS_ROWS` on idle startup stream.
+            device.run(|| unsafe {
+                mounted_lane.enqueue_phase(
+                    UsagePhase::Decode,
+                    layer,
+                    rows,
+                    ExpertInput::Fp8K32(wire.buffer.ptr),
+                    routes,
+                    stream.raw,
+                    &mut || (),
+                )
+            })?;
+            stream.drain()?;
+        }
+    }
+    // Prefill (`m256-a8` `fitq_ws_a8`) succeeds on pinned whole layer 4.
+    // SAFETY: live device buffers covering `WS_ROWS` on idle startup stream.
+    device.run(|| unsafe {
+        mounted_lane.enqueue_phase(
+            UsagePhase::Prefill,
+            4,
+            WS_ROWS,
+            ExpertInput::Fp8K32(wire.buffer.ptr),
+            routes,
+            stream.raw,
+            &mut || (),
+        )
+    })?;
+    stream.drain()?;
+    // Prefill (`m256-a8` `fitq_ws_a8`) MUST fail closed on partial layers 14 and 64!
+    for partial_layer in [14usize, 64] {
+        // SAFETY: live device buffers covering `WS_ROWS` on idle startup stream.
+        let err = device
+            .run(|| unsafe {
+                mounted_lane.enqueue_phase(
+                    UsagePhase::Prefill,
+                    partial_layer,
+                    WS_ROWS,
+                    ExpertInput::Fp8K32(wire.buffer.ptr),
+                    routes,
+                    stream.raw,
+                    &mut || (),
+                )
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("FITQ WS A8 prefill cannot launch on partial-residency layer")
+                && err.contains(&format!("Backbone({partial_layer})")),
+            "layer {partial_layer}: unexpected error {err}"
+        );
+    }
+    drop((wire, ids, weights, mounted_lane));
+
+    // 2) SparkNest push path (`adopt_card_partial`, exact live `#1571` stack trace).
+    let plan_vec: Vec<_> = layers.iter().map(|(_, p)| p.clone()).collect();
+    let plan_refs: Vec<&_> = plan_vec.iter().collect();
+    let push = RoutedPush::new(&plan_refs, 0)?;
+    let (device_bytes, tail) = (push.device_bytes(), push.tail_bytes());
+    let weight_layout = rank_arena_layout(device.id, "fitq2", &plan_refs)?;
+    let named_layout = ArenaLayout::new([device_bytes], device_bytes)?
+        .with_validation(tail, tail)?
+        .with_weights(weight_layout.clone())?;
+    crate::shared::placement::fitq2_fixture::mark_namespace(pkg_dir.path())?;
+    let (root, _) = namespace(pkg_dir.path())?;
+    let mut builder = Builder::new(&root, vec![(device_bytes + tail) as u64]);
+    push.append(&mut builder, pkg_dir.path())?;
+    let checked = builder.finish()?;
+    let image = land(&checked, &root).pop().context("no rank")?;
+
+    let build_ready_arena = || -> Result<crate::shared::memory::weight_arena::ReadyArena<'_>> {
+        let mut arena = LoadingArena::new(
+            device,
+            named_layout.clone(),
+            ExpectedCoverage::from_plan(&checked, 0)?,
+            ArenaTag::experts("experts/rtx-onboard"),
+        )?;
+        // SAFETY: `image` and `arena` outlive the stream drain below.
+        device.run(|| unsafe {
+            library.copy_h2d_async(arena.destination(0, device_bytes)?, &image[..device_bytes], stream.raw)
+        })?;
+        stream.drain()?;
+        for entry in &checked.plan.entries {
+            let pattern = &checked.plan.patterns[entry.pattern as usize];
+            for (_, dst) in pattern.runs() {
+                let at = entry.dst_base + dst;
+                if at < device_bytes as u64 {
+                    arena.copied(at, pattern.run as u64)?;
+                } else {
+                    arena.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                }
+            }
+        }
+        push.initialize(arena.done()?, push.pinned_bytes())
+    };
+
+    let ready = build_ready_arena()?;
+    let adopted = experts::adopt_card_partial(device, &view, &bank, card.clone(), ready, WS_ROWS)?;
+    assert_eq!(adopted.layers(), &[4, 14, 64]);
+    drop(adopted);
+
+    // 3) Negative fail-closed test: verify resident row 0 is populated (+1.0 = 0x3c00) and uncached
+    //    row 60 is zeroed (0x0000), then flip resident expert 1's `gate_suh` row in partial layer 14
+    //    to -1.0 (0xbc00), simulating mismatched per-expert `sign_in` between resident rows 0 and 1;
+    //    `adopt_card_partial` MUST fail closed with the `one-SUH` error!
+    let ragged_ready = build_ready_arena()?;
+    let gate_suh_view = weight_layout
+        .view("model.layers.14.mlp.gate_suh")
+        .context("missing layer 14 gate_suh view")?;
+    let row_bytes = catalog.cfg.hidden * 2;
+    let base = ragged_ready.allocation_buffer();
+    let read_u16 = |offset: usize| -> Result<u16> {
+        let mut buf = [0u8; 2];
+        let src = Buffer {
+            // SAFETY: `offset..offset+2` lies within the live `gate_suh` view.
+            ptr: unsafe { base.ptr.cast::<u8>().add(gate_suh_view.offset() + offset).cast() },
+            bytes: 2,
+            ..base
+        };
+        device.run(|| library.copy_d2h_quiescent(&mut buf, src))?;
+        Ok(u16::from_le_bytes(buf))
+    };
+    let row0_val = read_u16(0)?;
+    assert!(
+        row0_val == 0x3c00 || row0_val == 0xbc00,
+        "resident row 0 must hold unpacked F16 sign, got {row0_val:#06x}"
+    );
+    assert_eq!(read_u16(60 * row_bytes)?, 0x0000, "uncached row 60 must be zeroed");
+    let flipped = if row0_val == 0x3c00 { 0xbc00u16 } else { 0x3c00u16 };
+    let row1_dst = Buffer {
+        // SAFETY: row 1 (`row_bytes..2*row_bytes`) lies within the live `gate_suh` view.
+        ptr: unsafe { base.ptr.cast::<u8>().add(gate_suh_view.offset() + row_bytes).cast() },
+        bytes: 2,
+        ..base
+    };
+    device.run(|| library.copy_h2d(row1_dst, &flipped.to_le_bytes()))?;
+    let err = format!(
+        "{:#}",
+        experts::adopt_card_partial(device, &view, &bank, card, ragged_ready, WS_ROWS)
+            .err()
+            .context("mismatched resident SUH rows on partial Backbone(14) must fail closed")?
+    );
+    assert!(
+        err.contains("Backbone(14)")
+            && err.contains("gate SUH row 1 differs from gate row 0")
+            && err.contains("sign_in")
+            && err.contains("EXL3_PREFILL=exact"),
+        "unexpected error for ragged resident SUH: {err}"
+    );
+    Ok(())
+}
