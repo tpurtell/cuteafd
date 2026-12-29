@@ -299,10 +299,10 @@ def sanitize_reproduction_script(filename: str, text: str) -> str:
         ),
         (
             '    "hy4_flash": (\n'
-            '        "/mnt/sparknest/hf-home/hub/models--tencent--Hy4-flash"\n'
-            '        "/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959"\n'
+            '        "/mnt/sparknest/hf-home/hub/models--tencent--Hy4.1-flash"\n'
+            '        "/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c"\n'
             '    ),',
-            '    "hy4_flash": os.environ.get("LC_TOK_HY4_FLASH", str(Path(os.environ.get("HF_HUB_CACHE", "./hf-cache")) / "hy4-flash")),',
+            '    "hy4_flash": os.environ.get("LC_TOK_HY4_FLASH", str(Path(os.environ.get("HF_HUB_CACHE", "./hf-cache")) / "hy4.1-flash")),',
         ),
         (
             '"HTTP-Referer": "https://github.com/tpurtell/cuteafd",\n                "X-Title": "cuteafd-long-context-bank",',

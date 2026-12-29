@@ -1756,8 +1756,8 @@ mod tests {
                 hf_home.join("hub/models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7"),
             ),
             (
-                "hy4-flash-exl3",
-                hf_home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"),
+                "hy4.1-flash-fitq2",
+                hf_home.join("hub/models--wrldsuksgo2mars--Hy4.1-flash-FITQ2-4bpw/snapshots/7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
             ),
         ];
         if !snapshots.iter().any(|(_, s)| s.exists()) {

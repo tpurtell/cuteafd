@@ -498,7 +498,7 @@ mod family_tests {
     }
 
     #[test]
-    #[ignore = "installed Hy4-flash K4 MC checkpoint metadata-only check"]
+    #[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 in CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
     fn installed_hy4_flash_mc_engram_fp8_discovery() -> Result<()> {
         let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").context("installed HF home required")?;
         let snapshot = Path::new(&home)

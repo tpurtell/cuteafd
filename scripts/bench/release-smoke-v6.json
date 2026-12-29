@@ -851,51 +851,6 @@
         "MODEL_REVISION": "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a",
         "EXPERT_BACKEND": "local"
       }
-    },
-    {
-      "name": "hy4-flash-exl3-min",
-      "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-exl3-k4-mc-min.config",
-      "gpus": [
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "ADDR": "0.0.0.0:8840",
-        "EXPERT_PORT": "28000",
-        "RTX_GPUS": "1",
-        "COORDINATOR_GPUS": "1",
-        "SPARK_COUNT": "0",
-        "MODEL_ID": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
-        "MODEL_REVISION": "cc72179113573d751ed3245e3e58d3640694378d",
-        "EXPERT_BACKEND": "local",
-        "CORE_VIEW": "original",
-        "VISION": "off",
-        "AUDIO": "off"
-      }
-    },
-    {
-      "name": "hy4-flash-exl3-max",
-      "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-exl3-k4-mc-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "ADDR": "0.0.0.0:8841",
-        "EXPERT_PORT": "28100",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "MODEL_ID": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
-        "MODEL_REVISION": "cc72179113573d751ed3245e3e58d3640694378d",
-        "EXPERT_BACKEND": "local",
-        "CORE_VIEW": "original",
-        "VISION": "off",
-        "AUDIO": "off"
-      }
     }
   ],
   "retired": [

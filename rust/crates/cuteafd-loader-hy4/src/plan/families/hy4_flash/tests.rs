@@ -527,7 +527,7 @@ pub fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::PathBuf) 
 }
 
 #[test]
-#[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 in CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
     let snap = hy4_snapshot().expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME missing Hy4-flash snapshot");
 
@@ -960,7 +960,7 @@ fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Res
 }
 
 #[test]
-#[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 in CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_table() -> anyhow::Result<()> {
     use crate::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest};
     use crate::families::hy4_flash::execution::hy4_peer_slot_sizes;
@@ -1169,7 +1169,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
 /// and without vision on the 0-Spark 1x/2x RTX cards (quiet raptor host, the
 /// `cuteafd plan` device-capacity weight budget).
 #[test]
-#[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC and PROGRAMS via CUTEAFD_DEPLOYMENT_TEST_HF_HOME/_PROGRAMS"]
+#[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 and PROGRAMS via CUTEAFD_DEPLOYMENT_TEST_HF_HOME/_PROGRAMS"]
 fn installed_hy4_flash_vision_memory_on_0_spark_cards() {
     use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::MediaMode};
     let snap = hy4_snapshot().expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME missing Hy4-flash snapshot");

@@ -62,8 +62,8 @@ KDA/head conversion keys remain engine extras for weights outside the selected
 view. Activation-pass keys select W8A8 execution, not target-weight conversion.
 
 An FP8-origin model is not MC and contains no trellis-quantized core tensors,
-including unindexed shards. Mistral Large 4 is published as
-`wrldsuksgo2mars/Mistral-Large-4-EXL3-K4`, with its original mixed-precision core
+including unindexed shards. Mistral Large 4 was published as
+`wrldsuksgo2mars/Mistral-Large-4-EXL3-K4` (retired 2026-12-26, #1370), with its original mixed-precision core
 and EXL3 routed experts. It has no compact core views.
 
 ## Discovery

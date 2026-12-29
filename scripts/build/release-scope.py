@@ -192,6 +192,11 @@ ML4_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Mistral-Large-4-EXL3-K4', '9c354cee78cd6feddb057549b8edde6e3b319822'):
         'ml4:exl3-k45',
 }
+# Offline release inventories may lack the retired Hy4-flash EXL3-K4-MC snapshot (#1621).
+HY4_FLASH_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC', 'cc72179113573d751ed3245e3e58d3640694378d'):
+        'hy4f:exl3-k45-mul1',
+}
 # Likewise the FITQ 2.0 packages of Hy4.1-flash and GLM-5.4: their family and the slot package of their experts
 # (python/tools/lib/_fitq_aot.py). Revision None: not published yet, the class is the one the encode plans.
 FITQ2_OFFLINE_PACKAGES = {
@@ -266,6 +271,20 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'ml4={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'mistral_large4', values, scopes
+        package = HY4_FLASH_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        if package and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'hy4_flash') == 'hy4_flash', 'conflicting pinned Hy4-flash family')
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
+            if values.get('VISION', 'auto') != 'off':
+                scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
+            count = int(values.get('SPARK_COUNT', '0'))
+            if count:
+                require(count in (1, 2, 3, 4, 5, 6), 'Hy4-flash EXL3 expert packages require Spark TP in (1, 2, 3, 4, 5, 6)')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'hy4f={count}'
+                scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
+            return 'hy4_flash', values, scopes
         pin = values.get('MODEL_ID'), values.get('MODEL_REVISION')
         family, package = FITQ2_OFFLINE_PACKAGES.get(pin, (None, None))
         if pin in LING33_OFFLINE_SLOTS:
