@@ -55,6 +55,21 @@ cuteafd_sccache_cuda_setup() {
   export CMAKE_CUDA_COMPILER_LAUNCHER="$wrapper"
 }
 
+# The immutable config pins these values in TOML. Avoid ignored-env
+# warnings in both daemon control and individual compiler invocations.
+cuteafd_kache_locked_env() {
+  unset KACHE_RUNTIME_DIR KACHE_CACHE_DIR KACHE_OUT_DIR_ALIAS KACHE_INPUT_PREDICTIONS KACHE_PREFETCH_ENABLED
+}
+
+# A WIP phase owns its daemon. Stop blocks for the upload drain and lock
+# release (up to 5s for the control request and 35s for the daemon).
+cuteafd_kache_drain() {
+  if [[ -n "${CUTEAFD_KACHE_IMMUTABLE_SHA256:-}" && -n "${CUTEAFD_KACHE_ACTIVE:-}" ]]; then
+    (cuteafd_kache_locked_env; timeout -k 1 41 "$CUTEAFD_KACHE_ACTIVE" daemon stop) ||
+      printf 'warning: Spark kache daemon did not confirm drain\n' >&2
+  fi
+}
+
 cuteafd_kache_setup() {
   [[ -n "${CUTEAFD_KACHE:-}" ]] || return 0
   export CUTEAFD_KACHE_MODE=disabled
@@ -76,7 +91,10 @@ cuteafd_kache_setup() {
     # already be running against the same NVMe store in another container.
     export KACHE_RUNTIME_DIR="$build_dir/kache-run" KACHE_PREFETCH_ENABLED=0
     unset KACHE_SOCKET_PATH
-    if ! timeout -k 1 3 test -w "$remote"; then
+    if ! timeout -k 1 3 bash -ec '
+      [[ -d "$1" && -w "$1" ]] || exit 1
+      [[ "$1" != /opt/cuteafd-kache-remote || $(findmnt -no FSTYPE -T "$1") == fuse.sparknest ]]
+    ' bash "$remote"; then
       printf 'warning: Spark kache L2 unavailable, keeping L1\n' >&2
       remote=
     fi
@@ -120,7 +138,7 @@ PY
     cuteafd_compiler_cache_warn "no kache size cap (${CUTEAFD_KACHE_MAX_SIZE:-default})"; return 0
   fi
   config="$build_dir/compiler-cache/config.toml"
-  if ! python3 - "$config" "$remote" "$(uname -m)" "$max_size" "$pin" <<'PY'
+  if ! python3 - "$config" "$remote" "$(uname -m)" "$max_size" "$pin" "$cache" "${KACHE_RUNTIME_DIR:-}" <<'PY'
 import json, sys
 from pathlib import Path
 text = '''[cache]
@@ -132,6 +150,10 @@ seed_new_targets = false
 adaptive_incremental = false
 build_script_hermetic = false
 '''
+if sys.argv[5]:
+    text += 'ignore_env = true\nlocal_store = ' + json.dumps(sys.argv[6])
+    text += '\nruntime_dir = ' + json.dumps(sys.argv[7]) + '\n'
+    text += 'out_dir_alias = false\ndaemon_idle_timeout_secs = 120\n'
 if sys.argv[2]:
     # kache v1 shares mutable prediction records with configured remotes.
     text += 'input_predictions = false\n'
@@ -225,7 +247,7 @@ PY
   export KACHE_VERIFY_RESTORES=always
   # kache auto-starts for publication, but the first lookup skips a stopped
   # daemon. Start before the first compiler invocation on a cold Spark.
-  if [[ -n "$pin" && -n "$remote" ]] && ! timeout -k 1 10 "$wrapper" daemon start; then
+  if [[ -n "$pin" && -n "$remote" ]] && ! (cuteafd_kache_locked_env; timeout -k 1 10 "$wrapper" daemon start); then
     printf 'warning: Spark kache daemon unavailable, remote lookups may miss\n' >&2
   fi
   export CUTEAFD_KACHE_WARNING_DIR="$build_dir/compiler-cache/warned"
@@ -379,6 +401,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   fi
   # Preserve genuine compiler errors, but never let an optional cache break a build.
   [[ -n "${CUTEAFD_KACHE_ACTIVE:-}" ]] || exec "$@"
+  if [[ -n "${CUTEAFD_KACHE_IMMUTABLE_SHA256:-}" ]]; then
+    cuteafd_kache_locked_env
+  fi
   status=0
   # Includes key discovery, in-flight dedup waits, compilation and publication.
   # Recent cold loader/daemon compiles take 220-258s before shared-host variation.

@@ -139,3 +139,32 @@ def test_stray_file_identified(tmp_path, inventory):
     stray.touch()
     with pytest.raises(ValueError, match='non-directory: .*stray'):
         plan(1, tmp_path)
+
+
+def test_abandoned_staging_review_and_apply(tmp_path, inventory):
+    from scripts.lib import cache_gc_host_agent as agent
+    from scripts.lib.cache_gc_nest_kache import _apply
+
+    # Death before even the first v3 directory exists.
+    stage = tmp_path / 'build-cache/kache/.kache-tmp'
+    stage.mkdir(parents=True)
+    old = stage / '.tmpj8K4tW'
+    old.write_bytes(b'partial')
+    os.utime(old, (1, 1))
+    live = stage / '.tmp123abc'
+    live.touch()
+    review = plan(100, tmp_path)
+    assert [e['objects'] for e in review['candidates']] == [['.kache-tmp/.tmpj8K4tW']]
+    old.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='inventory changed'):
+        _apply(review, tmp_path / 'audit', agent, tmp_path)
+    os.utime(old, (1, 1))
+    _apply(plan(100, tmp_path), tmp_path / 'audit', agent, tmp_path)
+    assert live.exists() and not old.exists()
+    old.symlink_to(live)
+    with pytest.raises(ValueError, match='indirect staging file'):
+        plan(100, tmp_path)
+    old.unlink()
+    (stage / '.tmp-unrelated').touch()
+    with pytest.raises(ValueError, match='unrecognized staging file'):
+        plan(100, tmp_path)

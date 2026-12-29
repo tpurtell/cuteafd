@@ -21,9 +21,9 @@ kache_max_size = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kache_max_size)
 
 
-# kache 1dbb7710c26a6f0db569a2cea0febae89539c998, aarch64-unknown-linux-gnu,
+# kache d4a92dcb2033a39bce39d95d5935ad836d3beef2, aarch64-unknown-linux-gnu,
 # --release --locked with rustc 1.98.1. Stock 1.0.0 has the same version.
-IMMUTABLE_SHA = "7d70fc6746744d925c189a8db588cfea0fa505910f90c0c182bcb6e38ba37ec4"
+IMMUTABLE_SHA = "d8103e9e85643d81b64cd70243e7426c13bf571e0ec7061410f94ac5e4046477"
 NEST = Path("/mnt/sparknest/build-cache/kache")
 ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
 
@@ -42,14 +42,22 @@ def spark_kache_binary(root: Path, requested: str) -> Path | None:
             raise ValueError(f"missing immutable kache at {binary}")
         if hashlib.sha256(binary.read_bytes()).hexdigest() != IMMUTABLE_SHA:
             raise ValueError(f"unverified kache at {binary}")
-        # Never create a directory on the backing disk when FUSE is missing.
-        subprocess.run(["timeout", "-k", "1", "3", "bash", "-ec",
-                        '[[ -d "$1" && -w "$1" && $(realpath "$1") == "$1" && '
-                        '$(findmnt -no FSTYPE -T "$1") == fuse.sparknest ]]', "bash", remote], check=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError) as error:
         print(f"warning: Spark kache L2 unavailable ({error}), keeping L1", file=sys.stderr)
         return None
     return binary
+
+
+def spark_kache_ready() -> bool:
+    # Never create a directory on the backing disk when FUSE is missing.
+    try:
+        subprocess.run(["timeout", "-k", "1", "3", "bash", "-ec",
+                        '[[ -d "$1" && -w "$1" && $(realpath "$1") == "$1" && '
+                        '$(findmnt -no FSTYPE -T "$1") == fuse.sparknest ]]', "bash", str(NEST)], check=True)
+    except (OSError, subprocess.SubprocessError):
+        print("warning: SparkNest kache mount unavailable, keeping L1", file=sys.stderr)
+        return False
+    return True
 
 
 def nvme_cache(path: Path) -> None:
@@ -174,6 +182,11 @@ def main() -> int:
         binary = spark_kache_binary(root, requested) if args.spark_wip and arch == "aarch64" else None
         wrapper = "/opt/cuteafd-kache"
         available = True
+        if binary and not spark_kache_ready():
+            # Preserve the desired identity for reuse without exposing an
+            # unverified mount or switching a newly created container to L2.
+            argv.extend(["--label", f"io.cuteafd.kache-l2-deferred={IMMUTABLE_SHA}"])
+            binary = None
         if binary:
             argv.extend(["--mount", f"type=bind,src={binary},dst={wrapper},readonly",
                          "--mount", f"type=bind,src={NEST},dst=/opt/cuteafd-kache-remote",

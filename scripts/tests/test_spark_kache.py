@@ -41,7 +41,7 @@ def spark(tmp_path, monkeypatch, capsys):
     findmnt.chmod(0o755)
     monkeypatch.setenv('PATH', str(tmp_path) + ':' + os.environ['PATH'])
 
-    def render(host='moa', arch='aarch64', wip=True):
+    def render(host='moa', arch='aarch64', wip=True, deferred=False):
         monkeypatch.setattr(plan.platform, 'node', lambda: host)
         monkeypatch.setattr(sys, 'argv', ['plan', '--build-root', str(tmp_path / 'build'),
                             '--container-home', '/wip/home', '--toolchain', 'abc', '--arch', arch]
@@ -50,6 +50,7 @@ def spark(tmp_path, monkeypatch, capsys):
         args = capsys.readouterr().out.splitlines()
         env = dict(args[i+1].split('=', 1) for i, arg in enumerate(args) if arg == '-e')
         mounts = [args[i+1] for i, arg in enumerate(args) if arg == '--mount']
+        assert (f'io.cuteafd.kache-l2-deferred={digest}' in args) == deferred
         if env['CUTEAFD_KACHE_REMOTE']:
             assert env['CUTEAFD_KACHE_IMMUTABLE_SHA256'] == digest
             assert env['CUTEAFD_KACHE_REMOTE'] == '/opt/cuteafd-kache-remote'
@@ -84,14 +85,20 @@ def test_spark_scope_and_overrides(spark, monkeypatch):
 
 def test_missing_or_untrusted_binary_and_wrong_mount_keep_l1(spark, monkeypatch, tmp_path):
     render, binary, _ = spark
-    def local():
-        env = render()
+    def local(deferred=False):
+        env = render(deferred=deferred)
         assert env['CUTEAFD_KACHE'] and not env['CUTEAFD_KACHE_REMOTE']
+    monkeypatch.setenv('CUTEAFD_KACHE', str(binary))
+    assert render()['CUTEAFD_KACHE_REMOTE']
+    link = tmp_path / 'link'
+    link.symlink_to(binary)
+    monkeypatch.setenv('CUTEAFD_KACHE', str(link))
+    local()
     monkeypatch.setenv('CUTEAFD_KACHE', shutil.which('false'))
     local()
     monkeypatch.setenv('CUTEAFD_KACHE', '1')
     (tmp_path / 'findmnt').write_text('#!/bin/sh\necho ext4\n')
-    local()
+    local(deferred=True)
     (tmp_path / 'findmnt').write_text('#!/bin/sh\necho fuse.sparknest\n')
     binary.write_bytes(b'wrong')
     local()
@@ -137,6 +144,10 @@ echo "$CUTEAFD_KACHE_MODE $KACHE_INPUT_PREDICTIONS ${KACHE_SOCKET_PATH:-none}"
     cfg = tomllib.loads((tmp_path / 'build/compiler-cache/config.toml').read_text())['cache']
     assert cfg['remote'] == dict(type='filesystem', path=str(remote), prefix='artifacts/' + os.uname().machine)
     assert cfg['input_predictions'] is cfg['prefetch_enabled'] is False
+    assert cfg['ignore_env'] and not cfg['out_dir_alias']
+    assert cfg['daemon_idle_timeout_secs'] == 120
+    assert cfg['local_store'] == str(tmp_path / 'local' / os.uname().machine)
+    assert cfg['runtime_dir'] == str(tmp_path / 'build/kache-run')
     assert not list(remote.iterdir())
     assert (tmp_path / 'log').read_text().splitlines() == ['--version', 'daemon start']
 
@@ -164,3 +175,54 @@ python3() {
     assert result.stderr.splitlines()[-4:] == ['--arch', 'aarch64', '--spark-wip',
                                                'UNSET' if remote == '__unset__' else remote]
     assert result.stdout.strip() == 'abc'
+
+
+@pytest.mark.parametrize('readonly', [False, True])
+def test_phase_drains_before_exit_and_keeps_original_status(tmp_path, readonly):
+    wrapper = tmp_path / 'kache'
+    wrapper.write_text('#!/bin/sh\necho "$*" >>"$HOME/log"\nif [ "$2" = stop ]; then exit 1; fi\n')
+    wrapper.chmod(0o755)
+    remote = Path('/sys') if readonly else tmp_path
+    if readonly:
+        assert not os.access(remote, os.W_OK)
+    env = dict(PATH=os.environ['PATH'], HOME=str(tmp_path), CUTEAFD_KACHE=str(wrapper),
+               CUTEAFD_KACHE_CACHE_DIR=str(tmp_path / 'local'), CUTEAFD_KACHE_REMOTE=str(remote),
+               CUTEAFD_KACHE_IMMUTABLE_SHA256=hashlib.sha256(wrapper.read_bytes()).hexdigest())
+    phase = (BUILD / 'build-wip-artifacts.sh').read_text()
+    body = phase[phase.index('cuteafd_compiler_cache_setup "$build_dir"'):phase.index('# kache restores')]
+    script = 'source "$1"\nbuild_dir="$HOME/build"\n' + body + 'test "$CUTEAFD_KACHE_MODE" = enabled\nexit 17'
+    result = subprocess.run(['bash', '-euc', script, 'bash', BUILD / 'compiler-cache.sh'],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode == 17, result.stderr
+    cfg = tomllib.loads((tmp_path / 'build/compiler-cache/config.toml').read_text())['cache']
+    assert ('remote' not in cfg) == readonly
+    calls = (tmp_path / 'log').read_text().splitlines()
+    assert calls == ['--version'] + ([] if readonly else ['daemon start']) + ['daemon stop']
+
+
+@pytest.mark.parametrize('existing,running,pin,deferred,old_deferred,code', [
+    ('abc', 'true', 'abc', '', '', 0),
+    ('abc', 'true', '', 'abc', '', 0),  # running during transient outage
+    ('abc', 'false', '', 'abc', '', 2),  # stopped, cannot mount safely
+    ('old', 'true', '', 'abc', '', 2),
+    ('abc', 'true', '', '', '', 2),  # explicit opt-out
+    ('', 'true', 'abc', '', 'abc', 0),  # L1-only container created during outage
+    ('', 'true', 'abc', '', 'old', 2),
+])
+def test_existing_l2_reuse(existing, running, pin, deferred, old_deferred, code):
+    wip = (ROOT / 'wip.sh').read_text().split('ensure_remote_container() {', 1)[1]
+    body = wip[wip.index('  existing_l2='):wip.index('  if [[ "$cpu_only" == 1 ]]; then')]
+    script = '''
+docker() {
+  case "$*" in
+    *State.Running*) echo "$running" ;;
+    *kache-l2-deferred*) echo "$previous" ;;
+    *kache-l2*) echo "$existing" ;;
+    *) exit 99 ;;
+  esac
+}
+''' + body
+    result = subprocess.run(['bash', '-euc', script], text=True, capture_output=True,
+                            env=dict(container='wip', existing=existing, running=running, l2=pin,
+                                     deferred_l2=deferred, previous=old_deferred))
+    assert result.returncode == code, result.stderr

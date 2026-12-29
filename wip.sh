@@ -2357,15 +2357,31 @@ source "$6/scripts/lib/cdi-gpus.sh"
 cuteafd_build_cache_defaults
 cache_plan="$(cuteafd_build_cache_docker_args "$root" /wip/home "${12:?}" prepare "$(uname -m)" --spark-wip)" || exit 2
 # A stopped container keeps its bind sources and environment across docker start.
-l2=
+l2= deferred_l2=
 while IFS= read -r arg; do
-  [[ "$arg" != CUTEAFD_KACHE_IMMUTABLE_SHA256=* ]] || l2="${arg#*=}"
+  case "$arg" in
+    CUTEAFD_KACHE_IMMUTABLE_SHA256=*) l2="${arg#*=}" ;;
+    io.cuteafd.kache-l2-deferred=*) deferred_l2="${arg#*=}" ;;
+  esac
 done <<<"$cache_plan"
 mapfile -t cache_args <<<"$cache_plan"
 image_id="$(docker image inspect -f '{{.Id}}' "$image")"
 if docker container inspect "$container" >/dev/null 2>&1; then
-  [[ "$(docker inspect -f '{{index .Config.Labels "io.cuteafd.kache-l2"}}' "$container")" == "$l2" ]] ||
-    { echo "$container Spark kache L2 changed; rerun ./wip.sh --recreate" >&2; exit 2; }
+  existing_l2="$(docker inspect -f '{{index .Config.Labels "io.cuteafd.kache-l2"}}' "$container")"
+  # A temporary outage may keep an already mounted, matching binary. The
+  # in-container check revalidates the bind before configuring the daemon.
+  if [[ "$existing_l2" != "$l2" ]]; then
+    if [[ -n "$deferred_l2" && "$existing_l2" == "$deferred_l2" &&
+          "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
+      echo "$container keeping existing Spark kache bind during outage" >&2
+    elif [[ -z "$existing_l2" && -n "$l2" &&
+            "$(docker inspect -f '{{index .Config.Labels "io.cuteafd.kache-l2-deferred"}}' "$container")" == "$l2" ]]; then
+      echo "$container keeping L1 after recovery; use --recreate to enable L2" >&2
+    else
+      echo "$container Spark kache L2 changed; rerun ./wip.sh --recreate" >&2
+      exit 2
+    fi
+  fi
   if [[ "$cpu_only" == 1 ]]; then
     # Docker device requests may be CDI or legacy --gpus; fail closed even
     # for a stopped old GPU-bound seed container before docker start.
@@ -3108,7 +3124,7 @@ build_expert() (
   local build_command
   # Only the SM120 coordinator exports BMS. Override any persistent
   # container setting for the SM121 expert, including in a paired build.
-  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_FITQ2_NON128_AOT=OFF' -e 'CUTEAFD_WIP_FITQ2_VISION_AOT=${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}' '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_FITQ2_NON128_AOT=OFF' -e 'CUTEAFD_WIP_FITQ2_VISION_AOT=${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}' '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --grace 45 --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
 
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"
