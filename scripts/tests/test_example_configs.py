@@ -47,7 +47,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
                  *(f"ling33-fitq2-{bits}bpw-{size}.config" for bits in (2, 4) for size in ("min", "max")),
-                 "glm54-fitq2-k3-min.config", "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
+                 "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
@@ -1703,9 +1703,9 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
 
 def test_glm54_configs_pin_the_published_packages() -> None:
     """#1210: the pins here and in release-scope.py are the same, and every layout has run."""
-    published = {"K3": "97ce732c66a3cae471ae1bafd055af9a95547ac1", "K4": "56c2f29778262b091d4d3301fa5a3486037de7a3"}
+    published = {"K4": "56c2f29778262b091d4d3301fa5a3486037de7a3"}
     release_scope = (ROOT / "scripts/build/release-scope.py").read_text()
-    layouts = {"k3-min": ("1", "0", 2), "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
+    layouts = {"k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
     guide = (ROOT / "docs/models/glm54.md").read_text()
     assert {path.name for path in EXAMPLES.glob("*.config") if "GLM-5.4" in keys(path)["MODEL_ID"]} == {

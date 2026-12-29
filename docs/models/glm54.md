@@ -2,9 +2,9 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-27: both packages run with real weights**, with text and images, on one RTX PRO 6000 (3 bits with two
-Sparks, 4 bits with four) and on two with four Sparks. The quality test passed on one card and hasn't run on two. On two
-cards the 4-bit package gave no answer to one of nine image requests; the cause is open (#1421).
+**Status, 2026-12-27** The [example configs](#start-it) use 4-bit experts on one or two RTX PRO 6000 cards with four Sparks.
+The quality test passed on one card and has yet to run on two. On two cards, one of nine image requests
+received no answer (#1421). All 3-bit measurements below are historical results for a retired package.
 
 **Quality** against the BF16 reference, generated tokens only, default settings (FP8 KV, INT8 in prefill and decode).
 The limits, at least 93% and a KL of at most 0.06 (3 bits) or 0.05 (4 bits), were set before the runs:
@@ -71,9 +71,7 @@ Loading onto two RTX cards through the mount has not been measured.
 - The runs on two cards described on this page were made while the plan charged 12 MiB per card for the driver. It now charges
   20 MiB there, which makes these pools 256 or 384 tokens smaller.
 - 2 RTX + 2 Sparks is tight: the plan leaves 0.5 GB on each Spark. It has no example config and has not been started.
-- One request can use at most the whole pool. On 1 RTX + 2 Sparks that is less than the 1M context.
-- 0, 1, 3 and more than 4 Sparks are refused. The message says what helps: the package with 3-bit experts, 4 Sparks or
-  a second RTX card.
+- The engine accepts two or four Sparks. For the 4-bit package on one card, use four Sparks.
 - The pool comes first, up to 2M tokens; expert layers take what is left on the cards. The looped layers go first,
   because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number; the pool then
   gets what is left. With it, 9 layers on 1 RTX + 4 Sparks leave a pool of 801,280 tokens (3 bits) or 599,744 (4 bits)
@@ -106,15 +104,12 @@ Measured on 2026-12-26 and 27, once per layout, with a **build of GLM-5.4 alone*
 
 ## Start it
 
-The example configs leave every setting at its default. The 3-bit package is
-[published](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-K3) and pinned to revision
-`97ce732c66a3cae471ae1bafd055af9a95547ac1`, the 4-bit one is
-[published](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-K4) and pinned to
-`56c2f29778262b091d4d3301fa5a3486037de7a3`:
+The example configs use default settings and pin the
+[4-bit package](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-K4) to revision
+`56c2f29778262b091d4d3301fa5a3486037de7a3`.
 
 | Package | Layout | Config |
 | --- | --- | --- |
-| `GLM-5.4-FITQ2-K3`, experts at 3 bits | 1 RTX + 2 Sparks | [min](../../examples/configs/glm54-fitq2-k3-min.config) |
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-k4-max.config) |
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 1 RTX + 4 Sparks | [1 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-k4-1rtx-4spark.config) |
 
@@ -122,9 +117,9 @@ GLM-5.4 starts from a build slot only; `./run.sh` without `--wip` refuses it. `w
 expert programs, so the package has to be downloaded first:
 
 ```bash
-./wip.sh --slot SLOT --role both --config examples/configs/glm54-fitq2-k3-min.config
-./run.sh --config examples/configs/glm54-fitq2-k3-min.config --wip SLOT --dry-run
-./run.sh --config examples/configs/glm54-fitq2-k3-min.config --wip SLOT
+./wip.sh --slot SLOT --role both --config examples/configs/glm54-fitq2-k4-1rtx-4spark.config
+./run.sh --config examples/configs/glm54-fitq2-k4-1rtx-4spark.config --wip SLOT --dry-run
+./run.sh --config examples/configs/glm54-fitq2-k4-1rtx-4spark.config --wip SLOT
 ```
 
 ## Precision
@@ -162,7 +157,7 @@ is refused.
   rows. `PREFIX_PARTIAL=on` is refused. Snapshots are taken at the end of the prompt and of the answer, in front of the
   first user message if at least 1,024 tokens of tools and system prompt come before it, and in front of the start of the
   answer (`PREFIX_POINT_BOUNDARIES=auto`, the default, is the same as `1`; `0` turns both off). Another question behind
-  the same system prompt doesn't compute it again: with the K3 package on one RTX and two Sparks, started with `auto`
+  the same system prompt reuses it. In a 3-bit test on one RTX and two Sparks with `auto`
   (#38409), a second session took 2.1 s instead of 7.4 s, and the first prompt with a new system prompt about 0.5 s
   longer. TJ decided on the numbers with two message boundaries (2.1 s instead of 7.3 s, 0.56 s longer) that it is on by
   default (Ask #428); [options.md](../options.md) says how both were measured and what was not.
