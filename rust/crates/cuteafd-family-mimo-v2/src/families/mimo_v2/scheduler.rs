@@ -1065,6 +1065,185 @@ mod tests {
     }
 
     #[test]
+    fn post_prefill_constraint_and_take_failures_drain_or_quarantine_mimo_before_recycling() -> Result<()> {
+        use super::super::engine::{MimoDecodeCapacity, MimoEngine, StepFailure};
+        use super::super::head::MimoHead;
+        use super::super::weights::MimoWeights;
+        use crate::shared::constraints::State as ConstraintState;
+        use crate::shared::memory::device::{Device, Stream};
+        use crate::shared::memory::DeviceAllocation;
+        use crate::shared::token_io::{
+            DeviceLogits, EmbedPlacement, EmbedSource, SelectBatch, SelectPlacement,
+            TokenEmbedding, TokenSelector,
+        };
+        use cuteafd_loader_mimo_v2::families::mimo_v2::{MimoKvFormats, MimoPrefillOutput, MimoV2Config};
+
+        #[derive(Clone, Copy, Debug)]
+        enum PostPrefillFault {
+            ConstraintMask,
+            TakeSamplingNonFinite,
+            TakeGrammarAccept,
+        }
+
+        for fault in [
+            PostPrefillFault::ConstraintMask,
+            PostPrefillFault::TakeSamplingNonFinite,
+            PostPrefillFault::TakeGrammarAccept,
+        ] {
+            for fail_compute_drain in [false, true] {
+                let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+                let library = fixture.load()?;
+                fixture.configure_memory(&library, 0, 1 << 30)?;
+                library.cuda_set_device(0)?;
+                fixture.peer_ordering_model(&library)?;
+                let programs = library.programs()?;
+                let stream = Rc::new(Stream::new(Device { library: &library, id: 0 })?);
+                let mut cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config())?;
+                cfg.layers = 0;
+                cfg.attention.clear();
+                cfg.dense.clear();
+                cfg.vocab_size = 1;
+                let dir = tempfile::tempdir()?;
+                let embedding_path = dir.path().join("embedding.bin");
+                std::fs::write(&embedding_path, vec![0u8; cfg.hidden * 2])?;
+                let (embedding, ()) = TokenEmbedding::load(
+                    &library,
+                    EmbedSource {
+                        path: embedding_path,
+                        offset: 0,
+                        vocab: 1,
+                        hidden: cfg.hidden,
+                        snapshot: None,
+                        tensor_name: "test.mimo-prefill-guard.embedding".into(),
+                    },
+                    EmbedPlacement::Host,
+                    || Ok(()),
+                )?;
+                let weights = MimoWeights {
+                    layers: vec![],
+                    norm: DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?,
+                    head: MimoHead::Bf16(DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?),
+                    output_fp8: false,
+                };
+                let head_buf = weights.head.allocations()[0].buffer;
+                let logit_word = match fault {
+                    PostPrefillFault::TakeSamplingNonFinite => f32::NAN,
+                    PostPrefillFault::ConstraintMask | PostPrefillFault::TakeGrammarAccept => 1.0f32,
+                };
+                library.copy_h2d(head_buf, &logit_word.to_le_bytes())?;
+                let engine = MimoEngine::new(
+                    &library,
+                    &programs,
+                    cfg,
+                    weights,
+                    Rc::clone(&stream),
+                    64,
+                    64,
+                    16384,
+                    2,
+                    2,
+                    embedding,
+                    MimoKvFormats::default(),
+                    MimoPrefillOutput::AllRows,
+                    MimoDecodeCapacity::M64,
+                )?;
+                let config = serde_json::json!({});
+                let backend = MimoBackend::new(&engine, &config, None, false);
+
+                let family = MimoPrefix::terminal_fixture(&engine)?;
+                let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(
+                    family.layout(),
+                    PrefixConfig { entries: 1, mark_slots: 1, keep_logits: false, min_tokens: 1 },
+                    None,
+                )?;
+                let mut free_slots = vec![1i32];
+                let placement = cache
+                    .admit_cold(&family, 4, 64, |pages| backend.placement(pages, 0))?
+                    .placement;
+                let page = placement.pages[0];
+                assert_eq!(cache.pool().refs(page), 1);
+
+                let mut selector = TokenSelector::new(&library, SelectPlacement::Host, 1, 1)?;
+                let logits = DeviceLogits {
+                    ptr: head_buf.ptr.cast_const(),
+                    rows: 1,
+                    vocab: 1,
+                    stride: 1,
+                    stream: stream.raw,
+                    greedy: None,
+                };
+                let mut constraint = match fault {
+                    PostPrefillFault::ConstraintMask => Some(ConstraintState::failing_mask_for_test(1, vec![])),
+                    PostPrefillFault::TakeGrammarAccept => Some(ConstraintState::rejecting_accept_for_test(1, vec![])),
+                    PostPrefillFault::TakeSamplingNonFinite => None,
+                };
+
+                if fail_compute_drain {
+                    fixture.peer_stream_fault(&library, stream.raw)?;
+                }
+                let syncs_before = fixture.peer_syncs(&library)?.len();
+                let err = backend
+                    .guard_step_consumer(|| {
+                        let mut batch = SelectBatch::default();
+                        batch.push_next_with_stop(
+                            cuteafd_core::TargetSamplingParams::default(),
+                            constraint.as_mut(),
+                            4,
+                            1,
+                            &[],
+                            cuteafd_core::StopPolicy::default(),
+                        )?;
+                        let selected = selector.select(&logits, &batch)?;
+                        let token = selected[0]
+                            .as_ref()
+                            .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))?
+                            .token;
+                        if let Some(state) = constraint.as_mut() {
+                            state.accept(token)?;
+                        }
+                        Ok(token)
+                    })
+                    .expect_err("post-prefill consumer fault must fail inside guard_step_consumer");
+                assert!(
+                    StepFailure::is_terminal(&err),
+                    "{fault:?}: post-prefill failure must escalate to StepFailure::Terminal: {err:#}"
+                );
+                assert!(engine.is_terminal(), "{fault:?}: engine must close terminally");
+                assert!(backend.require_live().is_err(), "{fault:?}: terminal engine must refuse further steps");
+
+                let syncs_after = fixture.peer_syncs(&library)?;
+                if !fail_compute_drain {
+                    assert!(
+                        syncs_after[syncs_before..].contains(&(stream.raw as usize)),
+                        "{fault:?}: compute stream must synchronize during terminal drain before recycling: {syncs_after:?}"
+                    );
+                    assert!(!engine.retain_queued_storage());
+                    backend.cancel(&placement)?;
+                    family.drain().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    cache.release(&family, &placement.pages)?;
+                    free_slots.push(placement.ring);
+                    assert_eq!(cache.pool().refs(page), 0);
+                    assert_eq!(free_slots, [1, 0]);
+                } else {
+                    assert!(engine.retain_queued_storage(), "{fault:?}: failed compute drain must latch Retained storage");
+                    assert!(
+                        backend.cancel(&placement).is_err(),
+                        "{fault:?}: cancel must fail closed so release_failed quarantines pages and ring"
+                    );
+                    assert!(
+                        family.drain().is_err(),
+                        "{fault:?}: prefix drain must fail closed while compute storage is retained"
+                    );
+                    assert_eq!(cache.pool().refs(page), 1);
+                    assert_eq!(free_slots, [1]);
+                    fixture.peer_stream_fault(&library, std::ptr::null_mut())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mimo_v2_constrained_spec_matches_decode_bitwise_c4_greedy_and_sampled() {
         use crate::shared::draft::{
             history::{self, Policy as DraftPolicy, Proposal},

@@ -3155,7 +3155,10 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     let units = (!decode).then(|| units.finish().unwrap_or(1));
                     if end == p.tokens.len() {
                         // The first token, while this prompt's logits are the workspace's.
-                        let mut outcome: Result<()> = Ok(());
+                        // Propagate every post-prefill consumer error (including constraint
+                        // mask construction and `take`) out of `guard_step_consumer` so
+                        // guarded backends drain or quarantine queued compute work before
+                        // `FailedPass` cleanup calls `release_failed`.
                         engine.guard_step_consumer(|| {
                             let mut logits = logits.context("prefill produced no logits")?;
                             // A decode-shaped cold replay returns all rows; the next
@@ -3173,23 +3176,14 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 probe::device_rows(engine.library(), &p.job.probe, &logits, 0, 1, p.tokens.len())?;
                             }
                             let mut batch = SelectBatch::default();
-                            if let Err(error) = batch.push_next_with_stop(
+                            batch.push_next_with_stop(
                                 p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64,
                                 geometry.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
-                            ) {
-                                outcome = Err(error);
-                                return Ok(());
-                            }
+                            )?;
                             let selected = selector.select(&logits, &batch)?;
-                            match take(p.constraint.as_mut(), &selected[0]) {
-                                Ok(token) => p.first = Some(token),
-                                Err(error) => outcome = Err(error),
-                            }
+                            p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
                             Ok(())
                         })?;
-                        if let Err(error) = outcome {
-                            return Ok(Err(error));
-                        }
                     }
                     if effective_neural(neural, &p.job.probe) {
                         let open = open_draft_point(&p.plan, p.chunks, end, engine.open_draft_at_points());
@@ -3212,17 +3206,25 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             if sidecar_turn.as_deref().is_some_and(crate::shared::gpu_turn::GpuTurn::is_closed) {
                 anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
             }
+            let mut terminal_error: Option<anyhow::Error> = None;
             let mut finished = finished.into_iter();
             while let Some((mut p, prefilled)) = finished.next() {
                 let (placement, resume) = (p.placement.clone(), p.resume);
-                if let Err(error) = &prefilled {
+                let failed_step = prefilled.is_err();
+                let prefilled = prefilled.and_then(|()| {
+                    engine.require_live().inspect_err(|_| p.failure = PrefillFailure::FailedPass)
+                });
+                if let Err(error) = prefilled {
                     let _sidecar = if p.failure == PrefillFailure::Cancelled {
                         crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?
                     } else {
                         None
                     };
-                    p.retire(family, cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
+                    p.retire(family, cache, &mut free_slots, geometry.family, &error, || engine.cancel(&placement));
                     accepted_events.retire(&p.job.events);
+                    if failed_step && terminal_error.is_none() && engine.require_live().is_err() {
+                        terminal_error = Some(error);
+                    }
                     continue;
                 }
                 // A whole-prompt hit selects from its retained logits; a prefill selected already.
@@ -3332,6 +3334,10 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     return Err(turn_error);
                 }
             }
+            if let Some(error) = terminal_error {
+                return Err(error);
+            }
+            engine.require_live()?;
             prefills.settle(!active.is_empty());
             engine.poll_elastic_vmm(cache, family)?;
             engine.on_active_requests_changed(active.len() + stalled.len() + prefills.len());
@@ -7785,6 +7791,359 @@ mod probed_decode_tests {
                 assert!(free.is_empty(), "slots must stay quarantined on failed compute drain");
                 for page in owned_pages {
                     assert_eq!(cache.pool().refs(page), 1, "page {page} must stay quarantined");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Review #5499 (R3): post-prefill constraint-building (`push_next_with_stop`)
+    /// and `take` failures (both sampling `NonFinite` and grammar `accept` rejection)
+    /// must escape `guard_step_consumer` so guarded backends drain or quarantine
+    /// queued compute work BEFORE `FailedPass` / `release_failed` touches placement,
+    /// while non-guarded sibling families keep identical recoverable `FailedPass` behavior.
+    #[test]
+    fn single_prefill_guards_constraint_and_take_failures_before_release_failed() -> Result<()> {
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use cuteafd_core::memory_layout::Tag;
+        use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixConfig, ReuseRule, TailCopy};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::cell::Cell;
+
+        const VOCAB: usize = 256;
+
+        #[derive(Clone, Copy, Debug)]
+        enum FaultKind {
+            ConstraintMask,
+            TakeSamplingNonFinite,
+            TakeGrammarAccept,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum GuardMode {
+            Guarded { fail_compute_drain: bool },
+            Unguarded,
+        }
+
+        #[derive(Clone)]
+        struct Placed { len: usize, slot: i32, pages: Vec<u32> }
+        impl Placement for Placed {
+            fn len(&self) -> usize { self.len }
+            fn set_len(&mut self, len: usize) { self.len = len; }
+            fn units(&self) -> &[u32] { &self.pages }
+            fn slot(&self) -> i32 { self.slot }
+            fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        }
+
+        #[derive(Default)]
+        struct Draft;
+        impl DraftState for Draft {
+            fn pending_rows(&self) -> usize { 0 }
+            fn close(&mut self, _: u32) {}
+        }
+
+        struct GuardedFamily {
+            events: std::rc::Rc<RefCell<Vec<&'static str>>>,
+            quarantined: std::rc::Rc<Cell<bool>>,
+        }
+        impl PrefixFamily for GuardedFamily {
+            type Placement = Placed;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 4,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("guarded_prefill_fixture", 64, false, false, false)
+            }
+            fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
+            fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+            fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> {
+                self.events.borrow_mut().push("family_drain");
+                if self.quarantined.get() {
+                    return Err("storage retained after failed compute drain".into());
+                }
+                Ok(())
+            }
+            fn page_segments(&self, _: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+        }
+
+        struct PrefillGuardedBackend<'a> {
+            library: &'a NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            mode: GuardMode,
+            nan_first_prefill: bool,
+            prefill_calls: Cell<usize>,
+            terminal: Cell<bool>,
+            quarantined: std::rc::Rc<Cell<bool>>,
+            events: std::rc::Rc<RefCell<Vec<&'static str>>>,
+            admitted_slots: RefCell<Vec<i32>>,
+            admitted_pages: RefCell<Vec<u32>>,
+            shutdown_pool: RefCell<Option<(usize, Vec<u32>)>>,
+        }
+        impl<'a> Backend<'a> for PrefillGuardedBackend<'a> {
+            type Placement = Placed;
+            type Draft = Draft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = GuardedFamily;
+            fn geometry(&self) -> Geometry {
+                Geometry { family: "qwen4", vocab_size: VOCAB, max_context: 256, slots: 1, prefill_rows: 64, decode_rows: 4 }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(GuardedFamily, PrefixCache<HostCopyEngine<'a>, ()>)> {
+                let family = GuardedFamily {
+                    events: std::rc::Rc::clone(&self.events),
+                    quarantined: std::rc::Rc::clone(&self.quarantined),
+                };
+                let cache = PrefixCache::<HostCopyEngine<'a>>::new(
+                    family.layout(),
+                    PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                let media = RequestMedia::new(Vec::new(), 8, tokens.len())?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+            fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed {
+                self.admitted_slots.borrow_mut().push(slot);
+                self.admitted_pages.borrow_mut().extend_from_slice(&pages);
+                Placed { len: 0, slot, pages }
+            }
+            fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+            fn history(&self, _: &Placed) {}
+            fn require_live(&self) -> Result<()> {
+                anyhow::ensure!(!self.terminal.get(), "terminal after failed guarded prefill consumer");
+                Ok(())
+            }
+            fn prefill_device(&self, p: &mut Placed, tokens: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.events.borrow_mut().push("prefill_device");
+                let call = self.prefill_calls.get();
+                self.prefill_calls.set(call + 1);
+                p.len += tokens.len();
+                let bytes: Vec<u8> = if self.nan_first_prefill && call == 0 {
+                    (0..VOCAB).flat_map(|_| f32::NAN.to_le_bytes()).collect()
+                } else {
+                    (0..VOCAB).flat_map(|v| (if v == 0 { 10.0f32 } else { 0.0f32 }).to_le_bytes()).collect()
+                };
+                self.library.copy_h2d(self.head, &bytes)?;
+                Ok(Some(DeviceLogits { ptr: self.head.ptr, rows: 1, vocab: VOCAB, stride: VOCAB, stream: self.stream, greedy: None }))
+            }
+            fn verify_device(&self, _: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn score_device(&self, _: &mut [(&mut Placed, &[u32])], _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
+            fn draft(&self, _: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> { unreachable!() }
+            fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+            fn cancel(&self, _: &Placed) -> Result<()> {
+                self.events.borrow_mut().push("cancel");
+                anyhow::ensure!(!self.quarantined.get(), "storage retained after failed compute drain");
+                Ok(())
+            }
+            fn guard_step_consumer<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> where Self: Sized {
+                match self.mode {
+                    GuardMode::Unguarded => body(),
+                    GuardMode::Guarded { fail_compute_drain } => {
+                        self.events.borrow_mut().push("guard_enter");
+                        let res = body();
+                        if res.is_err() {
+                            self.events.borrow_mut().push("compute_drain");
+                            self.terminal.set(true);
+                            if fail_compute_drain {
+                                self.quarantined.set(true);
+                            }
+                        }
+                        res
+                    }
+                }
+            }
+            fn shutdown_elastic_vmm(
+                &self,
+                cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+                _: &GuardedFamily,
+            ) -> Result<()> {
+                let refs = self.admitted_pages.borrow().iter().map(|&p| cache.pool().refs(p)).collect();
+                *self.shutdown_pool.borrow_mut() = Some((cache.pool().free(), refs));
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, VOCAB * 4, Tag::workspace("test/guarded-prefill-head"))?;
+        let dir = loop_abort_tests::byte_tokenizer();
+
+        for fault in [
+            FaultKind::ConstraintMask,
+            FaultKind::TakeSamplingNonFinite,
+            FaultKind::TakeGrammarAccept,
+        ] {
+            let expected_msg = match fault {
+                FaultKind::ConstraintMask => "scripted matcher fill_bitmask after stop accepted",
+                FaultKind::TakeSamplingNonFinite => "sampling: NonFinite",
+                FaultKind::TakeGrammarAccept => "emitted token violates request grammar",
+            };
+            for mode in [
+                GuardMode::Guarded { fail_compute_drain: false },
+                GuardMode::Guarded { fail_compute_drain: true },
+                GuardMode::Unguarded,
+            ] {
+                let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+                let quarantined = std::rc::Rc::new(Cell::new(false));
+                let engine = PrefillGuardedBackend {
+                    library: &library,
+                    head: head.buffer,
+                    stream: stream.raw,
+                    profile: RefCell::new([0.0; 2]),
+                    mode,
+                    nan_first_prefill: matches!(fault, FaultKind::TakeSamplingNonFinite),
+                    prefill_calls: Cell::new(0),
+                    terminal: Cell::new(false),
+                    quarantined: std::rc::Rc::clone(&quarantined),
+                    events: std::rc::Rc::clone(&events),
+                    admitted_slots: RefCell::new(Vec::new()),
+                    admitted_pages: RefCell::new(Vec::new()),
+                    shutdown_pool: RefCell::new(None),
+                };
+                let (tx, mut rx) = mpsc::channel(4);
+                let (mut failing_req, mut failing_ev) = testing::native_request("a", 1);
+                match fault {
+                    FaultKind::ConstraintMask => {
+                        failing_req.constraint = Some(cuteafd_api::openai::NativeConstraint("__test_failing_mask__".into()));
+                    }
+                    FaultKind::TakeGrammarAccept => {
+                        failing_req.constraint = Some(cuteafd_api::openai::NativeConstraint("__test_rejecting_accept__".into()));
+                    }
+                    FaultKind::TakeSamplingNonFinite => {}
+                }
+                tx.blocking_send(failing_req)?;
+                let mut sibling_ev = if matches!(mode, GuardMode::Unguarded) {
+                    let (ok_req, ok_ev) = testing::native_request("b", 1);
+                    tx.blocking_send(ok_req)?;
+                    Some(ok_ev)
+                } else {
+                    None
+                };
+                drop(tx);
+
+                let stats = Mutex::new(serde_json::Value::Null);
+                let mut media = MediaAdmission::new(
+                    cuteafd_engine::media::EmbeddingCache::new(0),
+                    crate::shared::qwen::Encoder::Off,
+                    4,
+                );
+                let health = crate::shared::api::EngineHealth::new();
+                let _health_guard = crate::shared::api::scope_engine_health(health);
+                let res = schedule(
+                    &engine,
+                    dir.path(),
+                    &mut rx,
+                    &stats,
+                    1,
+                    Drafts::None,
+                    DraftLength::default(),
+                    vec![],
+                    DecodeShareArgs { decode_share: 0.2 },
+                    &PrefixArgs::sidecar_device_only(1),
+                    LoopAbortConfig::default(),
+                    SelectPlacement::Host,
+                    &mut media,
+                    None,
+                    None,
+                    || Ok(()),
+                );
+
+                // The failing request always gets Ready followed by a Worker error containing the root cause.
+                let mut failing_err = None;
+                while let Ok(item) = failing_ev.try_recv() {
+                    if let Err(NativeFailure::Worker(msg)) = item {
+                        failing_err = Some(msg);
+                    }
+                }
+                let failing_err = failing_err.unwrap_or_else(|| panic!("{fault:?}/{mode:?}: missing Worker error"));
+                assert!(failing_err.contains(expected_msg), "{fault:?}/{mode:?}: unexpected client error: {failing_err}");
+
+                let trace_events = events.borrow().clone();
+                let (pool_free, page_refs) = engine.shutdown_pool.borrow().clone().expect("shutdown pool snapshot");
+                match mode {
+                    GuardMode::Guarded { fail_compute_drain: false } => {
+                        let err = res.expect_err("guarded post-prefill failure must propagate terminal error");
+                        assert!(format!("{err:#}").contains(expected_msg), "{fault:?}: unexpected schedule err: {err:#}");
+                        assert!(engine.require_live().is_err(), "{fault:?}: guarded backend must be terminal");
+                        assert_eq!(
+                            trace_events,
+                            ["prefill_device", "guard_enter", "compute_drain", "cancel", "family_drain"],
+                            "{fault:?}: compute drain must precede release_failed cancel/family_drain"
+                        );
+                        assert_eq!(pool_free, 4, "{fault:?}: drained pages must recycle");
+                        assert_eq!(page_refs, [0], "{fault:?}: drained page refcount must drop to 0");
+                    }
+                    GuardMode::Guarded { fail_compute_drain: true } => {
+                        let err = res.expect_err("guarded post-prefill failure must propagate terminal error");
+                        assert!(format!("{err:#}").contains(expected_msg), "{fault:?}: unexpected schedule err: {err:#}");
+                        assert!(engine.require_live().is_err(), "{fault:?}: guarded backend must be terminal");
+                        assert_eq!(
+                            trace_events,
+                            ["prefill_device", "guard_enter", "compute_drain", "cancel"],
+                            "{fault:?}: failed compute drain must abort cancel before family_drain or page recycle"
+                        );
+                        assert_eq!(pool_free, 3, "{fault:?}: failed compute drain must quarantine KV page");
+                        assert_eq!(page_refs, [1], "{fault:?}: quarantined page must stay pinned at refcount 1");
+                    }
+                    GuardMode::Unguarded => {
+                        res.unwrap_or_else(|e| panic!("{fault:?}: unguarded sibling backend must stay live: {e:#}"));
+                        assert!(engine.require_live().is_ok(), "{fault:?}: unguarded backend must remain live");
+                        // With `slots: 1`, request 2 cannot be admitted until request 1's
+                        // `FailedPass` / `release_failed` drains and recycles slot 0.
+                        assert_eq!(
+                            *engine.admitted_slots.borrow(),
+                            [0, 0],
+                            "{fault:?}: unguarded sibling request must reuse slot 0 recycled by release_failed"
+                        );
+                        assert_eq!(
+                            trace_events,
+                            ["prefill_device", "cancel", "family_drain", "prefill_device", "cancel"],
+                            "{fault:?}: unguarded backend must drain failed pass then continue serving"
+                        );
+                        let mut finished_ok = false;
+                        while let Ok(item) = sibling_ev.as_mut().unwrap().try_recv() {
+                            if matches!(item?, InferenceChunk::Finish { .. }) {
+                                finished_ok = true;
+                            }
+                        }
+                        assert!(finished_ok, "{fault:?}: sibling request must finish cleanly after unguarded FailedPass");
+                        assert_eq!(pool_free, 4, "{fault:?}: all pages must be free after clean unguarded exit");
+                    }
                 }
             }
         }
