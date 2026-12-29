@@ -6838,7 +6838,7 @@ mod probed_decode_tests {
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let geometry = engine.geometry();
         let family = Family::default();
@@ -6857,7 +6857,7 @@ mod probed_decode_tests {
         let mut policy = Some(Policy::new(DraftLength::default(), 3, cuteafd_core::HeadScore::Probability));
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         for round in 0..2 {
