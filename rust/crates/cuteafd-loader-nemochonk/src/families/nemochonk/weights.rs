@@ -145,9 +145,13 @@ fn parse_routed_expert(tail: &str, num_experts: usize) -> Option<usize> {
     if expert >= num_experts {
         return None;
     }
+    if matches!(member, "gate_up" | "up" | "down") {
+        return Some(expert);
+    }
     let (proj, suffix) = member.split_once('.')?;
-    (matches!(proj, "w1" | "w2")
-        && (matches!(suffix, "weight" | "weight_scale") || is_exl3_member(suffix)))
+    ((matches!(proj, "w1" | "w2" | "gate_up" | "up" | "down")
+        && matches!(suffix, "weight" | "weight_scale"))
+        || (matches!(proj, "w1" | "w2") && is_exl3_member(suffix)))
     .then_some(expert)
 }
 
@@ -417,19 +421,25 @@ pub fn share(cfg: &NemoChonkConfig, p: Part, ranks: usize) -> Option<Share> {
     })
 }
 
-/// Mode-aware TP1/TP2 coordinator weight distribution:
-/// matches [`share`] everywhere except at TP2, where
-/// - a trellis LM head whose halves are whole H128 blocks is split by outputs: both cards then work
-///   on one head pass, which reads 1.1 GB of weights on Flash, four times per step with the drafter;
-/// - `SharedExpert` under H128-aligned `Exl3Compact` / `Fitq2Native` / `Fp8Block128` cores alternates
-///   whole blocks across ranks (`block % ranks`) when `shared_w / ranks` is not divisible by 128.
-pub fn share_for_mode(
+/// Mode-aware TP1/TP2 coordinator weight distribution with explicit control over whether the
+/// vocabulary head (`output`) is stored as a trellis projection (`head_is_trellis`).
+///
+/// When `output.weight` is decoded BF16 (e.g. FITQ 2.0 `Kind::InputRotated` via `Bf16Rows`),
+/// `head_is_trellis` is `false`, so the head stays whole on `head_rank(ranks)` rather than
+/// attempting a TP2 trellis split.
+pub fn share_for_compact(
     cfg: &NemoChonkConfig,
     p: Part,
     ranks: usize,
     mode: CoreNumericsMode,
+    head_is_trellis: bool,
 ) -> Option<Share> {
-    if ranks > 1 && p == Part::Head && mode.is_trellis() && core::head_splits_h128(cfg, ranks) {
+    if ranks > 1
+        && p == Part::Head
+        && head_is_trellis
+        && mode.is_trellis()
+        && core::head_splits_h128(cfg, ranks)
+    {
         return Some(Share::Split);
     }
     if ranks > 1 && (mode.is_trellis() || mode.is_block_fp8()) {
@@ -442,9 +452,29 @@ pub fn share_for_mode(
     share(cfg, p, ranks)
 }
 
+/// Mode-aware TP1/TP2 coordinator weight distribution assuming a trellis head under trellis modes.
+pub fn share_for_mode(
+    cfg: &NemoChonkConfig,
+    p: Part,
+    ranks: usize,
+    mode: CoreNumericsMode,
+) -> Option<Share> {
+    share_for_compact(cfg, p, ranks, mode, true)
+}
+
+/// Whether the vocabulary head runs as one half per card given whether `output` is trellis-stored.
+pub fn splits_head_with(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    mode: CoreNumericsMode,
+    head_is_trellis: bool,
+) -> bool {
+    share_for_compact(cfg, Part::Head, ranks, mode, head_is_trellis) == Some(Share::Split)
+}
+
 /// Whether the vocabulary head runs as one half per card ([`share_for_mode`]).
 pub fn splits_head(cfg: &NemoChonkConfig, ranks: usize, mode: CoreNumericsMode) -> bool {
-    share_for_mode(cfg, Part::Head, ranks, mode) == Some(Share::Split)
+    splits_head_with(cfg, ranks, mode, true)
 }
 
 /// Owner name of a vocabulary head allocation: plain on the card that selects, with the rank on the other.
@@ -639,6 +669,7 @@ pub fn trunk_core_regions_with_compact(
         return trunk_core_regions(cfg, tensors, mode, rank, ranks);
     }
     let stems = qscale_stems(tensors);
+    let head_is_trellis = mode.is_trellis() && compact_core.contains_key("output");
     let mut gdp_conv: BTreeMap<usize, u64> = BTreeMap::new();
     let mut regions = Vec::new();
     for (name, _, raw_bytes) in tensors {
@@ -652,7 +683,7 @@ pub fn trunk_core_regions_with_compact(
         {
             continue;
         }
-        let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+        let Some(sh) = share_for_compact(cfg, p, ranks, mode, head_is_trellis) else { continue };
         if let Part::Gdp { block } = p {
             let sub = cfg.blocks[block].mixer_sublayer;
             if let Some(tail) = name.strip_prefix(&format!("layers.{sub}.attention.")) {
@@ -711,7 +742,7 @@ pub fn trunk_core_regions_with_compact(
             if !is_trunk_core(p) {
                 continue;
             }
-            let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+            let Some(sh) = share_for_compact(cfg, p, ranks, mode, head_is_trellis) else { continue };
             let layout = match sh {
                 Share::Whole(owner) => {
                     if owner != rank {

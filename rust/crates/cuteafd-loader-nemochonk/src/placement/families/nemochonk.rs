@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
     config::{CoreNumericsMode, NemoChonkConfig},
-    weights::{head_owner, head_rank, splits_head, MtpExpertBackend, Packed, RoutedBackend, RoutedLayer},
+    weights::{head_owner, head_rank, splits_head_with, MtpExpertBackend, Packed, RoutedBackend, RoutedLayer},
     workspace::{self, RankStep},
 };
 
@@ -1009,7 +1009,12 @@ pub fn contract(
                 owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
             }
         }
-        let split_head = splits_head(cfg, gpus, inv.core_mode);
+        let split_head = splits_head_with(
+            cfg,
+            gpus,
+            inv.core_mode,
+            inv.compact_core.contains_key("output"),
+        );
         if split_head {
             let rows = usize::try_from(s.decode_rows).map_err(|_| Refusal::Overflow("nemochonk head rows"))?;
             let half = HalfHeadLayout::new(rows, cfg.vocab_size, gpu == head).map_err(refusal)?;
@@ -2409,6 +2414,11 @@ pub fn admit_with_boundary(
     ensure!(
         inv.routed_backend.is_exl3(),
         "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires a native FITQ 2.0 checkpoint"
+    );
+    ensure!(
+        !catalog.is_ragged && view.fitq2().is_none_or(|m| m.ragged.is_none()),
+        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} does not yet support ragged FITQ 2.0 checkpoints; \
+         use EXPERT_SWAP_BOUNDARY=off"
     );
     // NemoChonk FITQ 2.0 `catalog.routed` is unconditionally `SlotPrograms` (slot-ABI).
     if online_mode {

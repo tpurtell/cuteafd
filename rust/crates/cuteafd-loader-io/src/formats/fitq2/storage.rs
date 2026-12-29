@@ -103,28 +103,278 @@ pub(super) fn read(
     root: &Value,
     index: &Value,
     forms: Forms,
+    names_layers: &str,
+    names_experts: &str,
+    ragged: Option<&RaggedExpertIntermediate>,
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
-    read_filtered(dir, root, index, forms, None)
+    read_filtered(dir, root, index, forms, names_layers, names_experts, ragged, None)
 }
 
 /// Validate the full manifest and index JSON, then open and validate only the physical shards
 /// needed for records matching `select` (plus their referenced `sign_in` records). Returns only
 /// those selected records and their `sign_in` records so callers can never observe unopened parts.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_role(
     dir: &Path,
     root: &Value,
     index: &Value,
     forms: Forms,
+    names_layers: &str,
+    names_experts: &str,
+    ragged: Option<&RaggedExpertIntermediate>,
     select: impl Fn(&str) -> bool,
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
-    read_filtered(dir, root, index, forms, Some(&select))
+    read_filtered(
+        dir,
+        root,
+        index,
+        forms,
+        names_layers,
+        names_experts,
+        ragged,
+        Some(&select),
+    )
 }
 
+/// Validate `FORMAT-3b.md` §1 ragged-expert record invariants over the full manifest tensor map:
+/// - Every listed layer key in `meta.ragged_expert_intermediate.layers` exists and has exact
+///   contiguous experts `0..blocks.len()`.
+/// - Every expert `e` in a listed layer matches `128 * n_e` on its `down` columns, its `down`
+///   `sign_in` record (`kind == "signs"`, `n == 128 * n_e`, `block == 128`, NOT shared across
+///   experts in the layer), and its `gate_up` / `gate`+`up` / `up` / `w1` rows (consistent
+///   gated `2 * 128 * n_e` vs ungated `128 * n_e` across the entire layer).
+/// - Every unlisted routed layer has uniform intermediate width across all its experts (family
+///   catalogs additionally enforce equality with `config.json`/`params.json` full width).
+fn validate_ragged_records(
+    tensors: &serde_json::Map<String, Value>,
+    records: &[(String, Record)],
+    names_layers: &str,
+    names_experts: &str,
+    ragged: Option<&RaggedExpertIntermediate>,
+) -> Result<()> {
+    #[derive(Default)]
+    struct RawExpert<'a> {
+        gate_up: Option<(&'a str, &'a Record)>,
+        gate: Option<(&'a str, &'a Record)>,
+        gate_is_w1: bool,
+        up: Option<(&'a str, &'a Record)>,
+        down: Option<(&'a str, &'a Record)>,
+    }
+
+    let mut by_layer: BTreeMap<String, (&str, BTreeMap<usize, RawExpert<'_>>)> = BTreeMap::new();
+    for (name, rec) in records {
+        if !matches!(rec.kind, Kind::Linear { .. }) {
+            continue;
+        }
+        let Some((key, layer_prefix, expert, proj)) =
+            parse_routed_record_key(name, names_layers, names_experts)
+        else {
+            continue;
+        };
+        let entry = by_layer
+            .entry(key.clone())
+            .or_insert_with(|| (layer_prefix, BTreeMap::new()));
+        ensure!(
+            entry.0 == layer_prefix,
+            "layer {key:?} mixes routed record prefixes {:?} and {layer_prefix:?}",
+            entry.0
+        );
+        let raw = entry.1.entry(expert).or_default();
+        match proj {
+            "gate_up" | "gate_up_proj" => {
+                ensure!(
+                    raw.gate_up.replace((name.as_str(), rec)).is_none(),
+                    "{name}: duplicate gate_up record"
+                );
+            }
+            "gate" | "gate_proj" => {
+                ensure!(
+                    raw.gate.replace((name.as_str(), rec)).is_none(),
+                    "{name}: duplicate gate record"
+                );
+                raw.gate_is_w1 = false;
+            }
+            "w1" => {
+                ensure!(
+                    raw.gate.replace((name.as_str(), rec)).is_none(),
+                    "{name}: duplicate w1 record"
+                );
+                raw.gate_is_w1 = true;
+            }
+            "up" | "up_proj" | "w3" => {
+                ensure!(
+                    raw.up.replace((name.as_str(), rec)).is_none(),
+                    "{name}: duplicate up record"
+                );
+            }
+            "down" | "down_proj" | "w2" => {
+                ensure!(
+                    raw.down.replace((name.as_str(), rec)).is_none(),
+                    "{name}: duplicate down record"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if let Some(ragged) = ragged {
+        for key in ragged.layers.keys() {
+            ensure!(
+                by_layer.contains_key(key),
+                "meta.{RAGGED_FEATURE}.layers.{key} has no routed expert records in manifest"
+            );
+        }
+    }
+
+    for (key, (layer_prefix, experts)) in by_layer {
+        let listed = ragged.and_then(|r| r.layers.get(&key));
+        if let Some(summary) = listed {
+            ensure!(
+                experts.len() == summary.blocks.len()
+                    && experts.keys().copied().eq(0..summary.blocks.len()),
+                "meta.{RAGGED_FEATURE}.layers.{key}: expected contiguous experts 0..{}, found {}",
+                summary.blocks.len(),
+                experts.len()
+            );
+            let mut layer_hidden: Option<usize> = None;
+            let mut layer_halves: Option<usize> = None;
+            let mut down_signs_seen: BTreeSet<&str> = BTreeSet::new();
+            for (e, raw) in experts {
+                let n_e = summary.blocks[e];
+                let expected_i = n_e
+                    .checked_mul(128)
+                    .context("ragged expert intermediate overflow")?;
+                let (down_name, down_rec) = raw.down.with_context(|| {
+                    format!("{layer_prefix} expert {e}: missing down record for ragged layer {key:?}")
+                })?;
+                let [down_n, down_k] = down_rec.shape.as_slice() else {
+                    bail!("{down_name}: expected 2D down shape, found {:?}", down_rec.shape);
+                };
+                ensure!(
+                    *down_k == expected_i,
+                    "{down_name}: ragged down K={down_k} differs from summary 128*n_e={expected_i} (n_e={n_e})"
+                );
+                if let Some(h) = layer_hidden {
+                    ensure!(
+                        h == *down_n,
+                        "{down_name}: inconsistent hidden dim {down_n} (expected {h})"
+                    );
+                } else {
+                    layer_hidden = Some(*down_n);
+                }
+                let Kind::Linear { sign_in, .. } = &down_rec.kind else {
+                    unreachable!();
+                };
+                let sign_val = tensors.get(sign_in).with_context(|| {
+                    format!("{down_name}: missing down sign_in {sign_in:?}")
+                })?;
+                ensure!(
+                    sign_val["kind"] == "signs"
+                        && sign_val["block"] == 128
+                        && sign_val["n"] == expected_i,
+                    "{down_name}: sign_in {sign_in:?} must be signs with block=128 and n={expected_i}"
+                );
+                ensure!(
+                    down_signs_seen.insert(sign_in.as_str()),
+                    "{down_name}: ragged layer {key:?} shares down sign_in {sign_in:?} across experts (must be one record per expert)"
+                );
+                let hidden = *down_n;
+                let halves = match (raw.gate_up, raw.gate, raw.up) {
+                    (Some((fc1_name, fc1_rec)), None, None) => {
+                        let [fc1_n, fc1_k] = fc1_rec.shape.as_slice() else {
+                            bail!("{fc1_name}: expected 2D gate_up shape");
+                        };
+                        ensure!(
+                            *fc1_k == hidden,
+                            "{fc1_name}: gate_up K={fc1_k} differs from down hidden {hidden}"
+                        );
+                        if *fc1_n == expected_i {
+                            1usize
+                        } else if *fc1_n == expected_i * 2 {
+                            2usize
+                        } else {
+                            bail!(
+                                "{fc1_name}: ragged gate_up N={fc1_n} matches neither ungated {expected_i} nor gated {}",
+                                expected_i * 2
+                            );
+                        }
+                    }
+                    (None, Some((g_name, g_rec)), Some((u_name, u_rec))) => {
+                        ensure!(
+                            g_rec.shape == [expected_i, hidden],
+                            "{g_name}: ragged gate shape {:?} differs from [{expected_i}, {hidden}]",
+                            g_rec.shape
+                        );
+                        ensure!(
+                            u_rec.shape == [expected_i, hidden],
+                            "{u_name}: ragged up shape {:?} differs from [{expected_i}, {hidden}]",
+                            u_rec.shape
+                        );
+                        2usize
+                    }
+                    (None, None, Some((u_name, u_rec))) => {
+                        ensure!(
+                            u_rec.shape == [expected_i, hidden],
+                            "{u_name}: ragged up shape {:?} differs from [{expected_i}, {hidden}]",
+                            u_rec.shape
+                        );
+                        1usize
+                    }
+                    (None, Some((w1_name, w1_rec)), None) if raw.gate_is_w1 => {
+                        ensure!(
+                            w1_rec.shape == [expected_i, hidden],
+                            "{w1_name}: ragged w1 shape {:?} differs from [{expected_i}, {hidden}]",
+                            w1_rec.shape
+                        );
+                        1usize
+                    }
+                    _ => bail!(
+                        "{layer_prefix} expert {e}: invalid FC1 projection set in ragged layer {key:?}"
+                    ),
+                };
+                if let Some(prev) = layer_halves {
+                    ensure!(
+                        prev == halves,
+                        "{layer_prefix} expert {e}: inconsistent gated/ungated FC1 halves ({halves} vs {prev})"
+                    );
+                } else {
+                    layer_halves = Some(halves);
+                }
+            }
+        } else {
+            // Unlisted routed layer: every expert must share one uniform intermediate width.
+            let mut uniform_i: Option<usize> = None;
+            for (e, raw) in experts {
+                let Some((down_name, down_rec)) = raw.down else {
+                    continue;
+                };
+                let [_, down_k] = down_rec.shape.as_slice() else {
+                    continue;
+                };
+                if let Some(prev) = uniform_i {
+                    ensure!(
+                        prev == *down_k,
+                        "{down_name}: unlisted routed layer {key:?} has ragged expert {e} width {down_k} != {prev} \
+                         without listing it in meta.{RAGGED_FEATURE}.layers"
+                    );
+                } else {
+                    uniform_i = Some(*down_k);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_filtered(
     dir: &Path,
     root: &Value,
     index: &Value,
     forms: Forms,
+    names_layers: &str,
+    names_experts: &str,
+    ragged: Option<&RaggedExpertIntermediate>,
     select: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
     let shards: Vec<Shard> = serde_json::from_value(root["meta"]["shards"].clone())?;
@@ -183,6 +433,7 @@ fn read_filtered(
         ));
     }
     ensure!(parts.len() == weights.len(), "orphan weight_map entry");
+    validate_ragged_records(tensors, &records, names_layers, names_experts, ragged)?;
     let named = |i: usize| shards[i].file == if shards.len() == 1 {
         "model.safetensors".into()
     } else {

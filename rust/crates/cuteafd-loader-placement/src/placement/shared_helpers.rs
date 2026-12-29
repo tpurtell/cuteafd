@@ -597,6 +597,9 @@ mod tests {
                 a8: cuteafd_loader_io::formats::fitq2::A8Block::Default,
                 weights_sha256: "test".into(),
                 addendum: None,
+                names_layers: String::new(),
+                names_experts: String::new(),
+                ragged: None,
             };
             assert_eq!(engram_row_bytes_from_fitq2_manifest(&manifest)?, expected_w);
             let opaque_headers: Vec<_> = manifest

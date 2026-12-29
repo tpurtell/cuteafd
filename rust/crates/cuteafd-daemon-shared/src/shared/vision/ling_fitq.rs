@@ -325,6 +325,9 @@ impl Sources {
             a8: m.a8,
             weights_sha256: m.weights_sha256.clone(),
             addendum: None,
+            names_layers: m.names_layers.clone(),
+            names_experts: m.names_experts.clone(),
+            ragged: m.ragged.clone(),
         };
         Ok((
             Self {

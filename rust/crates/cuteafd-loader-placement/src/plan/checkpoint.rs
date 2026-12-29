@@ -39,6 +39,38 @@ pub fn plain_config_name(snapshot: &Path) -> &'static str {
     }
 }
 
+/// Read the plain-checkpoint configuration JSON, merging companion `params.json` (with full
+/// geometry cross-check) when a NemoChonk HF `config.json` sits beside `params.json`.
+pub fn read_plain_config(snapshot: &Path) -> Result<Value> {
+    let config_name = plain_config_name(snapshot);
+    let config = read_json(&snapshot.join(config_name))?;
+    if config_name == "config.json" {
+        let params_path = snapshot.join("params.json");
+        if params_path.is_file() {
+            let params = read_json(&params_path)?;
+            if header_policy::is_nemochonk_hf_config(&config)
+                || header_policy::is_nemochonk_config(&params)
+            {
+                if header_policy::is_nemochonk_config(&config) {
+                    header_policy::cross_check_nemochonk_config_and_params(&config, &params)?;
+                    return Ok(config);
+                }
+                return header_policy::merge_nemochonk_config_with_params(&config, &params);
+            }
+        } else if header_policy::is_nemochonk_hf_config(&config)
+            && !header_policy::is_nemochonk_config(&config)
+            && (cuteafd_loader_io::formats::fitq2::detected(&config)
+                || config.get("num_hidden_layers").is_some())
+        {
+            anyhow::bail!(
+                "NemoChonk HF config.json requires companion params.json for architecture metadata \
+                 (vision_encoder, rope_theta, dsa.sharing, router_bias_space, shortcut_moe_pos1)"
+            );
+        }
+    }
+    Ok(config)
+}
+
 /// The checkpoint as a message names it: `org/model` from a Hugging Face snapshot path, else the path itself.
 pub fn model_name(snapshot: &Path) -> String {
     snapshot.ancestors().find_map(|dir| {

@@ -536,8 +536,7 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader_plan::plan
     let config = match selected {
         Some(config) => config,
         None if vision != MediaMode::Off || audio != MediaMode::Off => {
-            let name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(options.snapshot);
-            cuteafd_loader_io::read_json_file(&options.snapshot.join(name))?
+            cuteafd_loader_placement::plan::checkpoint::read_plain_config(options.snapshot)?
         }
         None => serde_json::Value::Null,
     };
