@@ -36,7 +36,7 @@ pub fn install_sidecar_graph_growth(devices: &[i32], owners: impl Iterator<Item 
 }
 
 /// Named runtime items for an allocating layout with a live coordinator sample.
-pub fn items(rank: usize, occupied: u64, detail: &str) -> impl Iterator<Item> {
+pub fn items(rank: usize, occupied: u64, detail: &str) -> impl Iterator<Item = Item> {
     let sample = Item::new(Category::Runtime, "sampled baseline", detail, occupied, Basis::Exact);
     let growth = SIDECAR_GROWTH_BY_RANK.get().and_then(|ranks| ranks.get(rank)).copied().unwrap_or(0);
     std::iter::once(sample).chain((growth > 0).then(|| {
