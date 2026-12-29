@@ -637,6 +637,115 @@ def compile_nvfp4_w4a16_linear(
     )
 
 
+# Native #1405 packed plain8 (rot_in=128, rot_out=64) kv_a & V4.1 fq6 vision (rot_in=128, rot_out=1).
+FITQ2_PLAIN8_ROT64_DECODE_ROWS = 129
+FITQ2_V41_VISION_SPECS = (
+    (1024, 3072, 9216, True),
+    (1024, 1024, 9216, True),
+    (1024, 5632, 9216, False),
+    (2816, 1024, 9216, False),
+    (9216, 5120, 1024, True),
+    (5120, 5120, 1024, True),
+)
+
+
+def _compile_fitq2_plain8_rot64(
+    k: int,
+    n: int,
+    phase: str,
+    max_rows: int,
+    precision: str,
+    *,
+    output_dtype: str = "bf16",
+    prerotated: bool = False,
+    live_rows: bool = False,
+):
+    from b12x.integration.cuteafd.fitq2_non128 import (
+        compile_fitq2_plain8_rot64_decode_aot,
+        compile_fitq2_plain8_rot64_prefill_aot,
+    )
+    fn = compile_fitq2_plain8_rot64_decode_aot if phase == "decode" else compile_fitq2_plain8_rot64_prefill_aot
+    return fn(
+        input_features=k,
+        output_features=n,
+        max_rows=max_rows,
+        precision=precision,
+        output_dtype=output_dtype,
+        prerotated=prerotated,
+        live_rows=live_rows,
+    )
+
+
+def _compile_fitq2_fq6_vision(
+    k: int,
+    n: int,
+    rot_in: int,
+    max_rows: int,
+    *,
+    precision: str = "a8",
+    output_dtype: str = "bf16",
+    has_bias: bool = False,
+):
+    from b12x.integration.cuteafd.fitq2_non128 import compile_fitq2_fq6_vision_aot
+    return compile_fitq2_fq6_vision_aot(
+        input_features=k,
+        output_features=n,
+        rot_in=rot_in,
+        max_rows=max_rows,
+        precision=precision,
+        output_dtype=output_dtype,
+        has_bias=has_bias,
+    )
+
+
+def fitq2_non128_work(dense_families, geometries, *, prefill_rows: int = 4096) -> list:
+    """Opt-in native #1405 FITQ 2.0 non-128x128 packed programs (plain8 rot_out=64 kv_a + V4.1 fq6 vision)."""
+    out = []
+    plain8_shapes: list[tuple[int, int]] = []
+    if "ling33" in dense_families or "ling33" in geometries:
+        plain8_shapes.append((4096, 576))
+    if "glm54" in dense_families or "glm54" in geometries or "glm54_tp2" in geometries:
+        plain8_shapes.append((6144, 576))
+    for k, n in plain8_shapes:
+        for live in (False, True):
+            live_tag = "_live" if live else ""
+            out.append((
+                "fitq2",
+                f"plain8_rot64_decode_k{k}_n{n}_a16{live_tag}",
+                "fitq2_plain8_rot64",
+                {"max_rows": FITQ2_PLAIN8_ROT64_DECODE_ROWS, **({"live_rows": True} if live else {})},
+                functools.partial(
+                    _compile_fitq2_plain8_rot64,
+                    k, n, "decode", FITQ2_PLAIN8_ROT64_DECODE_ROWS, "a16", live_rows=live,
+                ),
+            ))
+        for precision in ("a8", "a16"):
+            out.append((
+                "fitq2",
+                f"plain8_rot64_prefill_k{k}_n{n}_{precision}",
+                "fitq2_plain8_rot64",
+                {"max_rows": prefill_rows},
+                functools.partial(
+                    _compile_fitq2_plain8_rot64,
+                    k, n, "prefill", prefill_rows, precision,
+                ),
+            ))
+    if "v41" in dense_families:
+        for k, n, max_rows, has_bias in FITQ2_V41_VISION_SPECS:
+            bias_tag = "bias" if has_bias else "nobias"
+            out.append((
+                "fitq2",
+                f"fq6_vision_k{k}_n{n}_r128_a8_{bias_tag}",
+                "fitq2_fq6_vision",
+                {"max_rows": max_rows},
+                functools.partial(
+                    _compile_fitq2_fq6_vision,
+                    k, n, 128, max_rows, precision="a8", output_dtype="bf16", has_bias=has_bias,
+                ),
+            ))
+    return out
+
+
 def nvfp4_w4a16_linear_work(*, include_live: bool = True) -> list:
     """Dynamic-shape ModelOpt ``W4A16_NVFP4`` dense linear programs for DFlash2 drafters (#1098).
 
@@ -4718,6 +4827,16 @@ def build_worklist(args, props):
     if ({"qwen35", "qwen38"}.intersection(geometries)
             and (args.decode_rows, args.prefill_rows) == (64, 4096)):
         append_qwen_dense_wide_decode(work, geometries)
+    if getattr(args, "fitq2_non128", False) and not args.context_split_only and props.minor == 0:
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        added = [item for item in fitq2_non128_work(dense_families, geometries, prefill_rows=args.prefill_rows)
+                 if item[:2] not in existing]
+        if added:
+            manifest["families"]["fitq2_non128"] = {
+                "abi_version": 1,
+                "programs": [program_stem(f, s, o) for f, s, o, *_ in added],
+            }
+            work.extend(added)
     return manifest, work
 
 
@@ -4910,6 +5029,8 @@ def parse_args(argv=None):
     parser.add_argument("--fitq-dense-codes",
                         help="comma-separated FITQ codes besides fq6 and plain8 for hy4f, glmf, glm54, ling33, nemochonk and glimmer (qwen4moe takes fq4p5, fq5 and fq5p5): "
                              "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
+    parser.add_argument("--fitq2-non128", action="store_true",
+                        help="append opt-in native #1405 FITQ 2.0 plain8 rot_out=64 (Ling-3.3, GLM-5.4) and V4.1 fq6 vision AOT programs")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "
                              "(default: kimik3; no checkpoint reads)")

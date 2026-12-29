@@ -181,8 +181,8 @@ pub fn write_stock_fitq2(
                     linear_sparse_unit_scales("fq6", [n, k], [128, 1], sign)
                 }
             }
-            (Forms::DecodedBf16, Role::Vision) if keep(&name) => exact("BF16"),
-            (Forms::DecodedBf16, Role::Vision) => {
+            (Forms::VisionFq6 | Forms::DecodedBf16, Role::Vision) if keep(&name) => exact("BF16"),
+            (Forms::VisionFq6 | Forms::DecodedBf16, Role::Vision) => {
                 let [n, k] = shape[..] else { unreachable!("{name}") };
                 let sign = format!("VISION.in.{}", name.strip_suffix(".weight").unwrap_or(&name));
                 add_signs(&sign, k, 128, -1, fill_decoded);
@@ -194,21 +194,22 @@ pub fn write_stock_fitq2(
                 rec["role"] = json!("vision");
                 (rec, parts)
             }
-            (Forms::DecodedBf16, Role::Layer { layer: l, operand: Operand::KvA }) => {
+            (Forms::KvA | Forms::DecodedBf16, Role::Layer { layer: l, operand: Operand::KvA }) => {
                 if !draft && keep(&name) {
                     exact("BF16")
                 } else {
                     let [n, k] = shape[..] else { unreachable!("{name}") };
                     let sign = format!("L{l}.in.core.k{k}");
                     add_signs(&sign, k, 128, l as i64, fill_decoded && !draft);
+    let kva_code = if core_code(&name) == "plain8" { "plain8" } else { "fq6" };
                     if fill_decoded && !draft {
-                        linear_record("fq6", [n, k], [128, 64], &sign, core_seed(&name))
+                        linear_record(kva_code, [n, k], [128, 64], &sign, core_seed(&name))
                     } else {
-                        linear_sparse_unit_scales("fq6", [n, k], [128, 64], &sign)
+                        linear_sparse_unit_scales(kva_code, [n, k], [128, 64], &sign)
                     }
                 }
             }
-            (Forms::DecodedBf16, _) => exact("BF16"),
+            (Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6, _) => exact("BF16"),
             (Forms::Expert, Role::Expert { expert, .. }) => {
                 let [n, k] = shape[..] else { unreachable!("{name}") };
                 let sign = format!("L{layer}.in.{group}.k{k}");
@@ -342,7 +343,7 @@ fn write_package_inner(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> b
         };
         let record = match (tensor.forms, tensor.role) {
             _ if keep(&name) => exact("BF16"),
-            (Forms::Bf16 | Forms::DecodedBf16, _) => exact("BF16"),
+            (Forms::Bf16 | Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6, _) => exact("BF16"),
             (Forms::F32, _) => exact("F32"),
             (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
                 vec![// A scale of 0 is refused.

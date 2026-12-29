@@ -123,7 +123,7 @@ impl Contribution {
             }
             for read in &spec.reads {
                 if let Some(source)=spec.ling_fitq.as_ref() {
-                    if source.append(read,device,address,spec.native.weight_bytes as usize,&mut out.records.steps)? {
+                    if source.append(read,device,address,spec.native.weight_bytes as usize,&mut out.records)? {
                         continue;
                     }
                 }

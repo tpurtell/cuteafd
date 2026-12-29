@@ -254,12 +254,21 @@ pub struct CoreViewArgs {
     /// Select a complete dense-core view; compact widths require an MC checkpoint.
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
     pub core_view: cuteafd_loader_placement::plan::checkpoint::CoreView,
+    /// Opt-in `#1405` native packed GPU execution for FITQ 2.0 `kv_a` (`plain8 rot_out=64`)
+    /// and `fq6` vision GEMMs (`rot_in in {16, 128}, rot_out=1`), eliminating load-time `Bf16Rows`
+    /// decompression (fails closed if the build lacks the `--fitq2-non128` AOT programs).
+    #[arg(long = "fitq2-native-non128", env = "FITQ2_NATIVE_NON128", default_value_t = false)]
+    pub fitq2_native_non128: bool,
 }
 impl CoreViewArgs {
     pub fn mode(&self) -> cuteafd_loader_placement::plan::checkpoint::CoreView { self.core_view }
     pub fn validate_view(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> anyhow::Result<()> { Ok(()) }
     pub fn select(&self, snapshot: &std::path::Path) -> anyhow::Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
-        cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot, self.mode())
+        cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_with_native_non128(
+            snapshot,
+            self.mode(),
+            self.fitq2_native_non128,
+        )
     }
 }
 

@@ -68,7 +68,7 @@ impl<'a> Projections<'a> {
         Ok(Self(shared::Projections::load(device, programs, weights, Plan {
             family: "Ling-3.3", stacked: "stacked matrices", scratch_tag: Tag::workspace("ling33/dense"), joined_tag: Tag::workspace("ling33/joined"),
             matrices: used(schedule, gpu).into_iter().map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
-            scratch: card.scratch.as_ref(), fp8_scratch: card.fp8_scratch, joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
+            scratch: card.scratch.as_ref(), fp8_scratch: card.fp8_scratch, plain8_rot64_scratch: card.plain8_rot64_scratch, joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
             optional_bf16_live: BTreeSet::new(),
         })?))
     }

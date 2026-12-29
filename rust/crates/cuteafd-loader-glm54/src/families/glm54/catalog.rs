@@ -9,7 +9,8 @@ use cuteafd_loader_io::formats::exl3_storage::fitq_dense_code;
 use cuteafd_loader_io::formats::fitq2::{Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::glm::GLM54;
 use cuteafd_loader_placement::formats::fitq2::{
-    dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice, SlotPrograms, fitq2_routed_programs_of,
+    dense_slices, fitq2_layer_codes, plan_dense_staging, plan_plain8_rot64_staging,
+    DenseProjectionStaging, DenseSlice, Plain8Rot64Staging, SlotPrograms, fitq2_routed_programs_of,
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -190,8 +191,9 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
         put(Operand::QA, &[cfg.q_lora_rank, h], Forms::Core);
         put(Operand::QANorm, &[cfg.q_lora_rank], Forms::Bf16);
         put(Operand::QB, &[cfg.heads * (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim), cfg.q_lora_rank], Forms::Core);
-        // 576 outputs are no multiple of 128: exact BF16 (under --protect auto) or rot_out=64 decoded to BF16.
-        put(Operand::KvA, &[cfg.kv_lora_rank + cfg.qk_rope_head_dim, h], Forms::DecodedBf16);
+        // 576 outputs are no multiple of 128: exact BF16 (under --protect auto), decoded to BF16,
+        // or native #1405 packed plain8 (rot_in=128, rot_out=64).
+        put(Operand::KvA, &[cfg.kv_lora_rank + cfg.qk_rope_head_dim, h], Forms::KvA);
         put(Operand::KvANorm, &[cfg.kv_lora_rank], Forms::Bf16);
         // Absorbed into the attention's key and value parts at load, from BF16. Unused MTP may be FITQ-encoded.
         put(Operand::KvB, &[cfg.heads * (cfg.qk_nope_head_dim + cfg.v_head_dim), cfg.kv_lora_rank],
@@ -231,7 +233,7 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
     }
     for (name, shape) in GLM54.tensors() {
         let full = format!("{VISION}{name}");
-        let forms = if GLM54.is_decoded_matrix(&full) { Forms::DecodedBf16 } else { Forms::Bf16 };
+        let forms = if GLM54.is_decoded_matrix(&full) { Forms::VisionFq6 } else { Forms::Bf16 };
         add(full, Role::Vision, &shape, forms);
     }
     out
@@ -327,6 +329,23 @@ impl Catalog {
         self.check_cards(ranks)?;
         plan_dense_staging(view, &self.dense_shapes(), CORE_WIDTHS, rank, ranks,
             |stem| core_split(stem, attention).map(|split| if ranks == 1 { CoreSplit::Whole } else { split }))
+    }
+
+    /// Whether this catalog carries any native `#1405` packed non-128 matrices
+    /// (`kv_a` as `Stored::Plain8Rot64` or vision GEMMs as `Stored::NativeVisionFq6`).
+    pub fn has_native_non128(&self) -> bool {
+        self.tensors.values().any(|t| {
+            matches!(t.stored, Stored::Plain8Rot64 | Stored::NativeVisionFq6 { .. })
+        })
+    }
+
+    /// Native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense projections (`kv_a_proj_with_mqa`).
+    pub fn plain8_rot64_staging(
+        &self,
+        view: &CheckpointView,
+        select: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Plain8Rot64Staging>> {
+        plan_plain8_rot64_staging(view, select)
     }
 
     /// The slot programs that decode every expert.

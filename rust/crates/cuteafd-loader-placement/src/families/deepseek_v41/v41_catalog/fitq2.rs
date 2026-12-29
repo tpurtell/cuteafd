@@ -619,7 +619,8 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
             continue;
         }
 
-        if let Kind::NativeVisionFq6 { marker, sign_in } = &record.kind {
+        if let Kind::NativeVisionFq6 { marker, rot_in, sign_in } = &record.kind {
+            ensure!(*rot_in == 128, "{name}: V4.1 native vision requires rot_in=128, got {rot_in}");
             let matrix = build_vision_fq6_matrix(manifest, name, record, &spec, *marker, sign_in)?;
             ensure!(
                 vision_fq6.insert(matrix.stem.clone(), matrix).is_none(),
@@ -787,7 +788,8 @@ pub fn open_fitq2_role_catalog(
             continue;
         }
 
-        if let Kind::NativeVisionFq6 { marker, sign_in } = &record.kind {
+        if let Kind::NativeVisionFq6 { marker, rot_in, sign_in } = &record.kind {
+            ensure!(*rot_in == 128, "{role}: {name} V4.1 native vision requires rot_in=128, got {rot_in}");
             let matrix = build_vision_fq6_matrix(&manifest, name, record, &spec, *marker, sign_in)?;
             ensure!(
                 vision_fq6.insert(matrix.stem.clone(), matrix).is_none(),

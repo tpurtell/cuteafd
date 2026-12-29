@@ -20,14 +20,15 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     fitq2::{
         Bf16Rows, DECODE_ROWS, Kind, Record, RotatedRows, fitq2_marker_tile_bytes,
-        retile_plain8_tile_from_rows, stage_tile_words_into, unpack_signs_f16_range_into,
+        retile_plain8_tile_from_rows, stage_plain8_n64_strip_into, stage_tile_words_into,
+        unpack_signs_f16_range_into,
     },
 };
 use cuteafd_loader_placement::{
     formats::{
         fitq2::{
             DenseProjectionStaging as Projection, DenseTileTransform as Transform, PhysicalPart,
-            plan_dense_staging,
+            Plain8Rot64Staging, plan_dense_staging, plan_plain8_rot64_staging,
         },
         trellis_core::CoreSplit,
     },
@@ -118,6 +119,7 @@ struct Recipe {
     snapshot: PathBuf,
     exact: Vec<(Rect, usize)>,
     projections: Vec<(Projection, usize)>,
+    plain8_rot64: Vec<(Plain8Rot64Staging, usize)>,
     signs: Vec<Signs>,
     tail: usize,
     pinned: usize,
@@ -212,7 +214,7 @@ impl Recipe {
                     "svh",
                 ),
             ] {
-                let key = (&part.shard, part.byte_offset, part.byte_length);
+                let key = (part.shard.clone(), part.byte_offset, part.byte_length);
                 let i = *index.entry(key).or_insert(signs.len());
                 if i == signs.len() {
                     let end = tail
@@ -251,6 +253,51 @@ impl Recipe {
                 (p, start)
             })
             .collect();
+        let mut plain8_rot64 = Vec::new();
+        if headers.is_none() && view.fitq2().is_some() {
+            let candidates = plan_plain8_rot64_staging(view, |name| {
+                let stem = name.strip_suffix(".weight").unwrap_or(name);
+                layout.view(&format!("{stem}.trellis")).is_some()
+            })?;
+            for p in candidates {
+                for (name, bytes) in p.arena_regions() {
+                    ensure!(
+                        layout.view(&name).is_some_and(|v| v.bytes() == bytes)
+                            && encoded.insert(name.clone()),
+                        "missing, duplicate or wrong-sized FITQ plain8_rot64 view {name}"
+                    );
+                }
+                for (part, total, suffix) in [
+                    (&p.in_signs_part, p.shape[1], "suh"),
+                    (&p.out_signs_part, p.shape[0], "svh"),
+                ] {
+                    let key = (part.shard.clone(), part.byte_offset, part.byte_length);
+                    let i = *index.entry(key).or_insert(signs.len());
+                    if i == signs.len() {
+                        let end = tail
+                            .checked_add(usize::try_from(part.byte_length)?)
+                            .context("FITQ plain8_rot64 sign tail overflow")?;
+                        signs.push(Signs {
+                            part: part.clone(),
+                            total,
+                            packed: tail..end,
+                            writes: Vec::new(),
+                        });
+                        tail = end;
+                    }
+                    let sign = &mut signs[i];
+                    ensure!(sign.total == total, "inconsistent FITQ plain8_rot64 sign identity");
+                    let target = layout.view(&format!("{}.{suffix}", p.stem)).unwrap();
+                    sign.writes.push((0..total, target.offset()));
+                    pinned = pinned.max(total * 2);
+                }
+                let start = layout
+                    .view(&format!("{}.trellis", p.stem))
+                    .unwrap()
+                    .offset();
+                plain8_rot64.push((p, start));
+            }
+        }
         for sign in &mut signs {
             sign.writes
                 .sort_unstable_by_key(|(band, _)| (band.start, band.end));
@@ -354,11 +401,14 @@ impl Recipe {
             snapshot: view.snapshot().to_owned(),
             exact: Vec::new(),
             projections: transforms,
+            plain8_rot64,
             signs,
             tail,
             pinned,
         };
-        recipe.pinned = pinned.max(push_finish::window(push_finish::WINDOW, recipe.reordered().map(|piece| Ok(piece?.0)))?);
+        recipe.pinned = pinned
+            .max(push_finish::window(push_finish::WINDOW, recipe.reordered().map(|piece| Ok(piece?.0)))?)
+            .max(push_finish::window(push_finish::WINDOW, recipe.reordered_plain8_rot64().map(|piece| Ok(piece.0)))?);
         if let Some(ranges) = row_ranges {
             ensure!(recipe.matrices.len() == ranges.len(), "missing FITQ row matrix");
         } else if let Some(selected) = selected {
@@ -407,6 +457,20 @@ impl Recipe {
                         + p.sign_in_record.capacity()
                         + p.output_bands.capacity() * size_of::<Range<usize>>()
                         + part(&p.weights_part)
+                        + part(&p.s_row_part)
+                        + part(&p.in_signs_part)
+                        + part(&p.out_signs_part)
+                })
+                .sum::<usize>()
+            + self.plain8_rot64.capacity() * size_of::<(Plain8Rot64Staging, usize)>()
+            + self
+                .plain8_rot64
+                .iter()
+                .map(|(p, _)| {
+                    p.record_name.capacity()
+                        + p.stem.capacity()
+                        + p.sign_in_record.capacity()
+                        + part(&p.u8_part)
                         + part(&p.s_row_part)
                         + part(&p.in_signs_part)
                         + part(&p.out_signs_part)
@@ -554,7 +618,44 @@ impl Recipe {
                 "incomplete FITQ dense projection"
             );
         }
+        for (p, start) in &self.plain8_rot64 {
+            let weights = source(&p.u8_part)?;
+            let scales = source(&p.s_row_part)?;
+            b.contiguous(
+                &weights,
+                0,
+                p.tiles_bytes as u64,
+                Destination {
+                    rank,
+                    offset: offset(*start)?,
+                    bytes: p.tiles_bytes as u64,
+                },
+            )?;
+            b.contiguous(
+                &scales,
+                0,
+                p.row_scales_bytes as u64,
+                Destination {
+                    rank,
+                    offset: offset(*start + p.tiles_bytes)?,
+                    bytes: p.row_scales_bytes as u64,
+                },
+            )?;
+        }
         Ok(())
+    }
+
+    /// 64-row strips of native `#1405` `plain8` (`rot_in=128, rot_out=64`) matrices rewritten in place
+    /// from row-major `[64, K]` to N64-major lane-order `[K/16, 4, 256]` tiles.
+    fn reordered_plain8_rot64(&self) -> impl Iterator<Item = (Piece, usize)> + '_ {
+        self.plain8_rot64.iter().flat_map(|(p, start)| {
+            let [n, k] = p.shape;
+            let strip_bytes = 64 * k;
+            (0..(n / 64)).map(move |strip_idx| {
+                let at = start + strip_idx * strip_bytes;
+                (Piece { at, read: strip_bytes, write: strip_bytes }, k)
+            })
+        })
     }
 
     /// The tiles that need another order than the package's, in the blocks that one thread takes at a time.
@@ -818,6 +919,19 @@ impl PushDestination for Receiver<'_, '_> {
                     })
                 })
             })?;
+            if !recipe.plain8_rot64.is_empty() {
+                let bytes: usize = recipe.plain8_rot64.iter().map(|(p, _)| p.tiles_bytes).sum();
+                step(id, "core: plain8 rot64 tiles", bytes, || {
+                    push_finish::rewrite(
+                        arena,
+                        &stream,
+                        &mut scratch,
+                        push_finish::WINDOW,
+                        recipe.reordered_plain8_rot64().map(Ok),
+                        |k, raw, out| stage_plain8_n64_strip_into(raw, *k, out),
+                    )
+                })?;
+            }
             stream.destroy()
         })?);
         Ok(())

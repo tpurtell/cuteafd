@@ -184,7 +184,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let vision_decoded_host = launch
         .catalog
         .decoded_host_bytes(&launch.view, launch.catalog.vision().map(|(name, _)| name))? as u64;
-    let vision = Ling33Vision::planned(
+    let vision = Ling33Vision::planned_for_view(
+        Some(&launch.view),
         request.vision,
         request.vision_replicas,
         &budgets,

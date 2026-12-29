@@ -5,13 +5,36 @@
 constexpr int GLM_HIDDEN=1024, GLM_HEADS=16, GLM_INTER=4096;
 constexpr int GLM_PATCH=1176, GLM_CONV=4*GLM_HIDDEN, GLM_MERGER_INTER=10240;
 constexpr int GLM_MERGER_CHUNK=1024;
-constexpr uint32_t GLM_UNCLAMPED_SWIGLU=1;  // geometry_reserved bit
+constexpr uint32_t GLM_UNCLAMPED_SWIGLU=1;  // geometry_reserved bit 0
+constexpr uint32_t GLM_FITQ2_FQ6=2;         // geometry_reserved bit 1: native #1405 packed fq6 GEMMs
 // GLM-5.4 admits 8000 tokens. Its attention takes the row count at launch; Flash
 // keeps the program compiled for 16384 patches.
 // Keep in sync with VisionSpec::is_glm54 in cuteafd-ffi.
 bool glm54(const cuteafd_vision_spec& s) {
   return s.abi_version==2 && s.reserved==3 && s.patch_size==14 &&
-         s.merger_width==6144 && s.output_width==6144 && s.geometry_reserved==GLM_UNCLAMPED_SWIGLU;
+         s.merger_width==6144 && s.output_width==6144 &&
+         (s.geometry_reserved & ~GLM_FITQ2_FQ6)==GLM_UNCLAMPED_SWIGLU;
+}
+bool glm54_has_fq6(const cuteafd_vision_spec& s) {
+  return glm54(s) && (s.geometry_reserved & GLM_FITQ2_FQ6)!=0;
+}
+bool glm54_fq6_bit(const cuteafd_vision_spec& s, int idx) {
+  if(!glm54_has_fq6(s) || idx<0 || idx>=124)return false;
+  const uint64_t word = idx<64 ? s.merger_extra[5] : s.merger_extra[7];
+  return ((word >> (idx<64 ? idx : idx-64)) & 1ULL)!=0;
+}
+size_t glm54_fq6_scratch_bytes(size_t max_tokens) {
+  const size_t block_rows = std::min(max_tokens * 4, size_t(CHUNK));
+  const size_t merger_rows = std::min(max_tokens, size_t(GLM_MERGER_CHUNK));
+  size_t peak = 0;
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 1024, 3072));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 1024, 1024));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 1024, 4096));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 4096, 1024));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(merger_rows, 6144, 6144));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(merger_rows, 6144, 10240));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(merger_rows, 10240, 6144));
+  return peak;
 }
 
 size_t scratch_glm(Owner* o, size_t max_tokens, int output_width) {
@@ -40,6 +63,7 @@ size_t scratch_glm(Owner* o, size_t max_tokens, int output_width) {
   take(o->hw_row,n*2*4);take(o->hw_col,n*2*4);take(o->col,max_tokens*4);take(o->inverse,max_tokens*4);
   // LSE strides: live rows for GLM-5.4, else fixed at the program's 16K patch capacity.
   take(o->lse,(large?n:size_t(16384))*GLM_HEADS*4);take(o->cu_seqlens,2*4);
+  if(glm54_has_fq6(o->spec))take(o->fitq2_scratch,glm54_fq6_scratch_bytes(max_tokens));
   take(o->workspace,BLAS_BYTES);return cursor;
 }
 
@@ -50,22 +74,58 @@ bool valid_glm(const cuteafd_vision_spec& s) {
      s.norm_eps!=1e-5f || !s.weight_bytes || s.weight_bytes>(2ULL<<30))return false;
   if(glm54(s) ? s.max_tokens>8000
               : s.merger_width!=4096 || s.geometry_reserved || s.max_tokens>4096)return false;
+  if(glm54_has_fq6(s)) {
+    if((s.merger_extra[7] >> 60)!=0 || (s.merger_extra[5] | s.merger_extra[7])==0)return false;
+  }
   const size_t width=s.merger_width;
   if(!extent(s,s.patch,1024*1176*2) || !extent(s,s.patch_bias,1024*4) ||
      !extent(s,s.inv_freq,16*4) || !extent(s,s.merger_norm,1024*4) ||
      !extent(s,s.merger_norm_bias,width*4))return false;
-  const size_t mb[]={width*GLM_CONV*2,width*4,width*width*2,width*4,2*10240*width*2,0,width*10240*2,0};
+  const size_t m_proj=glm54_fq6_bit(s,120)?fq6_vision_region_bytes(width,width):width*width*2;
+  const size_t m_gate=glm54_fq6_bit(s,121)?fq6_vision_region_bytes(width,10240):10240*width*2;
+  const size_t m_up=glm54_fq6_bit(s,122)?fq6_vision_region_bytes(width,10240):10240*width*2;
+  const size_t m_down=glm54_fq6_bit(s,123)?fq6_vision_region_bytes(10240,width):width*10240*2;
+  const size_t mb[]={width*GLM_CONV*2,width*4,m_proj,width*4,m_gate+m_up,0,m_down,0};
   for(int i=0;i<8;++i)if(mb[i] && !extent(s,s.merger_extra[i],mb[i]))return false;
   for(int i=0;i<24;++i) {
     const auto& b=s.blocks[i];
     const uint64_t offsets[]={b.qkv,b.qkv_bias,b.proj,b.proj_bias,b.gate_up,b.gate_up_bias,
       b.down,b.down_bias,b.norm1,b.norm2,s.q_norm[i],s.k_norm[i]};
-    const size_t bytes[]={3072*1024*2,3072*4,1024*1024*2,1024*4,8192*1024*2,8192*4,
-      1024*4096*2,1024*4,1024*4,1024*4,64*4,64*4};
+    const size_t b_gate=glm54_fq6_bit(s,5*i+2)?fq6_vision_region_bytes(1024,4096):4096ULL*1024*2;
+    const size_t b_up=glm54_fq6_bit(s,5*i+3)?fq6_vision_region_bytes(1024,4096):4096ULL*1024*2;
+    const size_t bytes[]={
+      glm54_fq6_bit(s,5*i+0)?fq6_vision_region_bytes(1024,3072):3072ULL*1024*2,3072*4,
+      glm54_fq6_bit(s,5*i+1)?fq6_vision_region_bytes(1024,1024):1024ULL*1024*2,1024*4,
+      b_gate+b_up,8192*4,
+      glm54_fq6_bit(s,5*i+4)?fq6_vision_region_bytes(4096,1024):1024ULL*4096*2,1024*4,
+      1024*4,1024*4,64*4,64*4};
     for(int j=0;j<12;++j)if(!extent(s,offsets[j],bytes[j]))return false;
     if(b.window || b.column_order || b.key0_bias!=UINT64_MAX)return false;
   }
   return true;
+}
+__global__ void swiglu_split_bias_bf16_kernel(const float* __restrict__ gate,const float* __restrict__ up,
+                                              const float* __restrict__ b,uint16_t* __restrict__ y,
+                                              long rows,int inter,float clamp) {
+  const long n=rows*inter;
+  for(long i=blockIdx.x*(long)blockDim.x+threadIdx.x;i<n;i+=(long)gridDim.x*blockDim.x) {
+    const int c=(int)(i%inter);
+    float g=gate[i]+(b?b[c]:0.f);
+    float u=up[i]+(b?b[inter+c]:0.f);
+    if(clamp>0.f){g=fminf(g,clamp);u=fmaxf(-clamp,fminf(u,clamp));}
+    y[i]=bf16_bits(g/(1.f+expf(-g))*u);
+  }
+}
+int glm_linear(Owner* o,const uint16_t* x,uint64_t offset,int rows,int n,int k,
+               float* y,int bit,const char* prog) {
+  if(!glm54_fq6_bit(o->spec,bit))return gemm(o,x,offset,rows,n,k,y);
+#ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
+  return cuteafd_vision_fitq2_fq6_launch(o->attention,prog,const_cast<uint16_t*>(x),
+    o->weights+offset+fq6_vision_suh_offset(k,n),o->weights+offset,
+    o->fitq2_scratch,y,rows,o->stream);
+#else
+  return cudaErrorNotSupported;
+#endif
 }
 
 // Conv3D reads [channel, time, y, x]. A still fills both time slices
@@ -150,22 +210,36 @@ int encode_glm(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,i
     GLM_LAUNCH((rmsnorm_bf16_kernel<<<n,256,0,stream>>>(o->x,w(b.norm1),o->norm,1024,1e-5f)));
     for(int r0=0;r0<n;r0+=CHUNK) {
       int rows=std::min(CHUNK,n-r0);
-      GLM_RUN(gemm(o,o->norm+size_t(r0)*1024,b.qkv,rows,3072,1024,o->qkv));
+      GLM_RUN(glm_linear(o,o->norm+size_t(r0)*1024,b.qkv,rows,3072,1024,o->qkv,5*i+0,
+        "vision_fitq2_fq6_vision_k1024_n3072_r128_a8_f32_nobias"));
       GLM_LAUNCH((glm_rope_qkv<<<rows,256,0,stream>>>(o->qkv,w(b.qkv_bias),w(s.q_norm[i]),w(s.k_norm[i]),
         o->hw_row,w(s.inv_freq),r0,o->q,o->k,o->v)));
     }
     GLM_RUN(glm54(s) ? mha_dynamic_attention(o,n) : mha_attention(o,n));
     for(int r0=0;r0<n;r0+=CHUNK) {
       int rows=std::min(CHUNK,n-r0);
-      GLM_RUN(gemm(o,o->attn+size_t(r0)*1024,b.proj,rows,1024,1024,o->proj));
+      GLM_RUN(glm_linear(o,o->attn+size_t(r0)*1024,b.proj,rows,1024,1024,o->proj,5*i+1,
+        "vision_fitq2_fq6_vision_k1024_n1024_r128_a8_f32_nobias"));
       GLM_LAUNCH((add_bias_residual_kernel<<<grid_for(long(rows)*1024),256,0,stream>>>(o->x+size_t(r0)*1024,o->proj,w(b.proj_bias),long(rows)*1024,1024)));
     }
     GLM_LAUNCH((rmsnorm_bf16_kernel<<<n,256,0,stream>>>(o->x,w(b.norm2),o->norm,1024,1e-5f)));
     for(int r0=0;r0<n;r0+=CHUNK) {
       int rows=std::min(CHUNK,n-r0);
-      GLM_RUN(gemm(o,o->norm+size_t(r0)*1024,b.gate_up,rows,8192,1024,o->gu));
-      GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*4096),256,0,stream>>>(o->gu,w(b.gate_up_bias),o->mlp,rows,4096,clamp)));
-      GLM_RUN(gemm(o,o->mlp,b.down,rows,1024,4096,o->proj));
+      if(glm54_fq6_bit(s,5*i+2) || glm54_fq6_bit(s,5*i+3)) {
+        const size_t gate_bytes=glm54_fq6_bit(s,5*i+2)?fq6_vision_region_bytes(1024,4096):4096ULL*1024*2;
+        float* up_out=o->gu+size_t(rows)*4096;
+        GLM_RUN(glm_linear(o,o->norm+size_t(r0)*1024,b.gate_up,rows,4096,1024,o->gu,5*i+2,
+          "vision_fitq2_fq6_vision_k1024_n4096_r128_a8_f32_nobias"));
+        GLM_RUN(glm_linear(o,o->norm+size_t(r0)*1024,b.gate_up+gate_bytes,rows,4096,1024,up_out,5*i+3,
+          "vision_fitq2_fq6_vision_k1024_n4096_r128_a8_f32_nobias"));
+        GLM_LAUNCH((swiglu_split_bias_bf16_kernel<<<grid_for(long(rows)*4096),256,0,stream>>>(
+          o->gu,up_out,w(b.gate_up_bias),o->mlp,rows,4096,clamp)));
+      } else {
+        GLM_RUN(gemm(o,o->norm+size_t(r0)*1024,b.gate_up,rows,8192,1024,o->gu));
+        GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*4096),256,0,stream>>>(o->gu,w(b.gate_up_bias),o->mlp,rows,4096,clamp)));
+      }
+      GLM_RUN(glm_linear(o,o->mlp,b.down,rows,1024,4096,o->proj,5*i+4,
+        "vision_fitq2_fq6_vision_k4096_n1024_r128_a8_f32_nobias"));
       GLM_LAUNCH((add_bias_residual_kernel<<<grid_for(long(rows)*1024),256,0,stream>>>(o->x+size_t(r0)*1024,o->proj,w(b.down_bias),long(rows)*1024,1024)));
     }
     if((i+1)%4==0)GLM_RUN(observe(o,cb,ctx,i+1,o->x,n,1024,false));
@@ -182,13 +256,26 @@ int encode_glm(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,i
     GLM_RUN(gemm(o,o->patches+size_t(u0)*GLM_CONV,s.merger_extra[0],rows,width,GLM_CONV,o->fc1));
     GLM_LAUNCH((glm_bias<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->fc1,w(s.merger_extra[1]),size_t(rows)*width,width)));
     GLM_LAUNCH((cast_bf16<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->fc1,o->gelu,size_t(rows)*width)));
-    GLM_RUN(gemm(o,o->gelu,s.merger_extra[2],rows,width,width,o->fc1));
+    GLM_RUN(glm_linear(o,o->gelu,s.merger_extra[2],rows,width,width,o->fc1,120,
+      "vision_fitq2_fq6_vision_k6144_n6144_r128_a8_f32_nobias"));
     GLM_LAUNCH((layernorm_bf16_kernel<<<rows,256,0,stream>>>(o->fc1,w(s.merger_extra[3]),w(s.merger_norm_bias),o->gelu,width,1e-5f)));
     GLM_LAUNCH((cast_float<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->gelu,o->fc1,size_t(rows)*width)));
     GLM_LAUNCH((gelu_bf16_kernel<<<grid_for(long(rows)*width),256,0,stream>>>(o->fc1,o->gelu,long(rows)*width,0)));
-    GLM_RUN(gemm(o,o->gelu,s.merger_extra[4],rows,20480,width,o->gu));
-    GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*10240),256,0,stream>>>(o->gu,nullptr,o->mlp,rows,10240,clamp)));
-    GLM_RUN(gemm(o,o->mlp,s.merger_extra[6],rows,width,10240,o->fc2));
+    if(glm54_fq6_bit(s,121) || glm54_fq6_bit(s,122)) {
+      const size_t gate_bytes=glm54_fq6_bit(s,121)?fq6_vision_region_bytes(width,10240):size_t(10240)*width*2;
+      float* up_out=o->gu+size_t(rows)*10240;
+      GLM_RUN(glm_linear(o,o->gelu,s.merger_extra[4],rows,10240,width,o->gu,121,
+        "vision_fitq2_fq6_vision_k6144_n10240_r128_a8_f32_nobias"));
+      GLM_RUN(glm_linear(o,o->gelu,s.merger_extra[4]+gate_bytes,rows,10240,width,up_out,122,
+        "vision_fitq2_fq6_vision_k6144_n10240_r128_a8_f32_nobias"));
+      GLM_LAUNCH((swiglu_split_bias_bf16_kernel<<<grid_for(long(rows)*10240),256,0,stream>>>(
+        o->gu,up_out,nullptr,o->mlp,rows,10240,clamp)));
+    } else {
+      GLM_RUN(gemm(o,o->gelu,s.merger_extra[4],rows,20480,width,o->gu));
+      GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*10240),256,0,stream>>>(o->gu,nullptr,o->mlp,rows,10240,clamp)));
+    }
+    GLM_RUN(glm_linear(o,o->mlp,s.merger_extra[6],rows,width,10240,o->fc2,123,
+      "vision_fitq2_fq6_vision_k10240_n6144_r128_a8_f32_nobias"));
     GLM_LAUNCH((cast_bf16<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->fc2,o->output+size_t(u0)*width,size_t(rows)*width)));
   }
   GLM_RUN(observe(o,cb,ctx,26,o->output,units,width,false));

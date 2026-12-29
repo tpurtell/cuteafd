@@ -298,6 +298,10 @@ fn tower_catalog_matching(snapshot: &Path, owns: impl Fn(&str) -> bool)
 impl TowerSpec {
     pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
         let cfg = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
+        if ling_model(&cfg) == Some(LingModel::Flash33) {
+            return Self::ling_still_view(view, max_tokens);
+        }
         match cfg["model_type"].as_str() {
             Some("glm5_next") => Self::glm_flash_view(view, max_tokens),
             Some("glm_loop") => Self::glm54_view(view, max_tokens),
@@ -488,11 +492,27 @@ impl TowerSpec {
         }).collect();
         let family = match self.image_family() {
             cuteafd_loader_io::media::ImageFamily::Mimo => "mimo_v2",
-            cuteafd_loader_io::media::ImageFamily::LingStill if self.native.geometry_reserved != 0 => "ling33",
+            cuteafd_loader_io::media::ImageFamily::LingStill if self.native.geometry_reserved != 0 => {
+                if self.native.geometry_reserved & 2 != 0 {
+                    headers.insert("fitq2_native_fq6".into(), serde_json::json!([
+                        self.native.merger_extra[0],
+                        self.native.merger_extra[1],
+                    ]));
+                }
+                "ling33"
+            }
             cuteafd_loader_io::media::ImageFamily::LingStill => "ling3",
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
-            cuteafd_loader_io::media::ImageFamily::Glm54 => "glm54",
+            cuteafd_loader_io::media::ImageFamily::Glm54 => {
+                if self.native.geometry_reserved & 2 != 0 {
+                    headers.insert("fitq2_native_fq6".into(), serde_json::json!([
+                        self.native.merger_extra[5],
+                        self.native.merger_extra[7],
+                    ]));
+                }
+                "glm54"
+            }
             cuteafd_loader_io::media::ImageFamily::Muse if self.native.geometry_reserved & muse::RASTER_POSITION != 0 => "muse_glimmer",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
             cuteafd_loader_io::media::ImageFamily::Mistral if self.native.geometry_reserved != 0 => {
@@ -558,6 +578,14 @@ impl TowerSpec {
                 )));
             }
             if let Some(source) = self.ling_fitq.as_ref() {
+                if source
+                    .stream_native_fq6(&m.name, read.destination, max_chunk_bytes, |off, data| {
+                        upload(off, data).map_err(anyhow::Error::from)
+                    })
+                    .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?
+                {
+                    continue;
+                }
                 if let Some(matrix) = source.rows(&m.name).map_err(|e|VisionError::Unsupported(format!("{e:#}")))? {
                     let [rows, cols] = matrix.shape();
                     let stride = cols * 2;
@@ -646,6 +674,16 @@ impl TowerSpec {
         for read in &self.reads {
             let m = &read.metadata;
             if let Some(source)=self.ling_fitq.as_ref() {
+                if source
+                    .stream_native_fq6(&m.name, read.destination, Self::UPLOAD_CHUNK_BYTES, |off, data| {
+                        let start = off as usize;
+                        weights[start..start + data.len()].copy_from_slice(data);
+                        Ok(())
+                    })
+                    .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?
+                {
+                    continue;
+                }
                 if let Some(matrix)=source.rows(&m.name).map_err(|e|VisionError::Unsupported(format!("{e:#}")))? {
                     let [rows, cols]=matrix.shape();
                     matrix.read_into(0..rows, &mut weights[read.destination..read.destination+rows*cols*2])

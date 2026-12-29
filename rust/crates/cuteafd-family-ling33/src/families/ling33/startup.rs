@@ -235,7 +235,16 @@ impl Planned {
         }
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.kv_cache, kda_state = self.launch.kda_state.label(), decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows,
-            prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(), "Ling-3.3 launch");
+            prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(),
+            fitq2_native_non128 = self.launch.catalog.has_native_non128(), "Ling-3.3 launch");
+        if self.launch.catalog.has_native_non128() {
+            cuteafd_core::unqualified_work::warn_unqualified_work(
+                "fitq2_native_non128",
+                ID,
+                &format!("gpus={} sparks={}", shape.gpus, self.launch.bank.sparks()),
+                "opt-in #1405 native packed plain8 rot_out=64 kv_a + fq6 vision path awaiting live end-to-end serving verification",
+            );
+        }
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)
@@ -393,8 +402,8 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     // Check the vision peers and start the admitted tower before asking any Spark to load
     // experts. Its push staging is sequential with the engine's, as charged by group::price.
     let tower = planned.inputs.vision.as_ref();
-    let Ready { push: contribution, encoder, preparer, cache_bytes } = Ready::load(
-        &args.media, view.snapshot(), &args.native_lib, &library, &ids, tower.and_then(|t| t.admitted(&solved)),
+    let Ready { push: contribution, encoder, preparer, cache_bytes } = Ready::load_view(
+        &args.media, &view, &args.native_lib, &library, &ids, tower.and_then(|t| t.admitted(&solved)),
         cuteafd_loader_io::media::ImageFamily::LingStill, tower.map_or(0, |t| t.media_cache))
         .context("Ling-3.3 vision setup before loading experts (for text only use --vision off)")?;
     // Only a local encoder contributes receivers. A remote encoder loads its own snapshot,

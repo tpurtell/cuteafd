@@ -28,6 +28,44 @@ pub struct Ready {
 impl Ready {
     pub fn load(options:&Options,snapshot:&Path,library_path:&Path,library:&cuteafd_ffi::NativeLibrary,
         devices:&[i32],placement:Option<EncoderPlacement>,family:ImageFamily,cache_bytes:u64) -> Result<Self> {
+        Self::load_inner(options, snapshot, None, library_path, library, devices, placement, family, cache_bytes)
+    }
+
+    pub fn load_view(
+        options: &Options,
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        library_path: &Path,
+        library: &cuteafd_ffi::NativeLibrary,
+        devices: &[i32],
+        placement: Option<EncoderPlacement>,
+        family: ImageFamily,
+        cache_bytes: u64,
+    ) -> Result<Self> {
+        Self::load_inner(
+            options,
+            view.snapshot(),
+            Some(view),
+            library_path,
+            library,
+            devices,
+            placement,
+            family,
+            cache_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner(
+        options: &Options,
+        snapshot: &Path,
+        view: Option<&cuteafd_loader_placement::plan::checkpoint::CheckpointView>,
+        library_path: &Path,
+        library: &cuteafd_ffi::NativeLibrary,
+        devices: &[i32],
+        placement: Option<EncoderPlacement>,
+        family: ImageFamily,
+        cache_bytes: u64,
+    ) -> Result<Self> {
         use super::{EncoderService,TowerSpec,local::LocalEncoder,remote::RemoteEncoder};
         use crate::shared::qwen::Encoder;
         let Some(placement)=placement.filter(|p|p.kind!=EncoderKind::Off) else {
@@ -36,7 +74,10 @@ impl Ready {
         };
         let processor=ProcessorConfig::from_snapshot(snapshot,family)?;
         let rows=processor.max_image_tokens;
-        let spec=TowerSpec::from_snapshot(snapshot,rows)?;
+        let spec = match view {
+            Some(v) => TowerSpec::from_view(v, rows)?,
+            None => TowerSpec::from_snapshot(snapshot, rows)?,
+        };
         let ledger=cuteafd_ffi::vision::NativeVision::required(library_path,&spec.native)?;
         ensure!(ledger.total_bytes()==placement.admitted_bytes(),"still tower ledger differs from admission");
         let width=spec.native.output_width as usize;

@@ -162,7 +162,15 @@ fn read_selected_config(
 
 impl CheckpointView {
     pub fn select(snapshot: &Path, mode: CoreView) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, super::header_policy::fitq2_forms)
+        Self::select_with_native_non128(snapshot, mode, false)
+    }
+
+    /// Select `snapshot` with opt-in `#1405` native packed `plain8` (`rot_out=64`) and `fq6`
+    /// vision (`rot_in in {16, 128}, rot_out=1`) forms for Ling-3.3 and GLM-5.4.
+    pub fn select_with_native_non128(snapshot: &Path, mode: CoreView, native_non128: bool) -> Result<Self> {
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, |config| {
+            super::header_policy::fitq2_forms_with_native_non128(config, native_non128)
+        })
     }
 
     /// The view of an engine that takes `forms`, for tests of what no family has yet.

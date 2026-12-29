@@ -567,8 +567,13 @@ impl Launch {
             bank.card_layers(&self.view, 0, &order[..held])?
         };
         let card = &self.dense.cards[0];
-        fitq2_admission::card_accounting(&card.arena, &card.staging, &staged,
-            "Ling-3.3-flash dense arena is smaller than its encoded matrices")
+        fitq2_admission::card_accounting_with_plain8_rot64(
+            &card.arena,
+            &card.staging,
+            &card.plain8_rot64,
+            &staged,
+            "Ling-3.3-flash dense arena is smaller than its encoded matrices",
+        )
     }
 }
 

@@ -29,7 +29,7 @@ struct Entry {
 };
 Entry entries[] = {CUTEAFD_VISION_OWNER_ENTRIES};
 std::mutex mutex;
-struct Attention { Entry* entry; int device; int32_t l2_bytes; };
+struct Attention { Entry* entry; int device; int32_t l2_bytes; int32_t sm_count; };
 
 Entry* find(int dim, bool windowed, const char* pointwise) {
   for(auto& entry:entries)
@@ -101,7 +101,9 @@ extern "C" int32_t cuteafd_vision_attention_create_entry(int32_t dim,int32_t win
   // constant, so one image serves every card this owner runs on.
   int l2_bytes=0;status=cudaDeviceGetAttribute(&l2_bytes,cudaDevAttrL2CacheSize,device);
   if(status || l2_bytes<=0)return status ? status : cudaErrorInvalidValue;
-  auto* owner=new(std::nothrow)Attention{entry,device,l2_bytes};if(!owner)return cudaErrorMemoryAllocation;
+  int sm_count=0;status=cudaDeviceGetAttribute(&sm_count,cudaDevAttrMultiProcessorCount,device);
+  if(status || sm_count<=0)return status ? status : cudaErrorInvalidValue;
+  auto* owner=new(std::nothrow)Attention{entry,device,l2_bytes,sm_count};if(!owner)return cudaErrorMemoryAllocation;
   std::lock_guard<std::mutex> guard(mutex);
   status=load(*entry,device);
   if(status) { delete owner;return status; }
@@ -161,4 +163,22 @@ extern "C" int32_t cuteafd_vision_axial_rotary_d128(void* owner,void* q,void* k,
 extern "C" int32_t cuteafd_vision_rms_h2048(void* owner,void* x,void* weight,void* out,int32_t rows,void* stream) {
   void* pointers[]={x,weight,weight,weight,weight,weight,out};uint64_t scalars[]={static_cast<uint64_t>(rows)};
   return cuteafd_vision_pointwise_launch(owner,"vision_rms_bf16_gamma_h2048",pointers,scalars,stream);
+}
+extern "C" int32_t cuteafd_vision_fitq2_fq6_launch(void* opaque,const char* name,
+    void* x,void* suh,void* payload,void* scratch,void* output,int32_t rows,void* stream) {
+  if(!opaque)return cudaErrorInitializationError;
+  if(!name || !x || !suh || !payload || !scratch || !output || rows<=0)return cudaErrorInvalidValue;
+  auto* owner=static_cast<Attention*>(opaque);
+  if(owner->sm_count<=0)return cudaErrorInvalidValue;
+  void* pointers[]={x,suh,payload,scratch,output};
+  uint64_t scalars[]={static_cast<uint64_t>(static_cast<uint32_t>(rows)),
+                      static_cast<uint64_t>(static_cast<uint32_t>(owner->sm_count*4))};
+  for(size_t i=1;i<owner->entry->programs.size();++i) {
+    auto& program=owner->entry->programs[i];
+    if(!std::strcmp(name,program.name)) {
+      if(program.pointers!=5 || std::strcmp(program.scalars,"ii"))return cudaErrorInvalidValue;
+      return launch(owner,program,pointers,scalars,stream);
+    }
+  }
+  return cudaErrorInvalidValue;
 }

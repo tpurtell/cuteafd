@@ -59,12 +59,23 @@ pub fn expected_tensors() -> Vec<(String, Vec<usize>)> {
 /// The finite still cap bounds every product below; the arena computes all
 /// alignments and cumulative extents with checked arithmetic.
 pub fn tower_scratch(rows: usize, owner: &str, label: &str) -> Result<WeightArenaLayout> {
+    tower_scratch_with_fitq2(rows, owner, label, 0)
+}
+
+/// Like [`tower_scratch`], adding the shared `#1405` `fq6` vision scratch region right before
+/// `blas` when `fitq2_scratch_bytes > 0` (matching `vision_qwen.cuh::scratch_qwen`).
+pub fn tower_scratch_with_fitq2(
+    rows: usize,
+    owner: &str,
+    label: &str,
+    fitq2_scratch_bytes: usize,
+) -> Result<WeightArenaLayout> {
     ensure!(
         (1..=MAX_MERGED_ROWS).contains(&rows),
         "{label} rows outside 1..={MAX_MERGED_ROWS}"
     );
     let n = rows * 4;
-    let sizes = [
+    let mut sizes = vec![
         ("x", n * HIDDEN * 4),
         ("xt", n * HIDDEN * 4),
         ("norm", n * HIDDEN * 2),
@@ -89,10 +100,71 @@ pub fn tower_scratch(rows: usize, owner: &str, label: &str) -> Result<WeightAren
         // AOT strides use the raw capacity even at smaller still caps.
         ("lse", MAX_MERGED_ROWS * 4 * 16 * 4),
         ("cu_seqlens", 2 * 4),
-        ("blas", BLAS_BYTES),
     ];
+    if fitq2_scratch_bytes > 0 {
+        sizes.push(("fitq2_scratch", fitq2_scratch_bytes));
+    }
+    sizes.push(("blas", BLAS_BYTES));
     WeightArenaLayout::new(
         owner,
         sizes.into_iter().map(|(name, bytes)| (name.into(), bytes)),
     )
+}
+
+/// Exact Ling-3.3 vision weight and scratch arenas from an optional FITQ 2.0 manifest.
+/// When any vision GEMM is [`Kind::NativeVisionFq6`], that matrix occupies its packed
+/// `fq6_vision_region_bytes(k, n)` instead of dense BF16, and the shared `fitq2_scratch`
+/// region is added right before `blas` (zero dense BF16 weight cache).
+pub fn vision_arena_and_scratch_from_manifest(
+    manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+    max_output_rows: usize,
+    weights_owner: &str,
+    scratch_owner: &str,
+    label: &str,
+) -> Result<(WeightArenaLayout, WeightArenaLayout)> {
+    use anyhow::Context as _;
+    use cuteafd_loader_io::formats::fitq2::{
+        fq6_vision_region_bytes, ling33_vision_fq6_scratch_bytes, Kind,
+    };
+    let mut regions = Vec::with_capacity(334);
+    let mut has_native_fq6 = false;
+    for (name, shape) in expected_tensors() {
+        let bytes = if let Some(rec) = manifest.and_then(|m| m.records.get(&name)) {
+            if matches!(rec.kind, Kind::NativeVisionFq6 { .. }) {
+                let &[rows, cols] = shape.as_slice() else {
+                    anyhow::bail!("{name}: native fq6 vision tensor must be 2D");
+                };
+                has_native_fq6 = true;
+                fq6_vision_region_bytes(cols, rows)?
+            } else {
+                let elems = shape
+                    .iter()
+                    .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+                    .context("Ling-3.3 vision tensor extent overflow")?;
+                let elem_bytes = if shape.len() == 1 { 4 } else { 2 };
+                elems
+                    .checked_mul(elem_bytes)
+                    .context("Ling-3.3 vision byte overflow")?
+            }
+        } else {
+            let elems = shape
+                .iter()
+                .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+                .context("Ling-3.3 vision tensor extent overflow")?;
+            let elem_bytes = if shape.len() == 1 { 4 } else { 2 };
+            elems
+                .checked_mul(elem_bytes)
+                .context("Ling-3.3 vision byte overflow")?
+        };
+        regions.push((name, bytes));
+    }
+    regions.push(("rotary.inv_freq".into(), 18 * 4));
+    let fitq2_scratch = if has_native_fq6 {
+        ling33_vision_fq6_scratch_bytes(max_output_rows, true)?
+    } else {
+        0
+    };
+    let weights = WeightArenaLayout::new(weights_owner, regions)?;
+    let scratch = tower_scratch_with_fitq2(max_output_rows, scratch_owner, label, fitq2_scratch)?;
+    Ok((weights, scratch))
 }

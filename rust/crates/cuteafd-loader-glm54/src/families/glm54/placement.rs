@@ -452,6 +452,8 @@ impl Glm54Inputs {
             add(format!("glm54.dense.{gpu}.scratch"), location, scratch.packed_bytes().map_err(refusal)?, Category::Workspace,
                 "scratch of the encoded dense matrices");
         }
+        add(format!("glm54.dense.{gpu}.plain8_rot64_scratch"), location, card.plain8_rot64_scratch, Category::Workspace,
+            "scratch of native plain8 rot_out=64 dense matrices");
         if let Some(scratch) = &card.head_scratch {
             for (name, bytes) in scratch.storage().map_err(refusal)?.owners {
                 add(format!("glm54.head.{gpu}.scratch.{}", name.replace(' ', "_")), location, bytes, Category::Workspace, "scratch of the encoded LM head");

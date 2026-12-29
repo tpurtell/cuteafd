@@ -24,6 +24,12 @@ pub enum Stored {
     /// Encoded in FITQ without a native device kernel (`lm_head.weight` with `rot_out=1`, `kv_a`
     /// with `rot_out=64`, or 2D vision matrices with `rot_out=1`): decoded to BF16 rows at load.
     Decoded { code: usize, rot_in: usize, rot_out: usize },
+    /// Native `#1405` packed `plain8` (`rot_in=128, rot_out=64`, e.g. `kv_a_proj_with_mqa`).
+    /// Resident weights stay packed (`payload` + `suh` + `svh`) with zero BF16 weight cache.
+    Plain8Rot64,
+    /// Native `#1405` packed `fq6` vision linear (`rot_in in {16, 128}, rot_out=1`).
+    /// Resident weights stay packed (`payload` + `suh`) with zero BF16 weight cache.
+    NativeVisionFq6 { rot_in: usize },
     /// FP8 E4M3 with one FP32 scale per block, as a vendor's own checkpoint has it. No package does.
     Fp8,
 }
@@ -39,7 +45,7 @@ impl Stored {
         match self {
             Self::Exact(dtype) => Some(dtype.clone()),
             Self::Int8Row | Self::Decoded { .. } => Some(DType::Bf16),
-            Self::Fitq { .. } | Self::Fp8 => None,
+            Self::Fitq { .. } | Self::Plain8Rot64 | Self::NativeVisionFq6 { .. } | Self::Fp8 => None,
         }
     }
 }
@@ -63,6 +69,12 @@ pub enum Forms {
     Head,
     /// BF16, or FITQ `Kind::Decoded` (decoded to BF16 at load via `Bf16Rows`).
     DecodedBf16,
+    /// `kv_a_proj_with_mqa`: exact BF16, legacy decoded `plain8` (`rot_out=64`), or native `#1405`
+    /// packed [`Kind::Plain8Rot64`] (zero BF16 cache).
+    KvA,
+    /// 2D vision GEMM: exact BF16, legacy decoded `fq6` (`rot_out=1`), or native `#1405` packed
+    /// [`Kind::NativeVisionFq6`] (zero BF16 cache).
+    VisionFq6,
     /// FITQ, or left in BF16.
     Core,
     /// FITQ only.
@@ -83,7 +95,7 @@ pub struct Expected<Role> {
 pub fn stored(family: &str, name: &str, record: &Record, forms: Forms) -> Result<Stored> {
     let unencoded = if forms == Forms::F32 { DType::F32 } else { DType::Bf16 };
     Ok(match (&record.kind, forms) {
-        (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Head | Forms::DecodedBf16 | Forms::Core) => {
+        (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Head | Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6 | Forms::Core) => {
             let found = &record.parts.get("data").with_context(|| format!("{name}: no data"))?.dtype;
             ensure!(*found == unencoded, "{name}: expected {unencoded:?}, found {found:?}");
             Stored::Exact(unencoded)
@@ -96,8 +108,11 @@ pub fn stored(family: &str, name: &str, record: &Record, forms: Forms) -> Result
         }
         (Kind::InputRotated { marker, .. }, Forms::Head) =>
             Stored::Decoded { code: *marker as usize, rot_in: 128, rot_out: 1 },
-        (Kind::Decoded { marker, rot_in, rot_out, .. }, Forms::DecodedBf16) =>
+        (Kind::Decoded { marker, rot_in, rot_out, .. }, Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6) =>
             Stored::Decoded { code: *marker as usize, rot_in: *rot_in, rot_out: *rot_out },
+        (Kind::Plain8Rot64 { .. }, Forms::KvA) => Stored::Plain8Rot64,
+        (Kind::NativeVisionFq6 { rot_in, .. }, Forms::VisionFq6) =>
+            Stored::NativeVisionFq6 { rot_in: *rot_in },
         (Kind::Int8Row, Forms::Embedding) => Stored::Int8Row,
         (kind, _) => bail!("{name}: {family} has no program for this tensor stored as {kind:?}"),
     })

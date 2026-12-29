@@ -1,6 +1,9 @@
 //! Physical budgets for FITQ 2.0 launches with SM120 coordinators and optional Spark workers.
 use crate::{
-    formats::fitq2::{rank_arena_layout, resident_accounting, DenseProjectionStaging, ResidentAccounting, RoutedLayerStaging},
+    formats::fitq2::{
+        rank_arena_layout, resident_accounting, DenseProjectionStaging, Plain8Rot64Staging,
+        ResidentAccounting, RoutedLayerStaging,
+    },
     serving_capacity::WeightArenaLayout,
 };
 use anyhow::{Context, Result};
@@ -130,13 +133,37 @@ pub fn expert_bits(staged: &[(usize, RoutedLayerStaging)], cards: usize, experts
 /// Use the packed arena's actual payload and padding, including the unencoded dense weights.
 pub fn card_accounting(arena: &WeightArenaLayout, dense: &[DenseProjectionStaging],
     staged: &[(usize, RoutedLayerStaging)], undersized: &'static str) -> Result<ResidentAccounting> {
+    card_accounting_with_plain8_rot64(arena, dense, &[], staged, undersized)
+}
+
+/// Like [`card_accounting`], charging native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense
+/// matrices under `dense_matrix_bytes` instead of `exact_bytes` so `other_bytes == 0` and packed
+/// storage is accounted explicitly.
+pub fn card_accounting_with_plain8_rot64(
+    arena: &WeightArenaLayout,
+    dense: &[DenseProjectionStaging],
+    plain8_rot64: &[Plain8Rot64Staging],
+    staged: &[(usize, RoutedLayerStaging)],
+    undersized: &'static str,
+) -> Result<ResidentAccounting> {
     let mut accounting = resident_accounting(&[], dense, &rising(staged))?;
+    for matrix in plain8_rot64 {
+        let mb = matrix.matrix_bytes();
+        accounting.dense_matrix_bytes.tiles += mb.tiles;
+        accounting.dense_matrix_bytes.row_scales += mb.row_scales;
+        accounting.dense_matrix_bytes.input_signs += mb.input_signs;
+        accounting.dense_matrix_bytes.output_signs += mb.output_signs;
+        accounting.total_resident_bytes += mb.total()?;
+    }
     let plain = (arena.payload_bytes() as u64).checked_sub(accounting.dense_matrix_bytes.total()?)
         .context(undersized)?;
     let padding = arena.padding_bytes() as u64;
     accounting.total_resident_bytes += plain + padding - accounting.dense_arena_alignment_bytes;
     accounting.exact_bytes = plain;
     accounting.dense_arena_alignment_bytes = padding;
+    accounting.peak_transient_staging_bytes = accounting
+        .peak_transient_staging_bytes
+        .max(crate::formats::fitq2::plain8_rot64_peak_transient_bytes(plain8_rot64));
     accounting.validate()?;
     Ok(accounting)
 }

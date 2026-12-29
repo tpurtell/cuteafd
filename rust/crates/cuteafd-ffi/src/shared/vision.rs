@@ -178,9 +178,10 @@ impl VisionSpec {
     fn is_glm54(&self) -> bool {
         const GLM: u32 = 3;
         const UNCLAMPED_SWIGLU: u32 = 1;
+        const FITQ2_FQ6: u32 = 2;
         self.abi_version == 2 && self.reserved == GLM && self.patch_size == 14
             && self.merger_width == 6144 && self.output_width == 6144
-            && self.geometry_reserved == UNCLAMPED_SWIGLU
+            && (self.geometry_reserved & !FITQ2_FQ6) == UNCLAMPED_SWIGLU
     }
 
     /// Mirrors cuteafd_vision_encode_pixels dispatch: PE and non-Hy4 generic

@@ -278,3 +278,158 @@ fn stock_fitq2_325bpw_and_200bpw_resolve_on_tp1_and_tp2_including_standalone_bui
         assert!(err.contains("shared_experts.gate_proj") && err.contains("draft_bf16_k6144_n1024_live"), "{err}");
     }
 }
+
+fn append_plain8_rot64_programs(programs: &mut serde_json::Value, k: usize, n: usize) {
+    use cuteafd_ffi::fitq2_plain8::{
+        program_name, scratch_bytes, Fitq2Plain8Phase, Fitq2Plain8Rot64Spec,
+        PLAIN8_ROT64_DECODE_MAX_ROWS_A16,
+    };
+    let arr = programs["programs"].as_array_mut().unwrap();
+    let specs = [
+        (Fitq2Plain8Phase::Decode, "a16", PLAIN8_ROT64_DECODE_MAX_ROWS_A16, false),
+        (Fitq2Plain8Phase::Decode, "a16", PLAIN8_ROT64_DECODE_MAX_ROWS_A16, true),
+        (Fitq2Plain8Phase::Prefill, "a8", 4096usize, false),
+        (Fitq2Plain8Phase::Prefill, "a16", 4096usize, false),
+    ];
+    for (phase, precision, max_rows, live_rows) in specs {
+        let spec = Fitq2Plain8Rot64Spec {
+            k,
+            n,
+            phase,
+            min_rows: max_rows,
+            precision,
+            output_dtype: "bf16",
+            prerotated: false,
+            live_rows,
+        };
+        let mut ptrs = vec!["x", "payload", "suh", "svh", "scratch", "output"];
+        if live_rows {
+            ptrs.push("live_rows_ptr");
+        }
+        let scratch = scratch_bytes(max_rows, k, n, phase, precision, false).unwrap();
+        let mut geom = serde_json::json!({
+            "abi_version": 1,
+            "kind": "plain8",
+            "rot_in": 128,
+            "rot_out": 64,
+            "phase": phase.as_str(),
+            "precision": precision,
+            "input_features": k,
+            "output_features": n,
+            "max_rows": max_rows,
+            "output_dtype": "bf16",
+            "prerotated": false,
+            "exact_row_cap": max_rows,
+        });
+        if live_rows {
+            geom["live_rows"] = serde_json::json!(true);
+        }
+        arr.push(serde_json::json!({
+            "name": program_name(spec),
+            "capacity_rows": max_rows,
+            "geometry": geom,
+            "pointers": ptrs.into_iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+            "scalars": [serde_json::json!({"type": "int32"}), serde_json::json!({"type": "int32"})],
+            "scratch_bytes_at_capacity": {"scratch": scratch},
+        }));
+    }
+}
+
+#[test]
+fn native_non128_glm54_reconciles_admission_saves_vram_and_fails_closed() {
+    use cuteafd_loader_io::formats::fitq2::{plain8_rot64_payload_bytes, Kind};
+    use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+
+    let full = crate::families::glm54::GlmLoopConfig::from_hf(&testing::config()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_stock_fitq2(
+        &full,
+        dir.path(),
+        |_| false,
+        |n| if n.ends_with(".self_attn.kv_a_proj_with_mqa.weight") { "plain8" } else { "fq6" },
+        testing::expert_code,
+        false,
+        |_| {},
+    );
+
+    // 1. Default view (`native_non128 = false`) keeps legacy Bf16Rows behavior unchanged.
+    let legacy_view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let legacy_cat = Catalog::open(&legacy_view).unwrap();
+    assert!(!legacy_cat.has_native_non128());
+
+    // 2. Native `#1405` view (`native_non128 = true`) routes all 78 trunk kv_a -> Plain8Rot64
+    //    and all 124 vision GEMMs -> NativeVisionFq6 with zero BF16 retention.
+    let native_view = CheckpointView::select_with_native_non128(dir.path(), CoreView::Original, true).unwrap();
+    let native_cat = Catalog::open(&native_view).unwrap();
+    assert!(native_cat.has_native_non128());
+    let kva0 = "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
+    assert!(matches!(
+        native_view.fitq2().unwrap().records[kva0].kind,
+        Kind::Plain8Rot64 { .. }
+    ));
+    assert!(matches!(
+        native_view.fitq2().unwrap().records["model.visual.blocks.0.attn.qkv.weight"].kind,
+        Kind::NativeVisionFq6 { rot_in: 128, .. }
+    ));
+
+    let base_programs = testing::dense_programs_with(&[]);
+    let mut native_programs = base_programs.clone();
+    append_plain8_rot64_programs(&mut native_programs, 6144, 576);
+
+    // 3. Fail-closed when `fitq2_plain8_rot64_*` is absent from PROGRAMS.json.
+    let err = DenseCore::resolve(&native_cat, &native_view, &base_programs, &shape(1), INT8)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("fitq2_plain8_rot64_decode_k6144_n576_a16"),
+        "missing plain8_rot64 program must fail closed with canonical name: {err}"
+    );
+
+    // 4. Exact packed arena savings & admission reconciliation (`other_bytes == 0`) on TP1 and TP2.
+    for gpus in [1, 2] {
+        let legacy = DenseCore::resolve(&legacy_cat, &legacy_view, &base_programs, &shape(gpus), INT8).unwrap();
+        let native = DenseCore::resolve(&native_cat, &native_view, &native_programs, &shape(gpus), INT8).unwrap();
+        assert_eq!(native.cards[0].plain8_rot64.len(), 78);
+        assert!(native.cards[0].plain8_rot64_scratch > 0);
+        // Zero dense BF16 kv_a view retained; packed .trellis/.suh/.svh present instead.
+        assert!(native.cards[0].arena.view(kva0).is_none());
+        let stem = kva0.strip_suffix(".weight").unwrap();
+        assert_eq!(
+            native.cards[0].arena.view(&format!("{stem}.trellis")).unwrap().bytes(),
+            plain8_rot64_payload_bytes(6144, 576).unwrap()
+        );
+        assert_eq!(native.cards[0].arena.view(&format!("{stem}.suh")).unwrap().bytes(), 6144 * 2);
+        assert_eq!(native.cards[0].arena.view(&format!("{stem}.svh")).unwrap().bytes(), 576 * 2);
+        let kva_saved_mib =
+            (legacy.cards[0].arena.bytes() - native.cards[0].arena.bytes()) as f64 / (1024.0 * 1024.0);
+        assert!(
+            (kva_saved_mib - 262.0).abs() < 3.0,
+            "GLM-5.4 TP{gpus} kv_a packed arena savings should be ~262 MiB, got {kva_saved_mib:.2} MiB"
+        );
+        // Resident accounting reconciles every arena byte with zero unaccounted bytes.
+        let accounting = cuteafd_loader_placement::placement::fitq2_admission::card_accounting_with_plain8_rot64(
+            &native.cards[0].arena,
+            &native.cards[0].staging,
+            &native.cards[0].plain8_rot64,
+            &[],
+            "undersized GLM-5.4 dense arena",
+        )
+        .unwrap();
+        assert_eq!(accounting.total_resident_bytes, native.cards[0].arena.bytes() as u64);
+        assert!(accounting.dense_matrix_bytes.tiles > 0);
+    }
+
+    // 5. Vision arena savings (~748 MiB) + zero decoded host buffer when all 124 GEMMs are native fq6.
+    let legacy_ckpt = cuteafd_loader_placement::plan::Checkpoint::open_view(&legacy_view).unwrap();
+    let native_ckpt = cuteafd_loader_placement::plan::Checkpoint::open_view(&native_view).unwrap();
+    let legacy_vis = StillTowerInventory::from_checkpoint(&legacy_ckpt, 8000).unwrap();
+    let native_vis = StillTowerInventory::from_checkpoint(&native_ckpt, 8000).unwrap();
+    assert_eq!(native_vis.decoded_host_bytes, 0);
+    assert!(native_vis.scratch > legacy_vis.scratch);
+    let vis_saved_mib =
+        (legacy_vis.arena.bytes() - native_vis.arena.bytes()) as f64 / (1024.0 * 1024.0);
+    assert!(
+        (vis_saved_mib - 748.0).abs() < 5.0,
+        "GLM-5.4 vision fq6 arena savings should be ~748 MiB, got {vis_saved_mib:.2} MiB"
+    );
+}

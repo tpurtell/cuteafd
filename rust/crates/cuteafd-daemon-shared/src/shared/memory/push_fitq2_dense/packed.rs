@@ -86,6 +86,7 @@ impl PackedPlan {
             matrices: Vec::new(),
             signs: Vec::new(),
             projections: Vec::new(),
+            plain8_rot64: Vec::new(),
             decoder_bytes: 0,
             tail: 0,
             pinned: 0,

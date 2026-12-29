@@ -241,7 +241,7 @@ fn block_shift(placement: &Placement, block: usize) -> Result<i64> {
 
 /// The target's head if it is stored in BF16.
 fn bf16_head(engine: &Engine<'_>) -> Result<Option<Buffer>> {
-    Ok(match engine.lead().weights.head()? { Loaded::Bf16(weight) => Some(weight), Loaded::Encoded(_) | Loaded::Fp8(_) => None })
+    Ok(match engine.lead().weights.head()? { Loaded::Bf16(weight) => Some(weight), Loaded::Encoded(_) | Loaded::Plain8Rot64(_) | Loaded::Fp8(_) => None })
 }
 
 /// The target's head for the drafter's rows. One in BF16 goes to the drafter as it is: the drafter's own head program

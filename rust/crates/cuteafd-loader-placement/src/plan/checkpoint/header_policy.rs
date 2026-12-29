@@ -667,14 +667,32 @@ pub fn is_unused_glm_mtp_tensor(config: &Value, name: &str) -> bool {
 /// The FITQ 2.0 forms a family's engine takes beyond exact and fully rotated tensors. A family without an entry
 /// refuses packages that hold them.
 pub fn fitq2_forms(config: &Value) -> Forms {
+    fitq2_forms_with_native_non128(config, false)
+}
+
+/// Like [`fitq2_forms`], opting Ling-3.3 and GLM-5.4 into native `#1405` packed GPU execution
+/// for `kv_a` (`plain8 rot_in=128, rot_out=64`) and `fq6` vision GEMMs (`rot_in in {16, 128}, rot_out=1`)
+/// when `native_non128` is `true` (keeping Ling-3.3 `pos_embed.weight` as a decoded lookup table).
+pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Forms {
     match detect_header_family(config) {
         // The vision tower always runs unencoded, from the checkpoint that also has the FP8 Engram tables (#1155).
         Some(HeaderFamily::Hy4Flash) => {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
         }
         // Stock fitq v2.0.1 (--head fq6 --vision fq6 --mtp fq6): input-rotated head (rot_out=1),
-        // kv_a (rot_out=64, including layer 78 MTP), and all 124 2D vision matrices (rot_out=1);
-        // Bf16Rows / push_fitq2_dense / Job::FitqVision decode them to BF16 at load (#1414).
+        // kv_a (rot_out=64, including layer 78 MTP), and all 124 2D vision matrices (rot_out=1).
+        // Default keeps Bf16Rows load decoding (#1414); opt-in native_non128 keeps kv_a and all
+        // 124 vision GEMMs in native packed GPU storage (#1405).
+        Some(HeaderFamily::Glm54) if native_non128 => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            native_plain8_rot64: true,
+            native_fq6_vision: true,
+            // Stock checkpoints that encode kv_a as fq6 (instead of plain8) still fall back to Bf16Rows;
+            // plain8 rot_out=64 kv_a is handled natively by `native_plain8_rot64` before `decoded`.
+            decoded: &["model.language_model.layers.*.self_attn.kv_a_proj_with_mqa.weight"],
+            ..Forms::default()
+        },
         Some(HeaderFamily::Glm54) => Forms {
             int8row_embedding: true,
             input_rotated_head: true,
@@ -693,8 +711,18 @@ pub fn fitq2_forms(config: &Value) -> Forms {
             ..Forms::default()
         },
         Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
-        // Stock fitq v2.0.1 encodes kv_a (plain8 rot_in=128 rot_out=64) and the 111 vision matrices (fq6 rot_out=1);
-        // Bf16Rows decodes them to BF16 at load (#1404, Ask #425; vision patterns shared with T9 #1401).
+        // Stock fitq v2.0.1 encodes kv_a (plain8 rot_in=128 rot_out=64) and the 111 vision matrices (fq6 rot_out=1).
+        // Under native_non128 (#1405), kv_a stays native plain8_rot64 and the 110 vision GEMMs stay
+        // native fq6 (rot_in=16 for linear_fc2, rot_in=128 for the rest); only pos_embed.weight
+        // (an interpolated lookup table, not a linear GEMM) stays decoded BF16.
+        Some(HeaderFamily::Ling33) if native_non128 => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            native_plain8_rot64: true,
+            native_fq6_vision: true,
+            decoded: &["model.visual.pos_embed.weight"],
+            ..Forms::default()
+        },
         Some(HeaderFamily::Ling33) => Forms {
             int8row_embedding: true,
             input_rotated_head: true,
@@ -898,5 +926,39 @@ mod tests {
         assert!(forms.native_fq6_vision);
         assert!(forms.unused.is_none());
         assert!(forms.decoded.is_empty());
+    }
+
+    #[test]
+    fn ling33_and_glm54_native_non128_forms_enable_packed_kva_and_vision() {
+        let ling33 = json!({
+            "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": {
+                "model_type": "bailing_hybrid",
+                "index_compress_ratio": 4,
+                "index_topk": 2048,
+                "index_n_heads": 32,
+            }
+        });
+        let ling_native = fitq2_forms_with_native_non128(&ling33, true);
+        assert!(ling_native.int8row_embedding);
+        assert!(ling_native.input_rotated_head);
+        assert!(ling_native.native_plain8_rot64);
+        assert!(ling_native.native_fq6_vision);
+        assert_eq!(ling_native.decoded, &["model.visual.pos_embed.weight"]);
+
+        let glm54 = json!({
+            "architectures": ["GlmLoopForConditionalGeneration"],
+            "model_type": "glm_loop",
+        });
+        let glm_native = fitq2_forms_with_native_non128(&glm54, true);
+        assert!(glm_native.int8row_embedding);
+        assert!(glm_native.input_rotated_head);
+        assert!(glm_native.native_plain8_rot64);
+        assert!(glm_native.native_fq6_vision);
+        assert_eq!(
+            glm_native.decoded,
+            &["model.language_model.layers.*.self_attn.kv_a_proj_with_mqa.weight"]
+        );
     }
 }

@@ -9,8 +9,9 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::fitq2::Manifest;
 use cuteafd_loader_placement::formats::fitq2::{
-    dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice,
-    SlotPrograms, fitq2_routed_programs_of, PhysicalPart,
+    dense_slices, fitq2_layer_codes, plan_dense_staging, plan_plain8_rot64_staging,
+    DenseProjectionStaging, DenseSlice, PhysicalPart, Plain8Rot64Staging, SlotPrograms,
+    fitq2_routed_programs_of,
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -205,10 +206,10 @@ pub fn is_vision_tensor(name: &str) -> bool {
     name.starts_with(VISION) || name.starts_with(VISION_PROJ)
 }
 
-/// Whether a vision tensor is one of the 111 2D matrices that stock `fitq v2.0.1` encodes as `fq6` (`Kind::Decoded`).
-pub fn is_decoded_vision_matrix(name: &str) -> bool {
-    name == "model.visual.pos_embed.weight"
-        || name == "linear_proj.0.weight"
+/// Whether a vision tensor is one of the 110 2D linear GEMMs eligible for native `#1405` packed
+/// `fq6` GPU execution (`rot_in in {16, 128}, rot_out=1`; excludes `pos_embed.weight` lookup table).
+pub fn is_vision_gemm_matrix(name: &str) -> bool {
+    name == "linear_proj.0.weight"
         || name == "linear_proj.2.weight"
         || name
             .strip_prefix("model.visual.blocks.")
@@ -226,24 +227,30 @@ pub fn is_decoded_vision_matrix(name: &str) -> bool {
             })
 }
 
-/// Packed vision weight arena (903,927,880 B) and scratch arena matching Ling's native `qwen3_moe_vit` layout.
+/// Whether a vision tensor is one of the 111 2D matrices that stock `fitq v2.0.1` encodes as `fq6`.
+pub fn is_decoded_vision_matrix(name: &str) -> bool {
+    name == "model.visual.pos_embed.weight" || is_vision_gemm_matrix(name)
+}
+
+/// Packed vision weight arena (903,927,880 B when BF16) and scratch arena matching Ling's native `qwen3_moe_vit` layout.
 pub fn vision_arena_and_scratch(max_output_rows: usize) -> Result<(WeightArenaLayout, WeightArenaLayout)> {
-    let scratch = cuteafd_loader_placement::media::ling::tower_scratch(
-        max_output_rows, "ling33.vision.scratch", "Ling-3.3 vision merged",
-    )?;
-    let mut regions = Vec::with_capacity(334);
-    for (name, shape) in vision_tensor_shapes() {
-        let elems = shape
-            .iter()
-            .try_fold(1usize, |n, &dim| n.checked_mul(dim))
-            .context("Ling-3.3 vision tensor extent overflow")?;
-        // 1D vectors (biases / LayerNorms) are widened to F32 on load; matrices stay BF16.
-        let elem_bytes = if shape.len() == 1 { 4 } else { 2 };
-        regions.push((name, elems.checked_mul(elem_bytes).context("Ling-3.3 vision byte overflow")?));
-    }
-    regions.push(("rotary.inv_freq".into(), 18 * 4));
-    let weights = WeightArenaLayout::new("ling33.vision.weights", regions)?;
-    Ok((weights, scratch))
+    vision_arena_and_scratch_for_view(None, max_output_rows)
+}
+
+/// Packed vision weight arena and scratch arena for `view`, honoring native `#1405` packed `fq6`
+/// vision GEMMs when `view` carries [`Kind::NativeVisionFq6`] records (zero dense BF16 cache for
+/// the 110 vision GEMMs, `-531.05 MiB` resident weights).
+pub fn vision_arena_and_scratch_for_view(
+    view: Option<&CheckpointView>,
+    max_output_rows: usize,
+) -> Result<(WeightArenaLayout, WeightArenaLayout)> {
+    cuteafd_loader_placement::media::ling::vision_arena_and_scratch_from_manifest(
+        view.and_then(CheckpointView::fitq2),
+        max_output_rows,
+        "ling33.vision.weights",
+        "ling33.vision.scratch",
+        "Ling-3.3 vision merged",
+    )
 }
 
 /// The name of a layer's tensor.
@@ -396,7 +403,7 @@ pub(super) fn expected(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
                 put(Operand::QA, &[cfg.q_lora_rank, h], Forms::Core);
                 put(Operand::QANorm, &[cfg.q_lora_rank], Forms::Bf16);
                 put(Operand::QB, &[cfg.heads * cfg.qk_head_dim(), cfg.q_lora_rank], Forms::Core);
-                put(Operand::KvA, &[cfg.mla_latent_dim(), h], Forms::DecodedBf16);
+                put(Operand::KvA, &[cfg.mla_latent_dim(), h], Forms::KvA);
                 put(Operand::KvANorm, &[cfg.kv_lora_rank], Forms::Bf16);
                 put(Operand::O, &[h, cfg.heads * cfg.v_head_dim], Forms::Core);
                 put(Operand::WKc, &[cfg.heads, cfg.qk_nope_dim, cfg.kv_lora_rank], Forms::Bf16);
@@ -443,7 +450,9 @@ pub(super) fn expected(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
     }
 
     for (name, shape) in vision_tensor_shapes() {
-        let forms = if is_decoded_vision_matrix(&name) {
+        let forms = if is_vision_gemm_matrix(&name) {
+            Forms::VisionFq6
+        } else if is_decoded_vision_matrix(&name) {
             Forms::DecodedBf16
         } else {
             Forms::Bf16
@@ -689,6 +698,26 @@ impl Catalog {
         plan_dense_staging(view, &self.dense_shapes(), CORE_WIDTHS, rank, ranks, |stem| {
             core_split(stem, attention).map(|split| if ranks == 1 { CoreSplit::Whole } else { split })
         })
+    }
+
+    /// Whether this catalog carries any native `#1405` packed non-128 matrices
+    /// (`kv_a` as `Stored::Plain8Rot64` or vision GEMMs as `Stored::NativeVisionFq6`).
+    pub fn has_native_non128(&self) -> bool {
+        self.tensors.values().any(|t| {
+            matches!(t.stored, Stored::Plain8Rot64 | Stored::NativeVisionFq6 { .. })
+        })
+    }
+
+    /// Native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense projections (`kv_a_proj_with_mqa`).
+    pub fn plain8_rot64_staging(
+        &self,
+        view: &CheckpointView,
+        select: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Plain8Rot64Staging>> {
+        if self.format != Format::Fitq2 {
+            return Ok(Vec::new());
+        }
+        plan_plain8_rot64_staging(view, select)
     }
 
     /// The FITQ 2.0 slot class programs (`L`/`M`/`H`/`X`) that decode every routed expert layer.

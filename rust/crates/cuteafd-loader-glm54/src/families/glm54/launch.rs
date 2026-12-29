@@ -12,7 +12,9 @@ use super::{
 use crate::plan::GLM54;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting};
+use cuteafd_loader_placement::formats::fitq2::{
+    plain8_rot64_peak_transient_bytes, rank_arena_layout, resident_accounting, ResidentAccounting,
+};
 use cuteafd_loader_placement::placement::{fitq2_admission::{self, rising}, inventory::ProgramSet};
 pub use cuteafd_loader_placement::placement::fitq2_admission::SparkCharge;
 use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_decode, fitq_prefill::{self, Policy}};
@@ -194,6 +196,7 @@ impl Launch {
             let staged = self.bank.card_layers(&self.view, rank, &order)?;
             Ok(most
                 .max(resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes)
+                .max(plain8_rot64_peak_transient_bytes(&card.plain8_rot64))
                 .max(card.decoded_host_bytes as u64))
         })
     }
@@ -217,8 +220,13 @@ impl Launch {
     /// whole-pinned + partial-cached `#1567` layers on GPU 0).
     pub fn accounting_for(&self, staged: &[(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)]) -> Result<ResidentAccounting> {
         let card = &self.dense.cards[0];
-        fitq2_admission::card_accounting(&card.arena, &card.staging, staged,
-            "the dense arena is smaller than its encoded matrices")
+        fitq2_admission::card_accounting_with_plain8_rot64(
+            &card.arena,
+            &card.staging,
+            &card.plain8_rot64,
+            staged,
+            "the dense arena is smaller than its encoded matrices",
+        )
     }
 }
 

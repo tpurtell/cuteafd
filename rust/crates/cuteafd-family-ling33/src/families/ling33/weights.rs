@@ -5,7 +5,10 @@
 use super::layers::{Matrix, Weight};
 use crate::shared::{
     dense_trellis::{projections::{self, Matrices}, CoreWeights},
-    fitq2_staging::{stage_bf16_rows, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2Stager},
+    fitq2_staging::{
+        stage_bf16_rows, stage_plain8_rot64, take_dense_weights, take_plain8_rot64_weights,
+        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2Stager, Plain8Rot64Weights,
+    },
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
     token_io::{EmbedSource, TokenEmbedding},
 };
@@ -21,8 +24,11 @@ use cuteafd_loader_ling33::families::ling33::{
 };
 use cuteafd_loader_placement::{
     formats::{
-        fitq2::{dense_batch_peak_transient_bytes, exact_batch_peak_transient_bytes, DenseProjectionStaging,
-            ExactTensorStaging, PhysicalPart, EXACT_STREAM_CHUNK_BYTES},
+        fitq2::{
+            dense_batch_peak_transient_bytes, exact_batch_peak_transient_bytes,
+            plain8_rot64_peak_transient_bytes, DenseProjectionStaging, ExactTensorStaging,
+            PhysicalPart, Plain8Rot64Staging, EXACT_STREAM_CHUNK_BYTES,
+        },
         trellis_core::CoreSplit,
     },
     placement::AttentionPlacement,
@@ -40,6 +46,8 @@ pub struct Card<'p> {
     pub arena: &'p WeightArenaLayout,
     /// Its encoded matrices.
     pub staging: &'p [DenseProjectionStaging],
+    /// Its native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense matrices (`kv_a_proj_with_mqa`).
+    pub plain8_rot64: &'p [Plain8Rot64Staging],
     /// Its FP8 matrices, and the vendor's checkpoint that they are in. A FITQ package has a manifest instead.
     pub fp8: &'p [Fp8Matrix],
     pub official: Option<&'p Catalog>,
@@ -49,8 +57,8 @@ pub struct Card<'p> {
 
 impl<'p> Card<'p> {
     pub fn of(launch: &'p Launch, gpu: usize) -> Self {
-        let DenseCard { arena, staging, fp8, .. } = &launch.dense.cards[gpu];
-        Self { cfg: &launch.catalog.cfg, view: &launch.view, arena, staging, fp8,
+        let DenseCard { arena, staging, plain8_rot64, fp8, .. } = &launch.dense.cards[gpu];
+        Self { cfg: &launch.catalog.cfg, view: &launch.view, arena, staging, plain8_rot64, fp8,
             official: (launch.catalog.format == Format::Fp8).then_some(&*launch.catalog), gpu, gpus: launch.shape.gpus }
     }
 
@@ -251,7 +259,13 @@ fn fp8_fills(card: &Card, matrix: &Fp8Matrix) -> Result<Vec<(String, Fill)>> {
 pub fn fills(card: &Card) -> Result<BTreeMap<String, Fill>> {
     let mut out = BTreeMap::new();
     for matrix in card.fp8 { out.extend(fp8_fills(card, matrix)?); }
-    let encoded = card.staging.iter().flat_map(DenseProjectionStaging::arena_regions).map(|(name, _)| name).collect::<BTreeSet<_>>();
+    let encoded = card
+        .staging
+        .iter()
+        .flat_map(DenseProjectionStaging::arena_regions)
+        .chain(card.plain8_rot64.iter().flat_map(Plain8Rot64Staging::arena_regions))
+        .map(|(name, _)| name)
+        .collect::<BTreeSet<_>>();
     ensure!(encoded.iter().all(|name| card.arena.view(name).is_some()), "Ling-3.3 card {}: an encoded matrix has no region", card.gpu);
     for (name, extent) in card.arena.views().iter().filter(|(name, _)| !encoded.contains(*name)) {
         if !out.contains_key(name) { out.insert(name.clone(), fill(card, name, extent.bytes())?); }
@@ -383,6 +397,7 @@ pub fn mount_host_bytes(card: &Card) -> Result<u64> {
     let fills = fills(card)?;
     let mut most = exact_batch_peak_transient_bytes(&stored(&fills))? + scratch_bytes(&fills) as u64;
     if !card.staging.is_empty() { most = most.max(dense_batch_peak_transient_bytes(card.staging)?); }
+    most = most.max(plain8_rot64_peak_transient_bytes(card.plain8_rot64));
     for name in fills.iter().filter(|(_, fill)| **fill == Fill::Rows).map(|(name, _)| name) {
         let record = &manifest(card.view)?.records[name];
         most = most.max(Bf16Rows::host_bytes(&record.kind, [record.shape[0], record.shape[1]])? as u64);
@@ -399,6 +414,9 @@ pub fn stage(card: &Card, admitted: u64, sink: &mut dyn Fitq2ArenaSink) -> Resul
     ring.exact_tensors(&stored(&fills), &mut Regions::new(&fills, sink))?;
     ring.dense_projections(card.staging, sink)?;
     drop(ring);
+    if !card.plain8_rot64.is_empty() {
+        stage_plain8_rot64(card.view.snapshot(), card.plain8_rot64, sink)?;
+    }
     for (region, fill) in &fills {
         match fill {
             Fill::Stored { .. } => {}
@@ -414,6 +432,7 @@ pub struct Weights<'a> {
     cfg: Ling33Config,
     exact: BTreeMap<String, Allocation<'a>>,
     encoded: BTreeMap<String, CoreWeights<'a>>,
+    plain8_rot64: BTreeMap<String, Plain8Rot64Weights<'a>>,
     fp8: BTreeMap<String, ProjectionOutput>,
     embedding: Option<TokenEmbedding<'a>>,
 }
@@ -441,9 +460,10 @@ impl<'a> Weights<'a> {
     pub(super) fn bind(card: &Card, mut exact: BTreeMap<String, Allocation<'a>>,
         embedding: impl FnOnce(Allocation<'a>) -> Result<TokenEmbedding<'a>>) -> Result<Self> {
         let encoded = take_dense_weights(card.staging, &mut exact)?;
+        let plain8_rot64 = take_plain8_rot64_weights(card.plain8_rot64, &mut exact)?;
         let embedding = exact.remove(EMBEDDING).map(embedding).transpose()?;
         let fp8 = card.fp8.iter().map(|matrix| (matrix.name.clone(), matrix.output())).collect();
-        Ok(Self { cfg: card.cfg.clone(), exact, encoded, fp8, embedding })
+        Ok(Self { cfg: card.cfg.clone(), exact, encoded, plain8_rot64, fp8, embedding })
     }
 
     /// Identity and extent of the one allocation behind all of them.
@@ -471,7 +491,11 @@ impl<'a> Weights<'a> {
         if let Some(&output) = self.fp8.get(name) {
             return Ok(Loaded::Fp8(projections::Fp8Matrix { weight: self.buffer(name)?, scales: self.buffer(&scale_name(name))?, output }));
         }
-        match self.encoded.get(name.strip_suffix(".weight").unwrap_or(name)) {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        if let Some(weights) = self.plain8_rot64.get(stem) {
+            return Ok(Loaded::Plain8Rot64(weights));
+        }
+        match self.encoded.get(stem) {
             Some(weights) => Ok(Loaded::Encoded(weights)),
             None => Ok(Loaded::Bf16(self.buffer(name)?)),
         }

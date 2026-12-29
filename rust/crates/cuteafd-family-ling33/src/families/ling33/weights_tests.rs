@@ -211,7 +211,7 @@ pub(crate) struct Planned { pub arena: WeightArenaLayout, pub staging: Vec<Dense
 
 impl Planned {
     pub(crate) fn card<'p>(&'p self, package: &'p Package) -> Card<'p> {
-        Card { cfg: &package.cfg, view: &package.view, arena: &self.arena, staging: &self.staging, fp8: &self.fp8, official: package.official.as_ref(),
+        Card { cfg: &package.cfg, view: &package.view, arena: &self.arena, staging: &self.staging, plain8_rot64: &[], fp8: &self.fp8, official: package.official.as_ref(),
             gpu: self.gpu, gpus: self.gpus }
     }
 }

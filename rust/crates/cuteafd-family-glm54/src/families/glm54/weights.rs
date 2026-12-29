@@ -3,8 +3,11 @@
 use super::{owners::Owner, schedule::{Matrix, Weight}};
 use crate::shared::{
     dense_trellis::{projections::Matrices, CoreWeights},
-    fitq2_staging::{stage_bf16_rows, stage_dense_projections, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink,
-        Fitq2SourceReader},
+    fitq2_staging::{
+        stage_bf16_rows, stage_dense_projections, stage_plain8_rot64, take_dense_weights,
+        take_plain8_rot64_weights, DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader,
+        Plain8Rot64Weights,
+    },
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
     token_io::{EmbedSource, TokenEmbedding},
 };
@@ -110,7 +113,12 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
     let cfg = &catalog.cfg;
     let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
     let part = |name: &str| PhysicalPart::from_record(manifest.records.get(name).with_context(|| format!("the package lacks {name}"))?, "data");
-    let encoded = card.staging.iter().flat_map(|matrix| matrix.arena_regions()).map(|(name, _)| name)
+    let encoded = card
+        .staging
+        .iter()
+        .flat_map(|matrix| matrix.arena_regions())
+        .chain(card.plain8_rot64.iter().flat_map(|matrix| matrix.arena_regions()))
+        .map(|(name, _)| name)
         .collect::<std::collections::BTreeSet<_>>();
     let mut out = Vec::new();
     for (region, extent) in card.arena.views() {
@@ -133,7 +141,9 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
             let element = match &found.stored {
                 Stored::Exact(dtype) => if *dtype == cuteafd_core::DType::F32 { 4 } else { 2 },
                 Stored::Int8Row | Stored::Decoded { .. } => { out.push(Fill::Rows { tensor }); at = extent.bytes(); continue; }
-                Stored::Fitq { .. } | Stored::Fp8 => bail!("{tensor} is encoded and has no region of its own"),
+                Stored::Fitq { .. } | Stored::Plain8Rot64 | Stored::NativeVisionFq6 { .. } | Stored::Fp8 => {
+                    bail!("{tensor} is encoded and has no region of its own")
+                }
             };
             let (height, stride) = match found.shape[..] { [n, k] => (n, k * element), _ => (1, found.shape.iter().product::<usize>() * element) };
             let split = core_split(tensor.strip_suffix(".weight").unwrap_or(&tensor), AttentionPlacement::Context);
@@ -252,6 +262,7 @@ pub struct Weights<'a> {
     cfg: GlmLoopConfig,
     exact: BTreeMap<String, Allocation<'a>>,
     encoded: BTreeMap<String, CoreWeights<'a>>,
+    plain8_rot64: BTreeMap<String, Plain8Rot64Weights<'a>>,
     /// On GPU 0.
     embedding: Option<TokenEmbedding<'a>>,
 }
@@ -265,6 +276,7 @@ impl<'a> Weights<'a> {
         let mut sink = DeviceWeightArenaSink::new(device, arena)?;
         stage(view, &catalog.cfg, &fills(catalog, view, card, gpu, gpus)?, context, &mut sink)?;
         stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
+        stage_plain8_rot64(view.snapshot(), &card.plain8_rot64, &mut sink)?;
         // Refuses a region that is not covered completely.
         let exact = sink.into_allocations()?;
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
@@ -282,9 +294,10 @@ impl<'a> Weights<'a> {
     fn bind(catalog: &Catalog, card: &DenseCard, gpu: usize, mut exact: BTreeMap<String, Allocation<'a>>,
         bind_embedding: impl FnOnce(Allocation<'a>) -> Result<TokenEmbedding<'a>>) -> Result<Self> {
         let encoded = take_dense_weights(&card.staging, &mut exact)?;
+        let plain8_rot64 = take_plain8_rot64_weights(&card.plain8_rot64, &mut exact)?;
         let embedding = exact.remove(catalog::EMBEDDING).map(bind_embedding).transpose()?;
         ensure!(embedding.is_some() == (gpu == 0), "GLM-5.4's embedding belongs on GPU 0");
-        Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
+        Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, plain8_rot64, embedding })
     }
 
     /// The allocation behind all of them.
@@ -307,7 +320,11 @@ impl<'a> Weights<'a> {
     pub fn head(&self) -> Result<Loaded<'_, 'a>> { self.named(catalog::HEAD) }
 
     fn named(&self, name: &str) -> Result<Loaded<'_, 'a>> {
-        match self.encoded.get(name.strip_suffix(".weight").unwrap_or(name)) {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        if let Some(weights) = self.plain8_rot64.get(stem) {
+            return Ok(Loaded::Plain8Rot64(weights));
+        }
+        match self.encoded.get(stem) {
             Some(weights) => Ok(Loaded::Encoded(weights)),
             None => Ok(Loaded::Bf16(self.buffer(name)?)),
         }

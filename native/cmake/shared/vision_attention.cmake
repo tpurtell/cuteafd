@@ -286,6 +286,30 @@ endforeach()
 cuteafd_vision_owner_entry(tower_glm54 HEAD_DIM 64 POINTWISE_GROUP tower_glm54
   PROGRAMS vision_dynamic_attention_h16_d64 ARGS --group tower --tower glm54
   EXTRA_DEPENDS "${tower_inventory}")
+if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)
+  # Opt-in native #1405 packed fq6 vision GEMMs for Ling-3.3 and GLM-5.4.
+  foreach(family ling33 glm54)
+    if(family STREQUAL "ling33")
+      set(dim 72)
+      set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}")
+      set(attn_prog vision_attention_d72)
+    else()
+      set(dim 64)
+      set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}/tower_glm54")
+      set(attn_prog vision_dynamic_attention_h16_d64)
+    endif()
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${muse_exporter}" --list-fitq2-vision-programs --fitq2-vision ${family}
+      RESULT_VARIABLE fitq2_vision_status OUTPUT_VARIABLE fitq2_vision_programs OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT fitq2_vision_status EQUAL 0 OR NOT fitq2_vision_programs)
+      message(FATAL_ERROR "Cannot read ${family} FITQ 2.0 fq6 vision export inventory")
+    endif()
+    cuteafd_vision_owner_entry(fitq2_${family} HEAD_DIM ${dim} DIRECTORY "${attn_dir}"
+      PROGRAMS ${attn_prog}
+      POINTWISE_GROUP fitq2_${family}
+      POINTWISE_PROGRAMS ${fitq2_vision_programs}
+      POINTWISE_ARGS --group fitq2_vision --fitq2-vision ${family})
+  endforeach()
+endif()
 get_property(owner_outputs GLOBAL PROPERTY CUTEAFD_VISION_OWNER_OUTPUTS)
 list(APPEND CUTEAFD_VISION_ATTENTION_OUTPUTS ${owner_outputs})
 list(REMOVE_DUPLICATES CUTEAFD_VISION_ATTENTION_OUTPUTS)

@@ -167,6 +167,14 @@ impl Planned {
         if args.expert_swap_boundary.is_enabled() {
             routed::expert_swap_unqualified_warning(args.expert_swap_boundary, self.inputs.sparks).emit();
         }
+        if self.launch.catalog.has_native_non128() {
+            cuteafd_core::unqualified_work::warn_unqualified_work(
+                "fitq2_native_non128",
+                ID,
+                &format!("gpus={} sparks={}", shape.gpus, self.inputs.sparks),
+                "opt-in #1405 native packed plain8 rot_out=64 kv_a + fq6 vision path awaiting live end-to-end serving verification",
+            );
+        }
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)

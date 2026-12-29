@@ -47,7 +47,7 @@ impl<'a> Projections<'a> {
         Ok(Self(shared::Projections::load(device, programs, weights, Plan {
             family: "GLM-5.4", stacked: "gate and up", scratch_tag: Tag::workspace("glm54/dense"), joined_tag: Tag::workspace("glm54/joined"),
             matrices: used.into_iter().map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
-            scratch: card.scratch.as_ref(), fp8_scratch: 0, joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
+            scratch: card.scratch.as_ref(), fp8_scratch: 0, plain8_rot64_scratch: card.plain8_rot64_scratch, joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
             optional_bf16_live,
         })?))
     }
