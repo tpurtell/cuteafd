@@ -530,6 +530,7 @@ impl RoundCost {
 /// Its time is taken as measured last, though it grows a little with the blocks: a larger pass
 /// can look too cheap, which the next passes correct at once, and a smaller one too dear, which
 /// plain rounds and the next probe correct.
+/// Scaling the time by the blocks as well would cancel out and expect the old pass's tokens again.
 /// Index 0 is a round without a pass, 1 one with a pass.
 #[derive(Clone, Debug, Default)]
 struct PassRatio {
