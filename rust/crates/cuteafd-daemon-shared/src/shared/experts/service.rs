@@ -1061,7 +1061,7 @@ impl Fitq2SparkSource {
             }
         }
         if !missing.is_empty() {
-            return Err(crate::shared::experts::exl3::execution::Exl3Exports::missing_int8_prefill(&missing, ""));
+            return Err(crate::shared::experts::exl3::execution::Exl3Exports::missing_int8_prefill(&missing, "", ragged));
         }
 
         let mut tile_order: Option<ExpertTileOrder> = None;
@@ -3450,7 +3450,7 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    fn write_nemochonk_nano_fitq2_snapshot(dir: &std::path::Path, block: Option<u64>, second_code: &str) -> Result<()> {
+    pub(super) fn write_nemochonk_nano_fitq2_snapshot(dir: &std::path::Path, block: Option<u64>, second_code: &str) -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::fixture::{
             generate_sparse_checkpoint, FixtureLinearSpec,
         };
@@ -3917,6 +3917,20 @@ mod fitq2_service_tests {
         assert_eq!(n_staged.len(), 2);
         assert!(n_plan.resident_bytes > 0);
         assert_eq!(Exl3Codebook::FitqF32.marker(), "fitq");
+
+        // An older bank with uniform programs cannot run compact layers at either precision.
+        use crate::shared::experts::exl3::execution::Exl3Exports;
+        n_cfg.capacity = 256;
+        for prefill in [Policy::Int8, Policy::Exact] {
+            n_cfg.fitq_programs = Some(prefill.into());
+            let preflight = n_src.validate_directory_for_geometry(&n_cfg, &n_pkg_dir, n_src.geometry, true);
+            let exports = Exl3Exports { prefill: prefill.into(), ..Default::default() };
+            for err in [preflight.unwrap_err(), exports.check_export_for(&n_pkg_dir, 256, true).unwrap_err()] {
+                let why = format!("{err:#}");
+                assert!(why.contains("-ragged") && why.contains("--fitq-ragged") && why.contains("CUTEAFD_FITQ_RAGGED"), "{why}");
+                assert!(!why.contains("EXL3_PREFILL=exact"), "{why}");
+            }
+        }
 
         // 3. Unsupported family with FITQ 2.0 manifest fails closed in Experts::open.
         assert!(Experts::open(&q_cfg2, &q_view, "unknown_family").is_err());

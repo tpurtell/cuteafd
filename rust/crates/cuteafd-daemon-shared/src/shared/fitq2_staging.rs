@@ -1862,9 +1862,9 @@ mod tests {
     fn ragged_must1_split_first_and_must2_trailing_zero_fill_both_tile_orders() -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::{
             fixture::{linear_record, signs_record, write_package},
-            RaggedExpertShard, RAGGED_FEATURE, SIGN_POS_F16_BITS,
+            RAGGED_FEATURE, SIGN_POS_F16_BITS,
         };
-        use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging;
+        use cuteafd_loader_placement::formats::fitq2::{plan_routed_layer_staging, plan_routed_layer_staging_ep};
         use crate::shared::{experts::service::sparknest_namespace, memory::push_fitq2::check_landing_at};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -2147,6 +2147,59 @@ mod tests {
             assert!(format!("{err:#}").contains("0 blocks"), "rank={rank}: {err:#}");
         }
 
+        // Literal (global expert, first block, end block) by local slot. Check the plan
+        // against these slices before using its ranges in the raw shard reference.
+        let check_compact = |plan: &RoutedLayerStaging, sink: &HostArenaSink,
+                             raw: &BTreeMap<String, Vec<u8>>, slices: &[(usize, usize, usize)]| -> Result<()> {
+            assert!(plan.is_ragged());
+            assert_eq!(plan.experts, slices.len());
+            assert_eq!(plan.projections.len(), 2 * slices.len());
+            for p in &plan.projections {
+                let (global, start, end) = slices[p.expert];
+                let down = p.kind.is_down();
+                let name = if down { "down" } else { "gate_up" };
+                let record = format!("layers.3.experts.{global}.{name}");
+                assert_eq!(p.record_name, record);
+                let tiles = start * 8..end * 8;
+                let rows = start * 128..end * 128;
+                assert_eq!(p.k_tile_range, if down { tiles.clone() } else { 0..16 }, "{record}");
+                assert_eq!(p.n_tile_range, if down { 0..16 } else { tiles }, "{record}");
+                assert_eq!(p.s_row_range, if down { 0..256 } else { rows.clone() }, "{record}");
+                assert_eq!(p.in_sign_range, if down { rows.clone() } else { 0..256 }, "{record}");
+                assert_eq!(p.out_sign_range, if down { 0..256 } else { rows }, "{record}");
+                let got = &sink.view_bytes(&p.tiles_buffer)?[p.tiles_offset..p.tiles_offset + p.tiles_bytes];
+                if start == end {
+                    assert!(got.is_empty(), "{record}");
+                } else {
+                    let expected = routed_reference(p, &raw[&format!("{record}.streams")])?;
+                    assert_eq!(got, expected.as_slice(), "{record}: compact tiles");
+                }
+                let scales = &sink.view_bytes(&p.srow_buffer)?[p.srow_offset..p.srow_offset + p.row_scales_bytes];
+                assert_eq!(scales, &raw[&format!("{record}.s_row")][p.s_row_range.start * 4..p.s_row_range.end * 4],
+                    "{record}: compact scales");
+            }
+            Ok(())
+        };
+
+        // Six Sparks split four 128-neuron blocks as EP3 x TP2. Each expert keeps
+        // three blocks. Group 1 owns global 1 and 4, whose parity is reversed in
+        // local slots 0 and 1, so a local-index split puts both odd blocks on the wrong rank.
+        let (six, raw) = build_ragged_dir(&[3; 6], None)?;
+        let view = CheckpointView::select(six.path(), CoreView::Original)?;
+        for (rank, slices) in [
+            [(0, 0, 2), (3, 0, 1)], [(0, 2, 3), (3, 1, 3)],
+            [(1, 0, 1), (4, 0, 2)], [(1, 1, 3), (4, 2, 3)],
+            [(2, 0, 2), (5, 0, 1)], [(2, 2, 3), (5, 1, 3)],
+        ].iter().enumerate() {
+            let plan = plan_routed_layer_staging_ep(&view, "layers.3", 2, rank % 2, 3, rank / 2,
+                true, true, ExpertTileOrder::InputMajor)?;
+            let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+            stage_routed_layer(six.path(), &plan, &mut sink)?;
+            sink.verify_complete()?;
+            check_compact(&plan, &sink, &raw, slices)?;
+            push(six.path(), &plan)?;
+        }
+
         // Compact ragged (<95% kept width): 4 experts [1, 3, 4, 2] (10/16 = 62.5% < 95%) across TP2,
         // with TWO same-code experts (`e=1` and `e=3` both `fq4`) to verify non-zero prefix-sum offsets:
         // - e=0 (fq2p5, n_e=1): rank 0 has 1 block (0..1), rank 1 has 0 blocks -> empty fq2p5 tier gets 16B stub!
@@ -2167,12 +2220,19 @@ mod tests {
             let (cdir, craw) = build_ragged_dir(&compact_blocks, None)?;
             let cview = CheckpointView::select(cdir.path(), CoreView::Original)?;
             let mut cstager = Fitq2Stager::new(cdir.path());
+            let slices = [
+                [(0, 0, 1), (1, 0, 1), (2, 0, 2), (3, 0, 1)],
+                [(0, 1, 1), (1, 1, 3), (2, 2, 4), (3, 1, 2)],
+            ];
 
             // Both Spark tile orders include rank 1's empty expert slice.
             for rank in [0usize, 1] {
                 for order in [ExpertTileOrder::InputMajor, ExpertTileOrder::N64Major] {
                     let plan = plan_routed_layer_staging(&cview, "layers.3", 2, rank, true, true, order)?;
-                    assert!(plan.is_ragged());
+                    let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+                    cstager.routed_layer(&plan, &mut sink)?;
+                    sink.verify_complete()?;
+                    check_compact(&plan, &sink, &craw, &slices[rank])?;
                     push(cdir.path(), &plan)?;
                 }
             }
@@ -2231,13 +2291,14 @@ mod tests {
                 let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
                 cstager.routed_layer(plan, &mut sink)?;
                 sink.verify_complete()?;
+                check_compact(plan, &sink, &craw, &slices[rank])?;
 
                 // Verify `intermediate_rotations` indexed by each down projection's
                 // `in_signs_destinations` has real unpacked signs in `0..kept_width` and exact
                 // ZERO bytes in `kept_width..I_max/TP`!
                 for e in 0..plan.experts {
-                    let shard = RaggedExpertShard::for_expert(compact_blocks[e], e, 2, rank)?;
-                    let kept = shard.count_blocks * 128;
+                    let (_, first, end) = slices[rank][e];
+                    let kept = (end - first) * 128;
                     let row_bytes = plan.local_intermediate * 2;
                     let raw_down_signs = unpack_signs_f16(&craw[&format!("L3.in.e{e}.down")], compact_blocks[e] * 128)?;
                     let down_proj = plan
@@ -2248,7 +2309,7 @@ mod tests {
                     let (rot_view, rot_off) = &down_proj.in_signs_destinations[0];
                     assert_eq!(rot_view, "intermediate_rotations");
                     let rot_row = &sink.view_bytes(rot_view)?[*rot_off..*rot_off + row_bytes];
-                    let start = shard.start_blocks * 128;
+                    let start = first * 128;
                     assert_eq!(&rot_row[..kept * 2], &raw_down_signs[start * 2..(start + kept) * 2]);
                     assert!(
                         rot_row[kept * 2..].iter().all(|&b| b == 0),

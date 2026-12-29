@@ -483,7 +483,8 @@ impl<'a> RoutedPush<'a> {
                 }
                 Ok(())
             })?;
-            step(id, "experts: fill split projections", 0, || {
+            let filled = self.filled().map(|piece| Ok(piece?.0.write)).sum::<Result<usize>>()?;
+            step(id, "experts: fill split projections", filled, || {
                 push_finish::rewrite(arena, &stream, &mut scratch, push_finish::WINDOW, self.filled(), |&(p, scales), raw, out| {
                     if scales { fill_routed_scales(p, raw, out) }
                     else { routed_tiles(p, p.n_tile_range.len() * p.tile_bytes, raw, out) }

@@ -4239,6 +4239,11 @@ mod tests {
                     ckpt_dir.path(), &params, &Fitq2FixtureOpts::default(), &sha,
                 )
             };
+            // Exercise both dense and mixed SparkNest admissions alongside ordinary mounts.
+            let pushed = mixed || sparks == 4;
+            if pushed {
+                crate::shared::placement::fitq2_fixture::mark_namespace(ckpt_dir.path())?;
+            }
             let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
             let cat = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
             let bank_dir = tempfile::tempdir()?;
@@ -4390,6 +4395,8 @@ mod tests {
                 None,
                 &spark_device_budgets,
             )?;
+            assert_eq!(admission.pushes(), pushed, "{label}: coordinator push group");
+            assert_eq!(admission.selection_for_test().push_weights(), pushed, "{label}: worker push request");
             let solved_owners = recipe::spark_execution_owners(&solved, sparks, onboard)?;
             assert_eq!(
                 admission.execution_owners(),
