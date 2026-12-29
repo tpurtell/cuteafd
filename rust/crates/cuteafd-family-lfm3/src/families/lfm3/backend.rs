@@ -834,11 +834,7 @@ impl<'a> Runtime<'a> {
         host: Option<cuteafd_hostcache::config::Config>,
         packing: PackingMode,
     ) -> Result<Self> {
-        ensure!(
-            !engine.bms() || decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
-            "BMS KV pages need DECODE_ROWS of at most {} (got {decode_rows})",
-            cuteafd_core::KV_BMS_SEAL_ROWS
-        );
+        super::validate_bms_decode_rows(engine.full_kv_layout(), Some(u32::try_from(decode_rows)?))?;
         ensure!(
             decode_rows > 0
                 && engine

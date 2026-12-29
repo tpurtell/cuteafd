@@ -286,6 +286,7 @@ pub struct EngineResources<'a> {
     /// rank bound its `_live` twins and graphed decode steps pad to the
     /// shared ladder.
     live: bool,
+    full_kv: cuteafd_core::GqaRowServingLayout,
     pub ranks: Vec<Rank<'a>>,
 }
 
@@ -380,12 +381,7 @@ impl<'a> Engine<'a> {
             !live || !is_bms,
             "LFM3 BMS does not support zero-waste live decode graph buckets"
         );
-        ensure!(
-            !is_bms || cap.head_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
-            "BMS KV pages need DECODE_ROWS of at most {} (got {})",
-            cuteafd_core::KV_BMS_SEAL_ROWS,
-            cap.head_rows
-        );
+        super::validate_bms_decode_rows(formats.full, Some(u32::try_from(cap.head_rows)?))?;
         let library = programs.library();
         let cfg = Config::parse(checkpoint)?;
         ensure!(
@@ -479,7 +475,7 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        Self::finish_open(ranks, cap, live, sealer)
+        Self::finish_open(ranks, cap, live, formats.full, sealer)
     }
 
     /// Open a single-GPU elastic VMM LFM3 sidecar engine bound to fixed offsets inside the
@@ -587,6 +583,7 @@ impl<'a> Engine<'a> {
                 logits,
                 graph_coverage: LaunchCoverage::new(),
                 live: false,
+                full_kv: formats.full,
                 ranks: vec![rank],
             }),
         })
@@ -657,7 +654,7 @@ impl<'a> Engine<'a> {
             ranks.push(rank);
             seals.push(sealer);
         }
-        Ok((Self::from_bms_candidate_ranks(ranks, cap, shape, admission)?, seals))
+        Ok((Self::from_bms_candidate_ranks(ranks, cap, shape, admission, roles.formats.full)?, seals))
     }
 
     /// Assemble an explicitly prepared BMS candidate from already-bound,
@@ -669,6 +666,7 @@ impl<'a> Engine<'a> {
         cap: &Capacity,
         shape: RequestShape,
         admission: &CandidateAdmission,
+        full_kv: cuteafd_core::GqaRowServingLayout,
     ) -> Result<Self> {
         let world = ranks.len();
         ensure!(
@@ -779,13 +777,14 @@ impl<'a> Engine<'a> {
                 "LFM3 private BMS TP2 requires native P2P"
             );
         }
-        Self::finish_open(ranks, cap, false, None)
+        Self::finish_open(ranks, cap, false, full_kv, None)
     }
 
     fn finish_open(
         ranks: Vec<Rank<'a>>,
         cap: &Capacity,
         live: bool,
+        full_kv: cuteafd_core::GqaRowServingLayout,
         sealer: Option<PreparedProgramSealer<'a>>,
     ) -> Result<Self> {
         cap.rows
@@ -836,6 +835,7 @@ impl<'a> Engine<'a> {
                 logits,
                 graph_coverage: LaunchCoverage::new(),
                 live,
+                full_kv,
                 ranks,
             }),
         })
@@ -1017,6 +1017,10 @@ impl<'a> Engine<'a> {
 
     pub fn bms(&self) -> bool {
         self.sealer.is_some()
+    }
+
+    pub fn full_kv_layout(&self) -> cuteafd_core::GqaRowServingLayout {
+        self.full_kv
     }
 
     pub fn graphs_enabled(&self) -> bool {

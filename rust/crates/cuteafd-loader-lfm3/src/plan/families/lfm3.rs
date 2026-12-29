@@ -77,11 +77,13 @@ impl Family for Lfm3 {
         }
     }
     fn decode_rows(&self) -> cuteafd_loader_plan::plan::decode_rows::DecodeRowSupport {
-        cuteafd_loader_plan::plan::decode_rows::DecodeRowSupport::fixed(
-            cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS,
-            0,
-            "LFM3 compiled verify/decode programs cover at most 64 rows",
-        )
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowSupport {
+            single_gpu_max: 128,
+            multi_gpu_max: cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS,
+            native_draft_block: 15,
+            missing_single_gpu: "LFM3 compiled verify/decode programs cover at most 128 rows",
+            missing_multi_gpu: "LFM3 on two RTX serves without a drafter, so at most 64 decode rows apply",
+        }
     }
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         let cfg = Config::parse(checkpoint).map_err(ConfigError::from_anyhow)?;

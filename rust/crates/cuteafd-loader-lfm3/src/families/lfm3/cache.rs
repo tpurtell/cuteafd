@@ -9,6 +9,23 @@ pub const PAGE_ROWS: u64 = 64;
 
 pub use cuteafd_loader_placement::family_options::Lfm3KvFormats as KvFormats;
 
+/// Enforce the BMS open-page seal width cap (`KV_BMS_SEAL_ROWS = 64`) at every LFM3 public
+/// boundary (`plan`, `placement`, `serve`, `engine`, and `backend`) before resolving capacity
+/// or allocating storage.
+pub fn validate_bms_decode_rows(
+    full: GqaRowServingLayout,
+    decode_rows: Option<u32>,
+) -> Result<()> {
+    if full.bms_layout().is_some() {
+        if let Some(rows) =
+            decode_rows.filter(|&rows| rows as usize > cuteafd_core::KV_BMS_SEAL_ROWS)
+        {
+            return Err(cuteafd_core::BmsError::DecodeRows(rows as usize).into());
+        }
+    }
+    Ok(())
+}
+
 /// Offline CPU plan for the eventual native BMS owner. This does not change
 /// public admission; `cache_geometry` still refuses BMS until the runtime
 /// allocates and retires these same extents and preserves exact marks.

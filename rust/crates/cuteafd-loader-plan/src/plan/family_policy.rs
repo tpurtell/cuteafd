@@ -131,11 +131,13 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 27] = &[
         decode_lanes: LaneSupport::One {
             reason: "RTX-resident dense LFM3 has no remote FFN latency to cover with a second decode lane (#199)",
         },
-        decode_rows: DecodeRowSupport::fixed(
-            64,
-            0,
-            "LFM3 compiled verify/decode programs cover at most 64 rows",
-        ),
+        decode_rows: DecodeRowSupport {
+            single_gpu_max: 128,
+            multi_gpu_max: 64,
+            native_draft_block: 15,
+            missing_single_gpu: "LFM3 compiled verify/decode programs cover at most 128 rows",
+            missing_multi_gpu: "LFM3 on two RTX serves without a drafter, so at most 64 decode rows apply",
+        },
         spark_decode: None,
     },
     FamilyPolicy {

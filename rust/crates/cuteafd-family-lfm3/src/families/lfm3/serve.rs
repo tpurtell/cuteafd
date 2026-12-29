@@ -148,6 +148,11 @@ impl Args {
     }
 
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
+        let draft_length = if self.draft.is_some() {
+            self.draft_length.draft_length.map(u32::try_from).transpose()?
+        } else {
+            Some(0)
+        };
         Ok(cuteafd_loader_plan::plan::decode_rows::resolve(
             &LFM3,
             cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
@@ -155,7 +160,7 @@ impl Args {
                 concurrency: self.max_sequences as u64,
                 decode_lanes: 1,
                 rtx_gpus: gpus,
-                draft_length: Some(0),
+                draft_length,
             },
         )? as usize)
     }
@@ -201,15 +206,17 @@ impl Args {
         };
         cuteafd_core::concurrency::validate("lfm3", self.max_sequences as u64)?;
         let formats = KvFormats::resolve(Some(self.gqa_kv_cache), Some(self.swa_kv_cache))?;
+        ensure!(
+            self.draft.is_none() || formats.full.bms_layout().is_none(),
+            "{}",
+            cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS
+        );
+        super::validate_bms_decode_rows(formats.full, self.decode_rows.as_option())?;
         self.prefix.resolve_entries(self.max_sequences);
         let prefill = self.prefill()?;
         let decode_rows = self.resolved_decode_rows(devices.len())?;
+        super::validate_bms_decode_rows(formats.full, Some(u32::try_from(decode_rows)?))?;
         if formats.full.bms_layout().is_some() {
-            ensure!(
-                decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
-                "BMS KV pages need DECODE_ROWS of at most {} (got {decode_rows})",
-                cuteafd_core::KV_BMS_SEAL_ROWS
-            );
             ensure!(
                 self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
                 "LFM3 BMS does not support --decode-graph-buckets=on (no *_live BMS twins)"
@@ -863,13 +870,7 @@ impl InProcessSidecarSpec {
                 draft_length: Some(0),
             },
         )? as usize;
-        if formats.full.bms_layout().is_some() {
-            ensure!(
-                decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
-                "LFM3 sidecar BMS KV needs decode_rows <= {} (got {decode_rows})",
-                cuteafd_core::KV_BMS_SEAL_ROWS
-            );
-        }
+        super::validate_bms_decode_rows(formats.full, Some(u32::try_from(decode_rows)?))?;
         let max_context = self
             .max_context_tokens
             .unwrap_or_else(|| usize::try_from(self.pool_tokens.min(262_144)).unwrap_or(262_144));
@@ -1919,6 +1920,40 @@ mod tests {
             let mut bad_args = parse(&["--gqa-kv-cache", bad_bms])?;
             assert!(bad_args.validate_cpu().is_err(), "{bad_bms} must fail closed");
         }
+        // #1542: DECODE_ROWS=128 is admitted on 1 RTX with a drafter (default remains 64), and refused
+        // without a drafter, on 2 RTX, over BMS KV, above 128, or when boot demand falls short.
+        for (extra, expected) in [
+            (&["--draft", "/drafter"][..], 64usize),
+            (&["--draft", "/drafter", "--max-sequences", "8", "--decode-rows", "128"][..], 128),
+            (&["--draft", "/drafter", "--max-sequences", "16", "--decode-rows", "128"][..], 128),
+            (&["--draft", "/drafter", "--max-sequences", "64", "--decode-rows", "128"][..], 128),
+            (&["--draft", "/drafter", "--max-sequences", "16", "--draft-length", "7", "--decode-rows", "128"][..], 128),
+        ] {
+            let mut ok = parse(extra)?;
+            let (_, _, _, rows, _) = cuteafd_bench::context::capture_resolved(|| ok.validate_cpu()).0?;
+            assert_eq!(rows, expected, "{extra:?}");
+        }
+        for (extra, needle) in [
+            (&["--max-sequences", "64", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+            (&["--draft", "/drafter", "--max-sequences", "4", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+            (&["--draft", "/drafter", "--max-sequences", "16", "--draft-length", "3", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+            (&["--draft", "/drafter", "--max-sequences", "64", "--decode-rows", "129"][..], "at most 128 rows"),
+            (&["--split-device", "1", "--max-sequences", "64", "--decode-rows", "128"][..], "two RTX serves without a drafter"),
+            (&["--draft", "/drafter", "--split-device", "1", "--decode-rows", "128"][..], "split by vocabulary rows"),
+            (&["--draft", "/drafter", "--gqa-kv-cache", "i4m", "--decode-rows", "128"][..], cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS),
+            (&["--gqa-kv-cache", "i4m", "--max-sequences", "64", "--decode-rows", "128"][..], "BMS KV pages need DECODE_ROWS of at most 64 (got 128)"),
+        ] {
+            let mut bad = parse(extra)?;
+            let err = format!("{:#}", bad.validate_cpu().unwrap_err());
+            assert!(err.contains(needle), "{extra:?}: {err}");
+        }
+        let mut target_only_wide = parse(&["--max-sequences", "64", "--decode-rows", "128"])?;
+        let target_only_err = format!("{:#}", target_only_wide.validate_cpu().unwrap_err());
+        assert!(
+            target_only_err.contains("enable drafting or lower DECODE_ROWS")
+                && !target_only_err.contains("raise CONCURRENCY"),
+            "{target_only_err}"
+        );
         Ok(())
     }
 

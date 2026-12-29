@@ -11,7 +11,7 @@ pub mod graphs;
 pub mod live_rows;
 pub mod prefix;
 mod prefix_probe;
-pub use cuteafd_loader_lfm3::families::lfm3::programs;
+pub use cuteafd_loader_lfm3::families::lfm3::{programs, validate_bms_decode_rows};
 pub mod rank;
 pub mod serve;
 pub mod storage;

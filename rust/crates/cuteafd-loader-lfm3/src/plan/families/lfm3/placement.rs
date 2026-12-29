@@ -40,9 +40,10 @@ pub(super) fn layout(
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")),
     )?;
-    // Before the programs of a BMS layout are asked for: the reason is the drafter, not a missing program.
+    // Before the programs of a BMS layout are asked for: the reason is the drafter or BMS width cap, not a missing program.
     ensure!(opts.lfm3_drafter_snapshot.is_none() || opts.lfm3_kv.full.bms_layout().is_none(),
         "{}", crate::families::lfm3::draft::NO_BMS);
+    crate::families::lfm3::validate_bms_decode_rows(opts.lfm3_kv.full, Some(opts.decode_rows))?;
     let programs::Inventory {
         rows,
         head_rows: heads,

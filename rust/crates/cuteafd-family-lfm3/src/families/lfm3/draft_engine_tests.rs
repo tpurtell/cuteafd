@@ -26,6 +26,9 @@ fn the_engine_keeps_the_drafter_the_plan_admitted_owner_by_owner() -> Result<()>
     let bytes = |format: Ring| rings.iter().find(|(ring, _)| *ring == format).unwrap().1;
     assert!(bytes(Ring::Fp8) != bytes(Ring::Bf16) && bytes(Ring::I8) != bytes(Ring::Bf16)
         && bytes(Ring::I8) != bytes(Ring::Fp8), "{rings:?}");
+    // #1542: 128 verify rows and CONCURRENCY=64 (32-sequence native draft batch) reconcile every owner byte-exact.
+    let wide_rings = planned_and_kept(Ring::Fp8, 64, 128)?;
+    assert_eq!(wide_rings, bytes(Ring::Fp8) * 16, "64 context slots scale the FP8 draft rings 16x from 4 slots");
     Ok(())
 }
 
