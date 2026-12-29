@@ -417,7 +417,7 @@ def cold_turn(base: str, body: dict, api_key: str | None = None) -> dict:
     timing, usage = chat["timing"], chat["usage"] or {}
     if usage.get("prompt_cache_hit_tokens"):
         raise RuntimeError(f"a cold turn hit the prefix cache: {usage}")
-    calls = [dict(id=call.get("id") or "", **call["function"]) for call in chat["tool_calls"]]
+    calls = [dict(id=call.get("id") or "", **call["function"]) for call in chat.get("tool_calls") or []]
     finish_reason = timing.get("finish_reason")
     return dict(reasoning=chat["reasoning"], content=chat["content"], calls=calls, usage=usage,
                 finish_reason=finish_reason, done=finish_reason is not None, first_output_seconds=timing["ttft_s"],

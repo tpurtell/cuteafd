@@ -206,7 +206,8 @@ def test_cold_replay_repeats_the_recorded_prompts_past_the_cache(tmp_path, monke
         first = len(sent) == 1
         return io.BytesIO(json.dumps(dict(
             timing=dict(ttft_s=2.0, decode_s=1.0, finish_reason=ends[0 if first else 1]), content="" if first else "All tests failed.", reasoning="thinking",
-            tool_calls=[{"id": "x", "function": {"name": "run_tests", "arguments": "{}"}}] if first else [],
+            # A reply without the key counts as one without calls.
+            **(dict(tool_calls=[{"id": "x", "function": {"name": "run_tests", "arguments": "{}"}}]) if first else {}),
             usage=dict(prompt_tokens=100, completion_tokens=11, prompt_cache_hit_tokens=hits,
                        speculation=dict(request_id=f"r{len(sent)}")))).encode())
 
