@@ -15,6 +15,7 @@
 pub mod driver;
 pub mod epoch;
 pub mod fitq2_repack;
+mod partial;
 pub mod policy;
 pub mod route_observer;
 
@@ -30,6 +31,7 @@ pub use fitq2_repack::{
     RepackCopyOp,
 };
 pub(crate) use fitq2_repack::spark_export_layer_for_exl3;
+pub use partial::PartialExpertCache;
 pub use policy::{
     AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, SwapDecision,
 };

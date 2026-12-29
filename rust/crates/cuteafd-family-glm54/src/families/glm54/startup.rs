@@ -7,12 +7,13 @@ use super::{
     draft::Drafter,
     engine::Engine,
     experts,
-    host::{Host, PartialExpertCache},
+    host::Host,
     media::{self, Vision},
     options::EngineArgs,
     prefill::Limits,
 };
 use crate::shared::{
+    experts::cache::PartialExpertCache,
     draft::report,
     experts::rtx::push,
     fitq2, inventory::RuntimeInventory,
@@ -346,9 +347,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             .context("GLM-5.4 partial expert cache requires mounted RTX expert lane on GPU 0")?;
         let weights_owner = lane.immutable_weights();
         Some(PartialExpertCache::new(
+            "GLM-5.4",
             &library,
             devices[0],
-            &planned.launch.catalog.cfg,
+            planned.launch.catalog.cfg.experts,
             planned.launch.shape.decode_rows,
             cache,
             &args.peers,

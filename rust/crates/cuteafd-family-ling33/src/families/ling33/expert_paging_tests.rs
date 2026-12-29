@@ -17,7 +17,7 @@
 //!   for `static` and `on` on 1×RTX + 2 Sparks and 4 Sparks (`EP2xTP2`), including `P == 0` (`decode_rows`).
 use super::{
     experts::{self, tests::install_card_programs},
-    host::{Host, PartialExpertCache},
+    host::Host,
     layers::Buf,
     options::EngineArgs,
     owners,
@@ -27,6 +27,7 @@ use super::{
     weights_push,
 };
 use crate::shared::{
+    experts::cache::PartialExpertCache,
     experts::{
         cache::{Fitq2LayerDeviceTarget, OnlineStepDriver},
         exl3::fitq2::residency_for_fitq2_layer,
@@ -552,9 +553,10 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
                         }
                     }
                     let partial = PartialExpertCache::new(
+                        "Ling-3.3",
                         &library,
                         dev,
-                        &planned.launch.catalog.cfg,
+                        planned.launch.catalog.cfg.experts,
                         planned.launch.shape.decode_rows,
                         cache,
                         &[], // CPU-only static fallback while OnlineStepDriver is fully live
@@ -723,9 +725,10 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
             }
         }
         let partial = PartialExpertCache::new(
+            "Ling-3.3",
             &library,
             device,
-            &planned.launch.catalog.cfg,
+            planned.launch.catalog.cfg.experts,
             planned.launch.shape.decode_rows,
             cache,
             &[],
@@ -978,9 +981,10 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
             }
 
             let partial = PartialExpertCache::new(
+                "Ling-3.3",
                 rig.library_arc,
                 device,
-                cfg,
+                cfg.experts,
                 engine.layout.decode_rows,
                 &cache,
                 &[],
