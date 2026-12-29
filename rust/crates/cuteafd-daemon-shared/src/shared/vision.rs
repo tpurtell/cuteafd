@@ -226,9 +226,29 @@ impl TowerSpec {
     pub fn decoded_host_bytes(&self, push: bool) -> usize {
         self.ling_fitq.as_ref().map_or(0,|s|if push {s.push_bytes} else {s.mount_bytes})
     }
+    /// Drop upload-only shard read plans, constant staging tables, and FITQ 2.0
+    /// source handles once resident weights have been committed on the device.
+    pub(crate) fn release_upload_sources(&mut self) {
+        self.reads = Vec::new();
+        self.constants = Vec::new();
+        self.ling_fitq = None;
+    }
 }
 fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
     tower_catalog_matching(snapshot, |name| name.starts_with(prefix))
+}
+/// [`tower_catalog`] of a FITQ 2.0 package using an already-opened manifest,
+/// avoiding a second parse of `fitq_manifest.json` on the worker heap.
+pub(super) fn fitq_tower_catalog_from_manifest(
+    snapshot: &Path,
+    manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+    prefix: &str,
+) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
+    let unsupported = |error: String| VisionError::Unsupported(error);
+    let tensors = manifest.exact_tensors(prefix).map_err(|e| unsupported(format!("{e:#}")))?;
+    Ok(tensors.into_iter().map(|(name, (shard, metadata))|
+        (name.to_owned(), (snapshot.join(shard), SafetensorsTensorMetadata { name: name.to_owned(), ..metadata.clone() })))
+        .collect())
 }
 /// [`tower_catalog`] of a FITQ 2.0 package, whose shard headers hold keys like `p123` instead of tensor names.
 fn fitq_tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
@@ -236,10 +256,7 @@ fn fitq_tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, 
     let unsupported = |error: String| VisionError::Unsupported(error);
     let view = CheckpointView::select(snapshot, CoreView::Original).map_err(|e| unsupported(e.to_string()))?;
     let manifest = view.fitq2().ok_or_else(|| unsupported("FITQ 2.0 manifest missing".into()))?;
-    let tensors = manifest.exact_tensors(prefix).map_err(|e| unsupported(format!("{e:#}")))?;
-    Ok(tensors.into_iter().map(|(name, (shard, metadata))|
-        (name.to_owned(), (snapshot.join(shard), SafetensorsTensorMetadata { name: name.to_owned(), ..metadata.clone() })))
-        .collect())
+    fitq_tower_catalog_from_manifest(snapshot, manifest, prefix)
 }
 fn tower_catalog_matching(snapshot: &Path, owns: impl Fn(&str) -> bool)
     -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
@@ -303,6 +320,7 @@ impl TowerSpec {
             return Self::ling_still_view(view, max_tokens);
         }
         match cfg["model_type"].as_str() {
+            Some("qwen4_exp" | "qwen4_moe") => Self::qwen_view(view, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),
             Some("glm5_next") => Self::glm_flash_view(view, max_tokens),
             Some("glm_loop") => Self::glm54_view(view, max_tokens),
             _ => Self::from_snapshot(view.snapshot(), max_tokens),
@@ -744,7 +762,7 @@ impl VitRuntime {
         Ok(address)
     }
     /// `admitted_bytes` comes from the placement memory ledger, not cudaMemGetInfo.
-    pub fn load(spec: TowerSpec, library: &Path, device: i32, admitted_bytes: u64) -> Result<Self> {
+    pub fn load(mut spec: TowerSpec, library: &Path, device: i32, admitted_bytes: u64) -> Result<Self> {
         spec.validate_constants()?;
         let required = NativeVision::required(library, &spec.native)?;
         if required.total_bytes() > admitted_bytes {
@@ -767,6 +785,7 @@ impl VitRuntime {
             native.upload_range(offset, bytes).map_err(VisionError::from)
         })?;
         native.commit_weights()?;
+        spec.release_upload_sources();
         Ok(Self { native, spec })
     }
     pub fn encode_into(
@@ -958,14 +977,14 @@ impl EncoderService {
                 return Err(VisionError::Unsupported(format!("audio admission needs {required}, got {}", config.admitted_bytes())));
             }
         }
-        let vision_plan = vision.as_ref().map(|(spec, _)| spec.clone());
+        let vision_plan = defer.then(|| vision.as_ref().map(|(spec, _)| spec.clone())).flatten();
         let batch = vision.as_ref().is_some_and(|(spec, _)| spec.native.tower.is_some_and(|tower| tower.projection_order == 3));
-        let pcm_plan = audio.as_ref().and_then(|config| match config {
+        let pcm_plan = defer.then(|| audio.as_ref().and_then(|config| match config {
             audio::AudioOwnerConfig::Pcm { spec, .. } => Some(spec.clone()), _ => None,
-        });
-        let mimo_plan = audio.as_ref().and_then(|config| match config {
+        })).flatten();
+        let mimo_plan = defer.then(|| audio.as_ref().and_then(|config| match config {
             audio::AudioOwnerConfig::Mimo { spec, .. } => Some(spec.clone()), _ => None,
-        });
+        })).flatten();
         let (commit, committed) = mpsc::channel();
         let (ack, acknowledgement) = mpsc::sync_channel(1);
         let audio_geometry = audio.as_ref().map(audio::AudioOwnerConfig::geometry);
@@ -1033,7 +1052,10 @@ impl EncoderService {
                         return;
                     }
                     let result = (|| -> Result<()> {
-                        if let Some(runtime) = runtime.as_mut() { runtime.native.commit_weights()?; }
+                        if let Some(runtime) = runtime.as_mut() {
+                            runtime.native.commit_weights()?;
+                            runtime.spec.release_upload_sources();
+                        }
                         if let Some(runtime) = audio_runtime.as_mut() { runtime.commit_weights()?; }
                         Ok(())
                     })();

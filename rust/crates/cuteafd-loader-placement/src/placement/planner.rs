@@ -977,7 +977,9 @@ fn validate_owners(facts: &Facts) -> Result<(), Refusal> {
                 Location { device: Device::Coordinator(_), domain: Domain::Device }) => Some(Location::PINNED),
             (DriverPageTableModel::Sm121Arena,
                 location @ Location { device: Device::Spark(_), domain: Domain::Managed })
-                if ids.get(&mapping.backing).is_some_and(|owner| owner.category == Category::Experts) => Some(location),
+                if ids.get(&mapping.backing).is_some_and(|owner| {
+                    matches!(owner.category, Category::Experts | Category::Weights | Category::Workspace)
+                }) => Some(location),
             _ => None,
         };
         if backing_location.is_none()

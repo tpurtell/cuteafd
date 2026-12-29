@@ -82,6 +82,7 @@ impl StillEncoder {
         -> Result<(),Refusal> {
         let variable=variables.len();
         variables.push(Variable::Encoder(encoder::solver_options(self.candidates.iter().map(|tower| [tower]))));
+        let mut spark_blas = Vec::new();
         for (option,placement) in self.candidates.iter().enumerate() {
             let locations=match placement.kind {
                 EncoderKind::Off=>Vec::new(),
@@ -109,13 +110,50 @@ impl StillEncoder {
                         cuteafd_loader_placement::placement::ResidentWeights(bytes)),ByteCurve::fixed(bytes,maximum)));
                     if let Some(tail)=exact_owner_tail(format!("{backing}.tail"),backing.clone(),location,
                         Lifetime::RESIDENT,vec![bytes],maximum)? {owners.push(tail);}
+                } else if matches!(location.device,Device::Spark(_)) && bytes>0 {
+                    owners.push(Component {
+                        activation: Activation::always(),
+                        bytes: ByteCurve::fixed(bytes, maximum),
+                        kind: ComponentKind::DriverPageTables {
+                            model: DriverPageTableModel::Sm121Arena,
+                            location,
+                            lifetime: Lifetime::RESIDENT,
+                            backing: backing.clone(),
+                        },
+                    });
                 }
-                let scratch=Allocation::buffer(format!("{backing}.scratch"),location,self.inventory.scratch,
+                let scratch_id=format!("{backing}.scratch");
+                let scratch=Allocation::buffer(scratch_id.clone(),location,self.inventory.scratch,
                     Lifetime::RESIDENT,Category::Workspace,"vision scratch");
                 owners.push(Component::allocation(scratch,ByteCurve::fixed(self.inventory.scratch,maximum),false,maximum));
                 if matches!(location.device,Device::Coordinator(_)) {
-                    if let Some(tail)=exact_owner_tail(format!("{backing}.scratch.tail"),format!("{backing}.scratch"),location,
+                    if let Some(tail)=exact_owner_tail(format!("{backing}.scratch.tail"),scratch_id,location,
                         Lifetime::RESIDENT,vec![self.inventory.scratch],maximum)? {owners.push(tail);}
+                } else if let Device::Spark(rank)=location.device {
+                    if self.inventory.scratch>0 {
+                        owners.push(Component {
+                            activation: Activation::always(),
+                            bytes: ByteCurve::fixed(self.inventory.scratch, maximum),
+                            kind: ComponentKind::DriverPageTables {
+                                model: DriverPageTableModel::Sm121Arena,
+                                location,
+                                lifetime: Lifetime::RESIDENT,
+                                backing: scratch_id,
+                            },
+                        });
+                    }
+                    if self.inventory.kind.uses_blas() {
+                        spark_blas.push(serving::BlasOwners {
+                            name: format!("{} vision {option}/worker{rank}", self.inventory.kind.worker_prefix()),
+                            process: format!("{}-media-worker-{rank}", self.inventory.kind.worker_prefix()),
+                            thread: "shared/blas/media".into(),
+                            location,
+                            gemm: true,
+                            lt: false,
+                            lifetime: Lifetime::RESIDENT,
+                            activation: Activation::choice(variable, option),
+                        });
+                    }
                 }
                 if matches!(location.device,Device::Spark(_)) && self.inventory.decoded_host_bytes>0 {
                     // Remote Spark vision workers run `TowerSpec::from_view` and decode `fq6`
@@ -143,6 +181,14 @@ impl StillEncoder {
                     ByteCurve::fixed(self.load_host,maximum),false,maximum));
             }
             for mut owner in owners {owner.activation=Activation::choice(variable,option);components.push(owner);}
+        }
+        if !spark_blas.is_empty() {
+            components.extend(serving::blas_components(
+                "sm_121",
+                &spark_blas,
+                maximum,
+                PhaseOrder::TARGET_THEN_DRAFT,
+            )?);
         }
         Ok(())
     }
@@ -370,6 +416,69 @@ mod tests {
                     }
                     EncoderKind::Off => assert!(decodes.is_empty()),
                     EncoderKind::SparkIdle { .. } => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spark_vision_charges_sm121_blas_for_blas_towers_and_page_tables_for_all_towers() {
+        use crate::{plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget};
+        let spark0 = Location { device: Device::Spark(0), domain: Domain::Managed };
+        let hardware = EncoderHardware {
+            v41: false,
+            gpus: vec![EncoderGpuBudget { free_bytes: 96 << 30, kv_target_bytes: 0 }],
+            sparks: vec![EncoderSparkBudget { rank: 0, host: "spark0".into(), idle: false, expert_bytes: 0, free_bytes: 115 << 30 }],
+        };
+        for kind in [
+            StillTowerKind::Glm54,
+            StillTowerKind::Pixtral,
+            StillTowerKind::Kimi,
+            StillTowerKind::MiniMax,
+            StillTowerKind::Inkling2,
+            StillTowerKind::Step5,
+            StillTowerKind::Hy4,
+            StillTowerKind::Hy4Flash,
+        ] {
+            let inv = inventory(kind);
+            let expected_weights = inv.arena.bytes() as u64;
+            let expected_scratch = inv.scratch;
+            let encoder = StillEncoder::new(inv, MediaMode::Auto, 1, &hardware, 0).unwrap();
+            let (mut variables, mut components) = (Vec::new(), Vec::new());
+            encoder.extend(&mut variables, &mut components, 16).unwrap();
+
+            for (option, placement) in encoder.candidates.iter().enumerate() {
+                let choice = Activation::choice(0, option);
+                let spark_dpt: Vec<u64> = components.iter().filter_map(|c| match &c.kind {
+                    ComponentKind::DriverPageTables {
+                        model: DriverPageTableModel::Sm121Arena,
+                        location,
+                        ..
+                    } if c.activation == choice && *location == spark0 => {
+                        Some(DriverPageTableModel::Sm121Arena.bytes(c.bytes.at(1).unwrap()))
+                    }
+                    _ => None,
+                }).collect();
+                let spark_blas_ready: u64 = components.iter().filter_map(|c| match &c.kind {
+                    ComponentKind::PhysicalAllowance(a)
+                        if c.activation == choice
+                            && a.location == spark0
+                            && a.lifetime.contains(Phase::Ready, PhaseOrder::TARGET_THEN_DRAFT) => Some(a.bytes),
+                    _ => None,
+                }).sum();
+                match placement.kind {
+                    EncoderKind::Spark { rank: 0 } => {
+                        let expected_dpt: u64 = DriverPageTableModel::Sm121Arena.bytes(expected_weights)
+                            + DriverPageTableModel::Sm121Arena.bytes(expected_scratch);
+                        assert_eq!(spark_dpt.iter().sum::<u64>(), expected_dpt, "{kind:?}");
+                        let expected_blas = if kind.uses_blas() { 67_508_224 + 158_674_944 } else { 0 };
+                        assert_eq!(spark_blas_ready, expected_blas, "{kind:?}");
+                    }
+                    EncoderKind::Rtx { .. } | EncoderKind::Off => {
+                        assert!(spark_dpt.is_empty(), "{kind:?} {:?}", placement.kind);
+                        assert_eq!(spark_blas_ready, 0, "{kind:?} {:?}", placement.kind);
+                    }
+                    _ => unreachable!(),
                 }
             }
         }

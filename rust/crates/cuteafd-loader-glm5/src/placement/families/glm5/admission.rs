@@ -2105,13 +2105,26 @@ impl Recipe for GlmRecipe<'_> {
                     for (part, bytes, category) in [("weights", encoder.weights, cuteafd_core::memory_layout::Category::Weights),
                         ("scratch", encoder.scratch, cuteafd_core::memory_layout::Category::Workspace)] {
                         if bytes == 0 { continue; }
-                        let owner = Allocation::buffer(format!("glm.encoder.{option}.{copy}.{part}"), location,
+                        let id = format!("glm.encoder.{option}.{copy}.{part}");
+                        let owner = Allocation::buffer(id.clone(), location,
                             bytes, Lifetime::RESIDENT, category, format!("bundled encoder {part}"));
                         if part == "weights" {
                             components.push(Component::resident_weight(ResidentWeight::from_allocation(
                                 &owner, cuteafd_loader_placement::placement::ResidentWeights(bytes)), ByteCurve::fixed(bytes, self.maximum_pages)));
                         }
                         components.push(Component::allocation(owner, ByteCurve::fixed(bytes, self.maximum_pages), false, self.maximum_pages));
+                        if matches!(location.device, Device::Spark(_)) {
+                            components.push(Component {
+                                activation: Activation::always(),
+                                bytes: ByteCurve::fixed(bytes, self.maximum_pages),
+                                kind: ComponentKind::DriverPageTables {
+                                    model: DriverPageTableModel::Sm121Arena,
+                                    location,
+                                    lifetime: Lifetime::RESIDENT,
+                                    backing: id,
+                                },
+                            });
+                        }
                     }
                 }
                 if !locations.is_empty() && self.media_cache_bytes > 0 {

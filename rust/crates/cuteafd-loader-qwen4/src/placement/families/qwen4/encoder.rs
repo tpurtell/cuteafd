@@ -245,9 +245,22 @@ impl QwenEncoders {
                             activation: Activation::choice(variable, option) });
                         for (part, bytes, category) in [("tower", encoder.weights, Category::Weights),
                             ("scratch", encoder.scratch, Category::Workspace)] {
-                            let owner = Allocation::buffer(format!("qwen.encoder.{option}.spark{rank}.{part}"),
+                            let id = format!("qwen.encoder.{option}.spark{rank}.{part}");
+                            let owner = Allocation::buffer(id.clone(),
                                 location, bytes, Lifetime::RESIDENT, category, if part == "tower" { cuteafd_loader_placement::media::still_tower::vision_weight_arena_label() } else { "vision scratch" });
                             owners.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages));
+                            if bytes > 0 {
+                                owners.push(Component {
+                                    activation: Activation::always(),
+                                    bytes: ByteCurve::fixed(bytes, maximum_pages),
+                                    kind: ComponentKind::DriverPageTables {
+                                        model: cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena,
+                                        location,
+                                        lifetime: Lifetime::RESIDENT,
+                                        backing: id,
+                                    },
+                                });
+                            }
                         }
                     }
                 }

@@ -1114,10 +1114,27 @@ fn spark_owners(report: &cuteafd_core::ModelAdmissionResponse)
         .saturating_add(report.row_indices_bytes)
         .saturating_add(report.runtime.detail.allocations.iter()
             .filter(|owner| owner.space == "host").map(|owner| owner.bytes).sum::<u64>());
+    let weights_bytes = report.resident_bytes.saturating_add(carveout_pad);
+    // SM121 expert arenas incur 48 B / 4096 B of kernel/driver page tables
+    // (`DriverPageTableModel::Sm121Arena`, #1454) out of `MemAvailable`,
+    // matching the planner's `DriverPageTables` charge and `charge_spark_runtime`.
+    let page_tables = if weights_bytes > 0 {
+        cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(weights_bytes)
+    } else {
+        0
+    };
+    let reserve = if page_tables > 0 {
+        vec![cuteafd_core::memory_policy::ReserveComponent {
+            name: cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP.into(),
+            bytes: page_tables,
+        }]
+    } else {
+        vec![]
+    };
     cuteafd_core::memory_policy::DeviceBreakdown { device: format!("spark{}", report.rank),
         cap_bytes: report.runtime.sample.total_bytes,
-        weights_bytes: report.resident_bytes.saturating_add(carveout_pad),
-        workspace_bytes: workspace, reserve: vec![], reserve_overridden: false,
+        weights_bytes,
+        workspace_bytes: workspace, reserve, reserve_overridden: false,
         kv_bytes: 0, other_bytes: 0 }
 }
 
@@ -1204,9 +1221,25 @@ fn spark_row(
     let admission = worker.and_then(|value| value.get("admission_sample"));
     let baseline = worker.and_then(|value|
         value["physical_sample"]["baseline_allocatable_free_bytes"].as_u64());
+    let after_modules = worker.and_then(|value|
+        value["physical_sample"]["after_expert_modules_allocatable_free_bytes"].as_u64());
+    let carveout = worker.and_then(|value|
+        value["physical_sample"]["carveout_bytes"].as_u64());
     let ready_free = admission.and_then(|sample| sample["free_bytes"].as_u64());
-    let measured = (stage == "ready").then(|| baseline.zip(ready_free)
-        .map(|(baseline, ready)| i128::from(baseline) - i128::from(ready))).flatten();
+    // Reconcile on the same physical owner set as `spark_owners`:
+    // - Use `after_expert_modules_allocatable_free_bytes` when reported so
+    //   expert program code (`WarmModules::load*`) is excluded from both sides,
+    //   while preserving `baseline_allocatable_free_bytes` for Interval 2
+    //   pre-weight witness verification.
+    // - Add lent `carveout_bytes` (which sits outside `MemAvailable` yet is
+    //   included inside `owners.weights_bytes`) so reading and charge cover
+    //   the exact same resident weights, workspace, and Sm121Arena page tables.
+    let measurement_baseline = after_modules.or(baseline);
+    let allocatable_drop = (stage == "ready").then(|| measurement_baseline.zip(ready_free)
+        .map(|(base, ready)| i128::from(base) - i128::from(ready))).flatten();
+    let measured = allocatable_drop.map(|drop| drop + i128::from(carveout.unwrap_or(0)));
+    let expert_modules_drop = (stage == "ready").then(|| baseline.zip(after_modules)
+        .map(|(before, after)| i128::from(before) - i128::from(after))).flatten();
     let absolute = (stage == "ready").then(|| admission.and_then(|sample|
         sample["total_bytes"].as_u64().zip(sample["free_bytes"].as_u64())
             .and_then(|(total, free)| total.checked_sub(free)))).flatten();
@@ -1221,7 +1254,7 @@ fn spark_row(
     let preweight_rss_delta = (stage == "ready").then(|| worker.and_then(|value|
         value["physical_sample"]["preweight_to_baseline_rss_delta_bytes"].as_i64())).flatten();
     let reason = if stage != "ready" { Some("post-request Spark control-plane telemetry unavailable; see #1631; worker logs its own samples") }
-        else if baseline.is_none() { Some("worker omitted pre-weight allocatable baseline; no absolute-occupancy fallback") }
+        else if measurement_baseline.is_none() { Some("worker omitted pre-weight allocatable baseline; no absolute-occupancy fallback") }
         else if ready_free.is_none() { Some("worker omitted allocatable admission sample") } else { None };
     let mut owners: Option<cuteafd_core::memory_policy::DeviceBreakdown> = worker
         .and_then(|value| value.get("owners"))
@@ -1241,7 +1274,15 @@ fn spark_row(
         json!({"coordinator": provenance,
             "worker": worker.and_then(|value| value.get("physical_sample")),
             "owner_ledger": owner_ledger}), reason);
-    record["measurement_method"] = "launch-relative pre-weight allocatable free minus retained-owner allocatable free; GB10 MemAvailable/cgroup-bounded".into();
+    record["measurement_method"] = if after_modules.is_some() {
+        "post-module pre-weight allocatable free minus retained-owner allocatable free plus lent display carveout; GB10 MemAvailable/cgroup-bounded + carveout".into()
+    } else {
+        "launch-relative pre-weight allocatable free minus retained-owner allocatable free plus lent display carveout; GB10 MemAvailable/cgroup-bounded + carveout".into()
+    };
+    record["allocatable_drop_bytes"] = json!(allocatable_drop);
+    record["carveout_bytes"] = json!((stage == "ready").then_some(carveout).flatten());
+    record["after_expert_modules_allocatable_free_bytes"] = json!((stage == "ready").then_some(after_modules).flatten());
+    record["expert_modules_allocatable_drop_bytes"] = json!(expert_modules_drop);
     record["absolute_allocatable_used_bytes"] = json!(absolute);
     record["baseline_allocatable_free_bytes"] = json!(baseline);
     record["admitted_future_ring_bytes"] = json!(future_rings);
@@ -1255,7 +1296,7 @@ fn spark_row(
     record["drift_flag_eligible"] = false.into();
     record["drift_flag_unavailable_reason"] = "Spark launch-relative ownership/system-witness residuals unresolved; see #1568".into();
     record["beyond_half_padding"] = Value::Null;
-    record["charge_basis"] = "post-baseline resident/workspace and UMA host owners; no media baseline, no detail aliases, no not-yet-allocated endpoint rings".into();
+    record["charge_basis"] = "post-module resident weights (including carveout and pad), Sm121Arena driver page tables, and steady workspace/UMA host owners; no media baseline, no expert program code, no detail aliases, no not-yet-allocated endpoint rings".into();
     if owners.is_none() {
         for field in ["charged_bytes", "delta_vs_admitted", "delta_vs_measured", "beyond_half_padding"] {
             record[field] = Value::Null;
@@ -2822,12 +2863,17 @@ mod tests {
             mapped_ring_bytes: 11, host_exchange_bytes: 13, row_indices_bytes: 17,
             remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested };
         let owners = spark_owners(&report);
+        let expected_page_tables = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(100);
         assert_eq!(owners.device, "spark2");
         assert_eq!(owners.weights_bytes, 100);
         assert_eq!(owners.workspace_bytes, 71);
-        assert!(owners.reserve.is_empty()); // The raw/global residual is not a named owner.
-        let sample = row("spark2", Some(170), &owners, None, json!({}), None);
-        assert_eq!(sample["charged_bytes"], 171);
+        assert_eq!(owners.other_bytes, 0);
+        assert_eq!(owners.reserve, vec![cuteafd_core::memory_policy::ReserveComponent {
+            name: cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP.into(),
+            bytes: expected_page_tables,
+        }]);
+        let sample = row("spark2", Some(i128::from(170 + expected_page_tables)), &owners, None, json!({}), None);
+        assert_eq!(sample["charged_bytes"], 171 + expected_page_tables);
         assert_eq!(sample["delta_vs_measured"], -1);
         // A receipt taken while the startup reply-ref arena is pinned: the arena is released
         // once read, so the steady owners are unchanged; a resident pinned owner still counts.
@@ -2991,12 +3037,288 @@ mod tests {
         assert_eq!(non_aligned.weights_bytes, 37_444_648_960);
         assert_eq!(non_aligned.workspace_bytes, 6_000);
         assert_eq!(non_aligned.other_bytes, 0);
+        assert_eq!(
+            non_aligned.reserve,
+            vec![cuteafd_core::memory_policy::ReserveComponent {
+                name: cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP.into(),
+                bytes: cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(37_444_648_960),
+            }]
+        );
 
         // Pre-rounded 2 MiB-aligned arena: carveout_pad_bytes is 0 -> zero double charge.
         let aligned = spark_owners(&make_report(79_974_891_520, 5_000, 0));
         assert_eq!(aligned.weights_bytes, 79_974_891_520);
         assert_eq!(aligned.workspace_bytes, 6_000);
         assert_eq!(aligned.other_bytes, 0);
+        assert_eq!(
+            aligned.reserve,
+            vec![cuteafd_core::memory_policy::ReserveComponent {
+                name: cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP.into(),
+                bytes: cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(79_974_891_520),
+            }]
+        );
+
+        // Empty expert rank (resident_bytes == 0) has zero driver page tables.
+        let empty = spark_owners(&make_report(0, 0, 0));
+        assert_eq!(empty.weights_bytes, 0);
+        assert!(empty.reserve.is_empty());
+        assert_eq!(empty.other_bytes, 0);
+    }
+
+    #[test]
+    fn spark_row_reconciles_carveout_page_tables_and_expert_modules_to_zero_delta() -> Result<()> {
+        use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory};
+        use cuteafd_core::expert_geometry::SparkRuntimeDetail;
+        use cuteafd_core::memory_layout::{spark_arena_driver_overhead_bytes, DRIVER_PAGE_TABLES_GROUP};
+
+        let total = 130_594_156_544u64;
+        let baseline_t0 = 120u64 << 30;
+        let module_drop = 32u64 << 20; // WarmModules::load* (~32 MiB)
+        let after_modules_t1 = baseline_t0 - module_drop;
+        let future_rings = 64u64 << 20;
+        let steady_ws = 154u64 << 20;
+
+        // Case 1 & 2: with 2,044 MiB display carveout (both aligned pad=0 and unaligned pad=1 MiB).
+        // Case 3: without display carveout (small 867 MiB arena, carveout=0, pad=0, like #41611).
+        for (label, resident, carveout, carveout_pad) in [
+            ("with-carveout-aligned", 35_278_159_872u64, 2_143_289_344u64, 0u64),
+            ("with-carveout-unaligned", 37_443_600_384u64, 2_143_289_344u64, 1_048_576u64),
+            ("without-carveout-small-arena", 908_906_496u64, 0u64, 0u64),
+        ] {
+            let weights = resident + carveout_pad;
+            let page_tables = spark_arena_driver_overhead_bytes(weights);
+            // MemAvailable falls by non-carveout weights + steady workspace + Sm121Arena page tables
+            // (after WarmModules already ran in [T0 -> T1]).
+            let non_carveout_weights = weights - carveout;
+            let expected_avail_drop = non_carveout_weights + steady_ws + page_tables;
+            let ready_free = after_modules_t1 - expected_avail_drop;
+
+            let report = ModelAdmissionResponse {
+                rank: 0,
+                resident_bytes: resident,
+                slices: vec![],
+                runtime: SparkRuntimeInventory {
+                    detail: SparkRuntimeDetail {
+                        memory_reconciliation: Some(json!({
+                            "cuda_used_bytes": total - ready_free,
+                            "carveout_bytes": carveout,
+                            "carveout_pad_bytes": carveout_pad,
+                            "baseline_allocatable_free_bytes": baseline_t0,
+                            "after_expert_modules_allocatable_free_bytes": after_modules_t1,
+                            "endpoint_rings_allocated": false,
+                            "worker_session_id": 0x51a0u64,
+                        })),
+                        ..Default::default()
+                    },
+                    sample: RuntimeSample {
+                        device: 0, total_bytes: total, free_bytes: ready_free,
+                        context_bytes: 1 << 30, module_bytes: 0, sms: 48,
+                        arch: "sm_121".into(), driver: "test".into(),
+                    },
+                    workspace_bytes: steady_ws,
+                    pinned_workspace_bytes: 0,
+                },
+                mapped_ring_bytes: future_rings,
+                host_exchange_bytes: 0,
+                row_indices_bytes: 0,
+                remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+            };
+            let owners = spark_owners(&report);
+            assert_eq!(owners.other_bytes, 0, "{label}");
+            assert_eq!(owners.weights_bytes, weights, "{label}");
+            assert_eq!(owners.reserve.len(), 1, "{label}");
+            assert_eq!(owners.reserve[0].name, DRIVER_PAGE_TABLES_GROUP, "{label}");
+            assert_eq!(owners.reserve[0].bytes, page_tables, "{label}");
+
+            let worker = json!({
+                "admission_sample": report.runtime.sample,
+                "owners": owners,
+                "owner_ledger": report,
+                "physical_sample": report.runtime.detail.memory_reconciliation,
+            });
+            let row = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
+            let expected_total = weights + steady_ws + page_tables;
+            assert_eq!(row["measured_bytes"], expected_total, "{label}");
+            assert_eq!(row["charged_bytes"], expected_total, "{label}");
+            assert_eq!(row["delta_vs_admitted"], 0, "{label}");
+            assert_eq!(row["delta_vs_measured"], 0, "{label}");
+            assert_eq!(row["allocatable_drop_bytes"], expected_avail_drop, "{label}");
+            assert_eq!(row["carveout_bytes"], carveout, "{label}");
+            assert_eq!(row["baseline_allocatable_free_bytes"], baseline_t0, "{label}");
+            assert_eq!(row["after_expert_modules_allocatable_free_bytes"], after_modules_t1, "{label}");
+            assert_eq!(row["expert_modules_allocatable_drop_bytes"], module_drop, "{label}");
+            assert_eq!(row["admitted_future_ring_bytes"], future_rings, "{label}");
+            assert_eq!(row["owners"]["other_bytes"], 0, "{label}");
+
+            // Post-request stage keeps ready-only Spark measurement fields null.
+            let post = spark_row("spark0", 0, "first_request", Some(&worker), &owners, &json!({}), None);
+            assert!(post["measured_bytes"].is_null(), "{label}");
+            assert!(post["allocatable_drop_bytes"].is_null(), "{label}");
+            assert!(post["carveout_bytes"].is_null(), "{label}");
+            assert!(post["after_expert_modules_allocatable_free_bytes"].is_null(), "{label}");
+            assert!(post["expert_modules_allocatable_drop_bytes"].is_null(), "{label}");
+            assert!(post["delta_vs_measured"].is_null(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_row_with_carveout_and_vision_passes_two_interval_qualification_strict() -> Result<()> {
+        use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory};
+        use cuteafd_core::expert_geometry::SparkRuntimeDetail;
+        use cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes;
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+        use cuteafd_loader_plan::plan::encoder::{EncoderKind, EncoderPlacement};
+        use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
+
+        let gb10 = 130_594_156_544u64;
+        let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = encoder::qwen_vision_scratch_bytes(
+            cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 1 },
+            weights,
+            scratch,
+            replicas: vec![],
+            reason: "spark-first".into(),
+            shortfall: 0,
+        };
+        let planned = encoder::spark_planned_vision(&placement, 1)?;
+        let native = planned.native_ledger_bytes();
+        let blas = planned.blas_bytes;
+        let m_plan = planned.total_resident_bytes();
+
+        let pre0 = 120u64 << 30;
+        let pre1 = 121u64 << 30;
+        let post1 = pre1 - m_plan;
+        let admitted1 = pre1.min(post1 + m_plan);
+        let module_drop = 30u64 << 20;
+        let carveout = 2_143_289_344u64;
+        let expert_res = 34u64 << 30;
+        let expert_pad = 1_048_576u64;
+        let expert_ws = 160u64 << 20;
+        let expert_rings = 64u64 << 20;
+        let expert_dpt = spark_arena_driver_overhead_bytes(expert_res + expert_pad);
+
+        let witnesses = vec![
+            PreweightRankWitness {
+                rank: 0, session_id: 0x9101, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "pre_media_preweight".into(),
+                admitted_free_bytes: pre0, sampled_free_bytes: pre0,
+                pre_media_free_bytes: None, media_reserved_bytes: 0,
+                planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
+                source: "spark0".into(),
+            },
+            PreweightRankWitness {
+                rank: 1, session_id: 0x9102, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "post_media_preweight".into(),
+                admitted_free_bytes: admitted1, sampled_free_bytes: post1,
+                pre_media_free_bytes: Some(pre1), media_reserved_bytes: native,
+                planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
+                planned_blas_bytes: Some(blas),
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
+                source: "spark1".into(),
+            },
+        ];
+        let provenance = json!({
+            "schema_version": 1,
+            "family": "qwen4_moe",
+            "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+            "spark_world": 2,
+            "bound_spark_sessions": [0x9101u64, 0x9102u64],
+            "spark_preweight": witnesses,
+            "serving_encoder": {
+                "kind": &placement.kind,
+                "spark_ranks": [1],
+                "weights": weights,
+                "scratch": scratch,
+            }
+        });
+        let rtx_owners = DeviceBreakdown {
+            device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+            workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+            reserve_overridden: false,
+            reserve: vec![ReserveComponent { name: "release padding".into(), bytes: 512 << 20 }],
+        };
+        let mut inputs = json!({
+            "memory_reconciliation_provenance": provenance,
+            "device.rtx0": rtx_owners,
+        });
+        let mut worker_samples = BTreeMap::new();
+        for (rank, base_t0, rank_carveout, rank_pad, rank_res) in [
+            (0u32, pre0, carveout, expert_pad, expert_res),
+            (1u32, post1, 0u64, 0u64, 900u64 << 20), // Vision rank without carveout
+        ] {
+            let t1 = base_t0 - module_drop;
+            let weights_total = rank_res + rank_pad;
+            let dpt = spark_arena_driver_overhead_bytes(weights_total);
+            let avail_drop = (weights_total - rank_carveout) + expert_ws + dpt;
+            let ready_free = t1 - avail_drop;
+            let report = ModelAdmissionResponse {
+                rank,
+                resident_bytes: rank_res,
+                slices: vec![],
+                runtime: SparkRuntimeInventory {
+                    detail: SparkRuntimeDetail {
+                        memory_reconciliation: Some(json!({
+                            "cuda_used_bytes": gb10 - ready_free,
+                            "carveout_bytes": rank_carveout,
+                            "carveout_pad_bytes": rank_pad,
+                            "baseline_allocatable_free_bytes": base_t0,
+                            "after_expert_modules_allocatable_free_bytes": t1,
+                            "endpoint_rings_allocated": false,
+                            "worker_session_id": 0x9101u64 + u64::from(rank),
+                            "preweight_to_baseline_device_delta_bytes": 0i64,
+                            "preweight_to_baseline_pinned_delta_bytes": 0i64,
+                            "preweight_to_baseline_rss_delta_bytes": 0i64,
+                        })),
+                        ..Default::default()
+                    },
+                    sample: RuntimeSample {
+                        device: 0, total_bytes: gb10, free_bytes: ready_free,
+                        context_bytes: 1 << 30, module_bytes: 0, sms: 48,
+                        arch: "sm_121".into(), driver: "test".into(),
+                    },
+                    workspace_bytes: expert_ws,
+                    pinned_workspace_bytes: 0,
+                },
+                mapped_ring_bytes: expert_rings,
+                host_exchange_bytes: 0,
+                row_indices_bytes: 0,
+                remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+            };
+            let owners = spark_owners(&report);
+            inputs[format!("device.spark{rank}")] = json!(owners);
+            worker_samples.insert(rank, json!({
+                "admission_sample": report.runtime.sample,
+                "owners": owners,
+                "owner_ledger": report,
+                "physical_sample": report.runtime.detail.memory_reconciliation,
+            }));
+        }
+        assert!(expert_dpt > 0);
+        let rtx_free = ((96u64 << 30) - (22u64 << 30)) as usize;
+        let ready = capture_with("ready", &inputs, &worker_samples,
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((0, 0))).unwrap();
+        let snap = json!({"schema_version": 1, "ready": ready, "first_request": null});
+        let mut expect = expectation_from_provenance(
+            &snap["ready"]["devices"][1]["provenance"]["coordinator"],
+            true,
+        ).unwrap();
+        expect.require_first_request = false;
+        let report = qualify_snapshot(&snap, &expect)?;
+        assert!(report.passed);
+        assert_eq!(report.spark_ranks[0].interval2_expert_delta_bytes, 0);
+        assert_eq!(report.spark_ranks[1].interval2_expert_delta_bytes, 0);
+        assert_eq!(report.spark_ranks[0].interval2_baseline_drift_bytes, 0);
+        assert_eq!(report.spark_ranks[1].interval2_baseline_drift_bytes, 0);
+        Ok(())
     }
 
     #[test]

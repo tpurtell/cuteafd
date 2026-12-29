@@ -1605,6 +1605,16 @@ fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_sh
             && m.location == p::Location::coordinator(rank)).map(|m| m.mapped_bytes).collect::<Vec<_>>();
         assert_eq!(mappings,[bytes]);
     }
+    let vision_dpt: u64 = on.facts.driver_page_tables.iter()
+        .filter(|m| m.location == spark(0)
+            && m.model == cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena
+            && matches!(m.backing.as_str(), "ling3.vision.weights" | "ling3.vision.scratch"))
+        .map(|m| m.bytes()).sum();
+    assert_eq!(
+        vision_dpt,
+        cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(903_927_880)
+            + cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(791_153_920)
+    );
     let mut peak = 0;
     for phase in &on.phases {
         let prior = off.phases.iter().find(|r| r.budget == phase.budget && r.phase == phase.phase).unwrap();
@@ -1615,6 +1625,7 @@ fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_sh
         } else { 0 };
         let mappings = |plan:&p::ResolvedPlan| limits.iter().find(|budget|budget.id==phase.budget).unwrap()
             .locations.iter().map(|&loc| plan.facts.driver_page_tables.iter().filter(|m| m.location==loc
+                && m.model == cuteafd_core::memory_layout::DriverPageTableModel::Sm120Portable
                 && m.lifetime.contains(phase.phase,plan.facts.phase_order)).map(|m|m.bytes()).sum::<u64>()
                 .next_multiple_of(2<<20)).sum::<u64>();
         assert_eq!(phase.owned, prior.owned + delta + host + mappings(&on) - mappings(&off), "{} {:?}", phase.budget, phase.phase);

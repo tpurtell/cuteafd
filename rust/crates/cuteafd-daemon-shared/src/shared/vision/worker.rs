@@ -78,19 +78,28 @@ fn start_view(
     library: PathBuf,
     budget: u64,
 ) -> Result<(EncoderServer, u64)> {
-    let snapshot = view.snapshot();
     let spec = TowerSpec::from_view(view, config.max_tokens)?;
+    let admitted_bytes = NativeVision::required(&library, &spec.native)?.total_bytes();
+    start_spec(config, view.snapshot(), spec, admitted_bytes, library, budget)
+}
+
+fn start_spec(
+    config: &EncoderWorkerConfig,
+    snapshot: &Path,
+    spec: TowerSpec,
+    admitted_bytes: u64,
+    library: PathBuf,
+    budget: u64,
+) -> Result<(EncoderServer, u64)> {
     let sm = architecture(&library)?;
     let id = spec.encoder_id(&config.revision, sm);
-    let ledger = NativeVision::required(&library, &spec.native)?;
     ensure!(
-        ledger.total_bytes() <= budget,
-        "vision tower admission needs {} bytes, budget {budget}",
-        ledger.total_bytes()
+        admitted_bytes <= budget,
+        "vision tower admission needs {admitted_bytes} bytes, budget {budget}",
     );
     let processor = spec.processor_from_snapshot(snapshot)?;
     let handshake = image_handshake(&spec, &processor, id, config.plan_hash);
-    let service = EncoderService::start(spec, library, 0, ledger.total_bytes())?;
+    let service = EncoderService::start(spec, library, 0, admitted_bytes)?;
     let server = EncoderServer::start_vision(
         config.listen.parse().context("encoder listen address")?,
         handshake,
@@ -100,8 +109,8 @@ fn start_view(
         processor.family == cuteafd_loader_io::media::ImageFamily::LingStill,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    tracing::info!(address = %server.address, sm, admitted_bytes = ledger.total_bytes(), "vision encoder ready");
-    Ok((server, ledger.total_bytes()))
+    tracing::info!(address = %server.address, sm, admitted_bytes, "vision encoder ready");
+    Ok((server, admitted_bytes))
 }
 
 #[derive(Clone, Debug)]
@@ -153,24 +162,28 @@ pub fn start_encoders(
             "image/audio encoder listen addresses must differ"
         );
     }
-    let vision_bytes = vision
+    // Build each tower spec once and reuse it across preflight and owner startup
+    // so large FITQ 2.0 / safetensors catalogs are never parsed twice on the worker heap.
+    let vision_plan = vision
         .map(|config| -> Result<_> {
             let spec = TowerSpec::from_view(view, config.max_tokens)?;
-            Ok(NativeVision::required(&library, &spec.native)?.total_bytes())
+            let bytes = NativeVision::required(&library, &spec.native)?.total_bytes();
+            Ok((config, spec, bytes))
         })
-        .transpose()?
-        .unwrap_or(0);
-    let audio_bytes = audio
-        .map(|_| -> Result<_> {
+        .transpose()?;
+    let vision_bytes = vision_plan.as_ref().map_or(0, |(_, _, bytes)| *bytes);
+    let audio_plan = audio
+        .map(|config| -> Result<_> {
             let spec = super::audio::BundledAudioSpec::from_snapshot(
                 snapshot,
                 cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES,
             )?;
-            let bytes = spec.required_bytes(&library)?;
-            bundled_audio_reservation(spec.geometry(), bytes, budget)
+            let admitted = spec.required_bytes(&library)?;
+            let reserved = bundled_audio_reservation(spec.geometry(), admitted, budget)?;
+            Ok((config, spec, admitted, reserved))
         })
-        .transpose()?
-        .unwrap_or(0);
+        .transpose()?;
+    let audio_bytes = audio_plan.as_ref().map_or(0, |(_, _, _, reserved)| *reserved);
     let reserved = vision_bytes
         .checked_add(audio_bytes)
         .context("media reservation overflow")?;
@@ -178,73 +191,75 @@ pub fn start_encoders(
         reserved <= budget,
         "media towers need {reserved} bytes including guard, budget {budget}"
     );
-    if audio.is_some() {
+    if audio_plan.is_some() {
         // SAFETY: this is the selected architecture-matching native library.
         let native = unsafe { cuteafd_ffi::NativeLibrary::load(&library) }?;
         native.cuda_set_device(0)?;
         let (free, _) = native.cuda_memory_info()?;
         require_allocatable(reserved, free as u64)?;
     }
-    if let (Some(image_config), Some(audio_config)) = (vision, audio) {
-        let sm = architecture(&library)?;
-        ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
-        let image_spec = TowerSpec::from_view(view, image_config.max_tokens)?;
-        let processor = image_spec.processor_from_snapshot(snapshot)?;
-        let image_handshake = image_handshake(
-            &image_spec,
-            &processor,
-            image_spec.encoder_id(&image_config.revision, sm),
-            image_config.plan_hash,
-        );
-        let audio_spec = super::audio::BundledAudioSpec::from_snapshot(
-            snapshot,
-            cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES,
-        )?;
-        let backend = audio_spec.backend(&library)?;
-        let audio_handshake =
-            audio_spec.handshake(&audio_config.revision, sm, &backend, audio_config.plan_hash);
-        let admitted_audio = audio_spec.required_bytes(&library)?;
-        let service = std::sync::Arc::new(EncoderService::start_with_audio(
-            image_spec,
-            library,
-            0,
-            vision_bytes,
-            Some(audio_spec.owner(admitted_audio)),
-        )?);
-        let image = EncoderServer::start_shared(
-            image_config
-                .listen
-                .parse()
-                .context("encoder listen address")?,
-            image_handshake,
-            service.clone(),
-            normalization_lut(&processor),
-            Duration::from_secs(60),
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let audio = EncoderServer::start_audio_shared(
-            audio_config
-                .listen
-                .parse()
-                .context("audio encoder listen address")?,
-            audio_handshake,
-            service,
-            Duration::from_secs(60),
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        tracing::info!(address = %audio.address, sm, admitted_bytes = admitted_audio,
-            reserved_bytes = reserved, backend = %backend, "audio encoder ready");
-        return Ok((Some(image), Some(audio), reserved));
+    match (vision_plan, audio_plan) {
+        (Some((image_config, image_spec, vision_bytes)), Some((audio_config, audio_spec, admitted_audio, _))) => {
+            let sm = architecture(&library)?;
+            ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
+            let processor = image_spec.processor_from_snapshot(snapshot)?;
+            let image_handshake = image_handshake(
+                &image_spec,
+                &processor,
+                image_spec.encoder_id(&image_config.revision, sm),
+                image_config.plan_hash,
+            );
+            let backend = audio_spec.backend(&library)?;
+            let audio_handshake =
+                audio_spec.handshake(&audio_config.revision, sm, &backend, audio_config.plan_hash);
+            let service = std::sync::Arc::new(EncoderService::start_with_audio(
+                image_spec,
+                library,
+                0,
+                vision_bytes,
+                Some(audio_spec.owner(admitted_audio)),
+            )?);
+            let image = EncoderServer::start_shared(
+                image_config
+                    .listen
+                    .parse()
+                    .context("encoder listen address")?,
+                image_handshake,
+                service.clone(),
+                normalization_lut(&processor),
+                Duration::from_secs(60),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let audio = EncoderServer::start_audio_shared(
+                audio_config
+                    .listen
+                    .parse()
+                    .context("audio encoder listen address")?,
+                audio_handshake,
+                service,
+                Duration::from_secs(60),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            tracing::info!(address = %audio.address, sm, admitted_bytes = admitted_audio,
+                reserved_bytes = reserved, backend = %backend, "audio encoder ready");
+            Ok((Some(image), Some(audio), reserved))
+        }
+        (vision_plan, audio_plan) => {
+            let image = vision_plan
+                .map(|(config, spec, admitted_bytes)| {
+                    start_spec(config, snapshot, spec, admitted_bytes, library.clone(), budget)
+                        .map(|(server, _)| server)
+                })
+                .transpose()?;
+            let audio = audio_plan
+                .map(|(config, spec, admitted, reserved_audio)| {
+                    start_audio_spec(config, spec, admitted, reserved_audio, library.clone())
+                        .map(|(server, _)| server)
+                })
+                .transpose()?;
+            Ok((image, audio, reserved))
+        }
     }
-    let image = vision
-        .map(|config| start_view(config, view, library.clone(), budget).map(|(server, _)| server))
-        .transpose()?;
-    let audio = audio
-        .map(|config| {
-            start_audio(config, snapshot, library.clone(), budget).map(|(server, _)| server)
-        })
-        .transpose()?;
-    Ok((image, audio, reserved))
 }
 
 pub fn check_cuda_room(library: &Path, device: i32, required: u64) -> Result<()> {
@@ -314,10 +329,20 @@ pub fn start_audio(
         snapshot,
         cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES,
     )?;
-    let sm = architecture(&library)?;
-    ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
     let admitted = spec.required_bytes(&library)?;
     let reserved = bundled_audio_reservation(spec.geometry(), admitted, budget)?;
+    start_audio_spec(config, spec, admitted, reserved, library)
+}
+
+fn start_audio_spec(
+    config: &AudioWorkerConfig,
+    spec: super::audio::BundledAudioSpec,
+    admitted: u64,
+    reserved: u64,
+    library: PathBuf,
+) -> Result<(EncoderServer, u64)> {
+    let sm = architecture(&library)?;
+    ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
     let backend = spec.backend(&library)?;
     let handshake = spec.handshake(&config.revision, sm, &backend, config.plan_hash);
     let service = EncoderService::start_audio(library, 0, spec.owner(admitted))?;

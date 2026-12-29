@@ -348,8 +348,21 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         let weights = &tower.weights;
         match *location {
             Location { device: Device::Spark(rank), domain: Domain::Managed } if usize::from(rank) < inv.sparks => {
-                components.extend(fixed(weights.id(), *location, weights.bytes() as u64, Lifetime::RESIDENT,
+                let bytes = weights.bytes() as u64;
+                components.extend(fixed(weights.id(), *location, bytes, Lifetime::RESIDENT,
                     Category::Weights, "vision tower and projector", maximum));
+                if bytes > 0 {
+                    components.push(Component {
+                        activation: Activation::always(),
+                        bytes: ByteCurve::fixed(bytes, maximum),
+                        kind: ComponentKind::DriverPageTables {
+                            model: cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena,
+                            location: *location,
+                            lifetime: Lifetime::RESIDENT,
+                            backing: weights.id().to_owned(),
+                        },
+                    });
+                }
             }
             Location { device: Device::Coordinator(gpu), domain: Domain::Device } if usize::from(gpu) < gpus => {
                 components.extend(p::weight_arena_components(weights, *location, Lifetime::RESIDENT, maximum,
@@ -357,8 +370,21 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             }
             _ => return Err(invalid("Ling vision owner outside selected topology")),
         }
-        components.extend(fixed(tower.scratch.id(), *location, tower.scratch.bytes() as u64, live,
+        let scratch_bytes = tower.scratch.bytes() as u64;
+        components.extend(fixed(tower.scratch.id(), *location, scratch_bytes, live,
             Category::Workspace, "Ling still tower and external projector scratch (provisional #510)", maximum));
+        if matches!(location.device, Device::Spark(_)) && scratch_bytes > 0 {
+            components.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(scratch_bytes, maximum),
+                kind: ComponentKind::DriverPageTables {
+                    model: cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena,
+                    location: *location,
+                    lifetime: live,
+                    backing: tower.scratch.id().to_owned(),
+                },
+            });
+        }
     }
 
     components.extend(p::serving::blas_occupancy(p::serving::blas_components(
