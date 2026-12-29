@@ -8382,13 +8382,17 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
 }
 
 /// `#53410` `[IMPORTANT] #3` + `[NIT] #10`:
-/// - Under `ReuseRule::EXACT`, a shorter Prompt snapshot sharing pages with its Turn snapshot is
-///   NEVER dropped as superseded (a regenerate/retry/branch can hit the Prompt but not the Turn!).
-/// - Under `ReuseRule::paged(64)`, a page-aligned strict-prefix Prompt is retired ONLY at the
-///   final ownership flip once the Turn commits to the vault — NEVER before vault admission /
-///   store completion, so a full-vault drop or mid-eviction third-party fork preserves the Prompt!
+/// Claude `#53988` `[IMPORTANT] #2` & OCR `#5593` #4 + `[NIT] #5`:
+/// - Under BOTH `ReuseRule::EXACT` AND `ReuseRule::paged(64)`, a Turn sharing pages with its
+///   retained Prompt NEVER retires the Prompt (because Landing 1's vault only matches whole
+///   vaulted snapshots — retiring the Prompt would force regenerates and branches at the Prompt
+///   to miss cold!).
+/// - Once the Prompt is no longer sharing (e.g. replaced/evicted from the Prompt bank), the sole-
+///   owner Turn vaults cleanly across multi-step eviction, and a mid-eviction third-party fork
+///   rolls back cleanly without losing either snapshot.
 #[test]
-fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Result<(), KvPagingError> {
+fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanly()
+-> Result<(), KvPagingError> {
     let leg_specs = [tx::StoreLegSpec {
         vault_id: 0,
         owner_rank: 0,
@@ -8409,13 +8413,18 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         }]
     };
 
-    // Case 1: `ReuseRule::EXACT` — Prompt is NOT superseded; Turn drops cleanly while Prompt stays!
-    {
+    // Case 1 & 2: Under BOTH `ReuseRule::EXACT` and `ReuseRule::paged(64)`, evicting a Turn that
+    // shares pages with its Prompt MUST keep the Prompt intact so exact regenerate (with retained
+    // `After` logits!) AND branch at the Prompt both hit 100% of the Prompt.
+    for rule in [
+        cuteafd_core::prefix::ReuseRule::EXACT,
+        cuteafd_core::prefix::ReuseRule::paged(64),
+    ] {
         let mut family = CpuTestFamily::new(64, 8);
-        family.layout.rule = cuteafd_core::prefix::ReuseRule::EXACT;
+        family.layout.rule = rule;
         let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
             family.layout(),
-            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: true },
             None,
         )
         .unwrap();
@@ -8435,12 +8444,21 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
             .unwrap()
             .placement;
         family.override_commit = Some(64);
-        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &p, After::default()).unwrap());
+        assert!(
+            cache
+                .capture(
+                    &family,
+                    SnapshotKind::Prompt,
+                    &prompt,
+                    &p,
+                    After { logits: Some(std::sync::Arc::from([0.5f32, 1.5])), greedy: Some(7) },
+                )
+                .unwrap()
+        );
         family.override_commit = Some(128);
         assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
         cache.release(&family, &p.pages).unwrap();
 
-        // Evict strictly from Turn bank: under ReuseRule::EXACT, Prompt MUST NOT be dropped!
         let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
@@ -8456,70 +8474,32 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         assert_eq!(
             cache.retained_bank_entries(SnapshotKind::Prompt),
             1,
-            "ReuseRule::EXACT must keep Prompt snapshot intact"
+            "rule {rule:?}: Prompt must remain intact when Turn shares its pages"
         );
+        // Exact regenerate of Prompt hits all 64 tokens (with retained logits!).
+        assert_eq!(cache.peek(&prompt, false), 64);
+        assert_eq!(cache.peek(&prompt, true), 64);
+        // Branch at Prompt hits all 64 tokens!
         let mut branch = prompt.clone();
         branch.push(999);
         assert_eq!(cache.peek(&branch, false), 64);
-    }
-
-    // Case 2: `ReuseRule::paged(64)` — full vault (0 free slots) fails Turn store: Prompt MUST NOT
-    // be lost before store commit!
-    {
-        let mut family = CpuTestFamily::new(64, 8);
-        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
-        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
-            family.layout(),
-            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
-            None,
-        )
-        .unwrap();
-        // 1-slot vault (Turn needs 2 slots, so unit 1 hits VaultFull with no droppable vault snapshot!).
-        let layouts = [KvVaultLayout::new(1, 1, plain_page(64, 64), 1).unwrap()];
-        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts)?;
-        let mut coord = KvTierCoordinator::new(KvTierConfig {
-            mode: KvTierMode::HostDdr5,
-            native_unit_rows: 64,
-            max_evict_units_per_step: 4,
-            ..Default::default()
-        });
-
-        let prompt = seq_tokens(20, 64);
-        let mut turn = prompt.clone();
-        turn.extend(seq_tokens(21, 64));
-        let p = cache
-            .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
-            .unwrap()
-            .placement;
-        family.override_commit = Some(64);
-        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &p, After::default()).unwrap());
-        family.override_commit = Some(128);
-        assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
-        cache.release(&family, &p.pages).unwrap();
-
-        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+        // Now the surviving Prompt is sole owner of its page and can vault cleanly under pressure!
+        let ev_prompt = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
             &mut vault,
-            Some(SnapshotKind::Turn),
+            Some(SnapshotKind::Prompt),
             None,
             &leg_specs,
             mk_store,
             8,
         )?;
-        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
-        assert_eq!(
-            cache.retained_bank_entries(SnapshotKind::Prompt),
-            1,
-            "failed/full-vault Turn store MUST preserve the Prompt snapshot!"
-        );
-        let mut branch = prompt.clone();
-        branch.push(999);
-        assert_eq!(cache.peek(&branch, false), 64);
+        assert!(matches!(ev_prompt, EvictOutcome::MovedToVault { units_moved: 1, .. }));
+        assert_eq!(cache.pool().free(), 8);
     }
 
-    // Case 3: `ReuseRule::paged(64)` — mid-eviction third-party fork rolls back Turn AND keeps Prompt;
-    // then clean multi-step completion retires Prompt ONLY at the final ownership flip!
+    // Case 3: Sole-owner Turn (after Prompt bank replaces/evicts its Prompt) vaults cleanly across
+    // multi-step eviction, rolling back cleanly on a mid-eviction fork and completing infallibly.
     {
         let mut family = CpuTestFamily::new(64, 8);
         family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
@@ -8538,20 +8518,15 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
             ..Default::default()
         });
 
-        let prompt = seq_tokens(30, 64);
-        let mut turn = prompt.clone();
-        turn.extend(seq_tokens(31, 64));
+        let turn = seq_tokens(30, 128);
         let p = cache
             .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
             .unwrap()
             .placement;
-        family.override_commit = Some(64);
-        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &p, After::default()).unwrap());
         family.override_commit = Some(128);
         assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
         cache.release(&family, &p.pages).unwrap();
 
-        // Step 1 moves unit 0 -> InProgress; Prompt MUST STILL be present on card!
         let ev1 = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
@@ -8563,14 +8538,9 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
             8,
         )?;
         assert!(matches!(ev1, EvictOutcome::InProgress { units_moved_total: 1, .. }));
-        assert_eq!(
-            cache.retained_bank_entries(SnapshotKind::Prompt),
-            1,
-            "Prompt must NOT be evicted before final ownership flip!"
-        );
 
-        // Third-party request forks the shared page -> Step 2 MUST roll back keeping BOTH snapshots!
-        let mut fork_q = prompt.clone();
+        // Third-party request forks unit 0 -> Step 2 MUST roll back keeping Turn on card!
+        let mut fork_q = turn[..64].to_vec();
         fork_q.push(999);
         let fork = cache
             .admit(&family, &fork_q, 128, false, |pages| CpuPlacement { pages })
@@ -8586,11 +8556,10 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
             8,
         )?;
         assert!(matches!(ev2, EvictOutcome::RolledBack { .. }));
-        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
         assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 1);
         cache.release(&family, &fork.placement.pages).unwrap();
 
-        // Now complete cleanly across 2 steps: Prompt stays after step 1, retires AT final flip!
+        // Complete cleanly across 2 steps.
         let ev3 = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
@@ -8602,7 +8571,6 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
             8,
         )?;
         assert!(matches!(ev3, EvictOutcome::InProgress { units_moved_total: 1, .. }));
-        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
         let ev4 = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
@@ -8615,8 +8583,7 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         )?;
         assert!(matches!(ev4, EvictOutcome::MovedToVault { units_moved: 2, .. }));
         assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
-        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 0);
-        assert_eq!(cache.pool().free(), 8, "all shared pages freed cleanly at final flip");
+        assert_eq!(cache.pool().free(), 8, "all pages freed cleanly at final flip");
     }
     Ok(())
 }

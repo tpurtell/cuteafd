@@ -524,9 +524,10 @@ impl PrefixDraft {
     /// Whether a launch keeps the drafter's prefix rings under optional `KV_TIER`:
     /// `Auto` stays on when `host` is enabled AND either `kv_tier_enabled` is false OR the family
     /// vaults its drafter rings inside its positional mark (`vaults_draft_rings == true`, e.g.
-    /// LFM3 once `#1583` lands). Families that do not vault draft rings (e.g. Qwen4 MoE) resolve
-    /// `Auto` to `false` under `KV_TIER != off`, while explicit `On` stays `true` so startup
-    /// validation fails closed.
+    /// LFM3 `#1583`, where `mark_segments` covers the full mark including `mark_rings` and
+    /// `VaultedSnapshotMeta::family_meta` carries `RingSpan`). Families that do not vault draft
+    /// rings (e.g. Qwen4 MoE) resolve `Auto` to `false` under `KV_TIER != off`, while explicit
+    /// `On` stays `true` so startup validation fails closed.
     pub const fn keeps_with_kv_tier(
         self,
         host: bool,
@@ -540,8 +541,11 @@ impl PrefixDraft {
 /// Whether `family` vaults its drafter context rings inside its KV-tier positional mark so
 /// `PREFIX_DRAFT=auto` can remain enabled (`true`) under `KV_TIER != off`.
 ///
-/// LFM3 keeps its DFlash2 rings inside the positional mark (`#1583`), whereas Qwen4 MoE does not
-/// yet vault draft rings under `KV_TIER` (`#1521`).
+/// LFM3 (`#1583`) appends its DFlash2 context rings to `cache.mark(slot)` (covered verbatim by
+/// `Prefix::mark_segments` / `layout.mark_bytes`, with `RingSpan` carried in
+/// `VaultedSnapshotMeta::family_meta` and restored via `drafter.restore_context`), while static
+/// and elastic sidecars run without a drafter (`mark_rings = 0`). Qwen4 MoE does not yet vault
+/// draft rings under `KV_TIER` (`#1521`).
 pub fn family_kv_tier_vaults_draft_rings(family: &str) -> bool {
     matches!(family, "lfm3")
 }

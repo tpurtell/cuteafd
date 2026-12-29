@@ -580,6 +580,12 @@ const MAX_UNRELEASED_SLOT_RETRIES: u32 = 16;
 /// rolls back — including after partial multi-unit progress — without going `Down`).
 pub(super) const MAX_MARK_SLOT_EVICT_STALLS: u32 = 8;
 
+/// Maximum consecutive transient store failures (`RolledBack` or non-`TierDown`/non-`Transport`
+/// store errors while the backing vault stays `Active`) on eviction attempts before dropping the
+/// blocked inactive card snapshot cleanly so waiting requests are never stalled indefinitely
+/// (`#1521`, Claude `#53988` `[NIT] 6`).
+pub(super) const MAX_EVICT_STORE_FAILURES: u32 = 8;
+
 /// Completed mark-bearing vaulted restore parked across `poll_and_step` ticks while bounded
 /// per-tick eviction (`<= max_evict_units_per_step` units/tick) frees a GPU `MarkArena` staging
 /// slot (Review #5446 `[IMPORTANT]`).
@@ -619,6 +625,11 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     /// `InProgress` ticks are neutral so healthy evictions are never penalized while rollbacks
     /// accumulate across restarts (Review #5453).
     mark_slot_evict_stalls: u32,
+    /// Consecutive transient store failures on eviction attempts while the backing vault stays
+    /// `Active` (bounded by [`MAX_EVICT_STORE_FAILURES`]). Resets on any completed eviction
+    /// (`MovedToVault` / `DroppedCleanly`) or tier failover so transient blips retry cleanly
+    /// while persistent store failures fall back to dropping the inactive card snapshot cleanly.
+    evict_store_failures: u32,
     /// Host positional-mark handle handed from `poll_and_step` (`Ready`) to `apply_ready_restore`
     /// (keyed by `conversation_id`). Released atomically on apply, cancel, disconnect, or shutdown.
     ready_restore_marks: BTreeMap<u64, MarkPayloadHandle>,
@@ -714,6 +725,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             active_eviction_mark: None,
             pending_ready_mark_restores: BTreeMap::new(),
             mark_slot_evict_stalls: 0,
+            evict_store_failures: 0,
             ready_restore_marks: BTreeMap::new(),
             pending_slot_releases: BTreeMap::new(),
             quarantined_state_slots: BTreeSet::new(),
@@ -905,15 +917,16 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.publish_telemetry();
     }
 
-    /// True when a background `ProgressDriverHandle` is attached and the active eviction is
-    /// parked waiting on an in-flight async wire transfer (so an otherwise idle scheduler sleeps
-    /// on `scheduler_wakeup` rather than spinning).
+    /// True when a background `ProgressDriverHandle` is attached and the active eviction or a
+    /// cancelled restore holding card pages is parked waiting on an in-flight async wire transfer
+    /// (so an otherwise idle scheduler sleeps on `scheduler_wakeup` rather than spinning).
     pub fn has_parked_driver_work(&self) -> bool {
         self.driver.is_some()
-            && self
+            && (self
                 .coordinator
                 .active_eviction()
                 .is_some_and(|a| a.inflight_tx.is_some())
+                || self.coordinator.pending_cleanup_holding_card_pages_count() > 0)
     }
 
     pub fn stats_snapshot(&self) -> KvTierServingStats {
@@ -1495,13 +1508,6 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         let Some(oldest_id) = cache.oldest_entry_in_bank(kind, active_id) else {
             return false;
         };
-        if self
-            .coordinator
-            .active_eviction()
-            .is_some_and(|a| a.superseded_prompts.contains(&oldest_id))
-        {
-            return false;
-        }
         let has_marks = cache.layout().mark_bytes > 0;
         let mark_arena_full = has_marks
             && cache.mark_arena_slots() > 0
@@ -1527,18 +1533,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return true;
         }
         let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
-        let vaulted_len = if has_marks {
-            victim.tokens.len()
-        } else {
-            complete_units.saturating_mul(native_rows)
-        };
-        victim
+        !victim
             .pages
             .get(..total_unit_pages)
-            .and_then(|req_pages| {
-                cache.exclusive_vault_superseded_prompts(&victim, req_pages, vaulted_len, None)
-            })
-            .is_none()
+            .is_some_and(|req_pages| cache.is_sole_owner_of_pages(&victim, req_pages))
     }
 
     /// Returns `true` when capturing a `kind` snapshot right now would force `PrefixCache` to
@@ -1770,22 +1768,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 let pages_per_unit = (native_rows / page_rows).max(1);
                 let complete_units = victim.tokens.len().div_ceil(native_rows);
                 let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
-                // Share the exact same exclusive-vaultability check as `KvTierCoordinator` (never
-                // evict any superseded Prompt here — `manager.rs` retires verified superseded
-                // Prompts ONLY at the final ownership flip once store + mark capture succeed!).
+                // Share the exact same sole-ownership check as `KvTierCoordinator` (never retire
+                // shared Prompts because Landing 1's vault matches whole vaulted snapshots only).
                 let all_pages_sole_owned = complete_units > 0
                     && victim
                         .pages
                         .get(..total_unit_pages)
-                        .and_then(|req_pages| {
-                            cache.exclusive_vault_superseded_prompts(
-                                &victim,
-                                req_pages,
-                                victim.tokens.len(),
-                                keep,
-                            )
-                        })
-                        .is_some();
+                        .is_some_and(|req_pages| cache.is_sole_owner_of_pages(&victim, req_pages));
                 if all_pages_sole_owned {
                     let Some(slot) = mark_slot else {
                         // No live GPU mark slot: let manager drop cleanly on card.
@@ -1859,6 +1848,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             }
         }
 
+        let attempt_entry_id = self
+            .coordinator
+            .active_eviction()
+            .map(|a| a.entry_id)
+            .or_else(|| selected_victim.map(|(id, _)| id));
         let leg_specs: Vec<StoreLegSpec> = self.mapper.store_leg_specs(target_tier).to_vec();
         let max_poll_rounds = self.max_poll_rounds_per_step;
         let mapper = &mut *self.mapper;
@@ -1898,6 +1892,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 evicted_entry,
                 ..
             }) => {
+                self.evict_store_failures = 0;
                 let meta_entry = self.active_eviction_meta.take();
                 let mark_entry = self.active_eviction_mark.take();
                 let meta_ok = meta_entry
@@ -1951,6 +1946,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 Ok(SingleEvictProgress::Progressed)
             }
             Ok(EvictOutcome::DroppedCleanly { .. }) => {
+                self.evict_store_failures = 0;
                 self.active_eviction_meta = None;
                 self.release_active_eviction_mark();
                 self.prune_stale_meta();
@@ -1960,6 +1956,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 self.active_eviction_meta = None;
                 self.release_active_eviction_mark();
                 if let CancelOutcome::Quarantined { frames } = outcome {
+                    self.evict_store_failures = 0;
                     let _ = self.handle_tier_failure(
                         cache,
                         family,
@@ -1982,6 +1979,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     Ok(())
                 });
                 if let Some((quiescent, down_reason)) = vault_down {
+                    self.evict_store_failures = 0;
                     let _ = self.handle_tier_failure(
                         cache,
                         family,
@@ -1994,6 +1992,24 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     if quiescent {
                         return Ok(SingleEvictProgress::Progressed);
                     }
+                    return Ok(SingleEvictProgress::RolledBack(reason));
+                }
+                // Bounded retry fallback for persistent store rollbacks while the vault stays up
+                // (`#1521`, Claude `#53988` `[NIT] 6`): exclude non-fault card-side races (victim
+                // became shared or disappeared), and once `MAX_EVICT_STORE_FAILURES` consecutive
+                // drained store failures occur without completing an eviction, drop the blocked
+                // inactive card snapshot cleanly so waiting requests make progress.
+                let is_card_race = reason.contains("became pinned or shared")
+                    || reason.contains("disappeared");
+                if !is_card_race && matches!(outcome, CancelOutcome::DrainedClean) {
+                    if self.maybe_drop_after_repeated_store_failures(
+                        cache,
+                        family,
+                        attempt_entry_id,
+                        &reason,
+                    ) {
+                        return Ok(SingleEvictProgress::Progressed);
+                    }
                 }
                 Ok(SingleEvictProgress::RolledBack(reason))
             }
@@ -2002,6 +2018,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 quiescent,
                 reason,
             }) => {
+                self.evict_store_failures = 0;
                 self.active_eviction_meta = None;
                 self.release_active_eviction_mark();
                 let _ = self.handle_tier_failure(cache, family, tier, quiescent, &reason, &[], &[]);
@@ -2009,6 +2026,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 Ok(SingleEvictProgress::Progressed)
             }
             Err(KvPagingError::Transport { quiescent, reason }) => {
+                self.evict_store_failures = 0;
                 self.active_eviction_meta = None;
                 self.release_active_eviction_mark();
                 let _ = self.handle_tier_failure(
@@ -2022,10 +2040,77 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 );
                 Ok(SingleEvictProgress::Progressed)
             }
+            Err(err @ (KvPagingError::Rejected(_) | KvPagingError::VaultFull { .. })) => {
+                self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
+                let reason = err.to_string();
+                if self.coordinator.active_eviction().is_none()
+                    && self.maybe_drop_after_repeated_store_failures(
+                        cache,
+                        family,
+                        attempt_entry_id,
+                        &reason,
+                    )
+                {
+                    return Ok(SingleEvictProgress::Progressed);
+                }
+                Err(err)
+            }
             Err(err) => {
                 self.active_eviction_meta = None;
                 self.release_active_eviction_mark();
                 Err(err)
+            }
+        }
+    }
+
+    /// Bounded fallback for persistent transient store failures while the backing vault stays
+    /// `Active`: increments `evict_store_failures` and, once [`MAX_EVICT_STORE_FAILURES`] is
+    /// reached without any completed eviction, drops `victim_entry` cleanly on card so stalled
+    /// decodes, deferred captures, and pending restores never wait forever.
+    fn maybe_drop_after_repeated_store_failures<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        victim_entry: Option<EntryId>,
+        reason: &str,
+    ) -> bool {
+        self.evict_store_failures = self.evict_store_failures.saturating_add(1);
+        if self.evict_store_failures < MAX_EVICT_STORE_FAILURES {
+            return false;
+        }
+        cache.set_kv_tier_active_eviction(None);
+        let Some(victim_id) = victim_entry else {
+            self.evict_store_failures = 0;
+            return false;
+        };
+        match cache.evict_snapshot(family, victim_id) {
+            Ok(true) => {
+                self.coordinator.record_card_clean_drop();
+                let failures = self.evict_store_failures;
+                self.evict_store_failures = 0;
+                self.prune_stale_meta();
+                tracing::warn!(
+                    entry_id = victim_id,
+                    failures,
+                    reason,
+                    "kv_tier eviction store failed repeatedly while vault stayed active; dropping inactive card snapshot cleanly so waiting requests make progress"
+                );
+                true
+            }
+            Ok(false) => {
+                self.evict_store_failures = 0;
+                self.prune_stale_meta();
+                true
+            }
+            Err(drop_err) => {
+                tracing::warn!(
+                    entry_id = victim_id,
+                    error = %drop_err,
+                    reason,
+                    "kv_tier repeated store failure clean-drop deferred because snapshot is held"
+                );
+                false
             }
         }
     }

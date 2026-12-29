@@ -9777,4 +9777,240 @@ mod mark_side_payload_tests {
         assert_eq!(cache.pool().free(), pages);
         Ok(())
     }
+
+    /// Claude `#53988` `[IMPORTANT] #2` + OCR `#5593` #4: on a page-aligned partial-reuse family
+    /// (`ReuseRule::paged(64)`), evicting a Turn that shares pages with its retained Prompt MUST
+    /// preserve the Prompt on card so BOTH exact regenerate (with retained `After` logits) AND
+    /// branching at the Prompt hit 100% of the Prompt instead of missing cold.
+    #[test]
+    fn kv_tier_paged_family_keeps_prompt_for_regenerate_and_branch() -> anyhow::Result<()> {
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let vault = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let mut family = SimulatedKvFamily::new(8, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(PAGE_ROWS);
+        assert!(family.layout().reuse().partial());
+        assert!(family.layout().reuse().replay.is_none());
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: 1,
+                mark_slots: 0,
+                keep_logits: true,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 4,
+            },
+            Box::new(vault),
+            None,
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        let prompt: Vec<u32> = (1..=128).collect();
+        let mut turn = prompt.clone();
+        turn.extend(501..=564);
+        let adm = cache.admit_cold(&family, turn.len(), turn.len(), |pages| ServingPlacement {
+            len: prompt.len(),
+            slot: 0,
+            pages,
+            verified_tokens: turn.clone(),
+        })?;
+        let mut p = adm.placement;
+        assert!(cache.capture_media(
+            &family,
+            SnapshotKind::Prompt,
+            &prompt,
+            &[],
+            &p,
+            After { logits: Some(Arc::from([0.25f32, 0.75])), greedy: Some(1) },
+        )?);
+        p.len = turn.len();
+        assert!(cache.capture_media(
+            &family,
+            SnapshotKind::Turn,
+            &turn,
+            &[],
+            &p,
+            After::default(),
+        )?);
+        cache.release(&family, &p.pages)?;
+
+        // Turn bank is full (`entries == 1`): evicting strictly from the Turn bank MUST NOT
+        // retire the shared Prompt (which the vault cannot serve as a strict prefix of Turn!).
+        let step = rt.ensure_capture_room(&mut cache, &family, SnapshotKind::Turn)?;
+        assert_eq!(step, EvictStepResult::Sufficient);
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Prompt),
+            1,
+            "Prompt MUST remain on card when Turn shares its pages"
+        );
+        // Exact regenerate (greedy & sampled) hits all 128 tokens of Prompt on card!
+        assert_eq!(cache.peek(&prompt, false), 128);
+        assert_eq!(cache.peek(&prompt, true), 128);
+        // Branch at Prompt hits all 128 tokens of Prompt on card!
+        let mut branch = prompt.clone();
+        branch.extend(901..=910);
+        assert_eq!(cache.peek(&branch, false), 128);
+
+        // Now Prompt is sole owner of its 2 pages: vaulting Prompt succeeds and serves BOTH
+        // exact regenerate (preserving `After` logits!) and branch straight from the vault!
+        let step_p = rt.ensure_capture_room(&mut cache, &family, SnapshotKind::Prompt)?;
+        assert_eq!(step_p, EvictStepResult::Sufficient);
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 0);
+        let id = family.record_format();
+        let m_regen = rt
+            .match_vaulted_prefix(&prompt, &[], true, &id, None)
+            .expect("vaulted Prompt must serve exact regenerate");
+        assert_eq!(m_regen.resume, 128);
+        assert!(m_regen.exact_whole_prompt);
+        let m_branch = rt
+            .match_vaulted_prefix(&branch, &[], false, &id, None)
+            .expect("vaulted Prompt must serve branch at Prompt frontier");
+        assert_eq!(m_branch.resume, 128);
+        assert!(!m_branch.exact_whole_prompt);
+
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        Ok(())
+    }
+
+    /// Claude `#53988` `[NIT] 6`: persistent transient store failures (`Rejected` on `submit_seal`
+    /// OR quiescent `VaultStatus::Failed` while the backing vault stays `Active`) MUST be bounded
+    /// by `MAX_EVICT_STORE_FAILURES`: attempts `1..MAX` fail/roll back normally, and attempt
+    /// `#MAX` cleanly drops the blocked inactive card snapshot (`card_clean_drops += 1`) and
+    /// returns `Sufficient` so waiting requests never stall indefinitely.
+    #[test]
+    fn kv_tier_persistent_store_failures_drop_victim_after_bounded_retries() -> anyhow::Result<()> {
+        for inject_reject in [true, false] {
+            let dev_mem = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+            let layouts = [
+                KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+                KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+            ];
+            let vault = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+                &layouts,
+                true,
+                Some(Arc::clone(&dev_mem)),
+            )?);
+            let ctrl = vault.shared();
+            let family = SimulatedKvFamily::new(4, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+            let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> =
+                PrefixCache::new(
+                    family.layout(),
+                    PrefixConfig {
+                        entries: 4,
+                        mark_slots: 0,
+                        keep_logits: false,
+                        min_tokens: 64,
+                    },
+                    None,
+                )?;
+            let mut rt = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::HostDdr5,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 4,
+                    max_evict_units_per_step: 4,
+                },
+                Box::new(vault),
+                None,
+                Box::new(DualBankMapper::new(0, 0)),
+                None,
+                WakeSignal::new(),
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(AtomicBool::new(false)),
+            )?;
+
+            let tokens: Vec<u32> = (10..74).collect();
+            let adm = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+                len: 64,
+                slot: 0,
+                pages,
+                verified_tokens: tokens.clone(),
+            })?;
+            assert!(cache.capture_media(
+                &family,
+                SnapshotKind::Turn,
+                &tokens,
+                &[],
+                &adm.placement,
+                After::default(),
+            )?);
+            cache.release(&family, &adm.placement.pages)?;
+            assert_eq!(cache.pool().free(), 3);
+
+            // Inject `MAX_EVICT_STORE_FAILURES` consecutive transient store failures while the
+            // vault remains `Active`.
+            let max_failures = crate::shared::kv_paging::serve::MAX_EVICT_STORE_FAILURES;
+            for attempt in 1..=max_failures {
+                if inject_reject {
+                    ctrl.lock().unwrap().push_fault(HostVaultFault::RejectNextSubmit {
+                        vault_id: 0,
+                        reason: format!("persistent reject #{attempt}"),
+                    });
+                } else {
+                    ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+                        vault_id: 0,
+                        after_drives: 1,
+                        quiescent: true,
+                        reason: format!("persistent quiescent store fail #{attempt}"),
+                    });
+                }
+                let res = rt.ensure_free_halves_step(&mut cache, &family, [4, 0], None);
+                if attempt < max_failures {
+                    if inject_reject {
+                        assert!(
+                            matches!(
+                                &res,
+                                Err(KvPagingError::Rejected(msg)) if msg.contains("persistent reject")
+                            ) || matches!(
+                                &res,
+                                Ok(EvictStepResult::RolledBack { reason }) if reason.contains("persistent reject")
+                            ),
+                            "attempt {attempt} < MAX must surface rejected store failure (got {res:?})"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                &res,
+                                Ok(EvictStepResult::RolledBack { reason }) if reason.contains("persistent quiescent store fail")
+                            ),
+                            "attempt {attempt} < MAX must surface RolledBack (got {res:?})"
+                        );
+                    }
+                    assert_eq!(cache.pool().free(), 3, "snapshot stays on card before retry limit");
+                } else {
+                    assert_eq!(
+                        res?,
+                        EvictStepResult::Sufficient,
+                        "attempt #{attempt} == MAX must fall back to clean card drop and free pages"
+                    );
+                    assert_eq!(cache.pool().free(), 4);
+                    assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+                    assert!(rt.coordinator().tier_health(BackingTier::HostDdr5).is_active());
+                }
+            }
+            let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+            assert_eq!(cache.pool().free(), 4);
+        }
+        Ok(())
+    }
 }

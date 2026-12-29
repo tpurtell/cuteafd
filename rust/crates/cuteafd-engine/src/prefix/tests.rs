@@ -3972,12 +3972,12 @@ fn staging_mark_slot_lifecycle_and_mark_bearing_kv_tier_spec_contract() {
     assert!(validate_family_kv_tier_spec(&spec, with_draft).is_err());
 }
 
-/// `#53410` `[IMPORTANT] #2, #3, #5` + `[NIT] #9`:
+/// `#53410` `[IMPORTANT] #2, #3, #5` + `[NIT] #9` + `#53988` `[IMPORTANT] #2`:
 /// - `eviction_count()` matches `stats().evictions` in O(1); `note_capture_skip()` increments `capture_skips`.
 /// - `is_sole_entry_owner_at` handles `held_dma_pages`, missing DMA refs, prefix forks, and bounds.
-/// - `superseded_prompt_entries_for_turn` & `exclusive_vault_superseded_prompts` keep Prompts under
-///   `ReuseRule::EXACT` and `ReuseRule::V41`, enforce strict `<` (never equal-length), require
-///   exact boundary coverage under `ReuseRule::paged(ROWS)`, and respect `keep` and third-party refs.
+/// - `is_sole_owner_of_pages` rejects any Turn sharing pages with a retained Prompt under EVERY
+///   `ReuseRule` (`EXACT`, `V41`, and `paged(ROWS)`), preserving Prompts that the vault cannot serve,
+///   and accepts the Turn once it is the sole owner of its pages.
 /// - `set_kv_tier_active_eviction` / `set_kv_tier_defer_card_eviction` mark `settled() == false`
 ///   and prevent `make_room_for` from evicting the in-flight eviction victim (or any snapshot while
 ///   deferring card eviction).
@@ -4035,10 +4035,17 @@ fn kv_tier_cache_helpers_ownership_superseded_rules_and_eviction_protection() {
         assert_eq!(pc.eviction_count(), pc.stats().evictions);
     }
 
-    // 2. `superseded_prompt_entries_for_turn`: `ReuseRule::EXACT` and `ReuseRule::V41` MUST keep Prompts!
-    for rule in [ReuseRule::EXACT, ReuseRule::V41] {
-        let mut fake = Fake::new(16, 4, 8);
+    // 2. `is_sole_owner_of_pages`: EVERY `ReuseRule` (`EXACT`, `V41`, AND `paged(ROWS)`) must
+    //    keep Prompts intact — a Turn sharing pages with its Prompt is NOT sole owner until the
+    //    Prompt is no longer sharing those pages!
+    for (rule, markless) in [
+        (ReuseRule::EXACT, false),
+        (ReuseRule::V41, false),
+        (ReuseRule::paged(ROWS), true),
+    ] {
+        let mut fake = Fake::new(24, 4, if markless { 0 } else { 8 });
         fake.rule = rule;
+        fake.markless = markless;
         let mut pc = cache(&fake, 4, 0);
         let prompt = seq(20, 2 * ROWS);
         let reply = seq(21, ROWS);
@@ -4048,139 +4055,21 @@ fn kv_tier_cache_helpers_ownership_superseded_rules_and_eviction_protection() {
             .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
             .expect("turn victim");
         assert!(
-            pc.superseded_prompt_entries_for_turn(
-                turn_v.id,
-                &turn_v.pages,
-                turn_v.tokens.len(),
-                None,
-                &[],
-            )
-            .is_empty(),
-            "rule {rule:?} must NOT treat Prompt as superseded by Turn"
+            !pc.is_sole_owner_of_pages(&turn_v, &turn_v.pages),
+            "rule {rule:?}: Turn sharing pages with retained Prompt must NOT claim sole ownership"
         );
-        assert!(
-            pc.exclusive_vault_superseded_prompts(&turn_v, &turn_v.pages, turn_v.tokens.len(), None)
-                .is_none(),
-            "rule {rule:?}: Turn sharing pages with kept Prompt is not exclusively vaultable"
-        );
-    }
-
-    // 3. `ReuseRule::paged(ROWS)`: page-aligned strict `<` Prompt IS superseded; unaligned Prompt,
-    //    equal-length Prompt, `keep`-protected Prompt, and third-party-shared pages are NOT!
-    {
-        let mut fake = Fake::new(24, 4, 0);
-        fake.rule = ReuseRule::paged(ROWS);
-        fake.markless = true;
-        let mut pc = cache(&fake, 8, 0);
-
-        // 3a. Aligned strict prefix (2 * ROWS < 3 * ROWS) -> superseded!
-        let prompt_aligned = seq(30, 2 * ROWS);
-        let reply = seq(31, ROWS);
-        let (_, _, p_aligned) = serve(&mut pc, &fake, 0, &prompt_aligned, &reply, 6 * ROWS);
-        pc.release(&fake, &p_aligned.pages).unwrap();
-        let turn_v = pc
-            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
-            .expect("turn");
         let prompt_v = pc
             .freeing_victim_snapshot_in_bank(SnapshotKind::Prompt, None)
-            .expect("prompt");
-        let sup = pc.superseded_prompt_entries_for_turn(
-            turn_v.id,
-            &turn_v.pages,
-            turn_v.tokens.len(),
-            None,
-            &[],
-        );
-        assert_eq!(sup, vec![prompt_v.id]);
-        assert_eq!(
-            pc.exclusive_vault_superseded_prompts(&turn_v, &turn_v.pages, turn_v.tokens.len(), None),
-            Some(vec![prompt_v.id])
-        );
-        // `keep = Some(prompt_v.id)` protects the Prompt!
-        assert!(
-            pc.superseded_prompt_entries_for_turn(
-                turn_v.id,
-                &turn_v.pages,
-                turn_v.tokens.len(),
-                Some(prompt_v.id),
-                &[],
-            )
-            .is_empty()
-        );
-        // Third-party live ref on shared page blocks superseding!
-        let mut ext = prompt_aligned.clone();
-        ext.push(777);
-        let fork = pc
-            .admit(&fake, &ext, 4 * ROWS, false, |pages| Placement {
-                pages,
-                ring: 1,
-                len: 0,
-                ring_from: 0,
-            })
-            .unwrap();
-        assert!(
-            pc.superseded_prompt_entries_for_turn(
-                turn_v.id,
-                &turn_v.pages,
-                turn_v.tokens.len(),
-                None,
-                &[],
-            )
-            .is_empty()
-        );
-        pc.release(&fake, &fork.placement.pages).unwrap();
-        pc.clear(&fake).unwrap();
-
-        // 3b. Unaligned Prompt (2 * ROWS + 1 < 3 * ROWS) -> Turn cannot serve its exact +1 boundary!
-        let prompt_unaligned = seq(40, 2 * ROWS + 1);
-        let reply2 = seq(41, ROWS - 1);
-        let (_, _, p_unaligned) = serve(&mut pc, &fake, 0, &prompt_unaligned, &reply2, 6 * ROWS);
-        pc.release(&fake, &p_unaligned.pages).unwrap();
-        let turn_u = pc
+            .expect("prompt victim");
+        assert!(pc.evict_snapshot(&fake, prompt_v.id).unwrap());
+        let turn_sole = pc
             .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
-            .expect("turn u");
+            .expect("sole turn victim");
         assert!(
-            pc.superseded_prompt_entries_for_turn(
-                turn_u.id,
-                &turn_u.pages,
-                turn_u.tokens.len(),
-                None,
-                &[],
-            )
-            .is_empty(),
-            "unaligned Prompt boundary cannot be served identically by Turn and must be kept"
+            pc.is_sole_owner_of_pages(&turn_sole, &turn_sole.pages),
+            "rule {rule:?}: once Prompt is gone, Turn is sole owner of all its pages"
         );
-        pc.clear(&fake).unwrap();
-
-        // 3c. Equal-length Prompt (2 * ROWS == 2 * ROWS) -> strict `<` rejects equal length!
-        let prompt_eq = seq(50, 2 * ROWS);
-        let adm = pc
-            .admit(&fake, &prompt_eq, 2 * ROWS, false, |pages| Placement {
-                pages,
-                ring: 0,
-                len: 0,
-                ring_from: 0,
-            })
-            .unwrap();
-        let mut pl = adm.placement;
-        fake.forward(&mut pl, &prompt_eq).unwrap();
-        assert!(pc.capture(&fake, SnapshotKind::Prompt, &prompt_eq, &pl, After::default()).unwrap());
-        assert!(pc.capture(&fake, SnapshotKind::Turn, &prompt_eq, &pl, After::default()).unwrap());
-        pc.release(&fake, &pl.pages).unwrap();
-        let turn_eq = pc
-            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
-            .expect("turn eq");
-        assert!(
-            pc.superseded_prompt_entries_for_turn(
-                turn_eq.id,
-                &turn_eq.pages,
-                turn_eq.tokens.len(),
-                None,
-                &[],
-            )
-            .is_empty(),
-            "equal-length Prompt must NOT be treated as strictly superseded"
-        );
+        assert!(!pc.is_sole_owner_of_pages(&turn_sole, &[]));
     }
 
     // 4. Active-eviction protection and `kv_tier_defer_card_eviction` in `make_room_for` + `settled()`.

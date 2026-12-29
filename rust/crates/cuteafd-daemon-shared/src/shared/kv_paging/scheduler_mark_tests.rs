@@ -63,6 +63,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+mod random;
+
 const PAGE_ROWS: usize = 64;
 const LATENT_ROW_BYTES: usize = 32;
 const INDEX_ROW_BYTES: usize = 16;
@@ -321,6 +323,14 @@ impl MarkSimFamily {
             sim,
         }
     }
+
+    /// The same storage as a family whose pages are its whole state (no marks, page-aligned reuse).
+    fn paged(pages: usize, sim: Arc<MarkSimState>) -> Self {
+        let mut family = Self::new(pages, OpenPageRows::NoBmsPages, sim);
+        family.layout.mark_bytes = 0;
+        family.layout.rule = ReuseRule::paged(PAGE_ROWS);
+        family
+    }
 }
 
 impl PrefixFamily<()> for MarkSimFamily {
@@ -331,6 +341,15 @@ impl PrefixFamily<()> for MarkSimFamily {
     }
 
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        if self.layout.mark_bytes == 0 {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::supported_host_ddr5(
+                "hy4_sched_sim",
+                cuteafd_core::prefix::KvTierPageKind::MlaPagedKv,
+                PAGE_ROWS as u16,
+                false,
+                false,
+            );
+        }
         cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_host_ddr5(
             "glm54_mark_sched_sim",
             cuteafd_core::prefix::KvTierPageKind::MlaHybridWithMarks,
@@ -398,6 +417,15 @@ impl PrefixFamily<()> for MarkSimFamily {
         plan: &RestorePlan,
         context: &RestoreContext<'_>,
     ) -> Result<(), BoxError> {
+        if self.layout.mark_bytes == 0 {
+            // Pages are the whole state: the simulated positional state follows from the tokens.
+            let resume = plan.resume();
+            placement.len = resume;
+            placement.verified_tokens = context.native_tokens[..resume].to_vec();
+            self.sim.live_slot_marks.lock().unwrap()[placement.slot as usize]
+                .copy_from_slice(&expected_mark_bytes(&placement.verified_tokens));
+            return Ok(());
+        }
         let Some(Mark::Slot(slot)) = mark else {
             return Err("mark-bearing restore_with missing Mark::Slot".into());
         };
@@ -561,6 +589,7 @@ impl KvTierPageMapper for MarkDualBankMapper {
 struct VaultControl {
     hold_fetches: Arc<AtomicBool>,
     hold_seals: Arc<AtomicBool>,
+    fail_seals: Arc<AtomicBool>,
     seal_delay_drives: Arc<AtomicUsize>,
     fetch_submits: Arc<AtomicUsize>,
     seal_submits: Arc<AtomicUsize>,
@@ -573,6 +602,7 @@ impl Default for VaultControl {
         Self {
             hold_fetches: Arc::new(AtomicBool::new(false)),
             hold_seals: Arc::new(AtomicBool::new(false)),
+            fail_seals: Arc::new(AtomicBool::new(false)),
             seal_delay_drives: Arc::new(AtomicUsize::new(0)),
             fetch_submits: Arc::new(AtomicUsize::new(0)),
             seal_submits: Arc::new(AtomicUsize::new(0)),
@@ -647,6 +677,10 @@ impl BackingVault for DelayedMarkVault {
         for range in &req.bank_ranges {
             let page = (range.addr as usize / PAGE_STRIDE) as u32;
             self.sim.assert_page_drained(page, "submit_seal");
+        }
+        if self.ctrl.fail_seals.load(Ordering::Acquire) {
+            self.ctrl.seal_submits.fetch_add(1, Ordering::SeqCst);
+            return Err(KvPagingError::Rejected("injected persistent seal failure".into()));
         }
         let inner_ticket = self.inner.submit_seal(req)?;
         self.ctrl.seal_submits.fetch_add(1, Ordering::SeqCst);
@@ -852,7 +886,21 @@ struct MarkSchedulerBackend<'a> {
     vault_ctrl: Option<VaultControl>,
     stop_signal: Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>,
     on_before_prefill: Option<Arc<dyn Fn(&MarkPlacement) + Send + Sync>>,
+    /// Pages are the whole state ([`MarkSimFamily::paged`]).
+    paged: bool,
+    /// Check every byte of a request's KV on each decode step, or only every n-th row.
+    decode_check_rows: usize,
+    /// Runs on the scheduler thread at the start of every tick.
+    on_tick: Option<TickHook<'a>>,
+    /// Runs on the scheduler thread before it sleeps until the next request.
+    on_idle: Option<Rc<dyn Fn() + 'a>>,
+    /// Runs after the KV tier has shut down, before the cache is dropped.
+    on_shutdown: Option<TickHook<'a>>,
 }
+
+type TickHook<'a> = Rc<
+    dyn Fn(&mut PrefixCache<HostCopyEngine<'a>, ()>, &MarkSimFamily) -> anyhow::Result<()> + 'a,
+>;
 
 impl<'a> MarkSchedulerBackend<'a> {
     fn verify_prefix_kv_and_mark(&self, placement: &MarkPlacement, phase: &str) {
@@ -985,7 +1033,11 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
         args: &PrefixArgs,
         _lanes: usize,
     ) -> anyhow::Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        let family = MarkSimFamily::new(self.pool_pages, self.open_page, Arc::clone(&self.sim));
+        let family = if self.paged {
+            MarkSimFamily::paged(self.pool_pages, Arc::clone(&self.sim))
+        } else {
+            MarkSimFamily::new(self.pool_pages, self.open_page, Arc::clone(&self.sim))
+        };
         let cache = PrefixCache::new(
             family.layout(),
             PrefixConfig {
@@ -997,6 +1049,29 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
             None,
         )?;
         Ok((family, cache))
+    }
+
+    fn poll_idle(&self) -> anyhow::Result<()> {
+        if let Some(hook) = &self.on_idle {
+            hook();
+        }
+        Ok(())
+    }
+
+    fn poll_elastic_vmm(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+        family: &MarkSimFamily,
+    ) -> anyhow::Result<()> {
+        self.on_tick.as_ref().map_or(Ok(()), |hook| hook(cache, family))
+    }
+
+    fn shutdown_elastic_vmm(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+        family: &MarkSimFamily,
+    ) -> anyhow::Result<()> {
+        self.on_shutdown.as_ref().map_or(Ok(()), |hook| hook(cache, family))
     }
 
     fn build_kv_tier_runtime(
@@ -1101,7 +1176,9 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
         }
         let mut winners = Vec::with_capacity(requests.len());
         for (placement, tokens) in requests.iter_mut() {
-            self.verify_prefix_kv_and_mark(placement, "decode");
+            if placement.len % self.decode_check_rows == 0 {
+                self.verify_prefix_kv_and_mark(placement, "decode");
+            }
             self.write_kv_and_update_mark(placement, tokens);
             winners.push(97 + (placement.len as u32 % 26));
         }
@@ -1157,6 +1234,7 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
     }
 }
 
+#[derive(Debug)]
 struct RequestOutcome {
     prompt_tokens: usize,
     prompt_cache_hit_tokens: usize,
@@ -1271,6 +1349,11 @@ fn make_backend<'a>(
         vault_ctrl: None,
         stop_signal: None,
         on_before_prefill: None,
+        paged: false,
+        decode_check_rows: 1,
+        on_tick: None,
+        on_idle: None,
+        on_shutdown: None,
     }
 }
 
@@ -2873,7 +2956,11 @@ fn real_scheduler_deferred_turn_does_not_truncate_other_reply_fast_store() -> an
 
 #[test]
 fn real_scheduler_deferred_turn_does_not_truncate_other_reply_slow_store() -> anyhow::Result<()> {
-    let (a, b, json, fin) = run_deferred_turn_two_requests(15_000)?;
+    // Claude `#53988` `[NIT] 3` / OCR `#5593` #2: while a slow async store is actively freeing
+    // pages (`defer_card_eviction == true`), the scheduler MUST NOT needlessly drop the deferred
+    // Turn capture — it waits for the active store to complete AND still never truncates sibling
+    // request B (`deadlock_breaks == 0`, full 1760 tokens)!
+    let (a, b, json, fin) = run_deferred_turn_two_requests(200)?;
     assert_eq!(
         (a, b),
         (640, 1760),
@@ -2882,11 +2969,11 @@ fn real_scheduler_deferred_turn_does_not_truncate_other_reply_slow_store() -> an
     assert_eq!(
         json["kv_reserve"]["deadlock_breaks"].as_u64(),
         Some(0),
-        "deadlock_breaks must remain 0; stall pressure must drop deferred capture instead"
+        "deadlock_breaks must remain 0"
     );
-    assert!(
-        fin.deferred_captures_dropped_pressure >= 1,
-        "stall recovery must drop the deferred capture cleanly under tight pool pressure (got {})",
+    assert_eq!(
+        fin.deferred_captures_dropped_pressure, 0,
+        "must not drop deferred capture while an async store is actively freeing pages (got {})",
         fin.deferred_captures_dropped_pressure
     );
     assert!(
@@ -3228,5 +3315,196 @@ fn real_scheduler_non_blocking_deferred_followup_continuing_prompt_tracking_and_
         assert!(fin.shutdown_completed);
     }
 
+    Ok(())
+}
+
+/// Claude `#53988` `[NIT] 6`: when vault stores keep failing while the vault remains `Active`,
+/// the bounded retry limit (`MAX_EVICT_STORE_FAILURES`) cleanly drops blocked inactive card
+/// snapshots instead of leaving waiting requests stuck forever, with zero short replies and zero
+/// leaked pages/marks.
+#[test]
+fn real_scheduler_persistent_store_failures_fall_back_and_complete() -> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(
+        device,
+        4 * TEST_VOCAB * 4,
+        Tag::workspace("test/persistent-store-fail-head"),
+    )?;
+    let dir = exact_byte_tokenizer();
+    let (pages, marks) = (16, 4);
+    let sim = MarkSimState::new(pages, marks, 2);
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let ctrl = VaultControl::default();
+    ctrl.fail_seals.store(true, Ordering::Release);
+    let backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        pages,
+        marks,
+        1024,
+        256,
+        2,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        make_mark_runtime_builder(
+            Arc::clone(&sim),
+            MarkRuntimeSpec {
+                vault_slots: 64,
+                mark_vault_slots: 32,
+                ..MarkRuntimeSpec::default()
+            },
+            ctrl.clone(),
+            Arc::clone(&telemetry),
+        ),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let mut prefix = make_prefix_args(1, KvTierModeArg::HostDdr5);
+    prefix.reserve.kv_decode_reserve_chunk = 64;
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(move || {
+            for tag in [61u8, 62, 63, 64] {
+                let (req, ev) = native_request(&make_prompt(tag, 384), 8);
+                tx.blocking_send(req).unwrap();
+                let out = collect_request(ev);
+                assert!(
+                    out.finished && out.error.is_none(),
+                    "request tag={tag} must complete even under persistent store failures: {out:?}"
+                );
+                assert_eq!(out.generated_text.len(), 8);
+            }
+            drop(tx);
+        });
+        run_mark_scheduler_no_loop_abort(&backend, dir.path(), &mut rx, &stats, 2, &prefix)
+            .unwrap();
+        client.join().unwrap();
+    });
+
+    let fin = telemetry.lock().unwrap().clone();
+    assert!(fin.primary_active, "vault stayed Active throughout persistent store rejections");
+    assert!(
+        ctrl.seal_submits.load(Ordering::Acquire) > 0,
+        "eviction must have attempted vault stores before falling back"
+    );
+    assert!(
+        fin.accounting.card_clean_drops > 0,
+        "persistent store failures must fall back to clean card drops"
+    );
+    assert!(fin.shutdown_completed);
+    Ok(())
+}
+
+/// Claude `#53988` `[NIT] 4` / OCR `#5593` #3: flooding more matching follow-up prompts than
+/// `admit_cap` while a deferred capture is parked MUST backpressure via `admit_cap` (bounding
+/// `deferred_capture_waiters`) and wake/complete every queued request cleanly once the deferred
+/// capture finishes.
+#[test]
+fn real_scheduler_deferred_capture_waiters_backpressure_and_complete() -> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(
+        device,
+        4 * TEST_VOCAB * 4,
+        Tag::workspace("test/waiter-cap-head"),
+    )?;
+    let dir = exact_byte_tokenizer();
+    let (pages, marks) = (32, 8);
+    let sim = MarkSimState::new(pages, marks, 2);
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let ctrl = VaultControl::default();
+    let ctrl_client = ctrl.clone();
+    let backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        pages,
+        marks,
+        1024,
+        256,
+        2,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        make_mark_runtime_builder(
+            Arc::clone(&sim),
+            MarkRuntimeSpec {
+                vault_slots: 64,
+                mark_vault_slots: 32,
+                ..MarkRuntimeSpec::default()
+            },
+            ctrl,
+            Arc::clone(&telemetry),
+        ),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(1, KvTierModeArg::HostDdr5);
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(move || {
+            // Seed sole-owner X in Turn bank.
+            let (rx1, ev_x) = native_request(&make_prompt(80, 128), 2);
+            tx.blocking_send(rx1).unwrap();
+            assert!(collect_request(ev_x).finished);
+            let (ry, ev_y) = native_request(&make_prompt(81, 128), 1);
+            tx.blocking_send(ry).unwrap();
+            assert!(collect_request(ev_y).finished);
+
+            // Freeze stores and finish A so A parks in `deferred_captures` behind X's held store.
+            ctrl_client.hold_seals.store(true, Ordering::Release);
+            let pa = make_prompt(82, 128);
+            let (ra, ev_a) = native_request(&pa, 2);
+            tx.blocking_send(ra).unwrap();
+            let oa = collect_request(ev_a);
+            assert!(oa.finished && oa.error.is_none());
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ctrl_client.in_flight_seals.load(Ordering::Acquire) == 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            // Send 6 follow-up prompts extending A while `max_sequences = 2`: `deferred_capture_waiters`
+            // is bounded to `admit_cap - deferred_captures.len() = 1`, leaving the remaining 5 in
+            // the bounded input channel until A publishes!
+            let mut waiters = Vec::new();
+            for i in 0..6u8 {
+                let prompt = format!("{pa}{}{}", oa.generated_text, make_prompt(90 + i, 8));
+                let (req, ev) = native_request(&prompt, 1);
+                tx.blocking_send(req).unwrap();
+                waiters.push(ev);
+            }
+            // Give the scheduler a moment to drain up to `admit_cap`, then release `hold_seals`.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            ctrl_client.hold_seals.store(false, Ordering::Release);
+
+            for (i, ev) in waiters.into_iter().enumerate() {
+                let out = collect_request(ev);
+                assert!(out.finished && out.error.is_none(), "waiter {i} failed: {out:?}");
+                assert_eq!(out.prompt_cache_hit_tokens, 129, "waiter {i} must hit published Turn A");
+            }
+            drop(tx);
+        });
+        run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 2, &prefix, None).unwrap();
+        client.join().unwrap();
+    });
+
+    assert!(telemetry.lock().unwrap().shutdown_completed);
     Ok(())
 }

@@ -1999,56 +1999,6 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         true
     }
 
-    /// Variant of [`Self::is_sole_entry_owner_at`] that additionally allows page references owned
-    /// by retained superseded `Prompt` entries in `superseded_prompts` (which will be retired
-    /// atomically at the final ownership flip once the Turn store commits).
-    pub fn is_sole_entry_owner_with_superseded_at(
-        &self,
-        id: EntryId,
-        unit_pages: &[u32],
-        indices: impl IntoIterator<Item = usize>,
-        held_dma_pages: &[u32],
-        superseded_prompts: &[EntryId],
-    ) -> bool {
-        if superseded_prompts.is_empty() {
-            return self.is_sole_entry_owner_at(id, unit_pages, indices, held_dma_pages);
-        }
-        let Some(entry) = self.entries.get(&id) else {
-            return false;
-        };
-        if entry.pages.len() < unit_pages.len() {
-            return false;
-        }
-        let mark_pages = entry.mark_pages();
-        let mut sup_refs: BTreeMap<u32, u32> = BTreeMap::new();
-        for &sid in superseded_prompts {
-            if let Some(sup) = self.entries.get(&sid) {
-                for &p in sup.pages.iter().chain(sup.mark_pages()) {
-                    *sup_refs.entry(p).or_default() += 1;
-                }
-            }
-        }
-        for idx in indices {
-            let Some(&p) = unit_pages.get(idx) else {
-                return false;
-            };
-            if entry.pages[idx] != p {
-                return false;
-            }
-            let mark_r = mark_pages.iter().filter(|&&mp| mp == p).count() as u32;
-            let dma_r = held_dma_pages.iter().filter(|&&dp| dp == p).count() as u32;
-            let sup_r = sup_refs.get(&p).copied().unwrap_or(0);
-            let expected = 1u32
-                .saturating_add(mark_r)
-                .saturating_add(dma_r)
-                .saturating_add(sup_r);
-            if self.pool.refs(p) != expected {
-                return false;
-            }
-        }
-        true
-    }
-
     /// True if `kind`'s retained bank already holds an exact-token snapshot matching `tokens`
     /// (used by KV tiering to distinguish exact-token replacement from unvaulted card eviction).
     pub fn has_exact_snapshot(&self, kind: SnapshotKind, tokens: &[u32]) -> bool {
@@ -2057,115 +2007,21 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .any(|e| e.kind == kind && e.tokens.as_slice() == tokens)
     }
 
-    /// Returns inactive `SnapshotKind::Prompt` entries that are strict token prefixes (`<`) of
-    /// retained `SnapshotKind::Turn` entry `turn_id`, can be served identically at their exact
-    /// frontier by the vaulted Turn (`vaulted_tokens_len`) under this cache's [`ReuseRule`]
-    /// (partial exact reuse without approximate replay — NEVER under `ReuseRule::EXACT` or
-    /// approximate replay rules, where a regenerate/retry/branch can hit the Prompt but not the
-    /// Turn!), share at least one page in `required_pages`, and whose retirement at final
-    /// ownership flip makes `turn_id` the sole remaining pool owner of EVERY page in
-    /// `required_pages` (aside from explicit `held_dma_pages` retained for an in-flight eviction
-    /// of `turn_id`).
-    pub fn superseded_prompt_entries_for_turn(
-        &self,
-        turn_id: EntryId,
-        required_pages: &[u32],
-        vaulted_tokens_len: usize,
-        keep: Option<EntryId>,
-        held_dma_pages: &[u32],
-    ) -> Vec<EntryId> {
-        let rule = self.layout.reuse();
-        if !rule.partial() || rule.replay.is_some() {
-            return Vec::new();
-        }
-        let Some(turn) = self.entries.get(&turn_id) else {
-            return Vec::new();
-        };
-        if turn.kind != SnapshotKind::Turn || required_pages.is_empty() {
-            return Vec::new();
-        }
-        let effective_turn_len = vaulted_tokens_len.min(turn.tokens.len());
-        if effective_turn_len == 0 {
-            return Vec::new();
-        }
-        let req_set: std::collections::BTreeSet<u32> = required_pages.iter().copied().collect();
-        let candidates: Vec<EntryId> = self
-            .entries
-            .iter()
-            .filter_map(|(&id, e)| {
-                let prompt_len = e.tokens.len();
-                (id != turn_id
-                    && Some(id) != keep
-                    && e.kind == SnapshotKind::Prompt
-                    && prompt_len > 0
-                    && prompt_len < turn.tokens.len()
-                    && prompt_len <= effective_turn_len
-                    && rule.skipped(prompt_len, effective_turn_len) == prompt_len
-                    && e.identity == turn.identity
-                    && turn.tokens.starts_with(&e.tokens)
-                    && verify_media(prompt_len, &turn.media, &e.media)
-                    && e.pages.iter().chain(e.mark_pages()).any(|p| req_set.contains(p)))
-                .then_some(id)
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let mut combined_refs: BTreeMap<u32, u32> = BTreeMap::new();
-        for &p in turn.pages.iter().chain(turn.mark_pages()) {
-            *combined_refs.entry(p).or_default() += 1;
-        }
-        for &cid in &candidates {
-            let entry = &self.entries[&cid];
-            for &p in entry.pages.iter().chain(entry.mark_pages()) {
-                *combined_refs.entry(p).or_default() += 1;
-            }
-        }
-        for &dp in held_dma_pages {
-            *combined_refs.entry(dp).or_default() += 1;
-        }
-        let becomes_sole_owner = required_pages.iter().all(|p| {
-            let owned = combined_refs.get(p).copied().unwrap_or(0);
-            owned > 0 && owned == self.pool.refs(*p)
-        });
-        if !becomes_sole_owner {
-            return Vec::new();
-        }
-        candidates
-    }
-
-    /// Shared eligibility check for exclusive KV-tier vaulting of `victim`'s `required_pages`:
-    /// returns `Some(Vec::new())` if `victim` is already the sole pool owner of every page in
-    /// `required_pages`, `Some(superseded)` if `victim` is a `Turn` snapshot blocked ONLY by
-    /// superseded `Prompt` prefix snapshot(s) that the vaulted Turn can serve identically (to be
-    /// retired ONLY at final ownership flip, NEVER before store commit!), or `None` if any other
-    /// live request, pending DMA, or non-superseded snapshot shares a page.
-    pub fn exclusive_vault_superseded_prompts(
+    /// True iff `victim` is already the sole pool owner of every page in `required_pages`
+    /// (zero running-request refs, zero pending DMA refs, and zero other retained snapshots —
+    /// including any retained `Prompt` sharing a prefix with a `Turn` — because Landing 1's vault
+    /// matches whole vaulted snapshots only and never retires a `Prompt` the vault cannot serve!).
+    pub fn is_sole_owner_of_pages(
         &self,
         victim: &EvictableSnapshot,
         required_pages: &[u32],
-        vaulted_tokens_len: usize,
-        keep: Option<EntryId>,
-    ) -> Option<Vec<EntryId>> {
+    ) -> bool {
         if required_pages.is_empty() || victim.pages.len() < required_pages.len() {
-            return None;
+            return false;
         }
         let sole_owned: std::collections::BTreeSet<u32> =
             victim.sole_owner_pages.iter().copied().collect();
-        if required_pages.iter().all(|p| sole_owned.contains(p)) {
-            return Some(Vec::new());
-        }
-        if victim.kind != SnapshotKind::Turn {
-            return None;
-        }
-        let superseded = self.superseded_prompt_entries_for_turn(
-            victim.id,
-            required_pages,
-            vaulted_tokens_len,
-            keep,
-            &[],
-        );
-        (!superseded.is_empty()).then_some(superseded)
+        required_pages.iter().all(|p| sole_owned.contains(p))
     }
 
     /// Evict a previously selected retained snapshot after its exclusive move-out completes (or

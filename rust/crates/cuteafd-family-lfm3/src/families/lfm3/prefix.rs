@@ -381,10 +381,9 @@ impl PrefixFamily<RingSpan> for Prefix<'_> {
             })
             .collect()
     }
-    // NOTE(#1583): if LFM3 adds drafter rings into its prefix marks (growing `layout.mark_bytes`),
-    // `mark_segments` must cover every ring segment so the summed byte length matches
-    // `layout.mark_bytes` (validated fail-closed at KV_TIER startup), or `kv_tier_spec` must
-    // refuse `KV_TIER` when drafter rings are carried in marks.
+    // `#1583`: `c.mark(slot)` holds the full positional mark buffer (`target + mark_rings`,
+    // matching `layout.mark_bytes`, validated fail-closed at `KV_TIER` startup), so vaulting
+    // `mark_segments` with `VaultedSnapshotMeta<RingSpan>` preserves DFlash2 drafter rings.
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
         self.caches
             .iter()

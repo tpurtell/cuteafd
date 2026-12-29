@@ -5699,6 +5699,26 @@ mod tests {
         for tier in [on_card, tiered] {
             assert_eq!(marks("on", tier, "fp8", 64, false), marks("off", tier, "fp8", 64, false), "no drafter, no rings");
         }
+        // `#1521` x `#1583`: under `KV_TIER=host-ddr5` with positive `HOST_CACHE_BYTES`, `cuteafd plan`
+        // (`LayoutOptions::keeps_draft("lfm3")`) and `serve-lfm3` (`PrefixArgs::keeps_draft_for("lfm3")`)
+        // agree that `PREFIX_DRAFT=auto` keeps LFM3's drafter rings inside the vaulted mark.
+        let mut kv_req = args(&target, 0, true);
+        (kv_req.rtx, kv_req.concurrency) = (1, 16);
+        kv_req.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(64u64 << 30);
+        kv_req.kv_tier = crate::shared::prefix::KvTierModeArg::HostDdr5;
+        kv_req.speculator = "dflash2".into();
+        kv_req.drafter_snapshot = Some(drafter.clone());
+        kv_req.workspace_manifest = Some(manifest.clone());
+        kv_req.requested_draft_kv = Some("fp8".parse().unwrap());
+        kv_req.prefix_draft = PrefixDraft::Auto;
+        let kv_opts = options(&kv_req).unwrap();
+        assert!(kv_opts.layout.as_ref().unwrap().keeps_draft("lfm3"));
+        assert!(!kv_opts.layout.as_ref().unwrap().keeps_draft("qwen4_moe"));
+        let kv_report = cuteafd_loader::plan::open(&target).unwrap().plan(&kv_opts).unwrap();
+        let kv_layout = kv_report.memory_layout.unwrap_or_else(|| panic!("{:?}", kv_report.hints));
+        let kv_count: u64 = kv_layout.notes.iter().find_map(|note| note.split(" state slots and ").nth(1)?.split(' ').next()?.parse().ok()).unwrap();
+        let kv_bytes: u64 = kv_layout.devices[0].items.iter().filter(|item| item.group == "device prefix marks").map(|item| item.bytes).sum();
+        assert_eq!(kv_bytes / kv_count, target_mark + 10_813_440);
     }
 
     /// #1542: LFM3 supports DECODE_ROWS=128 on one RTX with DFlash2 (default stays 64), chunks draft batches at
