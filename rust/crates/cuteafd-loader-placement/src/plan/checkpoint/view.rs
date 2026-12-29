@@ -143,44 +143,10 @@ fn read_selected_config(snapshot: &Path, mode: CoreView) -> Result<SelectedConfi
     }
     let raw_config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
-    let mut companion_params = None;
-    let config = if variant.is_none() && config_name == "config.json" {
-        let params_path = snapshot.join("params.json");
-        if params_path.is_file() {
-            let params_bytes = metadata_bytes(&params_path)
-                .with_context(|| format!("selecting CORE_VIEW={mode}: params.json"))?;
-            let params: Value = serde_json::from_slice(&params_bytes)
-                .with_context(|| format!("parsing selected CORE_VIEW={mode} companion params.json"))?;
-            if super::header_policy::is_nemochonk_hf_config(&raw_config)
-                || super::header_policy::is_nemochonk_config(&params)
-            {
-                if fitq2::detected(&raw_config) {
-                    fitq2::unique_json(&params_bytes)?;
-                }
-                let merged = if super::header_policy::is_nemochonk_config(&raw_config) {
-                    super::header_policy::cross_check_nemochonk_config_and_params(&raw_config, &params)?;
-                    raw_config
-                } else {
-                    super::header_policy::merge_nemochonk_config_with_params(&raw_config, &params)?
-                };
-                companion_params = Some(("params.json".to_owned(), params_bytes));
-                merged
-            } else {
-                raw_config
-            }
-        } else if super::header_policy::is_nemochonk_hf_config(&raw_config)
-            && !super::header_policy::is_nemochonk_config(&raw_config)
-            && (fitq2::detected(&raw_config) || raw_config.get("num_hidden_layers").is_some())
-        {
-            anyhow::bail!(
-                "NemoChonk HF config.json requires companion params.json for architecture metadata \
-                 (vision_encoder, rope_theta, dsa.sharing, router_bias_space, shortcut_moe_pos1)"
-            );
-        } else {
-            raw_config
-        }
+    let (config, companion_params) = if variant.is_none() {
+        super::resolve_companion_params(snapshot, &config_name, raw_config)?
     } else {
-        raw_config
+        (raw_config, None)
     };
     if fitq2::detected(&config) {
         ensure!(mode == CoreView::Original, "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW is not accepted");
@@ -688,6 +654,51 @@ mod tests {
             err.to_string().contains("consolidated.safetensors"),
             "unexpected error for config-only fp8-compact: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn companion_params_duplicate_keys_rejected_by_both_view_and_plain_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hf_cfg = serde_json::json!({
+            "model_type": "nemochonk",
+            "architectures": ["NemoChonkForCausalLM"],
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "quantization_config": { "quant_method": "fitq", "format_version": 2 }
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&hf_cfg)?)?;
+
+        // Both identical repeated keys and unicode-escaped duplicate keys in companion params.json
+        // must be rejected consistently by BOTH `CheckpointView::select_config` and `read_plain_config`.
+        for (label, dup_params) in [
+            (
+                "identical_key",
+                r#"{"dim":256,"dim":256,"n_layers":2,"hybrid_layer_pattern":"M*","gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":64,"v_head_dim":64,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3}},"moe":{"expert_latent_dim":128}}"#,
+            ),
+            (
+                "unicode_alias",
+                r#"{"dim":256,"\u0064im":256,"n_layers":2,"hybrid_layer_pattern":"M*","gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":64,"v_head_dim":64,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3}},"moe":{"expert_latent_dim":128}}"#,
+            ),
+        ] {
+            std::fs::write(dir.path().join("params.json"), dup_params)?;
+            let view_err = format!(
+                "{:#}",
+                CheckpointView::select_config(dir.path(), CoreView::Original).unwrap_err()
+            );
+            let plain_err = format!(
+                "{:#}",
+                super::super::read_plain_config(dir.path()).unwrap_err()
+            );
+            assert!(
+                view_err.contains("duplicate key"),
+                "{label}: CheckpointView::select_config must reject duplicate keys in params.json, got: {view_err}"
+            );
+            assert!(
+                plain_err.contains("duplicate key"),
+                "{label}: read_plain_config must reject duplicate keys in params.json, got: {plain_err}"
+            );
+        }
         Ok(())
     }
 }

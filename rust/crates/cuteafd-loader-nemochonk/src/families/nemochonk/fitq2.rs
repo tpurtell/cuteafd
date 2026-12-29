@@ -216,7 +216,7 @@ pub fn check_record_rotation_128(name: &str, record: &Record, manifest: &Manifes
 }
 
 /// Verify an input-rotated (`rot_in=128, rot_out=1`) head record decoded at load via [`Bf16Rows`].
-fn check_record_input_rotated_128(name: &str, record: &Record, manifest: &Manifest) -> Result<usize> {
+fn check_record_input_rotated_128(name: &str, record: &Record, manifest: &Manifest) -> Result<()> {
     let Kind::InputRotated { sign_in, .. } = &record.kind else {
         bail!("{name}: expected FITQ 2.0 InputRotated record, found {:?}", record.kind);
     };
@@ -252,8 +252,26 @@ fn check_record_input_rotated_128(name: &str, record: &Record, manifest: &Manife
         s_row.dtype,
         s_row.shape
     );
-    Bf16Rows::host_bytes(&record.kind, [*n, *k])
-        .with_context(|| format!("{name}: invalid InputRotated Bf16Rows decode geometry"))
+    let _ = Bf16Rows::host_bytes(&record.kind, [*n, *k])
+        .with_context(|| format!("{name}: invalid InputRotated Bf16Rows decode geometry"))?;
+    Ok(())
+}
+
+/// True iff `manifest` quantizes `mtp_layers.0` pair projections (`indexer.wk` or
+/// `routed_expert_down_proj`), whose sibling BF16 kernels (`weights_proj` / `gate`)
+/// are fused-only today.
+pub fn mtp_has_quantized_pair_proj(manifest: &Manifest) -> bool {
+    [
+        "mtp_layers.0.attention.indexer.wk.weight",
+        "mtp_layers.0.routed_expert_down_proj.weight",
+    ]
+    .iter()
+    .any(|name| {
+        manifest
+            .records
+            .get(*name)
+            .is_some_and(|r| matches!(r.kind, Kind::Linear { .. }))
+    })
 }
 
 fn is_trunk_dsa_kv(cfg: &NemoChonkConfig, name: &str) -> bool {
@@ -827,13 +845,14 @@ pub struct Fitq2Catalog {
     /// records (PR 1 requires `VISION=off` / `VISION=auto` -> off until `#1616` implements execution).
     pub vision_is_fitq2_fq6: bool,
     /// True iff `tok_embeddings.weight` is stored as `Kind::Int8Row` (`Bf16Rows` load decode).
+    /// Note: NemoChonk does not yet track a `Phase::Load` host staging ledger (`MountLoad` /
+    /// `fitq2_lanes`) in `placement/families/nemochonk.rs`; runtime staging records
+    /// `DecodedBf16Staging::host_bytes` in its peak statistics.
     pub embedding_is_int8row: bool,
     /// True iff `output.weight` is stored as `Kind::InputRotated` (`Bf16Rows` load decode, whole on `head_rank`).
     pub head_is_input_rotated: bool,
     /// True iff the manifest declares `required_features` `"ragged_expert_intermediate"` (`FORMAT-3b.md` §1).
     pub is_ragged: bool,
-    /// Peak host staging bytes required by [`Bf16Rows`] across decoded `int8row`/`InputRotated` matrices.
-    pub decoded_host_bytes: usize,
     pub a8_block: A8Block,
     pub reply_ref_layers: Option<Vec<NemoChonkReplyRefLayer>>,
     /// Logical `(name, shape, byte_length)` of every non-trellis device tensor owned by the core/MTP
@@ -932,7 +951,6 @@ impl Fitq2Catalog {
             cfg.vision.is_some() && manifest.records.contains_key("vision_encoder.patch_conv.weight");
 
         let mut accounted: BTreeSet<String> = BTreeSet::new();
-        let mut decoded_host_bytes = 0usize;
 
         // 1. Validate every compact projection and preserve its native storage marker.
         let (core_mode, core_projections) = validated_projections(cfg, view, has_mtp, ranks)?;
@@ -944,9 +962,7 @@ impl Fitq2Catalog {
             }
             accounted.insert(weight);
         }
-        let mtp_has_quantized_pair_proj = core_projections
-            .contains_key("mtp_layers.0.attention.indexer.wk")
-            || core_projections.contains_key("mtp_layers.0.routed_expert_down_proj");
+        let mtp_has_quantized_pair_proj = mtp_has_quantized_pair_proj(manifest);
 
         // 2. Validate every sparse MoE sublayer's ungated clamped_relu2 routed experts
         //    (`w1/w2`, `gate_up/down`, or `up/down`), enforcing FORMAT-3b.md §1 full_blocks == config width
@@ -1084,8 +1100,7 @@ impl Fitq2Catalog {
                 "{head_name}: expected shape {head_shape:?}, found {:?}",
                 head_rec.shape
             );
-            let host = check_record_input_rotated_128(head_name, head_rec, manifest)?;
-            decoded_host_bytes = decoded_host_bytes.max(host);
+            check_record_input_rotated_128(head_name, head_rec, manifest)?;
             let bf16_bytes = (cfg.vocab_size as u64)
                 .checked_mul(cfg.dim as u64)
                 .and_then(|v| v.checked_mul(2))
@@ -1136,9 +1151,8 @@ impl Fitq2Catalog {
                     "{name}: int8row embedding shape {:?} differs from expected {shape:?}",
                     rec.shape
                 );
-                let host = Bf16Rows::host_bytes(&rec.kind, [shape[0], shape[1]])
+                let _ = Bf16Rows::host_bytes(&rec.kind, [shape[0], shape[1]])
                     .with_context(|| format!("{name}: invalid int8row Bf16Rows geometry"))?;
-                decoded_host_bytes = decoded_host_bytes.max(host);
                 let bf16_bytes = (shape[0] as u64)
                     .checked_mul(shape[1] as u64)
                     .and_then(|v| v.checked_mul(2))
@@ -1357,7 +1371,6 @@ impl Fitq2Catalog {
             embedding_is_int8row,
             head_is_input_rotated,
             is_ragged,
-            decoded_host_bytes,
             a8_block: manifest.a8,
             reply_ref_layers,
             exact_tensors,

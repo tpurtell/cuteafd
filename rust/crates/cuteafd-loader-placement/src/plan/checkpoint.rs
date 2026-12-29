@@ -39,36 +39,73 @@ pub fn plain_config_name(snapshot: &Path) -> &'static str {
     }
 }
 
-/// Read the plain-checkpoint configuration JSON, merging companion `params.json` (with full
-/// geometry cross-check) when a NemoChonk HF `config.json` sits beside `params.json`.
+/// Resolve companion `params.json` alongside a plain `config.json` (shared by both
+/// [`read_plain_config`] and `CheckpointView` selection).
+///
+/// For NemoChonk HF `config.json` + Mistral `params.json` packages (including FITQ 2.0), this
+/// enforces [`cuteafd_loader_io::formats::fitq2::unique_json`] on `params.json`, cross-checks
+/// every shared geometry key, and returns the merged config alongside the raw `params.json`
+/// bytes for view metadata binding.
+pub(super) fn resolve_companion_params(
+    snapshot: &Path,
+    config_name: &str,
+    raw_config: Value,
+) -> Result<(Value, Option<(String, Vec<u8>)>)> {
+    if config_name != "config.json" {
+        return Ok((raw_config, None));
+    }
+    let params_path = snapshot.join("params.json");
+    if params_path.is_file() {
+        let params_bytes = view::metadata_bytes(&params_path)
+            .with_context(|| format!("reading companion params.json ({})", params_path.display()))?;
+        let params: Value = serde_json::from_slice(&params_bytes)
+            .with_context(|| format!("parsing companion params.json ({})", params_path.display()))?;
+        if header_policy::is_nemochonk_hf_config(&raw_config)
+            || header_policy::is_nemochonk_config(&params)
+        {
+            cuteafd_loader_io::formats::fitq2::unique_json(&params_bytes).with_context(|| {
+                format!(
+                    "validating companion params.json ({})",
+                    params_path.display()
+                )
+            })?;
+            let merged = if header_policy::is_nemochonk_config(&raw_config) {
+                header_policy::cross_check_nemochonk_config_and_params(&raw_config, &params)?;
+                raw_config
+            } else {
+                header_policy::merge_nemochonk_config_with_params(&raw_config, &params)?
+            };
+            return Ok((merged, Some(("params.json".to_owned(), params_bytes))));
+        }
+        return Ok((raw_config, None));
+    }
+    if header_policy::is_nemochonk_hf_config(&raw_config)
+        && !header_policy::is_nemochonk_config(&raw_config)
+        && (cuteafd_loader_io::formats::fitq2::detected(&raw_config)
+            || raw_config.get("num_hidden_layers").is_some())
+    {
+        anyhow::bail!(
+            "NemoChonk HF config.json requires companion params.json for architecture metadata \
+             (vision_encoder, rope_theta, dsa.sharing, router_bias_space, shortcut_moe_pos1)"
+        );
+    }
+    Ok((raw_config, None))
+}
+
+/// Read the plain-checkpoint configuration JSON, merging companion `params.json` (with duplicate-key
+/// validation and full geometry cross-check) when a NemoChonk HF `config.json` sits beside `params.json`.
 pub fn read_plain_config(snapshot: &Path) -> Result<Value> {
     let config_name = plain_config_name(snapshot);
-    let config = read_json(&snapshot.join(config_name))?;
-    if config_name == "config.json" {
-        let params_path = snapshot.join("params.json");
-        if params_path.is_file() {
-            let params = read_json(&params_path)?;
-            if header_policy::is_nemochonk_hf_config(&config)
-                || header_policy::is_nemochonk_config(&params)
-            {
-                if header_policy::is_nemochonk_config(&config) {
-                    header_policy::cross_check_nemochonk_config_and_params(&config, &params)?;
-                    return Ok(config);
-                }
-                return header_policy::merge_nemochonk_config_with_params(&config, &params);
-            }
-        } else if header_policy::is_nemochonk_hf_config(&config)
-            && !header_policy::is_nemochonk_config(&config)
-            && (cuteafd_loader_io::formats::fitq2::detected(&config)
-                || config.get("num_hidden_layers").is_some())
-        {
-            anyhow::bail!(
-                "NemoChonk HF config.json requires companion params.json for architecture metadata \
-                 (vision_encoder, rope_theta, dsa.sharing, router_bias_space, shortcut_moe_pos1)"
-            );
-        }
+    let config_path = snapshot.join(config_name);
+    let config_bytes = view::metadata_bytes(&config_path)
+        .with_context(|| format!("reading {config_name} ({})", config_path.display()))?;
+    let raw_config: Value = serde_json::from_slice(&config_bytes)
+        .with_context(|| format!("parsing {config_name} ({})", config_path.display()))?;
+    if cuteafd_loader_io::formats::fitq2::detected(&raw_config) {
+        cuteafd_loader_io::formats::fitq2::unique_json(&config_bytes)
+            .with_context(|| format!("validating {config_name} ({})", config_path.display()))?;
     }
-    Ok(config)
+    Ok(resolve_companion_params(snapshot, config_name, raw_config)?.0)
 }
 
 /// The checkpoint as a message names it: `org/model` from a Hugging Face snapshot path, else the path itself.

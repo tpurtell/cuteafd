@@ -1364,6 +1364,124 @@ pub fn plan_fitq2_static_startup_fill(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Classified FC1 projection source(s) for one FITQ 2.0 routed MoE expert.
+pub(crate) enum RoutedFc1Source<'a> {
+    Split {
+        gate: (&'a str, &'a Record),
+        up: (&'a str, &'a Record),
+    },
+    Fused((&'a str, &'a Record)),
+    UngatedUp((&'a str, &'a Record)),
+}
+
+impl<'a> RoutedFc1Source<'a> {
+    pub(crate) const fn is_gated(&self) -> bool {
+        !matches!(self, Self::UngatedUp(_))
+    }
+
+    pub(crate) const fn primary_record(&self) -> &'a Record {
+        match self {
+            Self::Fused((_, r)) | Self::UngatedUp((_, r)) | Self::Split { up: (_, r), .. } => r,
+        }
+    }
+}
+
+/// Shared shape-based FC1 classifier for FITQ 2.0 routed experts (used by both
+/// `plan_routed_layer_staging_inner` and `placement::expert_cache::fitq2_startup_layer_specs`).
+///
+/// Classifies a lone `gate_up` / `gate_up_proj` record by comparing its row count against the
+/// companion `down` K dimension (`[expert_intermediate, hidden]` -> `UngatedUp`,
+/// `[2 * expert_intermediate, hidden]` -> `Fused`, else fail closed), validates `Split` shapes /
+/// code markers / input signs, and checks consistency with the family's gatedness when recognized.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_routed_fc1<'a>(
+    layer_prefix: &str,
+    expert: usize,
+    hidden: usize,
+    expert_intermediate: usize,
+    fused: Option<(&'a str, &'a Record)>,
+    gate: Option<(&'a str, &'a Record)>,
+    gate_is_w1: bool,
+    up: Option<(&'a str, &'a Record)>,
+    family_gated: Option<bool>,
+) -> Result<RoutedFc1Source<'a>> {
+    let fc1 = match (fused, gate, up) {
+        (Some((name, r)), None, None) => {
+            let fused_n = expert_intermediate
+                .checked_mul(2)
+                .with_context(|| format!("{name}: fused FC1 dimension overflow"))?;
+            if r.shape == [expert_intermediate, hidden] {
+                RoutedFc1Source::UngatedUp((name, r))
+            } else if r.shape == [fused_n, hidden] {
+                RoutedFc1Source::Fused((name, r))
+            } else {
+                bail!(
+                    "{name}: expected ungated [{expert_intermediate}, {hidden}] or fused [{fused_n}, {hidden}], got {:?}",
+                    r.shape
+                );
+            }
+        }
+        (None, Some(gate), Some(up)) => RoutedFc1Source::Split { gate, up },
+        (None, None, Some(up)) => RoutedFc1Source::UngatedUp(up),
+        (None, Some(w1), None) if gate_is_w1 => RoutedFc1Source::UngatedUp(w1),
+        _ => bail!("{layer_prefix}.experts.{expert}: invalid FC1 projection combination"),
+    };
+    let gated = fc1.is_gated();
+    if let Some(want_gated) = family_gated {
+        ensure!(
+            gated == want_gated,
+            "{layer_prefix}.experts.{expert}: projection gated={gated} disagrees with family contract (gated={want_gated})"
+        );
+    }
+    match &fc1 {
+        RoutedFc1Source::Fused((name, r)) => {
+            let fused_n = expert_intermediate
+                .checked_mul(2)
+                .with_context(|| format!("{name}: fused FC1 dimension overflow"))?;
+            ensure!(
+                r.shape == [fused_n, hidden],
+                "{name}: expected fused shape [{fused_n}, {hidden}], got {:?}",
+                r.shape
+            );
+        }
+        RoutedFc1Source::Split { gate, up } => {
+            ensure!(
+                gate.1.shape == [expert_intermediate, hidden]
+                    && up.1.shape == [expert_intermediate, hidden],
+                "{}: expected FC1 shape [{expert_intermediate}, {hidden}]",
+                gate.0
+            );
+            let Kind::Linear {
+                marker: gm,
+                sign_in: gs,
+            } = &gate.1.kind
+            else {
+                unreachable!()
+            };
+            let Kind::Linear {
+                marker: um,
+                sign_in: us,
+            } = &up.1.kind
+            else {
+                unreachable!()
+            };
+            ensure!(
+                gm == um && gs == us,
+                "{}: gate and up require matching codes and input signs",
+                up.0
+            );
+        }
+        RoutedFc1Source::UngatedUp((name, r)) => {
+            ensure!(
+                r.shape == [expert_intermediate, hidden],
+                "{name}: expected up shape [{expert_intermediate}, {hidden}], got {:?}",
+                r.shape
+            );
+        }
+    }
+    Ok(fc1)
+}
+
 fn plan_routed_layer_staging_inner(
     view: &CheckpointView,
     layer_prefix: &str,
@@ -1393,14 +1511,7 @@ fn plan_routed_layer_staging_inner(
     let allow_mtp = mtp(&prefix_with_sep, count);
 
     // Collect every active routed record belonging to `layer_prefix`, indexed by expert id.
-    enum Fc1Source<'a> {
-        Split {
-            gate: (&'a str, &'a Record),
-            up: (&'a str, &'a Record),
-        },
-        Fused((&'a str, &'a Record)),
-        UngatedUp((&'a str, &'a Record)),
-    }
+    type Fc1Source<'a> = RoutedFc1Source<'a>;
     struct ExpertRaw<'a> {
         gate: Option<(&'a str, &'a Record)>,
         gate_is_w1: bool,
@@ -1530,34 +1641,18 @@ fn plan_routed_layer_staging_inner(
                 n_e * 128
             );
         }
-        let fc1 = match (raw.fused, raw.gate, raw.up) {
-            (Some((name, r)), None, None) => {
-                if r.shape == [expert_intermediate, hidden] {
-                    Fc1Source::UngatedUp((name, r))
-                } else if r.shape == [expert_intermediate * 2, hidden] {
-                    Fc1Source::Fused((name, r))
-                } else {
-                    bail!(
-                        "{name}: expected ungated [{expert_intermediate}, {hidden}] or fused [{}, {hidden}], got {:?}",
-                        expert_intermediate * 2,
-                        r.shape
-                    );
-                }
-            }
-            (None, Some(gate), Some(up)) => Fc1Source::Split { gate, up },
-            (None, None, Some(up)) => Fc1Source::UngatedUp(up),
-            (None, Some(w1), None) if raw.gate_is_w1 => Fc1Source::UngatedUp(w1),
-            _ => bail!(
-                "{layer_prefix}.experts.{expert}: invalid FC1 projection combination"
-            ),
-        };
-        let gated = !matches!(fc1, Fc1Source::UngatedUp(_));
-        if let Some(want_gated) = family_gated {
-            ensure!(
-                gated == want_gated,
-                "{layer_prefix}.experts.{expert}: projection gated={gated} disagrees with family contract (gated={want_gated})"
-            );
-        }
+        let fc1 = classify_routed_fc1(
+            layer_prefix,
+            expert,
+            hidden,
+            expert_intermediate,
+            raw.fused,
+            raw.gate,
+            raw.gate_is_w1,
+            raw.up,
+            family_gated,
+        )?;
+        let gated = fc1.is_gated();
         if let Some(prev) = expected_gated {
             ensure!(
                 prev == gated,
@@ -1565,50 +1660,6 @@ fn plan_routed_layer_staging_inner(
             );
         } else {
             expected_gated = Some(gated);
-        }
-        match &fc1 {
-            Fc1Source::Fused((name, r)) => {
-                ensure!(
-                    r.shape == [expert_intermediate * 2, hidden],
-                    "{name}: expected fused shape [{}, {hidden}], got {:?}",
-                    expert_intermediate * 2,
-                    r.shape
-                );
-            }
-            Fc1Source::Split { gate, up } => {
-                ensure!(
-                    gate.1.shape == [expert_intermediate, hidden]
-                        && up.1.shape == [expert_intermediate, hidden],
-                    "{}: expected FC1 shape [{expert_intermediate}, {hidden}]",
-                    gate.0
-                );
-                let Kind::Linear {
-                    marker: gm,
-                    sign_in: gs,
-                } = &gate.1.kind
-                else {
-                    unreachable!()
-                };
-                let Kind::Linear {
-                    marker: um,
-                    sign_in: us,
-                } = &up.1.kind
-                else {
-                    unreachable!()
-                };
-                ensure!(
-                    gm == um && gs == us,
-                    "{}: gate and up require matching codes and input signs",
-                    up.0
-                );
-            }
-            Fc1Source::UngatedUp((name, r)) => {
-                ensure!(
-                    r.shape == [expert_intermediate, hidden],
-                    "{name}: expected up shape [{expert_intermediate}, {hidden}], got {:?}",
-                    r.shape
-                );
-            }
         }
         if let Some(h) = expected_hidden {
             ensure!(

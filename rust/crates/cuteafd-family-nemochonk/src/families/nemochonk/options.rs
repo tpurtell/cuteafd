@@ -377,13 +377,37 @@ fn resolve_inner(
             reserve_rows: None,
         },
     )?;
+    let fitq2_manifest = view.and_then(|v| v.fitq2());
+    let vision_is_fitq2_fq6 = fitq2_manifest.is_some_and(|m| {
+        m.records
+            .values()
+            .any(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
+    });
+    let mtp_has_quantized_pair_proj = fitq2_manifest
+        .is_some_and(cuteafd_loader_nemochonk::families::nemochonk::fitq2::mtp_has_quantized_pair_proj);
     let mtp = match args.mtp {
         Some(0) => 0,
         Some(depth) => {
             if !has_mtp || cfg.mtp.is_none() {
                 return Err(OptionError::MissingMtp(usize::from(depth)));
             }
+            if mtp_has_quantized_pair_proj {
+                return Err(OptionError::UnsupportedMtp(
+                    "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
+                     BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
+                        .into(),
+                ));
+            }
             usize::from(depth)
+        }
+        None if mtp_has_quantized_pair_proj => {
+            if has_mtp && cfg.mtp.is_some() {
+                eprintln!(
+                    "note: NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj \
+                     (fused-only sibling BF16 pair kernels); disabling automatic MTP drafting"
+                );
+            }
+            0
         }
         None => {
             if has_mtp && cfg.mtp.is_some() {
@@ -403,31 +427,6 @@ fn resolve_inner(
             draft_length: (mtp > 0).then_some(mtp as u32),
         },
     )?;
-    let fitq2_manifest = view.and_then(|v| v.fitq2());
-    let vision_is_fitq2_fq6 = fitq2_manifest.is_some_and(|m| {
-        m.records
-            .values()
-            .any(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
-    });
-    let mtp_has_quantized_pair_proj = fitq2_manifest.is_some_and(|m| {
-        [
-            "mtp_layers.0.attention.indexer.wk.weight",
-            "mtp_layers.0.routed_expert_down_proj.weight",
-        ]
-        .iter()
-        .any(|name| {
-            m.records
-                .get(*name)
-                .is_some_and(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::Linear { .. }))
-        })
-    });
-    if mtp > 0 && mtp_has_quantized_pair_proj {
-        return Err(OptionError::UnsupportedMtp(
-            "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
-             BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
-                .into(),
-        ));
-    }
     let vision = match args.media.vision {
         MediaMode::Off => MediaMode::Off,
         MediaMode::Auto => {
@@ -1605,16 +1604,34 @@ pub(super) mod tests {
             );
         }
 
-        // 3. `--mtp 3` and omitted `--mtp` (default 3) fail closed because MTP quantizes pair projs.
-        for flags in [
-            vec!["--host-cache-bytes", "0", "--vision", "off", "--mtp", "3"],
-            vec!["--host-cache-bytes", "0", "--vision", "off"],
-        ] {
-            let err = resolve_for_checkpoint_view(&parse(&flags), &cfg, &view, true, 0, &routed)
-                .unwrap_err();
+        // 3. Omitted `--mtp` resolves cleanly to `0` (matching planner default & online swap
+        //    behavior), while explicit `--mtp N` (`N > 0`) fails closed with `UnsupportedMtp`.
+        for vis_flag in ["off", "auto"] {
+            let omitted = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--vision", vis_flag]),
+                &cfg,
+                &view,
+                true,
+                0,
+                &routed,
+            )
+            .unwrap_or_else(|e| panic!("omitted --mtp with --vision {vis_flag} must succeed: {e}"));
+            assert_eq!(omitted.mtp, 0);
+            assert_eq!(omitted.vision, MediaMode::Off);
+        }
+        for depth in ["1", "2", "3"] {
+            let err = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--vision", "off", "--mtp", depth]),
+                &cfg,
+                &view,
+                true,
+                0,
+                &routed,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, OptionError::UnsupportedMtp(ref m) if m.contains("--mtp 0")),
-                "expected UnsupportedMtp for {flags:?}, got {err:?}"
+                "expected UnsupportedMtp for explicit --mtp {depth}, got {err:?}"
             );
         }
 

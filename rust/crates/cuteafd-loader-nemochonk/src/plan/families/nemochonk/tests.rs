@@ -11723,3 +11723,100 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         "unlisted uniformly shrunk MoE layer must fail against config expert_hidden_dim=512: {unlisted_err}"
     );
 }
+
+/// `#5572` `[IMPORTANT #2]` + `[NIT #2]` regression tests:
+/// 1. Non-ragged NemoChonk `{gate_up [I_e, H], down [H, I_e]}` packages classify as `!spec.gated`
+///    in BOTH `fitq2_startup_layer_specs` and `fitq2::startup_fill_specs`, pricing ONLY `Up` + `Down`
+///    slots (no nonexistent `Gate` slot).
+/// 2. Duplicate keys in companion `params.json` are rejected by BOTH `CheckpointView::select` AND
+///    `NemoChonkConfig::read` (via the single shared companion-`params.json` resolver).
+#[test]
+fn non_ragged_ungated_gate_up_startup_fill_specs_and_duplicate_params_rejection() {
+    use crate::families::nemochonk::fitq2;
+    use cuteafd_core::expert_cache::{PlanarProjectionKind, PRIORITY_TIER_STANDARD};
+    use cuteafd_loader_io::formats::fitq2::fitq2_marker_tile_bytes;
+    use cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs;
+    use std::collections::BTreeSet;
+
+    // 1. Non-ragged NemoChonk fixture using bare `gate_up` [I_e, H] + `down` [H, I_e].
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &tiny_params_json(),
+        &|_sub_opt, _e, full_blocks| full_blocks, // non-ragged!
+        false,
+        false,
+        false,
+        &|_| {},
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    assert!(view.fitq2().unwrap().ragged.is_none());
+
+    let moe_sublayers: Vec<usize> = cfg
+        .moe_blocks()
+        .into_iter()
+        .map(|b| cfg.blocks[b].mixer_sublayer)
+        .collect();
+    let raw_layers: Vec<(usize, String, u8, bool)> = moe_sublayers
+        .iter()
+        .map(|&sub| (sub, format!("layers.{sub}"), PRIORITY_TIER_STANDARD, false))
+        .collect();
+
+    let direct_specs = fitq2_startup_layer_specs(&view, &raw_layers, 1, 0).unwrap();
+    let nemochonk_specs = fitq2::startup_fill_specs(&cfg, &view, &BTreeSet::new(), 1, 0).unwrap();
+    assert_eq!(direct_specs, nemochonk_specs);
+    assert_eq!(nemochonk_specs.len(), moe_sublayers.len());
+
+    let hidden = cfg.moe.expert_latent_dim;
+    let inter = cfg.moe.expert_hidden_dim;
+    let tiles_per_proj = ((hidden / 16) * (inter / 16)) as u64;
+    let expected_rot =
+        (cfg.moe.num_experts as u64) * ((hidden as u64) * 2 * 2 + (inter as u64) * 2 * 2);
+    for spec in &nemochonk_specs {
+        assert!(!spec.gated, "layer {} must be ungated", spec.layer_id);
+        assert_eq!(spec.rotation_bytes, expected_rot);
+        assert_eq!(spec.experts.len(), cfg.moe.num_experts);
+        for exp in &spec.experts {
+            assert_eq!(
+                exp.projections.len(),
+                2,
+                "ungated gate_up expert must price exactly 2 projections (Up + Down), not 3"
+            );
+            assert_eq!(exp.projections[0].projection, PlanarProjectionKind::Up);
+            assert_eq!(exp.projections[1].projection, PlanarProjectionKind::Down);
+            let want_up = tiles_per_proj
+                * fitq2_marker_tile_bytes(exp.projections[0].code_marker).unwrap() as u64
+                + (inter as u64) * 4;
+            let want_down = tiles_per_proj
+                * fitq2_marker_tile_bytes(exp.projections[1].code_marker).unwrap() as u64
+                + (hidden as u64) * 4;
+            assert_eq!(exp.projections[0].slot_bytes, want_up);
+            assert_eq!(exp.projections[1].slot_bytes, want_down);
+        }
+    }
+
+    // 2. Inject a duplicate key into companion `params.json`: BOTH `CheckpointView::select` AND
+    //    `NemoChonkConfig::read` must reject it with `duplicate key`.
+    let raw_params = std::fs::read_to_string(dir.path().join("params.json")).unwrap();
+    let dup_params = raw_params.replacen(
+        "\"dim\":",
+        &format!("\"dim\":{},\"dim\":", cfg.dim),
+        1,
+    );
+    assert_ne!(dup_params, raw_params);
+    std::fs::write(dir.path().join("params.json"), dup_params).unwrap();
+
+    let view_err = format!(
+        "{:#}",
+        CheckpointView::select(dir.path(), CoreView::Original).unwrap_err()
+    );
+    let cfg_err = format!("{:#}", NemoChonkConfig::read(dir.path()).unwrap_err());
+    assert!(
+        view_err.contains("duplicate key"),
+        "CheckpointView::select must reject duplicate keys in params.json: {view_err}"
+    );
+    assert!(
+        cfg_err.contains("duplicate key"),
+        "NemoChonkConfig::read must reject duplicate keys in params.json: {cfg_err}"
+    );
+}

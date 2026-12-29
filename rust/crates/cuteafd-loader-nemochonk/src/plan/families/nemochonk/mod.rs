@@ -1176,6 +1176,7 @@ impl Family for NemoChonk {
             )),
             ..Default::default()
         };
+        let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
         let layout_prefill = ctx.options.layout.as_ref().map(|l| l.fitq_prefill);
         for req in [Some(ctx.options.fitq_prefill), layout_prefill]
             .into_iter()
@@ -1199,7 +1200,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
                         how: "Set EXL3_PREFILL=auto, EXL3_PREFILL=rtx:int8 (routed experts on RTX and Sparks; the package needs a8_block_size 128) or EXL3_PREFILL=exact. Use EXL3_PREFILL=core:exact for 16-bit dense prefill.".into(),
                     }],
-                    deployment: base_deployment(catalog.has_mtp),
+                    deployment: base_deployment(default_mtp),
                 }));
             }
         }
@@ -1223,10 +1224,7 @@ impl Family for NemoChonk {
             .options
             .layout
             .as_ref()
-            .map_or(
-                catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj,
-                |l| l.native_mtp_layers > 0 && catalog.has_mtp,
-            );
+            .map_or(default_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
         if planned_mtp && catalog.mtp_has_quantized_pair_proj {
             return Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Planned,
@@ -1281,7 +1279,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
                         how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (routed experts on RTX and Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
                     }],
-                    deployment: base_deployment(catalog.has_mtp),
+                    deployment: base_deployment(planned_mtp),
                 }));
             }
         };
@@ -1301,7 +1299,7 @@ impl Family for NemoChonk {
                     what: "NemoChonk FITQ 2.0 inventory: pass --layout for the joint owner solve".into(),
                     how: "Run cuteafd plan --layout with RTX and optional Spark budgets.".into(),
                 }],
-                deployment: base_deployment(catalog.has_mtp),
+                deployment: base_deployment(planned_mtp),
             }));
         };
 
@@ -1328,7 +1326,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
                         how: "Use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
                     }],
-                    deployment: base_deployment(catalog.has_mtp),
+                    deployment: base_deployment(planned_mtp),
                 }));
             }
         };
