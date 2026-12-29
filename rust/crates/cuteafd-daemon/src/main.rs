@@ -1288,9 +1288,15 @@ mod media_defaults_tests {
             "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
             "cuteafd-family-glm5/src/families/glm5/serve.rs",
             "cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs",
-            "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
             "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
         ];
+        assert!(
+            std::fs::read_to_string(
+                crates.join("cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs")
+            )?
+            .contains("shared::qwen::scheduler::schedule("),
+            "mimo_v2/serve.rs must delegate to shared::qwen::scheduler::schedule"
+        );
         let strip_line_comments = |block: &str| -> String {
             block
                 .lines()

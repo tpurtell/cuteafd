@@ -209,21 +209,8 @@ impl ReadyVision {
     }
 }
 
+pub(super) use crate::shared::qwen::scheduler::Prompt;
 pub(super) use crate::shared::qwen::Encoder;
-pub(super) fn failure(error: cuteafd_engine::media::MediaError) -> cuteafd_api::openai::NativeFailure {
-    match error {
-        cuteafd_engine::media::MediaError::CacheFull { .. } | cuteafd_engine::media::MediaError::QueueFull =>
-            cuteafd_api::openai::NativeFailure::Unavailable(error.to_string()),
-        cuteafd_engine::media::MediaError::Encoder(_) => cuteafd_api::openai::NativeFailure::Unavailable("vision encoder unavailable".into()),
-        error => cuteafd_api::openai::NativeFailure::BadRequest(error.to_string()),
-    }
-}
-
-pub(super) struct Prompt {
-    pub job: NativeRequest,
-    pub tokens: Vec<u32>,
-    pub keys: MediaKeys,
-}
 pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json::Value,
     vocabulary: usize, hidden: usize, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
     anyhow::ensure!(job.audio.is_empty() || !job.probe.as_ref().is_some_and(|p| !p.spec.media.is_empty()),
@@ -590,8 +577,6 @@ mod tests {
         assert!(RemoteVision::from_args(&args).is_err());
         let mut args = make(complete); args.vision = MediaMode::Rtx(None);
         assert!(RemoteVision::from_args(&args).is_err());
-        assert!(matches!(failure(cuteafd_engine::media::MediaError::Encoder("socket died".into())),
-            cuteafd_api::openai::NativeFailure::Unavailable(message) if message == "vision encoder unavailable"));
     }
     fn request(images: Vec<Arc<PreparedImage>>) -> NativeRequest {
         NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: images, audio: Vec::new(),

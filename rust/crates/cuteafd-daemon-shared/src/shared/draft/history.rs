@@ -588,7 +588,6 @@ mod tests {
             ("shared scheduler", include_str!("../qwen/scheduler.rs").to_owned(), "round_us: cycle.elapsed().as_micros() as u64"),
             ("GLM 5.3", crate::shared::source_paths::read_family_source("glm5", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
             ("GLM Flash", crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
-            ("MiMo", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
             ("DeepSeek V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"), "round_us: round_started.elapsed().as_micros() as u64"),
             ("V4.1", crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs"), "draft.observe_round(&requests, Some(timing()));"),
         ] {
@@ -611,7 +610,6 @@ mod tests {
             include_str!("../qwen/scheduler.rs").to_owned(),
             crate::shared::source_paths::read_family_source("glm5", "serve.rs"),
             crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs"),
-            crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"),
         ] {
             assert!(source.contains("history::score_readback("));
             assert!(!source.contains("set_selector_readback(trace.is_some(), policy.length.control() == "));
@@ -704,9 +702,5 @@ mod tests {
         let glm5_flash_src = crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs");
         let glm5_flash = decode_body(&glm5_flash_src, "\nasync fn decode_round");
         assert!(glm5_flash.contains("constraint: a.constraint.as_ref()"), "glm5_flash decode_round must pass constraint");
-
-        let mimo_src = crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs");
-        let mimo = decode_body(&mimo_src, "\nasync fn decode_round");
-        assert!(mimo.contains("constraint: a.constraint.as_ref()"), "mimo_v2 decode_round must pass constraint");
     }
 }

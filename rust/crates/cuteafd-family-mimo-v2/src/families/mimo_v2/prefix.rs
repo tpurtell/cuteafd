@@ -82,6 +82,48 @@ fn capture_reach(kept: usize, bms: bool, decode_rows: usize) -> usize {
     if bms { 0 } else { RING_ROWS.saturating_sub(decode_rows + kept) }
 }
 
+/// Shared per-ring drafter binding for `--mimo-prefix-draft` between `MimoPrefix`
+/// and `MimoBackend` (the shared scheduler owns `MimoPrefix` inside `SchedulerGpuOwners`
+/// while `MimoBackend` binds/clears drafter slots at placement/bind/restore/cancel).
+pub(super) struct DraftPrefixBinding {
+    slots: RefCell<Vec<Option<usize>>>,
+    floors: RefCell<Vec<usize>>,
+}
+
+impl DraftPrefixBinding {
+    pub(super) fn new(rings: usize) -> Self {
+        Self {
+            slots: RefCell::new(vec![None; rings]),
+            floors: RefCell::new(vec![0; rings]),
+        }
+    }
+
+    pub(super) fn bind_drafter(&self, ring: i32, slot: Option<usize>) {
+        if let Ok(idx) = usize::try_from(ring) {
+            if let Some(entry) = self.slots.borrow_mut().get_mut(idx) { *entry = slot; }
+            if let Some(entry) = self.floors.borrow_mut().get_mut(idx) { *entry = 0; }
+        }
+    }
+
+    pub(super) fn set_slot(&self, ring: i32, slot: Option<usize>) {
+        if let Ok(idx) = usize::try_from(ring) {
+            if let Some(entry) = self.slots.borrow_mut().get_mut(idx) { *entry = slot; }
+        }
+    }
+
+    pub(super) fn slot(&self, ring: usize) -> Option<usize> {
+        self.slots.borrow().get(ring).copied().flatten()
+    }
+
+    pub(super) fn draft_from(&self, ring: i32) -> usize {
+        usize::try_from(ring).ok().and_then(|idx| self.floors.borrow().get(idx).copied()).unwrap_or(0)
+    }
+
+    pub(super) fn set_floor(&self, ring: usize, floor: usize) {
+        if let Some(entry) = self.floors.borrow_mut().get_mut(ring) { *entry = floor; }
+    }
+}
+
 pub struct MimoPrefix<'e, 'a> {
     engine: &'e MimoEngine<'a>,
     /// Full-attention record pools: (rank, buffer, record bytes, page bytes). A BMS page's
@@ -97,11 +139,10 @@ pub struct MimoPrefix<'e, 'a> {
     arenas: Vec<Rc<Allocation<'a>>>,
     slots: usize,
     partial: bool,
-    draft_slots: RefCell<Vec<Option<usize>>>,
     /// Per SWA ring: the approximate lineage of the placement on it (`--prefix-partial on`),
     /// set by every bind and restore, read at capture.
     lineage: RefCell<Vec<Option<usize>>>,
-    draft_floors: RefCell<Vec<usize>>,
+    draft_binding: Option<Rc<DraftPrefixBinding>>,
     draft_metadata: Option<Rc<Allocation<'a>>>,
     draft_offset: usize,
     /// Validated prefix identity computed once before Ready (including any `/rht128=<digest>`).
@@ -210,24 +251,33 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             engine.mtp.as_ref().map(|mtp| mtp.stages.len()),
             draft_records,
         ).with_rht128_digest(rht128_digest);
+        let draft_binding = draft_metadata.is_some().then(|| Rc::new(DraftPrefixBinding::new(engine.rings)));
         Ok(Self { engine, full, bms_marks, states, rank_mark_bytes: offsets, mark_bytes, arenas, slots, partial,
             lineage: RefCell::new(vec![None; engine.rings]),
-            draft_slots: RefCell::new(if draft_metadata.is_some() { vec![None; engine.rings] } else { Vec::new() }),
-            draft_floors: RefCell::new(if draft_metadata.is_some() { vec![0; engine.rings] } else { Vec::new() }),
+            draft_binding,
             draft_metadata, draft_offset, identity, copies: copy_readers(engine)? })
     }
 
+    pub(super) fn draft_binding(&self) -> Option<Rc<DraftPrefixBinding>> {
+        self.draft_binding.clone()
+    }
+
     pub fn bind_drafter(&self, ring: i32, slot: Option<usize>) {
-        self.draft_slots.borrow_mut()[ring as usize] = slot;
-        self.draft_floors.borrow_mut()[ring as usize] = 0;
+        if let Some(binding) = &self.draft_binding {
+            binding.bind_drafter(ring, slot);
+        }
     }
 
     pub fn draft_from(&self, ring: i32) -> usize {
-        self.draft_floors.borrow()[ring as usize]
+        self.draft_binding.as_ref().map_or(0, |binding| binding.draft_from(ring))
     }
 
     fn state_ring(&self, state: &RingState, ring: usize) -> Option<usize> {
-        if state.draft { self.draft_slots.borrow()[ring] } else { Some(ring) }
+        if state.draft {
+            self.draft_binding.as_ref().and_then(|binding| binding.slot(ring))
+        } else {
+            Some(ring)
+        }
     }
 
     fn draft_metadata_offset(&self) -> usize {
@@ -264,8 +314,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         Ok(Self { engine, full: Vec::new(), bms_marks: Vec::new(), states: Vec::new(),
             rank_mark_bytes: vec![4096; engine.ranks()], mark_bytes: 4096 * engine.ranks(),
             arenas, slots: 1, partial: false, lineage: RefCell::new(vec![None; engine.rings]),
-            draft_slots: RefCell::new(vec![None; engine.rings]),
-            draft_floors: RefCell::new(vec![0; engine.rings]), draft_metadata: None, draft_offset: 0,
+            draft_binding: None, draft_metadata: None, draft_offset: 0,
             identity: cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(engine.kv_cache(), &engine.cfg, engine.ranks(), None, None),
             copies: copy_readers(engine)? })
     }
@@ -371,11 +420,11 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
             "mimo_v2",
             cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
-            false,
+            true,
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "mimo_v2 uses a custom serving loop outside shared::qwen::scheduler with positional SWA ring marks (and optional draft/BMS marks; #1521)",
+            "mimo_v2 carries positional SWA ring marks (and optional draft/BMS marks); vaulted mark payloads are not yet implemented (#1521)",
         )
     }
 
@@ -441,11 +490,11 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
             return Err(format!("capture at {len} is out of reach of the committed {} rows", placement.len).into());
         }
         self.move_mark(slot, placement.ring as usize, len, true)?;
-        if let Some(metadata) = &self.draft_metadata {
+        if let (Some(metadata), Some(binding)) = (&self.draft_metadata, &self.draft_binding) {
             let ring = placement.ring as usize;
             let rows = self.states.iter().find(|s| s.draft).map_or(0, |s| s.rows);
-            let floor = if self.draft_slots.borrow()[ring].is_some() {
-                self.draft_floors.borrow()[ring].max(len.saturating_sub(rows))
+            let floor = if binding.slot(ring).is_some() {
+                binding.draft_from(placement.ring).max(len.saturating_sub(rows))
             } else { len };
             let source = view(metadata.buffer, ring * 8, 8)?;
             // Only the copy stream reads the metadata words: a synchronous host write must not
@@ -474,8 +523,8 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
             None => return Err("MiMo restores exact snapshots with their positional mark".into()),
         }
         let ring = placement.ring as usize;
-        if self.draft_metadata.is_some() { self.draft_floors.borrow_mut()[ring] = len; }
-        if let (Some(slot), Some(metadata)) = (mark, &self.draft_metadata) {
+        if let Some(binding) = &self.draft_binding { binding.set_floor(ring, len); }
+        if let (Some(slot), Some(metadata), Some(binding)) = (mark, &self.draft_metadata, &self.draft_binding) {
             let source = view(self.arenas[0].buffer,
                 slot.0 as usize * self.rank_mark_bytes[0] + self.draft_metadata_offset(), 8)?;
             let target = view(metadata.buffer, ring * 8, 8)?;
@@ -484,7 +533,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
             self.copies.synchronize(0)?;
             let mut bytes = [0u8; 8];
             self.copies.copy_d2h(0, &mut bytes, target)?;
-            self.draft_floors.borrow_mut()[ring] = usize::try_from(u64::from_le_bytes(bytes))?;
+            binding.set_floor(ring, usize::try_from(u64::from_le_bytes(bytes))?);
         }
         placement.len = len;
         Ok(())
@@ -512,6 +561,10 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
     }
 
     fn drain(&self) -> Result<(), BoxError> {
+        // Never synchronize copy streams that may sit behind an unproven compute drain.
+        if self.engine.retain_queued_storage() {
+            return Err("MiMo engine storage retained after failed compute drain".into());
+        }
         Ok(self.copies.drain()?)
     }
 
@@ -676,8 +729,8 @@ mod rollback_tests {
             .expect("restore installs the ring state");
         assert!(extent < write, "restore must validate before writing state");
         assert!(!source.contains("fn discard("), "MiMo relies on the fresh cold placement");
-        let serve = include_str!("serve.rs");
-        assert!(serve.contains("MimoPlacement { pages, ring, len: 0 }"),
+        let scheduler = include_str!("scheduler.rs");
+        assert!(scheduler.contains("MimoPlacement { pages, ring, len: 0, media: None }"),
             "the cold admission starts every request at zero rows");
     }
 

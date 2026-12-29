@@ -1,0 +1,1092 @@
+//! MiMo V2 (Flash and V2.6 Pro) adapter for the shared `qwen::scheduler`.
+//!
+//! MiMo keeps no recurrent target state: full layers write paged records (K1 or
+//! BMS) and SWA layers write a 256-slot ring that outlives the 128-token window
+//! by more than a verify step's rows, so rejected verify drafts simply rewind
+//! `placement.len` during `accept`.
+//!
+//! Speculation supports both the DFlash2 block drafter (with cold default or
+//! opt-in `--mimo-prefix-draft` warm K/V ring marks) and native MTP stages
+//! (MiMo V2 Flash), with strict bitwise `spec == decode` invariance.
+use super::dflash::{ContextRow, DraftSeq, TAP_ROWS};
+use super::engine::{MimoEngine, MimoPlacement};
+use super::mtp::MtpSeq;
+use super::prefix::{DraftPrefixBinding, MimoPrefix};
+use super::Opened;
+use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, SealSite, FROM_STAGING};
+use crate::shared::prefix::{HostCopyEngine, PrefixArgs, Toggle};
+use crate::shared::qwen::scheduler::{self, Backend};
+use crate::shared::token_io::{DeviceLogits, TokenSelector};
+use anyhow::{ensure, Context, Result};
+use cuteafd_api::openai::NativeRequest;
+use cuteafd_engine::media::{EmbeddingCache, EncodeJob, RequestMedia};
+use cuteafd_engine::prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool};
+use cuteafd_ffi::NativeLibrary;
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Instant;
+
+impl scheduler::Placement for MimoPlacement {
+    fn len(&self) -> usize { self.len }
+    fn set_len(&mut self, len: usize) { self.len = len; }
+    fn units(&self) -> &[u32] { &self.pages }
+    fn slot(&self) -> i32 { self.ring }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] {
+        self.media.as_ref().map_or(&[], RequestMedia::spans)
+    }
+}
+
+/// Per-sequence drafter continuation shared across DFlash2 and native MTP.
+#[derive(Debug, Default)]
+pub(super) struct MimoDraftState {
+    /// Next anchor token (the last emitted token, sitting at `placement.len`).
+    anchor: Option<u32>,
+    /// First position whose DFlash context ring holds valid rows for this request.
+    valid_from: usize,
+    /// Per-token policy scores from the latest DFlash draft round.
+    confidence: Vec<f32>,
+    /// Native MTP token history `0..=placement.len` (prompt + generated + anchor).
+    mtp_tokens: Vec<u32>,
+    /// Whether `media.ready` allows native MTP drafting at the current frontier.
+    mtp_ready: bool,
+    /// True when serving with native MTP stages instead of DFlash2.
+    mtp_mode: bool,
+    /// Verify cycles completed for this request (diagnostic `--mimo-prefix-draft` log).
+    cycles: usize,
+    /// Actual neural drafter calls issued for this request.
+    draft_calls: usize,
+}
+
+impl MimoDraftState {
+    fn restore_dflash(&mut self, valid_from: usize) {
+        self.valid_from = valid_from;
+        self.mtp_mode = false;
+        self.mtp_ready = false;
+        self.mtp_tokens.clear();
+        self.confidence.clear();
+    }
+
+    fn restore_mtp(&mut self, restored_tokens: &[u32]) {
+        self.mtp_mode = true;
+        self.mtp_tokens.clear();
+        self.mtp_tokens.extend_from_slice(restored_tokens);
+        self.confidence.clear();
+    }
+
+    fn append_mtp_prefill(&mut self, start: usize, chunk: &[u32]) -> Result<()> {
+        ensure!(
+            self.mtp_tokens.len() == start,
+            "MiMo MTP prefill start {start} differs from tracked history {}",
+            self.mtp_tokens.len()
+        );
+        self.mtp_tokens.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn commit_mtp_verified(&mut self, start: usize, rows: &[u32], committed: usize, next_token: u32) -> Result<()> {
+        ensure!(
+            (1..=rows.len()).contains(&committed),
+            "MiMo MTP accepted {committed} rows outside 1..={}",
+            rows.len()
+        );
+        ensure!(
+            self.mtp_tokens.len() == start + 1 && self.mtp_tokens.last().copied() == rows.first().copied(),
+            "MiMo MTP history disagrees with verified anchor at {start}"
+        );
+        self.mtp_tokens.extend_from_slice(&rows[1..committed]);
+        self.mtp_tokens.push(next_token);
+        self.anchor = Some(next_token);
+        Ok(())
+    }
+}
+
+impl scheduler::DraftState for MimoDraftState {
+    fn pending_rows(&self) -> usize {
+        if self.anchor.is_none() {
+            return 0;
+        }
+        if self.mtp_mode && !self.mtp_ready {
+            return 0;
+        }
+        1
+    }
+
+    fn close(&mut self, token: u32) {
+        self.anchor = Some(token);
+        if self.mtp_mode {
+            self.mtp_tokens.push(token);
+        }
+    }
+
+    fn restored(&mut self, frontier: usize) {
+        self.valid_from = frontier;
+    }
+}
+
+pub(super) fn draft_score_source(dflash2: bool) -> cuteafd_core::HeadScore {
+    if dflash2 { cuteafd_core::HeadScore::CandidateProbability } else { cuteafd_core::HeadScore::None }
+}
+
+fn mtp_media_ready(engine: &MimoEngine<'_>, placement: &MimoPlacement, history_len: usize) -> bool {
+    let Some(mtp) = &engine.mtp else { return false };
+    let start = placement.len.saturating_sub(engine.cfg.window + mtp.stages.len());
+    placement.media.as_ref().is_none_or(|media| media.ready(start, history_len))
+}
+
+fn update_mtp_ready(engine: &MimoEngine<'_>, placement: &MimoPlacement, draft: &mut MimoDraftState) {
+    let history_len = draft.mtp_tokens.len().max(placement.len + 1);
+    let ready = mtp_media_ready(engine, placement, history_len);
+    if !ready {
+        // Restored media lives in target KV state, not host embeddings.
+        engine.mtp_reset(placement.ring as usize, placement.len);
+    }
+    draft.mtp_ready = ready;
+}
+
+/// The prefix cache over `engine` (always present: with zero entries it is the page allocator).
+pub(super) fn prefix_cache<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, concurrency: usize)
+    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
+    let rows = 64;
+    let args = args.with_scoring(rows, rows, engine.cfg.vocab_size)?;
+    prefix_cache_with(engine, &args, concurrency, None, |layout| args.host_config(layout, engine.max_context, concurrency))
+}
+
+fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, concurrency: usize,
+    host_active: Option<bool>,
+    host_config: impl FnOnce(cuteafd_engine::prefix::FamilyLayout)
+        -> Result<Option<cuteafd_hostcache::config::Config>>)
+    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
+    let entries = args.prefix_cache_entries;
+    let host_total = if host_active.is_none() {
+        crate::shared::prefix::budget::host_memory().map_or(u64::MAX, |m| m.total)
+    } else { 0 };
+    let family = MimoPrefix::new_with_draft(engine, |mark| {
+        let active = host_active.unwrap_or_else(|| args.host_tier_active(
+            cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 64,
+                page_bytes: 1,
+                mark_bytes: mark as u64,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            },
+            host_total,
+        ));
+        args.mark_rule_with_host(concurrency, active).slots(mark)
+    },
+        args.prefix_partial == Toggle::On, args.mimo_prefix_draft)?;
+    let layout = family.layout();
+    // Serving consumes the quota resolved before loading; diagnostics may
+    // resolve it here. Register all pools/mark arenas on their actual GPUs.
+    let rows = 64;
+    let scoring = args.with_scoring(rows, rows, engine.cfg.vocab_size)?;
+    let host = host_config(layout)?.map(|config| {
+        // Preflight resolved the quota before loading. Re-admit with all pinned
+        // engine and transport owners now resident, without charging them twice.
+        crate::shared::prefix::budget::admit(config.bytes, scoring.scoring_host_bytes,
+            args.host_cache_headroom_bytes)?;
+        HostCopyEngine::registered_owned(engine.library, family.host_owners()).map(|copy| (config, copy))
+    }).transpose()?;
+    let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+    let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
+        min_tokens: args.prefix_cache_min_tokens };
+    let cache = PrefixCache::new(layout, config, host)?;
+    tracing::info!(entries, mark_slots = family.slots(), mark_bytes = family.mark_bytes(), page_bytes = layout.page_bytes,
+        pages = layout.pages, host_bytes, rule = ?layout.rule, points = ?args.points(),
+        reach = family.capture_reach(), "MiMo prefix cache");
+    cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, engine.max_pool_tokens_no_onboard, layout.pages as u64,
+        &cuteafd_engine::prefix::PrefixFamily::record_format(&family).to_string(), host_bytes);
+    Ok((family, cache))
+}
+
+/// Validate a scheduler BMS commit before entering device submission: only
+/// `SealSite::Commit`, staging-backed (`FROM_STAGING`), and at most one page
+/// per distinct admitted ring slot.
+fn validate_bms_commit(site: SealSite, seals: &[BmsSeal], rings: usize) -> Result<()> {
+    ensure!(site == SealSite::Commit, "MiMo prefill seals its own BMS pages");
+    let mut slots = std::collections::BTreeSet::new();
+    ensure!(
+        seals.iter().all(|seal| {
+            seal.start == FROM_STAGING
+                && usize::try_from(seal.slot).is_ok_and(|slot| slot < rings)
+                && slots.insert(seal.slot)
+        }),
+        "MiMo BMS commit exceeds admitted staging slots"
+    );
+    Ok(())
+}
+
+pub(super) struct MimoBackend<'e, 'a> {
+    engine: &'e MimoEngine<'a>,
+    opened: &'e Opened,
+    host_config: RefCell<Option<Option<cuteafd_hostcache::config::Config>>>,
+    prefix_draft: bool,
+    draft_binding: RefCell<Option<Rc<DraftPrefixBinding>>>,
+}
+
+impl<'e, 'a> MimoBackend<'e, 'a> {
+    pub(super) fn new(
+        engine: &'e MimoEngine<'a>,
+        opened: &'e Opened,
+        host_config: Option<cuteafd_hostcache::config::Config>,
+        prefix_draft: bool,
+    ) -> Self {
+        Self {
+            engine,
+            opened,
+            host_config: RefCell::new(Some(host_config)),
+            prefix_draft,
+            draft_binding: RefCell::new(None),
+        }
+    }
+}
+
+impl BmsPageSealer for MimoBackend<'_, '_> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        validate_bms_commit(site, seals, self.engine.rings)?;
+        let bms = self.engine.bms.as_ref().context("MiMo BMS commit without BMS storage")?;
+        let plan = bms.plan_commit(seals)?;
+        self.engine.submit(|| {
+            let prepared = bms.issue(plan)?;
+            prepared.seal_commit()?;
+            prepared.finish()
+        })
+    }
+}
+
+impl<'e, 'a> Backend<'a> for MimoBackend<'e, 'a> {
+    type Placement = MimoPlacement;
+    type Draft = MimoDraftState;
+    type History = ();
+    type Coordinates = ();
+    type Encoder = crate::shared::qwen::Encoder;
+    type Meta = ();
+    type Prefix = MimoPrefix<'e, 'a>;
+
+    fn geometry(&self) -> scheduler::Geometry {
+        scheduler::Geometry {
+            family: "mimo_v2",
+            vocab_size: self.engine.cfg.vocab_size,
+            max_context: self.engine.max_context,
+            slots: self.engine.rings,
+            prefill_rows: self.engine.prefill_capacity(),
+            decode_rows: self.engine.decode_budget(),
+        }
+    }
+
+    fn user_header(&self) -> Option<(&str, &str)> {
+        Some(crate::shared::prefix::CHATML_USER)
+    }
+
+    fn shared_start_by_default(&self) -> bool { true }
+
+    fn library(&self) -> &'a NativeLibrary { self.engine.library }
+
+    fn profile(&self) -> &RefCell<[f64; 2]> { &self.engine.profile }
+
+    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize)
+        -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        let host_config = self.host_config.borrow_mut().take()
+            .context("MiMo prefix_cache initialized more than once")?;
+        let host_active = Some(host_config.is_some());
+        let (family, cache) = prefix_cache_with(self.engine, args, lanes, host_active, |_| Ok(host_config))?;
+        *self.draft_binding.borrow_mut() = family.draft_binding();
+        Ok((family, cache))
+    }
+
+    fn prepare(&self, job: NativeRequest, tokens: Vec<u32>)
+        -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
+        super::media::prepare(
+            job,
+            tokens,
+            &self.opened.checkpoint.config,
+            self.engine.cfg.vocab_size,
+            self.engine.cfg.hidden,
+            self.engine.max_context,
+        )
+    }
+
+    fn probe_features(
+        &self,
+        prompt: &scheduler::Prompt,
+        media: &mut RequestMedia,
+        cache: &mut EmbeddingCache,
+        snapshot: &Path,
+    ) -> Result<()> {
+        super::media::probe_features(prompt, media, cache, snapshot)
+    }
+
+    fn coordinates(&self, _tokens: &[u32], _job: &NativeRequest, _media: &RequestMedia) -> Result<()> {
+        Ok(())
+    }
+
+    fn placement(&self, pages: Vec<u32>, ring: i32) -> MimoPlacement {
+        // Bind the ring's DFlash slot before `cache.admit_*` invokes `MimoPrefix::restore`,
+        // so `--mimo-prefix-draft` copies warm draft rings into `ring` during exact restore.
+        if let Some(binding) = self.draft_binding.borrow().as_ref() {
+            binding.bind_drafter(ring, Some(ring as usize));
+        }
+        MimoPlacement { pages, ring, len: 0, media: None }
+    }
+
+    fn bind_request(
+        &self,
+        placement: &mut MimoPlacement,
+        _coordinates: (),
+        media: RequestMedia,
+        tokens: &[u32],
+        resume: usize,
+    ) -> Result<()> {
+        ensure!(
+            resume <= tokens.len() && placement.len == resume,
+            "MiMo request resumes at {resume}, placement is at {}",
+            placement.len
+        );
+        placement.media = Some(media);
+        // Clear the draft-ring capture binding until `restore_draft` confirms neural
+        // speculation is active for this request (`no_speculation` probes skip it).
+        if let Some(binding) = self.draft_binding.borrow().as_ref() {
+            binding.set_slot(placement.ring, None);
+        }
+        self.engine.mtp_reset(placement.ring as usize, resume);
+        Ok(())
+    }
+
+    fn history(&self, _placement: &MimoPlacement) {}
+
+    fn restore_draft(
+        &self,
+        placement: &MimoPlacement,
+        frontier: usize,
+        tokens: &[u32],
+        draft: &mut MimoDraftState,
+    ) -> Result<()> {
+        if self.engine.drafter.is_some() {
+            let valid_from = if let Some(binding) = self.draft_binding.borrow().as_ref() {
+                binding.set_slot(placement.ring, Some(placement.ring as usize));
+                binding.draft_from(placement.ring)
+            } else {
+                frontier
+            };
+            draft.restore_dflash(valid_from);
+        } else if self.engine.mtp.is_some() {
+            self.engine.mtp_reset(placement.ring as usize, frontier);
+            draft.restore_mtp(&tokens[..frontier]);
+            update_mtp_ready(self.engine, placement, draft);
+        }
+        Ok(())
+    }
+
+    fn require_live(&self) -> Result<()> { self.engine.require_live() }
+
+    fn prefill_device(
+        &self,
+        placement: &mut MimoPlacement,
+        tokens: &[u32],
+        logit_rows: usize,
+        _pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        cuteafd_transport::route_log::step(|| vec![(placement.ring as u64 + 1, tokens.len() as u32)]);
+        let media = placement.media.clone();
+        self.engine.prefill_media_device(placement, tokens, logit_rows > 1, None, None, media.as_ref())
+    }
+
+    fn streamed_prefill_scoring(&self) -> bool { true }
+
+    fn prefill_scoring(
+        &self,
+        placement: &mut MimoPlacement,
+        tokens: &[u32],
+        logit_rows: usize,
+        position: usize,
+        probe: &crate::shared::probe::ProbeRef,
+        _pool: &RefPagePool,
+    ) -> Result<Option<crate::shared::probe::ScoreLogits>> {
+        let media = placement.media.clone();
+        if logit_rows > 1 {
+            let media = media.as_ref().context("MiMo scoring request media absent")?;
+            self.engine.prefill_streamed_scoring(
+                placement,
+                tokens,
+                media,
+                crate::shared::probe::ScoringRows { consumer: probe, position },
+            )
+        } else {
+            Ok(self.engine
+                .prefill_media_device(placement, tokens, false, None, None, media.as_ref())?
+                .map(crate::shared::probe::ScoreLogits::Device))
+        }
+    }
+
+    fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
+        Some(self.engine.packed_limits())
+    }
+
+    fn prefill_packed(
+        &self,
+        sequences: &mut [scheduler::PrefillSeq<'_, MimoPlacement, MimoDraftState>],
+        _pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        cuteafd_transport::route_log::step(|| {
+            sequences.iter().map(|s| (s.placement.ring as u64 + 1, s.tokens.len() as u32)).collect()
+        });
+        let mut pairs: Vec<(&mut MimoPlacement, &[u32])> = sequences
+            .iter_mut()
+            .map(|seq| (&mut *seq.placement, seq.tokens))
+            .collect();
+        let (segments, outcomes) = self.engine.prefill_packed(&mut pairs, on_logits)?;
+        drop(pairs);
+        // `prefill_packed` guards its own issue and logit callbacks; its CPU
+        // preflight can refuse without closing the engine. Guard subsequent
+        // drafter updates separately, after the packed prefill has succeeded.
+        if let Some(drafter) = &self.engine.drafter {
+            self.engine.submit(|| {
+                for (seq, seg) in sequences.iter().zip(&segments) {
+                    if seq.neural && seg.tap_rows > 0 {
+                        let slot = seq.placement.ring as usize;
+                        let rows: Vec<ContextRow> = (0..seg.tap_rows)
+                            .map(|r| ContextRow {
+                                tap_row: seg.tap_offset + r,
+                                slot,
+                                position: seg.start + seg.rows - seg.tap_rows + r,
+                            })
+                            .collect();
+                        drafter.update(&rows)?;
+                    }
+                }
+                Ok(())
+            })?;
+        } else if self.engine.mtp.is_some() {
+            for seq in sequences.iter_mut() {
+                if seq.neural && seq.draft.mtp_mode {
+                    seq.draft.append_mtp_prefill(seq.start, seq.tokens)?;
+                    self.engine.mtp_reset(seq.placement.ring as usize, seq.placement.len);
+                    update_mtp_ready(self.engine, seq.placement, seq.draft);
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+
+    fn verify_device(
+        &self,
+        sequences: &mut [(&mut MimoPlacement, &[u32])],
+        _speculative: bool,
+        _pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        cuteafd_transport::route_log::step(|| {
+            sequences.iter().map(|(p, t)| (p.ring as u64 + 1, t.len() as u32)).collect()
+        });
+        let tokens: Vec<u32> = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+        let mut rows: Vec<(&mut MimoPlacement, usize)> = sequences
+            .iter_mut()
+            .map(|(p, t)| (&mut **p, t.len()))
+            .collect();
+        self.engine.verify_device(&mut rows, &tokens, None)
+    }
+
+    fn score_device(
+        &self,
+        sequences: &mut [(&mut MimoPlacement, &[u32])],
+        _pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        ensure!(sequences.len() == 1, "MiMo decode scoring expects a single sequence");
+        let (placement, tokens) = &mut sequences[0];
+        let media = placement.media.clone();
+        self.engine.verify_media_device(&mut [(&mut **placement, tokens.len())], tokens, None, media.as_ref())
+    }
+
+    fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize {
+        self.engine.graph_rows(rows)
+    }
+
+    fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize)
+        -> crate::shared::speculation_trace::Deferred {
+        let contexts = contexts.to_vec();
+        crate::shared::speculation_trace::Deferred::new(move || {
+            serde_json::json!({"kind": "mimo_gqa_swa128_full", "rows": rows, "contexts": contexts})
+        })
+    }
+
+    fn prefill_draft(
+        &self,
+        placement: &MimoPlacement,
+        start: usize,
+        chunk: &[u32],
+        _next: Option<u32>,
+        draft: &mut MimoDraftState,
+    ) -> Result<()> {
+        if let Some(drafter) = &self.engine.drafter {
+            let count = chunk.len();
+            let n = count.min(TAP_ROWS);
+            let slot = placement.ring as usize;
+            let rows: Vec<ContextRow> = (0..n)
+                .map(|r| ContextRow { tap_row: r, slot, position: start + count - n + r })
+                .collect();
+            self.engine.submit(|| drafter.update(&rows))?;
+        } else if self.engine.mtp.is_some() && draft.mtp_mode {
+            draft.append_mtp_prefill(start, chunk)?;
+            self.engine.mtp_reset(placement.ring as usize, placement.len);
+            update_mtp_ready(self.engine, placement, draft);
+        }
+        Ok(())
+    }
+
+    fn draft(
+        &self,
+        sequences: &mut [scheduler::DraftSeq<'_, MimoPlacement, MimoDraftState>],
+        timing: &mut scheduler::DraftTiming,
+        _selector: &mut TokenSelector<'_>,
+    ) -> Result<Vec<Vec<u32>>> {
+        for seq in sequences.iter_mut() {
+            seq.seq.confidence.clear();
+        }
+        let mut out = vec![Vec::new(); sequences.len()];
+        if let Some(drafter) = &self.engine.drafter {
+            let selected: Vec<(usize, DraftSeq, usize)> = sequences
+                .iter()
+                .enumerate()
+                .filter(|(_, seq)| seq.depth > 0)
+                .map(|(index, seq)| {
+                    Ok((
+                        index,
+                        DraftSeq {
+                            slot: seq.placement.ring as usize,
+                            anchor: seq.seq.anchor.context("MiMo DFlash anchor absent")?,
+                            position: seq.placement.len,
+                            valid_from: seq.seq.valid_from,
+                        },
+                        seq.depth,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            if selected.is_empty() {
+                return Ok(out);
+            }
+            for &(index, _, _) in &selected {
+                sequences[index].seq.draft_calls += 1;
+            }
+            let started = Instant::now();
+            for batch in selected.chunks(drafter.max_batch_sequences().max(1)) {
+                let batch_seqs: Vec<DraftSeq> = batch.iter().map(|(_, s, _)| *s).collect();
+                match self.engine.submit(|| {
+                    drafter.draft(&batch_seqs, &self.engine.embedding, self.engine.head())
+                }) {
+                    Ok(drafts) => {
+                        ensure!(
+                            drafts.len() == batch.len(),
+                            "MiMo DFlash returned {} proposals for {} sequences",
+                            drafts.len(),
+                            batch.len()
+                        );
+                        for (&(index, _, depth), mut draft) in batch.iter().zip(drafts) {
+                            let take = depth.min(draft.tokens.len());
+                            draft.tokens.truncate(take);
+                            if !draft.confidence.is_empty() {
+                                draft.confidence.truncate(take);
+                            }
+                            sequences[index].seq.confidence = draft.confidence;
+                            out[index] = draft.tokens;
+                        }
+                        timing.steps += 1;
+                    }
+                    Err(error) => {
+                        timing.seconds += started.elapsed().as_secs_f64();
+                        tracing::warn!("DFlash draft failed: {error:#}");
+                        if self.engine.is_terminal() {
+                            return Err(error);
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+            timing.seconds += started.elapsed().as_secs_f64();
+        } else if let Some(mtp) = &self.engine.mtp {
+            let mut indices = Vec::new();
+            for (index, seq) in sequences.iter_mut().enumerate() {
+                if seq.depth == 0 || !seq.seq.mtp_mode {
+                    continue;
+                }
+                if !mtp_media_ready(self.engine, seq.placement, seq.seq.mtp_tokens.len()) {
+                    self.engine.mtp_reset(seq.placement.ring as usize, seq.placement.len);
+                    seq.seq.mtp_ready = false;
+                    continue;
+                }
+                seq.seq.draft_calls += 1;
+                indices.push(index);
+            }
+            if indices.is_empty() {
+                return Ok(out);
+            }
+            let seqs: Vec<MtpSeq<'_>> = indices
+                .iter()
+                .map(|&i| {
+                    let s = &sequences[i];
+                    MtpSeq {
+                        ring: s.placement.ring as usize,
+                        len: s.placement.len,
+                        tokens: &s.seq.mtp_tokens,
+                        media: s.placement.media.as_ref(),
+                    }
+                })
+                .collect();
+            let stages = mtp.stages.len();
+            let started = Instant::now();
+            let drafts = self.engine.mtp_draft(&seqs, stages);
+            timing.seconds += started.elapsed().as_secs_f64();
+            match drafts {
+                Ok(drafts) => {
+                    timing.steps += 1;
+                    ensure!(
+                        drafts.len() == indices.len(),
+                        "MiMo MTP returned {} proposals for {} sequences",
+                        drafts.len(),
+                        indices.len()
+                    );
+                    for (i, mut tokens) in indices.into_iter().zip(drafts) {
+                        let take = sequences[i].depth.min(tokens.len());
+                        tokens.truncate(take);
+                        out[i] = tokens;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("MTP draft failed: {error:#}");
+                    if self.engine.is_terminal() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        draft_score_source(self.engine.drafter.is_some())
+    }
+
+    fn configure_draft_scores(&self, traced: bool, scored: bool) {
+        if let Some(drafter) = &self.engine.drafter {
+            drafter.set_selector_readback(traced, scored);
+        }
+    }
+
+    fn draft_head<'d>(&self, draft: &'d MimoDraftState) -> Option<&'d [f32]> {
+        (self.engine.drafter.is_some() && !draft.confidence.is_empty())
+            .then_some(draft.confidence.as_slice())
+    }
+
+    fn accept(
+        &self,
+        verified: &mut [scheduler::Verified<'_, MimoPlacement, MimoDraftState, ()>],
+        _speculative: bool,
+    ) -> Result<()> {
+        for seq in verified.iter() {
+            let keep = seq.kept.map_or(0, |(rows, _)| rows);
+            ensure!(
+                keep <= seq.rows.len(),
+                "MiMo accepted {keep} rows of {}",
+                seq.rows.len()
+            );
+        }
+        for seq in verified.iter_mut() {
+            seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows);
+        }
+        if let Some(drafter) = &self.engine.drafter {
+            let mut context = Vec::new();
+            for seq in verified.iter_mut() {
+                if let Some((committed, next_token)) = seq.neural_kept() {
+                    let slot = seq.placement.ring as usize;
+                    if !seq.finished || self.prefix_draft {
+                        context.extend((0..committed).map(|r| ContextRow {
+                            tap_row: seq.first_row + r,
+                            slot,
+                            position: seq.start + r,
+                        }));
+                    }
+                    if self.prefix_draft && seq.seq.cycles == 0 {
+                        let proposed = seq.rows.len().saturating_sub(1);
+                        let accepted = committed.saturating_sub(1);
+                        tracing::info!(
+                            position = seq.start,
+                            valid_from = seq.seq.valid_from,
+                            drafted = proposed,
+                            accepted,
+                            copy = false,
+                            neural_calls = seq.seq.draft_calls,
+                            "first draft verification"
+                        );
+                    }
+                    seq.seq.cycles += 1;
+                    seq.seq.anchor = Some(next_token);
+                }
+            }
+            if !context.is_empty() {
+                self.engine.submit(|| drafter.update(&context))?;
+            }
+        } else if self.engine.mtp.is_some() {
+            for seq in verified.iter_mut() {
+                if seq.seq.mtp_mode {
+                    if let Some((committed, next_token)) = seq.neural_kept() {
+                        seq.seq.commit_mtp_verified(seq.start, seq.rows, committed, next_token)?;
+                        update_mtp_ready(self.engine, seq.placement, seq.seq);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel(&self, placement: &MimoPlacement) -> Result<()> {
+        if let Some(binding) = self.draft_binding.borrow().as_ref() {
+            binding.set_slot(placement.ring, None);
+        }
+        Ok(())
+    }
+
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
+        self.engine.bms_pages().then_some(self)
+    }
+
+    fn shutdown_elastic_vmm(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+        family: &MimoPrefix<'e, 'a>,
+    ) -> Result<()> {
+        super::serving_owners::retire_serving_queues(self.engine, cache, family)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::qwen::scheduler::DraftState as _;
+
+    #[test]
+    fn mimo_dflash2_and_mtp_declare_distinct_score_sources() {
+        assert_eq!(draft_score_source(true), cuteafd_core::HeadScore::CandidateProbability);
+        assert_eq!(draft_score_source(false), cuteafd_core::HeadScore::None);
+    }
+
+    #[test]
+    fn dflash_draft_state_tracks_cold_warm_and_anchor_readiness() {
+        let mut state = MimoDraftState::default();
+        assert_eq!(state.pending_rows(), 0);
+        state.restore_dflash(128);
+        assert_eq!(state.valid_from, 128);
+        assert_eq!(state.pending_rows(), 0);
+        state.close(42);
+        assert_eq!(state.anchor, Some(42));
+        assert_eq!(state.pending_rows(), 1);
+        // Warm prefix floor < resume preserves the restored context origin.
+        let mut warm = MimoDraftState::default();
+        warm.restore_dflash(64);
+        warm.close(99);
+        assert_eq!((warm.valid_from, warm.anchor, warm.pending_rows()), (64, Some(99), 1));
+    }
+
+    #[test]
+    fn mtp_draft_state_tracks_history_accept_rewinds_and_restored_media_readiness() -> Result<()> {
+        let mut state = MimoDraftState::default();
+        state.restore_mtp(&[10, 11, 12]);
+        state.mtp_ready = false;
+        state.append_mtp_prefill(3, &[13, 14])?;
+        assert_eq!(state.mtp_tokens, [10, 11, 12, 13, 14]);
+        state.close(15);
+        assert_eq!(state.mtp_tokens, [10, 11, 12, 13, 14, 15]);
+        // Unready restored media gates drafting (`pending_rows == 0`) until cleared.
+        assert_eq!(state.pending_rows(), 0);
+        state.mtp_ready = true;
+        assert_eq!(state.pending_rows(), 1);
+
+        // Verify round: anchor 15 + 3 drafts [16, 17, 18]; 2 drafts accepted, next token 99.
+        state.commit_mtp_verified(5, &[15, 16, 17, 18], 3, 99)?;
+        assert_eq!(state.mtp_tokens, [10, 11, 12, 13, 14, 15, 16, 17, 99]);
+        assert_eq!(state.anchor, Some(99));
+
+        // 0 drafts accepted: anchor 99 + [100, 101]; committed = 1, next token 200.
+        state.commit_mtp_verified(8, &[99, 100, 101], 1, 200)?;
+        assert_eq!(state.mtp_tokens, [10, 11, 12, 13, 14, 15, 16, 17, 99, 200]);
+        assert_eq!(state.anchor, Some(200));
+
+        // Mismatched anchor or start fails closed.
+        assert!(state.commit_mtp_verified(9, &[999, 1], 1, 201).is_err());
+        assert!(state.commit_mtp_verified(7, &[200, 1], 1, 201).is_err());
+        assert!(state.append_mtp_prefill(0, &[1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn draft_prefix_binding_isolates_no_speculation_and_preserves_warm_floors() {
+        let binding = DraftPrefixBinding::new(4);
+        // 1. Placement binds ring 2 -> slot 2, floor 0; exact restore sets warm floor 192.
+        binding.bind_drafter(2, Some(2));
+        assert_eq!(binding.slot(2), Some(2));
+        assert_eq!(binding.draft_from(2), 0);
+        binding.set_floor(2, 192);
+        // 2. bind_request clears slot while preserving restored warm floor.
+        binding.set_slot(2, None);
+        assert_eq!(binding.slot(2), None);
+        assert_eq!(binding.draft_from(2), 192);
+        // 3. Neural request restores slot 2 and reads warm floor 192.
+        binding.set_slot(2, Some(2));
+        assert_eq!(binding.slot(2), Some(2));
+        assert_eq!(binding.draft_from(2), 192);
+        // 4. Non-speculative probe never calls restore_draft -> slot stays None on capture.
+        binding.bind_drafter(1, Some(1));
+        binding.set_floor(1, 64);
+        binding.set_slot(1, None);
+        assert_eq!(binding.slot(1), None);
+    }
+
+    #[test]
+    fn bms_commit_validation_rejects_bad_sites_duplicate_or_oob_slots() -> Result<()> {
+        use crate::shared::bms_seal::commit_seals;
+        let mut seals = commit_seals(0, &[40, 41], 64, 63, 64)?;
+        seals.extend(commit_seals(3, &[42, 43], 64, 127, 128)?);
+        validate_bms_commit(SealSite::Commit, &seals, 4)?;
+        assert!(validate_bms_commit(SealSite::PrefillBefore { layer: 0 }, &seals, 4).is_err());
+        assert!(validate_bms_commit(SealSite::PrefillAfter { layer: 0 }, &seals, 4).is_err());
+        for bad in [
+            BmsSeal { slot: 0, ..seals[1] },
+            BmsSeal { slot: 4, ..seals[1] },
+            BmsSeal { slot: -1, ..seals[1] },
+            BmsSeal { start: 0, ..seals[1] },
+        ] {
+            assert!(validate_bms_commit(SealSite::Commit, &[seals[0], bad], 4).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mimo_v2_delegates_to_shared_qwen_scheduler_without_legacy_serve_loop() {
+        let serve = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(
+            serve.contains("crate::shared::qwen::scheduler::schedule("),
+            "serve.rs must delegate to shared::qwen::scheduler::schedule"
+        );
+        assert!(
+            serve.contains("crate::shared::gpu_turn::primary_process_gpu_turn("),
+            "serve.rs must wire primary_process_gpu_turn into shared scheduler"
+        );
+        assert!(
+            serve.contains("crate::shared::serve::forward_initialization("),
+            "serve.rs must preserve typed startup initialization forwarding"
+        );
+        for forbidden in ["fn serve_loop(", "async fn decode_round(", "fn prefill_group(", "fn prefill_one(", "fn publish("] {
+            assert!(!serve.contains(forbidden), "legacy serve_loop helper `{forbidden}` must be deleted");
+        }
+
+        let adapter = include_str!("scheduler.rs").split("\n#[cfg(test)]").next().unwrap();
+        for required in [
+            "Some(crate::shared::prefix::CHATML_USER)",
+            "fn shared_start_by_default(&self) -> bool { true }",
+            "fn streamed_prefill_scoring(&self) -> bool { true }",
+            "fn bms_sealer(&self) -> Option<&dyn BmsPageSealer>",
+            "super::serving_owners::retire_serving_queues(self.engine, cache, family)",
+            "decode_rows: self.engine.decode_budget()",
+        ] {
+            assert!(adapter.contains(required), "MimoBackend missing `{required}`");
+        }
+    }
+
+    #[test]
+    fn mimo_v2_constrained_spec_matches_decode_bitwise_c4_greedy_and_sampled() {
+        use crate::shared::draft::{
+            history::{self, Policy as DraftPolicy, Proposal},
+            length::DraftLength,
+        };
+        use crate::shared::token_io::{RowResult, Selected, TracedSelectBatch};
+        use cuteafd_api::openai::InferenceFinishReason;
+
+        const VOCAB: usize = 16;
+        let eos = 15u32;
+        let sampled = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(40), 0.05, 1289).unwrap();
+
+        let row_logits = |slot: usize, pos: usize| -> Vec<f32> {
+            let mut logits = vec![-10.0f32; VOCAB];
+            let top = (slot * 5 + pos * 3) % VOCAB;
+            logits[top] = 6.0;
+            logits[(top + 1) % VOCAB] = 5.3;
+            logits[(top + 2) % VOCAB] = 4.7;
+            for t in 0..VOCAB {
+                logits[t] = logits[t].max(2.0 + ((slot + pos + t) % 5) as f32 * 0.2);
+            }
+            logits
+        };
+
+        struct SimReq {
+            id: u64,
+            sampling: cuteafd_core::TargetSamplingParams,
+            max_tokens: usize,
+            ignore_eos: bool,
+            min_tokens: usize,
+            stop_ids: Vec<u32>,
+            constraint: Option<crate::shared::constraints::State<'static>>,
+            placement: MimoPlacement,
+            draft: MimoDraftState,
+            history: Vec<u32>,
+            next: u32,
+            generated: usize,
+            finish: Option<InferenceFinishReason>,
+        }
+
+        let run_c4 = |sampling: cuteafd_core::TargetSamplingParams, drafts_on: bool| -> Vec<(Vec<u32>, InferenceFinishReason, bool)> {
+            let specs = [
+                (12, false, 0, vec![eos], Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![eos], vec![5, 7, 9, 11]).with_reasoning_close_for_test(5))),
+                (10, true, 4, vec![eos], Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![eos], vec![4]))),
+                (10, false, 3, vec![eos], None),
+                (10, false, 0, vec![eos], None),
+            ];
+            let mut reqs: Vec<SimReq> = specs
+                .into_iter()
+                .enumerate()
+                .map(|(slot, (max_tokens, ignore_eos, min_tokens, stop_ids, constraint))| {
+                    let mut draft = MimoDraftState::default();
+                    draft.restore_mtp(&[2; 4]);
+                    draft.mtp_ready = true;
+                    draft.close(2);
+                    SimReq {
+                        id: slot as u64 + 1,
+                        sampling,
+                        max_tokens,
+                        ignore_eos,
+                        min_tokens,
+                        stop_ids,
+                        constraint,
+                        placement: MimoPlacement { pages: vec![0], ring: slot as i32, len: 4, media: None },
+                        draft,
+                        history: vec![2; 4],
+                        next: 2,
+                        generated: 0,
+                        finish: None,
+                    }
+                })
+                .collect();
+            let mut policy = drafts_on.then(|| DraftPolicy::new(Default::default(), 4, draft_score_source(false)));
+
+            for round in 0..32usize {
+                let live: Vec<usize> = (0..reqs.len()).filter(|&i| reqs[i].finish.is_none()).collect();
+                if live.is_empty() { break; }
+                let mut proposals: Vec<Vec<u32>> = live.iter().map(|&i| {
+                    if !drafts_on { return Vec::new(); }
+                    let pos = reqs[i].placement.len;
+                    match (i, round % 3) {
+                        (0, 0) => vec![14, 7, 9, 11],
+                        (0, _) => vec![5, 7, 9, 11][reqs[i].generated.min(4)..].to_vec(),
+                        (1, _) if reqs[i].constraint.is_some() => vec![4, eos, 3, 2],
+                        _ => (0..4).map(|k| ((i * 5 + (pos + k + 1) * 3) % VOCAB) as u32).collect(),
+                    }
+                }).collect();
+                let shaped = if let Some(policy) = policy.as_mut() {
+                    let plan_reqs: Vec<_> = live.iter().map(|&i| (reqs[i].id, reqs[i].max_tokens.saturating_sub(reqs[i].generated + 1))).collect();
+                    let _ = policy.plan(&plan_reqs, 10);
+                    let mut props: Vec<_> = live.iter().zip(proposals.iter_mut()).map(|(&i, tokens)| Proposal {
+                        id: reqs[i].id, tokens, head: None, history: &reqs[i].history,
+                        greedy: reqs[i].sampling.is_greedy(), constraint: reqs[i].constraint.as_ref(),
+                    }).collect();
+                    policy.shape_with_padding(&mut props, 10, None, |_| None)
+                } else {
+                    history::ShapedRound::truncate_without_policy(
+                        &mut proposals,
+                        live.iter().map(|&i| reqs[i].constraint.as_ref()),
+                    )
+                };
+                let mut neural_lengths = shaped.neural;
+                for ((&i, p), n) in live.iter().zip(proposals.iter_mut()).zip(neural_lengths.iter_mut()) {
+                    let cap = DraftLength::page_clamp(true, reqs[i].placement.len);
+                    p.truncate(cap);
+                    *n = (*n).min(cap);
+                    assert!(*n <= p.len());
+                }
+                let sequences: Vec<Vec<u32>> = live.iter().zip(&proposals)
+                    .map(|(&i, p)| std::iter::once(reqs[i].next).chain(p.iter().copied()).collect())
+                    .collect();
+                if drafts_on && round == 0 {
+                    assert!(shaped.pre_truncation[0].len() > sequences[0].len() - 1);
+                    assert_eq!(shaped.truncations[0].truncated_at, Some(0));
+                }
+
+                let mut batch = TracedSelectBatch::new(true);
+                for (&i, rows) in live.iter().zip(&sequences) {
+                    let r = &reqs[i];
+                    let stop_policy = cuteafd_core::StopPolicy {
+                        ignore_eos: r.ignore_eos,
+                        min_tokens: r.min_tokens,
+                    };
+                    assert!(batch.push_sequence_isolated_with_stop(
+                        r.sampling, r.constraint.as_ref(), rows, r.placement.len as u64 + 1,
+                        VOCAB, &r.stop_ids, r.generated, stop_policy,
+                    ).is_none());
+                }
+
+                let mut row_idx = 0usize;
+                let mut outcomes = Vec::new();
+                for (&i, rows) in live.iter().zip(&sequences) {
+                    let start = reqs[i].placement.len;
+                    let mut done = false;
+                    let mut last = None;
+                    for j in 0..rows.len() {
+                        reqs[i].placement.len = start + j + 1;
+                        let sel = &batch.batch.rows[row_idx + j];
+                        let logits = row_logits(i, start + j + 1);
+                        let res: RowResult = sel.sampling.select_token(&logits, sel.mask.as_deref(), sel.position)
+                            .map(|t| Selected { token: t as u32, logprob: None });
+                        let tok = res.unwrap().token;
+                        if let Some(c) = reqs[i].constraint.as_mut() { c.accept(tok).unwrap(); }
+                        reqs[i].history.push(tok);
+                        let gen_before = reqs[i].generated;
+                        reqs[i].generated += 1;
+                        let stop_policy = cuteafd_core::StopPolicy {
+                            ignore_eos: reqs[i].ignore_eos,
+                            min_tokens: reqs[i].min_tokens,
+                        };
+                        let is_stop = reqs[i].stop_ids.contains(&tok);
+                        let suppressed = stop_policy.eos_stop_suppressed(gen_before);
+                        let grammar_done = reqs[i].constraint.as_ref().is_some_and(|c| c.terminated());
+                        if grammar_done && suppressed { reqs[i].constraint = None; }
+                        let stop = !suppressed && (is_stop || grammar_done);
+                        last = Some(tok);
+                        if stop {
+                            reqs[i].finish = Some(InferenceFinishReason::Stop);
+                            done = true;
+                        } else if reqs[i].generated >= reqs[i].max_tokens {
+                            reqs[i].finish = Some(InferenceFinishReason::Length);
+                            done = true;
+                        } else {
+                            reqs[i].next = tok;
+                        }
+                        if done || rows.get(j + 1) != Some(&tok) { break; }
+                    }
+                    let committed = reqs[i].placement.len - start;
+                    if let Some(tok) = last {
+                        reqs[i].draft.commit_mtp_verified(start, rows, committed, tok).unwrap();
+                    }
+                    let censored = history::finish_censored(done, committed, rows, last);
+                    outcomes.push(history::outcome(reqs[i].id, rows.len(), committed, censored));
+                    row_idx += rows.len();
+                }
+                if let Some(policy) = policy.as_mut() {
+                    policy.observe_timed(&outcomes, None);
+                    for &i in &live {
+                        if reqs[i].finish.is_some() { policy.release(reqs[i].id); }
+                    }
+                }
+            }
+
+            reqs.into_iter().map(|r| (r.history[4..].to_vec(), r.finish.unwrap(), r.constraint.is_some())).collect()
+        };
+
+        for (label, sampling) in [("greedy", cuteafd_core::TargetSamplingParams::greedy()), ("sampled", sampled)] {
+            let off = run_c4(sampling, false);
+            let on = run_c4(sampling, true);
+            assert_eq!(on, off, "mimo_v2 C4 mixed constrained batch {label}: drafts ON != drafts OFF");
+            assert_eq!(on[0].0, vec![5, 7, 9, 11, eos]);
+            assert_eq!(on[0].1, InferenceFinishReason::Stop);
+            assert_eq!(&on[1].0[..2], &[4, eos]);
+            assert_eq!(on[1].0.len(), 10);
+            assert_eq!(on[1].1, InferenceFinishReason::Length);
+            assert!(!on[1].2);
+        }
+    }
+}

@@ -10,9 +10,9 @@ pub mod mtp;
 mod packed_check;
 mod media;
 pub mod prefix;
+mod scheduler;
 pub mod serve;
 mod serving_owners;
-mod serve_failures;
 pub mod weights;
 mod head;
 mod split;
@@ -513,19 +513,17 @@ mod draft_storage_tests {
         let mut narrow = args(&["--decode-rows", "8"]);
         assert!(cuteafd_bench::context::capture_resolved(||
             serve::resolve_serving_capacity(&mut narrow, 16, false)).0.is_err());
-        // Startup records the budget on the engine; the serve loop schedules within it.
+        // Startup records the budget on the engine; the shared scheduler adapter
+        // exposes `engine.decode_budget()` as `Geometry::decode_rows` while only
+        // the startup graph ladder (and its log line) spans the boot capacity.
         assert!(include_str!("mod.rs").contains(concat!("engine.set_decode_budget(", "args.decode_budget()?)?;")));
-        let serve = include_str!("serve.rs");
-        for site in ["let room = engine.decode_budget().saturating_sub(active.len());",
-            "policy.plan(&requests, engine.decode_budget())", "policy.shape(&mut shaped, engine.decode_budget())",
-            "prefills.round_steps(limits.rows, engine.decode_budget(),",
-            "engine.prefill_capacity(), engine.decode_budget())",
-            "TokenSelector::new(engine.library, select, engine.cfg.vocab_size, engine.decode_rows())",
-            "engine.capture_decode_graphs(engine.decode_rows())"] {
-            assert!(serve.contains(site), "{site}");
-        }
-        // Only the sampler's buffers and the startup graph ladder (and its log line) use the capacity.
-        assert_eq!(serve.matches("engine.decode_rows()").count(), 3);
+        let adapter = include_str!("scheduler.rs");
+        assert!(adapter.contains("decode_rows: self.engine.decode_budget()"));
+        assert!(!adapter.contains("decode_rows()"));
+        let serve = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(serve.contains("crate::shared::qwen::scheduler::schedule("));
+        assert!(serve.contains("engine.capture_decode_graphs(engine.decode_rows())"));
+        assert_eq!(serve.matches("engine.decode_rows()").count(), 2);
     }
 
     #[test]
