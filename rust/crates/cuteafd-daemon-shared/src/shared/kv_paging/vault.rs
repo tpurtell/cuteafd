@@ -277,15 +277,15 @@ pub trait VaultHandle<E: CopyEngine, M = ()> {
 }
 
 #[derive(Debug)]
-struct SlotPool {
-    capacity: u32,
+pub(super) struct SlotPool {
+    pub(super) capacity: u32,
     free: VecDeque<u32>,
     generations: Vec<u64>,
     in_use: Vec<bool>,
 }
 
 impl SlotPool {
-    fn new(capacity: u32) -> Result<Self, KvPagingError> {
+    pub(super) fn new(capacity: u32) -> Result<Self, KvPagingError> {
         let cap = usize::try_from(capacity).map_err(|_| KvPagingError::Overflow("slot_pool_cap"))?;
         let mut free = VecDeque::new();
         free.try_reserve_exact(cap)
@@ -311,7 +311,7 @@ impl SlotPool {
         })
     }
 
-    fn reserve(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
+    pub(super) fn reserve(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
         let slot = self
             .free
             .pop_front()
@@ -325,7 +325,7 @@ impl SlotPool {
         Ok((slot, next_gen))
     }
 
-    fn validate_reserved(
+    pub(super) fn validate_reserved(
         &self,
         vault_id: u32,
         slot: u32,
@@ -352,7 +352,7 @@ impl SlotPool {
         Ok(())
     }
 
-    fn release(&mut self, vault_id: u32, slot: u32, generation: u64) -> Result<(), KvPagingError> {
+    pub(super) fn release(&mut self, vault_id: u32, slot: u32, generation: u64) -> Result<(), KvPagingError> {
         self.validate_reserved(vault_id, slot, generation)?;
         let idx = slot as usize;
         self.in_use[idx] = false;
@@ -360,14 +360,14 @@ impl SlotPool {
         Ok(())
     }
 
-    fn free_len(&self) -> u32 {
+    pub(super) fn free_len(&self) -> u32 {
         self.free.len() as u32
     }
 }
 
 /// Validates a seal request against slot bounds, live reservation, exact generation, bank group
 /// completeness, and per-bank native page byte size BEFORE enqueueing on either Spark or Host.
-fn validate_seal_request(
+pub(super) fn validate_seal_request(
     vault_id: u32,
     layout: KvVaultLayout,
     slots: &SlotPool,
@@ -405,7 +405,7 @@ fn validate_seal_request(
 /// one-to-one coverage of every bank `0..group_banks` (rejecting missing, out-of-range, and
 /// duplicate banks), per-bank page size, and pairwise-disjoint destination ranges BEFORE
 /// enqueueing on either Spark or Host.
-fn validate_fetch_request(
+pub(super) fn validate_fetch_request(
     vault_id: u32,
     layout: KvVaultLayout,
     slots: &SlotPool,

@@ -9,7 +9,7 @@ use cuteafd_loader_io::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs::File, sync::Arc, time::Instant};
+use std::{fs::File, sync::Arc};
 
 pub(crate) fn strip_adapter_video(body: &mut Value) {
     for msg in body["messages"].as_array_mut().into_iter().flatten() {
@@ -126,18 +126,11 @@ fn sample(total: usize, fps: f64) -> Vec<usize> {
 }
 
 impl MediaPreparer {
-    pub(super) fn prepare_video(
+    pub(super) fn glimmer_clip(
         &self,
-        url: &str,
-        deadline: Instant,
+        reader: super::video::VideoReader,
         used: &mut usize,
     ) -> Result<(String, Vec<Arc<PreparedImage>>)> {
-        let bytes = if url.starts_with("data:") {
-            super::super::images::media_data_url_bytes(url, self.limits.encoded_bytes, "video/")?
-        } else {
-            self.source_bytes(url, deadline)?
-        };
-        let reader = super::video::VideoReader::open(bytes, &self.limits, deadline)?;
         let [width, height] = reader.dimensions();
         let total = reader.frames();
         let fps = reader.fps().unwrap_or(24.);
@@ -202,7 +195,7 @@ mod tests {
     use cuteafd_loader_io::media::{EncoderId, ImageFamily, ProcessorConfig};
     use std::{
         path::{Path, PathBuf},
-        process::Command,
+        process::Command, time::Instant,
     };
 
     #[test]

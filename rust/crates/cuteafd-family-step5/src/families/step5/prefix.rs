@@ -140,6 +140,17 @@ impl<T> PrefixFamily<Frontier> for Step5Prefix<'_, '_, T> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.layout }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "step5",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            self.layout.mark_bytes > 0,
+            self.layout.page_owners == PageOwners::Parity,
+            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
+            "step5 carries positional SWA window marks and Frontier metadata (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }
     /// BMS CSA pages rewrite the open page when it seals (RFC #402 C6): a continuing writer
     /// changes rows from the last sealed page boundary, so capture and fork copy that page.

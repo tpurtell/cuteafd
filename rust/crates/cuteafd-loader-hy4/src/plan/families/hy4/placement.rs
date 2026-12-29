@@ -117,6 +117,33 @@ pub(super) fn layout(
     }
     report.tp2_dflash = Some(tp2_dflash);
 
+    let kv_tier = opts.kv_tier;
+    if kv_tier.is_enabled() && kv_format.is_bms() {
+        report.refuse_placement(
+            format!(
+                "KV_TIER={} is not supported for Hy4 BMS open-page launches (MLA_KV_CACHE={kv_format}); vaulted mark payloads are not yet implemented (#1521)",
+                kv_tier.label()
+            ),
+            "Use MLA_KV_CACHE=fp8/bf16/i8/i4 (non-BMS), or set KV_TIER=off.",
+        );
+        return empty(notes);
+    }
+    if kv_tier.uses_spark() && ranks == 0 {
+        report.refuse_placement(
+            format!(
+                "KV_TIER={} requires at least one Spark rank for #1519 Spark KV vaults (got 0 Sparks; #1521)",
+                kv_tier.label()
+            ),
+            "Attach Spark ranks or use KV_TIER=host-ddr5 / off.",
+        );
+        return empty(notes);
+    }
+    let effective_host_cache_bytes = if kv_tier == cuteafd_core::prefix::KvTierPlanMode::Spark {
+        Some(0)
+    } else {
+        opts.host_cache_bytes
+    };
+
     let facts_req = FactsRequest {
         checkpoint: input.checkpoint(),
         catalog,
@@ -139,7 +166,7 @@ pub(super) fn layout(
         target_pool_tokens: opts.target_pool_tokens,
         sequences,
         host,
-        host_cache_bytes: opts.host_cache_bytes,
+        host_cache_bytes: effective_host_cache_bytes,
         prefix_entries: opts.prefix_entries("hy4"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
         prefix_slots: opts.prefix_slots,
@@ -151,13 +178,26 @@ pub(super) fn layout(
         vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes,
     };
-    let inputs = match admission::gather(&facts_req) {
+    let mut inputs = match admission::gather(&facts_req) {
         Ok(inputs) => inputs,
         Err(refused) => {
             report.refuse_placement(refused.what, refused.how);
             return empty(notes);
         }
     };
+    if kv_tier.uses_host_ddr5() && inputs.host_prefix.quota_bytes == 0 {
+        report.refuse_placement(
+            format!(
+                "KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota (resolved to 0 B; #1521)",
+                kv_tier.label()
+            ),
+            "Set HOST_CACHE_BYTES to a positive quota (or use KV_TIER=spark / off).",
+        );
+        return empty(notes);
+    }
+    if kv_tier.uses_spark() {
+        inputs.dmabuf_kv = true;
+    }
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Hy4 RTX expert onboarding unavailable: {reason}"));
     }
@@ -282,6 +322,44 @@ pub(super) fn layout(
             kv_tokens: 0,
             items,
         });
+    }
+    if kv_tier.uses_spark() {
+        let components = match inputs.spark_kv_components() {
+            Ok(c) => c,
+            Err(error) => {
+                report.refuse_placement(
+                    format!("Hy4 Spark KV-tier component layout refused: {error}"),
+                    "Check Hy4 MLA KV format and GPU layout.",
+                );
+                return empty(notes);
+            }
+        };
+        let spark_kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            ranks,
+            crate::families::hy4_common::PAGE_ROWS as u16,
+            &components,
+            opts.target_pool_tokens,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                report.refuse_placement(
+                    format!("Hy4 KV_TIER={} Spark vault admission refused: {error:#}", kv_tier.label()),
+                    "Increase Spark memory headroom, add Spark ranks, or use KV_TIER=host-ddr5 / off.",
+                );
+                return empty(notes);
+            }
+        };
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        notes.push(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, other_bytes=0)",
+            kv_tier.label(),
+            spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
+            spark_kv_plan.cluster_arena_bytes as f64 / GIB,
+            spark_kv_plan.complete_vault_tokens,
+            spark_kv_plan.complete_native_units,
+            spark_kv_plan.per_rank_registration_bytes,
+        ));
     }
     report.spark_rank_share = if model.routed_bytes == 0 {
         0.0

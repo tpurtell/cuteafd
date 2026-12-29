@@ -221,6 +221,9 @@ pub struct Hy4Inputs {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Bundled 40-layer ViT owner candidates; None when VISION=off or no vision_config.
     pub vision: Option<cuteafd_loader_plan::placement::still_encoder::StillEncoder>,
+    /// True ONLY when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable KV pools
+    /// (`DMABUF_AFFINE_OVERALLOC_BYTES` per KV backing, `other_bytes == 0`; `false` when `off`).
+    pub dmabuf_kv: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +353,109 @@ impl Hy4Inputs {
 
     pub fn maximum_pages(&self) -> u64 {
         self.pool.maximum_tokens().div_ceil(self.page_rows())
+    }
+
+    fn rank_owned_cache_layers(&self, gpu: usize) -> Result<(usize, usize), Refusal> {
+        let mut owned_kv = 0usize;
+        let mut owned_full_idx = 0usize;
+        for (layer, &mode) in self.modes.iter().enumerate() {
+            let owns = match mode {
+                LayerMode::Whole { gpu: owner, .. } => {
+                    let owner = usize::from(owner);
+                    if owner >= self.gpus {
+                        return Err(invalid("Hy4 LayerMode::Whole owner GPU out of range"));
+                    }
+                    owner == gpu
+                }
+                LayerMode::HeadSplit | LayerMode::ContextSplit => true,
+            };
+            if !owns {
+                continue;
+            }
+            owned_kv += 1;
+            if self.cfg.is_full_indexer(layer) {
+                owned_full_idx += 1;
+            }
+        }
+        Ok((owned_kv, owned_full_idx))
+    }
+
+    /// Exact homogeneous single-GPU `#1519` KV vault component specs (`(group_banks, KvBankPage)`)
+    /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1-to-1 across 1x RTX, 2x RTX
+    /// ContextSplit (Parity), 2x RTX Heads (Uniform), and 2x RTX Layers (Uniform per-GPU split).
+    pub fn spark_kv_components(
+        &self,
+    ) -> Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>, Refusal> {
+        if !(1..=2).contains(&self.gpus) || self.modes.len() != self.cfg.layers {
+            return Err(invalid(
+                "Hy4 Spark KV component layout requires valid GPU count and layer modes",
+            ));
+        }
+        let context_split = self.modes.iter().any(|m| *m == LayerMode::ContextSplit);
+        if context_split
+            && (self.gpus != 2 || !self.modes.iter().all(|m| *m == LayerMode::ContextSplit))
+        {
+            return Err(invalid(
+                "Hy4 ContextSplit must apply uniformly to all layers on 2 GPUs",
+            ));
+        }
+        let cache = CacheLayout::new(
+            self.kv_format,
+            self.cfg.layers,
+            self.cfg.index_cache.full_count(),
+        )
+        .map_err(refusal)?;
+        let kv_page = cuteafd_core::remote_arena::KvBankPage {
+            page_bytes: cache.kv_page_bytes as u64,
+            records_per_page: PAGE_ROWS as u64,
+            record_bytes: (cache.kv_page_bytes / PAGE_ROWS) as u64,
+            format_version: 1,
+            bms: None,
+        };
+        let idx_page = cuteafd_core::remote_arena::KvBankPage {
+            page_bytes: cache.index_page_bytes as u64,
+            records_per_page: PAGE_ROWS as u64,
+            record_bytes: (cache.index_page_bytes / PAGE_ROWS) as u64,
+            format_version: 1,
+            bms: None,
+        };
+        // Under 1x RTX (Uniform) or 2x RTX ContextSplit (Parity), each physical page lives wholly
+        // on 1 GPU (even pages on GPU 0, odd pages on GPU 1 under Parity, each owning all layers).
+        // Under 2x RTX Heads or Layers (Uniform), each logical page carries segments from GPU 0
+        // and GPU 1, so the mapper creates one homogeneous component group per `(gpu, page_bytes)`
+        // using each GPU's actual owned KV and full-indexer layer counts.
+        let gpu_count = if context_split { 1 } else { self.gpus };
+        let mut groups: Vec<(usize, cuteafd_core::remote_arena::KvBankPage, u32)> = Vec::new();
+        let mut push_group = |gpu: usize,
+                              page: cuteafd_core::remote_arena::KvBankPage,
+                              banks: usize|
+         -> Result<(), Refusal> {
+            if banks == 0 {
+                return Ok(());
+            }
+            let banks_u32 = u32::try_from(banks)
+                .map_err(|_| Refusal::Overflow("Hy4 Spark KV group_banks"))?;
+            if let Some((_, _, existing)) = groups
+                .iter_mut()
+                .find(|(g, p, _)| *g == gpu && p.page_bytes == page.page_bytes)
+            {
+                *existing = existing
+                    .checked_add(banks_u32)
+                    .ok_or(Refusal::Overflow("Hy4 Spark KV group_banks"))?;
+            } else {
+                groups.push((gpu, page, banks_u32));
+            }
+            Ok(())
+        };
+        for gpu in 0..gpu_count {
+            let (owned_kv, owned_full_idx) = self.rank_owned_cache_layers(gpu)?;
+            push_group(gpu, kv_page, owned_kv)?;
+            push_group(gpu, idx_page, owned_full_idx)?;
+        }
+        Ok(groups
+            .into_iter()
+            .map(|(_, page, banks)| (banks, page))
+            .collect())
     }
 
     fn head_gpu(&self) -> u8 {
@@ -727,37 +833,31 @@ impl Hy4Inputs {
 
         // Contiguous multi-layer DSA KV (78 layers) and IndexCache (21 full layers only)
         // matching `Hy4CacheRank`.
-        let mut owned_kv = 0usize;
-        let mut owned_full_idx = 0usize;
-        for (layer, &mode) in self.modes.iter().enumerate() {
-            let owns = match mode {
-                LayerMode::Whole { gpu: owner, .. } => usize::from(owner) == gpu,
-                LayerMode::HeadSplit | LayerMode::ContextSplit => true,
-            };
-            if !owns {
-                continue;
-            }
-            owned_kv += 1;
-            if cfg.is_full_indexer(layer) {
-                owned_full_idx += 1;
-            }
-        }
+        let (owned_kv, owned_full_idx) = self.rank_owned_cache_layers(gpu)?;
         let cache = CacheLayout::new(self.kv_format, owned_kv, owned_full_idx).map_err(refusal)?;
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         if owned_kv > 0 {
             let kv_page = (owned_kv as u64)
                 .checked_mul(cache.kv_page_bytes as u64)
                 .ok_or(Refusal::Overflow("Hy4 DSA KV page"))?;
+            let kv_first = kv_page
+                .checked_add(dmabuf_pad)
+                .ok_or(Refusal::Overflow("Hy4 DSA KV dmabuf pad"))?;
             out.push(Component::allocation(
                 Allocation::buffer(
                     format!("hy4.cache.{gpu}.dsa_kv"),
                     location,
-                    kv_page,
+                    kv_first,
                     Lifetime::TARGET,
                     Category::Kv,
                     "DSA MLA paged KV records",
                 ),
                 ByteCurve::linear_rounded(
-                    kv_page,
+                    kv_first,
                     kv_page,
                     maximum,
                     SM120_ALLOCATION_GRANULARITY_BYTES,
@@ -770,17 +870,20 @@ impl Hy4Inputs {
             let idx_page = (owned_full_idx as u64)
                 .checked_mul(cache.index_page_bytes as u64)
                 .ok_or(Refusal::Overflow("Hy4 DSA index page"))?;
+            let idx_first = idx_page
+                .checked_add(dmabuf_pad)
+                .ok_or(Refusal::Overflow("Hy4 DSA index dmabuf pad"))?;
             out.push(Component::allocation(
                 Allocation::buffer(
                     format!("hy4.cache.{gpu}.dsa_index"),
                     location,
-                    idx_page,
+                    idx_first,
                     Lifetime::TARGET,
                     Category::Kv,
                     "DSA IndexCache per-token key cache (full layers only)",
                 ),
                 ByteCurve::linear_rounded(
-                    idx_page,
+                    idx_first,
                     idx_page,
                     maximum,
                     SM120_ALLOCATION_GRANULARITY_BYTES,

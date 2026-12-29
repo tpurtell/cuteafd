@@ -83,4 +83,6 @@ pub(crate) mod step5 {
 }
 
 #[cfg(test)]
+mod kv_tier_tests;
+#[cfg(test)]
 mod open_page_tests;

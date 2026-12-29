@@ -259,9 +259,12 @@ impl<'a> LocalExpertWave<'a> {
     /// The package's workspace and FP32 token sums ([`Exl3Tp2::whole_workspace_bytes`], the
     /// planner's `exl3_workspace`) of the exports `prefill` selects, then this lane's finished BF16 rows.
     pub fn exl3_device_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry, prefill: Exl3Prefill) -> Result<usize> {
+        Self::exl3_selected_bytes(package, capacity, geometry, RtxSelectionPolicy::CanonicalDecode, prefill)
+    }
+    pub fn exl3_selected_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> Result<usize> {
         Self::require_geometry(geometry)?;
-        Exl3Tp2::whole_workspace_bytes_with_prefill(package, capacity as usize, geometry,
-            RtxSelectionPolicy::CanonicalDecode, prefill)?
+        Exl3Tp2::whole_workspace_bytes_with_prefill(package, capacity as usize, geometry, selection, prefill)?
             .checked_add(capacity as usize * geometry.row_bytes() as usize)
             .context("local EXL3 workspace overflow")
     }
@@ -275,7 +278,7 @@ impl<'a> LocalExpertWave<'a> {
         geometry: ExpertGeometry,
         modules: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<Self> {
-        let workspace = Self::exl3_device_bytes(package, capacity, geometry, weights.prefill())?;
+        let workspace = Self::exl3_selected_bytes(package, capacity, geometry, weights.selection(), weights.prefill())?;
         ensure!(workspace <= budget, "local EXL3 workspace exceeds budget");
         let device = weights.device();
         let library = device.library;
@@ -329,6 +332,7 @@ impl<'a> LocalExpertWave<'a> {
     /// completion or failure drainage. The caller checks family provenance.
     pub unsafe fn execute_buffers(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         inputs: [CuteafdDeviceBuffer; 3],
@@ -336,7 +340,7 @@ impl<'a> LocalExpertWave<'a> {
     ) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: the caller retains complete buffers until finish drains them.
         unsafe {
-            self.enqueue_buffers(layer, rows, inputs, shared)?;
+            self.enqueue_buffers(phase, layer, rows, inputs, shared)?;
             crate::shared::memory::chain::finish(self.stream.library, self.stream.raw)?;
         }
         Ok(self.output_rows(rows))
@@ -346,6 +350,7 @@ impl<'a> LocalExpertWave<'a> {
     /// Same retained input contract as execute_buffers; cancellation drains.
     pub async unsafe fn execute_buffers_cooperative(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         inputs: [CuteafdDeviceBuffer; 3],
@@ -353,7 +358,7 @@ impl<'a> LocalExpertWave<'a> {
     ) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: the caller retains complete buffers until finish or cancellation drainage.
         unsafe {
-            self.enqueue_buffers(layer, rows, inputs, shared)?;
+            self.enqueue_buffers(phase, layer, rows, inputs, shared)?;
             crate::shared::memory::chain::finish_cooperative(&self.stream).await?;
         }
         Ok(self.output_rows(rows))
@@ -368,6 +373,7 @@ impl<'a> LocalExpertWave<'a> {
     // Caller checks block provenance and retains input owners through the drain.
     unsafe fn enqueue_buffers(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         inputs: [CuteafdDeviceBuffer; 3],
@@ -408,8 +414,8 @@ impl<'a> LocalExpertWave<'a> {
                     // SAFETY: the caller retains complete inputs; this lane's stream has no peer
                     // exchange to abort, and the rank output is reduced on it before its next use.
                     unsafe {
-                        execution.enqueue(
-                            layer,
+                        execution.enqueue_phase(
+                            phase, layer,
                             rows as usize,
                             ExpertInput::Fp8K32(inputs[0].ptr),
                             Routes { ids: inputs[1].ptr, weights: inputs[2].ptr },

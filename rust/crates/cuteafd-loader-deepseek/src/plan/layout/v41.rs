@@ -153,8 +153,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             options.drafter_bytes, Basis::Exact).with_resident_weights(ResidentWeights(options.drafter_bytes)));
     }
     let owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
-    let (experts, workspace) = v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
-        decode_rows, lanes, launch)?;
+    let decode = v41::launch_decode(catalog, options.fitq_decode, options.decode_rows, spark_ranks)?;
+    if decode.int8() {
+        report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode, why_exact: None });
+    }
+    let (experts, workspace) = v41::expert_inventory_with_decode(catalog, manifest, rows, ranks, sms, slots, span,
+        decode_rows, lanes, launch, decode)?;
     let draft = dspark.then(|| -> Result<DraftInventory> {
         let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|

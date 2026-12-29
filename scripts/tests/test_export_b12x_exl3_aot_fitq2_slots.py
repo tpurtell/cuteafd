@@ -209,7 +209,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, compute=(12, 0), *, pin_has_
             path=("a8_" if a8 else "a16_") + ("prefill" if prefill else "decode"),
             slot_kernel=kwargs.get("slot_kernel", "a8"),
             total_experts=kwargs["route_num_experts"], route_num_experts=kwargs["route_num_experts"],
-            tile_order=tile, code_menu=menu, fitq_code_menu=mask,
+            tile_order=tile, code_menu=menu, fitq_code_menu=mask, ragged=False,
             trellis_codebook=kwargs["trellis_codebook"],
             fitq2_routed_layout=None if cls in _EXL3 else (
                 "option_c_input_major" if tile == "input_major" else "option_c_n64_major"),
@@ -416,14 +416,38 @@ def test_native_slots(tmp_path, monkeypatch, cls, class_id, path, rows, kernel):
         exporter.write_bridge(out, manifest)
 
 
-@pytest.mark.parametrize("path,options", [
-    ("a8_decode", {}), ("a8_prefill", {}), ("a16_decode", dict(slot_kernel="c6")),
-    ("a16_prefill", dict(tile_order="n64_major")),
+@pytest.mark.parametrize("compute,dtype", [((12, 0), "fp32"), ((12, 1), "bf16")])
+@pytest.mark.parametrize("rows", [1, 16, 64])
+def test_v41_mul1_int8_decode(tmp_path, monkeypatch, compute, dtype, rows):
+    exporter, calls = _slot_exporter(monkeypatch, compute)
+    out = tmp_path / "slots"
+    manifest = exporter.export_slots(out, 2304, 384, rows, "mul1", "a8_decode", hidden=5120, topk=6,
+                                     swiglu_limit=10.0, output_dtype=dtype)
+    (call,) = calls
+    assert call["trellis_codebook"] == manifest["codebook"] == "mul1"
+    assert call["full_rotation_output_dtype"] == manifest["output_dtype"] == dtype
+    assert call["swiglu_limit"] == manifest["swiglu_limit"] == 10.0
+    assert call["size_m"] == manifest["capacity"] == rows
+    assert call["a8_decode"] is manifest["a8_decode"] is True
+    assert call["activations"] == manifest["activations"] == "a8"
+    assert call["moe_block_size"] == 8 and "slot_kernel" not in call
+    assert manifest["exl3_slots"] == dict(abi_version=1, slot_count=4, slot_class="mul1",
+                                         menu=list(_EXL3["mul1"]), tile_order="input_major", path="a8_decode")
+    assert not any(key.startswith("fitq") for key in manifest)
+    assert _info_words(out)[11:15] == [5, 0, 0, 1]
+    with pytest.raises(ValueError, match="full native"):
+        exporter.write_bridge(out, {**manifest, "a8_decode": False})
+
+
+@pytest.mark.parametrize("cls,path,options", [
+    ("mcg", "a8_decode", {}), ("mul1", "a8_prefill", {}), ("mcg", "a8_prefill", {}),
+    ("mul1", "a8_decode", dict(tile_order="n64_major")), ("mul1", "a8_decode", dict(slot_kernel="generic")),
+    ("mul1", "a16_decode", dict(slot_kernel="c6")), ("mul1", "a16_prefill", dict(tile_order="n64_major")),
 ])
-def test_native_slots_reject_incompatible_forms(tmp_path, monkeypatch, path, options):
+def test_native_slots_reject_incompatible_forms(tmp_path, monkeypatch, cls, path, options):
     exporter, calls = _slot_exporter(monkeypatch)
     with pytest.raises(ValueError, match="EXL3 slots require"):
-        exporter.export_slots(tmp_path, 512, 256, 16, "mul1", path, **options)
+        exporter.export_slots(tmp_path, 512, 256, 512 if path.endswith("prefill") else 16, cls, path, **options)
     assert not calls
 
 

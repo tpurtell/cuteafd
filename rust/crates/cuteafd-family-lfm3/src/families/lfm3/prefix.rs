@@ -213,6 +213,18 @@ impl PrefixFamily for Prefix<'_> {
     fn layout(&self) -> FamilyLayout {
         self.layout.clone()
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "lfm3",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "lfm3 carries positional short-conv recurrent marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
     fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] {
         &p.pages
     }

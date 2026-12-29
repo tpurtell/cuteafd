@@ -195,17 +195,7 @@ pub struct Glm54Inputs {
 }
 
 /// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PartialCacheFallback {
-    /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
-    AllLayersOnCards,
-    /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
-    CardVramShortfall { detail: String },
-    /// One or more Sparks lacked capacity for the remote expert layers plus online export buffers.
-    SparkCapacityShortfall { detail: String },
-    /// Another non-GPU / non-Spark budget (e.g. pinned host memory) lacked headroom.
-    HostOrOtherShortfall { detail: String },
-}
+pub use cuteafd_loader_placement::placement::expert_cache::PartialCacheFallback;
 
 #[derive(Debug, Clone)]
 pub struct Admitted {

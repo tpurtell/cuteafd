@@ -30,7 +30,7 @@ use cuteafd_loader_ling33::families::ling33::{
 };
 use cuteafd_loader_placement::{placement::planner, plan::fitq_prefill::Policy};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 pub(in crate::families::ling33) const SLOTS: usize = 4;
 const DECODE: usize = 64;
@@ -164,6 +164,7 @@ pub(in crate::families::ling33) struct Launched {
 pub(in crate::families::ling33) struct Rig<'a, M = RequestProcessor> {
     fixture: &'a Fixture,
     library: &'a NativeLibrary,
+    pub(in crate::families::ling33) library_arc: &'a Arc<NativeLibrary>,
     /// The registered programs, by the number a recorded launch has.
     registered: Vec<String>,
     pub programs: &'a Programs<'a>,
@@ -271,7 +272,7 @@ fn on_package<M: Media>(setup: Setup, package: Package, precision: DensePrecisio
     entries.extend(extra.programs);
     let entries = entries.clone();
     let fixture = Fixture::build_with_live_rows()?;
-    let library = fixture.load()?;
+    let library = Arc::new(fixture.load()?);
     for gpu in 0..gpus { fixture.configure_memory(&library, gpu as i32, extra.memory)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
@@ -306,7 +307,7 @@ fn on_package<M: Media>(setup: Setup, package: Package, precision: DensePrecisio
 
 impl<'a, M: Media> Rig<'a, M> {
     #[allow(clippy::too_many_arguments)]
-    fn new(fixture: &'a Fixture, library: &'a NativeLibrary, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
+    fn new(fixture: &'a Fixture, library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
         waves: usize, marks: usize, sparks: &[usize], context: usize, media: M) -> Result<Self> {
         let host = Host::on_fixture(programs, &engine, dense, DECODE, sparks)?;
         let engine_gpus = engine.gpus.len();
@@ -315,7 +316,7 @@ impl<'a, M: Media> Rig<'a, M> {
             marks, host_bytes: 0 };
         let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
-        Ok(Self { fixture, library, registered, programs, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
+        Ok(Self { fixture, library, library_arc: library, registered, programs, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
     }
 
     /// The same launch with `bytes` of main memory for snapshots in its plan.

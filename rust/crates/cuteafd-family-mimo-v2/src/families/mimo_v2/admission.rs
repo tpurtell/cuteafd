@@ -592,6 +592,8 @@ fn preflight_shape(
         blas_head: crate::shared::target_head::TargetHead::configured().blas_head(
             opened.weight_formats.head == cuteafd_loader_mimo_v2::families::mimo_v2::projection::MimoProjectionRepresentation::Bf16),
         draft_head: args.draft.is_some(),
+        media_ranks: args.planner_media_weights.and_then(|(gpu, _)| devices.iter().position(|&d| d == gpu))
+            .map(|rank| rank as u8).into_iter().collect(),
         cfg, layers, kv, mtp_stages: args.mtp, context: args.max_context as u64,
         pool, prefill, prefill_span_rows: super::engine::prefill_span_rows(args.prefill_span_rows, args.prefill_rows)?,
         rings: args.rings as u64, lanes: transport_lanes as u64, embedding, gpus: ranks,

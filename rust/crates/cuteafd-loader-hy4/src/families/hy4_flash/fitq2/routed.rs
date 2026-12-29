@@ -213,16 +213,75 @@ impl RoutedBank {
 
     /// What the programs of one card allocate: scratch, and the replies.
     pub fn card_workspace(&self) -> Result<[usize; 2]> {
-        let scratch = self.card_scratch()?.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes)).context("expert scratch overflow")?;
-        Ok([scratch.try_into()?, exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?])
+        self.card_workspace_for_rows(self.rows)
+    }
+
+    /// What the programs of one card allocate for batches of up to `rows` rows: scratch, and the replies.
+    pub fn card_workspace_for_rows(&self, rows: usize) -> Result<[usize; 2]> {
+        let scratch = self
+            .card_scratch_for_rows(rows)?
+            .iter()
+            .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+            .context("expert scratch overflow")?;
+        Ok([
+            scratch.try_into()?,
+            exl3_rtx_output_bytes(rows as u64, GEOMETRY.hidden.into())?.try_into()?,
+        ])
     }
 
     /// Every single allocation of the scratch on one card.
     pub fn card_scratch(&self) -> Result<Vec<u64>> {
-        let capacities = self.programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
+        self.card_scratch_for_rows(self.rows)
+    }
+
+    /// Every single allocation of the scratch on one card for batches of up to `rows` rows.
+    pub fn card_scratch_for_rows(&self, rows: usize) -> Result<Vec<u64>> {
+        ensure!(
+            (1..=self.rows).contains(&rows),
+            "card expert rows {rows} outside 1..={}",
+            self.rows
+        );
+        let capacities = self.programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let manifests = load_installed_manifests(&self.card_dir(), &capacities, self.programs)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
         Ok(Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.requests())
+    }
+
+    /// Balanced `#1520` / `#1572` startup fill across Hy4-flash's non-pinned routed layers,
+    /// then staging their exact FITQ 2.0 partial slot-ABI descriptors on GPU 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_balanced_partial_fill(
+        &self,
+        view: &CheckpointView,
+        catalog: &Catalog,
+        pinned_whole: &std::collections::BTreeSet<usize>,
+        budget: &cuteafd_core::expert_cache::StartupFillBudget,
+        expert_order: Option<&std::collections::BTreeMap<usize, Vec<usize>>>,
+    ) -> Result<(
+        cuteafd_core::expert_cache::StartupFillPlan,
+        Vec<(usize, RoutedLayerStaging)>,
+        Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+    )> {
+        let specs = startup_fill_specs(view, catalog, pinned_whole, self.cards, 0)?;
+        let fill_plan =
+            cuteafd_core::expert_cache::plan_balanced_static_startup_fill(&specs, budget, expert_order)?;
+        let prefixes: std::collections::BTreeMap<usize, String> = catalog
+            .cfg
+            .routed_layers()
+            .into_iter()
+            .map(|layer| (layer, format!("model.layers.{layer}.mlp")))
+            .collect();
+        let a8 = self.programs.prefill.routed() || self.programs.decode.routed();
+        let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
+            view,
+            &fill_plan,
+            &prefixes,
+            self.cards,
+            0,
+            a8,
+            self.tile_order,
+        )?;
+        Ok((fill_plan, staged, specs))
     }
 
     /// What the executions of one Spark allocate: exact from its layout, else from the exporter's recipe.
@@ -292,6 +351,46 @@ pub fn check_decode_blocks(view: &CheckpointView) -> Result<()> {
         .map_err(|error| NoInt8(format!("the checkpoint's activation blocks rule it out ({error:#})")).into())
 }
 
+/// Exact header-only [`cuteafd_core::expert_cache::StartupLayerSpec`]s for Hy4-flash routed layers
+/// (`#1520` / `#1572`). Every routed layer runs once per step (`PRIORITY_TIER_STANDARD`).
+pub fn startup_fill_specs(
+    view: &CheckpointView,
+    catalog: &Catalog,
+    pinned_whole: &std::collections::BTreeSet<usize>,
+    world: usize,
+    rank: usize,
+) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
+    let layers: Vec<(usize, String, u8, bool)> = catalog
+        .cfg
+        .routed_layers()
+        .into_iter()
+        .map(|layer| {
+            (
+                layer,
+                format!("model.layers.{layer}.mlp"),
+                cuteafd_core::expert_cache::PRIORITY_TIER_STANDARD,
+                pinned_whole.contains(&layer),
+            )
+        })
+        .collect();
+    cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        view, &layers, world, rank,
+    )
+}
+
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// Hy4-flash until `#1573` live GPU qualification clears it.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        "hy4_flash",
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
+        "Hy4-flash EXPERT_SWAP_BOUNDARY is implemented under #1572 and pending live GPU qualification (#1573)",
+    )
+}
 /// The directory of the routed package that `routed` runs.
 pub fn package_name(routed: SlotPrograms) -> String {
     Exl3Codebook::FitqF32.package_name("hy4f", routed.class.menu())

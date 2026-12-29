@@ -102,6 +102,9 @@ impl PrefixFamily for Snapshots {
         FamilyLayout { page_rows: PAGE_ROWS, pages: PAGES, page_bytes: 64, mark_bytes: 64, draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, open_page: cuteafd_core::prefix::OpenPageRows::of(false, false) }
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::test_only("glm54_media_test", PAGE_ROWS, true, false, false)
+    }
     fn record_format(&self) -> PrefixIdentity {
         let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
         PrefixIdentity::new("glm54_media_test", KvRecords::Mla { layout: cfg.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim })
@@ -228,6 +231,52 @@ impl<M: Media> Server<M> {
         self.cache.release(&self.family, &placement.pages)?;
         Ok(Served { resume, encoded: self.submitted() - before, tokens, rows, units, captured })
     }
+}
+
+#[test]
+#[ignore = "FFmpeg and python/reference/glm54_video.py oracle"]
+fn glm_video_prefix_restores_only_at_pair_boundaries() -> Result<()> {
+    use cuteafd_api::openai::media::{ImageUrlFetch, MediaPreparer, video::VideoReader};
+    use sha2::{Digest, Sha256};
+    let oracle: serde_json::Value = serde_json::from_reader(File::open(std::env::var("CUTEAFD_GLM54_CHAT")?)?)?;
+    let ids: Vec<u32> = serde_json::from_value(oracle["ids"].clone())?;
+    let positions: Vec<[i32; 3]> = serde_json::from_value(oracle["rope"].clone())?;
+    let config = ProcessorConfig::for_family(ImageFamily::Glm54);
+    let preparer = MediaPreparer::new(config.clone(), EncoderId([1; 32]), ImageUrlFetch::Off, 1)?;
+    let bytes = std::fs::read(std::env::var("CUTEAFD_GLM54_VIDEO")?)?;
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), oracle["clip_sha256"]);
+    let reader = VideoReader::open(bytes, &preparer.limits, Instant::now() + Duration::from_secs(30))?;
+    let (_, pairs) = preparer.glm54_clip(reader, &mut 0)?;
+    let mut hash = Sha256::new();
+    for pair in &pairs {
+        let patches: Vec<_> = pair.patches(&config)?.into_iter()
+            .flat_map(|v| cuteafd_core::reply_ref::to_bf16(v).to_le_bytes()).collect();
+        hash.update(patches);
+    }
+    assert_eq!(format!("{:x}", hash.finalize()), oracle["bf16_sha256"]);
+    let mut input = ids.clone();
+    input.dedup_by(|a, b| *a == IMAGE && *b == IMAGE);
+    let mut server = Server::new(images());
+    server.images.configure_video(&mut server.vision.admission);
+    // The first eight pairs have been read at 439, row 470 is inside pair nine.
+    let cold = server.serve(&pairs, input.clone(), &[439, 470])?;
+    assert_eq!(cold.tokens, ids);
+    assert_eq!(cold.captured, [true, false, true]);
+    check(&cold, &pairs, &input)?;
+    for (row, at) in positions.iter().enumerate() { assert_eq!(&cold.rows[&row].at, at); }
+    // Force a new suffix. Every retained row after the hit must agree with cold prefill.
+    input.push(17);
+    let warm = server.serve(&pairs, input.clone(), &[])?;
+    check(&warm, &pairs, &input)?;
+    assert!(warm.resume >= 439 && warm.resume != 470);
+    let mut changed = input;
+    let suffix = changed.len() - 2;
+    changed[suffix] = 19;
+    let partial = server.serve(&pairs, changed.clone(), &[])?;
+    check(&partial, &pairs, &changed)?;
+    assert_eq!(partial.resume, 439);
+    assert_eq!(partial.encoded, pairs[8..].iter().map(|pair| pair.key).collect::<std::collections::HashSet<_>>().len());
+    Ok(())
 }
 
 /// Two images of 5 x 9 and 12 x 7 tokens in text, and the prompt behind the expansion: 100 rows of text, begin, 101..146,

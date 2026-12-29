@@ -162,9 +162,58 @@ pub struct CudaCopyEngine<'a> {
     /// A failed drain deliberately retains these references through shutdown.
     owners: Vec<Rc<Allocation<'a>>>,
     retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+    /// Admitted `HOST_CACHE_BYTES` quota handed to `#1521` `CudaPrefixHostVault` when
+    /// `KV_TIER=host-ddr5` disables the v10 non-exclusive `SlabPool` (`None` when `KV_TIER=off`).
+    exclusive_vault_quota_bytes: Option<u64>,
+    /// True only once a `#1521` `CudaPrefixHostVault` has actually been constructed and attached
+    /// against this engine (`false` before `build_shared_kv_tier_runtime` succeeds).
+    vault_attached: bool,
 }
 
 impl<'a> CudaCopyEngine<'a> {
+    pub fn exclusive_vault_quota_bytes(&self) -> Option<u64> {
+        self.exclusive_vault_quota_bytes
+    }
+
+    pub fn set_exclusive_vault_quota_bytes(&mut self, bytes: u64) -> Result<()> {
+        anyhow::ensure!(
+            bytes > 0,
+            "exclusive KV-tier vault quota must be positive (got 0)"
+        );
+        anyhow::ensure!(
+            self.exclusive_vault_quota_bytes.is_none(),
+            "exclusive KV-tier vault quota already admitted"
+        );
+        self.exclusive_vault_quota_bytes = Some(bytes);
+        Ok(())
+    }
+
+    pub fn is_vault_attached(&self) -> bool {
+        self.vault_attached
+    }
+
+    pub fn mark_vault_attached(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.exclusive_vault_quota_bytes.is_some(),
+            "cannot attach exclusive KV-tier vault without admitted quota"
+        );
+        anyhow::ensure!(
+            !self.vault_attached,
+            "exclusive KV-tier vault is already attached to this CudaCopyEngine"
+        );
+        self.vault_attached = true;
+        Ok(())
+    }
+
+    /// Returns the unique owning CUDA `device_id` for registered `range`, failing closed if
+    /// unregistered or crossing GPU ownership.
+    pub fn device_id_for_range(&self, range: DeviceRange) -> Result<i32> {
+        match &self.regions {
+            Some(regions) => regions.single_device(range),
+            None => Ok(self.template.device_id),
+        }
+    }
+
     /// Registrations and retained references borrow named device owners; do not charge them twice.
     pub fn allocation_receipts(&self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {
@@ -237,7 +286,7 @@ impl<'a> CudaCopyEngine<'a> {
             "host snapshot cache copy mechanism");
         Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, staged_device: None, next_event: 0,
             started: Instant::now(), runtime, submissions: 0, batch_dsts: Vec::new(),
-            batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new() }
+            batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new(), exclusive_vault_quota_bytes: None, vault_attached: false }
     }
     /// Free bytes per registered GPU. A pinned backing that is mapped into these
     /// contexts reserves page-table bytes on each of them, which no allocation

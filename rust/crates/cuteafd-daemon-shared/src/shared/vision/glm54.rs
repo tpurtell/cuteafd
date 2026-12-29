@@ -12,6 +12,7 @@ pub struct Glm54Images {
     images: SpanExpander,
     /// Begin, placeholder, end. The reference fills a video span with the image token.
     video: [u32; 3],
+    pair_processor: cuteafd_loader_io::media::PreprocessId,
     merge: usize,
     hidden: usize,
 }
@@ -24,10 +25,32 @@ impl Glm54Images {
             .with_context(|| format!("GLM-5.4 config needs {path}"));
         Ok(Self {
             images: SpanExpander::from_config(config, vocabulary)?,
+            pair_processor: cuteafd_loader_io::media::ProcessorConfig::for_family(
+                cuteafd_loader_io::media::ImageFamily::Glm54).glm54_pair_id(),
             video: [id("video_start_token_id")?, id("video_token_id")?, id("video_end_token_id")?],
             merge: number("/vision_config/spatial_merge_size")? as usize,
             hidden: number("/vision_config/out_hidden_size")? as usize,
         })
+    }
+
+    /// Use the actual loaded processor, including startup span overrides.
+    pub fn with_video_processor(mut self, processor: &cuteafd_loader_io::media::ProcessorConfig) -> Self {
+        self.pair_processor = processor.glm54_pair_id();
+        self
+    }
+
+    /// The wire grid counts temporal *patches*, unlike a frame-counted grid.
+    /// prepare() validated both complete rasters against this grid already.
+    pub fn configure_video<T, C: cuteafd_engine::media::EncoderClient>(
+        &self, admission: &mut cuteafd_engine::media::MediaAdmission<T, C>,
+    ) {
+        admission.set_temporal_layout(cuteafd_loader_io::media::glm_video::MAX_SAMPLES / 2, Self::is_pair);
+    }
+
+    pub(super) fn is_pair(job: &EncodeJob) -> bool {
+        matches!(&job.input, cuteafd_engine::media::EncodeInput::Image {
+            grid: [1, h, w], pixels: Some(pixels), ..
+        } if h.checked_mul(28) == Some(pixels.canvas[1]) && w.checked_mul(14) == Some(pixels.canvas[0]))
     }
 
     // Only prepared two-raster jobs can occupy a video span. A literal marker
@@ -50,10 +73,11 @@ impl Glm54Images {
                 anyhow::bail!("video input is not supported without frame preparation");
             } else if id == self.images.placeholder {
                 let image = images.next().context("missing image for placeholder")?;
-                let stacked = image.grid.h.checked_mul(28) == Some(image.pixels.canvas[1]);
+                let stacked = image.processor == self.pair_processor;
                 ensure!(stacked == inside, "video input is not supported without matching frame pairs");
                 if inside {
-                    ensure!(image.grid.t == 1 && image.grid.w.checked_mul(14) == Some(image.pixels.canvas[0])
+                    ensure!(image.grid.t == 1 && image.grid.h.checked_mul(28) == Some(image.pixels.canvas[1])
+                        && image.grid.w.checked_mul(14) == Some(image.pixels.canvas[0])
                         && image.pixels.valid() && !image.pixels.padded()
                         && image.tokens <= cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS / 2
                         && u64::from(image.grid.w) * u64::from(image.grid.h) == image.tokens as u64 * 4
@@ -75,7 +99,9 @@ impl Glm54Images {
         ensure!(job.media.iter().all(|image| !image.rgb8.is_empty()),
             "cannot re-encode a GLM prompt after RGB release; retry with the retained encode jobs");
         let has_video = tokens.iter().any(|id| self.video.contains(id))
-            || job.media.iter().any(|i| i.grid.h.checked_mul(28) == Some(i.pixels.canvas[1]));
+            || job.media.iter().any(|i| i.processor == self.pair_processor);
+        ensure!(job.media.iter().all(|i| i.processor == self.pair_processor
+            || i.grid.h.checked_mul(28) != Some(i.pixels.canvas[1])), "GLM video pair processor differs from tower");
         let video = has_video && self.check_video(&tokens, &job)?;
         let images = job.media.iter().map(|image| image.as_ref().clone()).collect::<Vec<_>>();
         let probe = job.probe.as_ref().filter(|p| p.spec.prompt_ids.is_some() && !images.is_empty());
@@ -316,6 +342,7 @@ mod tests {
         let mut mislabeled = (*pairs[0]).clone();
         mislabeled.processor = cfg.id();
         assert!(mislabeled.patches(&cfg).is_err());
+        assert!(binder.prepare(request(vec![Arc::new(mislabeled)]), vec![BEGIN, IMAGE, END], 4096).is_err());
         let bound = binder.bind(request(pairs.clone()), tokens, 4096)?;
         assert_eq!(bound.jobs.len(), 17);
         assert_eq!(bound.media.spans().len(), 17);
@@ -330,6 +357,54 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "FFmpeg, CUTEAFD_GLM54_VIDEO, pinned GlmLoopModel CUTEAFD_GLM54_CHAT"]
+    fn glm_video_rope_admission_cancel_and_restore() -> Result<()> {
+        use cuteafd_api::openai::media::{ImageUrlFetch, MediaPreparer, video::VideoReader};
+        use cuteafd_engine::media::{FakeEncoder, MediaAdmission, MediaPoll, MediaWaiter};
+        use std::time::{Duration, Instant};
+        let oracle: serde_json::Value = serde_json::from_reader(std::fs::File::open(std::env::var("CUTEAFD_GLM54_CHAT")?)?)?;
+        let reference: Vec<u32> = serde_json::from_value(oracle["ids"].clone())?;
+        let positions: Vec<[i32;3]> = serde_json::from_value(oracle["rope"].clone())?;
+        let mut input = reference.clone();
+        input.dedup_by(|a,b| *a == IMAGE && *b == IMAGE);
+        let preparer = MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::Glm54),
+            EncoderId([1; 32]), ImageUrlFetch::Off, 1)?;
+        let bytes = std::fs::read(std::env::var("CUTEAFD_GLM54_VIDEO")?)?;
+        let reader = VideoReader::open(bytes, &preparer.limits, Instant::now() + Duration::from_secs(30))?;
+        let (_, pairs) = preparer.glm54_clip(reader, &mut 0)?;
+        let binder = binder(6144);
+        assert!(binder.prepare(request(pairs.clone()), input.clone(), reference.len() - 1).is_err());
+        let (prompt, media, jobs) = binder.prepare(request(pairs), input, reference.len())?;
+        assert_eq!(prompt.tokens, reference);
+        let rope = binder.rope(&reference, &prompt.job, &media)?;
+        assert_eq!(positions.len(), reference.len());
+        for (row, position) in positions.iter().enumerate() {
+            assert_eq!(&rope.at(row)?, position);
+        }
+        let next = reference.len() as i32 + oracle["delta"].as_i64().unwrap() as i32;
+        assert_eq!(rope.at(reference.len())?, [next;3]);
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(16 << 20), FakeEncoder::default(), 2);
+        binder.configure_video(&mut queue);
+        queue.encoder_mut().delay_polls = 1;
+        // A full restore must skip every encode. If the prefix disappears
+        // before assignment, retained jobs can still supply every raster.
+        let waiter = MediaWaiter::new((), media, jobs, reference.len())?;
+        queue.enqueue(waiter).unwrap();
+        let MediaPoll::Ready(restored) = queue.poll(|_| false) else { panic!("full prefix missed") };
+        assert_eq!(queue.encoder().submitted, 0);
+        assert_eq!(restored.resume(), reference.len());
+        let waiter = restored.reconcile(0).err().context("evicted prefix must request missing features")?;
+        queue.enqueue(waiter).unwrap();
+        let submitted = queue.encoder().submitted;
+        assert!(submitted > 0);
+        assert!(matches!(queue.poll(|_| true), MediaPoll::Empty));
+        assert_eq!(queue.encoder().cancelled, submitted);
+        assert_eq!(queue.encoder().pending(), 0);
+        assert_eq!(queue.cache.bytes(), 0);
         Ok(())
     }
 
