@@ -486,7 +486,20 @@ fn validate_exl3_owner_manifests(
         }),
         "EXL3 census/checkpoint geometry mismatch"
     );
-    if geometry.fp32_combined_reply() {
+    if let Some(book) = cuteafd_loader_placement::plan::fitq_decode::native_a16_package(manifests)? {
+        anyhow::ensure!(!compact && !geometry.fp32_combined_reply() && !geometry.partial_replies()
+            && codebook.is_none_or(|expected| expected == book)
+            && tiers.is_none_or(|t| book.accepts_native_tiers(t)),
+            "native {} Spark slots require ordinary tiers and BF16 replies", book.marker());
+        for (m, &cap) in manifests.iter().zip(capacities) {
+            programs.check_export(cap, m)?;
+            anyhow::ensure!(m["compute"] == serde_json::json!([12, 1]) && m["physical_sms"] == 48
+                && m["sms"] == 48 && m["intermediate"] == width && m["output_dtype"] == "bf16"
+                && m["activation"].as_str().unwrap_or("silu") == geometry.activation().exl3_manifest_name()
+                && m["swiglu_limit"] == serde_json::json!(geometry.swiglu_limit()),
+                "invalid native {} Spark slot geometry for width{width}/m{cap}", book.marker());
+        }
+    } else if geometry.fp32_combined_reply() {
         anyhow::ensure!(manifests.iter().all(|m| m["compute"] == serde_json::json!([12, 1])
             && m["physical_sms"] == 48 && m["sms"] == 48 && m["intermediate"] == width
             && m["activation"] == "situ" && m["output_dtype"] == "fp32" && m["codebook"] == "mul1"

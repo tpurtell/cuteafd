@@ -139,8 +139,8 @@ impl Exl3Exports {
             else if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" }
             else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
-        let manifest = serde_json::from_slice(&bytes)?;
-        if self.int8_decode {
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if self.int8_decode || !manifest["exl3_slots"].is_null() {
             self.programs().check_export(capacity, &manifest)
         } else {
             self.prefill.check_export(capacity, &manifest)
@@ -247,6 +247,7 @@ impl Exl3ReductionPlan {
                 .with_context(|| format!("EXL3 reduction manifest {}", path.display()))?)
                 .with_context(|| format!("invalid EXL3 reduction manifest {}", path.display()))
         }).collect::<Result<Vec<_>>>()?;
+        cuteafd_loader_placement::plan::fitq_decode::native_a16_package(&manifests)?;
         let signature = |meta: &serde_json::Value| -> Result<Vec<serde_json::Value>> {
             let tile = meta["tile"].as_array().context("EXL3 export lacks reduction tile")?;
             ensure!(tile.len() == 4 && tile.iter().all(|v| v.as_u64().is_some_and(|n| n > 0)),
@@ -269,12 +270,7 @@ impl Exl3ReductionPlan {
             };
             ensure!(route_block == 8 || (route_block > 0 && route_block % 16 == 0),
                 "EXL3 export has unsupported route block");
-            let codebook = match meta.get("codebook") {
-                None => "mcg",
-                Some(value) if value.as_str() == Some("mul1") => "mul1",
-                Some(value) if value.as_str() == Some("fitq") => "fitq",
-                Some(other) => anyhow::bail!("EXL3 export has invalid codebook {other}"),
-            };
+            let codebook = cuteafd_loader_io::Exl3Codebook::manifest_codebook(meta)?.marker();
             let mut result = vec![meta["tile"].clone(), serde_json::Value::Array(threads),
                 route_block.into(),
                 meta["input_format"].as_str().unwrap_or("bf16").into(),
@@ -350,7 +346,7 @@ struct Manifest {
     capacity: usize,
     top_k: usize,
     bits: Vec<usize>,
-    /// Absent for default MCG; `"mul1"` or `"fitq"` for MUL1 or FITQ exports.
+    /// Absent for paired MCG. Native slots always carry the codebook marker.
     #[serde(default)]
     codebook: Option<String>,
     fitq_abi: Option<u64>,
@@ -411,8 +407,15 @@ struct Manifest {
     /// layer whose codes lie in its class menu, on the routed path the record names.
     #[serde(default)]
     fitq2_slots: Option<cuteafd_loader_placement::formats::fitq2::Fitq2SlotsRecord>,
-    /// Native MUL1 decode slots accept ordinary two-tier weights.
+    /// Native classes bind ordinary MCG/MUL1 tiers with the slot ABI.
     exl3_slots: Option<serde_json::Value>,
+    #[serde(default)]
+    token_major_rotation: bool,
+    #[serde(default)]
+    mul1_routed_decode: bool,
+    decode_schedule: Option<String>,
+    requires_route_preparation: Option<bool>,
+    descriptor_bits: Option<u32>,
 }
 
 use cuteafd_loader_placement::formats::fitq2::SlotExport;
@@ -516,13 +519,10 @@ impl Manifest {
         }
     }
     fn codebook(&self) -> Result<cuteafd_loader_io::Exl3Codebook> {
-        match self.codebook.as_deref() {
-            None => Ok(cuteafd_loader_io::Exl3Codebook::Mcg),
-            Some("mul1") => Ok(cuteafd_loader_io::Exl3Codebook::Mul1),
-            Some("fitq") => cuteafd_loader_io::Exl3Codebook::fitq_export(self.fitq_abi),
-            Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
-            Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
-        }
+        use cuteafd_loader_io::Exl3Codebook;
+        let book = Exl3Codebook::aot_codebook(self.codebook.as_deref(), self.exl3_slots.is_some())?;
+        if book.is_fitq() { Exl3Codebook::fitq_export(self.fitq_abi)?; }
+        Ok(book)
     }
     fn is_gated(&self) -> bool {
         !matches!(self.activation.as_deref(), Some("relu2" | "clamped_relu2"))
@@ -660,33 +660,40 @@ impl Manifest {
         Ok(Some(export))
     }
 
-    /// A routed INT8 decode export is of the one form the engine runs, so that it binds, sizes and replies like its
-    /// 16-bit sibling.
-    fn check_a8_decode(&self) -> Result<()> {
+    /// Native A16 slots and routed INT8 decode both leave FC2 rows for a separate sum.
+    fn check_slot_program(&self) -> Result<()> {
+        if !self.a8_decode && self.exl3_slots.is_none() { return Ok(()); }
         if self.exl3_slots.is_some() {
-            ensure!(self.a8_decode && self.is_gated() && self.a8_form.is_none()
-                && matches!(self.compute, Some([12, 0 | 1])) && self.swiglu_limit == Some(10.0),
-                "native EXL3 slots support only V4.1 MUL1 INT8 decode");
+            ensure!(self.a8_form.is_none() && self.fc2_dtype.is_none() && self.segment_geometry.is_none()
+                && self.header_core.is_none() && self.header_sum.is_none()
+                && self.descriptor_bits.unwrap_or(9) == (if self.experts > 512 { 10 } else { 9 })
+                && matches!((self.compute, self.output_dtype.as_str()), (Some([12, 0]), "fp32") | (Some([12, 1]), "bf16"))
+                && (!self.a8_decode || self.is_gated() && self.swiglu_limit == Some(10.0)),
+                "native EXL3 slots require ordinary SM120 FP32 or SM121 BF16 programs");
         }
-        if !self.a8_decode { return Ok(()); }
-        ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
-            "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
+        let mut manifest = serde_json::json!({
+            "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
             "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_abi": self.fitq_abi,
             "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses,
             "fitq2_slots": self.fitq2_slots, "exl3_slots": self.exl3_slots, "native_info_version": self.native_info_version,
-            "fitq2_routed_layout": self.fitq2_routed_layout}))?
-            && self.fitq_ws_a8.is_none()
-            && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
-            "an EXL3 int8 decode export carries another program's contract");
+            "fitq2_routed_layout": self.fitq2_routed_layout, "token_major_rotation": self.token_major_rotation,
+            "decode_schedule": self.decode_schedule, "mul1_routed_decode": self.mul1_routed_decode,
+            "requires_route_preparation": self.requires_route_preparation,
+        });
+        if self.a8_decode { manifest["a8_decode"] = true.into(); }
+        if self.route_block != 8 { manifest["route_block"] = self.route_block.into(); }
+        ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&manifest)? == self.a8_decode
+            && self.fitq_ws_a8.is_none() && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
+            "an EXL3 slot export carries another program's contract");
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
         ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
-            "an EXL3 int8 decode export ships its core and a separate top-k sum, got {labels:?}");
+            "an EXL3 slot export ships its core and a separate top-k sum, got {labels:?}");
         Ok(())
     }
 
     /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
     /// own buffers; `None` for A16, for MUL1's A8 ([`Self::check_mul1_a8`]) and for the
-    /// routed INT8 decode ([`Self::check_a8_decode`]).
+    /// routed INT8 decode ([`Self::check_slot_program`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
@@ -807,7 +814,7 @@ impl Manifest {
             self.bits);
         self.check_mul1_k2p5_kernel()?;
         self.check_mul1_a8()?;
-        self.check_a8_decode()?;
+        self.check_slot_program()?;
         self.fitq_ws_a8()?;
         self.fc2_dtype()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
@@ -917,19 +924,22 @@ impl Manifest {
             "EXL3 compact storage/native contract mismatch");
         let descriptor = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map")
             .context("EXL3 residency lacks descriptor map")?;
-        if layout.ling_slice.is_some() {
+        if self.exl3_slots.is_some() {
+            ensure!(!layout.partial_residency && layout.ling_slice.is_none()
+                && layout.projection_counts.len() == layout.tiers.len()
+                && codebook.accepts_native_tiers(&layout.tiers),
+                "native {} slots require distinct ordinary tiers in the slot menu", codebook.marker());
+            ensure!(!self.a8_decode || geometry.family() == Some("v41") && layout.tiers.len() == 2,
+                "native MUL1 INT8 decode requires ordinary V4.1 tiers");
+        } else if layout.ling_slice.is_some() {
             ensure!(self.bits == [4, 5] && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                 && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
                 "Ling K45 banks require exactly one resident K4 MUL1 tier");
-        } else if self.exl3_slots.is_some() {
-            ensure!(geometry.family() == Some("v41") && !layout.partial_residency
-                && layout.tiers.len() == 2 && layout.tiers[0] != layout.tiers[1]
-                && layout.tiers.iter().all(|code| self.bits.contains(code)),
-                "native MUL1 decode requires ordinary V4.1 tiers in the slot menu");
         } else if slots.is_none() {
             ensure!(self.bits == layout.tiers, "EXL3 export/residency geometry mismatch");
         }
-        // The slot ABI strides descriptors by E (D10); the legacy path by E x T.
+        // Native slots keep the ordinary residency's E x T descriptor and
+        // rotation stride. Only FITQ slot weights use one copy per expert.
         let copies = if slots.is_some() { 1 } else { layout.tiers.len() };
         let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(copies))
             .and_then(|n| n.checked_mul(4)).context("EXL3 descriptor extent overflow")?;
@@ -952,7 +962,7 @@ impl Manifest {
         let topk = if matches!(layout.layer, cuteafd_loader_placement::V41Exl3Layer::Dspark(_))
             && geometry.family() == Some("v41") { 3 } else { geometry.topk as usize };
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
-        if slots.is_some() {
+        if slots.is_some() || self.exl3_slots.is_some() {
             let words = &descriptor.initial_words;
             validate_slot_layer(
                 layout,
@@ -1508,10 +1518,15 @@ fn slot_sentinel(library: &NativeLibrary) -> Result<DeviceAllocation<'_>> {
     Ok(guard)
 }
 
+fn slot_stride(layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<usize> {
+    let copies = if layout.codebook.is_fitq() { 1 } else { layout.tiers.len() };
+    layout.experts.checked_mul(copies).context("EXL3 slot stride overflow")
+}
+
 /// Bind all four ABI slots of one slot-ABI layer (DESIGN-1053 1.4(i)): resident slots `0..k` take
 /// the layer's tier regions, counts and marker; absent slots `k..4` take the shared `sentinel`
 /// (row-scale pointers past its header), code 0 and zero counts. Descriptors, rotations and the
-/// top-k sum are strided by one `total_experts = E`.
+/// top-k sum share the residency's stride (`E` for FITQ slots, `E x T` for ordinary tiers).
 fn bind_slot_tiers(
     experts: usize,
     layout: &cuteafd_loader_placement::V41Exl3Residency,
@@ -1533,8 +1548,7 @@ fn bind_slot_tiers(
     };
     // The decode core indexes descriptors and rotations by total_experts. The sum uses
     // weight_num_experts for that same stride. Only the route map always has E entries.
-    let stride = if layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 { experts * k } else { experts };
-    let stride = i32::try_from(stride)?;
+    let stride = i32::try_from(slot_stride(layout)?)?;
     for (name, value) in [("total_experts", stride), ("route_num_experts", i32::try_from(experts)?), ("weight_num_experts", stride)] {
         values.insert(name.into(), value);
     }
@@ -1543,7 +1557,7 @@ fn bind_slot_tiers(
             Some(&code) => {
                 for (field, source) in tier_weight_sources(layout.codebook, slot) {
                     let mut bound = buffer(&source)?;
-                    if field.ends_with("_global") {
+                    if layout.codebook.is_fitq() && field.ends_with("_global") {
                         bound = fitq_row_scale_rows(code, bound)?;
                     }
                     pointers.insert(format!("t{slot}_{field}_ptr"), bound);
@@ -1604,19 +1618,18 @@ pub(crate) fn validate_slot_layer(
         );
         ensure!(
             counts.iter().all(|&count| count <= pool_cap_limit)
-                && counts.iter().any(|&count| count > 0)
+                // A uniform native checkpoint retains an empty adjacent tier.
+                && (!layout.codebook.is_fitq() || counts.iter().any(|&count| count > 0))
                 && (gated || counts[0] == 0),
             "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {pool_cap_limit})",
             layout.layer
         );
     }
-    ensure!(
-        descriptor.len() == 3 * experts,
-        "FITQ 2.0 slot layer {:?}: descriptor holds {} words, expected 3 x E = {}",
-        layout.layer,
-        descriptor.len(),
-        3 * experts
-    );
+    let stride = slot_stride(layout)?;
+    let words = stride.checked_mul(3).context("EXL3 slot descriptor size overflow")?;
+    ensure!(stride >= experts && descriptor.len() == words,
+        "EXL3 slot layer {:?}: descriptor holds {} words, expected 3 x {} = {words}",
+        layout.layer, descriptor.len(), if layout.codebook.is_fitq() { "E" } else { "E x T" });
 
     if partial_residency {
         let mask = resident_mask.with_context(|| {
@@ -1712,7 +1725,7 @@ pub(crate) fn validate_slot_layer(
     };
 
     for (row, name) in ["gate", "up", "down"].into_iter().enumerate() {
-        let entries = &descriptor[row * experts..(row + 1) * experts];
+        let entries = &descriptor[row * stride..row * stride + experts];
         if row == 0 && !gated {
             if let Some(expert) = entries.iter().position(|&word| word != -1) {
                 anyhow::bail!(
@@ -2027,6 +2040,11 @@ impl<'a> Exl3Modules<'a> {
             );
 
             meta.validate_native_contract()?;
+            if meta.exl3_slots.is_some() {
+                let gpu = library.cuda_device_info(device.id)?;
+                let compute = [gpu.compute_capability_major, gpu.compute_capability_minor];
+                ensure!(meta.compute == Some(compute), "native EXL3 slot target {:?} differs from device {compute:?}", meta.compute);
+            }
             let sealed = match &source {
                 ModuleSource::Paths(_) => None,
                 ModuleSource::Sealed(export) => {
@@ -2057,7 +2075,11 @@ impl<'a> Exl3Modules<'a> {
                             tile_order: tile_order_word(contract.tile_order),
                             abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
                         },
-                        (Some(native), None) if meta.exl3_slots.is_some() => native == cuteafd_ffi::V41Exl3SlotInfo::MUL1,
+                        (Some(native), None) if meta.exl3_slots.is_some() => match meta.codebook()? {
+                            cuteafd_loader_io::Exl3Codebook::Mul1 => native == cuteafd_ffi::V41Exl3SlotInfo::MUL1,
+                            cuteafd_loader_io::Exl3Codebook::Mcg => native == cuteafd_ffi::V41Exl3SlotInfo::MCG,
+                            cuteafd_loader_io::Exl3Codebook::FitqF32 => false,
+                        },
                         (None, None) if meta.exl3_slots.is_none() => info.bits[..info.tier_count]
                             .iter()
                             .map(|b| *b as usize)
@@ -4472,43 +4494,131 @@ mod tests {
     /// The pointer slots of a separate top-k sum.
     const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
 
+    // A uniform layer still has two resident tiers in the ordinary layout.
+    // Its empty second tier is distinct from the absent third and fourth slots.
+    fn check_native_binding(meta: &Manifest, geometry: cuteafd_core::ExpertGeometry, tiers: [usize; 2]) -> Result<()> {
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        let experts = meta.experts;
+        let mut layout = V41Exl3Residency {
+            layer: V41Exl3Layer::Backbone(0), world: geometry.intermediate as usize / meta.intermediate, rank: 0,
+            ep_groups: 1, ep_rank: 0, codebook: meta.codebook()?, ergo_unit_major: false,
+            ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
+            resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,
+            intermediate: meta.intermediate, tiers: tiers.to_vec(),
+            projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
+            buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,
+                initial_words: (0..experts as i32).chain(std::iter::repeat_n(-1, experts)).cycle()
+                    .take(6 * experts).collect() }],
+        };
+        meta.validate_residency(&layout, geometry)?;
+        let guard = fake(0x1000, 64);
+        let (mut pointers, mut values) = (BTreeMap::new(), BTreeMap::new());
+        bind_slot_tiers(experts, &layout, |name| {
+            ensure!(!name.contains("srow"), "ordinary weights have no FITQ row scales");
+            Ok(if name == "unit_scales" { fake(0x2000, experts * 4) } else { fake(0x3000, 16) })
+        }, guard, &mut pointers, &mut values)?;
+        assert_eq!(values["total_experts"], (2 * experts) as i32);
+        assert_eq!(values["weight_num_experts"], (2 * experts) as i32);
+        assert_eq!(values["route_num_experts"], experts as i32);
+        assert_eq!([values["tier0_code"], values["tier1_code"]], tiers.map(|t| t as i32));
+        assert_eq!((values["tier1_gate_experts"], values["tier2_code"], values["tier3_code"]), (0, 0, 0));
+        assert_eq!(pointers.len(), 24);
+        assert_eq!(pointers["t0_w13_global_ptr"].ptr as usize, 0x2000);
+        assert_eq!(pointers["t1_w2_global_ptr"].ptr as usize, 0x2000);
+        assert_eq!(pointers["t2_w13_ptr"].ptr, guard.ptr);
+        let (core, scalars) = slot_core_slots();
+        assert_eq!(meta.objects[0].pointer_slots, core);
+        assert_eq!(meta.objects[0].scalar_slots, scalars);
+        layout.buffers[0].initial_words[2 * experts] = 1 << 9;
+        assert!(meta.validate_residency(&layout, geometry).is_err(), "empty tier cannot own an up row");
+        layout.buffers[0].initial_words[2 * experts] = 0;
+        layout.tiers[1] = tiers[0];
+        assert!(meta.validate_residency(&layout, geometry).is_err(), "duplicate tiers");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "set MUL1_DECODE_LAYOUTS to colon-separated packaged rank directories"]
     fn real_mul1_decode_slots_bind_ordinary_weights() -> Result<()> {
-        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let exports = Exl3Exports { int8_decode: true, ..Default::default() };
         for root in std::env::split_paths(&std::env::var_os("MUL1_DECODE_LAYOUTS").context("missing layouts")?) {
             for capacity in [1, 16, 64] {
                 exports.check_export(&root, capacity)?;
                 let path = exports.directory(&root, capacity).join("v41_exl3.json");
-                let raw = std::fs::read(path)?;
-                let meta: Manifest = serde_json::from_slice(&raw)?;
-                let experts = meta.experts;
-                let layout = V41Exl3Residency {
-                    layer: V41Exl3Layer::Backbone(0), world: 2304 / meta.intermediate, rank: 0,
-                    ep_groups: 1, ep_rank: 0,
-                    codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false,
-                    ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
-                    resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,
-                    intermediate: meta.intermediate, tiers: vec![25, 3],
-                    projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
-                    buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,
-                        initial_words: (0..experts as i32).chain(std::iter::repeat_n(-1, experts)).cycle()
-                            .take(6 * experts).collect() }],
-                };
-                meta.validate_residency(&layout, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
-                let guard = CuteafdDeviceBuffer { bytes: 64, ..Default::default() };
-                let (mut pointers, mut values) = (BTreeMap::new(), BTreeMap::new());
-                bind_slot_tiers(experts, &layout, |_| Ok(guard), guard, &mut pointers, &mut values)?;
-                assert_eq!(values["total_experts"], 768);
-                assert_eq!(values["weight_num_experts"], 768);
-                assert_eq!(values["route_num_experts"], 384);
-                assert_eq!((values["tier0_code"], values["tier1_code"]), (25, 3));
-                assert_eq!(pointers.len(), 24);
-                let (core, scalars) = slot_core_slots();
-                assert_eq!(meta.objects[0].pointer_slots, core);
-                assert_eq!(meta.objects[0].scalar_slots, scalars);
+                let meta: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
+                check_native_binding(&meta, cuteafd_core::ExpertGeometry::DEEPSEEK_V41, [25, 3])?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set EXL3_A16_LAYOUTS to colon-separated native m16/m256 package rank directories"]
+    fn real_native_a16_slots_bind_ordinary_weights() -> Result<()> {
+        use cuteafd_loader_io::Exl3Codebook;
+        let paths = std::env::var_os("EXL3_A16_LAYOUTS").context("missing native layouts")?;
+        let mut books = std::collections::BTreeSet::new();
+        for root in std::env::split_paths(&paths) {
+            let package: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("../manifest.json"))?)?;
+            let geometry = package["geometry"].as_str().and_then(cuteafd_core::ExpertGeometry::by_package_family)
+                .context("unknown EXL3 package geometry")?;
+            let mut manifests = Vec::new();
+            for cap in [16, 256] {
+                let exports = Exl3Exports::default();
+                exports.check_export(&root, cap)?;
+                let raw = std::fs::read(exports.directory(&root, cap).join("v41_exl3.json"))?;
+                let meta: Manifest = serde_json::from_slice(&raw)?;
+                let book = meta.codebook()?;
+                let tiers = if book == Exl3Codebook::Mul1 { [25, 3] } else { [4, 5] };
+                check_native_binding(&meta, geometry, tiers)?;
+                manifests.push(serde_json::from_slice(&raw)?);
+            }
+            books.insert(cuteafd_loader_placement::plan::fitq_decode::native_a16_package(&manifests)?
+                .context("missing native A16 package")?);
+        }
+        assert_eq!(books, [Exl3Codebook::Mcg, Exl3Codebook::Mul1].into_iter().collect());
+        Ok(())
+    }
+
+    #[test]
+    fn native_a16_slots_bind_both_codebooks_and_refuse_crossed_programs() -> Result<()> {
+        use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::{SlotClass, SlotKernel}};
+        use serde_json::json;
+        for (book, tiers) in [(Exl3Codebook::Mul1, [25, 3]), (Exl3Codebook::Mcg, [6, 2])] {
+            let menu = book.native_slot_menu().unwrap();
+            let mut programs = Vec::new();
+            for kernel in [SlotKernel::A16Decode, SlotKernel::A16Prefill] {
+                let mut doc = slot_program(SlotClass::M, kernel, 256);
+                for key in ["fitq_abi", "fitq2_routed_layout", "fitq2_slots"] { doc.as_object_mut().unwrap().remove(key); }
+                doc["codebook"] = book.marker().into();
+                doc["requires_route_preparation"] = true.into();
+                doc["bits"] = json!(menu);
+                doc["exl3_slots"] = json!({"abi_version": 1, "slot_count": 4, "slot_class": book.marker(),
+                    "menu": menu, "tile_order": "input_major", "path": kernel.path(), "kernel": kernel.kernel()});
+                if book == Exl3Codebook::Mcg {
+                    doc["compute"] = json!([12, 1]);
+                    doc["output_dtype"] = "bf16".into();
+                }
+                let meta: Manifest = serde_json::from_value(doc.clone())?;
+                let cap = meta.capacity as u32;
+                let exact = RoutedPrograms::from(Policy::Exact);
+                exact.check_export(cap, &doc)?;
+                check_native_binding(&meta, writer_geometry(), tiers)?;
+                for (path, bad) in [("/exl3_slots/menu", json!([2, 3])), ("/codebook", json!(null)),
+                    ("/exl3_slots/slot_class", json!("X")), ("/exl3_slots/tile_order", json!("n64_major")),
+                    ("/route_block", json!(32)), ("/warp_specialized", json!(!kernel.prefill())),
+                    ("/exl3_slots/path", json!("a8_prefill")), ("/bits", json!(tiers))] {
+                    let mut invalid = doc.clone();
+                    *invalid.pointer_mut(path).unwrap() = bad;
+                    assert!(exact.check_export(cap, &invalid).is_err(), "{path}");
+                    assert!(serde_json::from_value::<Manifest>(invalid)?.validate_native_contract().is_err(), "{path}");
+                }
+                programs.push(doc);
+            }
+            let package = cuteafd_loader_placement::plan::fitq_decode::native_a16_package;
+            assert_eq!(package(&programs)?, Some(book));
+            programs[1] = slot_manifest(SlotClass::M, 256);
+            assert!(package(&programs).is_err());
         }
         Ok(())
     }
