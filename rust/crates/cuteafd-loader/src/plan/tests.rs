@@ -1079,10 +1079,6 @@ fn boot_concurrency_full_plan_matrix() {
             Case { family: "ernie55_flash", label: "ernie55_flash", dir, topologies: &[(2, 0), (1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: Some(manifest), base_options: Some(options) }
         }),
         Box::new(|| {
-            let (dir, options) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
-            Case { family: "ling3", label: "ling3", dir, topologies: &[(1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
-        }),
-        Box::new(|| {
             let dir = tempfile::tempdir().unwrap();
             let options = ling33_plan_options(
                 dir.path(),
@@ -1195,7 +1191,7 @@ fn boot_concurrency_full_plan_matrix() {
     seen.insert("qwen4_moe");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
-        "ernie55_flash", "ling3", "ling33", "nemochonk"] {
+        "ernie55_flash", "ling33", "nemochonk"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
     for entry in family_registry::registry() {
@@ -2319,7 +2315,7 @@ fn native_mtp_selection_preserves_checkpoint_ownership() {
     for family in family_registry::registry().iter().filter(|family| family.id() != "step5") {
         for selected in ["off", "mtp", "dspark", "dflash2", "unknown"] {
             let previous = match (family.id(), selected) {
-                ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "ling3" | "nemochonk", "mtp") => DraftOwnership::NativeMtp,
+                ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "nemochonk", "mtp") => DraftOwnership::NativeMtp,
                 // Mistral Large 4's mtp_dspark ships in its own checkpoint.
                 ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini"
                     | "ernie55_flash", "dspark") => DraftOwnership::BundledDspark,
@@ -8768,13 +8764,6 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
             }
         }),
         Box::new(|| {
-            let (dir, options) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
-            Case {
-                family: "ling3", label: "ling3", dir, gpus: 1, ranks: 2,
-                manifest: None, base_options: Some(options), expected_min_bytes: 768 * MIB,
-            }
-        }),
-        Box::new(|| {
             let dir = tempfile::tempdir().unwrap();
             let mut options = ling33_plan_options(
                 dir.path(),
@@ -8856,8 +8845,6 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
                     } else if family == "step5" {
                         layout.context_tokens = 262_144;
                         layout.pool_tokens = Some(262_144);
-                    } else if family == "ling3" {
-                        layout.native_mtp_layers = 1;
                     } else if family == "nemochonk" {
                         layout.native_mtp_layers = 0;
                     }

@@ -10,7 +10,7 @@ use cuteafd_loader_io::formats::fitq2::{
     RotatedRows, fq6_vision_region_bytes, fq6_vision_suh_offset, fq6_vision_tiles_bytes,
     stage_fq6_tiles_into, unpack_signs_f16_range_into, validate_fq6_vision_geometry,
 };
-use cuteafd_loader_ling3::families::ling3::vision::is_vision_tensor;
+use cuteafd_loader_placement::media::ling::is_vision_tensor;
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
 use std::{
     collections::{BTreeMap, BTreeSet},

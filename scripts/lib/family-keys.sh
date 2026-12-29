@@ -71,8 +71,6 @@ family_kv_caches() {
     inkling2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m i8:i4mr' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
-    # Ling-3.2's engine has no BMS pages (#506).
-    ling3) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
     # The drafter's rings are windowed MLA records (no i4).
     ling33) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     # The rings of the DFlash2 drafter are windowed planes (no i4).
@@ -314,7 +312,7 @@ EOF
   # Kimi K3, Step-5 and Muse Spark (WIP slots only): the shared serve contract
   # and Spark workers, no media or family modes yet; Step-5 takes an opt-in
   # MTP depth, Muse a DFlash2 drafter and its partial-reply format.
-  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash || "$1" == ergo || "$1" == ling3 || "$1" == ling33 || "$1" == nemochonk || "$1" == glm54 ]]; then
+  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash || "$1" == ergo || "$1" == ling33 || "$1" == nemochonk || "$1" == glm54 ]]; then
     cat <<'EOF'
 ATTENTION_PLACEMENT
 SPARK_EXPERT_DOCKER_INFERENCE
@@ -367,7 +365,6 @@ EOF
     [[ "$1" != ernie55_flash ]] || printf '%s\n' TP2_DFLASH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != ergo ]] || printf '%s\n' ERGO_EXPERT_ACTIVATIONS ERGO_EXPERT_INPUT ERGO_SPARK_EXL3 SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != ling33 ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE VISION_REPLICAS MEDIA_CACHE_BYTES
-    [[ "$1" != ling3 ]] || printf '%s\n' SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != nemochonk ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != glm54 ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 DRAFT_CONTEXT_SLOTS DRAFT_SEQUENCES SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB VISION_REPLICAS MEDIA_CACHE_BYTES
     _spark_slot_keys HOST LANE_A
@@ -589,7 +586,7 @@ family_prefix_points() {
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
 family_prefill_mode() {
   case "$1" in
-    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3|muse_glimmer|ling3|nemochonk) echo units ;;
+    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3|muse_glimmer|nemochonk) echo units ;;
     glm5|glm5_flash|glm54|ling33|mimo_v2|ernie55_flash|ergo) echo units-span ;;
     *) echo legacy ;;
   esac
@@ -604,9 +601,9 @@ family_prefill_mode() {
 # the daemon's serve commands (commands/family.rs) are tested against it.
 DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepseek_v41 glm5 step5 mimo_v2 qwen4 qwen4_moe kimi_k3 ernie55_flash hy4 muse_spark ergo inkling2 muse_glimmer)
 # Wired families under qualification (lfm3, hy4_flash #648, inkling2_mini
-# #650: slower at C1, ling3 #506): `on` captures bucketed
+# #650: slower at C1): `on` captures bucketed
 # decode graphs, auto and off keep the fixed/exact ladder outside a measured profile.
-DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(lfm3 hy4_flash inkling2_mini ling3)
+DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(lfm3 hy4_flash inkling2_mini)
 # Families whose decode graphs are section graphs recorded per row bucket and nothing else
 # (glm54 #1212, ling33 #1399): auto and on say what they do, off is refused, and their
 # serve command has no switch to forward to.

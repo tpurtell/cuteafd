@@ -240,12 +240,6 @@ pub(crate) enum Commands {
     /// Qualify Ergo coordinator + expert forward, NLL/KL fidelity verdict, decode, and prefix restore.
     #[command(name = "ergo-golden", hide = true)]
     ErgoGolden(crate::families::ergo::golden::GoldenArgs),
-    /// Ling-3.2-flash text serving through the shared scheduler (refuses until its routed-expert owners exist).
-    #[command(name = "serve-ling3", hide = true)]
-    ServeLing3(crate::families::ling3::serve::ServeArgs),
-    /// Qualify a served Ling launch: byte identity of its shapes and prefix restores, and the fidelity verdict.
-    #[command(name = "ling3-golden", hide = true)]
-    Ling3Golden(crate::families::ling3::golden::GoldenArgs),
     /// Serve Mistral 5 NemoChonk text + native 3-step MoE MTP through the shared scheduler.
     #[command(name = "serve-nemochonk", hide = true)]
     ServeNemoChonk(crate::families::nemochonk::serve::ServeArgs),

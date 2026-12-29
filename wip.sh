@@ -25,8 +25,6 @@ wip_resolve_peerswarm_item_id() {
 }
 wip_resolve_peerswarm_item_id
 wip_toolchain_hash="$(python3 "$repo_root/scripts/build/dev-toolchain.py")"
-[[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" || "$CUTEAFD_WIP_LING3_SPARK_WORLDS" =~ ^[1-8](,[1-8])*$ ]] ||
-  release_die "CUTEAFD_WIP_LING3_SPARK_WORLDS expects comma-separated Spark rank counts in 1..8"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
 case "$audio_aot" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_AUDIO_AOT must be ON or OFF, got: $audio_aot" ;; esac
 bf16_families="${CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES:-}"
@@ -252,7 +250,7 @@ wip_config_scopes() (
   # scope from its cards, the staging config's SPARK_COUNT is the target host
   # union, not a serving TP world; derive family/checkpoint scopes at count 0
   # so a valid multi-card host union never fails single-config TP validation
-  # or adds unintended Spark-world variables (such as LING3_SPARK_WORLD).
+  # or adds unintended Spark-world variables.
   if [[ -v CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES \
      && -v CUTEAFD_WIP_EXPERT_FAMILIES \
      && -v CUTEAFD_WIP_GENERIC_SPARK_COUNTS \
@@ -509,7 +507,7 @@ wip_print_build_key_inputs() {
   printf 'spark-tp-roles %s\nbf16 %s\naudio %s\n' "$wip_spark_tp_roles" "$bf16_families" "$audio_aot"
   printf 'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=%s\n' "$wip_coordinator_expert_families"
   for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT GLM54_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
-    GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT LING33_AOT ERGO_AOT QWEN4_MOE_AOT NEMOCHONK_AOT MUSE_GLIMMER_AOT EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
+    GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING33_AOT ERGO_AOT QWEN4_MOE_AOT NEMOCHONK_AOT MUSE_GLIMMER_AOT EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
     VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do
     [[ "$key" != GLM54_AOT || "${CUTEAFD_WIP_GLM54_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != LING33_AOT || "${CUTEAFD_WIP_LING33_AOT:-OFF}" != OFF ]] || continue
@@ -521,7 +519,6 @@ wip_print_build_key_inputs() {
     [[ "$key" != HY4_AOT || "${CUTEAFD_WIP_HY4_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != ERNIE55F_AOT || "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != LFM3_AOT || "${CUTEAFD_WIP_LFM3_AOT:-OFF}" != OFF ]] || continue
-    [[ "$key" != LING3_AOT || "${CUTEAFD_WIP_LING3_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != ERGO_AOT || "${CUTEAFD_WIP_ERGO_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != QWEN4_MOE_AOT || "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != NEMOCHONK_AOT || "${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" != OFF ]] || continue
@@ -530,7 +527,6 @@ wip_print_build_key_inputs() {
     printf '%s=%s\n' "$local_name" "${!local_name:-<default>}"
   done
   # Keyed only when set away from its default, so every existing slot keeps its build key.
-  [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLDS"
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
   local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq"
   [[ "${CUTEAFD_WIP_FITQ_A8_DECODE-$default_fitq_a8_decode}" == "$default_fitq_a8_decode" ]] || printf 'CUTEAFD_WIP_FITQ_A8_DECODE=%s\n' "$CUTEAFD_WIP_FITQ_A8_DECODE"
@@ -2953,7 +2949,6 @@ build_coordinator() {
     -e "CUTEAFD_WIP_HY4_AOT=${CUTEAFD_WIP_HY4_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERNIE55F_AOT=${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" \
     -e "CUTEAFD_WIP_LFM3_AOT=${CUTEAFD_WIP_LFM3_AOT:-OFF}" \
-    -e "CUTEAFD_WIP_LING3_AOT=${CUTEAFD_WIP_LING3_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERGO_BMS=${CUTEAFD_WIP_ERGO_BMS:-OFF}" \
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
@@ -3087,7 +3082,7 @@ build_expert() (
   local build_command
   # Only the SM120 coordinator exports BMS. Override any persistent
   # container setting for the SM121 expert, including in a paired build.
-  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_LING3_SPARK_WORLDS:+ -e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}' '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"
   local seed_root
@@ -3114,7 +3109,7 @@ build_expert() (
     release_die "Spark WIP library linking on $seed_host failed"
   local qwen4_remote=()
   [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != ON ]] || qwen4_remote=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
-  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_LING3_SPARK_WORLDS=${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
+  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
     python3 /wip/source/scripts/build/build-process.py --channel --timeout 300 -- \
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source spark-expert "$slot" /wip/output/expert \

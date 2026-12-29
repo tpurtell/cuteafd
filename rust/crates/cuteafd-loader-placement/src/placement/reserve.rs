@@ -136,7 +136,7 @@ pub const UNTABLED_BASELINE: &str = "typical card baseline beyond the tables";
 pub fn untabled_baseline(family: &str) -> u64 {
     if !MemoryPolicy::current().unsampled_cards { return 0; }
     match family {
-        "nemochonk" | "ling3" => 110 << 20,
+        "nemochonk" => 110 << 20,
         _ => 68 << 20,
     }
 }

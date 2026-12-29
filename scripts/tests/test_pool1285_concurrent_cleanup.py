@@ -1678,62 +1678,6 @@ def test_v41_managed_launch_failure_trap_and_auto_gpu_rules(tmp_path, failure):
     assert r_32.returncode == 0, r_32.stderr
     assert "RTX layout: 1 GPU(s)" in r_32.stdout, r_32.stdout
 
-    # 4. OCR #7: Generic opt-in split family (`ling3`) under a 2-GPU managed lease with unset
-    # COORDINATOR_GPUS keeps explicit_split=0 and selects 1 GPU (not 2!), while explicit
-    # COORDINATOR_GPUS=0,1 opts into 2 GPUs!
-    ling_rev = "c" * 40
-    ling_snap = hf / "hub" / "models--org--ling3-test" / "snapshots" / ling_rev
-    ling_snap.mkdir(parents=True)
-    (hf / "hub" / "models--org--ling3-test" / "refs").mkdir(parents=True)
-    (hf / "hub" / "models--org--ling3-test" / "refs" / "main").write_text(ling_rev)
-    (ling_snap / "config.json").write_text(json.dumps({
-        "model_type": "bailing_moe_v3_vl",
-        "text_config": {
-            "model_type": "bailing_hybrid",
-            "num_hidden_layers": 8,
-            "first_k_dense_replace": 2,
-            "hidden_size": 4096,
-            "vocab_size": 32000,
-        },
-    }))
-    ling_cfg = tmp_path / "ling3.config"
-    ling_cfg.write_text(
-        "\n".join([
-            "MODEL_ID=org/ling3-test",
-            f"MODEL_REVISION={ling_rev}",
-            "SPECULATOR=off",
-            "VISION=off",
-            "AUDIO=off",
-            "ADDR=0.0.0.0:8000",
-            "EXPERT_PORT=19441",
-            "COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator:test",
-            "SPARK_EXPERT_DOCKER_INFERENCE=cuteafd-spark-expert:test",
-        ]) + "\n"
-    )
-    ling_env = base_env({
-        "PEERSWARM_RESOURCE_TICKET": "462",
-        "PEERSWARM_LOCKS_HELD": "gpu0,gpu1",
-        "PEERSWARM_SPARK_HOSTS": "",
-        "PEERSWARM_GPU_DEVICES": "0,1",
-        "FAKE_FAMILY": "ling3",
-    })
-    r_ling_auto = subprocess.run(
-        ["bash", str(repo / "run.sh"), "--config", str(ling_cfg), "--dry-run"],
-        cwd=repo, env=ling_env, capture_output=True, text=True, timeout=60,
-    )
-    assert r_ling_auto.returncode == 0, r_ling_auto.stderr
-    assert "note: ling3 head split is opt-in" in r_ling_auto.stderr, r_ling_auto.stderr
-    plan_auto = json.loads(r_ling_auto.stdout.strip().splitlines()[-1])
-    assert plan_auto["rtx"] == 1 and plan_auto["rtx_gpus"] == 1, plan_auto
-
-    r_ling_explicit = subprocess.run(
-        ["bash", str(repo / "run.sh"), "--config", str(ling_cfg), "--set", "COORDINATOR_GPUS=0,1", "--dry-run"],
-        cwd=repo, env=ling_env, capture_output=True, text=True, timeout=60,
-    )
-    assert r_ling_explicit.returncode == 0, r_ling_explicit.stderr
-    plan_explicit = json.loads(r_ling_explicit.stdout.strip().splitlines()[-1])
-    assert plan_explicit["rtx"] == 2 and plan_explicit["rtx_gpus"] == 2, plan_explicit
-
 
 def test_r2_ocr_and_harness_regressions(tmp_path, monkeypatch):
     """Focused regressions for OCR #1, #5, #6, #8, #9, #13, #15/16, Nit 1 + Claude I3, I4, I6, I7."""

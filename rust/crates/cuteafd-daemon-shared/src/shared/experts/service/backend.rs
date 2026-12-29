@@ -315,11 +315,6 @@ impl<'a> Weights<'a> {
                     ergo_rank_input(config)?, remaining)?)
             }
             Self::Exl3(weights) => {
-                if let Some(banks) = modules.exl3_banks() {
-                    return Ok(Execution::Exl3(banks.worker(
-                        library, weights.clone(), config.capacity as usize, compiled, remaining,
-                    )?));
-                }
                 let first = weights.first().context("EXL3 worker has no resident weights")?;
                 let plan = &first.layout;
                 if let Some(packages) = modules.fitq2_packages() {
@@ -1109,19 +1104,12 @@ pub(super) fn load_exl3<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig,
-    modules: &super::modules::WarmModules<'a>,
+    _modules: &super::modules::WarmModules<'a>,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
     let ergo_grouped = super::modules::is_ergo_spark_grouped(catalog, config.world)?;
-    let workspace = if let Some(banks) = modules.exl3_banks() {
-        spark_execution_workspace(config, |_, compiled, staging_rows, _| {
-            let device = banks.device_bytes(config.world, compiled)?;
-            let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
-                .context("EXL3 route staging overflow")?;
-            Ok((device, 0, staging))
-        })?
-    } else if ergo && !ergo_grouped {
+    let workspace = if ergo && !ergo_grouped {
         // The warmup already validated every required source-locked program.
         // Use the identical placement physical owner census, including the
         // entire F32 route plane and the admitted request rows.

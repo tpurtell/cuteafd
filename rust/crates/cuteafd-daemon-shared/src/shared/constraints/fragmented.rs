@@ -98,8 +98,8 @@ async fn native_fragmented_json_history() -> Result<()> {
             Family::Glm,
         ),
         (
-            "inclusionAI--Ling-3.2-flash",
-            "e3042e5f03c61d012b1574a0956bb03b16f464fc",
+            "inclusionAI--Ling-3.3-flash",
+            "dc830a57e4d00d675978946b7a48f33115a6af6c",
             Family::Ling,
         ),
     ] {

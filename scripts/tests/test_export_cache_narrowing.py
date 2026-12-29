@@ -617,7 +617,6 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
         "scripts/build/kernel-input-rules.json",
         "scripts/build/host-isa.sh",
         "scripts/build/mxfp4-layouts.json",
-        "scripts/build/package-ling3-spark.py",
         "scripts/build/package-qwen4moe-program-kit.py",
         "scripts/build/prepare-xgrammar-unicode.py",
         "scripts/build/spark-package-ranges.json",

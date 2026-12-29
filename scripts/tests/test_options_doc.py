@@ -39,7 +39,6 @@ FAMILIES = {
     "ERNIE": "ernie55_flash",
     "Ergo": "ergo",
     "LFM3": "lfm3",
-    "Ling": "ling3",
     "Ling-3.3": "ling33",
 }
 COLUMNS = list(FAMILIES)
@@ -237,7 +236,7 @@ def test_tp2_dflash_default_table_matches_supported_families():
 
 def test_graph_reserve_keys_are_separate_and_bounded_cache_families_only():
     # Families on the bounded graph cache (#1627) take the reserve keys.
-    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash", "ergo", "lfm3", "ling3", "ling33"}
+    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash", "ergo", "lfm3", "ling33"}
     for family in FAMILIES.values():
         keys = family_keys(family)
         assert "GRAPH_RESERVE" not in keys
@@ -550,7 +549,7 @@ def test_optional_levers_are_default_off_and_documented():
             elif key == "DECODE_ROWS":
                 assert lever["families"] == [
                     "V4.1", "V4", "GLM 5.3 / ML4", "GLM Flash", "MiniMax", "Inkling",
-                    "Inkling Mini", "Kimi K3", "Qwen4", "Muse", "Hy4-flash", "Hy4", "ERNIE", "Ergo", "LFM3", "Ling",
+                    "Inkling Mini", "Kimi K3", "Qwen4", "Muse", "Hy4-flash", "Hy4", "ERNIE", "Ergo", "LFM3",
                 ]
                 assert default == "auto"
                 assert "`DECODE_ROWS=128`" in lever["enable"]
@@ -639,7 +638,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             ok = run_bash(f'release_check_decode_graph_buckets {qualified_family} on "{value}"')
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
-    # Wired families (LFM3, Hy4-Flash #648, Inkling 2 Mini #650, Ling #506) let the Rust planner and daemon resolve the launch profile.
+    # Wired families (LFM3, Hy4-Flash #648, Inkling 2 Mini #650) let the Rust planner and daemon resolve the launch profile.
     for wired_family in wired_families:
         assert run_bash(f"family_supports_decode_graph_buckets {wired_family}").returncode != 0
         assert run_bash(f"family_wires_decode_graph_buckets {wired_family}").returncode == 0
@@ -1094,7 +1093,7 @@ def test_every_family_accepts_the_shared_draft_policy_key():
         assert removed not in MATRIX and removed not in launcher
     assert all(MATRIX["DRAFT_POLICY"].values())
     for family in ("deepseek_v4", "glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "step5",
-                   "muse_spark", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "lfm3", "ling3", "ling33"):
+                   "muse_spark", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "lfm3", "ling33"):
         assert "DRAFT_POLICY" in family_keys(family), family
 
 

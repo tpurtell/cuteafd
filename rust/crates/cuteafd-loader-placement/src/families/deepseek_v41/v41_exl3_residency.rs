@@ -68,8 +68,6 @@ pub struct V41Exl3Residency {
     /// the loader/push finalizer rearranges them before publishing readiness.
     #[serde(skip_serializing_if = "false_value")]
     pub ergo_unit_major: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ling_slice: Option<crate::family_options::LingLayerSlice>,
     /// Phase 1a Ergo Spark grouped MUL1 K45 resident ABI: ordinary K16/N16
     /// packed K4 payloads stored once under tier 0 with an empty K5 decoder
     /// slot, 7-row compact `RankUnits::Rotated` descriptors (`2*E` stride),
@@ -163,23 +161,6 @@ impl V41Exl3Residency {
         Ok((offsets, bytes))
     }
 
-    pub fn validate_ling_catalog_binding(&self, catalog: &OfficialV41Catalog) -> Result<()> {
-        let actual = catalog.exl3().context("missing EXL3 catalog")?
-            .ling_slice(self.layer, self.world, self.rank)?;
-        ensure!(actual == self.ling_slice, "Ling EXL3 residency/catalog mismatch");
-        if let Some(slice) = actual { self.validate_ling_slice(slice)?; }
-        Ok(())
-    }
-
-    fn validate_ling_slice(&self, slice: crate::family_options::LingLayerSlice) -> Result<()> {
-        ensure!(matches!(self.layer, V41Exl3Layer::Backbone(layer) if layer == slice.layer)
-            && self.world == slice.world && self.rank == slice.rank
-            && self.intermediate_start == slice.first && self.intermediate == slice.width
-            && self.unit_map.is_none() && self.codebook == cuteafd_loader_io::Exl3Codebook::Mul1
-            && self.tiers == [4] && self.projection_counts == [[self.experts; 3]], "Ling EXL3 resident slice does not match owner");
-        Ok(())
-    }
-
     /// Loads per projection, in order: `trellis`, `suh`, `svh`, and for FITQ
     /// its `fitq_srow` row scale.
     pub fn loads_per_projection(&self) -> usize {
@@ -210,14 +191,10 @@ impl V41Exl3Residency {
     }
 
     pub fn scratch_bytes(&self, catalog: &OfficialV41Catalog) -> Result<usize> {
-        self.validate_ling_catalog_binding(catalog)?;
         self.loads.iter().try_fold(0, |n, load| {
             let scratch = if let Some(map) = &self.unit_map {
                 catalog.exl3_tensor_gather(&load.tensor, map,
                     load.expert.context("compact EXL3 load lacks expert")?)?.scratch_bytes()
-            } else if let Some(slice) = self.ling_slice {
-                self.validate_ling_slice(slice)?;
-                catalog.exl3_tensor_slice_for_ling(&load.tensor, slice)?.scratch_bytes()
             } else {
                 catalog.exl3_tensor_slice(&load.tensor, self.world, self.rank)?.scratch_bytes()
             };
@@ -235,19 +212,13 @@ impl V41Exl3Residency {
         staging: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<usize> {
-        self.validate_ling_catalog_binding(catalog)?;
         let load = self
             .loads
             .get(index)
             .context("EXL3 load index out of range")?;
         if let Some((name, expected)) = self.trellis_marker(load)? {
             let mut marker = [0u8; 4];
-            if let Some(slice) = self.ling_slice {
-                self.validate_ling_slice(slice)?;
-                catalog.read_exl3_tensor_into_slice(&name, slice, &mut marker, &mut [])?;
-            } else {
-                catalog.read_exl3_tensor_into(&name, self.world, self.rank, &mut marker, &mut [])?;
-            }
+            catalog.read_exl3_tensor_into(&name, self.world, self.rank, &mut marker, &mut [])?;
             ensure!(
                 u32::from_le_bytes(marker) == expected,
                 "unsupported EXL3 {} marker for {name}",
@@ -258,9 +229,6 @@ impl V41Exl3Residency {
             ensure!(staging.len() >= load.bytes, "compact EXL3 staging too small");
             catalog.read_exl3_tensor_units_into(&load.tensor, map,
                 load.expert.context("compact EXL3 load lacks expert")?, staging, scratch)?
-        } else if let Some(slice) = self.ling_slice {
-            self.validate_ling_slice(slice)?;
-            catalog.read_exl3_tensor_into_slice(&load.tensor, slice, staging, scratch)?
         } else {
             catalog.read_exl3_tensor_into(&load.tensor, self.world, self.rank, staging, scratch)?
         };
@@ -386,23 +354,12 @@ struct ResidentBytesKey {
     experts: usize,
     tiers: Vec<usize>,
     compact_layer: Option<usize>,
-    ling_slice: Option<crate::family_options::LingLayerSlice>,
     balanced: bool,
     ergo_spark_mode: cuteafd_core::ErgoSparkExl3Mode,
     projections: Vec<(usize, usize, usize, usize)>,
 }
 
 impl V41Exl3Manifest {
-    pub fn ling_slice(&self, layer: V41Exl3Layer, world: usize, rank: usize)
-        -> Result<Option<crate::family_options::LingLayerSlice>> {
-        let Some(cfg) = &self.ling3 else { return Ok(None); };
-        let V41Exl3Layer::Backbone(layer) = layer else { anyhow::bail!("Ling EXL3 has no draft owner"); };
-        ensure!(self.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 && self.decoder_tiers == [4, 5]
-            && self.experts.intermediate == cfg.moe_intermediate && self.experts.hidden == cfg.hidden
-            && self.experts.experts == cfg.experts, "Ling EXL3 descriptor disagrees with config");
-        Ok(Some(crate::family_options::LingLayerSlice::from_meta(cfg, layer, world, rank)?))
-    }
-
     fn default_ergo_spark_mode(&self, world: usize) -> Result<cuteafd_core::ErgoSparkExl3Mode> {
         if self.experts.geometry()?.family() == Some("ergo") {
             cuteafd_core::resolve_ergo_spark_exl3_mode(true, world).map_err(anyhow::Error::msg)
@@ -448,7 +405,6 @@ impl V41Exl3Manifest {
         (0..world).map(|rank| {
             let mut key = signature.clone();
             key.rank = rank;
-            key.ling_slice = self.ling_slice(layer, world, rank)?;
             self.resident_bytes_for_key(layer, key)
         }).collect()
     }
@@ -487,7 +443,6 @@ impl V41Exl3Manifest {
                     .context("missing EXL3 resident projection")?;
                 Ok((p.kind.slot(), p.bits, p.input_features, p.output_features))
             }).collect::<Result<Vec<_>>>()?;
-        let ling_slice = self.ling_slice(layer, world, rank)?;
         let effective_mode = if balanced && self.experts.geometry()?.family() == Some("ergo") {
             mode
         } else {
@@ -495,8 +450,8 @@ impl V41Exl3Manifest {
         };
         Ok(ResidentBytesKey { world, rank, codebook: self.codebook, hidden: self.experts.hidden,
             intermediate: self.experts.intermediate, experts, tiers: self.tiers_for(draft).to_vec(),
-            compact_layer: (ling_slice.is_none() && balanced && self.experts.intermediate / 128 % world != 0).then_some(index),
-            ling_slice, balanced, ergo_spark_mode: effective_mode, projections })
+            compact_layer: (balanced && self.experts.intermediate / 128 % world != 0).then_some(index),
+            balanced, ergo_spark_mode: effective_mode, projections })
     }
 
     fn resident_bytes_for_key(&self, layer: V41Exl3Layer, key: ResidentBytesKey) -> Result<u64> {
@@ -536,7 +491,7 @@ impl V41Exl3Manifest {
         }
         let ergo_spark_grouped = is_ergo && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
         let mut plan = self.build_residency(layer, world, rank, ergo_spark_grouped)?;
-        if plan.ling_slice.is_some() || self.experts.intermediate / 128 % world == 0 {
+        if self.experts.intermediate / 128 % world == 0 {
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped EXL3 requires compact TP6 storage");
             return Ok(plan);
         }
@@ -688,15 +643,10 @@ impl V41Exl3Manifest {
         // (actual K4 payload stored once, zero K5 weights, no `gate_suh`).
         let is_ergo = shape.geometry()?.family() == Some("ergo");
         let ergo_unit_major = is_ergo && !ergo_spark_grouped;
-        let ling_slice = self.ling_slice(layer, world, rank)?;
         let layer_tiers = self.tiers_for(draft);
         let slots = (if draft { self.draft_fitq2_abi } else { self.fitq2_abi })
             == crate::formats::fitq2::Fitq2RoutedAbi::Slots;
-        let tiers = if ling_slice.is_some() {
-            // Ling binds K4-only class banks. The K45 export accepts a zero
-            // K5 extent, so its descriptor and rotation stride is just E.
-            vec![4]
-        } else if is_ergo {
+        let tiers = if is_ergo {
             ensure!(self.codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                 && projections.iter().flatten().all(|projection| projection.bits == 4),
                 "Ergo EXL3 residency requires all expert projections K4 MUL1");
@@ -721,8 +671,7 @@ impl V41Exl3Manifest {
         };
         // Descriptor and rotation copies: E x T on the two-tier layout, one E-row set in the slot ABI.
         let copies = if slots { 1 } else { tiers.len() };
-        let partition = if let Some(slice) = ling_slice { slice.range() }
-            else { projections[0][0].intermediate_partition(world, rank)? };
+        let partition = projections[0][0].intermediate_partition(world, rank)?;
         let width = partition.end - partition.start;
         let hidden = shape.hidden;
         let mut counts = vec![[0; 3]; tiers.len()];
@@ -734,13 +683,7 @@ impl V41Exl3Manifest {
             for p in row {
                 let projection = p.kind.slot();
                 ensure!(
-                    if ling_slice.is_some() {
-                        p.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 && p.bits == 4
-                            && match p.kind {
-                                V41Exl3ProjectionKind::Down => p.input_features == shape.intermediate && p.output_features == hidden,
-                                _ => p.output_features == shape.intermediate && p.input_features == hidden,
-                            }
-                    } else { p.intermediate_partition(world, rank)? == partition },
+                    p.intermediate_partition(world, rank)? == partition,
                     "inconsistent EXL3 intermediate partition"
                 );
                 let tier = tier_index(&tiers, p.bits)
@@ -892,7 +835,6 @@ impl V41Exl3Manifest {
             ep_rank: 0,
             codebook: self.codebook,
             ergo_unit_major,
-            ling_slice,
             ergo_spark_grouped,
             fitq2_abi: if slots { crate::formats::fitq2::Fitq2RoutedAbi::Slots } else { Default::default() },
             partial_residency: false,
@@ -1169,7 +1111,6 @@ pub(super) mod tests {
             draft_fitq2_abi: Default::default(),
             projections,
             storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::GptqModel,
-            ling3: None,
             resident_bytes: Default::default(),
         }
     }

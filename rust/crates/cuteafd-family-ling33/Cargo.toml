@@ -27,6 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-ling33 = { path = "../cuteafd-loader-ling33", features = ["test-support"] }

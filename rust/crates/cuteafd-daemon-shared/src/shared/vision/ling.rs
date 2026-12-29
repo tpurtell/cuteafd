@@ -1,12 +1,12 @@
 //! Ling's still-image tower has a separate top-level projector. Mount and
 //! push use the same packed offsets for both prefixes and the rotary table.
 use super::*;
-use cuteafd_loader_ling3::families::ling3::vision::{
+use cuteafd_loader_placement::media::ling::{
     LingVisionPlan, VisionReadTransform, is_vision_tensor,
 };
 
 impl TowerSpec {
-    /// Bundled Bailing tower. Ling-3.2 still requires explicit qualification.
+    /// Bundled Bailing tower (Ling-3.3-flash).
     pub fn ling_still(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         Self::ling_still_with_manifest(snapshot, None, max_tokens)
     }
@@ -349,12 +349,18 @@ mod tests {
 
     #[test]
     fn ling_push_uses_projector_and_tower_shards_without_text() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{LingModel, ling_model};
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        std::fs::write(
-            root.join("config.json"),
-            include_bytes!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json"),
-        )?;
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/launch-families.json"
+        ))?;
+        let flash33 = cases
+            .iter()
+            .map(|case| &case["config"])
+            .find(|cfg| ling_model(cfg) == Some(LingModel::Flash33))
+            .expect("missing Ling-3.3 config");
+        std::fs::write(root.join("config.json"), serde_json::to_vec(flash33)?)?;
         let header: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/ling3/fixtures/official-vision-headers.json"
         ))?;
@@ -424,25 +430,17 @@ mod tests {
             );
         }
         assert_eq!(spec.native.weight_bytes, 903_927_880);
+        assert_eq!(spec.native.geometry_reserved, 1);
         super::super::constants::assert_original_table(&spec);
         super::super::push::tests::assert_vision_plan(root, &spec);
-        assert!(TowerSpec::from_snapshot(root, 4096).is_err());
+        assert_eq!(TowerSpec::from_snapshot(root, 4096)?.native.weight_bytes, 903_927_880);
 
-        // Identical headers, different position interpolation and cache identity.
-        use cuteafd_loader_placement::plan::checkpoint::header_policy::{LingModel, ling_model};
-        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../../cuteafd-loader/tests/fixtures/launch-families.json"
-        ))?;
-        let flash33 = cases
-            .iter()
-            .map(|case| &case["config"])
-            .find(|cfg| ling_model(cfg) == Some(LingModel::Flash33))
-            .expect("missing Ling-3.3 config");
-        std::fs::write(root.join("config.json"), serde_json::to_vec(flash33)?)?;
-        let spec33 = TowerSpec::ling_still(root, 4096)?;
-        assert_eq!(spec.native.geometry_reserved, 0);
-        assert_eq!(spec33.native.geometry_reserved, 1);
-        assert_ne!(spec.encoder_id("same", 120), spec33.encoder_id("same", 120));
+        // Retired Ling-3.2 config (no compressed indexer) is refused by both entry points.
+        let mut retired = flash33.clone();
+        retired["text_config"].as_object_mut().unwrap().remove("index_compress_ratio");
+        std::fs::write(root.join("config.json"), serde_json::to_vec(&retired)?)?;
+        assert!(TowerSpec::ling_still(root, 4096).is_err());
+        assert!(TowerSpec::from_snapshot(root, 4096).is_err());
         Ok(())
     }
 

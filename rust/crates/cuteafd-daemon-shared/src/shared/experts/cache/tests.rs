@@ -174,7 +174,6 @@ fn make_synthetic_layer_init(
         ep_rank: 0,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
-        ling_slice: None,
         ergo_spark_grouped: false,
         fitq2_abi: Default::default(),
         partial_residency: true,

@@ -198,7 +198,9 @@ impl Family for Ling33 {
         config: &Value,
         checkpoint: Option<&Checkpoint>,
     ) -> Option<Result<cuteafd_loader_placement::ExpertCatalog>> {
-        if checkpoint.is_some_and(|cp| cp.view.as_ref().is_some_and(|v| v.fitq2().is_some())) {
+        if checkpoint.is_some_and(|cp| cp.view.as_ref().is_some_and(|v| v.fitq2().is_some()))
+            || cuteafd_loader_io::formats::fitq2::detected(config)
+        {
             return None;
         }
         Some(Ling33Config::from_hf(config).and_then(|cfg| {

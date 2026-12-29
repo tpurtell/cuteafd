@@ -1,4 +1,4 @@
-//! Bailing image spans, temporal grids and absolute 3D positions for Ling-3.2 and Ling-3.3.
+//! Bailing image spans, temporal grids and absolute 3D positions for Ling-3.3.
 mod video;
 mod serving;
 pub use serving::{prepare_clip, ClipEncoder};
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_api::openai::{NativeRequest, media::MediaPreparer};
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
 use cuteafd_loader_io::media::{ExpandedMediaPrompt, SpanExpander};
-use cuteafd_loader_ling3::families::ling3::vision::LingMediaConfig;
+use cuteafd_loader_placement::media::ling::LingMediaConfig;
 use cuteafd_loader_placement::plan::checkpoint::header_policy::LingModel;
 use std::{path::Path, sync::Arc};
 
@@ -45,24 +45,18 @@ pub struct VideoSampling {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoPolicy {
-    Flash32,
     Flash33,
 }
 
 impl VideoPolicy {
     pub fn max_frames(self) -> usize {
         match self {
-            Self::Flash32 => 32,
             Self::Flash33 => 512,
         }
     }
 }
 
 impl VideoSampling {
-    pub fn new(source_frames: usize, fps: f64) -> Result<Self> {
-        Self::sample(VideoPolicy::Flash32, source_frames, fps)
-    }
-
     pub fn timestamps(&self) -> &[f64] {
         &self.timestamps
     }
@@ -287,12 +281,14 @@ impl StillProcessor {
         // dc830a57 get_rope_index repeats each video grid by T and replaces
         // T with one iff interleaved. Each pair then has a timestamp and
         // wrappers. Never silently apply this cursor to a temporal stack.
-        if cfg.model == LingModel::Flash33 {
-            ensure!(
-                config["text_config"]["use_interleaved_frame_timestamp"] == true,
-                "Ling-3.3 requires interleaved temporal grids"
-            );
-        }
+        ensure!(
+            cfg.model == LingModel::Flash33,
+            "Ling-3.2-flash is no longer supported; serve inclusionAI/Ling-3.3-flash"
+        );
+        ensure!(
+            config["text_config"]["use_interleaved_frame_timestamp"] == true,
+            "Ling-3.3 requires interleaved temporal grids"
+        );
         let markers = SpanExpander::from_config(&config, cfg.vocab.try_into()?)?;
         let video_id = |name: &str| -> Result<u32> {
             Ok(config[name]
@@ -309,11 +305,7 @@ impl StillProcessor {
             preparer,
             markers,
             hidden: cfg.hidden,
-            policy: if cfg.model == LingModel::Flash33 {
-                VideoPolicy::Flash33
-            } else {
-                VideoPolicy::Flash32
-            },
+            policy: VideoPolicy::Flash33,
             video,
             snapshot: snapshot.to_owned(),
         })
@@ -647,17 +639,6 @@ impl StillProcessor {
 }
 
 impl Positions {
-    /// Ling-3.2 only. For 3.3 use StillProcessor::positions.
-    /// Called at the shared scheduler's ready boundary, after the async waiter
-    /// has reconciled prefix coverage. Restored spans still shift later rows.
-    pub fn from_request(
-        tokens: &[u32],
-        job: &NativeRequest,
-        media: &RequestMedia,
-    ) -> Result<Positions> {
-        Self::from_request_for(VideoPolicy::Flash32, tokens, job, media)
-    }
-
     pub fn from_request_for(
         policy: VideoPolicy,
         tokens: &[u32],
@@ -690,9 +671,8 @@ impl Positions {
     }
 }
 
-/// Sparse Bailing get_rope_index. The 3.2 cursor advances by the longer
-/// merged edge. In 3.3 each temporal grid advances it by one and H/W are
-/// centered on T. KV slots always use the uncompressed token offset.
+/// Sparse Bailing get_rope_index. In Ling-3.3 each temporal grid advances the
+/// cursor by one and H/W are centered on T. KV slots always use the uncompressed token offset.
 #[derive(Clone, Default, Debug)]
 pub struct Positions(Vec<Grid>);
 
@@ -720,7 +700,6 @@ impl Positions {
     ) {
         let skipped = self.0.last().map_or(0, |grid| grid.skipped);
         let (advance, center) = match policy {
-            VideoPolicy::Flash32 => (height.max(width), [0, 0]),
             VideoPolicy::Flash33 => (1, [height, width].map(|n| ((n - 1) / 2) as i64)),
         };
         self.0.push(Grid {

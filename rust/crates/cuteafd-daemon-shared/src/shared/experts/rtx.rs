@@ -24,8 +24,6 @@ pub mod draft;
 pub mod exl3;
 pub mod fp8moe;
 pub mod landed;
-pub mod ling_exl3;
-pub mod ling_whole;
 pub mod native;
 pub mod pair;
 pub mod owner_tp2;

@@ -163,7 +163,6 @@ COPY .cuteafd-release-image/V41_EXPERT_AOT.json /opt/cuteafd/share/V41_EXPERT_AO
 COPY .cuteafd-release-image/V41_EXPERT_WORKSPACES /opt/cuteafd/share/V41_EXPERT_WORKSPACES
 COPY .cuteafd-release-image/V41_EXPERT_TP_AOT.json /opt/cuteafd/share/V41_EXPERT_TP_AOT.json
 COPY .cuteafd-release-image/V41_FP8_AOT.json /opt/cuteafd/share/V41_FP8_AOT.json
-COPY .cuteafd-release-image/ling3/ /opt/cuteafd/share/ling3/
 # The Qwen4 MoE ProgramKit beside PROGRAMS.json (empty without CUTEAFD_RELEASE_QWEN4_MOE_AOT=ON).
 COPY .cuteafd-release-image/qwen4moe/ /opt/cuteafd/share/qwen4moe/
 COPY .cuteafd-release-image/PROGRAMS*.json /opt/cuteafd/share/

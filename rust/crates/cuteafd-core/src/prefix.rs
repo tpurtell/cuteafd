@@ -1924,16 +1924,6 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         summary_reason: "lfm3 supports opt-in KV_TIER=host-ddr5|ddr5 with vaulted short-conv, SWA-ring, and optional BMS open-page positional marks bounded within HOST_CACHE_BYTES on 1x/2x RTX (no Spark peers; KV_TIER=spark|spark-ddr5 and ELASTIC_VMM=on fail closed; #1521)",
     },
     FamilyKvTierDescriptor {
-        family: "ling3",
-        page_kind: KvTierPageKind::MlaHybridWithMarks,
-        uses_shared_scheduler: true,
-        supports_spark_kv_vault: false,
-        supports_kv_tier_host_ddr5: false,
-        supports_kv_tier_spark: false,
-        requires_host_mark_budget: true,
-        summary_reason: "ling3 carries positional KDA recurrent and conv-tail marks (and optional pooled draft pages / BMS marks); family KV-tier wiring and vaulted draft payloads are not yet implemented (#1521)",
-    },
-    FamilyKvTierDescriptor {
         family: "ling33",
         page_kind: KvTierPageKind::MlaHybridWithMarks,
         uses_shared_scheduler: true,
@@ -2076,8 +2066,8 @@ mod kv_tier_spec_tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn catalog_covers_all_23_unique_families_with_explicit_reasons() {
-        assert_eq!(ALL_FAMILY_KV_TIER_DESCRIPTORS.len(), 23);
+    fn catalog_covers_all_22_unique_families_with_explicit_reasons() {
+        assert_eq!(ALL_FAMILY_KV_TIER_DESCRIPTORS.len(), 22);
         let mut seen = BTreeSet::new();
         for d in ALL_FAMILY_KV_TIER_DESCRIPTORS {
             assert!(seen.insert(d.family), "duplicate family descriptor: {}", d.family);
