@@ -2412,12 +2412,15 @@ activate that drafter.
 - **What a code adds:** for each matrix shape one 16-bit program and one INT8 prefill program (plus a 16-bit live-row
   twin on Hy4-flash and GLM 5.3 Flash): 41 programs and 19 twins for Hy4-flash, 37 programs and 18 twins for GLM 5.3
   Flash, 25 programs (13 16-bit, 12 INT8 prefill) for GLM-5.4, and 29 programs (15 16-bit, 14 INT8 prefill) for
-  Ling-3.3. Hy4-flash's `kv_b`, which is decoded once while loading, and the vocabulary head have neither a twin nor an
+  Ling-3.3. Qwen4 MoE adds 15 programs (8 16-bit, 7 INT8 prefill), NemoChonk adds 80 (42 and 38), and
+  Muse-Glimmer adds 20 (10 and 10) plus 10 live-row twins. Hy4-flash's `kv_b`, which is decoded once while loading, and the vocabulary head have neither a twin nor an
   INT8 program.
-- **INT8 decode:** regular SM120 coordinator builds (`glmf`, `hy4f`, `glm54`, and `ling33` in `CUTEAFD_FITQ_A8_DECODE`
+- **INT8 decode:** regular SM120 coordinator builds (`glmf`, `hy4f`, `glm54`, `ling33`,
+  `qwen4moe`, `nemochonk` and `glimmer` in `CUTEAFD_FITQ_A8_DECODE`
   by default) also add the INT8 decode programs of each code: 34 more for Hy4-flash and GLM 5.3 Flash, 48 more for
   GLM-5.4 (24 exact plus 24 live-row twins, covering both single matrices and stacked `gate_proj`/`up_proj` launches),
-  and 54 more for Ling-3.3 (27 exact plus 27 live-row twins). Matrices that share a launch (KDA `q` and `k`, gate and
+  and 54 more for Ling-3.3 (27 exact plus 27 live-row twins). In separate family builds Qwen4 MoE adds 13,
+  NemoChonk adds 61 and Muse-Glimmer adds 15, each with as many more live-row twins when enabled. Matrices that share a launch (KDA `q` and `k`, gate and
   up) must have one code for it; in different codes each runs alone, with the same bits.
 - **What runs:** decode and verify steps run the same programs at every row count, at 16 bits unless
   [`EXL3_DECODE`](#fitq-int8-decode) asks for INT8, and prefill follows `EXL3_PREFILL`, as for `fq6`. The memory plan

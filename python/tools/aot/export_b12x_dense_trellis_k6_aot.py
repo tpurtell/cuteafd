@@ -1119,9 +1119,6 @@ def fitq_extra_families(families, codes):
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
-    unowned = sorted(set(codes).difference(*(fitq_extra_codes(family) for family in active)))
-    if unowned:
-        raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the dense families {', '.join(active)}")
     return active
 
 
@@ -1135,11 +1132,10 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     )
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
-        owners = tuple(family for family in active if code in fitq_extra_codes(family))
         # Filter before deduplicating so a non-FITQ shape (Hy4-flash draft)
         # cannot hide a FITQ projection of the same geometry (NemoChonk attention).
         shapes = {}
-        for family in owners:
+        for family in active:
             for item in shapes_for((family,)):
                 if _bits(item) == 6 and "fitq_q4k6" in _codebooks(item[0]):
                     shapes.setdefault(_key(item), item)

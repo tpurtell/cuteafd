@@ -1,7 +1,7 @@
 //! Qwen4 MoE native FITQ 2.0 streaming weight staging wired onto `#1061`
 //! (`cuteafd_daemon_shared::shared::fitq2_staging`).
 //!
-//! Streams exact (`Kind::Exact`), dense keep-list (`fq6` / `plain8`, `CoreSplit::Whole`),
+//! Streams exact (`Kind::Exact`), dense keep-list (per-projection FITQ codes, `CoreSplit::Whole`),
 //! and routed MoE (`fq2p5+fq3p5`, `fq3p5+fq4p5`, flat `fq3p5`, `fq4+fq6`, `fq2+fq3`, etc.,
 //! both split `gate/up` and fused `gate_up`, `1/2` RTX and `1/2/4/8` Sparks including
 //! EP2 x TP4 on 8 Sparks) directly into preplanned `HostArenaSink` or `DeviceWeightArena`
@@ -670,7 +670,7 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
         None => (BTreeMap::new(), 0),
     };
 
-    // 2. Dense keep-list projections (`fq6` / `plain8`) straight into dense DeviceWeightArena.
+    // 2. Dense keep-list projections (per-projection FITQ codes) straight into dense DeviceWeightArena.
     let (dense_weights, dense_stats) = stage_dense_projections_to_device_arena(
         device,
         snapshot,
@@ -768,7 +768,7 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
 
 /// Fail-closed ABI-guarded staging entrypoint:
 /// 1. Verifies the installed C5/C6 FITQ 2.0 program bank (`fitq_abi == 1`, all 7
-///    compact-core stage programs, dense `fq6`/`plain8` programs, and RTX/Spark
+///    compact-core stage programs, dense FITQ programs, and RTX/Spark
 ///    `v41_exl3.json` manifests).
 /// 2. Opens `snapshot` via [`CheckpointView::select`] (`CoreView::Original`), validating
 ///    `config.json`, `fitq_manifest.json`, `model.safetensors.index.json`, optional
@@ -822,7 +822,7 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
     Ok((bank, staged))
 }
 
-/// Preplanned per-RTX-rank dense (`fq6` / `plain8`) and exact coordinator [`DeviceWeightArena`]s
+/// Preplanned per-RTX-rank dense (per-projection FITQ codes) and exact coordinator [`DeviceWeightArena`]s
 /// allocated once BEFORE any FITQ 2.0 H2D weight streaming begins.
 pub struct Qwen4Fitq2CoreArenas<'a> {
     pub dense: Vec<DeviceWeightArena<'a>>,
@@ -879,7 +879,7 @@ impl<'a> Qwen4Fitq2CoreArenas<'a> {
     }
 }
 
-/// Completed live native FITQ 2.0 coordinator core mount (dense `fq6`/`plain8` keep-list +
+/// Completed live native FITQ 2.0 coordinator core mount (dense FITQ keep-list +
 /// exact coordinator operands + GPU `TokenEmbedding`), with ZERO legacy `Exl3Catalog` and
 /// single-representation compact residency verified.
 pub struct MountedFitq2Core<'a> {
@@ -1089,7 +1089,7 @@ impl<'a> ExactStreamUploader<'a> {
     }
 }
 
-/// Mount all Qwen4 MoE native FITQ 2.0 dense keep-list (`fq6`/`plain8`, FP32 `s_row`,
+/// Mount all Qwen4 MoE native FITQ 2.0 dense keep-list (FITQ, FP32 `s_row`,
 /// single-owner `#1061` streaming), exact coordinator operands (norms, HC mixers, GDN `w_ba`
 /// and F32-widened `conv_w`/`a_log`/`dt_bias`, router `gate`, `shared.w_gate`, optional PLE
 /// exact operands), and GPU `TokenEmbedding` into preplanned [`Qwen4Fitq2CoreArenas`] with

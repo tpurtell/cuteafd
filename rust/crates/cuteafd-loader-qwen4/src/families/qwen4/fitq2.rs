@@ -2782,7 +2782,20 @@ pub mod test_fixture {
         write_snapshot_with_codes(dir, spec, draft, |_| spec.core_code)
     }
 
-    pub(super) fn write_snapshot_with_codes(
+    /// Only layer zero has a uniform shared gate/up pair. The remaining pairs must launch separately.
+    pub fn write_mixed_dense_snapshot(dir: &Path) -> Result<()> {
+        let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        spec.own_sign = Some("model.language_model.layers.5.mlp.shared_expert.up_proj");
+        write_snapshot_with_codes(dir, &spec, None, |stem| match stem {
+            "lm_head" | "model.language_model.layers.0.mlp.shared_expert.up_proj" => "fq4",
+            _ if stem.ends_with(".shared_expert.gate_proj") => "fq4",
+            _ if stem.ends_with(".shared_expert.up_proj") => "fq0p75",
+            _ if stem.ends_with(".shared_expert.down_proj") => "plain8",
+            _ => "fq6",
+        })
+    }
+
+    fn write_snapshot_with_codes(
         dir: &Path,
         spec: &Qwen4Fitq2FixtureSpec,
         draft: Option<(MtpFixtureCore, &[usize])>,
@@ -3390,12 +3403,22 @@ pub mod test_fixture {
         dense_ship_a8: bool,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<PathBuf> {
+        install_dense_bank(root, class, &[core_code], rtx_ship_a8, spark_ship_a8, dense_abi, dense_ship_a8, tile_order)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_dense_bank(
+        root: &Path,
+        class: SlotClass,
+        codes: &[&str],
+        rtx_ship_a8: bool,
+        spark_ship_a8: bool,
+        dense_abi: u64,
+        dense_ship_a8: bool,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<PathBuf> {
         fs::create_dir_all(root)?;
         let manifest_path = root.join("PROGRAMS.json");
-        let marker = dense_marker(core_code)?;
-        let core_bits = cuteafd_loader_io::formats::exl3_storage::core_width(marker);
-        let core_book = Exl3Codebook::FitqF32.native_name(marker);
-
         // Unique (shape_name, K, N, out_dt, is_head) geometries for Qwen4-35B-A3B keep-list.
         let dense_shapes = [
             ("qwen4moe_lm_head", 2048usize, 248_320usize, "f32", true),
@@ -3533,7 +3556,12 @@ pub mod test_fixture {
 
         let mut row_policies = Vec::new();
         let mut emitted_io = BTreeSet::new();
-        for (shape, k, n, out_dt, is_head) in dense_shapes {
+        for (core_code, (shape, k, n, out_dt, is_head)) in codes.iter().flat_map(|&code| {
+            dense_shapes.into_iter().map(move |shape| (code, shape))
+        }) {
+            let marker = dense_marker(core_code)?;
+            let core_bits = cuteafd_loader_io::formats::exl3_storage::core_width(marker);
+            let core_book = Exl3Codebook::FitqF32.native_name(marker);
             if shape == "qwen4moe_mtp_fc" && core_code != "fq6" { continue; }
             let core_name = format!("trellis_{shape}_{core_book}");
             let in_name = format!("trellis_input_k{k}_bf16_fitq2");
@@ -3683,7 +3711,7 @@ pub mod test_fixture {
     }
 
     /// Add what an export with `--fitq-a8-decode` adds to an installed bank: the dense INT8 decode core of every
-    /// projection but the head, their input step per input width, and the routed `m<capacity>-a8-decode` siblings of
+    /// projection but the head, their input step per (input width, codebook), and the routed `m<capacity>-a8-decode` siblings of
     /// every RTX and Spark layout.
     pub fn add_int8_decode_programs(manifest_path: &Path, class: SlotClass) -> Result<()> {
         add_int8_decode_cores(manifest_path)?;
@@ -3693,17 +3721,22 @@ pub mod test_fixture {
     pub fn add_int8_decode_cores(manifest_path: &Path) -> Result<()> {
         let mut manifest: Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
         let mut cores = Vec::new();
-        let mut owners = BTreeMap::<usize, (usize, Value)>::new();
+        // The input step owns counters for the largest projection sharing (K, codebook).
+        let mut owners = BTreeMap::<(usize, String), (usize, Value)>::new();
+        let suffix = |book: &str| if book == "fitq_q4k6" { String::new() } else { format!("_{book}") };
+        let input = |k, book: &str| format!("trellis_input_k{k}{}_a8_decode", suffix(book));
         let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().context("row policies")?;
         for policy in policies.iter().filter(|policy| policy["shape"] != "qwen4moe_lm_head") {
             let [k, n] = ["input_features", "output_features"].map(|key| policy[key].as_u64().unwrap_or(0) as usize);
-            let owner = owners.entry(k).or_insert((n, policy["codebook"].clone()));
+            let book = policy["codebook"].as_str().context("codebook")?.to_owned();
+            let owner = owners.entry((k, book)).or_insert((n, policy["bits"].clone()));
             owner.0 = owner.0.max(n);
         }
-        for (&k, (n, codebook)) in &owners {
+        for ((k, codebook), (n, _)) in &owners {
+            let k = *k;
             let pointers = ["x", "suh", "scratch"].map(|p| json!({"name": p}));
             cores.push(json!({
-                "name": format!("dense_trellis_k6_trellis_input_k{k}_a8_decode"),
+                "name": format!("dense_trellis_k6_{}", input(k, codebook)),
                 "capacity_rows": 64,
                 "geometry": {"activation_precision": "int8_k128", "input_features": k, "output_features": n,
                     "codebook": codebook, "max_rows": 64, "exact_row_cap": 64},
@@ -3717,7 +3750,9 @@ pub mod test_fixture {
             let core = policy["native_program"].as_str().context("native program")?.to_owned();
             let [k, n] = ["input_features", "output_features"].map(|key| policy[key].as_u64().unwrap_or(0) as usize);
             policy["a8_decode_program"] = json!(format!("{core}_a8_decode"));
-            policy["a8_decode_input"] = json!(format!("trellis_input_k{k}_a8_decode"));
+            let book = policy["codebook"].as_str().context("codebook")?.to_owned();
+            policy["a8_decode_input"] = json!(input(k, &book));
+            let counters = owners[&(k, book)].0 == n;
             let pointers = ["payload", "scratch", "output"].map(|p| json!({"name": p}));
             cores.push(json!({
                 "name": format!("dense_trellis_k6_{core}_a8_decode"),
@@ -3725,22 +3760,27 @@ pub mod test_fixture {
                 "geometry": {"abi_version": 1, "activation_precision": "int8_k128", "input_dtype": "bf16",
                     "input_features": k, "output_features": n, "bits": policy["bits"], "codebook": policy["codebook"],
                     "sharded_side": 1, "rotation_count": 1, "max_rows": 64, "exact_row_cap": 64, "fitq_abi": 1,
-                    "prequant_input": true, "counter_owner": owners[&k].0 == n},
+                    "prequant_input": true, "counter_owner": counters},
                 "pointers": pointers,
                 "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                 "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_core_scratch_bytes(
-                    64, k, n, owners[&k].0 == n)?},
+                    64, k, n, counters)?},
             }));
         }
         // One launch for the shared expert's gate and up, and one for the attention's four input projections.
         let mut stacks = Vec::new();
-        for (stem, widths, counters) in [("shared_gate_up", vec![512usize, 512], false), ("qkv_index", vec![8192, 512, 512, 640], true)] {
-            let (k, n) = (2048usize, widths.iter().sum::<usize>());
-            let (owner, codebook) = (if counters { n } else { owners[&k].0 }, &owners[&k].1);
-            let bits = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array().context("row policies")?.iter()
-                .find(|p| p["codebook"] == *codebook).context("codebook")?["bits"].clone();
-            let step = if counters { format!("trellis_input_{stem}_a8_decode") } else { format!("trellis_input_k{k}_a8_decode") };
-            stacks.push(json!({"stack": stem, "input_features": k, "output_widths": widths, "bits": bits, "codebook": codebook,
+        let k = 2048usize;
+        let groups = [("shared_gate_up", vec![512usize, 512], false), ("qkv_index", vec![8192, 512, 512, 640], true)];
+        let books = owners.iter().filter(|((width, _), _)| *width == k);
+        for (owner, group) in books.flat_map(|owner| groups.iter().map(move |group| (owner, group))) {
+            let ((_, codebook), (max_n, bits)) = owner;
+            let (label, widths, counters) = group;
+            let counters = *counters;
+            let stem = format!("{label}{}", suffix(codebook));
+            let n = widths.iter().sum::<usize>();
+            let owner = if counters { n } else { *max_n };
+            let step = if counters { format!("trellis_input_{stem}_a8_decode") } else { input(k, codebook) };
+            stacks.push(json!({"stack": label, "input_features": k, "output_widths": widths, "bits": bits, "codebook": codebook,
                 "input_program": step, "input_owner": owner, "core_program": format!("trellis_{stem}_a8_decode"),
                 "output_program": format!("trellis_output_{stem}")}));
             let mut record = |name: String, pointers: Vec<String>, scratch: Value, geometry: Value| cores.push(json!({
@@ -5149,28 +5189,52 @@ mod tests {
     fn mixed_dense_codes_preserve_native_tiles_and_split_int8_stacks() -> Result<()> {
         use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ0P75;
         use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
         const UP: &str = "model.language_model.layers.5.mlp.shared_expert.up_proj";
         let dir = tempfile::tempdir()?;
-        let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
-        spec.own_sign = Some(UP);
-        write_snapshot_with_codes(dir.path(), &spec, None, |stem| match stem {
-            UP => "fq0p75",
-            "lm_head" => "fq4",
-            _ => "fq6",
-        })?;
+        write_mixed_dense_snapshot(dir.path())?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
-        assert_eq!(catalog.core_codes_present, BTreeSet::from([FITQ_FQ0P75, 4, FITQ_Q4K6]));
-        // The up projection has its own signs. Sharing an INT8 launch with its fq6 gate would be invalid.
-        let request = "core:int8".parse::<fitq_decode::Request>().map_err(anyhow::Error::msg)?;
-        let topo = Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
-            .with_decode(&catalog, request.with_auto(Policy::Exact))?;
-        let (all, _) = Qwen4Fitq2StagingPlan::dense_by_owner(&view, &catalog, &topo, None)?;
+        assert_eq!(catalog.core_codes_present, BTreeSet::from([FITQ_FQ0P75, 4, 8, FITQ_Q4K6]));
+        assert_eq!(catalog.core_format_label(), "fitq2-dense");
+        let topo = Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let verify = |topo: &Qwen4Fitq2Topology, path: &Path| verify_program_bank(
+            &catalog, topo, path, Request::Auto, SparkReplyFormat::Bf16, &[188; 2],
+        );
+        let narrow = install_fitq2_program_bank(&dir.path().join("narrow"), SlotClass::M, true, false, 1, true)?;
+        let message = format!("{:#}", verify(&topo, &narrow).unwrap_err());
+        assert!(message.contains("model.language_model.layers.") &&
+            message.contains(r#"CUTEAFD_FITQ_DENSE_CODES="fq0p75;fq4""#), "{message}");
+
+        let bank = install_dense_bank(&dir.path().join("full"), SlotClass::M, &["fq6", "fq0p75", "fq4", "plain8"],
+            true, false, 1, true, ExpertTileOrder::InputMajor)?;
+        add_int8_decode_programs(&bank, SlotClass::M)?;
+        let request = "int8".parse::<fitq_decode::Request>().map_err(anyhow::Error::msg)?;
+        let topo = topo.with_decode(&catalog, request.with_auto(Policy::Exact))?;
+        let verified = verify(&topo, &bank)?;
+        let has_program = |name: &str| verified.dense_core_programs.iter().any(|p| p.ends_with(name));
+        assert!(has_program("trellis_input_k2048_fitq_fq0p75_a8_decode"));
+        assert!(has_program("trellis_input_k2048_fitq_t4_a8_decode"));
+        assert!(has_program("trellis_qwen4moe_attn_kv_fitq_fq0p75_a8_decode"));
+        assert!(has_program("trellis_shared_gate_up_fitq_t4_a8_decode"));
+        for (rank, charges) in verified.core_charges.ranks.iter().enumerate() {
+            let shared = charges.a8_stacks.iter().filter(|key| key.widths() == [512, 512])
+                .map(|key| key.codebook()).collect::<Vec<_>>();
+            if rank == 0 { assert_eq!(shared, ["fitq_t4"]); } else { assert!(shared.is_empty()); }
+        }
+        let table = Qwen4Fitq2MemoryTable::build(&catalog, &topo, None, Request::Auto, Some(&bank), SparkReplyFormat::Bf16)?;
+        let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topo, None, table.resolved_prefill, verified.tile_order)?;
+        staging.verify_memory_table_parity(&catalog, &table)?;
+        assert_eq!(staging.accounting.other_bytes, 0);
+        assert!(staging.rtx_accounting.iter().all(|rank| rank.other_bytes == 0));
+        for rank in &staging.rtx_dense {
+            assert_eq!(rank.iter().map(|p| p.marker as usize).collect::<BTreeSet<_>>(), catalog.core_codes_present);
+        }
         for (stem, transform, bytes) in [
             (UP, DenseTileTransform::Planar, 24),
             ("lm_head", DenseTileTransform::Fq4StagedOrder, 128),
         ] {
-            let projection = all.iter().find(|p| p.stem == stem).context("missing dense projection")?;
+            let projection = staging.rtx_dense.iter().flatten().find(|p| p.stem == stem).context("missing dense projection")?;
             assert_eq!(projection.tile_transform, transform);
             assert_eq!(projection.tile_bytes, bytes);
             assert_eq!(projection.marker, catalog.core_projections[stem].marker);
@@ -5222,7 +5286,9 @@ mod tests {
                 }
                 let err = verify_program_bank(&catalog, &topo, fq6_bank, Request::Auto,
                     SparkReplyFormat::Bf16, &vec![188; rtx]).unwrap_err();
-                assert!(err.to_string().contains("dense core program verification"), "{err:#}");
+                let message = format!("{err:#}");
+                assert!(message.contains("no installed dense trellis program")
+                    && message.contains(&format!("CUTEAFD_FITQ_DENSE_CODES=\"{code}\"")), "{message}");
             }
         }
         Ok(())

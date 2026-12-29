@@ -369,7 +369,14 @@ impl CoreCharges {
                 weight.width(), book, if is_head { head_rows } else { body_rows },
                 if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
                 else { cuteafd_ffi::dense_trellis::TrellisDType::Bf16 })
-                .with_context(|| format!("{}: no installed dense trellis program ({book} K{k} N{n})", weight.stem))?;
+                .with_context(|| {
+                    let markers = bodies.iter().flatten().chain(head.iter())
+                        .filter(|w| w.codebook.is_fitq()).map(|w| w.bits);
+                    let hint = cuteafd_loader_placement::formats::fitq2::dense_codes_hint(
+                        &manifest["families"]["dense_trellis_k6"], markers,
+                    ).map(|text| format!(". {text}")).unwrap_or_default();
+                    format!("{}: no installed dense trellis program ({book} K{k} N{n}){hint}", weight.stem)
+                })?;
             if resolved.len() == 4 { fused.insert((k, n, weight.width(), book, is_head)); }
             programs.extend(resolved);
             // FITQ A8 prefill: a separate bundle, never part of the exact chain (the head never runs A8).

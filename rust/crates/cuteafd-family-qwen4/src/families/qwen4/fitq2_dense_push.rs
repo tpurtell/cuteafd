@@ -449,6 +449,49 @@ impl Binding<'_> {
 }
 
 #[test]
+fn mixed_dense_push_prices_transform_windows_and_signs() -> Result<()> {
+    use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::{
+        Qwen4Fitq2FixtureSpec, write_mixed_dense_snapshot, write_qwen4_fitq2_snapshot,
+    };
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        if mixed {
+            write_mixed_dense_snapshot(dir.path())?;
+        } else {
+            let mut spec = Qwen4Fitq2FixtureSpec::for_flat(4);
+            spec.core_code = "fq4";
+            write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+        }
+        crate::shared::placement::fitq2_fixture::mark_namespace(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topology = Qwen4Fitq2Topology::new(2, 2, 0, catalog.geometry.layers, 2048, 1, 64, MountMode::PushGroup)?;
+        let plan = DenseAdmission::plan(&view, &catalog, &topology, None)?;
+        for (rank, projections) in plan.binding.dense.iter().enumerate() {
+            let mut signs = std::collections::BTreeSet::new();
+            let (mut tail, mut window) = (0, 0);
+            for projection in projections {
+                let p = &catalog.core_projections[&projection.stem];
+                let [n, k] = p.shape;
+                if signs.insert(&p.sign_in) { tail += k / 8; }
+                tail += n / 8;
+                let block = match p.marker as usize {
+                    4 => 65536.min(n * k / 2),
+                    8 => 128 * k,
+                    cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 => (65536 / 192 * 192).min(n * k * 6 / 8),
+                    cuteafd_loader_io::formats::exl3_storage::FITQ_FQ0P75 => 0,
+                    marker => bail!("unexpected mixed dense marker {marker}"),
+                };
+                window = window.max(2 * n.max(k).max(block));
+            }
+            assert_eq!(plan.host[rank].tail, tail);
+            assert_eq!(plan.host[rank].staging.staging_bytes, window);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn planar_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
     use cuteafd_loader_io::formats::exl3_storage::{
         FITQ_FQ0P75, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,

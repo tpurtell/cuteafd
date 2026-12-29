@@ -65,11 +65,12 @@ impl MtpQuantized {
                 .with_context(|| format!("{name}: unexpected or duplicate MTP projection"))?;
             let plan = plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)?;
             ensure!(
-                plan.marker != 8,
-                "{name}: core_code=plain8 is unsupported for native Qwen4 FITQ MTP, which requires fq6"
+                plan.marker as usize == FITQ_Q4K6,
+                "{name}: core_code={} is unsupported for native Qwen4 FITQ MTP, which requires fq6",
+                cuteafd_loader_io::formats::fitq2::slots::code_kind(plan.marker as usize).unwrap_or("plain8")
             );
             ensure!(
-                plan.marker as usize == FITQ_Q4K6 && plan.global_shape == shape.as_slice(),
+                plan.global_shape == shape.as_slice(),
                 "{name}: Qwen4 FITQ MTP requires fq6 {shape:?}"
             );
             dense.push(plan);
@@ -533,16 +534,16 @@ mod tests {
         ];
         let dir = tempfile::tempdir()?;
         let order = ExpertTileOrder::InputMajor;
-        for code in ["fq6", "plain8", "BF16"] {
+        for code in ["fq6", "fq4", "fq0p75", "plain8", "BF16"] {
             let fc = "mtp.fc_hidden.weight";
             let mut exact = Vec::new();
-            if code == "plain8" {
+            if code != "BF16" {
                 linears
                     .iter_mut()
                     .find(|p| p.record_name == fc)
                     .unwrap()
                     .code = code.into();
-            } else if code == "BF16" {
+            } else {
                 linears.retain(|p| p.record_name != fc);
                 exact.push((
                     fc,
