@@ -6070,6 +6070,7 @@ mod tests {
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
+            dmabuf_kv: false,
         };
         let make_budgets = || {
             vec![
