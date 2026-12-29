@@ -246,15 +246,31 @@ def checkpoint_snapshot(values, default_model=DEFAULT_MODEL_ID):
     return path if revision and path.is_dir() else None
 
 
+def _load_snapshot_config(snapshot: Path):
+    cfg_path = snapshot / 'config.json'
+    params_path = snapshot / 'params.json'
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text())
+        if (
+            isinstance(cfg, dict)
+            and cfg.get('model_type') == 'nemochonk'
+            and 'hybrid_layer_pattern' not in cfg
+            and params_path.is_file()
+        ):
+            params = json.loads(params_path.read_text())
+            if isinstance(params, dict):
+                return {**params, **cfg}
+        return cfg
+    if params_path.is_file():
+        return json.loads(params_path.read_text())
+    return None
+
+
 def checkpoint_config(values, default_model=DEFAULT_MODEL_ID):
     snapshot = checkpoint_snapshot(values, default_model=default_model)
     if snapshot is None:
         return None
-    for name in ('config.json', 'params.json'):
-        path = snapshot / name
-        if path.is_file():
-            return json.loads(path.read_text())
-    return None
+    return _load_snapshot_config(snapshot)
 
 
 def _local_checkpoint_config(values):
@@ -278,11 +294,7 @@ def _local_checkpoint_config(values):
         snapshot = hf_home / 'hub' / ('models--' + model.replace('/', '--')) / 'snapshots' / revision
         if not revision or not snapshot.is_dir():
             return None
-    for name in ('config.json', 'params.json'):
-        path = snapshot / name
-        if path.is_file():
-            return json.loads(path.read_text())
-    return None
+    return _load_snapshot_config(snapshot)
 
 
 def is_routed_tensor(name):
@@ -759,10 +771,13 @@ def _validate_ragged_manifest_meta(meta: dict, manifest_path: Path) -> bool:
     ragged = meta.get(_FITQ2_RAGGED_FEATURE)
     if not isinstance(ragged, dict):
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta.{_FITQ2_RAGGED_FEATURE}')
-    if ragged.get('version') != 1 or ragged.get('unit') != _FITQ2_ROTATION:
+    block = ragged.get('block')
+    align_blocks = ragged.get('align_blocks')
+    if (type(block) is not int or block != _FITQ2_ROTATION
+            or type(align_blocks) is not int or align_blocks <= 0):
         raise ValueError(
             f'invalid FITQ 2.0 ragged header in {manifest_path}: '
-            f'version={ragged.get("version")!r} unit={ragged.get("unit")!r}'
+            f'block={block!r} align_blocks={align_blocks!r}'
         )
     layers = ragged.get('layers')
     if not isinstance(layers, dict) or not layers:
@@ -773,9 +788,9 @@ def _validate_ragged_manifest_meta(meta: dict, manifest_path: Path) -> bool:
             raise ValueError(f'invalid FITQ 2.0 ragged layer {key!r} in {manifest_path}')
         full_blocks = entry.get('full_blocks')
         blocks = entry.get('blocks')
-        if (type(full_blocks) is not int or full_blocks <= 0
+        if (type(full_blocks) is not int or full_blocks <= 0 or full_blocks > 4095
                 or not isinstance(blocks, list) or not blocks
-                or any(type(b) is not int or b < 0 or b > full_blocks for b in blocks)):
+                or any(type(b) is not int or b <= 0 or b > full_blocks or b % align_blocks != 0 for b in blocks)):
             raise ValueError(f'invalid FITQ 2.0 ragged layer {key!r} blocks in {manifest_path}')
         kept = sum(blocks)
         total = full_blocks * len(blocks)

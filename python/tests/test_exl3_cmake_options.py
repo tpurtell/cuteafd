@@ -973,6 +973,68 @@ include("{dsv4_rules}")
                     self.assertIn(f'--fitq-a8-decode-families {expect_fams}', cmd)
                 self.assertNotIn('--live-rows nemochonk', cmd)
 
+    def test_fitq_ragged_cmake_option_validation_and_exl3_flag(self):
+        # 1. CMakeLists.txt defaults CUTEAFD_FITQ_RAGGED to empty, accepts FITQ slot geometries,
+        #    and fails closed on unknown tokens.
+        lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
+        block, = re.findall(r'^set\(CUTEAFD_FITQ_RAGGED .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
+        for token, ok in (
+            ('', True),
+            ('nemochonk_flash', True),
+            ('nemochonk_nano;nemochonk_flash', True),
+            ('glmf;qwen4moe', True),
+            ('bogus_geom', False),
+            ('nemochonk_flash;bogus_geom', False),
+        ):
+            with self.subTest(validate=token), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / 'CMakeLists.txt').write_text(
+                    'cmake_minimum_required(VERSION 3.24)\nproject(probe NONE)\n' + block
+                    + 'file(WRITE "${CMAKE_BINARY_DIR}/value" "${CUTEAFD_FITQ_RAGGED}")\n'
+                )
+                result = self.cmake(root, root / 'build', [f'-DCUTEAFD_FITQ_RAGGED={token}'])
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                if ok:
+                    self.assertEqual((root / 'build/value').read_text(), token)
+
+        # 2. exl3.cmake emits --fitq-ragged and |fitq-ragged ONLY on matching -fitq targets.
+        for architecture in ('120', '121'):
+            for ragged_opt, expect_nemochonk, expect_glmf in (
+                ('', False, False),
+                ('nemochonk_flash', True, False),
+                ('nemochonk_flash;glmf', True, True),
+            ):
+                with self.subTest(arch=architecture, ragged=ragged_opt), tempfile.TemporaryDirectory() as temporary:
+                    root, build = Path(temporary), Path(temporary) / 'build'
+                    (root / 'CMakeLists.txt').write_text(harness(architecture))
+                    families = [
+                        f'nemochonk_flash:exl3-k{SLOT_M}-fitq',
+                        f'glmf:exl3-k{SLOT_M}-fitq',
+                        'glmf:exl3-k34',
+                    ]
+                    result = self.cmake(root, build, [
+                        '-DCUTEAFD_ENABLE_NEMOCHONK_AOT=ON',
+                        '-DCUTEAFD_EXPERT_FAMILIES=' + ';'.join(families),
+                        f'-DCUTEAFD_FITQ_RAGGED={ragged_opt}',
+                    ])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    rules = (build / 'build.ninja').read_text().splitlines()
+                    nc_cmd = next(l for l in rules if 'COMMAND =' in l and '--geometry nemochonk_flash' in l)
+                    glmf_fitq_cmd = next(
+                        l for l in rules if 'COMMAND =' in l and '--geometry glmf' in l and '--codebook fitq' in l
+                    )
+                    glmf_plain_cmd = next(
+                        l for l in rules if 'COMMAND =' in l and '--geometry glmf' in l and '--codebook fitq' not in l
+                    )
+                    self.assertEqual('--fitq-ragged' in nc_cmd, expect_nemochonk, nc_cmd)
+                    self.assertEqual('--fitq-ragged' in glmf_fitq_cmd, expect_glmf, glmf_fitq_cmd)
+                    self.assertNotIn('--fitq-ragged', glmf_plain_cmd)
+
+                    nc_stamp = next(build.glob('exl3_nemochonk_flash*fitq*.stamp')).read_text()
+                    glmf_stamp = next(build.glob('exl3_glmf*fitq*.stamp')).read_text()
+                    self.assertEqual('|fitq-ragged' in nc_stamp, expect_nemochonk, nc_stamp)
+                    self.assertEqual('|fitq-ragged' in glmf_stamp, expect_glmf, glmf_stamp)
+
 
 if __name__ == '__main__':
     unittest.main()

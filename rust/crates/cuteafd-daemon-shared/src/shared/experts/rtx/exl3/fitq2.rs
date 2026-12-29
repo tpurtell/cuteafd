@@ -2232,4 +2232,78 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn hybrid_uniform_and_ragged_packages_share_scratch_and_fail_closed_when_missing_ragged() -> Result<()> {
+        use cuteafd_core::ExpertPackage;
+        use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout};
+
+        let geom = ExpertGeometry::NEMOCHONK_FLASH;
+        let order = ExpertTileOrder::InputMajor;
+        let programs = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Exact, c6_decode: false };
+        let caps = programs.capacities(Exl3RowPolicy::for_geometry(geom), 1024)?;
+
+        let tmp = tempfile::tempdir()?;
+        fixture::write_rtx_slot_package(
+            tmp.path(), geom, 2, SlotClass::M, order, [12, 0], "fp32", &caps, false, false,
+        )?;
+        // Emit sibling `-ragged` manifests alongside the uniform exports in the same package dir.
+        let mut uniform_docs = Vec::new();
+        let mut ragged_docs = Vec::new();
+        for &cap in &caps {
+            let uniform_name = programs.export_for(cap, false);
+            let ragged_name = programs.export_for(cap, true);
+            let raw = std::fs::read(tmp.path().join(&uniform_name).join("v41_exl3.json"))?;
+            let uniform_doc: serde_json::Value = serde_json::from_slice(&raw)?;
+            let mut ragged_doc = uniform_doc.clone();
+            ragged_doc["ragged"] = true.into();
+            if cap <= 128 {
+                ragged_doc["tile"] = serde_json::json!([64, 128, 64, 128]);
+            }
+            ragged_doc["objects"][0]["pointer_slots"]
+                .as_array_mut()
+                .unwrap()
+                .push("ragged_map_ptr".into());
+            let rdir = tmp.path().join(&ragged_name);
+            std::fs::create_dir_all(&rdir)?;
+            std::fs::write(rdir.join("v41_exl3.json"), serde_json::to_vec(&ragged_doc)?)?;
+            uniform_docs.push(uniform_doc);
+            ragged_docs.push(ragged_doc);
+        }
+
+        let entries = [
+            ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![2, 4], ragged: false },
+            ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![5, 7], ragged: true },
+        ];
+        let single_uniform = fitq2_rtx_packages_workspace_requests(&entries[..1], 2, 1024, programs, order)?;
+        let hybrid = fitq2_rtx_packages_workspace_requests(&entries, 2, 1024, programs, order)?;
+        let expected_layout = Exl3WorkspaceLayout::from_packages_with_align(
+            &[uniform_docs.as_slice(), ragged_docs.as_slice()],
+            !geom.exl3_bf16_input(),
+            Exl3Epilogue::Sum,
+            Exl3WorkspaceAlign::for_rtx_geometry(geom),
+        )?;
+        let ragged_private = Exl3WorkspaceLayout::from_packages_with_align(
+            &[ragged_docs.as_slice()],
+            !geom.exl3_bf16_input(),
+            Exl3Epilogue::Sum,
+            Exl3WorkspaceAlign::for_rtx_geometry(geom),
+        )?
+        .private_bytes()? as usize;
+        assert!(ragged_private > 0);
+        assert_eq!(hybrid[0] as u64, expected_layout.bytes()?);
+        assert_eq!(expected_layout.private_bytes()? as usize, 2 * ragged_private);
+        assert_eq!(hybrid[0], single_uniform[0] + ragged_private);
+        assert_eq!(hybrid[1], single_uniform[1]);
+
+        // Removing a required `-ragged` export must fail closed!
+        std::fs::remove_file(tmp.path().join(programs.export_for(caps[0], true)).join("v41_exl3.json"))?;
+        assert!(fitq2_rtx_packages_workspace_requests(&entries, 2, 1024, programs, order).is_err());
+        // Uniform-only package still succeeds cleanly.
+        assert_eq!(
+            fitq2_rtx_packages_workspace_requests(&entries[..1], 2, 1024, programs, order)?,
+            single_uniform
+        );
+        Ok(())
+    }
 }

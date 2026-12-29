@@ -2021,3 +2021,85 @@ include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
     for geometry in ("ling33", "ling33_post10"):
         assert f"capacities={after}|" in (build / f"fp8_moe_{geometry}.stamp").read_text()
         assert any(f"--geometry {geometry} --capacities {after} " in line for line in commands)
+
+
+def test_ragged_nemochonk_flash_wip_scopes_and_real_sparknest_package(tmp_path, monkeypatch):
+    """#1614 PR 3: wip_aot_scopes emits CUTEAFD_WIP_FITQ_RAGGED=nemochonk_flash when any
+    trunk layer keeps <95% width, omits it when non-ragged or >=95% filled-only, and
+    resolves real SparkNest 3.4bpw-no-zeros cleanly."""
+    import pytest
+    wip = _load_module("fitq2_ragged_scopes", SCRIPT)
+
+    # 1. Synthetic non-ragged NemoChonk-Flash -> no CUTEAFD_WIP_FITQ_RAGGED.
+    non_ragged = _write_fitq2_snapshot(
+        tmp_path / "nc-flash-uniform",
+        family="nemochonk",
+        routed_codes=("fq4",),
+        variant="flash",
+    )
+    fam, scopes = wip.config_scopes({"MODEL_ID": str(non_ragged), "RTX_GPUS": "2", "SPARK_COUNT": "0"})
+    assert fam == "nemochonk"
+    assert not scopes.get("CUTEAFD_WIP_FITQ_RAGGED")
+
+    # 2. Synthetic ragged NemoChonk-Flash with only >=95% kept width -> no CUTEAFD_WIP_FITQ_RAGGED.
+    filled_only = _write_fitq2_snapshot(
+        tmp_path / "nc-flash-filled-only",
+        family="nemochonk",
+        routed_codes=("fq4",),
+        variant="flash",
+    )
+    mf_path = filled_only / "fitq_manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    mf["meta"]["required_features"] = ["ragged_expert_intermediate"]
+    mf["meta"]["ragged_expert_intermediate"] = {
+        "block": 128,
+        "align_blocks": 1,
+        "layers": {"5": {"full_blocks": 56, "blocks": [55] + [56] * 127}},
+    }
+    mf_path.write_text(json.dumps(mf), encoding="utf-8")
+    _, scopes_filled = wip.config_scopes({"MODEL_ID": str(filled_only), "RTX_GPUS": "2", "SPARK_COUNT": "0"})
+    assert not scopes_filled.get("CUTEAFD_WIP_FITQ_RAGGED")
+
+    # 3. Synthetic ragged NemoChonk-Flash with <95% trunk layer -> CUTEAFD_WIP_FITQ_RAGGED=nemochonk_flash.
+    ragged = _write_fitq2_snapshot(
+        tmp_path / "nc-flash-ragged",
+        family="nemochonk",
+        routed_codes=("fq4",),
+        variant="flash",
+    )
+    mf_path = ragged / "fitq_manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    mf["meta"]["required_features"] = ["ragged_expert_intermediate"]
+    mf["meta"]["ragged_expert_intermediate"] = {
+        "block": 128,
+        "align_blocks": 1,
+        "layers": {"5": {"full_blocks": 56, "blocks": [32] * 128}},
+    }
+    mf_path.write_text(json.dumps(mf), encoding="utf-8")
+    fam_r, scopes_r = wip.config_scopes({"MODEL_ID": str(ragged), "RTX_GPUS": "2", "SPARK_COUNT": "0"})
+    assert fam_r == "nemochonk"
+    assert scopes_r["CUTEAFD_WIP_FITQ_RAGGED"] == "nemochonk_flash"
+
+    # 4. Real local SparkNest 3.4bpw-no-zeros snapshot (when mounted).
+    real_snap = Path(
+        "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros"
+        "/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d"
+    )
+    if (real_snap / "fitq_manifest.json").is_file():
+        real_values = {
+            "MODEL_ID": str(real_snap),
+            "RTX_GPUS": "2",
+            "SPARK_COUNT": "0",
+            "VISION": "off",
+        }
+        # Mixed dense codes (fq4p5/fq5/fq5p5/fq6) fail closed unless CUTEAFD_WIP_FITQ_DENSE_CODES names them.
+        with monkeypatch.context() as env:
+            env.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+            with pytest.raises(ValueError, match="CUTEAFD_WIP_FITQ_DENSE_CODES"):
+                wip.config_scopes(real_values)
+            env.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4p5;fq5;fq5p5;fq6")
+            fam_real, scopes_real = wip.config_scopes(real_values)
+        assert fam_real == "nemochonk"
+        assert scopes_real["CUTEAFD_WIP_FITQ_RAGGED"] == "nemochonk_flash"
+        assert "nemochonk_flash:exl3-" in scopes_real["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
+        assert "-fitq" in scopes_real["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
