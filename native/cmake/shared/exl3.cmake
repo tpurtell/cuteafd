@@ -76,8 +76,10 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator")
     continue()
   endif()
-  if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41_dspark") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
-    message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 (${CUTEAFD_EXL3_GEOMETRY} ships MUL1 only)")
+  if((CUTEAFD_EXL3_GEOMETRY MATCHES "^(hy4|ernie55f|ergo|v41_dspark)$"
+      OR (CUTEAFD_EXL3_GEOMETRY STREQUAL "v41" AND NOT CUTEAFD_EXL3_FAMILY_TAG MATCHES "^fq"))
+     AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
+    message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 for two-tier packages")
   endif()
   if(CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX MATCHES "^-(mul1|fitq)$")
     message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 or -fitq (hy4f ships MUL1 and FITQ only)")
@@ -88,8 +90,9 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   endif()
   set(native_tiers)
   if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^fq")
-    if(NOT ling33_slots AND NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash|hy4f|glm):.*-fitq$")
-      message(FATAL_ERROR "FITQ 2.0 slot packages require glmf, qwen4moe, nemochonk_nano, nemochonk_flash, hy4f, glm or Ling-3.3 FITQ")
+    # The Python registry below validates the geometry and complete class menu.
+    if(NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
+      message(FATAL_ERROR "FITQ 2.0 slot packages require the -fitq suffix")
     endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_GEOMETRY}" "${CUTEAFD_EXL3_FAMILY_TAG}"
       OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -202,7 +205,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     math(EXPR intermediate_blocks "${intermediate} / 128")
     set(CUTEAFD_EXL3_GEOMETRY_LAYOUTS)
     set(requested_profiles)
-    if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
+    # V4.1 slot packages dispatch each rank's exact H128 width below.
+    if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_GEOMETRY STREQUAL "v41")
       # FITQ has no compact storage: the package defaults keep the worlds that split
       # the H128 blocks evenly; an explicitly requested uneven world is an error.
       set(even_counts)
@@ -274,10 +278,10 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq_abi=1")
   endif()
   # A FITQ 2.0 slot package (#1053) names the codes of its class and always holds the INT8 prefill programs.
-  # GLM-5.4 has only INT8 experts. Ling-3.3 also keeps exact fallback programs.
+  # GLM-5.4 has only INT8 experts. Ling-3.3 and V4.1 also keep exact programs.
   set(export_fitq_decode OFF)
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
-    if(ling33_slots OR CUTEAFD_EXL3_GEOMETRY STREQUAL "glm")
+    if(ling33_slots OR CUTEAFD_EXL3_GEOMETRY MATCHES "^(glm|v41)$")
       set(export_fitq_decode ON)
     elseif(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE)
       # Every slot class has its own INT8 decode, on both roles.

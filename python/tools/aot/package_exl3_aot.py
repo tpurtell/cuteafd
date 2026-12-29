@@ -231,7 +231,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 raise ValueError(f'EXL3 variant descriptor contract mismatch: {directory}')
         if (native or package_codebook == 'fitq') and manifest['role'] == 'spark':
             world = profile_world(layout)
-            if compact or world is None or world < 1 or not even_world(manifest['geometry'], world):
+            if compact or world is None or world < 1 or not (even_world if native else fitq_world)(manifest['geometry'], world):
                 kind = 'native slot' if native else 'FITQ'
                 raise ValueError(f'EXL3 {kind} Spark packages require even non-compact worlds: {directory}')
         if compact:
@@ -699,7 +699,7 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError(
             "EXL3 FITQ routed experts ship as FITQ 2.0 slot packages (bits: a slot class menu) of GLM Flash, "
-            "Qwen4 MoE, NemoChonk, Hy4-flash, GLM-5.4 and Ling-3.3 only"
+            "Qwen4 MoE, NemoChonk, Hy4-flash, GLM-5.4, DeepSeek V4.1 and Ling-3.3 only"
         )
 
 
@@ -708,6 +708,15 @@ def even_world(geometry: str, world: int) -> bool:
     if geometry in LING33_EXPERTS:
         return world in LING33_SPARK_LAYOUTS
     return GEOMETRIES[geometry][1] // 128 % world == 0
+
+
+def fitq_world(geometry: str, world: int) -> bool:
+    """V4.1 binds exact contiguous H128 widths, including smaller trailing ranks."""
+    if geometry == 'v41':
+        return 1 <= world <= min(8, GEOMETRIES[geometry][1] // 128)
+    return even_world(geometry, world)
+
+
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse', 'ergo'})
@@ -1637,7 +1646,7 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
 
 
 def shard_profiles(geometry: str, role: str) -> list[tuple]:
-    """Profiles of a non-V4.1 geometry: whole H128 blocks of the intermediate per
+    """Profiles of a routed geometry: whole H128 blocks of the intermediate per
     rank (the first ranks own any extra block, as the Rust loader partitions),
     one export per distinct width shared by the ranks that carry it. TP6 of
     2048 (GLM 5.3, GLM 5.3 Flash): 3, 3, 3, 3, 2, 2 blocks -> tp6-width384
@@ -1679,7 +1688,7 @@ def shard_profiles(geometry: str, role: str) -> list[tuple]:
 def profiles_for_role(role: str, geometry: str = 'dsv4p') -> list[tuple]:
     """(profile, width, experts, top-k, dtype, [layout destinations]) per role.
 
-    TP4 keeps the padded 640/512 pair-split because I=2304/4 is not a whole number
+    V4.1 TP4 uses the exact 640/512 pair-split because I=2304/4 is not a whole number
     of 128-wide Trellis blocks; TP2 (9 blocks/rank), TP3 (6) and TP6 (3)
     split exactly, each compiling one export per capacity shared by its ranks.
     Other geometries derive the same H128 split from their own intermediate.
@@ -2226,7 +2235,7 @@ def build(args: argparse.Namespace) -> None:
             raise ValueError(f'unknown EXL3 profiles for {geometry} {args.role}: {sorted(unknown)}')
         profiles = [entry for entry in profiles if entry[0] in only]
     if slot_class and args.role == 'spark':
-        uneven = sorted({entry[0] for entry in profiles if not even_world(geometry, int(entry[0].split('-')[0][2:]))})
+        uneven = sorted({entry[0] for entry in profiles if not (even_world if native else fitq_world)(geometry, int(entry[0].split('-')[0][2:]))})
         if only & set(uneven):
             raise ValueError(f'{codebook.upper()} has no compact storage for uneven Spark profiles: {sorted(only & set(uneven))}')
         profiles = [entry for entry in profiles if entry[0] not in uneven]

@@ -1537,6 +1537,8 @@ pub fn v41_spark_leftover_bytes(
     for (rank, &(available_bytes, carveout_bytes)) in spark_capacity_parts.iter().enumerate() {
         let resident_bytes = if spark_layers.is_empty() {
             0
+        } else if catalog.fitq2().is_some() {
+            catalog.fitq2_spark_arena_bytes(spark_layers, world, rank)?
         } else {
             let layout = if catalog.exl3().is_some() {
                 cuteafd_loader_placement::placement::SparkResidentLayout::Exl3 { world, rank }

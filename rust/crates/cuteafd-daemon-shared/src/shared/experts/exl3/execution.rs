@@ -2250,6 +2250,29 @@ impl<'a> Exl3Execution<'a> {
             "invalid FITQ 2.0 routed TP{routed_tp} for intermediate {}",
             geometry.intermediate
         );
+        Self::validate_fitq2_width(meta, geometry, capacity, routed_tp, ep_groups,
+            geometry.intermediate as usize / routed_tp, tile_order, expected_compute)
+    }
+
+    /// Contiguous Spark H128 partitions have rank-dependent widths. Check
+    /// against the actual rank, not the average or any width in the package.
+    pub(in crate::shared) fn validate_fitq2_spark_rank(
+        meta: &serde_json::Value, geometry: cuteafd_core::ExpertGeometry, capacity: u32,
+        world: usize, rank: usize,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<()> {
+        let shard = cuteafd_loader_placement::formats::fitq2::routed_shard(
+            geometry.intermediate as usize, world, rank)?;
+        Self::validate_fitq2_width(meta, geometry, capacity, world, 1, shard.width, tile_order, [12, 1])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_fitq2_width(
+        meta: &serde_json::Value, geometry: cuteafd_core::ExpertGeometry, capacity: u32,
+        routed_tp: usize, ep_groups: usize, width: usize,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        expected_compute: [i32; 2],
+    ) -> Result<()> {
         ensure!(
             ep_groups > 0 && (geometry.experts as usize) % ep_groups == 0,
             "invalid FITQ 2.0 routed EP{ep_groups} for experts {}",
@@ -2274,7 +2297,7 @@ impl<'a> Exl3Execution<'a> {
         ensure!(
             parsed.capacity == capacity as usize
                 && parsed.hidden == geometry.hidden as usize
-                && parsed.intermediate == geometry.intermediate as usize / routed_tp
+                && parsed.intermediate == width
                 && parsed.experts == geometry.experts as usize / ep_groups
                 && parsed.top_k == geometry.topk as usize
                 && parsed.swiglu_limit == geometry.swiglu_limit()

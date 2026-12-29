@@ -59,6 +59,9 @@ impl Request {
         Decode { core: policy(self.core), routed: policy(self.routed) }
     }
 
+    /// V4.1 FITQ requires INT8 programs for every auto part.
+    pub fn v41_fitq2(self) -> Decode { self.with_auto(Policy::Int8) }
+
     /// What a family decodes with whose INT8 is opt-in: `auto` is 16 bits.
     pub fn opt_in(self) -> Decode { self.with_auto(Policy::Exact) }
 
@@ -109,13 +112,13 @@ impl Request {
             );
             return Ok(());
         }
-        if matches!(family, "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33") && codebook == Some(Exl3Codebook::FitqF32) {
+        if matches!(family, "deepseek_v41" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33") && codebook == Some(Exl3Codebook::FitqF32) {
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
-             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash, glm54 and ling33 (core and/or routed), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash, glm54, ling33 and deepseek_v41 FITQ (core and/or routed), \
              plus deepseek_v41 MUL1 (routed only via {KEY}=rtx:int8), not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
@@ -483,6 +486,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v41_fitq2_decode_defaults_only_auto_parts() {
+        for (text, expected) in [
+            ("auto", INT8), ("exact", EXACT), ("core:auto", CORE), ("rtx:auto", ROUTED),
+            ("core:exact,sparks:auto", ROUTED), ("core:auto,rtx:exact", CORE),
+            ("core:int8", CORE), ("rtx:int8", ROUTED),
+        ] {
+            assert_eq!(text.parse::<Request>().unwrap().v41_fitq2(), expected.opt_in(), "{text}");
+        }
+    }
+
     /// The launcher gives the server the plan's answer, so the plan's reason for 16 bits comes with it.
     #[test]
     fn partial_decode_requests_obey_the_mounted_activation_block() {
@@ -636,6 +650,7 @@ mod tests {
                     }
                     if codebook == Some(FitqF32)
                         && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33")
+                            || family == "deepseek_v41"
                             || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))
                     {
                         asked.unwrap();

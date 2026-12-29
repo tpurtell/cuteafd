@@ -323,6 +323,16 @@ V41_SHAPES = (
     *((*shape, 4) for shape in _V41_MTP_DENSE),
     *((*shape, 3) for shape in _V41_MTP_DENSE),
 )
+# FITQ 2.0 uses the same whole attention and TP1/TP2 shared FFN geometries.
+# Keep the MUL1-only vocabulary and draft out of this independent selection.
+V41_FITQ_SHAPES = (
+    *((name.replace("v41_", "v41_fitq_", 1), k, n, side)
+      for name, k, n, side, *bits in V41_SHAPES if name == "v41_indexer_q_b" or bits == [5]),
+    ("v41_fitq_engram_wkv", 6144, 25600, 1),
+    ("v41_fitq_indexer_wk", 512, 128, 1),
+)
+V41_FITQ_CODES = ("fq2p5", "fq3", "fq4", "fq5", "fq5p5")
+
 # NemoChonk Flash (dim=5632, dense=22528, shared=7168, dsa_q=8192, dsa_kv=256,
 # gdp_q=5120, gdp_k=15360, gdp_v=7680, gdp_o=2560, vocab=262144) and Nano (dim=3072,
 # dense=12288, shared=4096, dsa_q=4096, dsa_kv=256, gdp_q=3072, gdp_k=9216,
@@ -411,7 +421,7 @@ LING33_SHAPES = (
     ("ling33_lm_head", 4096, 157184, 1),
 )
 
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glm54": GLM54_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES, "ling33": LING33_SHAPES}
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glm54": GLM54_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES, "ling33": LING33_SHAPES, "v41_fitq": V41_FITQ_SHAPES}
 # Vocabulary heads by name: whole, and one card's half of a head split over two.
 LM_HEADS = ("_lm_head", "_lm_head_tp2")
 F32_OUTPUTS = (262144, 131072, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640, 157184)
@@ -444,7 +454,7 @@ def shapes_for(families):
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
                                                 if family in ("kimik3", "glm", "glm54", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo",
-                                                              "qwen4moe", "nemochonk", "glimmer", "ling33") else ())):
+                                                              "qwen4moe", "nemochonk", "glimmer", "ling33", "v41_fitq") else ())):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
@@ -599,7 +609,7 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 # as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
 # Families whose every shape has them; Hy4-flash names its own (HY4F_FITQ_STEMS).
-FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer", "ling33")
+FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer", "ling33", "v41_fitq")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
 # store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
@@ -616,6 +626,9 @@ FITQ_EXTRA_FAMILIES = ("hy4f", *FITQ_DENSE_FAMILIES)
 
 
 def fitq_extra_codes(family):
+    """Extra widths used by this family. Union builds can request other families' codes too."""
+    if family == "v41_fitq":
+        return V41_FITQ_CODES
     return tuple(FITQ_EXTRA_CODES) if family in FITQ_EXTRA_FAMILIES else ()
 
 
@@ -838,7 +851,7 @@ def _codebooks(name, bits=6, shared=None):
         return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    if name.startswith(("glimmer_", "glm54_", "ling33_")):
+    if name.startswith(("glimmer_", "glm54_", "ling33_", "v41_fitq_")):
         return _fitq_dense(bits)
     if name in HY4F_FITQ_STEMS:
         return ("mul1", *_fitq_dense(bits))
@@ -1124,7 +1137,23 @@ def fitq_extra_families(families, codes):
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
+    unowned = sorted(set(codes).difference(*(fitq_extra_codes(family) for family in active)))
+    if unowned:
+        raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the dense families {', '.join(active)}")
     return active
+
+
+def fitq_extra_shapes(active, code):
+    # Filter before deduplicating so a non-FITQ shape (Hy4-flash draft)
+    # cannot hide a FITQ projection of the same geometry (NemoChonk attention).
+    shapes = {}
+    for family in active:
+        if code not in fitq_extra_codes(family):
+            continue
+        for item in shapes_for((family,)):
+            if _bits(item) == 6 and "fitq_q4k6" in _codebooks(item[0]):
+                shapes.setdefault(_key(item), item)
+    return shapes.values()
 
 
 def add_fitq_extra_codes(work, family_manifest, families, codes):
@@ -1137,14 +1166,7 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     )
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
-        # Filter before deduplicating so a non-FITQ shape (Hy4-flash draft)
-        # cannot hide a FITQ projection of the same geometry (NemoChonk attention).
-        shapes = {}
-        for family in active:
-            for item in shapes_for((family,)):
-                if _bits(item) == 6 and "fitq_q4k6" in _codebooks(item[0]):
-                    shapes.setdefault(_key(item), item)
-        for name, k, n, side in shapes.values():
+        for name, k, n, side in fitq_extra_shapes(active, code):
             stem, a8 = f"trellis_{name}_{book}", _runs_a8(name)
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
                           rotation_count=1, max_rows=4096, input_dtype="bf16")
@@ -1165,12 +1187,12 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
 # Each family's build switch controls its inclusion in the dense geometry list.
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54", "ling33")
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54", "ling33", "v41_fitq")
 FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
 # An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program takes
 # the routes that use them. Families are served in this order, those of one group together: a wider matrix of a later one
 # leaves the programs of the earlier ones as they are. A new family gets a group of its own at the end (#1258).
-A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), ("glm54",), ("ling33",))
+A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), ("glm54",), ("ling33",), ("v41_fitq",))
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).
@@ -1373,7 +1395,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, live, existing):
                          partial(compile_qwen4moe_shared_act_joined_aot, live_rows=True)))
 
 
-def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, live_families=()):
+def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, live_families=(), v41_only_codes=()):
     """Append the INT8 decode programs of the FITQ core projections of `a8_families`
     (default `FITQ_A8_DECODE_DEFAULT_FAMILIES`, subset of `FITQ_A8_DECODE_FAMILIES`),
     that run in INT8 (`_runs_a8`), and name them in their row policies.
@@ -1406,7 +1428,18 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
     shared = shared_codebooks(families)
     policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
     extra = [codes for codes in FITQ_EXTRA_CODES.values() if any(policy[1:] == codes for policy in policies)]
-    needed = _a8_decode_keys(active, extra)
+    # V4.1 adds its own widths even when the build requested none for other families.
+    # Geometry alone cannot distinguish them from GLM Flash TP2 or Ling-3.3 projections.
+    private = {FITQ_EXTRA_CODES[code] for code in v41_only_codes}
+    common = set(extra) - private
+
+    def decode_keys(consumers):
+        keys = _a8_decode_keys(consumers, common)
+        if private and "v41_fitq" in consumers:
+            keys |= _a8_decode_keys(("v41_fitq",), private)
+        return keys
+
+    needed = decode_keys(active)
     cores = [(item, book) for item in shapes_for(tuple(f for f in families if f != "ergo"))
              for book in _codebooks(item[0], _bits(item), shared) if (_key(item), book) in needed]
     cores += [(item, book) for (name, book, bits), row in policies.items() if (book, bits) in extra
@@ -1414,7 +1447,7 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
               if (_key(item), book) in needed]
     owners = {}
     for group in A8_DECODE_COUNTER_ORDER:
-        reserved = _a8_decode_keys(tuple(f for f in active if f in group), extra)
+        reserved = decode_keys(tuple(f for f in active if f in group))
         widest = {}
         for item, book in cores:
             if (_key(item), book) in reserved:
@@ -1434,11 +1467,13 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
         policy.update(a8_decode_input=_a8_decode_input(k, book), a8_decode_program=stem)
         work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode_prequant", params,
                      partial(compile_trellis_linear_a8_decode_prequant_aot, **params)))
-    add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, active)
+    # V4.1 runs single projections. Its private widths cannot supply another family's stacks.
+    stack_cores = [(item, book) for item, book in cores if (book, _bits(item)) not in private]
+    add_fitq_a8_decode_stacks(work, family_manifest, stack_cores, owners, active)
 
     live_active = tuple(f for f in active if f in live_families)
     if live_active and _probed("supports_fitq_a8_decode_live"):
-        live_needed = _a8_decode_keys(live_active, extra)
+        live_needed = decode_keys(live_active)
         live_cores = [(item, book) for item, book in cores if (_key(item), book) in live_needed]
         live_input_keys = sorted({(item[1], book) for item, book in live_cores})
         existing = {(family, suffix) for family, suffix, *_ in work}
@@ -1461,7 +1496,7 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
                               counter_owner=owners[(k, book)] == n, live_rows=True)
                 work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode_prequant", params,
                              partial(compile_trellis_linear_a8_decode_prequant_aot, **params)))
-        _add_fitq_a8_decode_stacks_live(work, cores, active, live_active, existing)
+        _add_fitq_a8_decode_stacks_live(work, stack_cores, active, live_active, existing)
 
 
 def bind_fitq_abi(work, family_manifest):

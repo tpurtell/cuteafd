@@ -858,7 +858,21 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     );
     // The checkpoint fixes the process expert geometry before the native
     // library loads, so its helpers and every wire size agree with it.
-    let view = config.attention.select(&config.snapshot)?;
+    let view = {
+        use cuteafd_loader_placement::{
+            families::deepseek_v41::v41_catalog::fitq2,
+            plan::checkpoint::CheckpointView,
+        };
+        // V4.1 co-hosted vision and Engram have independent role readers.
+        // The expert source only needs the routed tensors and their signs.
+        if config.snapshot.join(cuteafd_loader_io::formats::fitq2::MANIFEST).try_exists()?
+            && fitq2::is_v41_fitq2(&CheckpointView::select_config(&config.snapshot, config.attention.mode())?)
+        {
+            fitq2::routed_view(&config.snapshot)?
+        } else {
+            config.attention.select(&config.snapshot)?
+        }
+    };
     let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&view)?;
     let family = cuteafd_loader::plan::family_registry::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;

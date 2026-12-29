@@ -10,7 +10,7 @@ use crate::{
     serving_capacity::WeightArenaLayout,
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::DType;
+use cuteafd_core::{tp_units::LayerShard, DType};
 use cuteafd_loader_io::{
     formats::{
         dense_trellis::TrellisSide,
@@ -1050,6 +1050,16 @@ pub struct RoutedLayerStaging {
     pub resident_experts: Option<Vec<usize>>,
 }
 
+/// FITQ splits the intermediate axis in whole H128 rotation blocks. Anchor the
+/// contiguous split at layer zero so the same ranks own the extra blocks in
+/// every layer, matching V4.1's rank widths and source offsets.
+/// LayerShard requires at least one H128 block per rank. Ragged experts with
+/// zero blocks on any rank need separate binding and storage handling.
+pub fn routed_shard(intermediate: usize, world: usize, rank: usize)
+    -> Result<LayerShard, cuteafd_core::tp_units::UnitMapError> {
+    LayerShard::new(intermediate, 128, 0, world, rank)
+}
+
 impl RoutedLayerStaging {
     /// True iff this layer stages a strict subset of experts (`#1520` partial residency).
     pub fn is_partial_residency(&self) -> bool {
@@ -1093,6 +1103,13 @@ impl RoutedLayerStaging {
     }
 
     pub fn verify_accounting(&self) -> Result<()> {
+        let shard = routed_shard(self.global_intermediate, self.world, self.rank)?;
+        ensure!(
+            self.intermediate_start == shard.first && self.local_intermediate == shard.width,
+            "{}: invalid FITQ 2.0 routed geometry for rank {}/{}: expected {:?}, got start {} width {}",
+            self.layer_prefix, self.rank, self.world, shard.source_range(),
+            self.intermediate_start, self.local_intermediate
+        );
         let payload = self
             .matrix_bytes
             .total()?
@@ -1576,12 +1593,8 @@ fn plan_routed_layer_staging_inner(
 
     let gated = expected_gated.unwrap();
     let (hidden, global_intermediate) = expected_dims.unwrap();
-    ensure!(
-        global_intermediate % world == 0,
-        "{layer_prefix}: intermediate {global_intermediate} does not divide world {world}"
-    );
-    let local_intermediate = global_intermediate / world;
-    let intermediate_start = rank * local_intermediate;
+    let LayerShard { first: intermediate_start, width: local_intermediate } =
+        routed_shard(global_intermediate, world, rank).with_context(|| layer_prefix.to_owned())?;
     check_slice(local_intermediate, hidden)?;
     check_slice(hidden, local_intermediate)?;
 
@@ -2636,7 +2649,7 @@ pub fn dense_slice(projection: &CoreProjection, ranks: usize) -> Result<DenseSli
     Ok(DenseSlice { tp, shape: layout.shape, bytes })
 }
 
-fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes> {
+fn local(record: &Record, projection: &str, world: usize, rank: Option<usize>) -> Result<MatrixBytes> {
     ensure!(world != 0, "zero FITQ expert world");
     let [n, k] = record.shape.as_slice() else {
         anyhow::bail!("expected routed matrix")
@@ -2653,14 +2666,15 @@ fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes>
     } else {
         1
     };
-    let divisor = world.checked_mul(halves).context("invalid FITQ world")?;
-    let (rows, columns) = if down {
-        ensure!(k % world == 0, "uneven routed K split");
-        (*n, k / world)
-    } else {
-        ensure!(n % divisor == 0, "uneven routed N split");
-        (n / divisor, *k)
-    };
+    ensure!(n % halves == 0, "invalid fused routed N extent");
+    let intermediate = if down { *k } else { n / halves };
+    let shard = routed_shard(intermediate, world, rank.unwrap_or(0))?;
+    // A rank-independent inventory must never price a narrow rank as a wide one.
+    ensure!(
+        rank.is_some() || intermediate / 128 % world == 0,
+        "uneven routed split requires rank-specific accounting"
+    );
+    let (rows, columns) = if down { (*n, shard.width) } else { (shard.width, *k) };
     check_slice(rows, columns)?;
     let matrix = record
         .parts
@@ -2673,7 +2687,13 @@ fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes>
             .context("FITQ local vector bytes overflow")
     };
     Ok(MatrixBytes {
-        tiles: matrix.byte_length / world as u64,
+        // Every H128 block contributes the same number of whole tiles,
+        // including both FC1 halves in a fused record.
+        tiles: {
+            let blocks = (intermediate / 128) as u64;
+            ensure!(matrix.byte_length % blocks == 0, "uneven FITQ tile blocks");
+            matrix.byte_length / blocks * (shard.width / 128) as u64
+        },
         row_scales: count(rows, 4)?,
         input_signs: count(columns, 2)?,
         output_signs: count(rows, 2)?,
@@ -2691,8 +2711,7 @@ pub fn routed_plan(
     visit(view, world, spark, a8, |_, _, _| Ok(()))
 }
 
-/// Active expert slices per layer on each participating rank. The reader
-/// rejects uneven worlds, so the extents are identical on every rank.
+/// Active expert slices shared by all ranks. For uneven worlds use [`routed_rank_slices`].
 pub fn routed_slices(
     view: &CheckpointView,
     world: usize,
@@ -2700,7 +2719,21 @@ pub fn routed_slices(
     a8: bool,
 ) -> Result<(BTreeMap<String, Layer>, BTreeMap<String, MatrixBytes>)> {
     let mut slices = BTreeMap::new();
-    let layers = inspect(view, world, spark, a8, |_, _, _| Ok(()), &mut slices)?;
+    let layers = inspect(view, world, None, spark, a8, |_, _, _| Ok(()), &mut slices)?;
+    Ok((layers, slices))
+}
+
+/// Exact active expert matrix bytes per layer on one participating rank.
+pub fn routed_rank_slices(
+    view: &CheckpointView,
+    world: usize,
+    rank: usize,
+    spark: bool,
+    a8: bool,
+) -> Result<(BTreeMap<String, Layer>, BTreeMap<String, MatrixBytes>)> {
+    ensure!(rank < world, "invalid FITQ 2.0 routed rank {rank}/{world}");
+    let mut slices = BTreeMap::new();
+    let layers = inspect(view, world, Some(rank), spark, a8, |_, _, _| Ok(()), &mut slices)?;
     Ok((layers, slices))
 }
 
@@ -2711,12 +2744,13 @@ fn visit(
     a8: bool,
     visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
 ) -> Result<BTreeMap<String, Layer>> {
-    inspect(view, world, spark, a8, visit, &mut BTreeMap::new())
+    inspect(view, world, None, spark, a8, visit, &mut BTreeMap::new())
 }
 
 fn inspect(
     view: &CheckpointView,
     world: usize,
+    rank: Option<usize>,
     _spark: bool,
     a8: bool,
     mut visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
@@ -2751,7 +2785,7 @@ fn inspect(
             .context("missing FITQ expert layer")?;
         let (expert, proj) = tail.split_once('.').context("missing FITQ projection")?;
         let proj = proj.strip_suffix(".weight").unwrap_or(proj);
-        let slice = local(r, proj, world).with_context(|| name.clone())?;
+        let slice = local(r, proj, world, rank).with_context(|| name.clone())?;
         slices
             .entry(layer.to_owned())
             .or_default()

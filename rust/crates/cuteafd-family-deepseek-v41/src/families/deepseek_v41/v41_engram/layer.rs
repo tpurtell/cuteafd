@@ -13,7 +13,7 @@ use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Fp8Plan};
-use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
+use crate::families::deepseek_v41::v41_core_matrix::fitq_decode;
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, CoreWeightLayout};
 use cuteafd_loader_placement::OfficialV41Catalog;
 #[cfg(test)]
@@ -326,7 +326,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
     pub fn device_bytes_for(weights: &EngramLayerWeights<'_>, capacity: usize, step: Step) -> Result<usize> {
         ensure!(capacity > 0 && capacity <= 4096, "invalid engram gate capacity");
         if let Some(layout) = weights.trellis_layout() {
-            let scratch = owners::fitq2_merged_scratch_layout(&[&layout], capacity, step)?
+            let scratch = fitq_decode().merged_scratch(&[&layout], capacity, step)?
                 .packed_rotated_first_bytes()?;
             return Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::engram(capacity, scratch)?.bytes());
         }
@@ -392,7 +392,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         );
         let library = weights.library;
         let layout = weights.trellis_layout().context("missing FITQ 2.0 engram layout")?;
-        let merged = owners::fitq2_merged_scratch_layout(&[&layout], unit, step)?;
+        let merged = fitq_decode().merged_scratch(&[&layout], unit, step)?;
         let scratch_bytes = merged.packed_rotated_first_bytes()?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
@@ -407,7 +407,8 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         let scratch_alloc = arena.view("scratch", scratch_bytes)?;
         let scratch = ProjectionLayout { extents: merged.extents, rows: merged.rows }
             .bind_packed_aligned_64k(device, scratch_alloc)?;
-        let projection = v41_trellis_core::load_projection(device, programs, wkv, merged.rows, TrellisDType::Bf16)?;
+        let projection = v41_trellis_core::load_projection(device, programs, wkv, merged.rows, TrellisDType::Bf16,
+            scratch.buffers.get("a8").map(|b| b.bytes), scratch.buffers.get("a8_decode").map(|b| b.bytes))?;
         Ok(Rc::new(EngramGateStorage {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             guard: ScratchGuard::new(library, &[device.id])?,
@@ -596,8 +597,15 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
                             first * 25600 * 2,
                             count * 25600 * 2,
                         )?;
-                        projection.local(count, input, wkv, scratch, output, self.storage.stream.raw)?;
+                        if projection.has_a8_decode() {
+                            projection.local_a8_decode(count, input, wkv, scratch, output, self.storage.stream.raw)?;
+                        } else {
+                            projection.local(count, input, wkv, scratch, output, self.storage.stream.raw)?;
+                        }
                     }
+                } else if projection.has_a8() {
+                    projection.local_a8(rows, self.storage.embeddings.buffer, wkv, scratch,
+                        self.storage.projected.buffer, self.storage.stream.raw)?;
                 } else {
                     projection.local_prefill(
                         rows,

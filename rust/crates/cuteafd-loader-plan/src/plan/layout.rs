@@ -799,6 +799,12 @@ pub fn spark_executions(input: &super::PlanInput, family: &str, options: &Layout
     -> anyhow::Result<cuteafd_core::SparkExecutions> {
     let catalog = input.expert_catalog()?;
     let backend = super::spark_executions::SparkBackend::for_catalog(catalog)?;
+    // The same EXL3 ladder serves MUL1. Resolve FITQ defaults while the catalog is available.
+    if family == "deepseek_v41" && catalog.fitq2().is_some() {
+        let mut resolved = options.clone();
+        resolved.fitq_decode = options.fitq_decode.v41_fitq2().into();
+        return planned_spark_executions_for_world(family, backend, None, &resolved, world, false);
+    }
     planned_spark_executions_for_world(family, backend, None, options, world, catalog.nvfp4().is_some())
 }
 
