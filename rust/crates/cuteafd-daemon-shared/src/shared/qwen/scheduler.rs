@@ -2384,7 +2384,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     -> Result<()> {
     let result = schedule_inner(
         engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
-        decode_share, prefix, loop_abort, select, media, preparer, false, gpu_turn, None, initialized,
+        decode_share, prefix, loop_abort, select, media, preparer, false, gpu_turn, None, None, initialized,
     );
     if let Err(error) = &result {
         fail_queued_inputs(error, media, receive);
@@ -2408,7 +2408,28 @@ pub fn schedule_sidecar<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pa
     -> Result<()> {
     let result = schedule_inner(
         engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
-        decode_share, prefix, loop_abort, select, media, preparer, true, None, sidecar_turn, initialized,
+        decode_share, prefix, loop_abort, select, media, preparer, true, None, sidecar_turn, None, initialized,
+    );
+    if let Err(error) = &result {
+        fail_queued_inputs(error, media, receive);
+    }
+    result
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_with_trace_for_test<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
+    receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
+    drafts: Drafts, length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
+    loop_abort: LoopAbortConfig, select: SelectPlacement,
+    media: &mut MediaAdmission<Prompt, B::Encoder>,
+    preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    trace_path: Option<&std::path::Path>,
+    initialized: impl FnOnce() -> Result<()>)
+    -> Result<()> {
+    let result = schedule_inner(
+        engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
+        decode_share, prefix, loop_abort, select, media, preparer, false, None, None, trace_path, initialized,
     );
     if let Err(error) = &result {
         fail_queued_inputs(error, media, receive);
@@ -2426,6 +2447,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     is_sidecar: bool,
     primary_gpu_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
     sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    trace_path: Option<&std::path::Path>,
     initialized: impl FnOnce() -> Result<()>)
     -> Result<()> {
     let geometry = engine.geometry();
@@ -2492,7 +2514,13 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             engine.configure_draft_scores(traced, scored);
             Some(Policy::new(length, width, engine.draft_head_kind()))
         } else { None };
-        let trace = Trace::open()?;
+        let trace = match trace_path {
+            #[cfg(any(test, feature = "test-support"))]
+            Some(path) => Some(Trace(crate::shared::speculation_trace::Trace::open_path_for_test(path)?)),
+            #[cfg(not(any(test, feature = "test-support")))]
+            Some(_) => unreachable!("trace_path override is test-only"),
+            None => Trace::open()?,
+        };
         let prefills = prefill_queue::<B::Placement, B::Draft>(decode_share)?;
         let reserve = Reserve::new(
             prefix.reserve.config(geometry.max_context)?,
@@ -2508,7 +2536,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let mut in_flight_restores: std::collections::BTreeMap<u64, PendingVaultRestore<'_, '_, B>> = std::collections::BTreeMap::new();
     let kv_tier_wakeup = kv_tier.as_ref().map(|t| t.scheduler_wakeup());
     let (mut requests, mut generated_total, mut admissions) = (0u64, 0u64, 0u64);
-    let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+    let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
         stats: VerifyStats::new(geometry.decode_rows) };
     // This family's only decode lane (`LaneSupport::One`), polled on this thread.
     let lanes = LaneSet::default();
@@ -3810,6 +3838,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
 struct DecodeLane {
     /// Verify steps since the last completed request, host seconds in verifies and in family draft steps.
     steps: u64,
+    /// Monotonic count of traced verify rounds across the server lifetime (`SPECULATION_TRACE`).
+    trace_round: u64,
     verify_s: f64,
     timing: DraftTiming,
     stats: VerifyStats,
@@ -4252,23 +4282,36 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             }
         }).collect();
         crate::shared::constraints::emit_round_trace(&trace.0, geometry.family, lease.index(), constrained_requests);
+        lane.trace_round += 1;
         let contexts: Vec<Vec<usize>> = starts.iter().zip(&sequences)
             .map(|(&start, rows)| (1..=rows.len()).map(|offset| start + offset).collect()).collect();
-        trace.cycle(crate::shared::speculation_trace::record! {rows: tokens.len(), seqs: sequences.len(),
+        trace.cycle(crate::shared::speculation_trace::record! {
+            round: lane.trace_round,
+            spec: spec,
+            rows: tokens.len(),
+            seqs: sequences.len(),
             attention: engine.verify_attention_trace(&contexts,
                 engine.verify_bucket_rows(tokens.len(), spec)),
             contexts: contexts,
             ids: active.iter().map(|a| a.id).collect::<Vec<_>>(),
+            request_ids: active.iter().map(|a| a.ticket.id()).collect::<Vec<_>>(),
+            starts: starts.clone(),
             depths: sequences.iter().map(|s| s.len() - 1).collect::<Vec<_>>(),
+            accepted: outcomes.iter().map(|o| o.accepted).collect::<Vec<_>>(),
             kept: kept.iter().map(|k| k.map_or(0, |(n, _)| n)).collect::<Vec<_>>(),
-            verify_ms: 1e3 * elapsed, draft_steps: lane.timing.steps - steps_before,
-            draft_ms: 1e3 * (lane.timing.seconds - draft_s_before), cycle_ms: 1e3 * cycle.elapsed().as_secs_f64(),
+            verify_ms: 1e3 * elapsed,
+            draft_steps: lane.timing.steps - steps_before,
+            draft_ms: 1e3 * (lane.timing.seconds - draft_s_before),
+            cycle_ms: 1e3 * cycle.elapsed().as_secs_f64(),
             neural_tokens: trace_neural,
             copy_windows: trace_copy.as_ref().map(|windows| windows.iter().map(|(start, suffix, tokens)|
                 crate::shared::speculation_trace::record! {start: *start, matched_suffix: *suffix, tokens: tokens.clone()}).collect::<Vec<_>>()),
+            verify_tokens: sequences.clone(),
             committed_tokens: active.iter().zip(&before).map(|(a, &n)| a.history[n..].to_vec()).collect::<Vec<_>>(),
+            finished: finished.clone(),
             neural_lengths: neural_lengths,
-            draft_policy: history::trace_snapshot()});
+            draft_policy: history::trace_snapshot(),
+        });
     }
     Ok(Some(finished))
 }
@@ -5278,7 +5321,7 @@ mod probed_decode_tests {
         drop(disconnected);
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted, mut policy) = (Vec::new(), None, AcceptedEvents::default(), None);
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
@@ -5557,7 +5600,7 @@ mod probed_decode_tests {
             cuteafd_core::HeadScore::None));
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         // The live schedule passes true only after reserve.round admits/resumes a member.
@@ -5615,7 +5658,7 @@ mod probed_decode_tests {
             cuteafd_core::HeadScore::None));
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
@@ -5704,7 +5747,7 @@ mod probed_decode_tests {
             let (served, eager) = (engine.served.get(), engine.eager.get());
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut policy, mut free, mut trace, mut accepted) = (None, Vec::new(), None, AcceptedEvents::default());
             for _ in 0..steps {
@@ -5766,7 +5809,7 @@ mod probed_decode_tests {
                 cuteafd_core::HeadScore::None));
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..100 {
@@ -5826,7 +5869,7 @@ mod probed_decode_tests {
                 cuteafd_core::HeadScore::None));
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             let mut rows: std::collections::BTreeMap<i32, Vec<usize>> = Default::default();
@@ -5898,7 +5941,7 @@ mod probed_decode_tests {
                 cuteafd_core::HeadScore::None));
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..200 {
@@ -6084,6 +6127,7 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane {
                 steps: 0,
+                trace_round: 0,
                 verify_s: 0.0,
                 timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows),
@@ -6302,6 +6346,7 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane {
                 steps: 0,
+                trace_round: 0,
                 verify_s: 0.0,
                 timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows),
@@ -6372,6 +6417,8 @@ mod probed_decode_tests {
             // Verify trace file: neural_lengths <= depths (clamped!) AND constrained_round records carry all Phase 0 fields!
             let raw = std::fs::read_to_string(&trace_file)?;
             let mut saw_constrained_round = false;
+            let mut saw_cycle_round = false;
+            let mut expected_round = 0u64;
             let mut saw_reasoning_phase = false;
             let mut saw_answer_phase = false;
             let mut saw_grammar_violation = false;
@@ -6379,6 +6426,18 @@ mod probed_decode_tests {
             for line in raw.lines() {
                 let v: serde_json::Value = serde_json::from_str(line)?;
                 if v.get("neural_lengths").is_some() && v.get("depths").is_some() {
+                    saw_cycle_round = true;
+                    expected_round += 1;
+                    assert_eq!(v["round"].as_u64(), Some(expected_round));
+                    assert!(v["spec"].is_boolean());
+                    let seqs = v["seqs"].as_u64().unwrap() as usize;
+                    for array_field in ["request_ids", "starts", "verify_tokens", "committed_tokens", "neural_tokens", "accepted", "finished"] {
+                        assert_eq!(
+                            v[array_field].as_array().map(Vec::len),
+                            Some(seqs),
+                            "{label}: cycle record field {array_field} length mismatch"
+                        );
+                    }
                     let nl = v["neural_lengths"].as_array().unwrap();
                     let dp = v["depths"].as_array().unwrap();
                     for (n, d) in nl.iter().zip(dp) {
@@ -6416,6 +6475,7 @@ mod probed_decode_tests {
                 }
             }
             assert!(saw_constrained_round, "{label}: expected constrained_round trace records");
+            assert!(saw_cycle_round, "{label}: expected untyped cycle trace records");
             assert!(saw_reasoning_phase && saw_answer_phase, "{label}: expected reasoning -> answer transition");
             assert!(saw_grammar_violation, "{label}: expected GrammarViolation truncation trace");
             assert!(saw_forced_unaccepted, "{label}: expected forced_unaccepted_tokens > 0");
@@ -9061,7 +9121,7 @@ mod probed_decode_tests {
             }
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(), stats: VerifyStats::new(geometry.decode_rows) };
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(), stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted, mut policy) = (Vec::new(), None, AcceptedEvents::default(), None);
             let err = runtime.block_on(lanes.run_one(|lease| decode_round(
                 lease, &engine, &geometry, Drafts::None, &mut lane, &mut active, &mut policy,

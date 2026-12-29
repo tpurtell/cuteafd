@@ -1904,8 +1904,6 @@ these are not `KEY=VALUE` launch-config keys.
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8`, and `i6` on EXL3 experts | Same for decode replies. |
 | `SPARK_REPLY_TRANSFORM` | unset (`off`; `mean` for Ergo EXL3 `i6` prefill, explicit or by default) | `off`, `mean` (Ergo EXL3 only); `svd` refused until its derivation is bound | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). `mean` needs the package in the Hub or SparkNest cache with its complete `reply_ref` sidecar file, and applies only to Ergo EXL3 `i6` or `i8` prefill replies; decode, MtpVerify and scored decode-section replies stay plain in their own format. Referenced `i8` records grow by a 16-byte gain trailer (8,576 to 8,592 bytes at width 8192); `i6` keeps 6,416. Full tier on `ergo-mc-k8-compact-min` (2026-12-14, one launch per arm, 21,695 generated rows), grouped `i6` with `mean`: against grouped `i8` ΔKL +0.0013, KL upper95 0.0043, top-1 loss +0.0010, upper95 0.0032 (within the 0.005 limits); against `rank` `i8` ΔKL +0.0029, KL upper95 0.0059 (over the limit), top-1 loss +0.0022, upper95 0.00498. It is the default by operator decision 2026-12-15, with that miss known; `SPARK_PREFILL_REPLY_FORMAT=i8` or `SPARK_REPLY_TRANSFORM=off` restores `i8`. This covers prefill replies only. Speed on the same card (one pair, #18093): 8K prefill 2,309 tok/s against 1,807 with `i8` (1.28x); decode replies are unchanged. Refused (fatal at startup and in `cuteafd plan`): with `ERGO_SPARK_EXL3=grouped` unless prefill uses `i6`, for an explicit `mean` without a usable sidecar, on MXFP4 experts, with a `bf16`, `fp8` or `nvfp4` prefill format, and outside Ergo. Charges, only when on: the coordinator's direction staging and pinned host table, and on each Spark its directions plus, at load, their RemoteArena and the sidecar mean slice. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
-| `MIMO_SNAPSHOT_WAIT` | `off` | `on`, `off` | MiMo snapshot wait. |
-| `MIMO_PREFILL_CHUNK_S` | unset | seconds | MiMo prefill chunk time. |
 
 `EXPERT_SWAP_BOUNDARY` (`--expert-swap-boundary`, values `off`, `static`, `on`;
 default `off`) is a direct `cuteafd plan` and GLM-5.3-Flash / GLM-5.4 / Hy4-flash / NemoChonk /
@@ -2150,7 +2148,6 @@ when the server has no drafter or its effective draft policy is `off`.
 | `FP8_PREFILL` | unset (= `auto`) | `auto`, `off`, comma-separated projection groups | Shared prefill activation policy over already-resident FP8 weights; never converts BF16/K6/K8. GLM Flash groups: `mla`, `ffn`, `kda-in`, `kda-o`, `experts`. Auto preserves W8A8 MLA+FFN and leaves KDA opt-in. Missing W8A8 geometry falls back to W8A16 with a plan hint. Quantization scratch aliases the admitted program workspace, charged once. Experts auto preserves native input-format defaults; explicit `experts` selects W8A8 for FP8 experts, global `off` selects W8A16. Experts groups not named keep their native default; `experts` must be named to force W8A8. MXFP4, NVFP4 and BF16 expert math is untouched. GLM 5.3 has selectable `mla`, `index`, `ffn`, and `experts` routes; ML4 has selectable `index` and `experts` routes. Both refuse unavailable explicit groups and preserve calibrated or fixed native precision. Other dense-family routes follow incrementally. |
 | `EXPERT_INPUT` | family default | `fp8`, `bf16`, `bf16-decode` | MiMo Spark expert inputs. |
 | `EXPERT_PARTIAL_BF16_MAX_ROWS` | engine | row count | BF16 expert partials up to this row count. |
-| `MIMO_PREFILL_CHUNK_S` | unset | seconds | MiMo prefill chunk time. |
 | `GLM5_FLASH_EXL3_SCHEDULE` | `default` | `default`, `gb10` | GLM Flash Spark EXL3 decode schedule. |
 | `GLM5_FLASH_EXL3_WORKER_PATH` | `async` | `async`, `blocking` | GLM Flash Spark EXL3 upload/wait path. |
 | `GLM5_FLASH_EXL3_ROUTE_DUMP` | unset | absolute dir | Per-Spark EXL3 route dump. |
@@ -3235,8 +3232,6 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `CUDA_MODULE_LOADING` | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `SPARK_INTAKE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ |
 | `MIMO_WEIGHT_POLICY` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `MIMO_SNAPSHOT_WAIT` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `MIMO_PREFILL_CHUNK_S` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | **Memory and pools** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | |  |
 | `KV_TARGET_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `KV_MIN_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

@@ -32,13 +32,6 @@ pub struct ServeArgs {
     /// Time a caller waits for a pending-queue permit.
     #[arg(long, env = "CUTEAFD_HTTP_QUEUE_WAIT_MS", default_value_t = 25_000)]
     pub http_queue_wait_ms: u64,
-    // Retired experimental #403 knobs; fail closed in `run_serve` if set.
-    /// Retired: target seconds per long prefill chunk (use `--decode-share`).
-    #[arg(long, env = "CUTEAFD_MIMO_PREFILL_CHUNK_S")]
-    pub prefill_chunk_s: Option<f64>,
-    /// Retired: snapshot coalescing is built into `shared::qwen::scheduler`.
-    #[arg(long, env = "CUTEAFD_MIMO_SNAPSHOT_WAIT", default_value_t = false)]
-    pub mimo_snapshot_wait: bool,
     /// Public model id; defaults to the snapshot's Hugging Face id.
     #[arg(long)]
     pub model_id: Option<String>,
@@ -105,14 +98,6 @@ pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_
 
 pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     super::validate_bms_decode_rows(args.engine.kv_cache, args.engine.decode_rows.as_option())?;
-    anyhow::ensure!(
-        args.prefill_chunk_s.is_none(),
-        "--prefill-chunk-s was retired when mimo_v2 migrated to shared::qwen::scheduler (#1591); use --decode-share"
-    );
-    anyhow::ensure!(
-        !args.mimo_snapshot_wait,
-        "--mimo-snapshot-wait was retired when mimo_v2 migrated to shared::qwen::scheduler (#1591); shared-start follower coalescing is built in"
-    );
     cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
     args.draft_length.report_inactive(args.engine.draft.is_some() || args.engine.mtp > 0);
     let max_sequences = crate::shared::memory::budget::serving_concurrency(
@@ -401,14 +386,12 @@ mod tests {
     }
 
     #[test]
-    fn port_knobs_default_off_and_retired_knobs_fail_closed() {
+    fn port_knobs_default_off_and_removed_flags_fail_closed() {
         let default = Cli::parse_from(["serve", "--snapshot", "/model", "--native-lib", "/lib"]);
         let args = default.serve;
         assert_eq!(args.max_sequences, None);
         assert_eq!(args.http_queue_depth, None);
         assert_eq!(args.http_queue_wait_ms, 25_000);
-        assert!(!args.mimo_snapshot_wait);
-        assert!(args.prefill_chunk_s.is_none());
 
         let enabled = Cli::parse_from([
             "serve", "--snapshot", "/model", "--native-lib", "/lib",
@@ -419,15 +402,11 @@ mod tests {
         assert_eq!(enabled.serve.prefix.host_cache_bytes, crate::shared::prefix::HostBudget::Bytes(0));
         assert!(enabled.serve.prefix.keeps_draft());
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        for retired in [&["--prefill-chunk-s", "4"][..], &["--mimo-snapshot-wait"][..]] {
+        for removed in [&["--prefill-chunk-s", "4"][..], &["--mimo-snapshot-wait"][..]] {
             let argv = ["serve", "--snapshot", "/missing/mimo", "--native-lib", "/missing/native.so"]
                 .into_iter()
-                .chain(retired.iter().copied());
-            let parsed = Cli::try_parse_from(argv).unwrap().serve;
-            let loading = runtime.block_on(crate::shared::api::LoadingListener::bind("127.0.0.1:0")).unwrap();
-            let err = runtime.block_on(run_serve(parsed, loading)).unwrap_err();
-            assert!(err.to_string().contains("retired"), "{retired:?}: {err:#}");
+                .chain(removed.iter().copied());
+            assert!(Cli::try_parse_from(argv).is_err(), "{removed:?} must be refused by CLI parser");
         }
     }
 

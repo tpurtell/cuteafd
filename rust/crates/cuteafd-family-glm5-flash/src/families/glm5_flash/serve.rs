@@ -840,6 +840,15 @@ impl probe::verify_timing::VerifyTarget for TimingTarget<'_, '_, '_> {
     }
 }
 
+/// Sanitize encoder failures before sending them to clients while logging the
+/// detailed transport or worker cause server-side.
+fn glmf_media_failure(error: cuteafd_engine::media::MediaError) -> cuteafd_api::openai::NativeFailure {
+    if let cuteafd_engine::media::MediaError::Encoder(reason) = &error {
+        tracing::warn!(%reason, "GLM Flash vision encoder failed");
+    }
+    super::media::failure(error)
+}
+
 /// GLM 5.3 Flash adapter for `crate::shared::qwen::scheduler::Backend`.
 struct GlmfBackend<'e, 'a> {
     engine: &'e GlmfEngine<'a>,
@@ -927,9 +936,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         Some(crate::shared::prefix::GLM_USER)
     }
 
-    fn shared_start_by_default(&self) -> bool {
-        true
-    }
+    fn shared_start_by_default(&self) -> bool { true }
 
     fn system_fingerprint(&self) -> Option<String> {
         Some(self.opened.view.fingerprint().to_owned())
@@ -1048,6 +1055,13 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             self.engine.cfg.hidden,
             self.engine.max_context,
         )
+    }
+
+    fn media_failure(
+        &self,
+        error: cuteafd_engine::media::MediaError,
+    ) -> cuteafd_api::openai::NativeFailure {
+        glmf_media_failure(error)
     }
 
     fn probe_features(
@@ -1921,6 +1935,34 @@ mod scheduler_contract_tests {
         let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
         assert!(prod.contains("fn packed_table_entries(&self, _placement: &GlmfPlacement, end: usize) -> [usize; 2] {\n        super::packing::table_entries(end)\n    }"));
         assert!(!prod.contains("fn prompt_end("));
+    }
+
+    #[test]
+    fn glmf_backend_overrides_media_failure_and_sanitizes_encoder_details() {
+        use cuteafd_api::openai::NativeFailure;
+        use cuteafd_engine::media::MediaError;
+
+        let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(
+            prod.contains("fn media_failure(\n        &self,\n        error: cuteafd_engine::media::MediaError,\n    ) -> cuteafd_api::openai::NativeFailure {\n        glmf_media_failure(error)\n    }"),
+            "GlmfBackend must override Backend::media_failure via glmf_media_failure"
+        );
+        assert!(matches!(
+            glmf_media_failure(MediaError::Encoder("remote 10.0.0.2:19441 socket reset".into())),
+            NativeFailure::Unavailable(message) if message == "vision encoder unavailable"
+        ));
+        assert!(matches!(
+            glmf_media_failure(MediaError::QueueFull),
+            NativeFailure::Unavailable(_)
+        ));
+        assert!(matches!(
+            glmf_media_failure(MediaError::CacheFull { needed: 64, free: 0, capacity: 32 }),
+            NativeFailure::Unavailable(_)
+        ));
+        assert!(matches!(
+            glmf_media_failure(MediaError::Spans),
+            NativeFailure::BadRequest(_)
+        ));
     }
 }
 

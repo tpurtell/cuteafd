@@ -1289,7 +1289,7 @@ mod tests {
                 assert_eq!(
                     select_returned,
                     !matches!(fault, PostPrefillFault::ConstraintMask),
-                    "{fault:?} (fail_compute_drain={fail_compute_drain}): unexpected selector.select reachability"
+                    "{fault:?} (fail_compute_drain={fail_compute_drain}): unexpected selector.select reachability: {err:#}"
                 );
                 let Some(StepFailure::Terminal { cause, drain }) = err.downcast_ref::<StepFailure>() else {
                     panic!(
@@ -1344,202 +1344,371 @@ mod tests {
     }
 
     #[test]
-    fn mimo_v2_constrained_spec_matches_decode_bitwise_c4_greedy_and_sampled() {
-        use crate::shared::draft::{
-            history::{self, Policy as DraftPolicy, Proposal},
-            length::DraftLength,
+    fn mimo_v2_shared_scheduler_spec_matches_decode_bitwise_c4_greedy_and_sampled() -> Result<()> {
+        let _health_guard =
+            crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
+        use crate::shared::draft::length::DraftLength;
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use crate::shared::prefill_share::DecodeShareArgs;
+        use crate::shared::prefix::{HostCopyEngine, PrefixArgs};
+        use crate::shared::qwen::scheduler::{
+            self, Backend, DraftSeq, DraftState, DraftTiming, Drafts, Geometry,
+            Prompt, Verified,
         };
-        use crate::shared::token_io::{RowResult, Selected, TracedSelectBatch};
-        use cuteafd_api::openai::InferenceFinishReason;
+        use crate::shared::token_io::{DeviceLogits, SelectPlacement, TokenSelector};
+        use cuteafd_api::openai::{InferenceChunk, InferenceFinishReason, NativeRequest};
+        use cuteafd_engine::media::{EncodeJob, EmbeddingCache, MediaAdmission, MediaKeys, RequestMedia};
+        use cuteafd_engine::prefix::{
+            BoxError, FamilyKvTierSpec, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache,
+            PrefixConfig, PrefixFamily, RefPagePool, ReuseRule, TailCopy,
+        };
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_hostcache::copy::DeviceRange;
+        use std::cell::Cell;
+        use std::sync::Mutex;
 
         const VOCAB: usize = 16;
-        let eos = 15u32;
+        const EOS: u32 = 15;
         let sampled = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(40), 0.05, 1289).unwrap();
 
+        let make_tokenizer = || -> Result<tempfile::TempDir> {
+            let mut vocab = serde_json::Map::new();
+            for i in 0..VOCAB {
+                vocab.insert(format!("t{i}"), serde_json::json!(i));
+            }
+            let dir = tempfile::tempdir()?;
+            let tok = serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "WhitespaceSplit"}, "post_processor": null,
+                "decoder": null,
+                "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "t0"}
+            });
+            std::fs::write(dir.path().join("tokenizer.json"), tok.to_string())?;
+            Ok(dir)
+        };
+
+        // Deterministic per-(slot, pos) logits; slot 0 hits EOS at step 4, slot 1 hits EOS early at step 1
+        // (suppressed by ignore_eos=true), slot 2 hits EOS at step 1 (suppressed by min_tokens=3) and step 5 (stops!).
         let row_logits = |slot: usize, pos: usize| -> Vec<f32> {
             let mut logits = vec![-10.0f32; VOCAB];
-            let top = (slot * 5 + pos * 3) % VOCAB;
+            let step = pos.saturating_sub(4);
+            let forced_eos = (slot == 0 && step == 4)
+                || (slot == 1 && step == 1)
+                || (slot == 2 && (step == 1 || step == 5));
+            if forced_eos {
+                logits[EOS as usize] = 12.0;
+                return logits;
+            }
+            let top = (slot * 5 + pos * 3) % (VOCAB - 1);
             logits[top] = 6.0;
-            logits[(top + 1) % VOCAB] = 5.3;
-            logits[(top + 2) % VOCAB] = 4.7;
-            for t in 0..VOCAB {
+            logits[(top + 1) % (VOCAB - 1)] = 5.3;
+            logits[(top + 2) % (VOCAB - 1)] = 4.7;
+            for t in 0..(VOCAB - 1) {
                 logits[t] = logits[t].max(2.0 + ((slot + pos + t) % 5) as f32 * 0.2);
             }
             logits
         };
 
-        struct SimReq {
-            id: u64,
-            sampling: cuteafd_core::TargetSamplingParams,
-            max_tokens: usize,
-            ignore_eos: bool,
-            min_tokens: usize,
-            stop_ids: Vec<u32>,
-            constraint: Option<crate::shared::constraints::State<'static>>,
-            placement: MimoPlacement,
-            draft: MimoDraftState,
-            history: Vec<u32>,
-            next: u32,
-            generated: usize,
-            finish: Option<InferenceFinishReason>,
-        }
-
-        let run_c4 = |sampling: cuteafd_core::TargetSamplingParams, drafts_on: bool| -> Vec<(Vec<u32>, InferenceFinishReason, bool)> {
-            let specs = [
-                (12, false, 0, vec![eos], Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![eos], vec![5, 7, 9, 11]).with_reasoning_close_for_test(5))),
-                (10, true, 4, vec![eos], Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![eos], vec![4]))),
-                (10, false, 3, vec![eos], None),
-                (10, false, 0, vec![eos], None),
-            ];
-            let mut reqs: Vec<SimReq> = specs
-                .into_iter()
-                .enumerate()
-                .map(|(slot, (max_tokens, ignore_eos, min_tokens, stop_ids, constraint))| {
-                    let mut draft = MimoDraftState::default();
-                    draft.restore_mtp(&[2; 4]);
-                    draft.mtp_ready = true;
-                    draft.close(2);
-                    SimReq {
-                        id: slot as u64 + 1,
-                        sampling,
-                        max_tokens,
-                        ignore_eos,
-                        min_tokens,
-                        stop_ids,
-                        constraint,
-                        placement: MimoPlacement { pages: vec![0], ring: slot as i32, context: None, len: 4, media: None },
-                        draft,
-                        history: vec![2; 4],
-                        next: 2,
-                        generated: 0,
-                        finish: None,
-                    }
-                })
-                .collect();
-            let mut policy = drafts_on.then(|| DraftPolicy::new(Default::default(), 4, draft_score_source(false)));
-
-            for round in 0..32usize {
-                let live: Vec<usize> = (0..reqs.len()).filter(|&i| reqs[i].finish.is_none()).collect();
-                if live.is_empty() { break; }
-                let mut proposals: Vec<Vec<u32>> = live.iter().map(|&i| {
-                    if !drafts_on { return Vec::new(); }
-                    let pos = reqs[i].placement.len;
-                    match (i, round % 3) {
-                        (0, 0) => vec![14, 7, 9, 11],
-                        (0, _) => vec![5, 7, 9, 11][reqs[i].generated.min(4)..].to_vec(),
-                        (1, _) if reqs[i].constraint.is_some() => vec![4, eos, 3, 2],
-                        _ => (0..4).map(|k| ((i * 5 + (pos + k + 1) * 3) % VOCAB) as u32).collect(),
-                    }
-                }).collect();
-                let shaped = if let Some(policy) = policy.as_mut() {
-                    let plan_reqs: Vec<_> = live.iter().map(|&i| (reqs[i].id, reqs[i].max_tokens.saturating_sub(reqs[i].generated + 1))).collect();
-                    let _ = policy.plan(&plan_reqs, 10);
-                    let mut props: Vec<_> = live.iter().zip(proposals.iter_mut()).map(|(&i, tokens)| Proposal {
-                        id: reqs[i].id, tokens, head: None, history: &reqs[i].history,
-                        greedy: reqs[i].sampling.is_greedy(), constraint: reqs[i].constraint.as_ref(),
-                    }).collect();
-                    policy.shape_with_padding(&mut props, 10, None, |_| None)
-                } else {
-                    history::ShapedRound::truncate_without_policy(
-                        &mut proposals,
-                        live.iter().map(|&i| reqs[i].constraint.as_ref()),
-                    )
-                };
-                let mut neural_lengths = shaped.neural;
-                for ((&i, p), n) in live.iter().zip(proposals.iter_mut()).zip(neural_lengths.iter_mut()) {
-                    let cap = DraftLength::page_clamp(true, reqs[i].placement.len);
-                    p.truncate(cap);
-                    *n = (*n).min(cap);
-                    assert!(*n <= p.len());
-                }
-                let sequences: Vec<Vec<u32>> = live.iter().zip(&proposals)
-                    .map(|(&i, p)| std::iter::once(reqs[i].next).chain(p.iter().copied()).collect())
-                    .collect();
-                if drafts_on && round == 0 {
-                    assert!(shaped.pre_truncation[0].len() > sequences[0].len() - 1);
-                    assert_eq!(shaped.truncations[0].truncated_at, Some(0));
-                }
-
-                let mut batch = TracedSelectBatch::new(true);
-                for (&i, rows) in live.iter().zip(&sequences) {
-                    let r = &reqs[i];
-                    let stop_policy = cuteafd_core::StopPolicy {
-                        ignore_eos: r.ignore_eos,
-                        min_tokens: r.min_tokens,
-                    };
-                    assert!(batch.push_sequence_isolated_with_stop(
-                        r.sampling, r.constraint.as_ref(), rows, r.placement.len as u64 + 1,
-                        VOCAB, &r.stop_ids, r.generated, stop_policy,
-                    ).is_none());
-                }
-
-                let mut row_idx = 0usize;
-                let mut outcomes = Vec::new();
-                for (&i, rows) in live.iter().zip(&sequences) {
-                    let start = reqs[i].placement.len;
-                    let mut done = false;
-                    let mut last = None;
-                    for j in 0..rows.len() {
-                        reqs[i].placement.len = start + j + 1;
-                        let sel = &batch.batch.rows[row_idx + j];
-                        let logits = row_logits(i, start + j + 1);
-                        let res: RowResult = sel.sampling.select_token(&logits, sel.mask.as_deref(), sel.position)
-                            .map(|t| Selected { token: t as u32, logprob: None });
-                        let tok = res.unwrap().token;
-                        if let Some(c) = reqs[i].constraint.as_mut() { c.accept(tok).unwrap(); }
-                        reqs[i].history.push(tok);
-                        let gen_before = reqs[i].generated;
-                        reqs[i].generated += 1;
-                        let stop_policy = cuteafd_core::StopPolicy {
-                            ignore_eos: reqs[i].ignore_eos,
-                            min_tokens: reqs[i].min_tokens,
-                        };
-                        let is_stop = reqs[i].stop_ids.contains(&tok);
-                        let suppressed = stop_policy.eos_stop_suppressed(gen_before);
-                        let grammar_done = reqs[i].constraint.as_ref().is_some_and(|c| c.terminated());
-                        if grammar_done && suppressed { reqs[i].constraint = None; }
-                        let stop = !suppressed && (is_stop || grammar_done);
-                        last = Some(tok);
-                        if stop {
-                            reqs[i].finish = Some(InferenceFinishReason::Stop);
-                            done = true;
-                        } else if reqs[i].generated >= reqs[i].max_tokens {
-                            reqs[i].finish = Some(InferenceFinishReason::Length);
-                            done = true;
-                        } else {
-                            reqs[i].next = tok;
-                        }
-                        if done || rows.get(j + 1) != Some(&tok) { break; }
-                    }
-                    let committed = reqs[i].placement.len - start;
-                    if let Some(tok) = last {
-                        reqs[i].draft.commit_mtp_verified(start, rows, committed, tok).unwrap();
-                    }
-                    let censored = history::finish_censored(done, committed, rows, last);
-                    outcomes.push(history::outcome(reqs[i].id, rows.len(), committed, censored));
-                    row_idx += rows.len();
-                }
-                if let Some(policy) = policy.as_mut() {
-                    policy.observe_timed(&outcomes, None);
-                    for &i in &live {
-                        if reqs[i].finish.is_some() { policy.release(reqs[i].id); }
-                    }
+        #[derive(Default)]
+        struct DummyPrefix;
+        impl PrefixFamily for DummyPrefix {
+            type Placement = MimoPlacement;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 16,
+                    pages: 16,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
                 }
             }
+            fn kv_tier_spec(&self) -> FamilyKvTierSpec {
+                FamilyKvTierSpec::test_only("mimo_c4_test", 16, false, false, false)
+            }
+            fn pages<'p>(&self, p: &'p MimoPlacement) -> &'p [u32] { &p.pages }
+            fn commit_point(&self, p: &MimoPlacement) -> usize { p.len }
+            fn capture(&self, _: MarkSlot, _: &MimoPlacement, _: usize) -> std::result::Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut MimoPlacement, _: usize) -> std::result::Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> std::result::Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> std::result::Result<(), BoxError> { Ok(()) }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+        }
 
-            reqs.into_iter().map(|r| (r.history[4..].to_vec(), r.finish.unwrap(), r.constraint.is_some())).collect()
+        struct ScriptedMimoBackend<'a> {
+            library: &'a cuteafd_ffi::NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            row_logits: fn(usize, usize) -> Vec<f32>,
+            draft_rounds: Cell<usize>,
+            accept_commits: Cell<usize>,
+        }
+
+        impl<'a> ScriptedMimoBackend<'a> {
+            fn upload_rows(&self, rows: &[Vec<f32>]) -> Result<DeviceLogits> {
+                let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                self.library.copy_h2d(self.head, &bytes)?;
+                Ok(DeviceLogits {
+                    ptr: self.head.ptr.cast_const(),
+                    rows: rows.len(),
+                    vocab: VOCAB,
+                    stride: VOCAB,
+                    stream: self.stream,
+                    greedy: None,
+                })
+            }
+        }
+
+        impl<'a> Backend<'a> for ScriptedMimoBackend<'a> {
+            type Placement = MimoPlacement;
+            type Draft = MimoDraftState;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = DummyPrefix;
+
+            fn geometry(&self) -> Geometry {
+                Geometry {
+                    family: "mimo_v2",
+                    vocab_size: VOCAB,
+                    max_context: 64,
+                    slots: 4,
+                    prefill_rows: 16,
+                    decode_rows: 16,
+                }
+            }
+            fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(DummyPrefix, PrefixCache<HostCopyEngine<'a>>)> {
+                let family = DummyPrefix;
+                let cache = PrefixCache::new(
+                    family.layout(),
+                    PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                let media = RequestMedia::new(Vec::new(), 16, tokens.len())?;
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+            fn placement(&self, pages: Vec<u32>, slot: i32) -> MimoPlacement {
+                MimoPlacement { pages, ring: slot, context: None, len: 0, media: None }
+            }
+            fn bind_request(&self, _: &mut MimoPlacement, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+            fn history(&self, _: &MimoPlacement) {}
+            fn restore_draft(&self, _: &MimoPlacement, frontier: usize, tokens: &[u32], draft: &mut MimoDraftState) -> Result<()> {
+                draft.mtp_mode = true;
+                draft.restore_mtp(&tokens[..frontier]);
+                draft.restored(frontier);
+                Ok(())
+            }
+            fn require_live(&self) -> Result<()> { Ok(()) }
+            fn prefill_device(&self, p: &mut MimoPlacement, tokens: &[u32], logit_rows: usize, _: &RefPagePool) -> Result<Option<DeviceLogits>> {
+                p.len += tokens.len();
+                Ok(if logit_rows > 0 {
+                    Some(self.upload_rows(&[(self.row_logits)(p.ring as usize, p.len)])?)
+                } else {
+                    None
+                })
+            }
+            fn verify_device(&self, seqs: &mut [(&mut MimoPlacement, &[u32])], _: bool, _: &RefPagePool) -> Result<Option<DeviceLogits>> {
+                let mut rows_out = Vec::new();
+                for (p, tokens) in seqs.iter_mut() {
+                    let start = p.len;
+                    for j in 0..tokens.len() {
+                        rows_out.push((self.row_logits)(p.ring as usize, start + j + 1));
+                    }
+                    p.len += tokens.len();
+                }
+                Ok(Some(self.upload_rows(&rows_out)?))
+            }
+            fn score_device(&self, _: &mut [(&mut MimoPlacement, &[u32])], _: &RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, _: &MimoPlacement, start: usize, chunk: &[u32], _: Option<u32>, draft: &mut MimoDraftState) -> Result<()> {
+                draft.append_mtp_prefill(start, chunk)?;
+                draft.mtp_ready = true;
+                Ok(())
+            }
+            fn draft(&self, seqs: &mut [DraftSeq<'_, MimoPlacement, MimoDraftState>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+                self.draft_rounds.set(self.draft_rounds.get() + 1);
+                timing.steps += 1;
+                Ok(seqs.iter().map(|s| {
+                    let slot = s.placement.ring as usize;
+                    let pos = s.placement.len;
+                    assert!(s.seq.mtp_ready && s.seq.pending_rows() > 0);
+                    (0..s.depth)
+                        .map(|k| ((slot * 5 + (pos + k + 1) * 3) % (VOCAB - 1)) as u32)
+                        .collect()
+                }).collect())
+            }
+            fn draft_head_kind(&self) -> cuteafd_core::HeadScore { draft_score_source(false) }
+            fn accept(&self, verified: &mut [Verified<'_, MimoPlacement, MimoDraftState, ()>], _: bool) -> Result<()> {
+                for v in verified.iter_mut() {
+                    if let Some((kept, next)) = v.kept {
+                        v.placement.len = v.start + kept;
+                        if v.neural && v.seq.mtp_mode {
+                            // Drive production `MimoDraftState::commit_mtp_verified` on every accepted speculative step.
+                            v.seq.commit_mtp_verified(v.start, v.rows, kept, next)?;
+                            self.accept_commits.set(self.accept_commits.get() + 1);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn cancel(&self, _: &MimoPlacement) -> Result<()> { Ok(()) }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 32 * VOCAB * 4, crate::shared::memory::TEST)?;
+        let snapshot = make_tokenizer()?;
+
+        let run_c4 = |sampling: cuteafd_core::TargetSamplingParams, drafts_on: bool|
+         -> Result<Vec<(Vec<u32>, usize, InferenceFinishReason)>> {
+            let backend = ScriptedMimoBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                row_logits,
+                draft_rounds: Cell::new(0),
+                accept_commits: Cell::new(0),
+            };
+            // Note: free_slots pops from back (0..4 rev -> 0, 1, 2, 3 in admission order).
+            let specs = [
+                (12usize, false, 0usize, vec![EOS]),
+                (10, true, 4, vec![EOS]),
+                (10, false, 3, vec![EOS]),
+                (10, false, 0, vec![EOS]),
+            ];
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let mut receivers = Vec::new();
+            for (max_tokens, ignore_eos, min_tokens, stop_token_ids) in specs {
+                let (events, out_rx) = tokio::sync::mpsc::unbounded_channel();
+                tx.try_send(NativeRequest {
+                    prompt: "t2 t2 t2 t2".into(),
+                    max_tokens,
+                    sampling,
+                    stop_token_ids,
+                    ignore_eos,
+                    min_tokens,
+                    prefill_timing: None,
+                    image_groups: Vec::new(),
+                    prefix_cache_source: Default::default(),
+                    finish_detail: Default::default(),
+                    literal_spans: Vec::new(),
+                    constraint: None,
+                    images: Vec::new(),
+                    media: Vec::new(),
+                    audio: Vec::new(),
+                    events,
+                    usage: None,
+                    probe: None,
+                })?;
+                receivers.push(out_rx);
+            }
+            drop(tx);
+
+            let stats = Mutex::new(serde_json::Value::Null);
+            let mut media = MediaAdmission::new(EmbeddingCache::new(0), crate::shared::qwen::Encoder::Off, 4);
+            let mut length = DraftLength::default();
+            if drafts_on {
+                length.draft_length = Some(4);
+            }
+            let drafts_mode = if drafts_on { Drafts::Neural { depth: 4 } } else { Drafts::None };
+            let prefix = PrefixArgs::sidecar_device_only(0);
+            scheduler::schedule(
+                &backend,
+                snapshot.path(),
+                &mut rx,
+                &stats,
+                4,
+                drafts_mode,
+                length,
+                vec![EOS],
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                crate::shared::loop_abort::LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )?;
+            if drafts_on {
+                assert!(backend.draft_rounds.get() > 0, "speculative run must invoke Backend::draft");
+                assert!(backend.accept_commits.get() > 0, "production accept/commit_mtp_verified must run");
+            }
+
+            let mut results = Vec::with_capacity(4);
+            for mut out_rx in receivers {
+                let mut reason = None;
+                let mut text = String::new();
+                let mut counted_tokens = 0usize;
+                while let Ok(chunk) = out_rx.try_recv() {
+                    match chunk? {
+                        InferenceChunk::Text { content, content_tokens } => {
+                            text.push_str(&content);
+                            counted_tokens += content_tokens;
+                        }
+                        InferenceChunk::Finish { finish_reason } => reason = Some(finish_reason),
+                        _ => {}
+                    }
+                }
+                let tokens: Vec<u32> = text
+                    .split_whitespace()
+                    .map(|s| s.strip_prefix('t').unwrap_or(s).parse::<u32>().unwrap())
+                    .collect();
+                assert!(!tokens.is_empty(), "every request must emit at least one visible token");
+                results.push((tokens, counted_tokens, reason.expect("request must finish")));
+            }
+            Ok(results)
         };
 
         for (label, sampling) in [("greedy", cuteafd_core::TargetSamplingParams::greedy()), ("sampled", sampled)] {
-            let off = run_c4(sampling, false);
-            let on = run_c4(sampling, true);
-            assert_eq!(on, off, "mimo_v2 C4 mixed constrained batch {label}: drafts ON != drafts OFF");
-            assert_eq!(on[0].0, vec![5, 7, 9, 11, eos]);
-            assert_eq!(on[0].1, InferenceFinishReason::Stop);
-            assert_eq!(&on[1].0[..2], &[4, eos]);
-            assert_eq!(on[1].0.len(), 10);
-            assert_eq!(on[1].1, InferenceFinishReason::Length);
-            assert!(!on[1].2);
+            let off = run_c4(sampling, false)?;
+            let on = run_c4(sampling, true)?;
+            assert_eq!(on, off, "mimo_v2 C4 shared scheduler {label}: drafts ON != drafts OFF");
+            // Slot 0 stopped cleanly on EOS at step 4 (4 visible non-EOS tokens + 1 silent stop token = 5).
+            assert_eq!(on[0].2, InferenceFinishReason::Stop, "{label} slot 0 stop");
+            assert_eq!(on[0].0.len(), 4, "{label} slot 0 emitted 4 visible tokens before EOS");
+            assert_eq!(on[0].1, 5, "{label} slot 0 counted 4 visible + 1 stop token");
+            assert!(!on[0].0.contains(&EOS));
+            // Slot 1 masked out EOS at step 1 under ignore_eos=true via `push_sequence_isolated_with_stop`
+            // and continued to max_tokens=10 with 10 non-EOS tokens.
+            assert_eq!(on[1].2, InferenceFinishReason::Length, "{label} slot 1 ignore_eos -> Length");
+            assert_eq!(on[1].0.len(), 10, "{label} slot 1 masked EOS and emitted 10 non-EOS tokens");
+            assert_eq!(on[1].1, 10, "{label} slot 1 counted all 10 generated tokens");
+            assert!(!on[1].0.contains(&EOS));
+            // Slot 2 masked out early EOS at step 1 under min_tokens=3 and stopped at step 5 EOS
+            // (5 visible non-EOS tokens + 1 silent stop token = 6).
+            assert_eq!(on[2].2, InferenceFinishReason::Stop, "{label} slot 2 min_tokens -> Stop");
+            assert_eq!(on[2].0.len(), 5, "{label} slot 2 masked early EOS and emitted 5 tokens before stop");
+            assert_eq!(on[2].1, 6, "{label} slot 2 counted 5 visible + 1 stop token");
+            assert!(!on[2].0.contains(&EOS));
+            // Slot 3 ran to max_tokens=10 with no EOS.
+            assert_eq!(on[3].2, InferenceFinishReason::Length, "{label} slot 3 Length");
+            assert_eq!(on[3].0.len(), 10);
+            assert_eq!(on[3].1, 10);
         }
+        Ok(())
     }
 }

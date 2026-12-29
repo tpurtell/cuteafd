@@ -1137,3 +1137,13 @@ def test_retired_v41_keys_are_not_known_or_documented():
     for key in ("MODEL_VARIANT", "EXPERT_FORMAT", "SPARKINFER_EXL3", "SPARK_REDUCTION_MIN_ROWS", "KV_POOL_TOKENS"):
         assert key not in MATRIX and key not in DOCUMENTED and key not in UNION
         assert run_bash(f"release_known_key {key}").returncode != 0
+
+
+def test_retired_mimo_scheduler_keys_are_not_known_or_documented():
+    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
+    for key in ("MIMO_SNAPSHOT_WAIT", "MIMO_PREFILL_CHUNK_S"):
+        assert key not in MATRIX and key not in DOCUMENTED and key not in UNION
+        assert key not in launcher
+        assert run_bash(f"release_known_key {key}").returncode != 0
+    for flag in ("--mimo-snapshot-wait", "--prefill-chunk-s"):
+        assert flag not in launcher

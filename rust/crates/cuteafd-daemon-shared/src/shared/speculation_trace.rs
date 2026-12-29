@@ -13,9 +13,11 @@ use std::thread::JoinHandle;
 macro_rules! __cuteafd_speculation_trace_record {
     ($($field:ident: $value:expr),* $(,)?) => {{
         #[allow(non_camel_case_types)]
-        #[derive(serde::Serialize)]
-        struct Record<$($field),*> { $($field: $field),* }
-        Record { $($field: $value),* }
+        mod __record {
+            #[derive(serde::Serialize)]
+            pub struct Record<$($field),*> { $(pub $field: $field),* }
+        }
+        __record::Record { $($field: $value),* }
     }};
 }
 pub use crate::__cuteafd_speculation_trace_record as record;
