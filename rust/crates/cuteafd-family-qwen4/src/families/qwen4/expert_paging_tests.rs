@@ -714,6 +714,7 @@ fn qwen4_expert_swap_live_admission_reconciliation_and_unqualified_warning() -> 
                     planned_vision_bytes: None,
                     planned_native_ledger_bytes: None,
                     planned_blas_bytes: None,
+                    planned_vision_driver_page_tables_bytes: None,
                     planned_sidecar_bytes: None,
                     planned_sidecar_native_ledger_bytes: None,
                     planned_sidecar_blas_bytes: None,

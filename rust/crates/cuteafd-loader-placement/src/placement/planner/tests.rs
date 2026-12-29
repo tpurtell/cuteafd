@@ -456,9 +456,17 @@ fn driver_models_preserve_physical_backings_opaque_costs_and_fixed_replay() {
                 let mut stale = owners.clone();
                 stale.driver_page_tables.iter_mut().find(|row| row.backing == "arena").unwrap().mapped_bytes += 1;
                 assert!(matches!(evaluate(&stale, &budgets), Err(Refusal::InvalidFact(_))));
-                let mut wrong_owner = owners.clone();
-                wrong_owner.allocations.iter_mut().find(|owner| owner.id == "arena").unwrap().category = Category::Workspace;
-                assert!(matches!(evaluate(&wrong_owner, &budgets), Err(Refusal::InvalidFact(_))));
+                for allowed_category in [Category::Weights, Category::Workspace] {
+                    let mut allowed = owners.clone();
+                    allowed.allocations.iter_mut().find(|owner| owner.id == "arena").unwrap().category = allowed_category;
+                    assert!(evaluate(&allowed, &budgets).is_ok(), "Sm121Arena must accept {allowed_category:?}");
+                }
+                for rejected_category in [Category::Staging, Category::Runtime] {
+                    let mut wrong_owner = owners.clone();
+                    wrong_owner.allocations.iter_mut().find(|owner| owner.id == "arena").unwrap().category = rejected_category;
+                    assert!(matches!(evaluate(&wrong_owner, &budgets), Err(Refusal::InvalidFact(_))),
+                        "Sm121Arena must reject {rejected_category:?}");
+                }
             }
         }
     }

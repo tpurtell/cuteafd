@@ -279,7 +279,7 @@ mod selection_tests {
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let _ws_pin = HostAllocation::new(&library, workspace_pin, Tag::staging("experts/workspace/routes"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
-            &census, &config, Some((100 << 30, 120 << 30)), 0, None)?;
+            &census, &config, Some((100 << 30, 120 << 30)), Some((100 << 30, 120 << 30)), 0, None)?;
         assert_eq!(runtime.workspace_bytes, workspace_dev as u64,
             "carveout 2 MiB rounding pad must never leak into runtime.workspace_bytes");
         assert_eq!(runtime.pinned_workspace_bytes, workspace_pin as u64);
@@ -302,7 +302,7 @@ mod selection_tests {
         };
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
-            &census, &config, Some((100 << 30, 120 << 30)), 0, None)?;
+            &census, &config, Some((100 << 30, 120 << 30)), Some((100 << 30, 120 << 30)), 0, None)?;
         assert_eq!(runtime.workspace_bytes, workspace_dev as u64);
         let recon = runtime.detail.memory_reconciliation.as_ref().context("memory_reconciliation missing")?;
         assert_eq!(recon["carveout_bytes"].as_u64(), Some(slice as u64));
@@ -793,6 +793,7 @@ fn parse_status_vm_rss_bytes(status: &str) -> Option<u64> {
 fn measured_worker_runtime(library: &NativeLibrary,
     baseline: &cuteafd_ffi::memory_ledger::Snapshot, resident: u64, census: &super::census::Census,
     config: &NativeExpertServiceConfig, baseline_allocatable: Option<(usize, usize)>,
+    post_modules_allocatable: Option<(usize, usize)>,
     worker_session_id: u64, preweight_deltas: Option<PreweightBaselineDeltas>)
     -> Result<cuteafd_core::SparkRuntimeInventory> {
     use cuteafd_ffi::memory_ledger::{self, Space};
@@ -823,6 +824,8 @@ fn measured_worker_runtime(library: &NativeLibrary,
         "carveout_bytes": carveout_bytes, "carveout_pad_bytes": carveout_pad,
         "baseline_allocatable_free_bytes": baseline_allocatable.map(|(free, _)| free),
         "baseline_allocatable_total_bytes": baseline_allocatable.map(|(_, total)| total),
+        "after_expert_modules_allocatable_free_bytes": post_modules_allocatable.map(|(free, _)| free),
+        "after_expert_modules_allocatable_total_bytes": post_modules_allocatable.map(|(_, total)| total),
         "preweight_to_baseline_device_delta_bytes": preweight_deltas.map(|d| d.device_bytes),
         "preweight_to_baseline_pinned_delta_bytes": preweight_deltas.map(|d| d.pinned_bytes),
         "preweight_to_baseline_rss_delta_bytes": preweight_deltas.and_then(|d| d.rss_bytes),
@@ -1147,6 +1150,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         &census,
                         &config,
                         None,
+                        None,
                         worker_session_id,
                         Some(preweight_deltas),
                     )?,
@@ -1289,6 +1293,11 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             return Err(error);
         }
     };
+    // Sample post-module allocatable free right before carveout/weights so
+    // `spark_row` can compare weight/workspace/page-table consumption cleanly
+    // without expert program code, while keeping `baseline_allocatable` bound
+    // to the pre-module rendezvous witness.
+    let post_modules_allocatable = library.cuda_allocatable_memory_info().ok();
     census.sample("after_expert_modules_before_weights", Some(&library))?;
     let loaded = {
         borrow_carveout();
@@ -1476,6 +1485,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 &census,
                 &config,
                 baseline_allocatable,
+                post_modules_allocatable,
                 worker_session_id,
                 Some(preweight_deltas),
             )?;

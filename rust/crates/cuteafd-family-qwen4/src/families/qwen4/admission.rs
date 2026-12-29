@@ -1174,6 +1174,7 @@ mod tests {
         let planned = encoder::spark_planned_vision(&placement, 1)?;
         let native = planned.native_ledger_bytes();
         let blas = planned.blas_bytes;
+        let dpt = planned.driver_page_tables_bytes;
         let m_plan = planned.total_resident_bytes();
         let pre0 = 120u64 << 30;
         let pre1 = 121u64 << 30;
@@ -1188,6 +1189,7 @@ mod tests {
                 admitted_free_bytes: pre0, sampled_free_bytes: pre0,
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_vision_driver_page_tables_bytes: None,
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             },
@@ -1199,6 +1201,7 @@ mod tests {
                 pre_media_free_bytes: Some(pre1), media_reserved_bytes: native,
                 planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                 planned_blas_bytes: Some(blas),
+                planned_vision_driver_page_tables_bytes: Some(dpt),
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark1".into(),
             },
@@ -1253,6 +1256,7 @@ mod tests {
                 let mut phys = serde_json::json!({
                     "cuda_used_bytes": gb10 - ready_free,
                     "baseline_allocatable_free_bytes": base,
+                    "after_expert_modules_allocatable_free_bytes": base,
                     "endpoint_rings_allocated": true,
                 });
                 if let Some(sid) = live_sessions[rank as usize] {

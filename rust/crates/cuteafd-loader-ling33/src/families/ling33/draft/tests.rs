@@ -308,6 +308,52 @@ fn a_card_with_the_drafters_and_the_towers_blas_handle_is_charged_for_both() {
     }
 }
 
+/// Placing Ling-3.3's vision tower on a Spark charges SM121 cuBLAS (`64.38 + 151.32 = 215.70 MiB`)
+/// and `Sm121Arena` driver page tables for its weights and scratch on that Spark rank only (#1610).
+#[test]
+fn spark_vision_charges_sm121_blas_and_driver_page_tables_only_on_the_selected_rank() {
+    use cuteafd_core::memory_layout::DriverPageTableModel;
+    use cuteafd_loader_placement::placement::planner::{Device, Domain, Location, Phase, PhaseOrder};
+    use cuteafd_loader_plan::plan::encoder::EncoderKind;
+
+    let case = Case::new(true);
+    let (inputs, admitted) = measured(&case, 2, true, MediaMode::Auto);
+    let tower = inputs.vision.as_ref().expect("vision planned");
+    assert_eq!(tower.admitted(&admitted.solved).map(|home| home.kind), Some(EncoderKind::Spark { rank: 0 }));
+
+    let spark0 = Location { device: Device::Spark(0), domain: Domain::Managed };
+    let spark1 = Location { device: Device::Spark(1), domain: Domain::Managed };
+    let blas_ready = |loc: Location| -> u64 {
+        admitted.solved.facts.allowances.iter()
+            .filter(|a| a.location == loc
+                && a.lifetime.contains(Phase::Ready, PhaseOrder::TARGET_THEN_DRAFT)
+                && (a.source.starts_with("cuBLAS handles:") || a.source.starts_with("cuBLAS first use")))
+            .map(|a| a.bytes)
+            .sum()
+    };
+    assert_eq!(blas_ready(spark0), 67_508_224 + 158_674_944);
+    assert_eq!(blas_ready(spark1), 0);
+
+    let vision_dpt = |loc: Location| -> u64 {
+        admitted.solved.facts.driver_page_tables.iter()
+            .filter(|row| row.location == loc
+                && row.model == DriverPageTableModel::Sm121Arena
+                && row.backing.starts_with(tower.weights.id()))
+            .map(|row| row.model.bytes(row.mapped_bytes))
+            .sum()
+    };
+    let expected_dpt = DriverPageTableModel::Sm121Arena.bytes(tower.weights.bytes() as u64)
+        + DriverPageTableModel::Sm121Arena.bytes(tower.scratch.bytes() as u64);
+    assert_eq!(vision_dpt(spark0), expected_dpt);
+    assert_eq!(vision_dpt(spark1), 0);
+
+    // With vision off, neither Spark receives SM121 cuBLAS or vision page tables.
+    let (_, off) = measured(&case, 2, true, MediaMode::Off);
+    assert!(!off.solved.facts.allowances.iter().any(|a| a.location == spark0
+        && (a.source.starts_with("cuBLAS handles:") || a.source.starts_with("cuBLAS first use"))));
+    assert!(!off.solved.facts.driver_page_tables.iter().any(|row| row.backing.starts_with(tower.weights.id())));
+}
+
 /// The Ready check of the server, with what the first card of start #39619 used: the drafter and the tower are both there. That
 /// start had decode graphs, whose unused reserve hid what the plan had not charged; here the graphs are off.
 #[test]

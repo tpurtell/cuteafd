@@ -1783,41 +1783,17 @@ pub fn contract(
                         activation: Activation::choice(variable, option),
                     });
                 }
-                cuteafd_loader_plan::plan::encoder::EncoderKind::Spark { .. } => {
-                    for rank in candidate.spark_ranks() {
-                        let rank_u8 = u8::try_from(rank)
-                            .map_err(|_| Refusal::Overflow("encoder Spark rank"))?;
-                        blas.push(p::serving::BlasOwners {
-                            name: format!("NemoChonk Pixtral vision {option}/worker{rank}"),
-                            process: format!("nemochonk-media-worker-{rank}"),
-                            thread: "shared/blas/media".into(),
-                            location: Location {
-                                device: Device::Spark(rank_u8),
-                                domain: Domain::Managed,
-                            },
-                            gemm: true,
-                            lt: false,
-                            lifetime: Lifetime::RESIDENT,
-                            activation: Activation::choice(variable, option),
-                        });
-                    }
+                cuteafd_loader_plan::plan::encoder::EncoderKind::Spark { .. }
+                | cuteafd_loader_plan::plan::encoder::EncoderKind::SparkIdle { .. } => {
+                    // `StillEncoder::extend` owns SM121 Spark cuBLAS (`shared/blas/media`) and
+                    // `Sm121Arena` driver page tables for every `StillTowerKind::Pixtral` replica.
                 }
-                cuteafd_loader_plan::plan::encoder::EncoderKind::SparkIdle { .. } => {}
             }
         }
     }
-    let (rtx_blas, spark_blas): (Vec<_>, Vec<_>) = blas
-        .into_iter()
-        .partition(|owner| matches!(owner.location.device, Device::Coordinator(_)));
     components.extend(p::serving::blas_components(
         "sm_120",
-        &rtx_blas,
-        maximum,
-        p::PhaseOrder::TARGET_THEN_DRAFT,
-    )?);
-    components.extend(p::serving::blas_components(
-        "sm_121",
-        &spark_blas,
+        &blas,
         maximum,
         p::PhaseOrder::TARGET_THEN_DRAFT,
     )?);

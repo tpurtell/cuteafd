@@ -3276,6 +3276,7 @@ pub(super) mod tests {
         assert_eq!(media::expert_budget(&budgets[0], &witnesses[0])?, available);
         assert_eq!(media::expert_budget(&budgets[1], &witnesses[1])?, available - resident);
         assert_eq!(witnesses[1].planned_vision_bytes, Some(resident));
+        assert_eq!(witnesses[1].planned_vision_driver_page_tables_bytes, Some(planned.driver_page_tables_bytes));
         assert_eq!(witnesses[1].admitted_free_bytes, pre);
         let samples = witnesses.iter().map(|w| Fitq2LiveSparkSample {
             free_bytes: w.admitted_free_bytes, total_bytes: w.physical_bytes,
@@ -4499,6 +4500,7 @@ pub(super) mod tests {
                 planned_vision_bytes: None,
                 planned_native_ledger_bytes: None,
                 planned_blas_bytes: None,
+                planned_vision_driver_page_tables_bytes: None,
                 planned_sidecar_bytes: None,
                 planned_sidecar_native_ledger_bytes: None,
                 planned_sidecar_blas_bytes: None,
@@ -4598,6 +4600,7 @@ pub(super) mod tests {
                         "physical_sample": {
                             "cuda_used_bytes": gb10 - ready_free,
                             "baseline_allocatable_free_bytes": spark_free,
+                            "after_expert_modules_allocatable_free_bytes": spark_free,
                             "endpoint_rings_allocated": true,
                             "worker_session_id": sids[rank as usize],
                         },

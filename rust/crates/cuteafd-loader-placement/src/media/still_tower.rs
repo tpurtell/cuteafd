@@ -9,6 +9,29 @@ pub const fn vision_weight_arena_label() -> &'static str { "vision packed weight
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StillTowerKind { Kimi, MiniMax, Inkling2, Step5, Hy4Flash, Hy4, Pixtral, Glm54 }
 
+impl StillTowerKind {
+    /// Whether this tower borrows the shared media cuBLAS GEMM handle in
+    /// `native/shared/cuda/vision_runtime.cu` (`blas_bytes != 0`).
+    /// Native generic (`s->tower`) and perception (`s->perception`) towers use
+    /// zero cuBLAS workspace and never create a cuBLAS handle.
+    pub const fn uses_blas(self) -> bool {
+        matches!(self, Self::Glm54 | Self::Pixtral)
+    }
+
+    pub const fn worker_prefix(self) -> &'static str {
+        match self {
+            Self::Kimi => "kimi",
+            Self::MiniMax => "minimax",
+            Self::Inkling2 => "inkling2",
+            Self::Step5 => "step5",
+            Self::Hy4Flash => "hy4_flash",
+            Self::Hy4 => "hy4",
+            Self::Pixtral => "nemochonk",
+            Self::Glm54 => "glm54",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StillTowerInventory {
     pub kind: StillTowerKind,

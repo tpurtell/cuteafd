@@ -2288,6 +2288,9 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
     let inv = header_inventory_for(&flash, &input, CoreNumericsMode::Bf16, true, 1, 2).unwrap();
     let vision_inv = inv.vision.as_ref().expect("Flash has bundled Pixtral vision");
     let vision_bytes = vision_inv.arena.bytes() as u64 + vision_inv.scratch;
+    let vision_page_tables =
+        cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(vision_inv.arena.bytes() as u64)
+            + cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(vision_inv.scratch);
 
     let make_settings = |vision: MediaMode, replicas: usize| recipe::Settings {
         context: p::Context::resolve(262_144, Some(262_144)),
@@ -2353,9 +2356,9 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         .max()
         .unwrap();
     let headroom = placement::reserve::spark();
-    let exact_with_blas = spark0_base + headroom + vision_bytes + SM121_BLAS_TOTAL;
+    let exact_with_blas = spark0_base + headroom + vision_bytes + vision_page_tables + SM121_BLAS_TOTAL;
 
-    // 1. Tight budget: fits weights + scratch + 226,183,167 B (1 byte short of SM121 BLAS) -> REFUSED!
+    // 1. Tight budget: fits weights + scratch + page tables + 226,183,167 B (1 byte short of SM121 BLAS) -> REFUSED!
     let refused = recipe::solve(
         &flash,
         &inv,
@@ -2377,7 +2380,7 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
     .unwrap();
     assert_eq!(auto_enc.unwrap().kind, EncoderKind::Spark { rank: 1 });
 
-    // 2. Exact SM121 BLAS headroom -> ADMITTED on spark0, with handle + first-use charged once per worker!
+    // 2. Exact SM121 BLAS + Sm121Arena page-table headroom -> ADMITTED on spark0, with handle + first-use charged once per worker!
     let (admitted, _, enc0) = recipe::solve(
         &flash,
         &inv,
@@ -2393,9 +2396,17 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         .map(|ph| ph.owned + ph.opaque)
         .max()
         .unwrap();
-    assert_eq!(spark0_peak, spark0_base + vision_bytes + SM121_BLAS_TOTAL);
+    assert_eq!(spark0_peak, spark0_base + vision_bytes + vision_page_tables + SM121_BLAS_TOTAL);
 
     let spark0_loc = Location { device: Device::Spark(0), domain: Domain::Managed };
+    let spark0_vision_dpt: u64 = admitted
+        .facts
+        .driver_page_tables
+        .iter()
+        .filter(|row| row.location == spark0_loc && row.backing.starts_with(vision_inv.arena.id()))
+        .map(|row| row.bytes())
+        .sum();
+    assert_eq!(spark0_vision_dpt, vision_page_tables);
     let spark0_ready_handles: Vec<_> = admitted
         .facts
         .allowances
@@ -2475,6 +2486,9 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
     let inv = header_inventory_for(&flash, &input, CoreNumericsMode::Bf16, true, 1, 3).unwrap();
     let vision_inv = inv.vision.as_ref().expect("Flash has bundled Pixtral vision");
     let vision_bytes = vision_inv.arena.bytes() as u64 + vision_inv.scratch;
+    let vision_page_tables =
+        cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(vision_inv.arena.bytes() as u64)
+            + cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(vision_inv.scratch);
     let sm121_blas = 67_508_224u64 + 158_674_944u64;
 
     let make_settings = |pinned: Option<Vec<usize>>| recipe::Settings {
@@ -2569,7 +2583,7 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
         .map(|ph| ph.owned + ph.opaque)
         .max()
         .unwrap();
-    let tight_s1 = spark1_base + placement::reserve::spark() + vision_bytes + sm121_blas - 1;
+    let tight_s1 = spark1_base + placement::reserve::spark() + vision_bytes + vision_page_tables + sm121_blas - 1;
     let err = recipe::solve(
         &flash,
         &inv,
