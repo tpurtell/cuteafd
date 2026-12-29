@@ -5857,6 +5857,22 @@ def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: P
     assert normal_line not in generic_warn.stderr
 
 
+def test_v41_release_identity_includes_resolved_decode_lanes(tmp_path: Path) -> None:
+    def identity(name: str, lanes: str) -> str:
+        res = _family_launch_result(
+            tmp_path / name, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+            "RTX_GPUS=2\nSPARK_COUNT=2\nVISION=off\nCONCURRENCY=16\nDECODE_ROWS=64\n" + lanes,
+            physical_gpus=(0, 1), extra_args=("--wip", "v41-lanes"),
+        )
+        assert res.returncode == 0, res.stderr
+        serve = next(line for line in res.stderr.splitlines() if "serve-native " in line)
+        return next(t for t in shlex.split(serve) if t.startswith("CUTEAFD_RELEASE_CONFIG_SHA256="))
+
+    default = identity("default", "")
+    assert default == identity("two", "DECODE_LANES=2\n")
+    assert default != identity("one", "DECODE_LANES=1\n")
+
+
 def test_v41_host_cache_placement_rejects_invalid_and_changes_fingerprint(tmp_path: Path) -> None:
     bad = _family_launch_result(
         tmp_path / "bad",
