@@ -560,3 +560,96 @@ fn expert_swap_boundary_on_spark_shortfall_note_does_not_suggest_lowering_pool_t
         "Spark shortfall note must NOT blame card VRAM or suggest lowering POOL_TOKENS: {notes:?}"
     );
 }
+
+#[test]
+fn draft_context_slots_below_concurrency_is_refused_in_planner() {
+    // Explicit DRAFT_CONTEXT_SLOTS below concurrency fails closed even when draft_sequences <= slots.
+    for (concurrency, draft_sequences, slots, expected_min) in [
+        (0u64, Some(8u64), 8u64, 16usize),
+        (16, Some(8), 15, 16),
+        (32, None, 20, 32),
+        (16, None, 0, 16),
+    ] {
+        let report = plan(1, 4, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            layout.concurrency = concurrency;
+            layout.draft_sequences = draft_sequences;
+            layout.draft_context_slots = Some(slots);
+        });
+        assert!(!report.fits, "concurrency={concurrency} slots={slots} must be refused");
+        let err = refusal(&report);
+        assert!(
+            err.contains("DRAFT_CONTEXT_SLOTS")
+                && err.contains("--draft-context-slots")
+                && err.contains(&format!("is {slots}"))
+                && err.contains(&format!("at least {expected_min}")),
+            "concurrency={concurrency} slots={slots}: {err}"
+        );
+    }
+
+    // Boundary acceptance (draft_context_slots == concurrency) and default sizing both pass cleanly.
+    for (concurrency, draft_sequences, slots) in [
+        (16u64, None, Some(16u64)),
+        (32, None, Some(32)),
+        (16, Some(8), Some(16)),
+        (16, None, None),
+        (32, None, None),
+    ] {
+        let report = plan(1, 4, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            layout.concurrency = concurrency;
+            layout.draft_sequences = draft_sequences;
+            layout.draft_context_slots = slots;
+        });
+        assert!(
+            report.fits && report.solver_placement.is_some(),
+            "concurrency={concurrency} slots={slots:?}: {:?}",
+            report.hints
+        );
+    }
+
+    // With drafter disabled, a smaller DRAFT_CONTEXT_SLOTS is ignored and planning passes.
+    let no_drafter = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.concurrency = 16;
+        layout.draft_context_slots = Some(8);
+        layout.glm5_drafter_disabled = true;
+    });
+    assert!(no_drafter.fits && no_drafter.solver_placement.is_some(), "{:?}", no_drafter.hints);
+
+    // Shared `admission::gather` also refuses a caller that passes context_slots < launch.shape.sequences directly.
+    use crate::families::glm54::{
+        admission::{gather, Cards, FactsRequest},
+        draft::{DraftHome, DraftRequest},
+        launch::{Launch, LaunchRequest},
+        programs::Purpose,
+        Catalog,
+    };
+    use std::sync::Arc;
+    let pkg = package("fq4");
+    let view = pkg.checkpoint.view.as_ref().unwrap();
+    let catalog = Arc::new(Catalog { cfg: pkg.catalog.cfg.clone().with_kv_cache(MlaKvLayout::Fp8), tensors: pkg.catalog.tensors.clone() });
+    let launch = Launch::open(view, catalog, &LaunchRequest {
+        purpose: Purpose::Serve, programs: &pkg.programs, sms: &[188], sparks: 4,
+        decode_rows: 64, prefill_rows: 2752, waves: 3, context: pkg.catalog.cfg.max_position_embeddings,
+        sequences: 16, prefill: Default::default(), decode: Default::default(),
+    }).unwrap();
+    let layout = LayoutOptions::default();
+    let host = SimulatedHost::raptor();
+    let gather_err = gather(&FactsRequest {
+        checkpoint: &pkg.checkpoint, launch: &launch, cards: Cards::Planned(vec![host.gpu_bytes]),
+        sparks: (0..4).map(|r| layout.spark_capacity(r)).collect(), explicit_context: false,
+        pool_tokens: None, target_pool_tokens: None,
+        draft: Some(DraftRequest {
+            snapshot: &pkg.drafter, home: DraftHome::Gpu0, context_slots: 12, sequences: 8,
+            fp8: None, kv_cache: layout.windowed_draft_format(), sms: 188,
+        }),
+        vision: MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, host: host.host_ram,
+        host_cache_bytes: None, prefix_entries: layout.prefix_entries("glm54"),
+        prefix_mark_budget: layout.mimo_prefix_mark_bytes, prefix_slots: None,
+        replies: Default::default(), decode_graphs: false, expert_usage: false,
+        resident_weight_limit: None, kv_tier: Default::default(),
+    }).unwrap_err();
+    let msg = format!("{gather_err:#}");
+    assert!(msg.contains("DRAFT_CONTEXT_SLOTS") && msg.contains("is 12") && msg.contains("at least 16"), "{msg}");
+}

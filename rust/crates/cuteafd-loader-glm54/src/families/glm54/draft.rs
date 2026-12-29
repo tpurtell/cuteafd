@@ -48,6 +48,28 @@ impl DraftTaps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftHome { Gpu0, Gpu1 }
 
+/// GLM-5.4 uses each concurrent request's scheduler state slot (`0..concurrency`) as its
+/// drafter ring slot, so an active drafter needs at least `concurrency` context slots.
+pub fn check_context_slots(context_slots: usize, concurrency: usize) -> Result<usize> {
+    ensure!(
+        context_slots >= concurrency,
+        "GLM-5.4 DRAFT_CONTEXT_SLOTS (--draft-context-slots) is {context_slots}, which is below concurrency {concurrency}: \
+         each concurrent request uses its own state slot as its drafter ring slot; set DRAFT_CONTEXT_SLOTS to at least {concurrency} or leave it unset"
+    );
+    Ok(context_slots)
+}
+
+/// Resolves GLM-5.4 drafter context slots (`max(20, sequences, ceil(5/4 * concurrency))`
+/// by default) and refuses explicit values below `concurrency`.
+pub fn resolve_context_slots(sequences: usize, concurrency: usize, explicit: Option<usize>) -> Result<usize> {
+    let slots = cuteafd_loader_plan::draft_representation::serving_draft_context_slots(
+        sequences,
+        concurrency,
+        explicit,
+    );
+    check_context_slots(slots, concurrency)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DraftRequest<'a> {
     pub snapshot: &'a Path,

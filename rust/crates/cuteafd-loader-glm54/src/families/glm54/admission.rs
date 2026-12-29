@@ -138,7 +138,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     })).collect::<Result<_>>()?;
     let vision = StillEncoder::planned(request.checkpoint, request.vision, request.vision_replicas, &budgets,
         request.media_cache_bytes.unwrap_or((8 << 30).min(host_total / 20))).context("the vision tower of GLM-5.4")?;
-    let draft = request.draft.as_ref().map(|draft| Draft::new(LoopDrafter::open(cfg, &launch.plan, draft)?)).transpose()
+    let draft = request.draft.as_ref().map(|draft| {
+        super::draft::check_context_slots(draft.context_slots, shape.sequences)?;
+        Draft::new(LoopDrafter::open(cfg, &launch.plan, draft)?)
+    }).transpose()
         .context("the drafter of GLM-5.4")?;
     let routed = launch.order();
     let built_in = format!("{}{}.", super::catalog::LAYERS, cfg.layers);

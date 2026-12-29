@@ -8,7 +8,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
-use cuteafd_loader_glm54::{families::glm54::{launch, routed}, plan::{GLM54, ID}};
+use cuteafd_loader_glm54::{families::glm54::{draft, launch, routed}, plan::{GLM54, ID}};
 use cuteafd_loader_placement::{
     placement::{attention, executor_modes, Onboard, OnboardSetting},
     plan::{fitq_decode, fitq_prefill},
@@ -136,6 +136,9 @@ impl EngineArgs {
         ensure!(self.device >= 0 && self.split_device.is_none_or(|second| second >= 0 && second != self.device),
             "--split-device must name another card than --device");
         cuteafd_core::concurrency::validate(ID, self.max_sequences as u64)?;
+        if self.draft.is_some() {
+            draft::resolve_context_slots(self.draft_sequences, self.max_sequences, self.draft_context_slots)?;
+        }
         let requested = attention::parse(&self.attention_placement).map_err(anyhow::Error::msg)?;
         let placed = executor_modes::GLM54.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::GLM54.attention, "GLM-5.4 on two cards splits the context \
@@ -220,5 +223,74 @@ impl EngineArgs {
             .as_deref()
             .map(cuteafd_loader_placement::placement::expert_cache::load_expert_static_ranking)
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        engine: EngineArgs,
+    }
+
+    fn parse_and_check(extra: &[&str]) -> Result<EngineArgs> {
+        let base = [
+            "serve-glm54",
+            "--snapshot",
+            "/s",
+            "--native-lib",
+            "/n.so",
+            "--peers",
+            "192.0.2.1:19441,192.0.2.2:19441",
+        ];
+        let mut args = Line::try_parse_from(base.into_iter().chain(extra.iter().copied()))?.engine;
+        args.check()?;
+        Ok(args)
+    }
+
+    #[test]
+    fn draft_context_slots_below_concurrency_is_refused_at_startup() {
+        for (flags, slots, concurrency) in [
+            (&["--draft", "/d", "--max-sequences", "16", "--draft-sequences", "8", "--draft-context-slots", "8"][..], "8", "16"),
+            (&["--draft", "/d", "--max-sequences", "16", "--draft-sequences", "8", "--draft-context-slots", "15"][..], "15", "16"),
+            (&["--draft", "/d", "--max-sequences", "32", "--draft-context-slots", "20"][..], "20", "32"),
+            (&["--draft", "/d", "--max-sequences", "16", "--draft-context-slots", "0"][..], "0", "16"),
+        ] {
+            let err = parse_and_check(flags).expect_err(&format!("expected refusal for {flags:?}"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("DRAFT_CONTEXT_SLOTS")
+                    && msg.contains("--draft-context-slots")
+                    && msg.contains(slots)
+                    && msg.contains(&format!("at least {concurrency}")),
+                "{flags:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn draft_context_slots_boundary_default_and_drafter_off_are_accepted() -> Result<()> {
+        let eq16 = parse_and_check(&["--draft", "/d", "--max-sequences", "16", "--draft-context-slots", "16"])?;
+        assert_eq!(eq16.context_slots(), 16);
+
+        let eq32 = parse_and_check(&["--draft", "/d", "--max-sequences", "32", "--draft-context-slots", "32"])?;
+        assert_eq!(eq32.context_slots(), 32);
+
+        let default16 = parse_and_check(&["--draft", "/d", "--max-sequences", "16"])?;
+        assert_eq!(default16.context_slots(), 20);
+
+        let default32 = parse_and_check(&["--draft", "/d", "--max-sequences", "32"])?;
+        assert_eq!(default32.context_slots(), 40);
+
+        let default_wide_batch = parse_and_check(&["--draft", "/d", "--max-sequences", "16", "--draft-sequences", "24"])?;
+        assert_eq!(default_wide_batch.context_slots(), 24);
+
+        let drafter_off = parse_and_check(&["--max-sequences", "16", "--draft-context-slots", "8"])?;
+        assert!(drafter_off.draft.is_none());
+        Ok(())
     }
 }
