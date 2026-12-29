@@ -631,8 +631,10 @@ fn replay_rounds(args: &GoldenArgs, engine: &GlmfEngine<'_>, sequence: &[u32], p
             let drafter = engine.drafter.as_ref().context("neural trace replay needs --draft")?;
             let draft = drafter.draft_device_diagnostic(&[DraftSeq { slot: 0, anchor: input[0], position: start, valid_from: 0 }],
                 &engine.embedding, engine.draft_head())?.remove(0);
+            // The shared scheduler records only the requested depth. Diagnostic
+            // replay returns the entire proposal, including its unobserved tail.
             println!("round {}: neural proposal matches trace {}", round.round,
-                expected_neural == draft.tokens.as_slice());
+                draft.tokens.starts_with(expected_neural));
         }
         let logits = engine.verify_device(&mut [(&mut target, input.len())], input, round.spec)?
             .context("trace replay needs every layer")?;
