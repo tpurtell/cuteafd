@@ -2149,4 +2149,418 @@ mod tests {
             "expected cuteafd::dense_stack INFO event, captured: {events:?}"
         );
     }
+
+    /// Regression tests for Review #5415 `[IMPORTANT] 5` & `[IMPORTANT] 6`:
+    /// - Finding 6: the native FITQ `EXPERT_SWAP_BOUNDARY` allowlist check runs BEFORE the
+    ///   `fitq2_family_layout` / `fitq2_staged_layout` / `fitq2_dense_accounting` / `else` branch
+    ///   split so Muse Glimmer (dense FITQ accounting) and all other unsupported native FITQ
+    ///   families reject `static` and `on` without running admission or marking the plan fitting,
+    ///   while `off` continues to succeed and NemoChonk native FITQ passes the allowlist.
+    /// - Finding 5: `family_layout` does not reject `nemochonk` by family name before checkpoint
+    ///   format validation; it explicitly refuses non-FITQ2 NemoChonk checkpoints by format while
+    ///   letting native FITQ2 NemoChonk reach `model.placement`, and still refuses unsupported
+    ///   families by family allowlist.
+    #[test]
+    fn expert_swap_boundary_native_fitq_dense_and_family_layout_allowlist_and_nemochonk_format()
+        -> anyhow::Result<()>
+    {
+        use crate::plan::{
+            empty_report, family_layout,
+            testing::{t, write_safetensors},
+            ExpertPlacement,
+        };
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubModel {
+            spec: ModelSpec,
+            placement_calls: &'static AtomicUsize,
+        }
+        impl FamilyModel for StubModel {
+            fn spec(&self) -> &ModelSpec {
+                &self.spec
+            }
+            fn native_serving_admission(&self) -> bool {
+                true
+            }
+            fn placement(
+                &self,
+                _input: &PlanInput,
+                _report: &mut PlanReport,
+                _options: &mut crate::plan::layout::LayoutOptions,
+                _requested: ExpertPlacement,
+            ) -> Option<anyhow::Result<MemoryLayout>> {
+                self.placement_calls.fetch_add(1, Ordering::SeqCst);
+                Some(Ok(MemoryLayout {
+                    devices: Vec::new(),
+                    pool_tokens: 0,
+                    waste: Vec::new(),
+                    notes: Vec::new(),
+                }))
+            }
+        }
+
+        fn dummy_spec(family: &'static str) -> ModelSpec {
+            ModelSpec {
+                family,
+                architecture: family.into(),
+                hidden: 256,
+                vocab: 256,
+                layers: Vec::new(),
+                moe: None,
+                speculator: None,
+                tables: Vec::new(),
+                vision: false,
+                notes: Vec::new(),
+            }
+        }
+
+        // Dense-only FITQ 2.0 checkpoint (zero routed experts) for Muse Glimmer / HY4 / NemoChonk tests.
+        let dense_fitq_dir = tempfile::tempdir()?;
+        generate_custom_checkpoint(
+            dense_fitq_dir.path(),
+            1,
+            1,
+            Some(Some(128)),
+            &[("L0.in.attn", 256, 0, 0)],
+            &[FixtureLinearSpec {
+                record_name: "model.layers.0.self_attn.q_proj.weight".into(),
+                layer: 0,
+                role: "proj".into(),
+                shape: [256, 256],
+                code: "fq6".into(),
+                sign_in: "L0.in.attn".into(),
+                shard: 0,
+            }],
+            &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
+        );
+
+        // --- Finding 6a: Muse Glimmer dense FITQ accounting branch refuses `static` and `on`
+        //     BEFORE `fitq2_dense_accounting` runs, while `off` runs and succeeds. ---
+        static GLIMMER_DENSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static GLIMMER_PLACEMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct DenseGlimmerFamily;
+        impl Family for DenseGlimmerFamily {
+            fn id(&self) -> &'static str {
+                "muse_glimmer"
+            }
+            fn detect(&self, _: &Checkpoint) -> bool {
+                true
+            }
+            fn runtime(&self) -> RuntimeStatus {
+                RuntimeStatus::Serving
+            }
+            fn open(&self, _: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
+                Ok(Box::new(StubModel {
+                    spec: dummy_spec("muse_glimmer"),
+                    placement_calls: &GLIMMER_PLACEMENT_CALLS,
+                }))
+            }
+            fn classify(&self, _: &ModelSpec, _: &str) -> Option<TensorRole> {
+                Some(TensorRole::new(Component::Attention))
+            }
+            fn component_hint(&self, _: Component) -> Option<Hint> {
+                None
+            }
+            fn fitq2_dense_slices(
+                &self,
+                view: &CheckpointView,
+                ranks: usize,
+                _: AttentionPlacement,
+            ) -> anyhow::Result<Option<DenseSlices>> {
+                let expected = BTreeMap::from([(
+                    "model.layers.0.self_attn.q_proj.weight".to_owned(),
+                    vec![256usize, 256],
+                )]);
+                cuteafd_loader_placement::formats::fitq2::dense_slices(
+                    view,
+                    ranks,
+                    &expected,
+                    &[6],
+                    |_| Some(CoreSplit::Whole),
+                )
+                .map(Some)
+            }
+            fn fitq2_dense_accounting(
+                &self,
+                ctx: &Fitq2PlanContext<'_>,
+            ) -> anyhow::Result<Option<ResidentAccounting>> {
+                GLIMMER_DENSE_CALLS.fetch_add(1, Ordering::SeqCst);
+                let expected = BTreeMap::from([(
+                    "model.layers.0.self_attn.q_proj.weight".to_owned(),
+                    vec![256usize, 256],
+                )]);
+                let dense = plan_dense_staging(ctx.view, &expected, &[6], 0, ctx.rtx_gpus, |_| {
+                    Some(CoreSplit::Whole)
+                })?;
+                let exact = plan_exact_staging(ctx.view)?;
+                let accounting = resident_accounting(&exact, &dense, &[])?;
+                Ok(Some(accounting))
+            }
+        }
+        static GLIMMER_REG: [&dyn Family; 1] = [&DenseGlimmerFamily];
+        let glimmer_view = CheckpointView::select(dense_fitq_dir.path(), CoreView::Original)?;
+        let glimmer_input = PlanInput::open_view_with_families(&glimmer_view, &GLIMMER_REG)?;
+
+        let make_dense_opts = |boundary: ExpertSwapBoundary| {
+            let mut layout = crate::plan::testing::SimulatedHost::raptor().layout();
+            layout.fitq_prefill = Request::Exact;
+            layout.host_cache_bytes = Some(0);
+            layout.expert_swap_boundary = boundary;
+            PlanOptions {
+                placement: ExpertPlacement::Local,
+                inventory_host_memory: Some((16 << 30, 8 << 30)),
+                layout: Some(layout),
+                ..Default::default()
+            }
+        };
+
+        GLIMMER_DENSE_CALLS.store(0, Ordering::SeqCst);
+        let glimmer_off = glimmer_input.plan(&make_dense_opts(ExpertSwapBoundary::Off))?;
+        assert!(
+            glimmer_off.placement_supported && glimmer_off.fits,
+            "muse_glimmer dense FITQ off must succeed: {:?}",
+            glimmer_off.hints
+        );
+        assert_eq!(GLIMMER_DENSE_CALLS.load(Ordering::SeqCst), 1);
+        assert!(glimmer_off
+            .fitq2
+            .as_ref()
+            .unwrap()
+            .resident_accounting
+            .is_some());
+
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            GLIMMER_DENSE_CALLS.store(0, Ordering::SeqCst);
+            let refused = glimmer_input.plan(&make_dense_opts(boundary))?;
+            assert!(
+                !refused.placement_supported && !refused.fits,
+                "muse_glimmer dense FITQ must refuse EXPERT_SWAP_BOUNDARY={boundary}: {:?}",
+                refused.hints
+            );
+            assert_eq!(
+                GLIMMER_DENSE_CALLS.load(Ordering::SeqCst),
+                0,
+                "muse_glimmer {boundary} must fail closed BEFORE fitq2_dense_accounting runs"
+            );
+            assert!(
+                refused
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .is_none(),
+                "muse_glimmer {boundary} must not populate resident_accounting"
+            );
+            assert!(
+                refused.hints.iter().any(|h| {
+                    h.what.contains(&format!("muse_glimmer: EXPERT_SWAP_BOUNDARY={boundary}"))
+                }),
+                "muse_glimmer {boundary}: expected allowlist refusal hint, got {:?}",
+                refused.hints
+            );
+        }
+
+        // --- Finding 6b: `fitq2_family_layout` branch (e.g. `hy4_flash`) also enforces the same
+        //     native FITQ allowlist BEFORE entering the branch. ---
+        static HY4_OPEN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct Hy4Fitq2LayoutFamily;
+        impl Family for Hy4Fitq2LayoutFamily {
+            fn id(&self) -> &'static str {
+                "hy4_flash"
+            }
+            fn detect(&self, _: &Checkpoint) -> bool {
+                true
+            }
+            fn runtime(&self) -> RuntimeStatus {
+                RuntimeStatus::Serving
+            }
+            fn open(&self, _: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
+                HY4_OPEN_CALLS.fetch_add(1, Ordering::SeqCst);
+                Err(ConfigError("stub".into()))
+            }
+            fn classify(&self, _: &ModelSpec, _: &str) -> Option<TensorRole> {
+                None
+            }
+            fn component_hint(&self, _: Component) -> Option<Hint> {
+                None
+            }
+            fn fitq2_family_layout(&self) -> bool {
+                true
+            }
+        }
+        static HY4_REG: [&dyn Family; 1] = [&Hy4Fitq2LayoutFamily];
+        let hy4_input = PlanInput::open_view_with_families(&glimmer_view, &HY4_REG)?;
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            HY4_OPEN_CALLS.store(0, Ordering::SeqCst);
+            let refused = hy4_input.plan(&make_dense_opts(boundary))?;
+            assert!(!refused.placement_supported && !refused.fits);
+            assert_eq!(HY4_OPEN_CALLS.load(Ordering::SeqCst), 0);
+            assert!(
+                refused.hints.iter().any(|h| {
+                    h.what.contains(&format!("hy4_flash: EXPERT_SWAP_BOUNDARY={boundary}"))
+                }),
+                "hy4_flash {boundary}: expected allowlist refusal hint, got {:?}",
+                refused.hints
+            );
+        }
+
+        // --- Finding 6c: NemoChonk native FITQ passes the allowlist and reaches `fitq2_executable_plan`. ---
+        static NEMO_EXEC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static NEMO_PLACEMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct StubNemoChonkFamily;
+        impl Family for StubNemoChonkFamily {
+            fn id(&self) -> &'static str {
+                "nemochonk"
+            }
+            fn detect(&self, _: &Checkpoint) -> bool {
+                true
+            }
+            fn runtime(&self) -> RuntimeStatus {
+                RuntimeStatus::Serving
+            }
+            fn open(&self, _: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
+                Ok(Box::new(StubModel {
+                    spec: dummy_spec("nemochonk"),
+                    placement_calls: &NEMO_PLACEMENT_CALLS,
+                }))
+            }
+            fn classify(&self, _: &ModelSpec, _: &str) -> Option<TensorRole> {
+                None
+            }
+            fn component_hint(&self, _: Component) -> Option<Hint> {
+                None
+            }
+            fn fitq2_executable_plan(
+                &self,
+                _ctx: &Fitq2PlanContext<'_>,
+            ) -> anyhow::Result<Option<ExecutablePlan>> {
+                NEMO_EXEC_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+        static NEMO_REG: [&dyn Family; 1] = [&StubNemoChonkFamily];
+        let nemo_fitq_input = PlanInput::open_view_with_families(&glimmer_view, &NEMO_REG)?;
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            NEMO_EXEC_CALLS.store(0, Ordering::SeqCst);
+            let _ = nemo_fitq_input.plan(&make_dense_opts(boundary))?;
+            assert_eq!(
+                NEMO_EXEC_CALLS.load(Ordering::SeqCst),
+                1,
+                "nemochonk native FITQ {boundary} must pass allowlist and reach fitq2_executable_plan"
+            );
+        }
+
+        // --- Finding 5: `family_layout` rejects non-FITQ2 NemoChonk by checkpoint format (NOT family
+        //     name), allows native FITQ2 NemoChonk through to `model.placement`, and refuses
+        //     unsupported families by family allowlist. ---
+        let non_fitq_dir = tempfile::tempdir()?;
+        std::fs::write(
+            non_fitq_dir.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "model_type": "nemochonk",
+                "architectures": ["NemoChonkForCausalLM"]
+            }))?,
+        )?;
+        write_safetensors(
+            &non_fitq_dir.path().join("model.safetensors"),
+            &[t("model.norm.weight", "BF16", &[256])],
+        );
+        let non_fitq_input = PlanInput::open_with_families(non_fitq_dir.path(), &NEMO_REG)?;
+        let nemo_model = StubModel {
+            spec: dummy_spec("nemochonk"),
+            placement_calls: &NEMO_PLACEMENT_CALLS,
+        };
+
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            // 5a. Non-FITQ2 NemoChonk: explicitly rejected for non-FITQ2 checkpoint format (not family allowlist).
+            NEMO_PLACEMENT_CALLS.store(0, Ordering::SeqCst);
+            let mut opts = make_dense_opts(boundary);
+            let mut report = empty_report(&non_fitq_input, &opts)?;
+            report.family = Some("nemochonk".into());
+            let mut layout_opts = opts.layout.take().unwrap();
+            let mem = family_layout(
+                &nemo_model,
+                &non_fitq_input,
+                &mut report,
+                &mut layout_opts,
+                ExpertPlacement::Local,
+            )?;
+            assert!(!report.placement_supported && !report.fits);
+            assert_eq!(NEMO_PLACEMENT_CALLS.load(Ordering::SeqCst), 0);
+            assert!(
+                report.hints.iter().any(|h| {
+                    h.what.contains(&format!("nemochonk: EXPERT_SWAP_BOUNDARY={boundary}"))
+                        && h.what.contains("requires a native FITQ 2.0 checkpoint")
+                        && !h.what.contains("currently supported only for")
+                }),
+                "non-FITQ2 nemochonk {boundary} must refuse checkpoint format, got {:?}",
+                report.hints
+            );
+            assert!(mem.notes.iter().any(|n| n.contains("requires a native FITQ 2.0 checkpoint")));
+
+            // 5b. Native FITQ2 NemoChonk reaching `family_layout`: NOT rejected by family name; reaches model.placement!
+            NEMO_PLACEMENT_CALLS.store(0, Ordering::SeqCst);
+            let mut fitq_opts = make_dense_opts(boundary);
+            let mut fitq_report = empty_report(&nemo_fitq_input, &fitq_opts)?;
+            fitq_report.family = Some("nemochonk".into());
+            let mut fitq_layout_opts = fitq_opts.layout.take().unwrap();
+            let _ = family_layout(
+                &nemo_model,
+                &nemo_fitq_input,
+                &mut fitq_report,
+                &mut fitq_layout_opts,
+                ExpertPlacement::Local,
+            )?;
+            assert_eq!(
+                NEMO_PLACEMENT_CALLS.load(Ordering::SeqCst),
+                1,
+                "native FITQ2 nemochonk {boundary} in family_layout must reach model.placement"
+            );
+            assert!(fitq_report.placement_supported);
+
+            // 5c. Unsupported family in `family_layout`: rejected by family allowlist before model.placement.
+            GLIMMER_PLACEMENT_CALLS.store(0, Ordering::SeqCst);
+            let glimmer_model = StubModel {
+                spec: dummy_spec("muse_glimmer"),
+                placement_calls: &GLIMMER_PLACEMENT_CALLS,
+            };
+            let mut g_opts = make_dense_opts(boundary);
+            let mut g_report = empty_report(&glimmer_input, &g_opts)?;
+            g_report.family = Some("muse_glimmer".into());
+            let mut g_layout_opts = g_opts.layout.take().unwrap();
+            let _ = family_layout(
+                &glimmer_model,
+                &glimmer_input,
+                &mut g_report,
+                &mut g_layout_opts,
+                ExpertPlacement::Local,
+            )?;
+            assert!(!g_report.placement_supported && !g_report.fits);
+            assert_eq!(GLIMMER_PLACEMENT_CALLS.load(Ordering::SeqCst), 0);
+            assert!(g_report.hints.iter().any(|h| {
+                h.what.contains(&format!("muse_glimmer: EXPERT_SWAP_BOUNDARY={boundary}"))
+                    && h.what.contains("currently supported only for")
+            }));
+        }
+
+        // 5d. `Off` on non-FITQ2 NemoChonk reaches `model.placement` normally.
+        NEMO_PLACEMENT_CALLS.store(0, Ordering::SeqCst);
+        let mut off_opts = make_dense_opts(ExpertSwapBoundary::Off);
+        let mut off_report = empty_report(&non_fitq_input, &off_opts)?;
+        off_report.family = Some("nemochonk".into());
+        let mut off_layout_opts = off_opts.layout.take().unwrap();
+        let _ = family_layout(
+            &nemo_model,
+            &non_fitq_input,
+            &mut off_report,
+            &mut off_layout_opts,
+            ExpertPlacement::Local,
+        )?;
+        assert_eq!(NEMO_PLACEMENT_CALLS.load(Ordering::SeqCst), 1);
+        assert!(off_report.placement_supported);
+
+        Ok(())
+    }
 }

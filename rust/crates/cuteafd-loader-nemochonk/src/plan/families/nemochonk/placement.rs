@@ -355,6 +355,11 @@ fn solve(
         "{sparks} Spark ranks exceed the supported slice capacity ({max_sparks}, transport max 8)"
     );
     ensure!(
+        !opts.expert_swap_boundary.is_enabled(),
+        "NemoChonk EXPERT_SWAP_BOUNDARY={} requires a native FITQ 2.0 checkpoint",
+        opts.expert_swap_boundary
+    );
+    ensure!(
         !opts.host_embedding,
         "NemoChonk keeps its BF16 embedding on the coordinator GPU"
     );

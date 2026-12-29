@@ -2667,21 +2667,35 @@ impl<'a> NemoChonkExecution<'a> {
                 Ok(())
             }
             fn finish_post_compute(&mut self) -> Result<()> {
-                if let Some(partial) = self.partial.as_ref() {
-                    self.device0.run(|| partial.drain_repack_shutdown())?;
-                }
-                if let Some(spark) = self.spark.as_mut() {
-                    let link = spark.link();
-                    self.device0.run(|| {
-                        link.terminal_drain_copies()?;
-                        link.terminal_release()
-                    })?;
-                }
-                if let Some(graphs) = self.graphs.as_mut() {
-                    // SAFETY: every lane stream and Spark consumer drained above.
-                    unsafe { graphs.clear_drained()? };
-                }
-                Ok(())
+                let device0 = self.device0;
+                let partial = self.partial;
+                let spark = &mut self.spark;
+                let graphs = &mut self.graphs;
+                finish_post_compute_steps(
+                    || {
+                        if let Some(partial) = partial.as_ref() {
+                            device0.run(|| partial.drain_repack_shutdown())?;
+                        }
+                        Ok(())
+                    },
+                    || {
+                        if let Some(spark) = spark.as_mut() {
+                            let link = spark.link();
+                            device0.run(|| {
+                                link.terminal_drain_copies()?;
+                                link.terminal_release()
+                            })?;
+                        }
+                        Ok(())
+                    },
+                    || {
+                        if let Some(graphs) = graphs.as_mut() {
+                            // SAFETY: every lane stream, repack stream, and Spark consumer drained above.
+                            unsafe { graphs.clear_drained()? };
+                        }
+                        Ok(())
+                    },
+                )
             }
         }
         let mut hooks = LiveHooks {
@@ -2710,6 +2724,28 @@ pub(super) trait TerminalHooks {
     fn quiesce_spark(&mut self) -> Result<()>;
     fn drain_local(&mut self) -> Result<()>;
     fn finish_post_compute(&mut self) -> Result<()>;
+}
+
+/// Independent post-compute terminal cleanup sequence:
+/// 1. Drain the partial expert cache repack stream.
+/// 2. Always attempt independent Spark copy draining and registration release even if repack
+///    draining failed (compute lanes have already drained), preserving both errors if both fail.
+/// 3. Clear drained CUDA graphs only after both repack and Spark cleanup succeed.
+fn finish_post_compute_steps(
+    drain_repack: impl FnOnce() -> Result<()>,
+    cleanup_spark: impl FnOnce() -> Result<()>,
+    clear_graphs: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let repack_res = drain_repack();
+    let spark_res = cleanup_spark();
+    match (repack_res, spark_res) {
+        (Ok(()), Ok(())) => clear_graphs(),
+        (Err(repack_err), Ok(())) => Err(repack_err),
+        (Ok(()), Err(spark_err)) => Err(spark_err),
+        (Err(repack_err), Err(spark_err)) => Err(repack_err.context(format!(
+            "Spark terminal teardown also failed: {spark_err:#}"
+        ))),
+    }
 }
 
 /// Ordered terminal teardown obeying [`crate::shared::peer_split::TerminalOwner`]:
@@ -4915,6 +4951,122 @@ pub(super) mod tests {
         assert!(
             drop_body.contains("fatal_drain(") && drop_body.contains("self.shutdown()"),
             "Drop must route through shutdown under fatal_drain"
+        );
+
+        let live_finish = exec_src
+            .split("fn finish_post_compute(&mut self) -> Result<()> {")
+            .nth(1)
+            .unwrap()
+            .split("let mut hooks = LiveHooks")
+            .next()
+            .unwrap();
+        assert!(
+            live_finish.contains("finish_post_compute_steps(")
+                && live_finish.contains("drain_repack_shutdown()")
+                && live_finish.contains("terminal_drain_copies()")
+                && live_finish.contains("terminal_release()"),
+            "LiveHooks::finish_post_compute must route repack and Spark cleanup through finish_post_compute_steps"
+        );
+    }
+
+    /// Regression test for Review #5415 `[IMPORTANT] 3`:
+    /// if repack draining fails during post-compute teardown, independent Spark copy draining and
+    /// registration release must still execute before returning the error, and if both fail both
+    /// error chains must be preserved while leaving CUDA graphs uncleared.
+    #[test]
+    fn finish_post_compute_steps_still_cleans_up_spark_when_repack_drain_fails() {
+        use std::cell::RefCell;
+
+        // 1. Happy path: repack -> spark -> graphs in order.
+        let trace = RefCell::new(Vec::new());
+        finish_post_compute_steps(
+            || {
+                trace.borrow_mut().push("repack");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("spark");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("graphs");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*trace.borrow(), vec!["repack", "spark", "graphs"]);
+
+        // 2. Repack drain fails, Spark cleanup succeeds: Spark MUST still run, graphs stay untouched,
+        //    and the repack error is returned.
+        let trace = RefCell::new(Vec::new());
+        let err = finish_post_compute_steps(
+            || {
+                trace.borrow_mut().push("repack");
+                anyhow::bail!("repack stream synchronize failed")
+            },
+            || {
+                trace.borrow_mut().push("spark");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("graphs");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*trace.borrow(), vec!["repack", "spark"]);
+        assert!(
+            format!("{err:#}").contains("repack stream synchronize failed"),
+            "{err:#}"
+        );
+
+        // 3. Repack drain succeeds, Spark cleanup fails: graphs stay untouched, Spark error returned.
+        let trace = RefCell::new(Vec::new());
+        let err = finish_post_compute_steps(
+            || {
+                trace.borrow_mut().push("repack");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("spark");
+                anyhow::bail!("spark copy stream synchronize failed")
+            },
+            || {
+                trace.borrow_mut().push("graphs");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*trace.borrow(), vec!["repack", "spark"]);
+        assert!(
+            format!("{err:#}").contains("spark copy stream synchronize failed"),
+            "{err:#}"
+        );
+
+        // 4. Both repack drain and Spark cleanup fail: Spark still runs, graphs stay untouched, and
+        //    BOTH error chains are preserved in the returned error.
+        let trace = RefCell::new(Vec::new());
+        let err = finish_post_compute_steps(
+            || {
+                trace.borrow_mut().push("repack");
+                anyhow::bail!("repack stream synchronize failed")
+            },
+            || {
+                trace.borrow_mut().push("spark");
+                anyhow::bail!("spark terminal release failed")
+            },
+            || {
+                trace.borrow_mut().push("graphs");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*trace.borrow(), vec!["repack", "spark"]);
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("repack stream synchronize failed")
+                && rendered.contains("spark terminal release failed"),
+            "expected both repack and Spark errors in {rendered:?}"
         );
     }
 

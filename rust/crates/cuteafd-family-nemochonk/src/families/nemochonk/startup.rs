@@ -806,6 +806,32 @@ fn fitq2_program_bank_request<'a>(
     }
 }
 
+fn reconcile_admitted_expert_swap_boundary(
+    resolved: &mut Resolved,
+    admitted: &recipe::AdmittedFitq2Boundary,
+) {
+    let requested = resolved.expert_swap_boundary;
+    let effective = admitted.partial_expert_cache.as_ref().map_or(
+        cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+        |cache| cache.plan.boundary,
+    );
+    if let Some(fallback) = &admitted.partial_cache_fallback {
+        tracing::warn!(
+            boundary = %requested,
+            effective_boundary = %effective,
+            fallback = ?fallback,
+            "NemoChonk EXPERT_SWAP_BOUNDARY fell back to whole-layer off placement"
+        );
+    } else if requested.is_enabled() && !effective.is_enabled() {
+        tracing::warn!(
+            boundary = %requested,
+            effective_boundary = %effective,
+            "NemoChonk EXPERT_SWAP_BOUNDARY admitted without a partial cache; publishing effective off mode"
+        );
+    }
+    resolved.expert_swap_boundary = effective;
+}
+
 pub(super) fn with_runtime<T>(
     request: Request<'_>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>,
@@ -1387,13 +1413,7 @@ pub(super) fn with_runtime<T>(
                     })
                 },
             )?;
-            if let Some(fallback) = &admitted.partial_cache_fallback {
-                tracing::warn!(
-                    boundary = %resolved.expert_swap_boundary,
-                    fallback = ?fallback,
-                    "NemoChonk EXPERT_SWAP_BOUNDARY fell back to whole-layer off placement"
-                );
-            }
+            reconcile_admitted_expert_swap_boundary(&mut resolved, &admitted);
             (
                 admitted.settings,
                 admitted.solved,
@@ -1438,6 +1458,7 @@ pub(super) fn with_runtime<T>(
         .value("core-view", resolved.core_view.name())
         .value("max-context-tokens", resolved.context)
         .value("prefix-cache-entries", prefix.prefix_cache_entries)
+        .value("expert-swap-boundary", resolved.expert_swap_boundary.to_string())
         .publish();
 
     let onboard = placed.onboard_layers;
@@ -6068,6 +6089,294 @@ mod tests {
             format!("{gate_err:#}").contains("is not an int8 decode program"),
             "unexpected gate error: {gate_err:#}"
         );
+        Ok(())
+    }
+
+    /// Regression test for Review #5415 `[IMPORTANT] 1`:
+    /// when `recipe::admit_with_boundary` falls back to whole-layer placement without installing a
+    /// partial cache, `reconcile_admitted_expert_swap_boundary` must update
+    /// `resolved.expert_swap_boundary` to `Off` (so readiness, `ResolvedSettings`, and console
+    /// metadata report `off` instead of `static`/`on`) while retaining the requested mode in the
+    /// fallback warning. When a partial cache is installed, the effective boundary stays active.
+    #[test]
+    fn reconcile_admitted_expert_swap_boundary_publishes_effective_off_on_fallback_and_retains_requested_in_warning()
+        -> Result<()>
+    {
+        use super::super::{options, serve};
+        use clap::Parser;
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::Fitq2Catalog,
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::ExpertTileOrder,
+            placement::{inventory::PRO_TOTAL_BYTES, planner as p},
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_decode, fitq_prefill,
+            },
+        };
+        use cuteafd_loader_plan::plan::MediaMode;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+        use tracing::{
+            field::{Field, Visit},
+            level_filters::LevelFilter,
+            span::{Attributes, Id, Record},
+            Event, Level, Metadata, Subscriber,
+        };
+
+        #[derive(clap::Parser)]
+        struct ServeCli {
+            #[command(flatten)]
+            args: ServeArgs,
+        }
+
+        struct WarnCapture(Arc<Mutex<Vec<String>>>);
+        struct Fields(Vec<String>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={value:?}", field.name()));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push(format!("{}={value}", field.name()));
+            }
+        }
+        impl Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::WARN
+            }
+            fn max_level_hint(&self) -> Option<LevelFilter> {
+                Some(LevelFilter::WARN)
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut f = Fields(Vec::new());
+                event.record(&mut f);
+                self.0.lock().unwrap().push(f.0.join(" "));
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let snap_dir = tempfile::tempdir()?;
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            snap_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+                include_mtp: false,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let cat = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let inv = plan::header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 2)?;
+
+        let make_settings = || recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(0),
+            mtp: false,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: fitq_decode::Decode::EXACT,
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: None,
+            partial_expert_cache: None,
+        };
+        let make_budgets = || {
+            vec![
+                recipe::planned_budget(0, PRO_TOTAL_BYTES),
+                recipe::spark_budget(0, 115u64 << 30),
+                recipe::spark_budget(1, 115u64 << 30),
+                p::Budget {
+                    id: "host".into(),
+                    locations: vec![p::Location::HOST, p::Location::PINNED],
+                    physical_bytes: 256u64 << 30,
+                    logical_bytes: 256u64 << 30,
+                    headroom: 26u64 << 30,
+                    baseline: p::Baseline::Sampled {
+                        free: 200u64 << 30,
+                        phase: p::Phase::Load,
+                        source: "test".into(),
+                    },
+                },
+            ]
+        };
+
+        for (mode_flag, boundary) in [
+            ("static", ExpertSwapBoundary::Static),
+            ("on", ExpertSwapBoundary::On),
+        ] {
+            let serve_args = ServeCli::try_parse_from([
+                "serve-nemochonk",
+                "--snapshot",
+                snap_dir.path().to_str().unwrap(),
+                "--native-lib",
+                "/tmp/fake.so",
+                "--host-cache-bytes",
+                "0",
+                "--vision",
+                "off",
+                "--mtp",
+                "0",
+                "--peers",
+                "127.0.0.1:9001,127.0.0.1:9002",
+                "--expert-swap-boundary",
+                mode_flag,
+            ])?
+            .args;
+            let base_resolved = options::resolve_for_checkpoint_view(
+                &serve_args.engine,
+                &cfg,
+                &view,
+                false,
+                2,
+                &cat.routed_backend(),
+            )?;
+            assert_eq!(base_resolved.expert_swap_boundary, boundary);
+
+            // 1. Fallback to whole-layer placement (tiny 1 KiB budget) -> effective boundary becomes Off,
+            //    warning retains requested mode, and console/ResolvedSettings report "off".
+            let fallback_admitted = recipe::admit_with_boundary(
+                &cfg,
+                &cat,
+                &view,
+                &inv,
+                make_settings(),
+                make_budgets(),
+                ExpertTileOrder::InputMajor,
+                &recipe::ExpertSwapOptions {
+                    boundary,
+                    budget_bytes: Some(1024),
+                    ranking: None,
+                },
+                |rows| {
+                    workspace::rtx_exl3_workspace_parts(
+                        &cfg,
+                        cfg.moe.expert_hidden_dim as u64,
+                        rows as u64,
+                    )
+                },
+            )?;
+            assert!(fallback_admitted.partial_expert_cache.is_none());
+            assert!(fallback_admitted.partial_cache_fallback.is_some());
+
+            let mut fallback_resolved = base_resolved.clone();
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            cuteafd_core::test_tracing::with_default(WarnCapture(Arc::clone(&warnings)), || {
+                reconcile_admitted_expert_swap_boundary(&mut fallback_resolved, &fallback_admitted);
+            });
+            assert_eq!(
+                fallback_resolved.expert_swap_boundary,
+                ExpertSwapBoundary::Off,
+                "{mode_flag}: fallback must publish effective ExpertSwapBoundary::Off"
+            );
+            let captured = warnings.lock().unwrap();
+            assert!(
+                captured.iter().any(|line| {
+                    line.contains(&format!("boundary={mode_flag}"))
+                        && line.contains("effective_boundary=off")
+                }),
+                "{mode_flag}: fallback warning must retain requested mode, got: {captured:?}"
+            );
+            let layout = serve::console_layout(
+                &serve_args,
+                "nemochonk-nano".into(),
+                vec![2],
+                &cfg,
+                &fallback_resolved,
+                fallback_admitted.placement.onboard_layers,
+                None,
+            );
+            assert_eq!(
+                layout.extra["expert_swap_boundary"], "off",
+                "{mode_flag}: console metadata must report off after fallback"
+            );
+            let (_, published) = cuteafd_bench::context::capture_resolved(|| {
+                cuteafd_bench::context::ResolvedSettings::placement(&fallback_admitted.placement)
+                    .value(
+                        "expert-swap-boundary",
+                        fallback_resolved.expert_swap_boundary.to_string(),
+                    )
+                    .publish();
+            });
+            let mut ctx = cuteafd_bench::context::ServerContext::default();
+            published.apply(&mut ctx);
+            assert!(
+                ctx.report_settings()
+                    .iter()
+                    .any(|s| s.name == "expert-swap-boundary" && s.value.as_deref() == Some("off")),
+                "{mode_flag}: ResolvedSettings must publish expert-swap-boundary=off after fallback"
+            );
+
+            // 2. Installed partial cache -> effective boundary remains the admitted mode with no fallback warning.
+            let installed_admitted = recipe::admit_with_boundary(
+                &cfg,
+                &cat,
+                &view,
+                &inv,
+                make_settings(),
+                make_budgets(),
+                ExpertTileOrder::InputMajor,
+                &recipe::ExpertSwapOptions {
+                    boundary,
+                    budget_bytes: None,
+                    ranking: None,
+                },
+                |rows| {
+                    workspace::rtx_exl3_workspace_parts(
+                        &cfg,
+                        cfg.moe.expert_hidden_dim as u64,
+                        rows as u64,
+                    )
+                },
+            )?;
+            assert!(installed_admitted.partial_expert_cache.is_some());
+            assert!(installed_admitted.partial_cache_fallback.is_none());
+
+            let mut installed_resolved = base_resolved;
+            let no_warnings = Arc::new(Mutex::new(Vec::new()));
+            cuteafd_core::test_tracing::with_default(WarnCapture(Arc::clone(&no_warnings)), || {
+                reconcile_admitted_expert_swap_boundary(
+                    &mut installed_resolved,
+                    &installed_admitted,
+                );
+            });
+            assert_eq!(installed_resolved.expert_swap_boundary, boundary);
+            assert!(no_warnings.lock().unwrap().is_empty());
+        }
         Ok(())
     }
 }

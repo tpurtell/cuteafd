@@ -230,7 +230,7 @@ fn vision_label(placement: Option<&EncoderPlacement>) -> String {
     }
 }
 
-fn console_layout(
+pub(super) fn console_layout(
     args: &ServeArgs,
     model: String,
     eos: Vec<u32>,

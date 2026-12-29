@@ -119,32 +119,63 @@ fn parse_expert_swap_boundary(raw: &str) -> Result<ExpertSwapBoundary, String> {
         .map_err(|err: ExpertSwapBoundaryError| err.to_string())
 }
 
+struct ExpertStaticRankingMap(std::collections::BTreeMap<usize, Vec<usize>>);
+
+impl<'de> serde::Deserialize<'de> for ExpertStaticRankingMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ExpertStaticRankingMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object mapping non-negative integer sublayer ids to expert id lists")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut out = std::collections::BTreeMap::new();
+                while let Some((k, v)) = access.next_entry::<String, Vec<usize>>()? {
+                    let sublayer: usize = k.parse().map_err(|err| {
+                        serde::de::Error::custom(format!("invalid sublayer key {k:?}: {err}"))
+                    })?;
+                    if out.insert(sublayer, v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate numeric sublayer id {sublayer} (key {k:?})"
+                        )));
+                    }
+                }
+                Ok(ExpertStaticRankingMap(out))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 impl Args {
     /// Optional diagnostic per-sublayer expert preference permutation loaded from JSON when configured.
     pub fn load_expert_static_ranking(
         &self,
     ) -> anyhow::Result<Option<std::collections::BTreeMap<usize, Vec<usize>>>> {
-        use anyhow::{bail, Context as _};
+        use anyhow::Context as _;
         let Some(path) = &self.expert_static_ranking_json else {
             return Ok(None);
         };
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
-        let parsed: std::collections::BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
-        let mut out = std::collections::BTreeMap::new();
-        for (k, v) in parsed {
-            let sublayer: usize = k
-                .parse()
-                .with_context(|| format!("invalid sublayer key {k:?} in {}", path.display()))?;
-            if out.insert(sublayer, v).is_some() {
-                bail!(
-                    "duplicate numeric sublayer id {sublayer} (key {k:?}) in --expert-static-ranking-json {}",
-                    path.display()
-                );
-            }
-        }
-        Ok(Some(out))
+        let parsed: ExpertStaticRankingMap = serde_json::from_str(&raw).map_err(|err| {
+            anyhow::anyhow!(
+                "parsing --expert-static-ranking-json {}: {err}",
+                path.display()
+            )
+        })?;
+        Ok(Some(parsed.0))
     }
 }
 
@@ -1417,7 +1448,8 @@ pub(super) mod tests {
             assert!(matches!(no_sparks, Err(OptionError::ExpertSwapBoundary(_))));
         }
 
-        // 6. `load_expert_static_ranking` parses valid JSON and refuses duplicate numeric keys ("3" vs "03").
+        // 6. `load_expert_static_ranking` parses valid JSON and refuses both repeated identical
+        //    JSON keys (`"3"` twice) and numerically duplicate keys (`"3"` vs `"03"`).
         let ok_path = dir.path().join("ranking_ok.json");
         std::fs::write(&ok_path, r#"{"3": [2, 1, 0], "5": [0, 3]}"#).unwrap();
         let ok_args = parse(&[
@@ -1429,6 +1461,23 @@ pub(super) mod tests {
         assert_eq!(parsed.get(&3), Some(&vec![2, 1, 0]));
         assert_eq!(parsed.get(&5), Some(&vec![0, 3]));
 
+        let identical_dup_path = dir.path().join("ranking_dup_identical.json");
+        std::fs::write(&identical_dup_path, r#"{"3": [0, 1], "3": [1, 0]}"#).unwrap();
+        let identical_dup_args = parse(&[
+            "--host-cache-bytes", "0",
+            "--expert-swap-boundary", "static",
+            "--expert-static-ranking-json", identical_dup_path.to_str().unwrap(),
+        ]);
+        let identical_dup_err = identical_dup_args
+            .load_expert_static_ranking()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            identical_dup_err.contains("duplicate numeric sublayer id 3")
+                && identical_dup_err.contains(r#"key "3""#),
+            "{identical_dup_err}"
+        );
+
         let dup_path = dir.path().join("ranking_dup.json");
         std::fs::write(&dup_path, r#"{"3": [0, 1], "03": [1, 0]}"#).unwrap();
         let dup_args = parse(&[
@@ -1437,6 +1486,26 @@ pub(super) mod tests {
             "--expert-static-ranking-json", dup_path.to_str().unwrap(),
         ]);
         let dup_err = dup_args.load_expert_static_ranking().unwrap_err().to_string();
-        assert!(dup_err.contains("duplicate numeric sublayer id 3"), "{dup_err}");
+        assert!(
+            dup_err.contains("duplicate numeric sublayer id 3")
+                && dup_err.contains(r#"key "03""#),
+            "{dup_err}"
+        );
+
+        let invalid_key_path = dir.path().join("ranking_bad_key.json");
+        std::fs::write(&invalid_key_path, r#"{"not-a-layer": [0, 1]}"#).unwrap();
+        let invalid_key_args = parse(&[
+            "--host-cache-bytes", "0",
+            "--expert-swap-boundary", "static",
+            "--expert-static-ranking-json", invalid_key_path.to_str().unwrap(),
+        ]);
+        let invalid_key_err = invalid_key_args
+            .load_expert_static_ranking()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            invalid_key_err.contains(r#"invalid sublayer key "not-a-layer""#),
+            "{invalid_key_err}"
+        );
     }
 }

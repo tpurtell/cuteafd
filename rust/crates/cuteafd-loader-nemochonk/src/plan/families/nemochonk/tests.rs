@@ -10868,6 +10868,84 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 },
             },
         ];
+        // 7a. Partial-only (`onboard_layers == 0`) admission for `static` and `on` must report
+        //     non-zero GPU 0 expert peak bytes matching the partial arena layout while keeping
+        //     `expert_ranges[0].layers == 0` (Review #5415 [IMPORTANT] 4), whereas `off` reports 0.
+        let rtx_ws_parts = |rows: usize| {
+            workspace::rtx_exl3_workspace_parts(
+                &cfg,
+                cfg.moe.expert_hidden_dim as u64,
+                rows as u64,
+            )
+        };
+        let off_zero = recipe::admit_with_boundary(
+            &cfg,
+            &cat,
+            &view,
+            &inv,
+            settings.clone(),
+            budgets.clone(),
+            ExpertTileOrder::InputMajor,
+            &recipe::ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::Off,
+                budget_bytes: None,
+                ranking: None,
+            },
+            rtx_ws_parts,
+        )
+        .unwrap();
+        assert_eq!(off_zero.placement.onboard_layers, 0, "{label} off");
+        assert_eq!(
+            (
+                off_zero.placement.expert_ranges[0].first,
+                off_zero.placement.expert_ranges[0].layers,
+                off_zero.placement.expert_ranges[0].peak_bytes,
+            ),
+            (0, 0, 0),
+            "{label}: off with onboard_layers=0 must report zero peak_bytes"
+        );
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let partial_only = recipe::admit_with_boundary(
+                &cfg,
+                &cat,
+                &view,
+                &inv,
+                settings.clone(),
+                budgets.clone(),
+                ExpertTileOrder::InputMajor,
+                &recipe::ExpertSwapOptions {
+                    boundary,
+                    budget_bytes: None,
+                    ranking: None,
+                },
+                rtx_ws_parts,
+            )
+            .unwrap();
+            let cache = partial_only
+                .partial_expert_cache
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label} {boundary}: expected partial-only cache"));
+            assert_eq!(
+                partial_only.placement.onboard_layers, 0,
+                "{label} {boundary}: expected partial-only onboard_layers == 0"
+            );
+            let range0 = partial_only.placement.expert_ranges[0];
+            assert_eq!(
+                (range0.first, range0.layers),
+                (0, 0),
+                "{label} {boundary}: partial-only placement must keep expert_ranges[0] first=0, layers=0"
+            );
+            assert!(
+                range0.peak_bytes > 0 && range0.peak_bytes == cache.arena_layout.bytes() as u64,
+                "{label} {boundary}: partial-only peak_bytes {} must equal nonempty partial arena {} B",
+                range0.peak_bytes,
+                cache.arena_layout.bytes()
+            );
+        }
+
+        // 7b. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
+        //     must cleanly fall back to pass1 `Ok` with `partial_cache_fallback = Some(CardVramShortfall)`
+        //     and NEVER return `Err`!
         let tiny_swap = recipe::ExpertSwapOptions {
             boundary: ExpertSwapBoundary::Static,
             budget_bytes: Some(1024),
@@ -10882,16 +10960,11 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             budgets,
             ExpertTileOrder::InputMajor,
             &tiny_swap,
-            |rows| {
-                workspace::rtx_exl3_workspace_parts(
-                    &cfg,
-                    cfg.moe.expert_hidden_dim as u64,
-                    rows as u64,
-                )
-            },
+            rtx_ws_parts,
         )
         .unwrap();
         assert!(fb.partial_expert_cache.is_none());
+        assert_eq!(fb.placement.expert_ranges[0].peak_bytes, 0);
         assert!(matches!(
             fb.partial_cache_fallback,
             Some(recipe::PartialCacheFallback::CardVramShortfall { .. })
@@ -10952,8 +11025,9 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         assert!(
             r.hints
                 .iter()
-                .any(|h| h.what.contains("EXPERT_SWAP_BOUNDARY")),
-            "MXFP4 refusal must cite EXPERT_SWAP_BOUNDARY, got {:?}",
+                .any(|h| h.what.contains("EXPERT_SWAP_BOUNDARY")
+                    && h.what.contains("requires a native FITQ 2.0 checkpoint")),
+            "MXFP4 refusal must explicitly reject the non-FITQ 2.0 checkpoint format, got {:?}",
             r.hints
         );
     }

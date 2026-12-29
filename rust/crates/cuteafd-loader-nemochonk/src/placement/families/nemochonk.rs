@@ -1921,7 +1921,7 @@ pub fn execution(
         movables: Vec::new(),
         expert_ranges: (0..gpus)
             .map(|gpu| {
-                if pair || count == 0 {
+                if pair {
                     ExpertRange {
                         first: 0,
                         layers: 0,
@@ -1933,9 +1933,12 @@ pub fn execution(
                         .as_ref()
                         .filter(|_| gpu == 0)
                         .and_then(|pc| pc.arena_layout.as_ref())
-                        .map_or(packed.bytes(), |a| a.bytes() as u64);
+                        .map_or(
+                            if count == 0 { 0 } else { packed.bytes() },
+                            |a| a.bytes() as u64,
+                        );
                     ExpertRange {
-                        first: local[0],
+                        first: local.first().copied().unwrap_or(0),
                         layers: count,
                         peak_bytes,
                     }
