@@ -1171,7 +1171,9 @@ The default drafter is `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its 
 load it, on one and two RTX, with and without Sparks, with a FITQ 2.0 package and with the original checkpoint. `SPECULATOR=off`
 serves without it. If the drafter isn't there, the launch is refused with its download command, and a layout without room for it is
 refused with the device that lacks memory. Neither falls back to serving without a drafter. One RTX with 4 Sparks holds the
-original checkpoint only with `SPECULATOR=off`.
+original checkpoint only with `SPECULATOR=off`. Two RTX without Sparks hold the published 2 bpw package with the drafter for up to 52
+requests at once, as planned with every other option at its default. From `CONCURRENCY=53` on they need `SPECULATOR=off`, and the
+refusal says so.
 The published 4 bpw package answered 1.5 to 2.3 times as fast with it for one request at a time, and 34% (two RTX) and 44% (one RTX)
 faster for 16 at once, all with two Sparks: [measurements](models/ling33.md#the-drafter).
 

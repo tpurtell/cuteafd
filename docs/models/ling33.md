@@ -181,7 +181,8 @@ What it costs with every option at its default, planned at commit `7e2089c301` w
 | 2 bits, 2 RTX + 2 Sparks | 67, 67 | 5,000,448, 2,499,072 |
 
 With the 2-bit package on two RTX without Sparks, the drafter takes the pool from about 4.6 to 2.9 million tokens. `SPECULATOR=off`
-brings it back.
+brings it back. That is for 16 requests at once; with 48 the drafter leaves 0.7 million. From `CONCURRENCY=53` on this layout starts
+only with `SPECULATOR=off`, and the refusal says so.
 
 A start is refused if a card uses more than its plan has charged. What the driver itself takes was measured in 137 starts from 26 to
 29 December 2026: up to 8 MiB on one RTX and 24 MiB on two. The plan keeps 16 and 52 MiB for it.
