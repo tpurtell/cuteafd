@@ -1067,12 +1067,21 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             reqs = obj.get("requests")
             eids: list[int] = []
             hids: list[str] = []
+            draft_rows: int | None = None
             if isinstance(reqs, list):
+                proposed_vals: list[int] = []
+                all_proposed_valid = len(reqs) > 0
                 for idx, r in enumerate(reqs):
                     if not isinstance(r, dict):
+                        all_proposed_valid = False
                         continue
                     eid = r.get("id")
                     rid = r.get("request_id")
+                    prop = r.get("proposed")
+                    if _is_strict_int(prop) and int(prop) >= 0:
+                        proposed_vals.append(int(prop))
+                    else:
+                        all_proposed_valid = False
                     if _is_strict_int(eid) and eid >= 0:
                         eids.append(int(eid))
                     if isinstance(rid, str) and rid.strip():
@@ -1086,6 +1095,8 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                                     f"{eid} mapped to conflicting request_ids {prev!r} vs {rid_s!r}"
                                 )
                             engine_to_http_id[int(eid)] = rid_s
+                if all_proposed_valid:
+                    draft_rows = sum(1 + p for p in proposed_vals)
             round_us = obj.get("round_us")
             if _is_strict_number(round_us) and round_us > 0:
                 draft_us = obj.get("draft_us")
@@ -1097,11 +1108,13 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                     draft_timing_by_eid[eid].append((round_ms_f, verify_ms_f, seqs_i))
                 raw_timings.append(
                     {
+                        "source": "draft_round",
                         "round_ms": round_ms_f,
                         "draft_ms": float(draft_us) / 1000.0 if _is_strict_number(draft_us) else None,
                         "verify_ms": verify_ms_f,
                         "seqs": seqs_i,
                         "rows": None,
+                        "draft_rows": draft_rows,
                         "engine_request_ids": tuple(eids),
                         "http_request_ids": tuple(hids),
                     }
@@ -1118,11 +1131,13 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             rows_val = int(obj["rows"]) if _is_strict_int(obj.get("rows")) else None
             raw_timings.append(
                 {
+                    "source": "cycle",
                     "round_ms": cyc_ms,
                     "draft_ms": drf_ms,
                     "verify_ms": ver_ms,
                     "seqs": seqs_val,
                     "rows": rows_val,
+                    "draft_rows": None,
                     "engine_request_ids": tuple(eids),
                     "http_request_ids": tuple(hids),
                 }
@@ -1135,8 +1150,11 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                 for idx_e, eid in enumerate(eids):
                     nt_tuple: tuple[int, ...] | None = None
                     ct_tuple: tuple[int, ...] | None = None
-                    if has_nt and isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
-                        nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
+                    if has_nt:
+                        if neural_raw[idx_e] is None:
+                            nt_tuple = ()
+                        elif isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
+                            nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
                     if has_ct and isinstance(committed_raw[idx_e], list) and all(_is_strict_int(t) for t in committed_raw[idx_e]):
                         ct_tuple = tuple(int(t) for t in committed_raw[idx_e])
                     cycle_by_eid[eid].append(
@@ -1150,6 +1168,51 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                         }
                     )
 
+        elif rec_type is None and isinstance(obj.get("committed_tokens"), list):
+            # Custom-loop families (`glm5`, `glm5_flash`, `mimo_v2`) emit a raw
+            # per-round token record without `cycle_ms` (round timings & verified
+            # `proposed` row counts live on each `draft_round`). Join its
+            # `neural_tokens`/`committed_tokens` per request for direct trace
+            # replay without ever cross-round backfilling `raw_timings`.
+            ids_raw = obj.get("ids") if isinstance(obj.get("ids"), list) else obj.get("request_ids")
+            if isinstance(ids_raw, list):
+                eids = [int(i) for i in ids_raw if _is_strict_int(i) and i >= 0]
+                if eids and len(eids) == len(ids_raw):
+                    seqs_val = len(eids)
+                    rows_val: int | None = None
+                    if _is_strict_int(obj.get("rows")) and int(obj["rows"]) > 0:
+                        rows_val = int(obj["rows"])
+                    elif (
+                        isinstance(obj.get("lengths"), list)
+                        and len(obj["lengths"]) == len(eids)
+                        and all(_is_strict_int(v) and v >= 0 for v in obj["lengths"])
+                    ):
+                        rows_val = sum(1 + int(v) for v in obj["lengths"])
+                    neural_raw = obj.get("neural_tokens")
+                    committed_raw = obj.get("committed_tokens")
+                    has_nt = isinstance(neural_raw, list) and len(neural_raw) == len(eids)
+                    has_ct = isinstance(committed_raw, list) and len(committed_raw) == len(eids)
+                    for idx_e, eid in enumerate(eids):
+                        nt_tuple = None
+                        ct_tuple = None
+                        if has_nt:
+                            if neural_raw[idx_e] is None:
+                                nt_tuple = ()
+                            elif isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
+                                nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
+                        if has_ct and isinstance(committed_raw[idx_e], list) and all(_is_strict_int(t) for t in committed_raw[idx_e]):
+                            ct_tuple = tuple(int(t) for t in committed_raw[idx_e])
+                        cycle_by_eid[eid].append(
+                            {
+                                "neural_tokens": nt_tuple,
+                                "committed_tokens": ct_tuple,
+                                "round_cycle_ms": None,
+                                "round_verify_ms": None,
+                                "round_rows": rows_val,
+                                "round_seqs": seqs_val,
+                            }
+                        )
+
     member_count_by_eid: dict[int, int] = collections.Counter(m.engine_request_id for m in raw_members)
     cycle_cursor_by_eid: dict[int, int] = collections.defaultdict(int)
     draft_cursor_by_eid: dict[int, int] = collections.defaultdict(int)
@@ -1162,23 +1225,36 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             if mapped_hid is not None:
                 updates["http_request_id"] = mapped_hid
 
+        dr_list = draft_timing_by_eid.get(eid)
+        dr_timing: tuple[float, float | None, int | None] | None = None
+        if dr_list is not None and len(dr_list) == member_count_by_eid[eid]:
+            d_idx = draft_cursor_by_eid[eid]
+            draft_cursor_by_eid[eid] = d_idx + 1
+            dr_timing = dr_list[d_idx]
+
         cyc_list = cycle_by_eid.get(eid)
         if cyc_list is not None and len(cyc_list) == member_count_by_eid[eid]:
             c_idx = cycle_cursor_by_eid[eid]
             cycle_cursor_by_eid[eid] = c_idx + 1
-            updates.update(cyc_list[c_idx])
-        else:
-            dr_list = draft_timing_by_eid.get(eid)
-            if dr_list is not None and len(dr_list) == member_count_by_eid[eid]:
-                d_idx = draft_cursor_by_eid[eid]
-                draft_cursor_by_eid[eid] = d_idx + 1
-                r_ms, v_ms, s_i = dr_list[d_idx]
-                updates["round_cycle_ms"] = r_ms
-                updates["round_verify_ms"] = v_ms
-                updates["round_seqs"] = s_i
+            cyc_entry = dict(cyc_list[c_idx])
+            if dr_timing is not None:
+                r_ms, v_ms, s_i = dr_timing
+                if cyc_entry.get("round_cycle_ms") is None:
+                    cyc_entry["round_cycle_ms"] = r_ms
+                if cyc_entry.get("round_verify_ms") is None:
+                    cyc_entry["round_verify_ms"] = v_ms
+                if cyc_entry.get("round_seqs") is None:
+                    cyc_entry["round_seqs"] = s_i
+            updates.update(cyc_entry)
+        elif dr_timing is not None:
+            r_ms, v_ms, s_i = dr_timing
+            updates["round_cycle_ms"] = r_ms
+            updates["round_verify_ms"] = v_ms
+            updates["round_seqs"] = s_i
 
         members.append(dataclasses.replace(m, **updates) if updates else m)
 
+    has_cycle_rows = any(t["source"] == "cycle" and t["rows"] is not None for t in raw_timings)
     timings: list[RoundTimingSample] = []
     for t in raw_timings:
         hids_set = list(dict.fromkeys(t["http_request_ids"]))
@@ -1186,13 +1262,14 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             mapped = engine_to_http_id.get(eid)
             if mapped and mapped not in hids_set:
                 hids_set.append(mapped)
+        resolved_rows = t["rows"] if has_cycle_rows else (t["rows"] if t["rows"] is not None else t["draft_rows"])
         timings.append(
             RoundTimingSample(
                 round_ms=t["round_ms"],
                 draft_ms=t["draft_ms"],
                 verify_ms=t["verify_ms"],
                 seqs=t["seqs"],
-                rows=t["rows"],
+                rows=resolved_rows,
                 engine_request_ids=t["engine_request_ids"],
                 http_request_ids=tuple(hids_set),
             )
