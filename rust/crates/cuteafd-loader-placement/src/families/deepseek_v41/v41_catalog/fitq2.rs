@@ -1202,6 +1202,9 @@ mod tests {
             }
             let catalog = read_official_v41_catalog(&root)?;
             let fitq2 = catalog.fitq2().context("expected FITQ 2.0 catalog")?;
+            assert!(catalog.exl3().is_none());
+            assert_eq!(catalog.trellis_codebook(), Some(Exl3Codebook::FitqF32), "{label}");
+            crate::plan::fitq_decode::Request::INT8.check_checkpoint(catalog.snapshot(), FAMILY, catalog.trellis_codebook())?;
             assert_eq!(fitq2.routed_expert_records, 30_720, "{label}");
             assert_eq!(fitq2.routed_programs()?.class.name(), if want_engram_row == 194 { "M" } else { "X" });
             for (rank, width) in [640, 640, 512, 512].into_iter().enumerate() {

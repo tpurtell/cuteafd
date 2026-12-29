@@ -30,7 +30,7 @@ impl FitqDecode {
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         use cuteafd_loader_placement::plan::fitq_decode::Policy;
         let mut plan = Self::default();
-        request.check_checkpoint(catalog.snapshot(), "deepseek_v41", Some(cuteafd_loader_io::Exl3Codebook::FitqF32))?;
+        request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
         let manifest = catalog.selected_view().and_then(|view| view.fitq2()).context("missing V4.1 FITQ activation policy")?;
         let decode = request.v41_fitq2();
         cuteafd_loader_placement::plan::fitq_decode::Request::from(decode).for_a8_block(manifest.a8)?;

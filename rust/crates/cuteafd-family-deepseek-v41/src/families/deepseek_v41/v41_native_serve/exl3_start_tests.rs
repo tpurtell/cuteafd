@@ -1692,6 +1692,8 @@ fn open_catalog_refuses_v41_fitq2_before_prefill_selection() -> Result<()> {
         let args = serve_args(snapshot.path(), &["--exl3-prefill", mode])?;
         assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED, "{mode}");
     }
+    let args = serve_args(snapshot.path(), &["--exl3-decode", "int8"])?;
+    assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED);
     let args = serve_args(snapshot.path(), &["--dspark"])?;
     assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
     Ok(())

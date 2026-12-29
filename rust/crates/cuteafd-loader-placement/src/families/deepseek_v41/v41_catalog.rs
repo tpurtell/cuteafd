@@ -276,6 +276,12 @@ impl OfficialV41Catalog {
         self.exl3.as_ref()
     }
 
+    /// Codebook for prefill and decode eligibility. Standalone FITQ 2.0 has no EXL3 manifest.
+    pub fn trellis_codebook(&self) -> Option<cuteafd_loader_io::Exl3Codebook> {
+        self.fitq2().map(|_| cuteafd_loader_io::Exl3Codebook::FitqF32)
+            .or_else(|| self.exl3().map(|manifest| manifest.codebook()))
+    }
+
     /// The dense EXL3 or FITQ 2.0 modules of a quantized V4.1 checkpoint; empty for native ones.
     pub fn exl3_core(&self) -> &BTreeMap<String, crate::formats::trellis_core::CoreProjection> {
         &self.exl3_core

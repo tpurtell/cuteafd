@@ -516,8 +516,7 @@ fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_pla
     let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
     // The snapshot may have changed since config selection.
     anyhow::ensure!(catalog.fitq2().is_none(), fitq2::ROUTED_UNSUPPORTED);
-    args.fitq_decode.check_checkpoint(&args.snapshot, "deepseek_v41",
-        catalog.exl3().map(|quant| quant.codebook()))?;
+    args.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
     anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
         exl3::SPARK_ENGRAM_UNSUPPORTED);
     if let Some(source) = engram_source(&catalog) {
