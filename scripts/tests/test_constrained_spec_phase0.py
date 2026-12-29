@@ -1673,3 +1673,80 @@ def test_parse_glm5_flash_and_mimo_custom_loop_trace_enables_replay_and_row_slop
     assert rep["phase2a"]["replay"]["available"] is True
     assert rep["timing"]["per_row_slope_detail"]["available"] is True
     assert rep["timing"]["per_row_slope_detail"]["cycle_slope_ms_per_row"] == pytest.approx(0.4, abs=1e-6)
+
+
+def test_parse_partial_trace_never_backfills_rows_across_rounds():
+    # Regression for Review #5528: when round A's token record is missing and
+    # round B's `draft_round` is missing/skipped (`round_us == 0`), round B's
+    # raw token record must NEVER overwrite round A's verify width. Rows come
+    # strictly from the same `draft_round`'s per-request `proposed` counts
+    # when no `cycle_ms` records carry `rows`.
+    lines = [
+        # Round A: 1-row round (`proposed == 0`), token record missing.
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 0,
+                "lane": 0,
+                "round_us": 7000,
+                "draft_us": 1500,
+                "verify_us": 5200,
+                "requests": [{"id": 1, "request_id": "http-1", "proposed": 0, "accepted_drafts": 0}],
+            }
+        ),
+        # Round B: `round_us == 0` (skipped by timing parser), 5-row token record emitted.
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 1,
+                "lane": 0,
+                "round_us": 0,
+                "draft_us": 1500,
+                "verify_us": 0,
+                "requests": [{"id": 1, "request_id": "http-1", "proposed": 4, "accepted_drafts": 3}],
+            }
+        ),
+        json.dumps(
+            {
+                "round": 2,
+                "spec": True,
+                "request_ids": [1],
+                "lengths": [4],
+                "accepted": [3],
+                "neural_tokens": [[10, 11, 12, 13]],
+                "committed_tokens": [[10, 11, 12, 14]],
+                "finished": [False],
+            }
+        ),
+        # Round C: `draft_round` lacks `proposed` field -> rows must stay None (never borrowed from B).
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 2,
+                "lane": 0,
+                "round_us": 8600,
+                "draft_us": 1500,
+                "verify_us": 6800,
+                "requests": [{"id": 1, "request_id": "http-1", "accepted_drafts": 3}],
+            }
+        ),
+        json.dumps(
+            {
+                "round": 3,
+                "spec": True,
+                "request_ids": [1],
+                "lengths": [4],
+                "accepted": [3],
+                "neural_tokens": [[20, 21, 22, 23]],
+                "committed_tokens": [[20, 21, 22, 24]],
+                "finished": [False],
+            }
+        ),
+    ]
+    parsed = p0.parse_trace_lines(lines)
+    assert len(parsed.timings) == 2
+    assert parsed.timings[0].round_ms == pytest.approx(7.0)
+    assert parsed.timings[0].rows == 1  # From round A's own proposed=0, NOT round B's 5!
+    assert parsed.timings[1].round_ms == pytest.approx(8.6)
+    assert parsed.timings[1].rows is None  # Missing proposed stays None, never borrowed!
+
