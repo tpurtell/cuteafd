@@ -284,8 +284,10 @@ impl<'a> Engine<'a> {
                     on_layer: None, scoring: None, logits: Vec::new(), landed: 0, packed: Some(&members),
                     context_plans: vec![Default::default(); self.prefill_waves], staging_owner: [None; 2] };
                 prefill_pipeline::run_prefill_units(&mut hooks, &units, 1)?;
-                self.finish_route_step()?;
-                self.context_units.borrow_mut().clear();
+                // A pack of intermediate chunks has no terminal head to consume.
+                // Even a terminal member can disconnect before selection. Complete
+                // shared writes before advancing any placement or capturing points.
+                self.finish_prefill(PrefillOutput::CompletedDevice, 0)?;
                 for ((placement, _), s) in sequences.iter_mut().zip(&segments) { placement.len += s.rows; }
                 prefill_packing::finish_members(members.len(), |i| {
                     let member = &members[i];
