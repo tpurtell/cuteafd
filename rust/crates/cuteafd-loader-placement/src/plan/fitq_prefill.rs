@@ -248,7 +248,7 @@ impl Request {
     }
     /// The check every plan and every engine makes before anything else (#898): `int8` is refused, with the name of
     /// the model at `snapshot`, where no package could have the programs for it. That is any family without an int8
-    /// prefill path and any other `codebook` than the one it has the path for (`None`: no EXL3 experts). Whether the
+    /// prefill path and any unsupported `codebook` (`None`: no EXL3 experts). Whether the
     /// installed package has them is checked where its programs are read ([`Self::routed_for`]). Of a
     /// [`Request::Parts`], the routed part is checked so, and a `core:int8` needs a dense int8 path
     /// ([`dense_int8`]).
@@ -265,10 +265,10 @@ impl Request {
             }
         } else {
             let routed = self.routed();
-            match int8_codebook(family) {
+            match int8_codebooks(family) {
                 _ if routed != Self::Int8 => Ok(()),
-                None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
-                Some(has) => routed.routed_for(codebook, codebook.is_some_and(|book| book == has)).map(drop),
+                [] => Err(no_int8(&format!("CuteAFD has none for {family}"))),
+                books => routed.routed_for(codebook, codebook.is_some_and(|book| books.contains(&book))).map(drop),
             }
         };
         check.and_then(|()| match self {
@@ -303,14 +303,15 @@ pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook
 /// count stores compact slices, which have none.
 pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 
-/// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
-pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
+/// Routed INT8 support before the layout and installed programs are known. GLM Flash and
+/// Qwen4 MoE ship opt-in MUL1 programs on RTX only. Spark packages are checked separately.
+fn int8_codebooks(family: &str) -> &'static [cuteafd_loader_io::Exl3Codebook] {
+    use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
-        "glm5_flash" | "glm54" | "ling33" | "hy4_flash" | "qwen4_moe" | "nemochonk" => {
-            Some(cuteafd_loader_io::Exl3Codebook::FitqF32)
-        }
-        "deepseek_v41" => Some(cuteafd_loader_io::Exl3Codebook::Mul1),
-        _ => None,
+        "glm5_flash" | "qwen4_moe" => &[FitqF32, Mul1],
+        "glm54" | "ling33" | "hy4_flash" | "nemochonk" => &[FitqF32],
+        "deepseek_v41" => &[Mul1],
+        _ => &[],
     }
 }
 
@@ -632,15 +633,16 @@ mod tests {
             json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
             [None, Some(Mul1), Some(Mcg), None, None]);
         for family in ["glm5_flash", "glm54", "ling33", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
-            let has = match family { "glm5_flash" | "glm54" | "ling33" | "qwen4_moe" => Some(FitqF32), "deepseek_v41" => Some(Mul1), _ => None };
+            let fitq = matches!(family, "glm5_flash" | "glm54" | "ling33" | "qwen4_moe");
+            let mul1 = matches!(family, "glm5_flash" | "qwen4_moe" | "deepseek_v41");
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::Auto, Request::Exact] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 let asked = Request::Int8.check_checkpoint(snapshot, family, codebook);
-                if has.is_some() && codebook == has { asked.unwrap(); continue; }
+                if (fitq && codebook == Some(FitqF32)) || (mul1 && codebook == Some(Mul1)) { asked.unwrap(); continue; }
                 let error = asked.unwrap_err().to_string();
                 assert!(error.starts_with("org/Model: EXL3_PREFILL=int8 needs int8 prefill programs, and ")
                     && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
-                assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), has.is_none(), "{error}");
+                assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), !fitq && !mul1, "{error}");
             }
         }
     }
