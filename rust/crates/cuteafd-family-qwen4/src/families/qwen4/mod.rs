@@ -1791,7 +1791,7 @@ fn open_for(
             &view, cuteafd_loader_qwen4::FAMILIES)?),
     };
     let codebook = experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook());
-    args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
+    args.fitq_prefill.check_selected(&args.snapshot, cfg.family_id(), codebook, view.declared_view())?;
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);

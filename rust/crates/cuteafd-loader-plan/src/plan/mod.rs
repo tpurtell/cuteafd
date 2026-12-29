@@ -1231,14 +1231,15 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Use a supported boot-time concurrency or add the named program capacity.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if let Err(error) = options.fitq_prefill.check_checkpoint(&input.checkpoint().snapshot, family,
-        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
+    let checkpoint = input.checkpoint();
+    let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config);
+    if let Err(error) = options.fitq_prefill.check_selected(&checkpoint.snapshot, family, codebook,
+        checkpoint.view.as_ref().and_then(|view| view.declared_view())) {
         let reason = error.to_string();
         report.refuse_placement(reason.clone(), "Leave EXL3_PREFILL at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if let Err(error) = options.fitq_decode.check_checkpoint(&input.checkpoint().snapshot, family,
-        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
+    if let Err(error) = options.fitq_decode.check_checkpoint(&checkpoint.snapshot, family, codebook) {
         let reason = error.to_string();
         report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });

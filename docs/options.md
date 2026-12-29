@@ -2174,10 +2174,10 @@ To set the dense core and the routed experts apart, give `part:mode` items separ
 `EXL3_PREFILL=core:int8,rtx:exact`. The parts are `core`, `rtx` and `sparks`, and the modes are `auto`, `int8` and
 `exact`. A part not named is `auto`. `rtx` and `sparks` set the one mode of the routed experts, so giving them different
 modes is refused. Unknown parts and modes are refused, and so is an `int8` part without INT8 programs, as with `int8`.
-Plain `int8` keeps its meaning. `core:int8` is how the MUL1 dense cores of GLM 5.3 Flash and Qwen4 MoE run INT8
-prefill: `auto` keeps them at 16 bits. A checkpoint without an INT8 dense core refuses a named `core:int8`, also as
-`core:int8,rtx:int8`, which plain `int8` is not. With `--restart`, the plan checks every `part:mode` value before the
-running deployment is stopped.
+For GLM 5.3 Flash and Qwen4 MoE MUL1 multi-core checkpoints, `core:int8` requires `CORE_VIEW=k6-compact` or
+`k8-compact`. The `original` and `fp8-compact` views refuse a named `core:int8`, including `core:int8,rtx:int8`.
+Plain `int8` can run just the routed experts on those views. `auto` keeps MUL1 dense prefill at 16 bits.
+With `--restart`, the plan checks the selected view and its MUL1 INT8 programs before stopping the running deployment.
 
 On GLM 5.3 Flash K4 or Qwen4 MoE K2/K4 MUL1 with RTX experts only, `EXL3_PREFILL=rtx:int8` selects the experimental INT8
 routed programs above 128 rows on one or two RTX cards. They keep FP16 FC2 rows for a separate top-k sum.

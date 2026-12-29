@@ -1933,7 +1933,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     // In front of every way on from here: settings, inventory, layout, Spark range and file lists.
     let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&family_config);
-    args.fitq_prefill.check_checkpoint(&snapshot, family, codebook)?;
+    args.fitq_prefill.check_selected(&snapshot, family, codebook, view.as_ref().and_then(|v| v.declared_view()))?;
     args.fitq_decode.check_checkpoint(&snapshot, family, codebook)?;
     if args.resolve_settings_only {
         if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
