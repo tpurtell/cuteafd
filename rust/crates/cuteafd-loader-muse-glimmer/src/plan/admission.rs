@@ -2279,7 +2279,6 @@ pub(super) fn layout(
         EncoderKind::Rtx { gpu } => Some(gpu),
         _ => None,
     };
-    report.unqualified_work_warnings.extend(admitted.dense_warning);
     let plan = admitted.plan;
     let mut devices = Vec::new();
     for rank in 0..opts.rtx_bytes.len() {
@@ -2341,6 +2340,10 @@ pub(super) fn layout(
         extent,
         "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into(),
     ];
+    if let Some(warning) = admitted.dense_warning.filter(|_| !opts.inventory) {
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning);
+    }
     if let Some(note) = decode_fallback_note {
         notes.push(note);
     }
