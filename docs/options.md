@@ -11,9 +11,9 @@ while publication requires `all` and complete image inventories.
 
 Ling-3.3-flash (`ling33`) requires a development build. Start with the
 [pinned FITQ 2.0 examples](#ling-33-flash-serving).
-Leaving `SPECULATOR` unset or choosing `auto` serves without a drafter. `SPECULATOR=dspark` selects
-`inclusionAI/Ling-3.3-flash-dspark` at
-`75169994ab632375fed7c84011b090390ab04abc`, and `DRAFT_KV_CACHE` the format
+Leaving `SPECULATOR` unset or choosing `auto` drafts with dSpark, on every layout and with the FITQ 2.0
+packages as with the original checkpoint: `inclusionAI/Ling-3.3-flash-dspark` at
+`75169994ab632375fed7c84011b090390ab04abc`. `SPECULATOR=off` serves without it, and `DRAFT_KV_CACHE` sets the format
 of its rings. The launcher accepts `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
 Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
@@ -1168,8 +1168,15 @@ results.
 
 #### The drafter of Ling-3.3-flash
 
-`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). The launcher enables it only with `SPECULATOR=dspark`. Unset and `auto` resolve to `off`.
-The published 4 bpw package has served requests with and without dSpark on two RTX and two Sparks.
+The default drafter is `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB): unset, `auto` and `dspark` all
+load it, on one and two RTX, with and without Sparks, with a FITQ 2.0 package and with the original checkpoint. `SPECULATOR=off`
+serves without it. If the drafter isn't there, the launch is refused with its download command, and a layout without room for it is
+refused with the device that lacks memory. Neither falls back to serving without a drafter. One RTX with 4 Sparks holds the
+original checkpoint only with `SPECULATOR=off`. Two RTX without Sparks hold the published 2 bpw package with the drafter for up to 52
+requests at once, as planned with every other option at its default. From `CONCURRENCY=53` on they need `SPECULATOR=off`, and the
+refusal says so.
+The published 4 bpw package answered 1.5 to 2.3 times as fast with it for one request at a time, and 34% (two RTX) and 44% (one RTX)
+faster for 16 at once, all with two Sparks: [measurements](models/ling33.md#the-drafter).
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
@@ -1892,7 +1899,8 @@ only and currently fails closed when combined with a drafter/speculation — inc
 `--mtp > 0` — until Step 4 residency-independent combine preserves strict bitwise
 `spec == decode` invariance; GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE emit
 `[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2
-checkpoints, and unknown values fail closed.
+checkpoints, and unknown values fail closed. `cuteafd plan` drafts by default for the families that
+have a default drafter, Ling-3.3-flash among them, so a plan with `on` also needs `--speculator off`.
 
 ## Memory and pools
 
@@ -2850,7 +2858,7 @@ Speculator (`SPECULATOR`):
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default on 2 RTX and BMS KV) | ✓ (default) | ✓ |
 | `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ (MoE variant only) | ✗ | ✓ (K3 non-K3.1 targets: default, `lightseekorg/kimi-k3-dflash2`) | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (1 RTX without BMS KV; default) | ✗ | ✗ |
-| `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✓ (default) | ✗ | ✗ | ✓ (default; the server has no drafter yet) |
+| `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✓ (default) | ✗ | ✗ | ✓ (default) |
 | `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
@@ -2860,9 +2868,9 @@ For an external MiMo drafter, set `SPECULATOR=dflash2` and `SPECULATOR_MODEL_ID`
 With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 with
 `--drafter-snapshot` or `SPECULATOR_MODEL_ID` in its config. If an external
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
-dense Qwen with hidden size 5120, Kimi K3.1, Muse, Inkling Mini, Ergo and LFM3 on one RTX.
-LFM3 on two RTX or with BMS KV pages, where its drafter does not run, and dense Qwen 9B, which has
-no supported drafter, stay `off`:
+dense Qwen with hidden size 5120, Kimi K3.1, Muse, Inkling Mini, Ergo, Ling-3.3 and LFM3 on one
+RTX. LFM3 on two RTX or with BMS KV pages, where its drafter does not run, and dense Qwen 9B,
+which has no supported drafter, stay `off`:
 `cuteafd bench` records `spec_lossless` as `skipped` (`no speculator`) and
 `spec_lossless_set` as `unsupported` (`no speculator: nothing to check`), and
 cards report `speculator none`.

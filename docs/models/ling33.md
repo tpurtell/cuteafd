@@ -40,7 +40,7 @@ Ling-3.2-flash has the same `model_type`. The two are told apart by `index_compr
 
 1 or 2 RTX PRO 6000, alone or with 1, 2 or 4 Sparks.
 
-What `cuteafd plan` calculates for the 152.2 GB package with 2 bits, 16 requests at once, no vision and every other option at its
+What `cuteafd plan` calculates for the 152.2 GB package with 2 bits, 16 requests at once, no vision, no drafter and every other option at its
 default (calculated on 27 December 2026 at 8e16cd73c6, not measured):
 
 | Layout | Expert layers on the cards, of 68 | KV pool, tokens |
@@ -76,7 +76,7 @@ Every other layout is only planned.
 - It runs with 1 to 8 Sparks if they have the memory. Every Spark has a part of every expert. Where the 10 blocks of 128 rows
   don't divide evenly, as with 4 Sparks, the larger parts change from layer to layer.
 
-What `cuteafd plan` calculates with every option at its default (28 December 2026, not measured), with the memory that our Sparks have free
+What `cuteafd plan` calculates without the drafter and with every other option at its default (28 December 2026, not measured), with the memory that our Sparks have free
 when idle. The last column is for a checkpoint that is read through the mount; a push from SparkNest takes up to 0.6 GiB less while loading:
 
 | Layout | Expert layers on the cards, of 68 | KV pool, tokens | Most used on a Spark |
@@ -94,7 +94,7 @@ when idle. The last column is for a checkpoint that is read through the mount; a
 - A smaller KV pool leaves room for one more layer: 20 on two cards with 1,048,576 tokens.
 - [The drafter](#the-drafter) runs with this checkpoint too: [results](#the-original-checkpoint-on-2-rtx-and-4-sparks). It takes the same memory of its
   card as with a FITQ package, so with it the plan has 17 layers on two cards (100.5 GiB on each of 4 Sparks) and 5 on one with 5 or 6 Sparks.
-  1 RTX + 4 Sparks doesn't fit with it.
+  1 RTX + 4 Sparks doesn't fit with it: that layout needs `SPECULATOR=off`.
 - The cards run one of the two expert packages, so they can't hold layers of both groups. `RTX_EXPERT_LAYERS` with more than
   60 layers is refused, which no layout has room for anyway. That is so for the vendor's `config.json`; the lists in it that clamp
   layers could also be set otherwise.
@@ -125,7 +125,9 @@ config=examples/configs/ling33-fitq2-2bpw-min.config
 ```
 
 For Spark layouts, replace the hostnames and lane addresses and build with `--role both`.
-The launcher asks for no drafter unless `SPECULATOR=dspark` is set.
+The launcher drafts with [the drafter](#the-drafter), so its checkpoint must be there too:
+`nest hf download inclusionAI/Ling-3.3-flash-dspark --revision 75169994ab632375fed7c84011b090390ab04abc`. `SPECULATOR=off` serves
+without it.
 
 [options.md](../options.md#ling-33-flash-serving) lists all options with their defaults.
 
@@ -133,7 +135,7 @@ The launcher asks for no drafter unless `SPECULATOR=dspark` is set.
 
 | Setting | Here |
 | --- | --- |
-| `SPECULATOR` | `off`, also for `auto`. `dspark` loads the drafter: [the drafter](#the-drafter) |
+| `SPECULATOR` | `dspark`, also for `auto`: [the drafter](#the-drafter). `off` serves without it |
 | `DRAFT_KV_CACHE` | `fp8` (default), `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: planned and tested on the CPU only, not yet run on a card |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
@@ -147,10 +149,43 @@ The launcher asks for no drafter unless `SPECULATOR=dspark` is set.
 ## The drafter
 
 `inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
-`SPECULATOR=dspark` turns it on. On two RTX with the 2-bit test package, one pass took 2.4 ms for one request and 8.6 ms for 16 at once
-(one run, 28 December 2026, #1514). The published 4-bit package has also run with the drafter on two RTX and two Sparks.
-The default stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
-holds of it.
+It is on by default for every layout and checkpoint of this model, and `SPECULATOR=off` turns it off.
+[options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot holds of it.
+On two RTX with the 2-bit test package, one pass took 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514).
+
+Measured with the published 4-bit package and two Sparks on 28 and 29 December 2026, commit `e316867da2`: INT8, a KV pool of 1,048,576
+tokens, no prefix cache, no vision, no decode graphs, one start with and one without the drafter for each row. All requests together,
+in tokens per second:
+
+| Layout | Requests at once | Without drafter | With drafter | Jobs |
+| --- | --- | --- | --- | --- |
+| 2 RTX | 1: maths / code / chat | 44.8 / 44.1 / 45.6 | 103.0 / 94.1 / 73.0 | #40476, #40588 |
+| 2 RTX | 12 | 158.4 | 194.0 (+23%) | #40476, #40588 |
+| 2 RTX | 16 | 192.9 | 257.9 (+34%) | #41178 |
+| 1 RTX | 1: maths / code / chat | 32.9 / 33.0 / 32.8 | 74.0 / 66.7 / 50.2 | #41189 |
+| 1 RTX | 16 | 121.8 | 175.9 (+44%) | #41189 |
+
+The cards held 37 instead of 41 expert layers on two RTX and 16 instead of 19 on one. The original checkpoint on 2 RTX and 4 Sparks wrote
+one long answer with 49.9 tokens/s instead of 38.1 ([below](#the-original-checkpoint-on-2-rtx-and-4-sparks)).
+**Not measured:** the 2-bit package, one RTX with 4 Sparks, and more than 16 requests at once.
+
+What it costs with every option at its default, planned at commit `7e2089c301` with the published packages and `VISION=auto`, not measured:
+
+| Package and layout | Expert layers on the cards, without and with | KV pool in tokens, without and with |
+| --- | --- | --- |
+| 4 bits, 1 RTX + 2 Sparks | 17, 14 | 2,467,840, 2,147,840 |
+| 4 bits, 1 RTX + 4 Sparks | 17, 14 | 2,445,312, 2,125,312 |
+| 4 bits, 2 RTX + 2 Sparks | 39, 35 | 2,540,800, 2,534,144 |
+| 4 bits, 2 RTX + 4 Sparks | 39, 35 | 2,500,352, 2,534,144 |
+| 2 bits, 2 RTX | 68, 68 | 4,617,472, 2,876,416 |
+| 2 bits, 2 RTX + 2 Sparks | 67, 67 | 5,000,448, 2,499,072 |
+
+With the 2-bit package on two RTX without Sparks, the drafter takes the pool from about 4.6 to 2.9 million tokens. `SPECULATOR=off`
+brings it back. That is for 16 requests at once; with 48 the drafter leaves 0.7 million. From `CONCURRENCY=53` on this layout starts
+only with `SPECULATOR=off`, and the refusal says so.
+
+A start is refused if a card uses more than its plan has charged. What the driver itself takes was measured in 137 starts from 26 to
+29 December 2026: up to 8 MiB on one RTX and 24 MiB on two. The plan keeps 16 and 52 MiB for it.
 
 Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (28 December 2026; the published
 2-bit package gives the same with the drafter and 512 tokens less without it):
@@ -360,4 +395,4 @@ As of 2026-12-28. With the quickly encoded 2-bit package, except for the row of 
 | Text answers | the chat format | yes, see above |
 | Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | pictures: yes, see above. Video: not yet |
 | Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | not yet; off by default |
-| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | not yet |
+| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | 1 and 2 RTX with two Sparks and the 4-bit package, 2 RTX + 4 Sparks with the original checkpoint: [the drafter](#the-drafter) |

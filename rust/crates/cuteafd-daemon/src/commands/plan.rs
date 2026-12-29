@@ -2561,7 +2561,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     let lfm3_without = (family == "lfm3" && !args.include_speculator).then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
         args.rtx, args.kv.lfm3.full.bms_layout().is_some())).flatten();
     let default = match family {
-        "minimax_m3" | "inkling2" | "ergo" => "dspark",
+        "minimax_m3" | "inkling2" | "ergo" | "ling33" => "dspark",
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
@@ -2578,7 +2578,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                     args.attention.core_view,
                 )?) => "dfly2",
         "glm5" | "glm5_flash" | "glm54" | "muse_spark" | "muse_glimmer" => "dflash2",
-        "ling33" => cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR,
         "lfm3" if lfm3_without.is_none() => "dflash2",
         "qwen3_5" if serde_json::from_slice::<serde_json::Value>(&std::fs::read(snapshot.join("config.json"))?)
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
@@ -2648,7 +2647,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
         args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "muse_glimmer" | "qwen4_moe" | "lfm3") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
-            else if family == "ling33" { "dspark".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
@@ -4128,9 +4126,6 @@ mod tests {
         assert_eq!(rings, ["fp8", "bf16", "i8"]);
         for value in rings { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", "i4m"), ("DRAFT_KV_CACHE", value)]).unwrap().ling33_draft.label(), value); }
         for value in ["i4", "i8:i8", "i4m"] { assert!(resolved_kv("ling33", &[("DRAFT_KV_CACHE", value)]).is_err(), "{value}"); }
-        // The launcher's default speculator is the plan's.
-        let line = format!("ling33_auto_speculator={}", cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR);
-        assert_eq!(include_str!("../../../../../scripts/launch/run-family.sh").lines().filter(|found| *found == line).count(), 1, "{line}");
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4704,12 +4699,11 @@ mod tests {
         }
     }
 
-    /// Ling-3.3 drafts only with dSpark, and only when asked: `auto` is the launcher's default. A plan that drafts
-    /// names its rings unless they are FP8, and one that does not names none.
+    /// Ling-3.3 drafts with dSpark on every layout unless it is told not to, as its launcher does (#1396). A plan that
+    /// drafts names its rings unless they are FP8, and one that does not names none.
     #[test]
-    fn a_ling33_plan_drafts_with_dspark_when_asked_and_names_its_rings() {
+    fn a_ling33_plan_drafts_with_dspark_by_default_and_names_its_rings() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8};
-        use cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR;
         let dir = tempfile::tempdir().unwrap();
         let resolved = |speculator: &str, cfg: &[(&str, &str)]| {
             let mut request = args(dir.path(), 0, false);
@@ -4717,10 +4711,26 @@ mod tests {
             let cfg = cfg.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
             resolve_speculator(&mut request, dir.path(), "ling33", &cfg).map(|()| request)
         };
-        assert_eq!(resolved("auto", &[]).unwrap().speculator, AUTO_SPECULATOR);
-        assert_eq!(resolved("auto", &[("SPECULATOR", "dspark")]).unwrap().speculator, "dspark");
-        assert_eq!(resolved("auto", &[("SPECULATOR", "off")]).unwrap().speculator, "off");
-        // A drafter that is named is used, whatever the default is.
+        for rtx in [1, 2] {
+            for sparks in [0, 2] {
+                for (configured, expected) in [(None, "dspark"), (Some("auto"), "dspark"), (Some("dspark"), "dspark"), (Some("off"), "off")] {
+                    let mut request = args(dir.path(), sparks, false);
+                    (request.rtx, request.speculator) = (rtx, "auto".into());
+                    let cfg = configured.map(|value| ("SPECULATOR".to_string(), value.to_string())).into_iter().collect();
+                    resolve_speculator(&mut request, dir.path(), "ling33", &cfg).unwrap();
+                    assert_eq!(request.speculator, expected, "{rtx} RTX, {sparks} Sparks, {configured:?}");
+                }
+            }
+        }
+        let mut disabled = args(dir.path(), 0, false);
+        disabled.no_speculator = true;
+        resolve_speculator(&mut disabled, dir.path(), "ling33", &Default::default()).unwrap();
+        assert_eq!(disabled.speculator, "off");
+        // The launcher resolves an unset key and `auto` to the same drafter.
+        let launcher = include_str!("../../../../../scripts/launch/run-family.sh");
+        let rule = launcher.lines().skip_while(|line| !line.starts_with("if [[ \"$family\" == ling33 && ( -z \"$speculator\"")).nth(1);
+        assert_eq!(rule, Some("  speculator=dspark"));
+        // A drafter that is named is used.
         let mut named = args(dir.path(), 0, false);
         named.drafter_snapshot = Some(dir.path().join("drafter"));
         resolve_speculator(&mut named, dir.path(), "ling33", &Default::default()).unwrap();
@@ -6882,7 +6892,30 @@ mod tests {
         cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(target.path());
         let home = tempfile::tempdir().unwrap();
         let (model, revision) = (cuteafd_loader_ergo::families::ergo::DSPARK_MODEL, cuteafd_loader_ergo::families::ergo::DSPARK_REVISION);
-        let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
+        assert_default_dspark_is_pinned(target.path(), home.path(), model, revision);
+    }
+
+    /// The same for Ling-3.3 (#1396), from the FP8 original and from a FITQ 2.0 package.
+    #[test]
+    fn ling33_default_resolves_the_pinned_dspark_revision_not_main() {
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_ling33::families::ling33::draft::{MODEL, REVISION};
+        let (original, package) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        testing::write_ling33_official_snapshot(original.path());
+        testing::write_ling33_stock_package(package.path(), testing::ling33_dense_code_4bpw, testing::ling33_expert_code_4bpw, |_| {});
+        for target in [original, package] {
+            let home = tempfile::tempdir().unwrap();
+            let mut input = args(target.path(), 2, false);
+            input.hf_home = Some(home.path().into());
+            // Without the checkpoint there is no plan, and no quiet start without a drafter.
+            let missing = format!("{:#}", file_args(input, target.path()).unwrap_err());
+            assert!(missing.contains(&format!("run `nest hf download {MODEL} --revision {REVISION}` or set SPECULATOR=off")), "{missing}");
+            assert_default_dspark_is_pinned(target.path(), home.path(), MODEL, REVISION);
+        }
+    }
+
+    fn assert_default_dspark_is_pinned(target: &std::path::Path, home: &std::path::Path, model: &str, revision: &str) {
+        let cache = cuteafd_loader_io::model_cache_dir(home, model);
         for rev in [revision, "unqualified-main"] {
             let draft = cache.join("snapshots").join(rev);
             std::fs::create_dir_all(&draft).unwrap();
@@ -6890,13 +6923,13 @@ mod tests {
         }
         std::fs::create_dir_all(cache.join("refs")).unwrap();
         std::fs::write(cache.join("refs/main"), "unqualified-main").unwrap();
-        let mut input = args(target.path(), 6, false);
-        input.hf_home = Some(home.path().into());
-        let resolved = file_args(input.clone(), target.path()).unwrap();
+        let mut input = args(target, 6, false);
+        input.hf_home = Some(home.into());
+        let resolved = file_args(input.clone(), target).unwrap();
         assert_eq!(resolved.speculator, "dspark");
         assert_eq!(resolved.drafter_snapshot, Some(cache.join("snapshots").join(revision)));
         input.no_speculator = true;
-        let disabled = file_args(input, target.path()).unwrap();
+        let disabled = file_args(input, target).unwrap();
         assert_eq!(disabled.speculator, "off");
         assert!(disabled.drafter_snapshot.is_none());
     }

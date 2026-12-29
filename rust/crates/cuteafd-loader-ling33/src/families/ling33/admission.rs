@@ -804,6 +804,21 @@ pub fn admit_with_boundary(
     Ok((inputs, fallback_off(pass1, reason)))
 }
 
+/// The drafter is the default, so a launch that only lacks its memory says how to start (#1396). `fits_without_it` plans the
+/// launch again from its options, as `SPECULATOR=off` does: more than the drafter's own memory depends on it, such as the
+/// cards of the MLA layers.
+pub fn name_the_way_out(error: anyhow::Error, fits_without_it: impl FnOnce() -> bool) -> anyhow::Error {
+    match error.downcast::<TooSmall>() {
+        Ok(mut small) => {
+            if fits_without_it() {
+                small.remedy = format!("It fits without the drafter: SPECULATOR=off serves without it. {}", small.remedy);
+            }
+            small.into()
+        }
+        Err(error) => error,
+    }
+}
+
 // Installed by the serving crate (`cuteafd-family-ling33`) at daemon startup so push transfer
 // staging replaces mounted host staging during `cuteafd plan --layout`.
 type PushPlanner = fn(&Launch, &Ling33Inputs, &Admitted) -> Result<Admitted>;
