@@ -1513,13 +1513,16 @@ if "--exl3-decode" in args:
     check_exl3_decode(args[args.index("--exl3-decode") + 1])
 if "--resolve-settings-only" in args:
     from pathlib import Path
+    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if checkpoint.get("model_type") == "deepseek_v41" and checkpoint.get("quantization_config", {}).get("quant_method") == "fitq":
+        print("DeepSeek V4.1 FITQ 2.0 serving remains disabled", file=sys.stderr)
+        sys.exit(2)
     if "--exl3-prefill" in args or "--exl3-decode" in args:
         if "--exl3-prefill" in args:
             check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     hf = Path(os.environ["HF_HOME"])
-    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if "STUB_LING_SPECULATOR" in os.environ and args[args.index("--speculator") + 1] == "auto":
         if not os.environ["STUB_LING_SPECULATOR"]:
             sys.exit(2)
@@ -3551,6 +3554,16 @@ def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codeboo
     serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
     assert (f"--exl3-prefill {value}" in plan) == (value in ("int8", "exact")) == ("--exl3-prefill" in plan), plan
     assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
+
+
+def test_v41_fitq_restart_checks_serving_support_with_default_modes(tmp_path):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", "SPARK_COUNT=2\nVISION=off\n",
+                                   restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
+    assert result.returncode != 0 and "FITQ 2.0 serving remains disabled" in result.stderr, result.stderr
+    assert "V4.1 FITQ checkpoint: refused" in result.stderr
+    assert "nothing was stopped" in result.stderr and not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
 
 
 @pytest.mark.parametrize("exl3", [False, True])
