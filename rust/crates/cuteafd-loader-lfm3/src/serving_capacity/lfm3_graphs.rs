@@ -270,7 +270,7 @@ pub fn static_sidecar(launch: &Launch) -> Result<Selection> {
     let reserve = if !launch.decode_graphs {
         graph_reserve::disabled(0)
     } else {
-        let ws = if launch.drafter { drafter_working_set() } else { working_set(1, 0).context("missing TP1 census")? };
+        let ws = if launch.drafter { drafter_working_set(launch.decode_rows) } else { working_set(1, 0).context("missing TP1 census")? };
         graph_reserve::resolve_working_set(None, None, None, 0, ws)?
     };
     Ok(Selection { reserves: vec![reserve], live_programs: Vec::new() })
@@ -352,6 +352,8 @@ mod tests {
         assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 122 * MIB);
         launch.drafter = true;
         assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 126 * MIB);
+        launch.decode_rows = 128;
+        assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 130 * MIB);
         launch.decode_graphs = false;
         assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 0);
         Ok(())
