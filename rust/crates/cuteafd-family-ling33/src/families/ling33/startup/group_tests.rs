@@ -178,7 +178,7 @@ fn full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: MediaMode
         cards: admission::Cards::Planned(vec![96 << 30; 2]), sparks: vec![115 << 30; sparks], explicit_context: true, pool_tokens: None,
         target_pool_tokens: None, vision, vision_replicas: 1, media_cache_bytes: Some(0), host: (256 << 30, 240 << 30),
         host_cache_bytes: Some(0), prefix_entries: 16, prefix_mark_budget: 0, prefix_slots: None, replies, decode_graphs: false,
-        expert_usage: false, resident_weight_limit: None, draft: None })?;
+        expert_usage: false, resident_weight_limit: None, draft: None, kv_tier: Default::default() })?;
     let admitted = admission::admit(&launch, &inputs, Onboard::Auto, replies)?;
     Ok(Full { _dir: dir, launch, inputs, admitted })
 }

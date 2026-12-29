@@ -344,6 +344,7 @@ fn partial_cache_inventory_reconciles_one_to_one_with_admitted_hy4_plan() -> Res
         vision: MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
+        kv_tier: Default::default(),
     })?;
     let fixture = Fixture::build_with_live_rows()?;
     let library = Arc::new(fixture.load()?);
@@ -564,6 +565,7 @@ fn hy4_flash_check_card_partial_and_sparknest_push_parity() -> Result<()> {
         vision: MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
+        kv_tier: Default::default(),
     })?;
     let admitted_push_budget = launch.card_load_bytes(&base_inputs.targets)?;
     assert_eq!(admitted_push_budget, base_inputs.target_mount_load.fitq2_lanes);
@@ -952,6 +954,7 @@ fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
         vision: MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
+        kv_tier: Default::default(),
     })?;
     let (_, admitted) = admission::admit_with_boundary(
         Experts::Fitq2(&launch),

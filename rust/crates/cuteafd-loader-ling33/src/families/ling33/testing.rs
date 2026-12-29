@@ -2129,6 +2129,7 @@ mod tests {
             expert_usage: false,
             resident_weight_limit: None,
             draft: None,
+            kv_tier: Default::default(),
         })
         .unwrap();
         assert!(!inputs.weight_load.is_empty());
@@ -2415,6 +2416,7 @@ mod tests {
                 expert_usage: false,
                 resident_weight_limit: None,
                 draft: None,
+                kv_tier: Default::default(),
             })
             .unwrap();
             let req = inputs.request(cuteafd_loader_placement::placement::Onboard::Auto, Default::default());
@@ -2601,6 +2603,7 @@ mod tests {
             expert_usage: false,
             resident_weight_limit: None,
             draft: None,
+            kv_tier: Default::default(),
         })
         .unwrap();
         let admitted_tp2 = inputs_tp2
@@ -2706,6 +2709,7 @@ mod tests {
                 expert_usage: false,
                 resident_weight_limit: None,
                 draft: None,
+                kv_tier: Default::default(),
             })
             .unwrap()
         };
@@ -2762,6 +2766,7 @@ mod tests {
             expert_usage: false,
             resident_weight_limit: None,
             draft: None,
+            kv_tier: Default::default(),
         })
         .unwrap();
         let admitted_1m = inputs_1m
@@ -2914,6 +2919,7 @@ mod tests {
                     expert_usage: false,
                     resident_weight_limit: None,
                     draft: None,
+                    kv_tier: Default::default(),
                 },
             )
             .unwrap();
@@ -3603,5 +3609,184 @@ mod tests {
             vis_err.contains(qkv_name) && vis_err.contains("rot_in=128") && vis_err.contains("rot_in=16"),
             "vision arena sizing must reject QKV rot_in=16 mismatch, got: {vis_err}"
         );
+    }
+
+    /// `#1521` PR 8: Ling-3.3-flash KV-tier admission, `dmabuf_kv` exact curve sizing (`other_bytes == 0`),
+    /// full device mark retention, Spark `#1519` vault attachment, and fail-closed guards.
+    #[test]
+    fn ling33_kv_tier_admission_spark_vault_and_fail_closed_contracts() {
+        use cuteafd_core::memory_layout::DeviceKind;
+        use cuteafd_core::prefix::KvTierPlanMode;
+        use cuteafd_core::remote_arena::{
+            DMABUF_AFFINE_OVERALLOC_BYTES, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+        };
+        use cuteafd_loader_placement::placement::planner::sm120_request_backing;
+        use cuteafd_loader_placement::placement::OnboardSetting;
+
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
+        let cp = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        let host = SimulatedHost::raptor();
+
+        let launch_4 = Launch::open(
+            &view,
+            catalog.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 4,
+                drafts: false,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+
+        let gather = |launch: &Launch,
+                      sparks: usize,
+                      kv_tier: KvTierPlanMode,
+                      host_cache_bytes: Option<u64>,
+                      prefix_entries: u64,
+                      prefix_slots: Option<u64>| {
+            admission::gather(&admission::FactsRequest {
+                checkpoint: &cp,
+                launch,
+                cards: admission::Cards::Planned(vec![96 << 30; launch.shape.gpus]),
+                sparks: vec![128 << 30; sparks],
+                explicit_context: false,
+                pool_tokens: Some(32768),
+                target_pool_tokens: Some(32768),
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                media_cache_bytes: None,
+                host: host.host_ram,
+                host_cache_bytes,
+                prefix_entries,
+                prefix_mark_budget: 2 << 30,
+                prefix_slots,
+                replies: Default::default(),
+                decode_graphs: true,
+                expert_usage: false,
+                resident_weight_limit: None,
+                draft: None,
+                kv_tier,
+            })
+        };
+
+        // 1. Default Off keeps dmabuf_kv=false and 2 HostStore staging marks.
+        let off = gather(&launch_4, 4, KvTierPlanMode::Off, None, 64, None).unwrap();
+        assert!(!off.dmabuf_kv);
+        assert_eq!(off.mark_slots, 2);
+
+        // 2. HostDdr5 keeps dmabuf_kv=false and retains full device mark slots (> 2).
+        let ddr5 = gather(&launch_4, 4, KvTierPlanMode::HostDdr5, None, 64, None).unwrap();
+        assert!(!ddr5.dmabuf_kv);
+        assert!(ddr5.mark_slots > 2, "expected full device marks, got {}", ddr5.mark_slots);
+        assert!(ddr5.host_prefix.quota_bytes > 0);
+
+        // 3. Spark & SparkDdr5 set dmabuf_kv=true, retain full device marks, and charge exact
+        //    rounded(logical + DMABUF_AFFINE_OVERALLOC_BYTES) for kv & index (NOT index_pages).
+        let spark = gather(&launch_4, 4, KvTierPlanMode::Spark, None, 64, None).unwrap();
+        assert!(spark.dmabuf_kv);
+        assert!(spark.mark_slots > 2);
+        let admitted = spark
+            .admit(spark.request(cuteafd_loader_placement::placement::Onboard::Layers(0), Default::default()))
+            .unwrap();
+        let pages = (admitted.solved.pool_tokens / 64) as usize;
+        let rounded = |b: usize| sm120_request_backing(b as u64).unwrap();
+        for gpu in 0..2 {
+            let expected = spark.cache(gpu, pages).unwrap();
+            let find = |suffix: &str| {
+                let id = format!("ling33.cache.{gpu}.{suffix}");
+                admitted.solved.facts.allocations.iter().find(|a| a.id == id).unwrap().bytes
+            };
+            assert_eq!(find("kv"), rounded(expected.bytes().unwrap() + DMABUF_AFFINE_OVERALLOC_BYTES));
+            assert_eq!(find("index"), rounded(expected.index_bytes().unwrap() + DMABUF_AFFINE_OVERALLOC_BYTES));
+            assert_eq!(find("index_pages"), rounded(expected.pool_logical_bytes().unwrap()));
+        }
+
+        // 4. Fail-closed guards: HOST_CACHE_BYTES=0, prefix_entries=0, prefix_slots=0, 0 Sparks on Spark mode.
+        assert!(gather(&launch_4, 4, KvTierPlanMode::HostDdr5, Some(0), 64, None).is_err());
+        assert!(gather(&launch_4, 4, KvTierPlanMode::Spark, Some(0), 64, None).is_err());
+        assert!(gather(&launch_4, 4, KvTierPlanMode::HostDdr5, None, 0, None).is_err());
+        assert!(gather(&launch_4, 4, KvTierPlanMode::HostDdr5, None, 64, Some(0)).is_err());
+        let launch_0 = Launch::open(
+            &view,
+            catalog,
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 0,
+                drafts: false,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        assert!(gather(&launch_0, 0, KvTierPlanMode::Spark, None, 64, None).is_err());
+        assert!(gather(&launch_0, 0, KvTierPlanMode::SparkDdr5, None, 64, None).is_err());
+        assert!(gather(&launch_0, 0, KvTierPlanMode::HostDdr5, None, 64, None).is_ok());
+
+        // 5. Planner integration: attaches remote-arena/kv + remote-arena/registration on Spark devices,
+        //    refuses 0 Sparks and RTX_EXPERT_LAYERS=all under KV_TIER=spark.
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let plan_for = |kv_tier: KvTierPlanMode, sparks: usize, onboard: Option<OnboardSetting>| {
+            input
+                .plan(&PlanOptions {
+                    placement: if sparks == 0 {
+                        ExpertPlacement::Local
+                    } else {
+                        ExpertPlacement::Sparks { ranks: sparks }
+                    },
+                    vision: MediaMode::Off,
+                    layout: Some(LayoutOptions {
+                        host_memory: Some(host.host_ram),
+                        rtx_bytes: vec![96 << 30; 2],
+                        workspace_manifest: Some(programs.clone()),
+                        context_tokens: 32768,
+                        concurrency: 8,
+                        kv_tier,
+                        onboard,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let rep_spark = plan_for(KvTierPlanMode::Spark, 4, None);
+        assert!(rep_spark.fits && rep_spark.placement_supported, "{:?}", rep_spark.hints);
+        let spark0 = rep_spark
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+            .unwrap();
+        assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV && i.bytes > 0));
+        assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION && i.bytes > 0));
+        assert!(rep_spark.memory_layout.as_ref().unwrap().notes.iter().any(|n| n.contains("KV_TIER=spark:")));
+
+        assert!(!plan_for(KvTierPlanMode::Spark, 0, None).placement_supported);
+        assert!(!plan_for(KvTierPlanMode::Spark, 4, Some(OnboardSetting::Layers(68))).placement_supported);
     }
 }

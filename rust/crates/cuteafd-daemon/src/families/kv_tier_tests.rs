@@ -118,7 +118,11 @@ fn all_23_families_declare_explicit_kv_tier_spec_and_match_catalog() {
         // Supported families must wire `HostCopyEngine::prepare_for_kv_tier` + Spark factory in their
         // backend/prefix modules and declare their exact supported tier in PrefixFamily::kv_tier_spec.
         if desc.supports_kv_tier_spark {
-            let runtime_file = if family == "nemochonk" { "scheduler.rs" } else { "backend.rs" };
+            let runtime_file = match family {
+                "nemochonk" | "ling33" => "scheduler.rs",
+                "qwen4" => "serve.rs",
+                _ => "backend.rs",
+            };
             let runtime_src = source_paths::read_family_source(family, runtime_file);
             let combined_src = format!("{src}\n{runtime_src}");
             assert!(
@@ -197,13 +201,17 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("hy4", 64, 0, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
         ("hy4", 64, 0, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, true),
         ("hy4", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, false),
-        ("hy4_flash", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, false),
+        ("hy4_flash", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("hy4_flash", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("hy4_flash", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::CarriedByMark, true),
         ("inkling2", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("inkling2_mini", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("kimi_k3", 64, 4096, PageOwners::Parity, 0, 1024, OpenPageRows::NoBmsPages, false),
-        ("lfm3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
+        ("lfm3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("lfm3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
         ("ling3", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
-        ("ling33", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
+        ("ling33", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("ling33", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
         ("mimo_v2", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
         ("minimax_m3", 64, 0, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
         ("minimax_m3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, false),
@@ -213,7 +221,9 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("nemochonk", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
         ("nemochonk", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("qwen3_5", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
-        ("qwen4", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
+        ("qwen4", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("qwen4", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
+        ("qwen4", 256, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("step5", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
     ];
 

@@ -15,7 +15,7 @@ pub mod host_copy;
 pub mod remote_copy;
 pub use copy_stream::{PrefixCopies, Reader};
 pub use cuda_copy::CudaCopyEngine;
-pub use host_copy::{HostCopyEngine, HostTier, SparkKvAttachOutcome, SparkKvTierSpec};
+pub use host_copy::{HostCopyEngine, HostTier, SparkKvAttachOutcome, SparkKvTierSlot, SparkKvTierSpec};
 
 /// The prefix cache's knobs.
 #[derive(Debug, Clone, clap::Args)]
@@ -151,6 +151,16 @@ impl FamilyPrefixCapabilities {
         supports_kv_tier_serving: true,
         supports_kv_tier_spark: true,
         requires_host_mark_budget: false,
+    };
+
+    /// Mark-bearing family wiring `#1521` exclusive KV tiering over Host DDR5 only
+    /// (`KV_TIER=host-ddr5`/`ddr5`, no Spark peers) with vaulted positional marks bounded strictly
+    /// within `HOST_CACHE_BYTES`.
+    pub const KV_TIER_HOST_DDR5_WITH_MARKS: Self = Self {
+        supports_spark_kv_vault: false,
+        supports_kv_tier_serving: true,
+        supports_kv_tier_spark: false,
+        requires_host_mark_budget: true,
     };
 
     /// Mark-bearing family wiring `#1521` exclusive KV tiering over Spark `#1519` vaults and
@@ -317,6 +327,10 @@ impl PrefixArgs {
 
     /// The device mark arena's knobs for `lanes` decoding sequences with an explicit host-tier flag.
     pub fn mark_rule_with_host(&self, lanes: usize, host: bool) -> MarkRule {
+        // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks
+        // until KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead
+        // of shrinking to 2 HostStore staging slots.
+        let host_stages_marks = host && !self.kv_tier.into_mode().is_enabled();
         MarkRule {
             lanes,
             entries: if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES {
@@ -325,7 +339,7 @@ impl PrefixArgs {
                 self.prefix_cache_entries
             },
             budget_bytes: (self.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
-            host,
+            host: host_stages_marks,
         }
     }
 
@@ -1172,7 +1186,7 @@ mod tests {
                 "{spark_fam} must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
             );
         }
-        for marks_fam in ["glm54", "nemochonk"] {
+        for marks_fam in ["glm54", "hy4_flash", "ling33", "nemochonk", "qwen4", "qwen4_moe"] {
             assert_eq!(
                 FamilyPrefixCapabilities::for_family(marks_fam),
                 FamilyPrefixCapabilities::KV_TIER_SPARK_WITH_MARKS,
@@ -1183,7 +1197,16 @@ mod tests {
                 "{marks_fam} must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
             );
         }
-        for local_fam in ["glm5", "glm5_flash", "ling33", "qwen4", "unknown"] {
+        assert_eq!(
+            FamilyPrefixCapabilities::for_family("lfm3"),
+            FamilyPrefixCapabilities::KV_TIER_HOST_DDR5_WITH_MARKS,
+            "lfm3 must declare Host DDR5 mark-bearing KV tiering without Spark vaults"
+        );
+        assert!(
+            !FamilyPrefixCapabilities::for_family("lfm3").supports_spark_kv_vault,
+            "lfm3 must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
+        );
+        for local_fam in ["glm5", "glm5_flash", "ling3", "step5", "unknown"] {
             let caps = FamilyPrefixCapabilities::for_family(local_fam);
             assert!(
                 !caps.supports_spark_kv_vault

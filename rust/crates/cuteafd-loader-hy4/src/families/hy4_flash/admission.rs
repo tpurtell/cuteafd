@@ -104,6 +104,8 @@ pub struct FactsRequest<'a> {
     pub vision: cuteafd_loader_plan::plan::MediaMode,
     pub vision_replicas: usize,
     pub media_cache_bytes: Option<u64>,
+    /// Exclusive whole-page KV tiering mode (`--kv-tier`, default `Off`; `#1521`).
+    pub kv_tier: cuteafd_core::prefix::KvTierPlanMode,
 }
 
 /// Shared installed RTX onboarding owners from the real expert catalog and
@@ -338,6 +340,24 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Provide one Spark memory cap per configured rank.",
         ));
     }
+    if request.kv_tier.is_enabled() && request.prefix_entries == 0 {
+        return Err(refused(
+            format!(
+                "Hy4-flash KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+                request.kv_tier.label()
+            ),
+            "Set PREFIX_CACHE_ENTRIES > 0 (or auto), or set KV_TIER=off.",
+        ));
+    }
+    if request.kv_tier.uses_spark() && ranks == 0 {
+        return Err(refused(
+            format!(
+                "Hy4-flash KV_TIER={} requires at least one Spark peer rank (got 0; #1521)",
+                request.kv_tier.label()
+            ),
+            "Supply Spark peers (--peers / SPARK_COUNT > 0), or use KV_TIER=host-ddr5 or KV_TIER=off.",
+        ));
+    }
 
     // Absorbed MLA keeps `kv_b_proj` unpacked as BF16 W_UK/W_UV in the target arena across all views;
     // validate every FP8-executed core linear projection.
@@ -495,6 +515,19 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             )
         })?
     };
+    if request.kv_tier.is_enabled() && host_quota == 0 {
+        return Err(refused(
+            format!(
+                "Hy4-flash KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
+                request.kv_tier.label()
+            ),
+            "Pass --host-cache-bytes auto|<size>, or set KV_TIER=off.",
+        ));
+    }
+    // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks until
+    // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
+    // to 2 HostStore staging slots.
+    let host_stages_marks = host_quota > 0 && !request.kv_tier.is_enabled();
     let prefix_mark_slots = request.prefix_slots.unwrap_or_else(|| {
         if request.prefix_entries == 0 {
             0
@@ -504,10 +537,19 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                 request.prefix_entries,
                 cache0.mark_bytes_per_slot as u64,
                 request.prefix_mark_budget,
-                host_quota > 0,
+                host_stages_marks,
             )
         }
     }) as usize;
+    if request.kv_tier.is_enabled() && prefix_mark_slots == 0 {
+        return Err(refused(
+            format!(
+                "Hy4-flash KV_TIER={} requires at least 1 device mark slot (got 0; #1521)",
+                request.kv_tier.label()
+            ),
+            "Set PREFIX_CACHE_ENTRIES > 0 and PREFIX_SLOTS > 0 (or auto), or set KV_TIER=off.",
+        ));
+    }
     let host_prefix = cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
         quota_bytes: host_quota,
         chunk_bytes: host_chunk_bytes.min(host_quota.max(1)),
@@ -815,6 +857,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         engram_staging_bytes,
         resident_weight_limit: request.resident_weight_limit,
         partial_expert_cache: None,
+        dmabuf_kv: request.kv_tier.uses_spark(),
     })
 }
 

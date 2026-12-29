@@ -952,6 +952,7 @@ pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
         state_slots: Some(args.slots.max(1) as u64),
         decode_graphs: args.decode_graphs,
         qwen_kv: args.kv_format,
+        kv_tier: args.kv_tier_mode().into_plan_mode(),
         draft_kv_cache: args.draft_kv_cache,
         qwen4_moe_drafter_snapshot: args.draft.clone(),
         prefix_draft: if args.mark_ring_bytes > 0 { cuteafd_core::prefix::PrefixDraft::On } else { cuteafd_core::prefix::PrefixDraft::Off },

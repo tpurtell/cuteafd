@@ -350,6 +350,35 @@ pub struct SparkKvTierSpec {
     pub timeout: Duration,
 }
 
+/// One-shot serving mount holder for an admitted [`SparkKvTierSpec`].
+///
+/// Distinguishes a never-admitted Spark spec from a duplicate `prefix_cache()` mount so family
+/// backends fail closed with an exact diagnostic in both cases.
+#[derive(Default)]
+pub enum SparkKvTierSlot {
+    #[default]
+    Unadmitted,
+    Ready(SparkKvTierSpec),
+    Consumed,
+}
+
+impl SparkKvTierSlot {
+    pub fn take_for_prefix_cache(&mut self, family: &str) -> Result<SparkKvTierSpec> {
+        match std::mem::replace(self, Self::Consumed) {
+            Self::Ready(spec) => Ok(spec),
+            Self::Unadmitted => {
+                *self = Self::Unadmitted;
+                anyhow::bail!(
+                    "{family} KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers (never admitted)"
+                )
+            }
+            Self::Consumed => anyhow::bail!(
+                "{family} SparkKvTierSpec was already consumed by an earlier prefix_cache() call (one-shot serving mount)"
+            ),
+        }
+    }
+}
+
 /// Typed outcome of live Spark `remote-arena/kv` attachment inside [`HostTier`].
 ///
 /// Mirrors [`crate::shared::remote_arena_session::SparkEngramAttachOutcome`]:

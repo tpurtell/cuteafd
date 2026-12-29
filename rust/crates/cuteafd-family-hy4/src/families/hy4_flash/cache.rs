@@ -75,6 +75,38 @@ impl<'a> Hy4CacheRank<'a> {
         mark_slots: usize,
         decode_rows: usize,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(
+            readers,
+            cfg,
+            resident_layers,
+            formats,
+            pages,
+            sequences,
+            max_chunk_rows,
+            mark_slots,
+            decode_rows,
+            false,
+        )
+    }
+
+    /// Allocates per-rank DSA KV, compressed-indexer, SWA-512 rings, and prefix marks. When
+    /// `dmabuf` is `true` (strictly under `KV_TIER=spark|spark-ddr5`), allocates `dsa_kv` and
+    /// `dsa_index` with `Allocation::dmabuf_exportable_exact_raw` (`+ DMABUF_AFFINE_OVERALLOC_BYTES`)
+    /// so both pools are 4 KiB-aligned for GPUDirect RDMA while reconciling byte-for-byte with
+    /// `Hy4Inputs::dmabuf_kv == true` (`other_bytes == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dmabuf(
+        readers: Vec<Rc<Stream<'a>>>,
+        cfg: &Hy4FlashConfig,
+        resident_layers: &[usize],
+        formats: KvFormats,
+        pages: usize,
+        sequences: usize,
+        max_chunk_rows: usize,
+        mark_slots: usize,
+        decode_rows: usize,
+        dmabuf: bool,
+    ) -> Result<Self> {
         let first = readers.first().context("Hy4-flash cache requires at least one reader stream")?;
         let device = first.device;
         ensure!(
@@ -110,8 +142,34 @@ impl<'a> Hy4CacheRank<'a> {
         // plus `3` pending indexer token keys per DSA layer (~9.63 MiB FP8), matching `CacheLayout`.
         let mark_bytes_per_slot = layout.mark_bytes_per_slot;
 
-        let dsa_kv = Allocation::new(device, dsa_kv_bytes, Tag::kv("hy4_flash/dsa-kv"))?;
-        let dsa_index = Allocation::new(device, dsa_index_bytes, Tag::kv("hy4_flash/dsa-index"))?;
+        let (dsa_kv, dsa_index) = if dmabuf {
+            let pad = cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+            let kv_raw = dsa_kv_bytes
+                .checked_add(pad)
+                .context("Hy4-flash DSA KV dmabuf raw overflow")?;
+            let idx_raw = dsa_index_bytes
+                .checked_add(pad)
+                .context("Hy4-flash DSA index dmabuf raw overflow")?;
+            (
+                Allocation::dmabuf_exportable_exact_raw(
+                    device,
+                    dsa_kv_bytes,
+                    kv_raw,
+                    Tag::kv("hy4_flash/dsa-kv"),
+                )?,
+                Allocation::dmabuf_exportable_exact_raw(
+                    device,
+                    dsa_index_bytes,
+                    idx_raw,
+                    Tag::kv("hy4_flash/dsa-index"),
+                )?,
+            )
+        } else {
+            (
+                Allocation::new(device, dsa_kv_bytes, Tag::kv("hy4_flash/dsa-kv"))?,
+                Allocation::new(device, dsa_index_bytes, Tag::kv("hy4_flash/dsa-index"))?,
+            )
+        };
         let swa_rings = Allocation::new(device, swa_rings_bytes, Tag::kv("hy4_flash/swa-rings"))?;
         let pending_keys = Allocation::new(device, pending_bytes, Tag::kv("hy4_flash/dsa-pending-keys"))?;
         // BMS pages on the DSA layers only: the SWA-512 rings keep their own record.
@@ -552,6 +610,25 @@ impl SnapshotOwner for Hy4CacheRank<'_> {
     }
 }
 
+/// Exportable KV + compressed-indexer buffers only (exported via GPUDirect RDMA dma-buf under
+/// `KV_TIER=spark|spark-ddr5`, excluding the non-dmabuf positional mark arena).
+struct Hy4KvSnapshotOwner<'a>(Rc<Hy4CacheRank<'a>>);
+
+impl SnapshotOwner for Hy4KvSnapshotOwner<'_> {
+    fn snapshot_buffers(&self) -> Result<Vec<CuteafdDeviceBuffer>> {
+        Ok(vec![self.0.dsa_kv.buffer, self.0.dsa_index.buffer])
+    }
+}
+
+/// Positional mark arena buffer only (registered into `mark_host_ddr5` under `KV_TIER=spark`).
+struct Hy4MarkSnapshotOwner<'a>(Rc<Hy4CacheRank<'a>>);
+
+impl SnapshotOwner for Hy4MarkSnapshotOwner<'_> {
+    fn snapshot_buffers(&self) -> Result<Vec<CuteafdDeviceBuffer>> {
+        Ok(self.0.marks.as_ref().into_iter().map(|m| m.buffer).collect())
+    }
+}
+
 /// Logical COW pages, active slot, causal frontier and Engram rolling tail for one Hy4-flash sequence.
 #[derive(Clone, Debug)]
 pub struct Hy4Placement {
@@ -675,6 +752,27 @@ impl<'a> Hy4Prefix<'a> {
             .collect()
     }
 
+    /// Exportable DSA KV + index buffers only (passed to Spark `RemoteArenaCopyEngine`).
+    pub fn kv_snapshot_owners(&self) -> Vec<Rc<dyn SnapshotOwner + 'a>> {
+        self.ranks
+            .iter()
+            .map(|r| Rc::new(Hy4KvSnapshotOwner(r.clone())) as Rc<dyn SnapshotOwner>)
+            .collect()
+    }
+
+    /// Positional mark arena buffers only (registered into `mark_host_ddr5` under `KV_TIER=spark`).
+    pub fn mark_snapshot_owners(&self) -> Vec<Rc<dyn SnapshotOwner + 'a>> {
+        self.ranks
+            .iter()
+            .map(|r| Rc::new(Hy4MarkSnapshotOwner(r.clone())) as Rc<dyn SnapshotOwner>)
+            .collect()
+    }
+
+    /// DSA KV record format of this prefix cache.
+    pub fn kv_format(&self) -> cuteafd_core::MlaKvLayout {
+        self.ranks[0].formats.dsa
+    }
+
     fn validate(&self, placement: &Hy4Placement, len: usize) -> Result<()> {
         let r0 = &self.ranks[0];
         ensure!(
@@ -724,14 +822,34 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
 
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+        if layout.mark_bytes == 0 {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "hy4_flash",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                true,
+                false,
+                self.parity,
+                layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+                "Hy4-flash KV tiering requires positive positional mark storage (mark_bytes > 0) (#1521)",
+            );
+        }
+        if layout.draft_bytes > 0 || layout.draft_page_bytes > 0 {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "hy4_flash",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                true,
+                true,
+                self.parity,
+                true,
+                "Hy4-flash KV tiering does not support stateful draft rings/pages (#1521)",
+            );
+        }
+        cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
             "hy4_flash",
             cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-            true,
-            layout.mark_bytes > 0,
+            PAGE_ROWS as u16,
             self.parity,
-            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            cuteafd_engine::prefix::family_kv_tier_summary_reason("hy4_flash"),
+            false,
         )
     }
 
@@ -1464,6 +1582,411 @@ mod tests {
         rank0.drain()?;
         drop(rank0);
         assert!(gone.upgrade().is_none());
+        Ok(())
+    }
+
+    /// `#1521` PR 8: verifies `Hy4CacheRank::new_with_dmabuf`, `kv_tier_spec`, live
+    /// `PrefixFamilyPageMapper::from_family_with_devices` 1:1 parity with `Hy4Inputs::spark_kv_components`
+    /// across 1-GPU Uniform, 2-GPU Parity ContextSplit, 2-GPU Heads, and 2-GPU Layers (non-BMS & BMS),
+    /// plus real `KvTierRuntime` (`HostDdr5`) vaulted positional-mark round-trip & corruption fail-closed.
+    #[test]
+    fn hy4_flash_kv_tier_dmabuf_mapper_parity_and_vaulted_marks_round_trip() -> Result<()> {
+        use crate::shared::kv_paging::{
+            build_shared_kv_tier_runtime, BeginRestoreOutcome, EvictStepResult,
+            PrefixFamilyPageMapper, RestoreCompletion,
+        };
+        use crate::shared::prefix::{HostCopyEngine, KvTierModeArg, PrefixArgs};
+        use cuteafd_core::prefix::{KvTierEligibility, OpenPageRows};
+        use cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use cuteafd_engine::reserve::{KvReserve, ReserveConfig};
+        use cuteafd_engine::prefix::{
+            validate_family_kv_tier_spec, MarkSlot, RestoreCandidate, RestoreContext, RestorePlan,
+        };
+        use cuteafd_loader_hy4::families::hy4_flash::weight_layout::CoordinatorWeights;
+        use cuteafd_loader_hy4::placement::families::hy4_flash as hy4_place;
+        use cuteafd_loader_placement::placement::{AttentionPlacement, PoolFacts, PoolMemory};
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let mut cfg = test_cfg();
+        cfg.layers = 4;
+        cfg.sparse_layer = vec![true, false, true, false];
+        cfg.dense_layer = vec![true, false, false, false];
+
+        // 1. Live dmabuf allocation sizes, alignment, owner split, spec validation, and 1:1 mapper parity.
+        let layout_cases = [
+            (1usize, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (1, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
+            (2, AttentionPlacement::Context, true, KvFormats { dsa: MlaKvLayout::I4mRopeI8, swa: MlaKvLayout::I8RopeI8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (2, AttentionPlacement::Layers, false, KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 }),
+        ];
+        for (gpus, attention, parity, formats) in layout_cases {
+            let modes = hy4_place::layer_modes(&cfg, gpus, attention);
+            let mut ranks = Vec::new();
+            let mut targets = Vec::new();
+            let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
+            let pages = 8usize;
+            for gpu in 0..gpus {
+                let layers: Vec<usize> = if attention == AttentionPlacement::Layers {
+                    if gpu == 0 { vec![0, 1] } else { vec![2, 3] }
+                } else {
+                    (0..cfg.layers).collect()
+                };
+                let dev = Device { library: &library, id: gpu as i32 };
+                let stream = Rc::new(Stream::new(dev)?);
+                let rank = Rc::new(Hy4CacheRank::new_with_dmabuf(
+                    vec![stream],
+                    &cfg,
+                    &layers,
+                    formats,
+                    pages,
+                    2,
+                    64,
+                    3,
+                    64,
+                    true,
+                )?);
+                let kv_logical = rank.dsa_layers * pages * rank.layout.dsa_kv_page_bytes;
+                let idx_logical = rank.dsa_layers * pages * rank.layout.dsa_index_page_bytes;
+                assert_eq!(rank.dsa_kv.raw_buffer().bytes, kv_logical + DMABUF_AFFINE_OVERALLOC_BYTES);
+                assert_eq!(rank.dsa_index.raw_buffer().bytes, idx_logical + DMABUF_AFFINE_OVERALLOC_BYTES);
+                assert_eq!(rank.dsa_kv.buffer.ptr as usize % 4096, 0);
+                assert_eq!(rank.dsa_index.buffer.ptr as usize % 4096, 0);
+                gpu_ranges.push((gpu as i32, rank.dsa_kv.buffer.ptr as u64, rank.dsa_kv.buffer.bytes as u64));
+                gpu_ranges.push((gpu as i32, rank.dsa_index.buffer.ptr as u64, rank.dsa_index.buffer.bytes as u64));
+                targets.push(CoordinatorWeights {
+                    rank: gpu,
+                    layers,
+                    arena: WeightArenaLayout::new(format!("hy4_flash/target/gpu{gpu}"), vec![("w".into(), 4096)])?,
+                    core: BTreeMap::new(),
+                    fp8: BTreeMap::new(),
+                });
+                ranks.push(rank);
+            }
+            let prefix = Hy4Prefix::new(ranks.clone(), cfg.engram_pad_id, parity)?;
+            let spec = prefix.kv_tier_spec();
+            let fam_layout = prefix.layout();
+            validate_family_kv_tier_spec(&spec, fam_layout).map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert!(matches!(spec.eligibility, KvTierEligibility::Supported { .. }));
+            assert!(spec.has_positional_marks);
+            assert_eq!(spec.parity_pool, parity);
+            assert_eq!(
+                fam_layout.open_page,
+                if formats.dsa.is_bms() { OpenPageRows::CarriedByMark } else { OpenPageRows::NoBmsPages }
+            );
+            // Owner split: kv_snapshot_owners has 2 buffers/rank (no marks), mark_snapshot_owners has 1/rank.
+            let kv_bufs: usize = prefix.kv_snapshot_owners().iter().map(|o| o.snapshot_buffers().unwrap().len()).sum();
+            let mark_bufs: usize = prefix.mark_snapshot_owners().iter().map(|o| o.snapshot_buffers().unwrap().len()).sum();
+            let all_bufs: usize = prefix.snapshot_owners().iter().map(|o| o.snapshot_buffers().unwrap().len()).sum();
+            assert_eq!((kv_bufs, mark_bufs, all_bufs), (2 * gpus, gpus, 3 * gpus));
+
+            // Mapper 1:1 parity with Hy4Inputs::spark_kv_components!
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(&prefix, |r| {
+                gpu_ranges
+                    .iter()
+                    .find(|&&(_, base, len)| r.addr >= base && r.addr + r.bytes as u64 <= base + len)
+                    .map(|&(dev, _, _)| dev)
+                    .ok_or_else(|| crate::shared::kv_paging::KvPagingError::Rejected("unmapped".into()))
+            })?;
+            let context = cuteafd_loader_placement::placement::planner::Context::resolve(4096, None);
+            let mut pfacts = PoolFacts::new(context, None, PAGE_ROWS as u64);
+            pfacts.memory = vec![PoolMemory { available_bytes: 96u64 << 30, bytes_per_unit: 64 * 1024 }; gpus];
+            let inputs = hy4_place::Hy4Inputs {
+                cfg: cfg.clone(),
+                kv_format: formats.dsa,
+                swa_format: formats.swa,
+                gpus,
+                spark_ranks: 1,
+                context,
+                pool: cuteafd_loader_placement::placement::prepare_pool(pfacts)?,
+                prefill: cuteafd_loader_placement::placement::planner::PrefillShape { rows: 64, waves: 1 },
+                decode_rows: 64,
+                sequences: 2,
+                prefix_mark_slots: 3,
+                targets,
+                fused_mul1_head: false,
+                target_prefill: None,
+                fitq2: None,
+                target_mount_load: Default::default(),
+                draft: None,
+                placement: attention,
+                modes,
+                routed: vec![1, 2, 3],
+                expert_usage: None,
+                local: hy4_place::LocalPackage::Missing("test".into()),
+                spark: vec![Vec::new(); 4],
+                links: Vec::new(),
+                budgets: Vec::new(),
+                code: vec![0; gpus],
+                graph_reserve: vec![0; gpus],
+                host_prefix: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
+                    quota_bytes: 0,
+                    chunk_bytes: 1,
+                },
+                engram_mapped: Default::default(),
+                engram_row_cache_bytes: 0,
+                engram_scratch_bytes: 0,
+                engram_staging_bytes: 0,
+                resident_weight_limit: None,
+                vision: None,
+                dmabuf_kv: true,
+            };
+            assert_eq!(
+                mapper.component_specs(),
+                inputs.spark_kv_components()?,
+                "gpus={gpus} attn={attention:?} formats={formats:?}: live mapper must match spark_kv_components 1:1"
+            );
+        }
+
+        // 2. Real `KvTierRuntime` (HostDdr5) vaulted positional-mark round-trip (BMS + non-BMS):
+        //    capture -> evict/vault -> poison GPU -> restore -> byte-exact match + [UNQUALIFIED_WORK] check.
+        for formats in [
+            KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 },
+            KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 },
+        ] {
+            let dev = Device { library: &library, id: 0 };
+            let stream = Rc::new(Stream::new(dev)?);
+            let rank = Rc::new(Hy4CacheRank::new(
+                vec![stream],
+                &cfg,
+                &(0..cfg.layers).collect::<Vec<_>>(),
+                formats,
+                8,
+                2,
+                64,
+                3,
+                64,
+            )?);
+            let family = Hy4Prefix::new(vec![rank.clone()], cfg.engram_pad_id, false)?;
+            let mut prefix_args = PrefixArgs::sidecar_device_only(1);
+            prefix_args.kv_tier = KvTierModeArg::HostDdr5;
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 512 << 20;
+            let host_engine = HostCopyEngine::registered_retained(&library, vec![], family.snapshot_owners())?;
+            let host = HostCopyEngine::prepare_for_kv_tier(prefix_args.kv_tier, Some((host_cfg, host_engine)))?;
+            let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+                family.layout(),
+                PrefixConfig { entries: 4, mark_slots: 3, keep_logits: true, min_tokens: 1 },
+                host,
+            )?;
+
+            // Off emits 0 [UNQUALIFIED_WORK] warnings; HostDdr5 emits exactly 1.
+            let mut off_args = PrefixArgs::sidecar_device_only(1);
+            off_args.kv_tier = KvTierModeArg::Off;
+            let off_events = Arc::new(Mutex::new(Vec::<String>::new()));
+            struct Capture(Arc<Mutex<Vec<String>>>);
+            impl tracing::Subscriber for Capture {
+                fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+                fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+                fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+                fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+                fn event(&self, event: &tracing::Event<'_>) {
+                    if event.metadata().target() == UNQUALIFIED_WORK_TARGET {
+                        self.0.lock().unwrap().push(format!("{event:?}"));
+                    }
+                }
+                fn enter(&self, _: &tracing::span::Id) {}
+                fn exit(&self, _: &tracing::span::Id) {}
+            }
+            let off_rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&off_events)), || {
+                build_shared_kv_tier_runtime(&off_args, &family, &mut cache)
+            })?;
+            assert!(off_rt.is_none());
+            assert!(off_events.lock().unwrap().is_empty());
+
+            let on_events = Arc::new(Mutex::new(Vec::<String>::new()));
+            let mut rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&on_events)), || {
+                build_shared_kv_tier_runtime(&prefix_args, &family, &mut cache)
+            })?
+            .expect("HostDdr5 KvTierRuntime");
+            assert_eq!(on_events.lock().unwrap().len(), 1);
+            assert!(on_events.lock().unwrap()[0].contains(UNQUALIFIED_WORK_MARKER));
+
+            // Fill 75 tokens (1 full page + 11 open-page rows + 3 pending indexer keys + SWA rings + BMS staging).
+            let len = PAGE_ROWS + 11;
+            let tokens: Vec<u32> = (100..100 + len as u32).collect();
+            let mut src = cache
+                .admit_cold(&family, tokens.len(), 256, |units| Hy4Placement::new(units, 0, cfg.engram_pad_id))?
+                .placement;
+            for d in 0..rank.dsa_layers {
+                for (j, &pg) in src.units.iter().enumerate() {
+                    let kv = rank.dsa_kv_page(d, pg as usize)?;
+                    library.copy_h2d(kv, &vec![0x21 + d as u8 + 7 * j as u8; kv.bytes])?;
+                    let idx = rank.dsa_index_page(d, pg as usize)?;
+                    library.copy_h2d(idx, &vec![0x51 + d as u8 + 5 * j as u8; idx.bytes])?;
+                }
+                let pend = rank.pending_key_slot(0, d)?;
+                library.copy_h2d(pend, &vec![0xA1u8 + d as u8; pend.bytes])?;
+            }
+            for s in 0..rank.swa_layers {
+                let swa = rank.swa_ring(0, s)?;
+                let data: Vec<u8> = (0..swa.bytes).map(|i| ((i + s * 17) % 251) as u8 + 1).collect();
+                library.copy_h2d(swa, &data)?;
+            }
+            let expected_bms_live = if let Some((staging, layout)) = &rank.bms_staging {
+                let slot_bytes = layout.slot_bytes()?;
+                let data: Vec<u8> = (0..slot_bytes).map(|i| ((i * 7 + 3) % 251) as u8 + 1).collect();
+                library.copy_h2d(slice_buf(staging.buffer, 0, slot_bytes)?, &data)?;
+                Some(data)
+            } else {
+                None
+            };
+            rank.pending_counts.borrow_mut()[0].fill(len % 4);
+            src.len = len;
+            src.state_len = len;
+            src.set_engram_tail_from_prefix(&tokens, cfg.engram_pad_id);
+            let snap_before = rank.dump_state(&src, None)?;
+            assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+            cache.release(&family, &src.units)?;
+
+            // Force eviction of ALL 8 GPU pages -> snapshot + positional mark vaulted to Host DDR5!
+            assert_eq!(rt.ensure_free_pages(&mut cache, &family, 8, None)?, EvictStepResult::Sufficient);
+            assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
+            assert_eq!(cache.stats().entries_prompt + cache.stats().entries_turn, 0);
+
+            // Poison ALL GPU buffers (KV, index, SWA rings, pending keys, BMS staging, and mark arena).
+            rank.zero_all()?;
+            if let Some(marks) = &rank.marks {
+                library.copy_h2d(marks.buffer, &vec![0xEEu8; marks.buffer.bytes])?;
+            }
+
+            // Restore from Host DDR5 vault -> verify bit-identical causal state + BMS open page!
+            let mut query = tokens.clone();
+            query.push(999);
+            let hit = rt
+                .match_vaulted_prefix(&query, &[], true, &family.record_format(), None)
+                .expect("vaulted snapshot match");
+            let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), PAGE_ROWS);
+            let lease = reserve.lease(query.len(), 16, 1, 256).unwrap();
+            let BeginRestoreOutcome::Admitted {
+                conversation_id,
+                mut placement,
+                ..
+            } = rt.begin_vaulted_restore(
+                &mut cache,
+                &family,
+                &mut reserve,
+                &[],
+                &lease,
+                None,
+                false,
+                hit.snapshot_id,
+                |units| Hy4Placement::new(units, 1, cfg.engram_pad_id),
+            )?
+            else {
+                anyhow::bail!("expected Admitted restore");
+            };
+            let mut ready = None;
+            for _ in 0..8 {
+                let rep = rt.poll_and_step(&mut cache, &family)?;
+                if let Some(c) = rep.completions.into_iter().next() {
+                    ready = Some(c);
+                    break;
+                }
+            }
+            let Some(RestoreCompletion::Ready { conversation_id: done_id, resume, meta, .. }) = ready
+            else {
+                anyhow::bail!("expected Ready completion");
+            };
+            assert_eq!((done_id, resume), (conversation_id, len));
+            let plan = RestorePlan::under(
+                cache.layout().reuse(),
+                RestoreCandidate {
+                    common: resume,
+                    snapshot_end: resume,
+                    target_end: query.len(),
+                    resume,
+                    media: &[],
+                    saved_media: &[],
+                },
+            );
+            let ctx = RestoreContext {
+                native_tokens: &query,
+                media: &[],
+                approximate_from: None,
+            };
+            rt.apply_ready_restore(
+                conversation_id,
+                &mut cache,
+                &family,
+                &mut placement,
+                meta.as_ref(),
+                &plan,
+                &ctx,
+            )?;
+            let mut dst = placement;
+            dst.set_engram_tail_from_prefix(&tokens, cfg.engram_pad_id);
+            let snap_after = rank.dump_state(&dst, None)?;
+            assert!(
+                snap_before.diff(&snap_after).is_empty(),
+                "formats={formats:?} vaulted restore diffs: {:?}",
+                snap_before.diff(&snap_after)
+            );
+            if let (Some((staging, layout)), Some(expected)) = (&rank.bms_staging, expected_bms_live) {
+                let slot_bytes = layout.slot_bytes()?;
+                let mut restored_bms = vec![0u8; slot_bytes];
+                library.copy_d2h_quiescent(&mut restored_bms, slice_buf(staging.buffer, slot_bytes, slot_bytes)?)?;
+                let seg = layout.mark_segment();
+                let live_rows = len % PAGE_ROWS;
+                let row_bytes = seg.channels * 2;
+                let live_bytes = live_rows * row_bytes;
+                let layer_stride = PAGE_ROWS * row_bytes;
+                for layer in 0..seg.layers {
+                    let base = layer * layer_stride;
+                    assert_eq!(&restored_bms[base..base + live_bytes], &expected[base..base + live_bytes]);
+                    assert!(restored_bms[base + live_bytes..base + layer_stride].iter().all(|&b| b == 0));
+                }
+            }
+            cache.release(&family, &dst.units)?;
+
+            // 3. Corruption / truncation / length-mismatch / non-quiescent fault fail-closed checks.
+            let segs = family.mark_segments(MarkSlot(0));
+            let mark_bytes = family.layout().mark_bytes;
+            let mut vault = crate::shared::kv_paging::InMemoryMarkSideVault::new(
+                mark_bytes,
+                (mark_bytes * 2) as u64,
+                |r| Ok(vec![0x7Au8; r.bytes]),
+                |_, _| Ok(()),
+            )?;
+            use crate::shared::kv_paging::{KvPagingError, MarkSideVault, MarkVaultFault, TierHealth};
+            let handle = vault.capture_mark(&mut cache, &segs)?;
+            assert!(matches!(vault.capture_mark(&mut cache, &[]), Err(KvPagingError::Rejected(_))));
+            let mut trunc = segs.clone();
+            trunc[0].bytes -= 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &trunc), Err(KvPagingError::Rejected(_))));
+            let mut over = segs.clone();
+            over[0].bytes += 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &over), Err(KvPagingError::Rejected(_))));
+            let mut bad_len = handle;
+            bad_len.bytes -= 1;
+            assert!(matches!(vault.restore_mark(&mut cache, bad_len, &segs), Err(KvPagingError::Rejected(_))));
+            let mut stale = handle;
+            stale.generation = stale.generation.wrapping_add(1);
+            assert!(matches!(vault.restore_mark(&mut cache, stale, &segs), Err(KvPagingError::Rejected(_))));
+            assert!(matches!(vault.restore_mark(&mut cache, handle, &trunc), Err(KvPagingError::Rejected(_))));
+            *vault.fault_handle().lock().unwrap() = Some(MarkVaultFault::FailNextRestore {
+                quiescent: false,
+                reason: "injected Hy4-flash mark DMA fault".into(),
+            });
+            assert!(matches!(
+                vault.restore_mark(&mut cache, handle, &segs),
+                Err(KvPagingError::Transport { quiescent: false, .. })
+            ));
+            assert!(matches!(
+                <crate::shared::kv_paging::InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::health(&vault),
+                TierHealth::Down { quiescent: false, .. }
+            ));
+            assert_eq!(
+                <crate::shared::kv_paging::InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::stats(&vault).quarantined_slots,
+                1
+            );
+        }
         Ok(())
     }
 }

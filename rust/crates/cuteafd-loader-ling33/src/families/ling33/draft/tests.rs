@@ -91,7 +91,8 @@ impl Case {
             vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: marks,
             prefix_mark_budget: 0, prefix_slots: (marks > 0).then_some(marks), replies: Default::default(), decode_graphs: true,
             expert_usage: false, resident_weight_limit: None,
-            draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms, programs: &self.programs }) })?;
+            draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms, programs: &self.programs }),
+            kv_tier: Default::default() })?;
         Ok((launch, inputs))
     }
 

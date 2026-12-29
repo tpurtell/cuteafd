@@ -1755,6 +1755,12 @@ pub struct Qwen4Engine<'a> {
     pub slots: usize,
     /// Option (a) BMS open-page staging, launch rows, split sealer and staging slots when BMS is active.
     bms: Option<super::bms::Qwen4Bms<'a>>,
+    /// Root full-attention KV arenas backing `kv` + `index` views (4 KiB dma-buf exportable when `KV_TIER=spark|spark-ddr5`).
+    kv_arenas: Vec<Dev<'a>>,
+    /// Admitted `#1519` Spark KV-tiering spec consumed once by `serve::prefix_cache`.
+    pub(super) spark_kv_tier: RefCell<crate::shared::prefix::SparkKvTierSlot>,
+    /// Human-readable topology tag for Spark KV-tier runtime diagnostics (`NxRTX+MxSpark`).
+    pub(super) spark_kv_topology: RefCell<String>,
     /// Per full layer: the K/V record pool ([`Self::cache`]).
     kv: Vec<Option<Dev<'a>>>,
     /// One global layer map; recurrent pools are compact only within an owner.
@@ -2041,10 +2047,19 @@ impl<'a> Qwen4Engine<'a> {
         prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
         elastic: Option<super::elastic::Qwen4ElasticSetup>) -> Result<Self> {
+        Self::new_with_decode_rows_dmabuf(library, programs, cfg, weights, ple, stream, max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding, elastic, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_decode_rows_dmabuf(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+        ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
+        prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
+        elastic: Option<super::elastic::Qwen4ElasticSetup>, dmabuf_kv: bool) -> Result<Self> {
         let device = Device { library, id: library.cuda_get_device()? };
         let owners = vec![0; weights.layers.len()];
-        Self::new_placed_with_decode_rows_elastic(library, cfg, weights, ple, &owners, &[(device, programs, stream)],
-            max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding, elastic)
+        Self::new_placed_with_decode_rows_dmabuf(library, cfg, weights, ple, &owners, &[(device, programs, stream)],
+            max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding, elastic, dmabuf_kv)
     }
 
     /// Whole-width attention owners; head, embedding and MTP remain on rank zero.
@@ -2080,13 +2095,27 @@ impl<'a> Qwen4Engine<'a> {
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
         elastic: Option<super::elastic::Qwen4ElasticSetup>) -> Result<Self> {
+        Self::new_placed_with_decode_rows_dmabuf(
+            library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
+            pages, slots, decode_rows, kv_format, embedding, elastic, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_placed_with_decode_rows_dmabuf(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+        ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
+        ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize,
+        kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
+        elastic: Option<super::elastic::Qwen4ElasticSetup>, dmabuf_kv: bool) -> Result<Self> {
         let allow_rotated_i4mr = cfg.architecture == Qwen4Architecture::Moe
             && cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                 ranks.len(), 0, kv_format,
             );
         Self::new_placed_with_decode_rows_inner(
             library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
-            pages, slots, decode_rows, kv_format, embedding, allow_rotated_i4mr, elastic,
+            pages, slots, decode_rows, kv_format, embedding, allow_rotated_i4mr, elastic, dmabuf_kv,
         )
     }
 
@@ -2104,7 +2133,7 @@ impl<'a> Qwen4Engine<'a> {
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         Self::new_placed_with_decode_rows_inner(
             library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
-            pages, slots, decode_rows, kv_format, embedding, true, None,
+            pages, slots, decode_rows, kv_format, embedding, true, None, false,
         )
     }
 
@@ -2115,7 +2144,11 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
-        allow_rotated_i4mr: bool, elastic: Option<super::elastic::Qwen4ElasticSetup>) -> Result<Self> {
+        allow_rotated_i4mr: bool, elastic: Option<super::elastic::Qwen4ElasticSetup>, dmabuf_kv: bool) -> Result<Self> {
+        ensure!(
+            !(dmabuf_kv && elastic.as_ref().is_some_and(|s| s.config.enabled)),
+            "Qwen4 KV_TIER=spark|spark-ddr5 cannot combine dma-buf KV arenas with ELASTIC_VMM=on (#1521)"
+        );
         let rotated_i4mr = allow_rotated_i4mr && kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
         if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
             cuteafd_core::require_p3d_row_serving(cfg.family_id(), kv_format, None)?;
@@ -2349,7 +2382,7 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
 
-        let (mut kv, mut index) = (Vec::new(), Vec::new());
+        let (mut kv, mut index, mut kv_arenas) = (Vec::new(), Vec::new(), Vec::new());
         let mut full_layers = vec![0usize; ranks.len()];
         for (global, owner, layer) in weights.layers.iter().enumerate().map(|(global, layer)| (global, owners[global], layer))
             .chain(weights.peer_layers.iter().enumerate().map(|(global, layer)| (global, 1, layer))) {
@@ -2383,8 +2416,27 @@ impl<'a> Qwen4Engine<'a> {
                         let pooled_alloc = zeroed(pooled, Tag::kv("qwen4/kv-pooled-keys"))?;
                         index.push(Some((pooled_alloc, full_layers[owner])));
                     } else {
-                        // ELASTIC_VMM=off (default): zero change!
-                        let arena = zeroed(records + pooled, Tag::kv("qwen4/kv-arena"))?;
+                        // ELASTIC_VMM=off: default single arena, upgraded to 4 KiB dma-buf
+                        // exportable root arena under `KV_TIER=spark|spark-ddr5` (`#1521`).
+                        let logical_bytes = records
+                            .checked_add(pooled)
+                            .context("Qwen4 KV arena byte overflow")?;
+                        let arena = if dmabuf_kv {
+                            let raw_bytes = logical_bytes
+                                .checked_add(cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES)
+                                .context("Qwen4 dma-buf KV arena byte overflow")?;
+                            let alloc = Rc::new(Allocation::dmabuf_exportable_exact_raw(
+                                device,
+                                logical_bytes,
+                                raw_bytes,
+                                Tag::kv("qwen4/kv-arena"),
+                            )?);
+                            library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+                            alloc
+                        } else {
+                            zeroed(logical_bytes, Tag::kv("qwen4/kv-arena"))?
+                        };
+                        kv_arenas.push(Rc::clone(&arena));
                         kv.push(Some(Rc::new(Allocation::view(&arena, 0, records)?)));
                         index.push(Some((Rc::new(Allocation::view(&arena, records, pooled)?), full_layers[owner])));
                     }
@@ -2458,7 +2510,7 @@ impl<'a> Qwen4Engine<'a> {
             None
         };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
-        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, half, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, mark_ring_bytes: 0, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_width, mtp_kv_width, bms, kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
+        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, half, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, mark_ring_bytes: 0, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_width, mtp_kv_width, bms, kv_arenas, spark_kv_tier: RefCell::new(crate::shared::prefix::SparkKvTierSlot::Unadmitted), spark_kv_topology: RefCell::new(String::new()), kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
             mtp_kv, mtp_chained: Cell::new(false), mtp_pending,
             last_streams: std::cell::Cell::new((false, 0)), last_stream_offset: Cell::new(0), mtp_streams: std::cell::Cell::new((false, 0)),
             pool_pages, workspace: RefCell::new(None), mtp_prefill_workspace: RefCell::new(None),
@@ -2950,6 +3002,13 @@ impl<'a> Qwen4Engine<'a> {
                 }
             }
         }
+        if args.kv_tier_mode().is_enabled() {
+            ensure!(
+                config.as_ref().map_or(0, |c| c.bytes) > 0,
+                "Qwen4 KV_TIER={} requires positive admitted HOST_CACHE_BYTES for vaulted positional marks (#1521)",
+                args.kv_tier_mode().label()
+            );
+        }
         self.host_prefix_config = config;
         self.host_memory_admitted = true;
         Ok(())
@@ -3259,6 +3318,17 @@ impl<'a> Qwen4Engine<'a> {
             out.push(PagedCache { width: self.mtp_kv_width, planes: [kv.buffer, pools.buffer] });
         }
         out
+    }
+
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.kv_arenas.clone()
+    }
+
+    /// Attaches the admitted `#1519` Spark KV-tiering spec and topology tag consumed once by
+    /// `serve::prefix_cache`.
+    pub fn set_spark_kv_tier(&self, spec: crate::shared::prefix::SparkKvTierSpec, topology: String) {
+        *self.spark_kv_tier.borrow_mut() = crate::shared::prefix::SparkKvTierSlot::Ready(spec);
+        *self.spark_kv_topology.borrow_mut() = topology;
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
@@ -8465,7 +8535,7 @@ mod owner_state_tests {
         }
         let normal = &moe_start[admit..];
         assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")
-            < normal.find("new_placed_with_decode_rows(").expect("normal engine follows the shared loader"));
+            < normal.find("new_placed_with_decode_rows_dmabuf(").expect("normal engine follows the shared loader"));
     }
 
     #[test]

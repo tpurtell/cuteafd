@@ -182,9 +182,20 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanI
         && onboard_setting == Some(cuteafd_loader_placement::placement::Onboard::Layers(cfg.layers));
     let auto_onboard = matches!(onboard_setting, None | Some(cuteafd_loader_placement::placement::Onboard::Auto));
     let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+    if opts.kv_tier.uses_spark() && remote_world == 0 {
+        return refused(
+            report,
+            format!(
+                "Qwen4 MoE KV_TIER={} requires at least one Spark rank (got 0{}; #1521)",
+                opts.kv_tier.label(),
+                if all_onboarded { "; RTX_EXPERT_LAYERS=all disables Spark peers" } else { "" }
+            ),
+            "Supply Spark ranks (SPARK_COUNT > 0 with RTX_EXPERT_LAYERS=auto), or use KV_TIER=host-ddr5 or KV_TIER=off.",
+        );
+    }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
 
-    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) || opts.kv_tier.uses_spark() {
         return layout_for_experts(cfg, input, report, opts, remote_world, all_onboarded, available_spark_ranks);
     }
 
@@ -352,8 +363,38 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let entries = opts.prefix_entries(cfg.family_id());
         let host_active = entries > 0
             && host_geom.host_tier_active(opts.host_cache_bytes, total, host_geom.chunk_bytes());
+        if opts.kv_tier.is_enabled() {
+            anyhow::ensure!(
+                !shape.mtp,
+                "Qwen4 MoE KV_TIER={} does not support native MTP (--native-mtp-layers > 0; MTP drafter KV arena & lagging frontier are not yet vaulted; set SPECULATOR=dflash2 or off; #1521)",
+                opts.kv_tier.label()
+            );
+            anyhow::ensure!(
+                shape.mark_ring_bytes == 0,
+                "Qwen4 MoE KV_TIER={} does not support warm DFlash2 prefix rings (--qwen4-moe-prefix-draft; use cold DFlash2 or KV_TIER=off; #1521)",
+                opts.kv_tier.label()
+            );
+            anyhow::ensure!(
+                entries > 0,
+                "Qwen4 MoE KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+                opts.kv_tier.label()
+            );
+            anyhow::ensure!(
+                host_active,
+                "Qwen4 MoE KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
+                opts.kv_tier.label()
+            );
+        }
+        let host_stages_marks = host_active && !opts.kv_tier.is_enabled();
         let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes, host_active));
+            opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes, host_stages_marks));
+        if opts.kv_tier.is_enabled() {
+            anyhow::ensure!(
+                marks > 0,
+                "Qwen4 MoE KV_TIER={} requires at least 1 device mark slot (got 0; check --prefix-entries / --prefix-slots; #1521)",
+                opts.kv_tier.label()
+            );
+        }
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
         let table = model.mapped_placement();
@@ -399,7 +440,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         };
         let recipe = QwenMoe::new(&model, &shape, budgets.clone(), &expert, &core, code.clone(), blas_head)?
             .with_encoders(encoders.clone())
-            .with_spark_engram(spark_engram);
+            .with_spark_engram(spark_engram)
+            .with_dmabuf_kv(opts.kv_tier.uses_spark());
         // MC quants: the routed experts are the shared EXL3 executor's owners from the
         // exl3-qwen4moe package installed beside the selected PROGRAMS.json (#610).
         let recipe = match model.publication() {
@@ -484,9 +526,55 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
             "Supply complete Qwen4 MoE owner facts."),
     };
+    // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV-tier vaults
+    // before evaluating Spark Remote Engram so both never double-allocate Spark leftovers.
+    let mut spark_kv_plan = if opts.kv_tier.uses_spark() {
+        let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
+            cfg,
+            &exec.owners,
+            false,
+            opts.qwen_kv,
+        ) {
+            Ok(components) => components,
+            Err(error) => {
+                return refused(
+                    report,
+                    format!("Qwen4 MoE Spark KV-tier component layout refused: {error:#}"),
+                    "Use a supported Qwen4 MoE KV format/layout or set KV_TIER=off.",
+                );
+            }
+        };
+        match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &known,
+            ranks,
+            crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+            &components,
+            opts.target_pool_tokens,
+        ) {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                return refused(
+                    report,
+                    format!("Qwen4 MoE KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
+                    "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let engram_ranks = if ranks > 0 { ranks } else { available_spark_ranks };
     let expert_ranks_active = ranks > 0 && exec.onboard_layers.len() < cfg.layers;
-    let spark_leftovers = crate::plan::layout::engram::qwen_spark_leftover_bytes(opts, &devices, engram_ranks);
+    let mut spark_leftovers = crate::plan::layout::engram::qwen_spark_leftover_bytes(opts, &devices, engram_ranks);
+    if let Some(kv_plan) = &spark_kv_plan {
+        let kv_deduct = kv_plan
+            .per_rank_arena_bytes
+            .saturating_add(kv_plan.per_rank_registration_bytes)
+            .saturating_add(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+        for leftover in &mut spark_leftovers {
+            *leftover = leftover.saturating_sub(kv_deduct);
+        }
+    }
     let mut engram_plan = match crate::plan::layout::engram::evaluate_qwen_engram_plan(
         "qwen4_moe",
         input.checkpoint(),
@@ -511,6 +599,39 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             Ok((known2, exec2)) => {
                 match build_devices(&known2) {
                     Ok(mut devices2) => {
+                        if opts.kv_tier.uses_spark() {
+                            let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
+                                cfg,
+                                &exec2.owners,
+                                false,
+                                opts.qwen_kv,
+                            ) {
+                                Ok(components) => components,
+                                Err(error) => {
+                                    return refused(
+                                        report,
+                                        format!("Qwen4 MoE Spark KV-tier component layout refused: {error:#}"),
+                                        "Use a supported Qwen4 MoE KV format/layout or set KV_TIER=off.",
+                                    );
+                                }
+                            };
+                            spark_kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                                &known2,
+                                ranks,
+                                crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+                                &components,
+                                opts.target_pool_tokens,
+                            ) {
+                                Ok(plan) => Some(plan),
+                                Err(error) => {
+                                    return refused(
+                                        report,
+                                        format!("Qwen4 MoE KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
+                                        "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                                    );
+                                }
+                            };
+                        }
                         crate::plan::layout::engram::attach_spark_engram_items(&mut devices2, opts, &engram_plan);
                         known = known2;
                         exec = exec2;
@@ -540,6 +661,19 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     report.onboard_layers = Some(onboarded);
     let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
         on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
+    if let Some(kv_plan) = &spark_kv_plan {
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, kv_plan);
+        notes.push(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            opts.kv_tier.label(),
+            kv_plan.per_rank_arena_bytes as f64 / (1u64 << 30) as f64,
+            kv_plan.cluster_arena_bytes as f64 / (1u64 << 30) as f64,
+            kv_plan.complete_vault_tokens,
+            kv_plan.complete_native_units,
+            kv_plan.per_rank_registration_bytes,
+            exec.host.prefix_quota as f64 / (1u64 << 30) as f64,
+        ));
+    }
     crate::plan::layout::engram::publish_qwen_engram_report(report, &mut notes, &engram_plan);
     if let Err(error) = qwen_layout::publish_host(report, opts, &exec.host, &known) {
         return refused(report, format!("Qwen4 MoE host ledger refused: {error:#}"),

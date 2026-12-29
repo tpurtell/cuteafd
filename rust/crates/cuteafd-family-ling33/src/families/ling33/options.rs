@@ -204,6 +204,19 @@ impl EngineArgs {
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
         // The plan and the cache count with the same number of snapshots.
         prefix::check_partial(&self.prefix)?;
+        self.prefix.check_kv_tier(
+            crate::shared::prefix::FamilyPrefixCapabilities::for_family("ling33"),
+            "ling33",
+            "Ling-3.3-flash",
+        )?;
+        let kv_tier = self.prefix.kv_tier.into_mode();
+        if kv_tier.uses_spark() {
+            ensure!(
+                !self.peers.is_empty(),
+                "Ling-3.3-flash KV_TIER={} requires at least one Spark peer (--peers) (#1521)",
+                kv_tier.label()
+            );
+        }
         self.prefix.resolve_entries(self.max_sequences);
         cache::check_record(self.mla_kv_cache, self.resolved_decode_rows()?)
     }

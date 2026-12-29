@@ -77,6 +77,26 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
             );
         }
     }
+    if canonical == "qwen4" {
+        if args.qwen4_moe_prefix_draft {
+            anyhow::bail!(
+                "KV_TIER={} on qwen4 does not support --qwen4-moe-prefix-draft \
+                 (warm DFlash2 prefix rings are not yet vaulted; use cold DFlash2 or SPECULATOR=off; #1521)",
+                mode.label()
+            );
+        }
+        let mtp_on = !args.no_speculator
+            && args.speculator != "off"
+            && args.speculator != "dflash2"
+            && args.native_mtp_layers > 0;
+        if mtp_on {
+            anyhow::bail!(
+                "KV_TIER={} on qwen4 requires --native-mtp-layers 0 / SPECULATOR=off|dflash2 \
+                 (native MTP drafter KV arena & lagging frontier are not yet vaulted; #1521)",
+                mode.label()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -90,7 +110,7 @@ fn plan_kv_tier_unqualified_warning(
         return None;
     }
     let desc = cuteafd_core::prefix::family_kv_tier_descriptor(family)?;
-    let parity = matches!(desc.family, "hy4" | "glm54")
+    let parity = matches!(desc.family, "hy4" | "hy4_flash" | "glm54")
         && args.rtx == 2
         && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     Some(cuteafd_core::prefix::kv_tier_unqualified_warning(
@@ -10844,10 +10864,141 @@ mod tests {
         ]);
         assert!(validate_plan_kv_tier(&nc_zero_sparks, "nemochonk").is_err());
 
+        // `hy4_flash` (Uniform and Parity ContextSplit, non-BMS & BMS CarriedByMark, with or
+        // without DFly2): succeeds across host-ddr5/ddr5/spark/spark-ddr5; fails closed on
+        // HOST_CACHE_BYTES=0 and 0 Sparks under spark/spark-ddr5.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let hy4f_ok = parse(&["--kv-tier", mode_flag, "--rtx", "2"]);
+            validate_plan_kv_tier(&hy4f_ok, "hy4_flash").unwrap();
+            let w_ctx = plan_kv_tier_unqualified_warning(&hy4f_ok, "hy4_flash", AttentionPlacement::Context)
+                .expect("unverified warning");
+            assert_eq!(w_ctx.family, "hy4_flash");
+            assert!(
+                w_ctx.cell.contains(&format!("tier={expected_label}"))
+                    && w_ctx.cell.contains("parity=true")
+                    && w_ctx.cell.contains("tracking=#1521"),
+                "{}",
+                w_ctx.cell
+            );
+            let mut hy4f_bms = parse(&["--kv-tier", mode_flag]);
+            hy4f_bms.kv.mla = cuteafd_core::MlaKvLayout::I4m;
+            validate_plan_kv_tier(&hy4f_bms, "hy4_flash").unwrap();
+            let hy4f_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(validate_plan_kv_tier(&hy4f_zero_host, "hy4_flash").is_err());
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let hy4f_zero_sparks = parse(&["--kv-tier", spark_mode, "--spark-ranks", "0"]);
+            assert!(validate_plan_kv_tier(&hy4f_zero_sparks, "hy4_flash").is_err());
+        }
+
+        // `ling33` (non-BMS & BMS CarriedByMark, with or without dSpark): succeeds across
+        // host-ddr5/ddr5/spark/spark-ddr5; fails closed on HOST_CACHE_BYTES=0 and 0 Sparks.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let ling_ok = parse(&["--kv-tier", mode_flag]);
+            validate_plan_kv_tier(&ling_ok, "ling33").unwrap();
+            let w = plan_kv_tier_unqualified_warning(&ling_ok, "ling33", AttentionPlacement::Layers)
+                .unwrap();
+            assert_eq!(w.family, "ling33");
+            assert!(
+                w.cell.contains(&format!("tier={expected_label}"))
+                    && w.cell.contains("parity=false")
+                    && w.cell.contains("tracking=#1521"),
+                "{}",
+                w.cell
+            );
+            let ling_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(validate_plan_kv_tier(&ling_zero_host, "ling33").is_err());
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let ling_zero_sparks = parse(&["--kv-tier", spark_mode, "--spark-ranks", "0"]);
+            assert!(validate_plan_kv_tier(&ling_zero_sparks, "ling33").is_err());
+        }
+
+        // `qwen4` / `qwen4_moe` (1x/2x RTX Layers/Heads, non-BMS & BMS CarriedByMark, cold
+        // DFlash2 or SPECULATOR=off): succeeds across host-ddr5/ddr5/spark/spark-ddr5; fails
+        // closed on native MTP, warm DFlash2 (`--qwen4-moe-prefix-draft`), HOST_CACHE_BYTES=0,
+        // and 0 Sparks under spark/spark-ddr5.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            for fam in ["qwen4", "qwen4_moe"] {
+                let qwen_ok = parse(&["--kv-tier", mode_flag, "--native-mtp-layers", "0"]);
+                validate_plan_kv_tier(&qwen_ok, fam).unwrap();
+                let w = plan_kv_tier_unqualified_warning(&qwen_ok, fam, AttentionPlacement::Layers)
+                    .unwrap();
+                assert_eq!(w.family, "qwen4");
+                assert!(
+                    w.cell.contains(&format!("tier={expected_label}"))
+                        && w.cell.contains("parity=false")
+                        && w.cell.contains("tracking=#1521"),
+                    "{}",
+                    w.cell
+                );
+                let mut qwen_dflash = parse(&["--kv-tier", mode_flag]);
+                qwen_dflash.speculator = "dflash2".into();
+                validate_plan_kv_tier(&qwen_dflash, fam).unwrap();
+
+                let qwen_mtp = parse(&["--kv-tier", mode_flag]); // default native_mtp_layers=3
+                assert!(validate_plan_kv_tier(&qwen_mtp, fam).is_err());
+
+                let mut qwen_warm = parse(&["--kv-tier", mode_flag, "--native-mtp-layers", "0"]);
+                qwen_warm.qwen4_moe_prefix_draft = true;
+                assert!(validate_plan_kv_tier(&qwen_warm, fam).is_err());
+
+                let qwen_zero_host = parse(&[
+                    "--kv-tier", mode_flag, "--native-mtp-layers", "0", "--host-cache-bytes", "0",
+                ]);
+                assert!(validate_plan_kv_tier(&qwen_zero_host, fam).is_err());
+            }
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let qwen_zero_sparks = parse(&[
+                "--kv-tier", spark_mode, "--native-mtp-layers", "0", "--spark-ranks", "0",
+            ]);
+            assert!(validate_plan_kv_tier(&qwen_zero_sparks, "qwen4").is_err());
+            assert!(validate_plan_kv_tier(&qwen_zero_sparks, "qwen4_moe").is_err());
+        }
+
+        // `lfm3` (RTX-only, 0 Sparks): succeeds on host-ddr5/ddr5 with positive HOST_CACHE_BYTES,
+        // fails closed on spark/spark-ddr5 and HOST_CACHE_BYTES=0.
+        for mode_flag in ["host-ddr5", "ddr5"] {
+            let lfm_ok = parse(&["--kv-tier", mode_flag]);
+            validate_plan_kv_tier(&lfm_ok, "lfm3").unwrap();
+            let w = plan_kv_tier_unqualified_warning(&lfm_ok, "lfm3", AttentionPlacement::Heads)
+                .unwrap();
+            assert_eq!(w.family, "lfm3");
+            assert!(
+                w.cell.contains("tier=host_ddr5")
+                    && w.cell.contains("parity=false")
+                    && w.cell.contains("tracking=#1521"),
+                "{}",
+                w.cell
+            );
+            let lfm_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(validate_plan_kv_tier(&lfm_zero_host, "lfm3").is_err());
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let lfm_spark = parse(&["--kv-tier", spark_mode]);
+            assert!(validate_plan_kv_tier(&lfm_spark, "lfm3").is_err());
+        }
+
         // Unsupported families fail closed for ALL enabled KV_TIER modes (including spark & spark-ddr5).
         for mode_flag in ["host-ddr5", "ddr5", "spark", "spark-ddr5"] {
             let arg = parse(&["--kv-tier", mode_flag]);
-            assert!(validate_plan_kv_tier(&arg, "ling33").is_err());
+            assert!(validate_plan_kv_tier(&arg, "deepseek_v4").is_err());
             assert!(validate_plan_kv_tier(&arg, "deepseek_v41").is_err());
         }
     }
