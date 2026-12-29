@@ -77,6 +77,20 @@ message that names it; `EXL3_PREFILL=exact` runs such a package.
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).
 
+## Images
+
+Every checkpoint brings its own image tower: 30 Pixtral layers of width 2048, patches of 14 pixels, one row per 2 x 2
+patches, images up to 1540 pixels a side. `VISION=auto` places it as described under [media](../options.md#media).
+
+The tower's settings come only from `vision_encoder` in `params.json`, also for FITQ 2.0 packages, whose `config.json`
+does not have them. A missing file or key stops the start with its name.
+
+The tower runs in BF16. A FITQ 2.0 package may store any of its 213 matrices as `fq6` (input rotation 128, no output
+rotation) and the others as BF16, in any mix. The packed ones are decoded to BF16 while loading, so the tower needs the
+same memory as the original: 3.16 GiB for Flash, plus the workspace. Norms and the patch convolution must be BF16. Any
+other code or rotation is refused with the tensor's name. The `[IMG_BREAK]` and `[IMG_END]` rows of an image come from
+the token embedding, stored as BF16 or as `int8row`.
+
 ## Shared gates
 
 Run [the gate recipes](../../scripts/bench/kits/gate/matrix-nemochonk.json)
