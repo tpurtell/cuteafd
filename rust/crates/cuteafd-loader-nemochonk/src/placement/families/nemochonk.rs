@@ -698,6 +698,7 @@ fn build_still_encoder(
             }],
             media_cache: media_cache_bytes,
             load_host: 0,
+            rtx_mount_decode: true,
         }));
     }
     Ok(Some(StillEncoder::new(
