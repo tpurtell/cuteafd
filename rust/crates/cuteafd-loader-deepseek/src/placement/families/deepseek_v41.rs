@@ -221,6 +221,11 @@ pub fn decode_expert_capacity(rows: u32, routed: fitq_decode::Policy) -> anyhow:
         .map(|c| c as u32).ok_or_else(|| anyhow::anyhow!("V4.1 local expert decode capacity exceeds 4096 ({rows})"))
 }
 
+pub fn mul1_decode_warning() -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new("routed_decode", "deepseek_v41", "mul1-int8",
+        "Opt-in MUL1 INT8 decode and verify await full-model GPU qualification (#1543)")
+}
+
 /// Only an explicit routed request selects native MUL1 slots. Decode lanes run one launch each.
 pub fn launch_decode(catalog: &cuteafd_loader_placement::OfficialV41Catalog, request: fitq_decode::Request,
     rows: u32, sparks: usize) -> anyhow::Result<Decode> {

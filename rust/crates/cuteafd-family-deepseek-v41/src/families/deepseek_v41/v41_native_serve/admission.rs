@@ -476,8 +476,7 @@ pub(super) fn prepare_preweight(
         Some(package)
     } else {
         if modes.int8() {
-            cuteafd_core::unqualified_work::warn_unqualified_work("routed_decode", "deepseek_v41", "mul1-int8",
-                "Opt-in MUL1 INT8 decode and verify await full-model GPU qualification (#1543)");
+            families::deepseek_v41::mul1_decode_warning().emit();
         }
         decode = owners::FitqDecode::routed_only(modes);
         None
