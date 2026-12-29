@@ -12,6 +12,11 @@ Third-Party Attributions and Notices for `exp/magi2/`
      * Verbatim Chinese `RULES` prompt format and `\n`/prompt BPE boundary preservation
    - Governed upstream by the SandAI MAGI Community License Agreement / upstream NOTICE.
 
+   - Companion VAE inference modules adapted under Apache-2.0 / MIT:
+     * `wan22_vae.py` (Wan2.2 48-channel causal 3D VAE, Alibaba Wan Team / SandAI, Apache-2.0)
+     * `turbo_vaed.py` (MAGI-2-TurboVAED distilled 3D video decoder, Turbo-VAED / diffusers / SandAI, Apache-2.0)
+     * `ear_vae.py` (44.1 kHz stereo εar-VAE audio autoencoder, Eps-Acoustic-Revolution-Lab / Stability AI / Descript / NVIDIA / SandAI, Apache-2.0 & MIT)
+
 2. DAGroup-PKU/RBA-MAGI-2-NVFP4 (`https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4`, rev `ddf6826bc5e078ad756cc45f6f259a1f2b8b8ed3`)
    - Governs the `rba_sm120_nvfp4_v1` 37-shard safetensors checkpoint schema, IEEE RNE `E2M1`
      low-nibble-first weight packing, `32x4x4` CuTe swizzled `float8_e4m3fn` block-16 scales,

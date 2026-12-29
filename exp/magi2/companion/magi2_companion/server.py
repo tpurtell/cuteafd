@@ -14,7 +14,11 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-from .prompt_builder import ReferenceMediaSlot, build_magi2_prompt
+from .prompt_builder import (
+    ReferenceMediaSlot,
+    build_magi2_prompt,
+    rebuild_input_ids_without_newline_merge,
+)
 from .protocol import (
     KIND_DECODE,
     KIND_ENCODE,
@@ -137,9 +141,34 @@ class CompanionWorker:
             }
             return (KIND_ENCODE | KIND_REPLY_FLAG, rep, txt_bytes, False)
 
-        raise RuntimeError(
-            "live GPU Qwen3.5+VAE encode requires loaded checkpoints (start without --mock-backend with model paths)"
+        if self.qwen is None:
+            raise RuntimeError(
+                "live GPU Qwen3.5+VAE encode requires loaded checkpoints (--qwen-dir)"
+            )
+        rebuilt = rebuild_input_ids_without_newline_merge(
+            built, lambda s: self.qwen.tokenizer.encode(s, add_special_tokens=False)
         )
+        try:
+            feats = self.qwen.encode_suffix_l61(
+                rebuilt.input_ids, rebuilt.prompt_start, pin_cudnn_sdpa=True
+            )
+        except RuntimeError:
+            feats = self.qwen.encode_suffix_l61(
+                rebuilt.input_ids, rebuilt.prompt_start, pin_cudnn_sdpa=False
+            )
+        txt_embeds = np.ascontiguousarray(feats.float().cpu().numpy(), dtype="<f4")
+        txt_bytes = txt_embeds.tobytes()
+        rep = {
+            "text_tokens": int(txt_embeds.shape[0]),
+            "text_dim": int(txt_embeds.shape[1]),
+            "has_first_frame": has_ff,
+            "has_edit_video": bool(meta.get("source_video_path")),
+            "has_edit_audio": bool(meta.get("source_audio_path")),
+            "video_latent_shape": [VIDEO_LATENT_DIM, lt, lh, lw],
+            "audio_latent_shape": [a_len, AUDIO_LATENT_DIM],
+            "section_byte_lengths": [len(txt_bytes)],
+        }
+        return (KIND_ENCODE | KIND_REPLY_FLAG, rep, txt_bytes, False)
 
     def _handle_decode(
         self, meta: Dict[str, Any], payload: bytes
@@ -186,7 +215,28 @@ class CompanionWorker:
             }
             return (KIND_DECODE | KIND_REPLY_FLAG, rep, b"", False)
 
-        raise RuntimeError("live GPU TurboVAED + EAR_VAE decode requires loaded checkpoints")
+        if self.vaes.turbo_vaed is not None:
+            frames = self.vaes.decode_video_turbo(vid_lat, fps)
+        elif self.vaes.wan_vae is not None:
+            frames = self.vaes.decode_video_wan(vid_lat, fps)
+        else:
+            raise RuntimeError("live GPU decode requires --turbo-vae-dir or --wan-vae")
+        if self.vaes.ear_vae is not None:
+            pcm = self.vaes.decode_audio(aud_lat)
+        else:
+            raise RuntimeError("live GPU decode requires --ear-vae-dir and --audio-stats")
+
+        decoded_frames = 1 + 4 * max(0, v_shape[1] - 1)
+        output_frames = int(frames.shape[0])
+        written = mux_rgb_and_pcm_to_mp4(frames, pcm, fps, out_path)
+        rep = {
+            "output_mp4_path": str(out_path),
+            "decoded_frames": decoded_frames,
+            "output_frames": output_frames,
+            "duration_s": output_frames / fps,
+            "bytes_written": int(written),
+        }
+        return (KIND_DECODE | KIND_REPLY_FLAG, rep, b"", False)
 
 
 def serve_forever(

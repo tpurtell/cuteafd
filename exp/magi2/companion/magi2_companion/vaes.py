@@ -231,6 +231,9 @@ class Magi2VaeBundle:
         self.device = device
         self.mock = mock
         self.audio_stats: Optional[AudioLatentStats] = None
+        self.wan_vae = None
+        self.turbo_vaed = None
+        self.ear_vae = None
 
     def load(self) -> None:
         if self.audio_stats_path and Path(self.audio_stats_path).exists():
@@ -240,6 +243,98 @@ class Magi2VaeBundle:
                 mean=np.zeros(AUDIO_LATENT_DIM, dtype=np.float32),
                 std=np.ones(AUDIO_LATENT_DIM, dtype=np.float32),
             )
+        if self.mock:
+            return
+
+        import torch
+
+        if self.wan_vae_path is not None:
+            from .wan22_vae import get_vae2_2
+
+            self.wan_vae = get_vae2_2(
+                str(self.wan_vae_path), device=self.device, weight_dtype=torch.float32
+            )
+        if self.turbo_vae_dir is not None:
+            from .turbo_vaed import get_turbo_vaed
+
+            turbo_dtype = torch.bfloat16 if str(self.device).startswith("cuda") else torch.float32
+            self.turbo_vaed = get_turbo_vaed(
+                str(self.turbo_vae_dir), device=self.device, weight_dtype=turbo_dtype
+            )
+        if self.ear_vae_dir is not None:
+            if self.audio_stats_path is None:
+                raise ValueError("ear_vae_dir requires audio_stats_path")
+            from .ear_vae import AudioVAE
+
+            self.ear_vae = AudioVAE(
+                str(self.ear_vae_dir), str(self.audio_stats_path), torch.device(self.device)
+            )
+
+    def encode_video(self, video_rgb_m1_1_f32: np.ndarray) -> np.ndarray:
+        """Encodes `[3, F, H, W]` FP32 RGB in `[-1, 1]` -> `[48, T, H/16, W/16]` FP32 normalized latents."""
+        if self.wan_vae is None:
+            raise RuntimeError("Wan2.2_VAE not loaded")
+        import torch
+
+        with torch.inference_mode():
+            vid = torch.from_numpy(np.ascontiguousarray(video_rgb_m1_1_f32, dtype=np.float32))
+            vid = vid.unsqueeze(0).to(self.device, dtype=torch.float32)
+            z = self.wan_vae.encode(vid)
+            return z[0].float().cpu().numpy()
+
+    def decode_video_wan(self, video_latents_f32: np.ndarray, fps: float) -> np.ndarray:
+        """Decodes `[48, T, H, W]` FP32 latents via `Wan2.2_VAE` decoder -> `[F_out, H*16, W*16, 3]` RGB uint8."""
+        if self.wan_vae is None:
+            raise RuntimeError("Wan2.2_VAE not loaded")
+        import torch
+
+        with torch.inference_mode():
+            z = torch.from_numpy(np.ascontiguousarray(video_latents_f32, dtype=np.float32))
+            z = z.unsqueeze(0).to(self.device, dtype=torch.float32)
+            rgb = self.wan_vae.decode(z)[0]  # [3, F, H, W] in [-1, 1]
+            u8 = ((rgb.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round().to(torch.uint8)
+            frames = u8.permute(1, 2, 3, 0).contiguous().cpu().numpy()
+        return append_25fps_tail_frame(frames, fps)
+
+    def decode_video_turbo(self, video_latents_f32: np.ndarray, fps: float) -> np.ndarray:
+        """Decodes `[48, T, H, W]` FP32 latents via `MAGI-2-TurboVAED` (BF16 sliding window)
+        -> `[F_out, H*16, W*16, 3]` RGB uint8."""
+        if self.turbo_vaed is None:
+            raise RuntimeError("MAGI-2-TurboVAED not loaded")
+        import torch
+
+        dtype = next(self.turbo_vaed.parameters()).dtype
+        with torch.inference_mode():
+            z = torch.from_numpy(np.array(video_latents_f32, dtype=np.float32, copy=True))
+            z = z.unsqueeze(0).to(self.device, dtype=dtype)
+            rgb = self.turbo_vaed.decode(z)[0].float()  # [3, F, H, W] in [-1, 1]
+            u8 = ((rgb.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round().to(torch.uint8)
+            frames = u8.permute(1, 2, 3, 0).contiguous().cpu().numpy()
+        return append_25fps_tail_frame(frames, fps)
+
+    def encode_audio(
+        self, pcm_stereo_f32: np.ndarray, apply_rms_norm: bool = True
+    ) -> np.ndarray:
+        """Encodes `[2, S]` 44.1 kHz stereo PCM -> `[S/1024, 64]` FP32 normalized audio latents."""
+        if self.ear_vae is None:
+            raise RuntimeError("EAR_VAE not loaded")
+        import torch
+
+        wav = normalize_ref_audio_rms(pcm_stereo_f32, apply_rms_norm=apply_rms_norm)
+        with torch.inference_mode():
+            z = self.ear_vae.encode(torch.from_numpy(np.array(wav, dtype=np.float32, copy=True)))
+            return z.float().cpu().numpy()
+
+    def decode_audio(self, audio_latents_f32: np.ndarray) -> np.ndarray:
+        """Decodes `[A, 64]` FP32 normalized audio latents -> `[2, A*1024]` stereo 44.1 kHz PCM."""
+        if self.ear_vae is None:
+            raise RuntimeError("EAR_VAE not loaded")
+        import torch
+
+        with torch.inference_mode():
+            z = torch.from_numpy(np.array(audio_latents_f32, dtype=np.float32, copy=True))
+            pcm = self.ear_vae.decode(z)
+            return pcm.float().clamp(-1.0, 1.0).cpu().numpy()
 
     def decode_video_latents_mock(
         self,
