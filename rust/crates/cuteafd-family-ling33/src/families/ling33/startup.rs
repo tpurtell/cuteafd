@@ -306,8 +306,13 @@ impl Planned {
             partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
             fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "Ling-3.3 launch");
-        if args.expert_swap_boundary.is_enabled() {
-            routed::expert_swap_unqualified_warning(args.expert_swap_boundary, self.inputs.sparks).emit();
+        if let Some(warning) = routed::expert_swap_unqualified_warning(
+            args.expert_swap_boundary,
+            shape.gpus,
+            self.inputs.sparks,
+            self.inputs.draft.is_some(),
+        ) {
+            warning.emit();
         }
         if self.launch.catalog.has_native_non128() {
             cuteafd_core::unqualified_work::warn_unqualified_work(

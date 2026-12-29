@@ -417,10 +417,10 @@ fn solve_official(sparks: usize, extra_flags: &[&str], push: bool) -> Result<(te
     Ok((dir, args, planned))
 }
 
-/// Verifies `Planned::publish` `[UNQUALIFIED_WORK]` emission (0 for `off`, 1 for `static`/`on`
-/// tracking `#1571`), `experts::check_card_partial` (dual activation packages, `workspace_rows ==
-/// decode_rows` when `P == 0`), and SparkNest push group pricing on BOTH 2 Sparks (`EP1xTP2`)
-/// and 4 Sparks (`EP2xTP2`).
+/// Verifies `Planned::publish` `[UNQUALIFIED_WORK]` emission (0 for `off` and qualified `#1571`
+/// `1×RTX + 2×Sparks` `static`/`on` without `dSpark`; 1 for unmeasured `4×Sparks`),
+/// `experts::check_card_partial` (dual activation packages, `workspace_rows == decode_rows` when
+/// `P == 0`), and SparkNest push group pricing on BOTH 2 Sparks (`EP1xTP2`) and 4 Sparks (`EP2xTP2`).
 #[test]
 fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_sparks() -> Result<()> {
     startup::tests::registered();
@@ -436,7 +436,8 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
     }
 
     // 2) `static` and `on`, mounted and pushed, on both 2 Sparks (EP1xTP2, auto P_min > 0 ->
-    //    most_rows workspace) and 4 Sparks (EP2xTP2, P == 0 -> decode_rows workspace)!
+    //    most_rows workspace, qualified under #1571 -> 0 warnings) and 4 Sparks (EP2xTP2,
+    //    P == 0 -> decode_rows workspace, unmeasured -> 1 warning)!
     for (sparks, expected_tp, rtx_layers_flag) in [(2usize, 2usize, "auto"), (4usize, 2usize, "0")] {
         for mode in ["static", "on"] {
             for push in [false, true] {
@@ -457,15 +458,26 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
                     planned.publish(&args);
                 });
                 let events = cap.take();
-                assert_eq!(events.len(), 1, "{sparks} Sparks {mode} push={push} must emit 1 warning");
-                assert_eq!(events[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
-                assert_eq!(events[0].get("area").map(String::as_str), Some("expert_swap_boundary"));
-                assert_eq!(events[0].get("family").map(String::as_str), Some("ling33"));
-                assert!(
-                    events[0].get("detail").is_some_and(|r| r.contains("#1571")),
-                    "warning must track #1571: {:?}",
-                    events[0]
-                );
+                if sparks == 2 {
+                    assert!(
+                        events.is_empty(),
+                        "qualified 1xRTX+2xSpark {mode} (without dSpark) push={push} must emit 0 [UNQUALIFIED_WORK] warnings: {events:?}"
+                    );
+                } else {
+                    assert_eq!(events.len(), 1, "{sparks} Sparks {mode} push={push} must emit 1 warning");
+                    assert_eq!(events[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+                    assert_eq!(events[0].get("area").map(String::as_str), Some("expert_swap_boundary"));
+                    assert_eq!(events[0].get("family").map(String::as_str), Some("ling33"));
+                    assert_eq!(
+                        events[0].get("cell").map(String::as_str),
+                        Some(format!("boundary={mode}/1xRTX+{sparks}xSpark").as_str())
+                    );
+                    assert!(
+                        events[0].get("detail").is_some_and(|r| r.contains("#1571")),
+                        "warning must track #1571: {:?}",
+                        events[0]
+                    );
+                }
 
                 let cache = planned
                     .admitted
@@ -585,6 +597,155 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
                     assert!(exp_owners.iter().any(|o| o.id == cache.arena_layout.id()));
                     drop(partial);
                     drop(fake_allocs);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `#1571`: verifies real `Planned::publish(&args)` startup `[UNQUALIFIED_WORK]` tracing emission
+/// across qualified (`1×RTX + 2×Sparks` `off`, `static`, `static+dSpark`, `on` without `dSpark`)
+/// and still-unqualified (`1×RTX + 2×Sparks` `on+dSpark`, `1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`)
+/// cells, keeping startup in exact parity with `cuteafd plan --layout`.
+#[test]
+fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Result<()> {
+    startup::tests::registered();
+    let draft_dir = tempfile::tempdir()?;
+    super::draft::tests::snapshot(draft_dir.path())?;
+    let draft_path = draft_dir.path().display().to_string();
+
+    let run_publish = |sparks: usize, mode: &str, dspark: bool| -> Result<Vec<BTreeMap<String, String>>> {
+        let dir = tempfile::tempdir()?;
+        let programs = testing::write_planner_inputs(
+            dir.path(),
+            testing::dense_code_4bpw,
+            testing::expert_code_4bpw,
+        );
+        if dspark {
+            let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
+            list["programs"]
+                .as_array_mut()
+                .context("programs")?
+                .extend(cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?);
+            std::fs::write(&programs, serde_json::to_vec(&list)?)?;
+        }
+        let peers: String = (1..=sparks)
+            .map(|n| format!("192.0.2.{n}:19441"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let snapshot = dir.path().display().to_string();
+        let manifest = programs.display().to_string();
+        let mut argv = vec![
+            "serve-ling33",
+            "--snapshot",
+            &snapshot,
+            "--native-lib",
+            "/n.so",
+            "--manifest",
+            &manifest,
+            "--max-context-tokens",
+            "131072",
+            "--pool-tokens",
+            "262144",
+            "--max-sequences",
+            "4",
+            "--vision",
+            "off",
+            "--peers",
+            &peers,
+            "--expert-swap-boundary",
+            mode,
+        ];
+        if dspark {
+            argv.extend(["--draft", &draft_path]);
+        }
+        let mut args = Line::try_parse_from(argv)?.args;
+        args.check()?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let (launch, prefill) = startup::open(&args, &view, &[188])?;
+        let machine = Machine {
+            cards: Cards::Planned(vec![96 << 30]),
+            sparks: vec![120 << 30; sparks],
+            host: (256 << 30, 240 << 30),
+            sms: vec![188],
+        };
+        let planned = Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default())?;
+        assert_eq!(planned.inputs.draft.is_some(), dspark);
+        let cap = UnqualifiedCapture::default();
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+            planned.publish(&args);
+        });
+        Ok(cap.take())
+    };
+
+    // Qualified 1xRTX+2xSpark cells (`off`, `static`, `static+dSpark`, `on` without `dSpark`): 0 events.
+    for (mode, dspark) in [
+        ("off", false),
+        ("off", true),
+        ("static", false),
+        ("static", true),
+        ("on", false),
+    ] {
+        let events = run_publish(2, mode, dspark)?;
+        assert!(
+            events.is_empty(),
+            "qualified 1x2 {mode} dspark={dspark} must emit 0 [UNQUALIFIED_WORK] events: {events:?}"
+        );
+    }
+
+    // 1xRTX+2xSpark `on + dSpark`: emits 1 `expert_swap_boundary` warning citing `#1520` Step 4 `R_t` + `#1571`.
+    let on_dspark = run_publish(2, "on", true)?;
+    assert_eq!(on_dspark.len(), 1, "1x2 on+dSpark must emit 1 warning: {on_dspark:?}");
+    assert_eq!(on_dspark[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+    assert_eq!(on_dspark[0].get("area").map(String::as_str), Some("expert_swap_boundary"));
+    assert_eq!(on_dspark[0].get("family").map(String::as_str), Some("ling33"));
+    assert_eq!(
+        on_dspark[0].get("cell").map(String::as_str),
+        Some("boundary=on/1xRTX+2xSpark+dspark")
+    );
+    let detail = on_dspark[0].get("detail").map(String::as_str).unwrap_or("");
+    assert!(
+        detail.contains("#1520") && detail.contains("R_t") && detail.contains("#1571"),
+        "1x2 on+dSpark warning must cite #1520 Step 4 R_t and #1571: {detail}"
+    );
+
+    // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
+    for sparks in [3usize, 4] {
+        for mode in ["static", "on"] {
+            for dspark in [false, true] {
+                let events = run_publish(sparks, mode, dspark)?;
+                let swap_events: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.get("area").map(String::as_str) == Some("expert_swap_boundary"))
+                    .collect();
+                assert_eq!(
+                    swap_events.len(),
+                    1,
+                    "1x{sparks} {mode} dspark={dspark} must emit 1 expert_swap_boundary event: {events:?}"
+                );
+                assert_eq!(swap_events[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+                assert_eq!(swap_events[0].get("family").map(String::as_str), Some("ling33"));
+                let expected_cell = format!(
+                    "boundary={mode}/1xRTX+{sparks}xSpark{}",
+                    if dspark { "+dspark" } else { "" }
+                );
+                assert_eq!(swap_events[0].get("cell").map(String::as_str), Some(expected_cell.as_str()));
+                let detail = swap_events[0].get("detail").map(String::as_str).unwrap_or("");
+                assert!(detail.contains("#1571"), "missing #1571: {detail}");
+                if mode == "on" && dspark {
+                    assert!(
+                        detail.contains("#1520") && detail.contains("R_t"),
+                        "on+dSpark must cite #1520 Step 4 R_t: {detail}"
+                    );
+                }
+                if sparks == 4 {
+                    assert_eq!(events.len(), 1, "1x4 is an auto Spark world so only expert_swap_boundary emits: {events:?}");
+                } else {
+                    assert!(
+                        events.iter().any(|e| e.get("area").map(String::as_str) == Some("fitq2_spark_world")),
+                        "1x3 must keep fitq2_spark_world warning alongside expert_swap_boundary: {events:?}"
+                    );
                 }
             }
         }

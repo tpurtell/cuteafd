@@ -583,6 +583,31 @@ single requests were identical to those of the start without the drafter.
 The same start answered 16 different requests at once: every answer was readable, ended by itself and had the expected word. Their texts were not
 compared with another run.
 
+### Expert paging
+
+`EXPERT_SWAP_BOUNDARY=static` (with and without `dSpark`) and `EXPERT_SWAP_BOUNDARY=on` (without `dSpark`) were
+qualified on hardware on 30 December 2026 (#1571) with the published 4-bit package (`1c0a68c9df5c`) and drafter
+(`75169994ab63`) on `1 RTX PRO 6000 + 2 Sparks`, `POOL_TOKENS=2,097,152`, `CONCURRENCY=8`, FP8 MLA KV, FP32 KDA
+state, `DECODE_GRAPHS=auto`, SparkNest push, coordinator commit `af3ea9be6eb4` and Spark commit `c5332314765f`
+(#42040 `off`, #42175 `static` / `on` / `static` + `dSpark`, #42242 matched-budget `static` control):
+
+| Arm | Placement on RTX | Decode graphs (start -> end) | `C1` tok/s | `C4` agg tok/s | `C8` agg tok/s | 17.6K prefill tok/s |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `off` | 18 whole layers | 889 -> 889 | 33.08 | 74.80 | 98.08 | 3,055.5 |
+| `static` | 10 pinned + 58 partial (3,417 experts, 60.84 GB) | 945 -> 945 | 33.03 | 71.83 | 95.81 | 3,081.1 |
+| `on` | 10 pinned + 58 partial (3,412 experts, 60.80 GB) | 945 -> 945 | 33.10 | 87.01 | 117.48 | 3,102.6 |
+| `static` + `dSpark` | 10 pinned + 58 partial (1,802 experts, 47.81 GB) | 1,421 -> 1,421 | 68.52 | 114.57 | 135.41 | — |
+
+- Every arm reconciled with `other_bytes=0` on all 3 devices and 0 steady-state graph captures.
+- `on` improved `C4` by `+16.3%` and `C8` by `+19.8%` over `off`, committing 11,257 RDMA expert swaps with
+  0 link/starved/stalled failures, 0 quarantined slots, and 0 step-boundary stalls (`hit_rate=0.3433`, peak `0.3524`).
+- Both 17.6K-token prompt needles passed in `off`, `static`, and `on`, and default thinking sanity passed in `on`.
+- Strict `spec == decode` bitwise invariance for `static` + `dSpark` passed on a matched-budget `static` control
+  (#42242, identical 1,802 cached experts and `47,806,549,776 B` arena): `4/4` (`C1`) and `8/8` (`C8`) byte-identical
+  (`C4` differed only because HTTP arrival split prefill `1+3` vs packed `4`).
+- **Still emits `[UNQUALIFIED_WORK]`:** `EXPERT_SWAP_BOUNDARY=on` with `dSpark` (pending `#1520` Step 4 live GPU
+  fixed-snapshot `R_t` verify-vs-serial-decode qualification) and all other Spark counts (`sparks != 2`) or topologies.
+
 ### Distance from an FP32 reference
 
 On a 21-token prompt with exact prefill, Ling-3.3-flash's hidden states differ from an FP32 reference by 3.8e-3 after layer 0 and
@@ -591,7 +616,7 @@ mean KL 0.027), and no single layer stands out.
 
 ### What is tested
 
-As of 2026-12-29:
+As of 2026-12-30:
 
 | Part | Tested on the CPU | On hardware |
 | --- | --- | --- |
@@ -600,6 +625,7 @@ As of 2026-12-29:
 | Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
 | The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | 2 RTX + 4 Sparks: yes, by push and from the mount, see above. No other layout |
 | Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Layers 64 to 71, whose activation is limited, ran on cards (2 bits, #39776) and on Sparks (4 bits, #40476), each compared with the FP32 reference, not with each other |
+| Expert paging (`EXPERT_SWAP_BOUNDARY`) | plan, admission, masked decode vs unmasked prefill waves, push pricing, `other_bytes=0` reconciliation, and warning matrix across 1..8 Sparks and `dSpark` | 4-bit package on 1 RTX + 2 Sparks (`static`, `static` + `dSpark`, `on` without `dSpark`): [see above](#expert-paging). `on` + `dSpark` and other Spark counts emit `[UNQUALIFIED_WORK]` |
 | Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: the restores of the self-test, and repeated questions and second turns on the server, [see above](#prefix-cache-and-shared-start) |
 | Self-test `ling33-golden` | all cases | INT8, with prefix cache: all 129 compared cases equal bit for bit on 1 RTX + 2 or 4 Sparks and 2 RTX + 4 Sparks with the test package, all 127 and 129 on 2 RTX and 1 RTX + 2 Sparks with the published 2-bit package. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | both published packages with a provisional reference |
