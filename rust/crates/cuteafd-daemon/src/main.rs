@@ -1179,14 +1179,14 @@ mod media_defaults_tests {
 
             let mut warm_argv = vec![
                 "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
-                "--kv-tier", mode, "--qwen4-moe-prefix-draft",
+                "--kv-tier", mode, "--prefix-draft", "on",
             ];
             if mode != "host-ddr5" {
                 warm_argv.extend(["--peers", "10.55.0.1:19441"]);
             }
             let warm_cmd = super::cli::Cli::try_parse_from(warm_argv)?.command;
             let warm_err = super::validate_command_host_cache_placement(&warm_cmd)
-                .expect_err("serve-qwen4 --qwen4-moe-prefix-draft with enabled KV_TIER must fail closed");
+                .expect_err("serve-qwen4 --prefix-draft on with enabled KV_TIER must fail closed");
             assert!(format!("{warm_err:#}").contains("#1521"), "{warm_err:#}");
         }
         let qwen_local_spark = super::cli::Cli::try_parse_from([
