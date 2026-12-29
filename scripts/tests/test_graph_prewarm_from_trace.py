@@ -2608,27 +2608,59 @@ def test_glm54_draft_profile_and_target_only_merge(tmp_path):
     layouts = json.loads(path.read_text())["layouts"]
     assert len(layouts) == 1
     assert sorted(d["profile"]["kv"] for d in layouts[0]["drafts"]) == ["bf16", "fp8"]
+    with pytest.raises(ValueError, match="measured draft replays"):
+        MODULE.merge_glm54_layout(path, target, draft_only=True)
+    with pytest.raises(ValueError, match="existing placement"):
+        MODULE.merge_glm54_layout(path, dict(row, onboard_layers=1), draft_only=True)
+    assert json.loads(path.read_text())["layouts"] == layouts
 
 
-def test_glm54_mounted_draft_replays_match_their_own_placements():
+def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkeypatch):
     import gzip
 
-    # #41905 and #41920. All draft keys and one target table reader per rank.
+    # #41905 / #41920 and #41957 / #41958, with all draft keys plus one
+    # target table reader per rank. These probes cannot replace the targets.
     fixture = SCRIPT.parents[1] / "tests/fixtures/glm54-draft-prewarm.json.gz"
     evidence = json.loads(gzip.decompress(fixture.read_bytes()))
     installed = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm54/src/families/glm54/prewarm.json"
-    layouts = json.loads(installed.read_text())["layouts"]
-    for sample, (ranks, onboard, hits, keys) in zip(evidence, [(1, 0, 822, 12), (2, 11, 775, 13)], strict=True):
+    document = json.loads(installed.read_text())
+    target = copy.deepcopy(document)
+    for layout in target["layouts"]:
+        layout.pop("drafts", None)
+    path = tmp_path / "prewarm.json"
+    path.write_text(json.dumps(target))
+
+    expected = [(1, 0, 822, 12), (2, 11, 775, 13), (1, 0, 832, 13), (2, 11, 789, 14)]
+    for sample, (ranks, onboard, hits, keys) in zip(evidence, expected, strict=True):
         assert sample["onboard_layers"] == onboard
         row = MODULE.generate_glm54(sample["traces"], ranks, 4, onboard)
-        layout, = [p for p in layouts if (p["ranks"], p["spark_ranks"], p["onboard_layers"]) == (ranks, 4, onboard)]
         draft, = row["drafts"]
         assert draft["profile"]["home"] == ranks - 1
-        assert draft in layout["drafts"]
         assert len(draft["entries"]) == keys
         assert sum(e["replay_hits"] for e in draft["entries"]) == hits
-        # Each home saw two additional request captures without a replay.
-        assert row["arenas"][ranks - 1]["draft_requests"]["captures"] == keys + 2
         assert all(e["replay_hits"] > 0 for e in draft["entries"])
+        argv = [str(SCRIPT), "--family", "glm54", "--ranks", str(ranks), "--spark-ranks", "4",
+                "--onboard-layers", str(onboard), "--merge", str(path)]
+        for rank, trace in enumerate(sample["traces"]):
+            source = tmp_path / f"rank-{rank}.json"
+            source.write_text(json.dumps(trace))
+            argv.extend(["--trace", str(source)])
+        monkeypatch.setattr("sys.argv", argv)
+        MODULE.main()
+    assert json.loads(path.read_text()) == document
+
+    # Reapplying the original, narrower traces must neither inflate replay
+    # counts nor forget later demand. Two lone captures still give zero hits.
+    for sample in evidence[:2]:
+        traces = sample["traces"]
+        row = MODULE.generate_glm54(traces, len(traces), 4, sample["onboard_layers"])
+        MODULE.merge_glm54_layout(path, row, draft_only=True)
+    assert json.loads(path.read_text()) == document
+    for ranks, late, cold in [(1, (2, 768), {(3, 1536), (3, 768), (4, 2056)}),
+                              (2, (4, 2056), {(2, 768), (3, 768)})]:
+        layout, = [p for p in document["layouts"] if p["ranks"] == ranks and p["spark_ranks"] == 4]
+        entries = {(e["sequences"], e["bound"]): e["replay_hits"] for e in layout["drafts"][0]["entries"]}
+        assert entries[late] == 2
+        assert cold.isdisjoint(entries)
     with pytest.raises(ValueError, match="wrong GLM-5.4 draft home"):
         MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)

@@ -32,6 +32,9 @@ warms the engine's bootstrap set, never another shape's list.
 For GLM-5.4 pass one --trace per coordinator GPU in launch rank order.
 A draft key names its logical home rank and must be in that rank's trace.
 Off-mode traces contain only target keys and preserve earlier draft profiles.
+Use --merge with an existing GLM-5.4 list to extend only the measured draft
+working set of that placement. Each key retains its largest observed replay
+count in one run. A repeated capture without a hit stays lazy.
 
 Qwen4 keys its list by resolved capture shape (RTX count, Sparks attached):
 pass `--shape` with `--merge qwen_prewarm.json` to install the generated object
@@ -690,6 +693,11 @@ def glm54_request_counts(cache, site):
             for name in ("hits", "misses", "captures", "evictions", "donor_rekeys", "eager_runs")}
 
 
+def glm54_draft_entries(hits):
+    return [dict(sequences=n, bound=b, replay_hits=hits[n, b])
+            for n, b in sorted(hits, key=lambda key: (-hits[key], key))]
+
+
 def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     """One settled snapshot per rank of the same placement. Only table
     readers prove stride demand. Attribute shared siblings once per row
@@ -776,13 +784,11 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     row = dict(ranks=ranks, spark_ranks=spark_ranks, onboard_layers=onboard_layers,
                entries=entries, arenas=arenas)
     if draft_hits:
-        keys = sorted(draft_hits, key=lambda key: (-draft_hits[key], key))
-        row["drafts"] = [dict(profile=draft_profile,
-                              entries=[dict(sequences=n, bound=b, replay_hits=draft_hits[n, b]) for n, b in keys])]
+        row["drafts"] = [dict(profile=draft_profile, entries=glm54_draft_entries(draft_hits))]
     return row
 
 
-def merge_glm54_layout(path, row):
+def merge_glm54_layout(path, row, *, draft_only=False):
     def placement(entry):
         return entry["ranks"], entry["spark_ranks"], entry["onboard_layers"]
 
@@ -794,6 +800,22 @@ def merge_glm54_layout(path, row):
     # Target-only traces and other draft homes must not erase qualified profiles.
     old = next((entry for entry in data["layouts"] if placement(entry) == placement(row)), {})
     drafts = list(row.get("drafts", []))
+    if draft_only:
+        if not old or not drafts:
+            raise ValueError("GLM-5.4 --merge needs an existing placement and measured draft replays")
+        # A draft probe covers only a subset of the target strides. Keep the
+        # target inventory intact and union demand only within a single profile.
+        # Taking the peak makes duplicate or overlapping snapshots idempotent.
+        incoming, = drafts
+        prior = next((d for d in old.get("drafts", []) if d["profile"] == incoming["profile"]), None)
+        if prior:
+            hits = {}
+            for entry in prior["entries"] + incoming["entries"]:
+                key = entry["sequences"], entry["bound"]
+                if entry["replay_hits"] > 0:
+                    hits[key] = max(hits.get(key, 0), entry["replay_hits"])
+            drafts = [dict(prior, entries=glm54_draft_entries(hits))]
+        row = old
     current = [d["profile"] for d in drafts]
     drafts.extend(d for d in old.get("drafts", []) if d["profile"] not in current)
     if drafts:
@@ -2483,7 +2505,7 @@ def main():
     parser.add_argument("--output", type=Path,
                         help="write the generated object here (one shape for qwen4 / qwen4_moe, the list otherwise)")
     parser.add_argument("--merge", type=Path,
-                        help="qwen4 / qwen4_moe only: install the generated shape into this prewarm list in place")
+                        help="install the qwen4 / qwen4_moe shape or extend only GLM-5.4 draft profiles in this list")
     parser.add_argument("--coverage", type=float, default=0.999)
     parser.add_argument("--pin-frequency", type=float, default=0.9, help="schema 1 legacy frequency threshold")
     parser.add_argument("--ranks", type=int, help="GLM-5.4/MiMo/Kimi/Inkling/Ling physical coordinator ranks")
@@ -2500,8 +2522,8 @@ def main():
         parser.error(f"--shape is required for {args.family}")
     if args.family not in ("qwen4", "qwen4_moe") and args.shape is not None:
         parser.error("--shape applies only to qwen4 and qwen4_moe")
-    if args.family not in ("qwen4", "qwen4_moe") and args.merge is not None:
-        parser.error("--merge applies only to qwen4 and qwen4_moe")
+    if args.family not in ("qwen4", "qwen4_moe", "glm54") and args.merge is not None:
+        parser.error("--merge applies only to qwen4, qwen4_moe and glm54")
     if (args.family == "deepseek_v4") != (args.list is not None):
         parser.error("--list applies only to deepseek_v4")
     if args.family == "deepseek_v4" and args.layout is None:
@@ -2533,8 +2555,12 @@ def main():
         if args.family == "glm54":
             result = generate_glm54([json.loads(Path(path).read_text()) for path in args.trace],
                                     args.ranks, args.spark_ranks, args.onboard_layers)
-            merge_glm54_layout(args.output, result)
-            print(f"GLM-5.4 {len(result['entries'])} geometries, per-device arenas {result['arenas']}")
+            if args.merge is not None:
+                merge_glm54_layout(args.merge, result, draft_only=True)
+                print(f"GLM-5.4 merged {len(result['drafts'][0]['entries'])} traced draft keys into {args.merge}")
+            else:
+                merge_glm54_layout(args.output, result)
+                print(f"GLM-5.4 {len(result['entries'])} geometries, per-device arenas {result['arenas']}")
             return
         if args.family == "ling3":
             result = generate_ling3([json.loads(Path(path).read_text()) for path in args.trace], args.ranks)
