@@ -1,0 +1,256 @@
+//! Shared FITQ2 partial residency and online swap state for single-card decode.
+use super::{
+    Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner, SwapEpoch,
+    WaveRouteObserver,
+};
+use crate::shared::memory::{
+    device::{Allocation, Device},
+    Tag,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::{CuteafdHostBuffer, NativeLibrary};
+use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
+use std::{collections::BTreeMap, ffi::c_void, net::SocketAddr, sync::Arc};
+
+/// Decode overlaps local experts with masked Spark waves. Prefill stays unmasked on Sparks.
+pub struct PartialExpertCache<'a> {
+    /// Per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`).
+    bitsets: Allocation<'a>,
+    /// Physical layer ID -> `(bitset_byte_offset, skip_spark)`.
+    layers: BTreeMap<usize, (usize, bool)>,
+    max_rows: usize,
+    rtx_ids: Allocation<'a>,
+    cold_masks: Allocation<'a>,
+    hot_plus_shared: Allocation<'a>,
+    /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
+    online: Option<OnlineStepDriver<'a>>,
+}
+
+impl<'a> PartialExpertCache<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        family: &'static str,
+        library_arc: &'a Arc<NativeLibrary>,
+        device: Device<'a>,
+        experts: usize,
+        decode_rows: usize,
+        cache: &Fitq2PartialCacheAdmission,
+        spark_peers: &[SocketAddr],
+        get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+    ) -> Result<Self> {
+        ensure!(
+            !cache.partial_layer_ids.is_empty(),
+            "{family} partial expert cache requires nonempty partial_layer_ids"
+        );
+        let bitset_bytes = usize::try_from(cache.split.bitset_bytes)?;
+        let expected_words = cuteafd_core::expert_cache::resident_bitset_words(experts);
+        ensure!(
+            cache.split.bitset_stride_bytes == expected_words * 8,
+            "{family} partial expert cache bitset stride {} != expected {}",
+            cache.split.bitset_stride_bytes,
+            expected_words * 8
+        );
+        let mut host_bitsets = vec![0u8; bitset_bytes];
+        let mut layers = BTreeMap::new();
+        let mut partial_entries = Vec::with_capacity(cache.partial_layer_ids.len());
+        let mut partial_idx = 0usize;
+        for &(layer_id, ref staging) in &cache.rtx_layers {
+            if cache.partial_layer_ids.binary_search(&layer_id).is_err() {
+                continue;
+            }
+            let offset = partial_idx
+                .checked_mul(cache.split.bitset_stride_bytes)
+                .with_context(|| format!("{family} partial bitset offset overflow"))?;
+            let end = offset
+                .checked_add(cache.split.bitset_stride_bytes)
+                .with_context(|| format!("{family} partial bitset end overflow"))?;
+            ensure!(
+                end <= host_bitsets.len(),
+                "{family} partial bitset exceeds admitted table"
+            );
+            let mask = staging.resident_bitset();
+            ensure!(
+                mask.len() == expected_words,
+                "layer {layer_id} bitset word count mismatch"
+            );
+            for (word_idx, &word) in mask.iter().enumerate() {
+                let dst = offset + word_idx * 8;
+                host_bitsets[dst..dst + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let resident_count: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+            let all_resident = resident_count == experts;
+            layers.insert(layer_id, (offset, all_resident));
+            partial_entries.push((layer_id, staging, offset));
+            partial_idx += 1;
+        }
+        ensure!(
+            layers.len() == cache.partial_layer_ids.len(),
+            "{family} partial bitset count {} != partial layer count {}",
+            layers.len(),
+            cache.partial_layer_ids.len()
+        );
+
+        let bitsets = Allocation::new(
+            device,
+            bitset_bytes,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+        )?;
+        let rtx_ids = Allocation::new(
+            device,
+            usize::try_from(cache.split.split_rtx_ids_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let cold_masks = Allocation::new(
+            device,
+            usize::try_from(cache.split.split_cold_masks_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let hot_plus_shared = Allocation::new(
+            device,
+            usize::try_from(cache.split.split_hot_shared_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+
+        let online = if let Some(online_cfg) = &cache.online {
+            OnlineStepDriver::start(
+                family,
+                library_arc,
+                device.id,
+                experts,
+                &partial_entries,
+                online_cfg,
+                spark_peers,
+                get_target,
+                dest_owners,
+                &mut host_bitsets,
+                &mut layers,
+            )?
+        } else {
+            None
+        };
+        device.run(|| device.library.copy_h2d(bitsets.buffer, &host_bitsets))?;
+
+        tracing::info!(
+            boundary = %cache.plan.boundary,
+            partial_layers = layers.len(),
+            cached_experts = cache.plan.cached_expert_count,
+            arena_bytes = cache.arena_layout.bytes(),
+            online = online.is_some(),
+            online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
+            ref_off_onboard_layers = cache.reference_off_onboard_layers,
+            ref_off_arena_bytes = cache.reference_off_arena_bytes,
+            "{family} EXPERT_SWAP_BOUNDARY partial cache installed on GPU 0"
+        );
+        Ok(Self {
+            bitsets,
+            layers,
+            max_rows: decode_rows,
+            rtx_ids,
+            cold_masks,
+            hot_plus_shared,
+            online,
+        })
+    }
+
+    pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
+        self.online.as_ref().map(OnlineStepDriver::observer)
+    }
+
+    pub fn has_online(&self) -> bool {
+        self.online.is_some()
+    }
+
+    pub fn telemetry(&self) -> Option<OnlineCacheTelemetry> {
+        self.online.as_ref().map(OnlineStepDriver::telemetry)
+    }
+
+    pub fn bitset_ptr(&self, offset: usize) -> *mut c_void {
+        self.bitsets.buffer.ptr.wrapping_byte_add(offset)
+    }
+
+    pub fn layers(&self) -> &BTreeMap<usize, (usize, bool)> {
+        &self.layers
+    }
+    pub fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+    pub fn bitsets(&self) -> &Allocation<'a> {
+        &self.bitsets
+    }
+    pub fn rtx_ids(&self) -> &Allocation<'a> {
+        &self.rtx_ids
+    }
+    pub fn cold_masks(&self) -> &Allocation<'a> {
+        &self.cold_masks
+    }
+    pub fn hot_plus_shared(&self) -> &Allocation<'a> {
+        &self.hot_plus_shared
+    }
+
+    pub fn lane_meta_stage_buffer(&self) -> Option<CuteafdHostBuffer> {
+        self.online
+            .as_ref()
+            .map(OnlineStepDriver::lane_meta_stage_buffer)
+    }
+
+    /// # Safety
+    /// Keep the GPU 0 stream live through completion, pair each token with
+    /// [`Self::end_step`] on that stream and drain before dropping the cache, even on error.
+    pub unsafe fn begin_step(&mut self, stream: *mut c_void) -> Result<Option<(SwapEpoch, usize)>> {
+        let Some(online) = &mut self.online else {
+            return Ok(None);
+        };
+        // SAFETY: The owned bitsets cover every swappable layer and are disjoint from
+        // descriptor maps and lane metadata. The caller guarantees stream and token lifetimes.
+        unsafe { online.begin_step(self.bitsets.buffer.ptr, stream).map(Some) }
+    }
+
+    /// # Safety
+    /// Pass the unreleased token and live stream from the matching [`Self::begin_step`].
+    /// Drain the stream before dropping the cache.
+    pub unsafe fn end_step(
+        &mut self,
+        token: (SwapEpoch, usize),
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(online) = &mut self.online else {
+            return Ok(());
+        };
+        // SAFETY: The caller guarantees pairing and stream lifetime.
+        unsafe { online.end_step(token, stream) }
+    }
+
+    pub fn begin_round(&mut self) {
+        if let Some(online) = &mut self.online {
+            let _ = online.begin_spec_round();
+        }
+    }
+
+    pub fn end_round(&mut self) {
+        if let Some(online) = &mut self.online {
+            let _ = online.end_spec_round();
+        }
+    }
+
+    pub fn pump_transfers(&mut self) -> Result<()> {
+        if let Some(online) = &mut self.online {
+            online.pump_transfers()?;
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self) -> Result<()> {
+        if let Some(online) = &mut self.online {
+            online.tick()?;
+        }
+        Ok(())
+    }
+
+    pub fn drain_repack_shutdown(&self) -> Result<()> {
+        if let Some(online) = &self.online {
+            online.drain_repack_shutdown()?;
+        }
+        Ok(())
+    }
+}

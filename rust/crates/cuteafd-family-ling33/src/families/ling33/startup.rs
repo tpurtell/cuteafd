@@ -6,7 +6,7 @@ use super::{
     draft::Drafter,
     engine::Engine,
     experts::{self, CardExperts, Checked, OnCards},
-    host::{Host, PartialExpertCache},
+    host::Host,
     options::EngineArgs,
     owners,
     prefill::Limits,
@@ -16,6 +16,7 @@ use super::{
     weights_push::{Peers, Routed},
 };
 use crate::shared::{
+    experts::cache::PartialExpertCache,
     draft::report,
     experts::rtx::push,
     qwen::{scheduler::Prompt, Encoder},
@@ -615,9 +616,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             .context("Ling-3.3 partial expert cache requires mounted RTX expert lane on GPU 0")?;
         let weights_owner = lane.immutable_weights();
         Some(PartialExpertCache::new(
+            "Ling-3.3",
             &library,
             devices[0],
-            &planned.launch.catalog.cfg,
+            planned.launch.catalog.cfg.experts,
             planned.launch.shape.decode_rows,
             cache,
             peers,

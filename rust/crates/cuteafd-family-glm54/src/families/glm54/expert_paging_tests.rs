@@ -12,9 +12,9 @@
 //!   retention/quarantine, and `253152d6ee` complete-layer filtering).
 //! - SparkNest push group pricing with unified partial expert cache arena.
 use super::*;
-use crate::families::glm54::host::PartialExpertCache;
 use crate::families::glm54::schedule::Buf;
 use crate::shared::{
+    experts::cache::PartialExpertCache,
     experts::cache::{
         build_fitq2_spark_export_spec, ExpertCodePair, ExpertPullClient, Fitq2LayerDeviceTarget,
         Fitq2RepackPlan, Fitq2TargetGeometry, MasterLayerInit, MasterResidentTable,
@@ -447,9 +447,10 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
             }
         }
         let partial = PartialExpertCache::new(
+            "GLM-5.4",
             &library,
             device,
-            cfg,
+            cfg.experts,
             launch.shape.decode_rows,
             cache,
             &[], // no live Spark pull peers -> clean static fallback on CPU while full OnlineStepDriver is active!

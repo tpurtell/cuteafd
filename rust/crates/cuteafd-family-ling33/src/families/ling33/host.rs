@@ -10,14 +10,11 @@ use super::{
 use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
-        cache::{
-            Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner,
-            SwapEpoch, WaveRouteObserver,
-        },
+        cache::{OnlineCacheTelemetry, PartialExpertCache, SwapEpoch},
         host::{self as expert_host, Cards},
         rtx::{pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
-    memory::{device::{Allocation, Device, Stream}, Tag},
+    memory::{device::Stream, Tag},
     peer_split::RankDevice,
     prefill_pipeline::ReplyOrigins,
     prefix::view,
@@ -29,8 +26,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::media::MediaChunk;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsagePhase, UsageStorage}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_ling33::families::ling33::{dense::DenseCard, Ling33Config};
-use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
-use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, net::SocketAddr, rc::Rc, sync::Arc};
+use std::{collections::BTreeSet, ffi::c_void, rc::Rc, sync::Arc};
 
 /// Some rows of a step, and the row they go to in the buffer of their destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,158 +109,6 @@ pub fn pair<'a>(library: &'a NativeLibrary, gpus: [RankDevice; 2], halves: [Box<
     Pair::new(library, gpus, halves, cfg.hidden, cfg.topk, rows, decode_rows, lanes, ExchangeDtype::Bf16)
 }
 
-/// `#1570` partial/online expert cache runtime state on single GPU 0 (decode overlapped with masked
-/// Spark waves; prefill stays 100% unmasked on Sparks).
-pub struct PartialExpertCache<'a> {
-    /// Per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`).
-    bitsets: Allocation<'a>,
-    /// Physical layer ID -> `(bitset_byte_offset, skip_spark)`.
-    layers: BTreeMap<usize, (usize, bool)>,
-    max_rows: usize,
-    rtx_ids: Allocation<'a>,
-    cold_masks: Allocation<'a>,
-    hot_plus_shared: Allocation<'a>,
-    /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
-    online: Option<OnlineStepDriver<'a>>,
-}
-
-impl<'a> PartialExpertCache<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        library_arc: &'a Arc<NativeLibrary>,
-        device: Device<'a>,
-        cfg: &Ling33Config,
-        decode_rows: usize,
-        cache: &Fitq2PartialCacheAdmission,
-        spark_peers: &[SocketAddr],
-        get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
-        dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
-    ) -> Result<Self> {
-        ensure!(
-            !cache.partial_layer_ids.is_empty(),
-            "Ling-3.3 partial expert cache requires nonempty partial_layer_ids"
-        );
-        let bitset_bytes = usize::try_from(cache.split.bitset_bytes)?;
-        let expected_words = cuteafd_core::expert_cache::resident_bitset_words(cfg.experts);
-        ensure!(
-            cache.split.bitset_stride_bytes == expected_words * 8,
-            "Ling-3.3 partial expert cache bitset stride {} != expected {}",
-            cache.split.bitset_stride_bytes,
-            expected_words * 8
-        );
-        let mut host_bitsets = vec![0u8; bitset_bytes];
-        let mut layers = BTreeMap::new();
-        let mut partial_entries = Vec::with_capacity(cache.partial_layer_ids.len());
-        let mut partial_idx = 0usize;
-        for &(layer_id, ref staging) in &cache.rtx_layers {
-            if cache.partial_layer_ids.binary_search(&layer_id).is_err() {
-                continue;
-            }
-            let offset = partial_idx
-                .checked_mul(cache.split.bitset_stride_bytes)
-                .context("Ling-3.3 partial bitset offset overflow")?;
-            let end = offset
-                .checked_add(cache.split.bitset_stride_bytes)
-                .context("Ling-3.3 partial bitset end overflow")?;
-            ensure!(end <= host_bitsets.len(), "Ling-3.3 partial bitset exceeds admitted table");
-            let mask = staging.resident_bitset();
-            ensure!(mask.len() == expected_words, "layer {layer_id} bitset word count mismatch");
-            for (word_idx, &word) in mask.iter().enumerate() {
-                let dst = offset + word_idx * 8;
-                host_bitsets[dst..dst + 8].copy_from_slice(&word.to_le_bytes());
-            }
-            let resident_count: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
-            let all_resident = resident_count == cfg.experts;
-            layers.insert(layer_id, (offset, all_resident));
-            partial_entries.push((layer_id, staging, offset));
-            partial_idx += 1;
-        }
-        ensure!(
-            layers.len() == cache.partial_layer_ids.len(),
-            "Ling-3.3 partial bitset count {} != partial layer count {}",
-            layers.len(),
-            cache.partial_layer_ids.len()
-        );
-
-        let bitsets = Allocation::new(
-            device,
-            bitset_bytes,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
-        )?;
-        let rtx_ids = Allocation::new(
-            device,
-            usize::try_from(cache.split.split_rtx_ids_bytes)?,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
-        )?;
-        let cold_masks = Allocation::new(
-            device,
-            usize::try_from(cache.split.split_cold_masks_bytes)?,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
-        )?;
-        let hot_plus_shared = Allocation::new(
-            device,
-            usize::try_from(cache.split.split_hot_shared_bytes)?,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
-        )?;
-
-        let online = if let Some(online_cfg) = &cache.online {
-            OnlineStepDriver::start(
-                "Ling-3.3",
-                library_arc,
-                device.id,
-                cfg.experts,
-                &partial_entries,
-                online_cfg,
-                spark_peers,
-                get_target,
-                dest_owners,
-                &mut host_bitsets,
-                &mut layers,
-            )?
-        } else {
-            None
-        };
-        device.run(|| device.library.copy_h2d(bitsets.buffer, &host_bitsets))?;
-
-        tracing::info!(
-            boundary = %cache.plan.boundary,
-            partial_layers = layers.len(),
-            cached_experts = cache.plan.cached_expert_count,
-            arena_bytes = cache.arena_layout.bytes(),
-            online = online.is_some(),
-            online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
-            ref_off_onboard_layers = cache.reference_off_onboard_layers,
-            ref_off_arena_bytes = cache.reference_off_arena_bytes,
-            "Ling-3.3 EXPERT_SWAP_BOUNDARY partial cache installed on GPU 0"
-        );
-        Ok(Self {
-            bitsets,
-            layers,
-            max_rows: decode_rows,
-            rtx_ids,
-            cold_masks,
-            hot_plus_shared,
-            online,
-        })
-    }
-
-    pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
-        self.online.as_ref().map(OnlineStepDriver::observer)
-    }
-
-    pub fn has_online(&self) -> bool {
-        self.online.is_some()
-    }
-
-    pub fn telemetry(&self) -> Option<OnlineCacheTelemetry> {
-        self.online.as_ref().map(OnlineStepDriver::telemetry)
-    }
-
-    fn bitset_ptr(&self, offset: usize) -> *mut c_void {
-        self.bitsets.buffer.ptr.wrapping_byte_add(offset)
-    }
-}
-
 pub struct Host<'a> {
     /// First before `experts`: `OnlineStepDriver`'s `GpuRepackExecutor` drops before `Cards`!
     partial: Option<PartialExpertCache<'a>>,
@@ -317,9 +161,9 @@ impl<'a> Host<'a> {
                 ensure!(engine.gpus.len() == 1, "Ling-3.3 partial expert cache requires 1 coordinator GPU");
                 for &layer in &pinned {
                     ensure!(installed.contains(&layer), "pinned Ling-3.3 layer {layer} missing from installed RTX lane");
-                    ensure!(!partial.layers.contains_key(&layer), "Ling-3.3 layer {layer} cannot be both whole-pinned and partial");
+                    ensure!(!partial.layers().contains_key(&layer), "Ling-3.3 layer {layer} cannot be both whole-pinned and partial");
                 }
-                for &layer in partial.layers.keys() {
+                for &layer in partial.layers().keys() {
                     ensure!(installed.contains(&layer), "partial Ling-3.3 layer {layer} missing from installed RTX lane");
                 }
                 pinned
@@ -330,7 +174,7 @@ impl<'a> Host<'a> {
                 installed
                     .iter()
                     .copied()
-                    .filter(|layer| !partial.layers.contains_key(layer))
+                    .filter(|layer| !partial.layers().contains_key(layer))
                     .collect()
             }
             (None, None) => installed,
@@ -370,13 +214,8 @@ impl<'a> Host<'a> {
             bail!("{reason}");
         }
         let Some(partial) = &mut self.partial else { return Ok(None); };
-        let bitsets_base = partial.bitsets.buffer.ptr;
-        let Some(online) = &mut partial.online else { return Ok(None); };
-        // SAFETY: `partial.bitsets` is owned by `partial` (allocated on GPU 0 covering every
-        // swappable layer's `bitset_device_offset..+bitset_bytes` and disjoint from every layer's
-        // `descriptor_map` and `lane_meta_stage`); `stream` and pairing/drain invariants are
-        // forwarded from this method's `# Safety` contract.
-        unsafe { online.begin_step(bitsets_base, stream).map(Some) }
+        // SAFETY: forwarded from this method's `# Safety` contract.
+        unsafe { partial.begin_step(stream) }
     }
 
     /// After a decode step completes submission: record a non-blocking GPU completion event on `stream`.
@@ -390,33 +229,28 @@ impl<'a> Host<'a> {
     pub unsafe fn end_online_expert_step(&mut self, token: Option<(SwapEpoch, usize)>, stream: *mut c_void) -> Result<()> {
         let Some(token) = token else { return Ok(()); };
         let Some(partial) = &mut self.partial else { return Ok(()); };
-        let Some(online) = &mut partial.online else { return Ok(()); };
         // SAFETY: forwarded from this method's `# Safety` contract.
-        unsafe { online.end_step(token, stream) }
+        unsafe { partial.end_step(token, stream) }
     }
 
     /// Pin the active resident-expert map snapshot across one draft + verify + commit round
     /// (`#1520` Step 4 Option C3).
     pub fn begin_online_expert_round(&mut self) {
         let Some(partial) = &mut self.partial else { return; };
-        let Some(online) = &mut partial.online else { return; };
-        let _ = online.begin_spec_round();
+        partial.begin_round();
     }
 
     /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
     /// while keeping the pinned resident-expert map immutable.
     pub fn pump_online_expert_transfers(&mut self) -> Result<()> {
         let Some(partial) = &mut self.partial else { return Ok(()); };
-        let Some(online) = &mut partial.online else { return Ok(()); };
-        online.pump_transfers()?;
-        Ok(())
+        partial.pump_transfers()
     }
 
     /// Release the active round-level map pin before `accept` (or on error/cancel drop).
     pub fn end_online_expert_round(&mut self) {
         let Some(partial) = &mut self.partial else { return; };
-        let Some(online) = &mut partial.online else { return; };
-        let _ = online.end_spec_round();
+        partial.end_round();
     }
 
     /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,
@@ -427,16 +261,13 @@ impl<'a> Host<'a> {
             bail!("{reason}");
         }
         let Some(partial) = &mut self.partial else { return Ok(()); };
-        let Some(online) = &mut partial.online else { return Ok(()); };
-        online.tick()?;
-        Ok(())
+        partial.tick()
     }
 
     /// Synchronize the async repack stream during orderly shutdown before dropping arenas.
     pub fn drain_online_repack_shutdown(&self) -> Result<()> {
         let Some(partial) = &self.partial else { return Ok(()); };
-        let Some(online) = &partial.online else { return Ok(()); };
-        online.drain_repack_shutdown()
+        partial.drain_repack_shutdown()
     }
 
     #[cfg(test)]
@@ -498,12 +329,11 @@ impl<'a> Host<'a> {
             .map(|(name, owner)| Owner::device(format!("ling33.head.0.scratch.{}", name.replace(' ', "_")), owner.raw_buffer()))
             .collect();
         if let Some(partial) = &self.partial {
-            out.push(Owner::device("ling33.expert_cache.0.bitsets", partial.bitsets.raw_buffer()));
-            out.push(Owner::device("ling33.expert_cache.0.split_rtx_ids", partial.rtx_ids.raw_buffer()));
-            out.push(Owner::device("ling33.expert_cache.0.split_cold_masks", partial.cold_masks.raw_buffer()));
-            out.push(Owner::device("ling33.expert_cache.0.split_hot_shared", partial.hot_plus_shared.raw_buffer()));
-            if let Some(online) = &partial.online {
-                let stage = online.lane_meta_stage_buffer();
+            out.push(Owner::device("ling33.expert_cache.0.bitsets", partial.bitsets().raw_buffer()));
+            out.push(Owner::device("ling33.expert_cache.0.split_rtx_ids", partial.rtx_ids().raw_buffer()));
+            out.push(Owner::device("ling33.expert_cache.0.split_cold_masks", partial.cold_masks().raw_buffer()));
+            out.push(Owner::device("ling33.expert_cache.0.split_hot_shared", partial.hot_plus_shared().raw_buffer()));
+            if let Some(stage) = partial.lane_meta_stage_buffer() {
                 out.push(Owner {
                     id: "ling33.expert_cache.0.lane_meta_stage".into(),
                     card: None,
@@ -642,17 +472,17 @@ impl StepHost for Call<'_, '_> {
         self.count(&call, stream)?;
         let (cfg, job) = (&self.engine.cfg, &mut *self.job);
         if job.decode {
-            if let Some(&(bitset_off, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers.get(&call.layer)) {
+            if let Some(&(bitset_off, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.layer)) {
                 if skip_spark {
                     return Ok(());
                 }
                 ensure!(job.sent.is_none(), "Ling-3.3's step already waits for experts");
                 ensure!(call.wave == 0, "Ling-3.3 partial decode expert call disagrees with wave {}", call.wave);
                 let partial = self.host.partial.as_ref().expect("partial cache present");
-                ensure!(call.rows <= partial.max_rows, "Ling-3.3 partial decode rows {} exceed max_rows {}", call.rows, partial.max_rows);
+                ensure!(call.rows <= partial.max_rows(), "Ling-3.3 partial decode rows {} exceed max_rows {}", call.rows, partial.max_rows());
                 let route_bytes = call.rows.checked_mul(cfg.topk * 4).context("Ling-3.3 partial route bytes overflow")?;
-                let rtx_ids_slice = view(partial.rtx_ids.buffer, 0, route_bytes)?;
-                let cold_masks_slice = view(partial.cold_masks.buffer, 0, call.rows * 4)?;
+                let rtx_ids_slice = view(partial.rtx_ids().buffer, 0, route_bytes)?;
+                let cold_masks_slice = view(partial.cold_masks().buffer, 0, call.rows * 4)?;
                 let bitset_ptr = partial.bitset_ptr(bitset_off);
                 let library = self.engine.lead().stream.device.library;
                 // SAFETY: route_ids, bitset, rtx_ids, and cold_masks are live device buffers of `call.rows` rows on `stream`.
@@ -720,7 +550,7 @@ impl StepHost for Call<'_, '_> {
             return unsafe { cards.enqueue(&call, self.job.phase(), hidden, stream) };
         }
         if self.job.decode && call.gpu == 0 {
-            if let Some(&(_, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers.get(&call.layer)) {
+            if let Some(&(_, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.layer)) {
                 if skip_spark {
                     let cards = self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
                     // SAFETY: complete layer filled in static cache; full RTX execution skips Spark wave.
@@ -730,7 +560,7 @@ impl StepHost for Call<'_, '_> {
                     let partial = self.host.partial.as_ref().expect("partial cache present");
                     let route_bytes = rows.checked_mul(self.engine.cfg.topk * 4).context("Ling-3.3 partial route bytes overflow")?;
                     let out_bytes = rows.checked_mul(hidden * 2).context("Ling-3.3 partial output bytes overflow")?;
-                    (view(partial.rtx_ids.buffer, 0, route_bytes)?, view(partial.hot_plus_shared.buffer, 0, out_bytes)?)
+                    (view(partial.rtx_ids().buffer, 0, route_bytes)?, view(partial.hot_plus_shared().buffer, 0, out_bytes)?)
                 };
                 let cards = self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
                 // Run hot RTX slots overlapped with the in-flight masked Spark wave before `waves.land`.
