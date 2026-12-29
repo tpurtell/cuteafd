@@ -51,6 +51,9 @@ BMS_WRITERS = {
     "bms_seal_from": "compile_gqa_bms_seal_from_launch_rows_aot",
 }
 SUPPORTED_KV_FORMATS: tuple[str, ...] = ("bf16", "fp8")
+# PROGRAMS.json packages the shared target/MTP kernels ahead of launcher admission.
+SERVING_K1_FORMATS = ("i8",)
+SERVING_KV_FORMATS = SUPPORTED_KV_FORMATS + SERVING_K1_FORMATS
 SUPPORTED_CORE_VIEWS: tuple[str, ...] = ("original", "fp8-compact")
 SUPPORTED_DECODE_ROWS: tuple[int, ...] = (64, 128)
 SUPPORTED_SLOT_DTYPES: tuple[str, ...] = ("int32", "int64")
@@ -1685,12 +1688,24 @@ def serving_programs(geometries: Sequence[str]):
         for spec in (GEOMETRY_SPECS[name] for name in selected)
         for cap in SUPPORTED_DECODE_ROWS
     }
-    for family, suffix, op, params, factory in programs(geometries=selected, include_live=False):
+    # Target and native MTP share each writer and sparse reader. The union
+    # exporter adds live twins once, after merging the selected geometries.
+    plan = plan_programs(geometries=selected, include_live=False)
+    by_name = {desc.name: desc for desc in plan}
+    for name in selected:
+        _add_mqa_programs(
+            by_name, GEOMETRY_SPECS[name], SERVING_K1_FORMATS, SUPPORTED_DECODE_ROWS,
+            PREFILL_ROWS, include_live=False, include_dense_mqa=False,
+        )
+    for name in sorted(by_name):
+        desc = by_name[name]
+        suffix, op, params = desc.suffix, desc.op, dict(desc.params)
+        factory = factory_for_descriptor(desc)
         if op == "index_topk" and params["mode"] == "decode":
             if suffix not in heads_by_suffix or params["num_heads"] != heads_by_suffix[suffix]:
                 raise ValueError(f"unexpected NemoChonk indexer {suffix} for {selected}")
             factory = partial(_compile_serving_decode_topk, expected_heads=heads_by_suffix[suffix], **factory.keywords)
-        yield family, suffix, op, params, factory
+        yield desc.family, suffix, op, params, factory
 
 
 def programs(
