@@ -5779,4 +5779,438 @@ pub(super) mod tests {
         library.copy_h2d(mtp_wv_core.suh.buffer, &orig_mtp_wv_suh)?;
         Ok(())
     }
+
+    #[test]
+    fn fitq2_quantized_mtp_pair_projections_dispatch_native_trellis_and_standalone_bf16() -> Result<()> {
+        use crate::families::nemochonk::{
+            experts::RoutedExperts,
+            layers::{
+                carve_dsa_stage, carve_ffn_stage, run_dsa_attention, run_dsa_records_only,
+                CompactOverrides, DsaBatch, DsaKv, LocalLatentCoord,
+            },
+            options,
+            programs::{
+                self, tests::build_complete_nano_fitq2_manifest, MtpPrograms, PhasePrograms,
+            },
+            weights::{fitq2_core_region_plan, LinearWeight, RankWeights},
+            workspace::Workspace,
+        };
+        use crate::shared::{
+            latent_moe::{LatentCoordinator, LatentExpertRoute},
+            memory::device::Device,
+        };
+        use clap::Parser;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_transport::ExpertV2SourceKind;
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{fitq2, weights::RoutedBackend, workspace},
+            plan::families::nemochonk::tests::{
+                flash_params_json, write_real_package_ragged_nemochonk_snapshot,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: options::Args,
+        }
+
+        // Flash geometry (`dim=5632, index_heads=8, latent=1536, num_experts=512`) with compact
+        // layer count and tiny vocab so the fake CPU fixture stays fast while exercising the
+        // exact 4 Flash `fq6` MTP shapes: [128,5632], [1024,5632], [1536,5632], [5632,1536].
+        let mut params = flash_params_json();
+        params["vocab_size"] = json!(512);
+        params["n_layers"] = json!(4);
+        params["hybrid_layer_pattern"] = json!("M-*E");
+        params["dsa"]["sharing"] = json!("off,off,full,off");
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2usize << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        fixture.accept_program_launches(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let cfg = write_real_package_ragged_nemochonk_snapshot(
+            dir.path(),
+            &params,
+            &|_sub_opt, e, full_blocks| if e % 2 == 0 { full_blocks - 1 } else { full_blocks },
+            true,
+            true,
+            false,
+            &|_| {},
+        );
+        let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&cp_view)?;
+        let (mode, mtp_layout, _catalog) = fitq2_core_region_plan(&cfg, &cp_view, 0, 1, true)?;
+        let compact = fitq2::core_projections(&cfg, &cp_view, true, 1)?;
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: SlotClass::X.menu().to_vec(),
+        };
+        let decode_rows = 64usize;
+        let (manifest, entries) =
+            build_complete_nano_fitq2_manifest(&cfg, &cp_view, decode_rows, true)?;
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(manifest)?;
+        let prog_name = |index: u32| entries[index as usize]["name"].as_str().unwrap();
+
+        let make_resolved = |exl3_decode: &str| -> Result<options::Resolved> {
+            let args = Cli::try_parse_from([
+                "nemochonk",
+                "--host-cache-bytes",
+                "0",
+                "--device",
+                "0",
+                "--exl3-decode",
+                exl3_decode,
+                "--max-sequences",
+                "16",
+                "--decode-rows",
+                "64",
+            ])?
+            .args;
+            let mut r = options::resolve_for_checkpoint_view(
+                &args,
+                &cfg,
+                &cp_view,
+                true,
+                0,
+                &fitq2_backend,
+            )?;
+            assert_eq!(r.mtp, 3, "omitted --mtp must default to 3 with quantized MTP pair projections");
+            r.context = 2048;
+            r.decode_graphs = false;
+            r.prefill.unit_rows = 64;
+            r.prefill.waves = 1;
+            Ok(r)
+        };
+        let resolved_exact = make_resolved("exact")?;
+        let resolved_int8 = make_resolved("core:int8")?;
+        let geom = programs::geometry(&cfg, 1)?;
+
+        let mtp_rw = RankWeights::load_mtp(device, &checkpoint, &cfg, mode, 1)?;
+        assert_eq!(mtp_rw.layout().bytes(), mtp_layout.bytes(), "other_bytes must be 0");
+        let mtp_core = mtp_rw.mtp_core(&cfg)?;
+        let idx_w = mtp_core.dsa.indexer.expect("MTP indexer");
+
+        // Give `idx_w.wk` a distinct `suh` byte pattern (matching real checkpoints where
+        // `MTP.in.layers.0.attention.indexer.wk` is distinct from `MTP.in.layers.0.attention.wv`).
+        let trellis_idx = |lw: LinearWeight| match lw {
+            LinearWeight::Trellis { index, .. } => index,
+            other => panic!("expected native LinearWeight::Trellis, got {other:?}"),
+        };
+        let idx_wk_w = mtp_rw.trellis_weight(trellis_idx(idx_w.wk))?;
+        let idx_wqb_w = mtp_rw.trellis_weight(trellis_idx(idx_w.wq_b))?;
+        let down_w = mtp_rw.trellis_weight(trellis_idx(mtp_core.moe.down_proj))?;
+        let up_w = mtp_rw.trellis_weight(trellis_idx(mtp_core.moe.up_proj))?;
+        let shared_w1_w = mtp_rw.trellis_weight(trellis_idx(mtp_core.moe.shared.w1))?;
+        let shared_w2_w = mtp_rw.trellis_weight(trellis_idx(mtp_core.moe.shared.w2))?;
+        assert_eq!(idx_wk_w.shape, [128, 5632]);
+        assert_eq!(idx_wqb_w.shape, [1024, 5632]);
+        assert_eq!(down_w.shape, [1536, 5632]);
+        assert_eq!(up_w.shape, [5632, 1536]);
+        let mut distinct_suh = vec![0u8; idx_wk_w.suh.buffer.bytes];
+        distinct_suh[0] = 0x5a;
+        library.copy_h2d(idx_wk_w.suh.buffer, &distinct_suh)?;
+
+        let stream = Rc::new(Stream::new(device)?);
+        let mtp_ws = Workspace::mtp(device, &cfg, resolved_int8.context, decode_rows, 64)?;
+        let mtp_dsa_cfg = &cfg.mtp.as_ref().expect("mtp").dsa;
+        let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
+
+        for (label, resolved, is_int8) in [
+            ("exact16", &resolved_exact, false),
+            ("int8", &resolved_int8, true),
+        ] {
+            let phase = PhasePrograms::bind(
+                &programs,
+                &cfg,
+                geom,
+                resolved,
+                &mtp_rw,
+                None,
+                cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
+            )?;
+            let mtp_progs = MtpPrograms::bind(device, &programs, geom, resolved, &mtp_rw)?;
+            let mtp_trellis = mtp_progs.trellis.as_ref().expect("MTP trellis programs");
+            assert_eq!(mtp_trellis.has_a8_decode(), is_int8);
+            let expected_scratch = workspace::trellis_scratch_bytes(
+                &cfg, &compact, 0, 1, decode_rows, decode_rows, is_int8, false,
+            )?;
+            assert_eq!(
+                mtp_trellis.body_scratch_bytes() as u64,
+                expected_scratch.mtp,
+                "{label}: MTP trellis scratch must match offline admission byte-for-byte"
+            );
+
+            let mtp_pages = crate::families::nemochonk::mtp::MtpPages::new(
+                &cfg,
+                resolved.kv.draft,
+                4,
+                2,
+                resolved.context,
+                decode_rows,
+                stream.clone(),
+            )?;
+            let mtp_kv = DsaKv::rows(
+                crate::families::nemochonk::state::KvRows::new(
+                    mtp_progs.kv_write.layout.kv_format,
+                    mtp_pages.pages(),
+                    view(
+                        mtp_pages.owner().buffer,
+                        0,
+                        mtp_pages.pages() * mtp_progs.kv_write.layout.page_bytes,
+                    )?,
+                )?,
+                &mtp_progs.kv_write,
+                &mtp_progs.sparse_mqa,
+            )?;
+            let core_suffix = if is_int8 { "_fitq_q4k6_a8_decode" } else { "_fitq_q4k6" };
+
+            for rows in [1usize, 16] {
+                let dsa_st = carve_dsa_stage(&mtp_ws, &cfg, mtp_dsa_cfg.n_heads, rows)?;
+                let mtp_batch = DsaBatch {
+                    kv: mtp_kv,
+                    indexer_cache: Some(mtp_pages.indexer_cache()?),
+                    table_batch: rows,
+                    table_width: 4,
+                    table_stride: 4,
+                    segments: &[],
+                };
+                let compact_ovr = CompactOverrides {
+                    trellis: Some(mtp_trellis),
+                    block_fp8: None,
+                };
+
+                // 1. `run_dsa_records_only`: `idx_w.wk` runs native trellis (NEVER BF16) and Rotates!
+                fixture.record_program_launches(&library)?;
+                // SAFETY: fake CPU device buffers belong to `stream` and remain live.
+                unsafe {
+                    run_dsa_records_only(
+                        &cfg,
+                        &phase,
+                        &mtp_rw,
+                        compact_ovr,
+                        &mtp_ws,
+                        &mtp_core.dsa,
+                        mtp_batch,
+                        mtp_dsa_cfg.n_heads,
+                        mtp_dsa_cfg.norm_eps as f32,
+                        rows,
+                        188,
+                        stream.raw,
+                    )?;
+                }
+                let rec = fixture.program_launches(&library)?;
+                let rec_names: Vec<_> = rec.iter().map(|l| prog_name(l.index)).collect();
+                assert!(
+                    !rec_names.iter().any(|n| n.contains("bf16_projection_k5632_n128")),
+                    "{label} rows={rows}: quantized MTP indexer.wk must not launch BF16 projection: {rec_names:?}"
+                );
+                let idx_wk_core = rec
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k5632_n128_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis indexer.wk in {rec_names:?}"));
+                // Distinct `suh` must force an input rotation immediately before indexer.wk core!
+                assert!(
+                    prog_name(rec[idx_wk_core - 1].index).contains("trellis_input_k5632"),
+                    "{label} rows={rows}: distinct-suh indexer.wk must Rotate before core: {rec_names:?}"
+                );
+                assert_eq!(rec[idx_wk_core - 1].ptrs[0], mtp_ws.plane("x")?.ptr as usize, "records indexer.wk reads plane x");
+                assert_eq!(rec[idx_wk_core - 1].ptrs[1], idx_wk_w.suh.buffer.ptr as usize);
+                assert_eq!(rec[idx_wk_core + 1].ptrs[2], dsa_st[7].ptr as usize, "indexer.wk -> idx_k");
+                assert_ne!(rec[idx_wk_core + 1].ptrs[2], dsa_st[1].ptr as usize, "indexer.wk must not write key plane k");
+
+                // 2. `run_dsa_attention`: native trellis `wq_b` + `wk`, standalone BF16 `weights_proj`!
+                mtp_ws.reset_step_state();
+                let dsa_out = mtp_ws.rows("delta", 0, rows, cfg.dim, 2)?;
+                fixture.record_program_launches(&library)?;
+                // SAFETY: fake CPU device buffers belong to `stream` and remain live.
+                unsafe {
+                    run_dsa_attention(
+                        &cfg,
+                        &phase,
+                        &mtp_rw,
+                        compact_ovr,
+                        &mtp_ws,
+                        &mtp_core.dsa,
+                        mtp_batch,
+                        0,
+                        0,
+                        mtp_dsa_cfg.n_heads,
+                        mtp_dsa_cfg.norm_eps as f32,
+                        mtp_dsa_cfg.topk,
+                        rows,
+                        188,
+                        dsa_out,
+                        stream.raw,
+                    )?;
+                }
+                let attn = fixture.program_launches(&library)?;
+                let attn_names: Vec<_> = attn.iter().map(|l| prog_name(l.index)).collect();
+                assert!(
+                    !attn_names.iter().any(|n| *n == "nemochonk_bf16_pair_k5632_n128_n8"),
+                    "{label} rows={rows}: quantized MTP indexer.wk must NOT launch fused index_kw: {attn_names:?}"
+                );
+                let idx_wqb_core = attn
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k5632_n1024_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis indexer.wq_b in {attn_names:?}"));
+                assert!(
+                    prog_name(attn[idx_wqb_core - 1].index).contains("trellis_input_k5632"),
+                    "{label} rows={rows}: indexer.wq_b must Rotate q_normed before core: {attn_names:?}"
+                );
+                assert_eq!(attn[idx_wqb_core - 1].ptrs[0], dsa_st[4].ptr as usize, "indexer.wq_b reads q_normed");
+                assert_eq!(attn[idx_wqb_core - 1].ptrs[1], idx_wqb_w.suh.buffer.ptr as usize, "indexer.wq_b uses own suh");
+                assert_eq!(attn[idx_wqb_core + 1].ptrs[2], dsa_st[5].ptr as usize, "indexer.wq_b -> idx_q");
+
+                let attn_wk_core = attn
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k5632_n128_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis indexer.wk in {attn_names:?}"));
+                assert!(
+                    prog_name(attn[attn_wk_core - 1].index).contains("trellis_input_k5632"),
+                    "{label} rows={rows}: indexer.wk must Rotate plane x before core: {attn_names:?}"
+                );
+                assert_eq!(
+                    attn[attn_wk_core - 1].ptrs[0],
+                    mtp_ws.plane("x")?.ptr as usize,
+                    "indexer.wk must read plane x"
+                );
+                assert_ne!(
+                    attn[attn_wk_core - 1].ptrs[0],
+                    dsa_st[4].ptr as usize,
+                    "indexer.wk must not read q_normed"
+                );
+                assert_eq!(
+                    attn[attn_wk_core - 1].ptrs[1],
+                    idx_wk_w.suh.buffer.ptr as usize,
+                    "indexer.wk must use its own suh"
+                );
+                assert_eq!(
+                    attn[attn_wk_core + 1].ptrs[2],
+                    dsa_st[7].ptr as usize,
+                    "indexer.wk -> idx_k (dsa_st[7])"
+                );
+                assert_ne!(
+                    attn[attn_wk_core + 1].ptrs[2],
+                    dsa_st[1].ptr as usize,
+                    "indexer.wk must not write key plane k (dsa_st[1])"
+                );
+                let wp = attn
+                    .iter()
+                    .find(|l| prog_name(l.index) == "nemochonk_bf16_projection_k5632_n8")
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing standalone weights_proj in {attn_names:?}"));
+                assert_eq!(wp.scalars[0], rows as u64);
+                assert_eq!(wp.ptrs[0], mtp_ws.plane("x")?.ptr as usize);
+                assert_eq!(wp.ptrs[1], idx_w.weights_proj.ptr as usize);
+                assert_eq!(wp.ptrs[2], dsa_st[8].ptr as usize, "weights_proj -> idx_w_bf16");
+
+                // 3. `LocalLatentCoord::route` + `prepare_shared` + `latent_up`: standalone BF16 F32
+                //    `gate`, native trellis `routed_expert_down_proj`, `shared_experts.{w1,w2}`, and
+                //    `routed_expert_up_proj` with distinct `routed_in` (`shortcut`) vs `shared_in` (`x`)!
+                let ffn_st = carve_ffn_stage(&mtp_ws, &cfg, shared_w, rows)?;
+                let routed_in = mtp_ws.rows("shortcut", 0, rows, cfg.dim, 2)?;
+                let shared_in = mtp_ws.rows("x", 0, rows, cfg.dim, 2)?;
+                assert_ne!(routed_in.ptr, shared_in.ptr, "routed_in and shared_in must be distinct");
+                let routed_out = mtp_ws.rows("delta", 0, rows, cfg.dim, 2)?;
+                let mut experts = RoutedExperts {
+                    partial: None,
+                    trunk: None,
+                    spark: None,
+                    mtp: None,
+                };
+                fixture.record_program_launches(&library)?;
+                // SAFETY: fake CPU device buffers belong to `stream` and remain live; `route`,
+                // `prepare_shared`, and `latent_up` exercise only core weights/programs and do not
+                // touch routed experts.
+                unsafe {
+                    LocalLatentCoord::with_coord(
+                        &cfg,
+                        &phase,
+                        &mtp_progs.clamped_relu2_shared,
+                        shared_w,
+                        &mtp_rw,
+                        compact_ovr,
+                        &mtp_ws,
+                        mtp_core.moe,
+                        &mut experts,
+                        true,
+                        ExpertV2SourceKind::Decode,
+                        None,
+                        |coord| {
+                            let _ = coord.route(0, LatentExpertRoute::Onboarded)?;
+                            coord.prepare_shared(0, true)?;
+                            coord.latent_up(0)?;
+                            Ok(())
+                        },
+                        routed_in,
+                        shared_in,
+                        routed_out,
+                        None,
+                        rows,
+                        188,
+                        stream.raw,
+                        |_, _| Ok(()),
+                    )?;
+                }
+                let moe = fixture.program_launches(&library)?;
+                let moe_names: Vec<_> = moe.iter().map(|l| prog_name(l.index)).collect();
+                assert!(
+                    !moe_names.iter().any(|n| *n == "nemochonk_bf16_pair_k5632_n512_f32_n1536"),
+                    "{label} rows={rows}: quantized MTP down_proj must NOT launch fused route_down: {moe_names:?}"
+                );
+                let gate = moe
+                    .iter()
+                    .find(|l| prog_name(l.index) == "nemochonk_bf16_projection_k5632_n512_f32")
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing standalone gate in {moe_names:?}"));
+                assert_eq!(gate.scalars[0], rows as u64);
+                assert_eq!(gate.ptrs[0], routed_in.ptr as usize, "gate reads routed_in");
+                assert_ne!(gate.ptrs[0], shared_in.ptr as usize, "gate must not read shared_in");
+                assert_eq!(gate.ptrs[1], mtp_core.moe.gate.ptr as usize);
+                assert_eq!(gate.ptrs[2], ffn_st[4].ptr as usize, "gate -> router_logits");
+
+                let down_core = moe
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k5632_n1536_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis down_proj in {moe_names:?}"));
+                assert_eq!(moe[down_core - 1].ptrs[0], routed_in.ptr as usize, "down_proj reads routed_in");
+                assert_ne!(moe[down_core - 1].ptrs[0], shared_in.ptr as usize, "down_proj must not read shared_in");
+                assert_eq!(moe[down_core - 1].ptrs[1], down_w.suh.buffer.ptr as usize, "down_proj uses own suh");
+                assert_eq!(moe[down_core + 1].ptrs[2], ffn_st[2].ptr as usize, "down_proj -> latent_down");
+
+                let shared_w1_core = moe
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k5632_n7168_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis shared.w1 in {moe_names:?}"));
+                assert_eq!(moe[shared_w1_core - 1].ptrs[0], shared_in.ptr as usize, "shared.w1 reads shared_in");
+                assert_ne!(moe[shared_w1_core - 1].ptrs[0], routed_in.ptr as usize, "shared.w1 must not read routed_in");
+                assert_eq!(moe[shared_w1_core - 1].ptrs[1], shared_w1_w.suh.buffer.ptr as usize, "shared.w1 uses own suh");
+                assert_eq!(moe[shared_w1_core + 1].ptrs[2], ffn_st[0].ptr as usize, "shared.w1 -> act");
+
+                let shared_w2_core = moe
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k7168_n5632_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis shared.w2 in {moe_names:?}"));
+                assert_eq!(moe[shared_w2_core - 1].ptrs[0], ffn_st[0].ptr as usize, "shared.w2 reads act");
+                assert_eq!(moe[shared_w2_core - 1].ptrs[1], shared_w2_w.suh.buffer.ptr as usize, "shared.w2 uses own suh");
+                assert_eq!(moe[shared_w2_core + 1].ptrs[2], ffn_st[1].ptr as usize, "shared.w2 -> shared_out");
+
+                let up_core = moe
+                    .iter()
+                    .position(|l| prog_name(l.index) == format!("dense_trellis_k6_trellis_nemochonk_k1536_n5632_s1{core_suffix}"))
+                    .unwrap_or_else(|| panic!("{label} rows={rows}: missing native trellis up_proj in {moe_names:?}"));
+                assert_eq!(moe[up_core - 1].ptrs[0], ffn_st[3].ptr as usize, "up_proj reads latent_sum");
+                assert_eq!(moe[up_core - 1].ptrs[1], up_w.suh.buffer.ptr as usize, "up_proj uses own suh");
+                assert_eq!(moe[up_core + 1].ptrs[2], routed_out.ptr as usize, "up_proj -> routed_out");
+            }
+        }
+        Ok(())
+    }
 }

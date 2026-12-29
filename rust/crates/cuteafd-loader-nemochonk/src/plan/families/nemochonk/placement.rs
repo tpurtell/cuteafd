@@ -320,12 +320,35 @@ pub(super) fn layout(
     match solve(model, input, report, opts, requested) {
         Ok(memory) => memory,
         Err(error) => {
-            report.refuse_placement(
-                format!("NemoChonk placement refused: {error:#}"),
-                "Use more Spark ranks, automatic RTX onboarding, CORE_VIEW=fp8-compact (on checkpoints \
-                 with qscale_weight), a smaller KV format, fewer PREFIX_SLOTS, or a larger --spark-memory-cap.",
-            );
-            empty(vec![format!("{error:#}")])
+            let fits_without_drafter = opts.native_mtp_layers > 0
+                && model.has_mtp()
+                && cuteafd_loader_placement::placement::expert_cache::is_capacity_shortfall(&error)
+                && {
+                    let mut probe_report = report.clone();
+                    let mut without_mtp = opts.clone();
+                    without_mtp.native_mtp_layers = 0;
+                    solve(model, input, &mut probe_report, &mut without_mtp, requested).is_ok()
+                };
+            let (what, how) = if fits_without_drafter {
+                (
+                    format!(
+                        "NemoChonk placement refused: {error:#} \
+                         (fits without the MTP drafter; pass --mtp 0 or SPECULATOR=off)"
+                    ),
+                    "It fits without the MTP drafter: pass --mtp 0 or SPECULATOR=off to serve without it. \
+                     Otherwise use more Spark ranks, automatic RTX onboarding, CORE_VIEW=fp8-compact (on \
+                     checkpoints with qscale_weight), a smaller KV format, fewer PREFIX_SLOTS, or a larger \
+                     --spark-memory-cap.",
+                )
+            } else {
+                (
+                    format!("NemoChonk placement refused: {error:#}"),
+                    "Use more Spark ranks, automatic RTX onboarding, CORE_VIEW=fp8-compact (on checkpoints \
+                     with qscale_weight), a smaller KV format, fewer PREFIX_SLOTS, or a larger --spark-memory-cap.",
+                )
+            };
+            report.refuse_placement(what.clone(), how);
+            empty(vec![what])
         }
     }
 }
@@ -975,12 +998,6 @@ pub(super) fn solve_fitq2(
     );
 
     let mtp = opts.native_mtp_layers > 0 && catalog.has_mtp;
-    if mtp && catalog.mtp_has_quantized_pair_proj {
-        anyhow::bail!(
-            "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
-             BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
-        );
-    }
     if sparks > 0 && catalog.is_ragged {
         anyhow::bail!(
             "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported \

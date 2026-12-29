@@ -1964,12 +1964,16 @@ pub(super) mod tests {
         assert!(orig_names.contains("nemochonk_sparse_mqa_fp8_decode_h16_m64"));
         assert!(orig_names.contains("nemochonk_sparse_mqa_bf16_decode_h16_m64"));
         assert!(orig_names.contains("nemochonk_bf16_projection_k3072_n262144_f32"));
+        assert!(orig_names.contains("nemochonk_bf16_projection_k3072_n4"));
+        assert!(orig_names.contains("nemochonk_bf16_projection_k3072_n512_f32"));
         assert!(orig_names.contains("nemochonk_expert_input_quant_h768"));
         assert!(!orig_names.iter().any(|n| n.starts_with("nemochonk_mxfp8_")));
 
         let flash_cfg = options::tests::flash_config();
         let flash = options::resolve(&orig_args, &flash_cfg, true, 2)?;
         let flash_names = required_program_names(&flash_cfg, &flash)?;
+        assert!(flash_names.contains("nemochonk_bf16_projection_k5632_n8"));
+        assert!(flash_names.contains("nemochonk_bf16_projection_k5632_n512_f32"));
         assert!(flash_names.contains("nemochonk_expert_input_quant_h1536"));
         assert!(flash_names.contains("nemochonk_router_logit"));
 
@@ -3196,7 +3200,7 @@ pub(super) mod tests {
                 "conv_width": conv_w,
                 "value_width": val_w,
                 "max_rows": cap,
-                "decay_lower_bound": null,
+                "decay_lower_bound": geom.decay_lower_bound(),
             });
             if decode {
                 g["replay_rows"] = json!(cap);

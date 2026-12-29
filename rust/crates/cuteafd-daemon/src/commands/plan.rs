@@ -2627,23 +2627,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     // --include-speculator asks for the drafter by name: where it does not run, its own refusal gives the reason.
     let lfm3_without = (family == "lfm3" && !args.include_speculator).then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
         args.rtx, args.kv.lfm3.full.bms_layout().is_some())).flatten();
-    let nemochonk_mtp_without = (family == "nemochonk"
-        && !args.include_speculator
-        && !args.explicit_settings.contains("native_mtp_layers"))
-        .then(|| {
-            let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
-                snapshot,
-                args.attention.core_view,
-            )
-            .ok()?;
-            let manifest = view.fitq2()?;
-            cuteafd_loader_nemochonk::families::nemochonk::fitq2::mtp_has_quantized_pair_proj(manifest)
-                .then_some(
-                    "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj \
-                     (fused-only sibling BF16 pair kernels); disabling automatic MTP drafting",
-                )
-        })
-        .flatten();
     let default = match family {
         "minimax_m3" | "inkling2" | "ergo" | "ling33" => "dspark",
         "inkling2_mini" => "dflash2",
@@ -2691,7 +2674,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             && cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::bundled_dspark(
                 &cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
         // Families declaring `Family::native_mtp()` draft with their bundled MTP layer when weights exist.
-        _ if declared_has_mtp && nemochonk_mtp_without.is_none() => "mtp",
+        _ if declared_has_mtp => "mtp",
         _ => "off",
     };
     if family == "qwen4_moe" && !args.no_speculator && default == "dflash2" {
@@ -2722,7 +2705,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         });
     }
     if let Some(reason) = lfm3_without.filter(|_| automatic) { eprintln!("note: LFM3 serves without a drafter: {reason}"); }
-    if let Some(reason) = nemochonk_mtp_without.filter(|_| automatic) { eprintln!("note: {reason}"); }
     if args.speculator == "auto" && family != "qwen4" { args.speculator = default.into(); }
     anyhow::ensure!(["auto", "off", "mtp", "dspark", "dflash2", "dfly2"].contains(&args.speculator.as_str()), "unknown SPECULATOR={}", args.speculator);
     anyhow::ensure!(!(args.no_speculator && args.include_speculator), "--no-speculator conflicts with --include-speculator");
@@ -3519,7 +3501,7 @@ mod tests {
     }
 
     #[test]
-    fn nemochonk_fitq2_quantized_mtp_pair_proj_auto_disables_and_explicit_keeps_mtp() {
+    fn nemochonk_fitq2_quantized_mtp_pair_proj_defaults_to_mtp_and_honors_off() {
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
             tiny_params_json, write_real_package_ragged_nemochonk_snapshot,
         };
@@ -3536,14 +3518,13 @@ mod tests {
         );
         let empty = std::collections::BTreeMap::new();
 
-        // Omitted `--speculator` / `--native-mtp-layers` resolves cleanly to `("off", 0)`.
+        // Omitted `--speculator` / `--native-mtp-layers` defaults to `("mtp", 3)` (#1629).
         let mut auto_req = args(dir.path(), 2, false);
         resolve_speculator(&mut auto_req, dir.path(), "nemochonk", &empty).unwrap();
-        assert_eq!(auto_req.speculator, "off");
-        assert_eq!(auto_req.native_mtp_layers, 0);
+        assert_eq!(auto_req.speculator, "mtp");
+        assert_eq!(auto_req.native_mtp_layers, 3);
 
-        // Explicit `--speculator mtp` or `--native-mtp-layers 3` retains `("mtp", 3)` so the
-        // planner fails closed with the quantized-pair-proj refusal.
+        // Explicit `--speculator mtp` and `--native-mtp-layers 3` resolve cleanly to `("mtp", 3)`.
         let mut explicit_spec = args(dir.path(), 2, false);
         explicit_spec.speculator = "mtp".into();
         resolve_speculator(&mut explicit_spec, dir.path(), "nemochonk", &empty).unwrap();
@@ -3556,6 +3537,13 @@ mod tests {
         resolve_speculator(&mut explicit_depth, dir.path(), "nemochonk", &empty).unwrap();
         assert_eq!(explicit_depth.speculator, "mtp");
         assert_eq!(explicit_depth.native_mtp_layers, 3);
+
+        // Explicit `--no-speculator` / `--speculator off` disables MTP cleanly.
+        let mut off_req = args(dir.path(), 2, false);
+        off_req.no_speculator = true;
+        resolve_speculator(&mut off_req, dir.path(), "nemochonk", &empty).unwrap();
+        assert_eq!(off_req.speculator, "off");
+        assert_eq!(off_req.native_mtp_layers, 0);
     }
 
     #[test]

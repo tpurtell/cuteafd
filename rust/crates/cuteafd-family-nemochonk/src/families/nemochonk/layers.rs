@@ -721,8 +721,21 @@ pub unsafe fn run_dsa_records_only(
             let idx_cache = dsa_batch
                 .indexer_cache
                 .context("DSA block with indexer lacks indexer_cache")?;
-            let wk_prog = phase.bf16(d, cfg.dsa.head_dim, NemoChonkProjectionOutput::Bf16)?;
-            wk_prog.launch(rows, x, idx_w.wk, idx_k, stream)?;
+            project_linear_with_prev(
+                phase,
+                weights,
+                compact,
+                ws,
+                rows,
+                sm_count,
+                idx_w.wk,
+                x,
+                SLOT_X,
+                idx_k,
+                false,
+                Some(dsa_w.wv),
+                stream,
+            )?;
             phase.index_k_write.launch(
                 rows,
                 pages,
@@ -863,7 +876,29 @@ pub unsafe fn run_dsa_attention(
                 stream,
             )?;
             project_linear(phase, weights, compact, ws, rows, sm_count, idx_w.wq_b, q_normed, SLOT_DSA_QN, idx_q, false, stream)?;
-            phase.index_kw.launch(rows, x, [idx_w.wk, idx_w.weights_proj], [idx_k, idx_w_bf16], stream)?;
+            match idx_w.wk {
+                LinearWeight::Bf16 { weight, .. } => {
+                    phase.index_kw.launch(rows, x, [weight, idx_w.weights_proj], [idx_k, idx_w_bf16], stream)?;
+                }
+                idx_wk => {
+                    project_linear(
+                        phase,
+                        weights,
+                        compact,
+                        ws,
+                        rows,
+                        sm_count,
+                        idx_wk,
+                        x,
+                        SLOT_X,
+                        idx_k,
+                        false,
+                        stream,
+                    )?;
+                    let weights_prog = phase.bf16(d, idx_heads, NemoChonkProjectionOutput::Bf16)?;
+                    weights_prog.launch(rows, x, idx_w.weights_proj, idx_w_bf16, stream)?;
+                }
+            }
             phase.index_q_quant.launch(
                 rows,
                 NemoChonkIndexQQuant::default_weights_scale(idx_heads)?,
@@ -1187,18 +1222,55 @@ where
     }
 
     fn route(&mut self, _layer: usize, _route: LatentExpertRoute) -> Result<Self::Routes> {
-        // One launch: the gate and `down_proj`, whose rows `latent_down` hands on.
+        // One launch when `down_proj` is BF16 (fused `route_down`); when `down_proj` is quantized
+        // (e.g. FITQ 2.0 `fq6` MTP), launch standalone BF16 F32 `gate` plus native `down_proj`.
         // SAFETY: `self.router_logits`, `self.latent_down`, `self.topk_ids`, and `self.topk_weights` are disjoint
         // bounds-checked views carved by `carve_ffn_stage`; `LocalLatentCoord::with_coord` guarantees
         // `self.routed_in`, `self.moe`, and `self.stream` are valid on the active device.
         unsafe {
-            self.phase.route_down.launch(
-                self.rows,
-                self.ws.widen(self.routed_in, self.phase.route_down.pair.x_rows(self.rows), self.cfg.dim * 2)?,
-                [self.moe.gate, self.moe.down_proj],
-                [self.router_logits, self.latent_down],
-                self.stream,
-            )?;
+            match self.moe.down_proj {
+                LinearWeight::Bf16 { weight, .. } => {
+                    self.phase.route_down.launch(
+                        self.rows,
+                        self.ws.widen(
+                            self.routed_in,
+                            self.phase.route_down.pair.x_rows(self.rows),
+                            self.cfg.dim * 2,
+                        )?,
+                        [self.moe.gate, weight],
+                        [self.router_logits, self.latent_down],
+                        self.stream,
+                    )?;
+                }
+                down_proj => {
+                    let gate_prog = self.phase.bf16(
+                        self.cfg.dim,
+                        self.cfg.moe.num_experts,
+                        NemoChonkProjectionOutput::F32,
+                    )?;
+                    gate_prog.launch(
+                        self.rows,
+                        self.routed_in,
+                        self.moe.gate,
+                        self.router_logits,
+                        self.stream,
+                    )?;
+                    project_linear(
+                        self.phase,
+                        self.weights,
+                        self.compact,
+                        self.ws,
+                        self.rows,
+                        self.sm_count,
+                        down_proj,
+                        self.routed_in,
+                        SLOT_X,
+                        self.latent_down,
+                        false,
+                        self.stream,
+                    )?;
+                }
+            }
             self.phase.router.launch(
                 self.rows,
                 self.router_logits,
@@ -2129,13 +2201,24 @@ impl<'a> StepCtx<'_, 'a> {
         let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
         let (latent_down, router_logits, topk_ids, topk_weights, wire_quant) =
             (st[2], st[4], st[5], st[6], st[7]);
+        let LinearWeight::Bf16 { weight: down_proj, .. } = moe.down_proj else {
+            bail!(
+                "NemoChonk trunk sublayer {sublayer} routed_expert_down_proj must be BF16 \
+                 (got {:?}); quantized down_proj is dispatched on MTP via LocalLatentCoord::route",
+                moe.down_proj
+            );
+        };
         // SAFETY: `latent_down`, `router_logits`, `topk_ids`, and `topk_weights` are disjoint
         // bounds-checked stage views of `self.ws`; caller guarantees `routed_in`, `moe`, and `self.stream` are live.
         unsafe {
             self.phase.route_down.launch(
                 self.rows,
-                self.ws.widen(routed_in, self.phase.route_down.pair.x_rows(self.rows), self.cfg.dim * 2)?,
-                [moe.gate, moe.down_proj],
+                self.ws.widen(
+                    routed_in,
+                    self.phase.route_down.pair.x_rows(self.rows),
+                    self.cfg.dim * 2,
+                )?,
+                [moe.gate, down_proj],
                 [router_logits, latent_down],
                 self.stream,
             )?;
