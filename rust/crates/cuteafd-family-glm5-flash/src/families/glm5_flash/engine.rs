@@ -422,7 +422,8 @@ pub enum IndexCache {
     Keys,
     /// The pooled keys alone, plus a tail of at most three BF16 key | gate rows per sequence and
     /// MLA layer (`glmf_index_producer_c_*`, `glmf_kda_commit_c`): 6,172 B per token, the same
-    /// pooled keys bit for bit. A two-GPU head split keeps `keys`.
+    /// pooled keys bit for bit. Supported on one GPU and on two GPUs under `context` (always),
+    /// `heads`, and `layers` (`auto` keeps `keys` under `heads`/`layers`).
     Compact,
 }
 
