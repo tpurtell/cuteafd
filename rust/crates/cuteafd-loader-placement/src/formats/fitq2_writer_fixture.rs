@@ -104,7 +104,7 @@ mod tests {
     const LAYERS: [(&str, &[usize]); 3] = [
         ("model.layers.0.mlp", &[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]),
         ("model.layers.1.mlp", &[FITQ_FQ1P25, FITQ_FQ2]),
-        ("model.layers.2.mlp", &[FITQ_FQ1P25, FITQ_FQ1P25]),
+        ("model.layers.2.mlp", &[FITQ_FQ1P25]),
     ];
     /// `(gate/up code, down code)` per expert, as the Python fixture writes them.
     const CODES: [[(usize, usize); 4]; 3] = [
@@ -146,8 +146,8 @@ mod tests {
         Ok(())
     }
 
-    /// The per-layer planner orders each layer's own codes by tile bytes: 3 tiers for layer 0, the
-    /// low + standard pair for layer 1 and the canonical flat `[x, x]` (slot 1 empty) for layer 2.
+    /// The per-layer planner orders each layer's own codes by tile bytes: 3 slots for layer 0, 2 for
+    /// layer 1 and 1 for layer 2, over one expert stride.
     #[test]
     fn per_layer_planner_stages_three_two_and_flat_layers() -> Result<()> {
         let (_dir, view) = view()?;
@@ -160,7 +160,7 @@ mod tests {
                     staged.verify_accounting()?;
                     let markers: Vec<usize> = staged.tiers.iter().map(|t| t.marker as usize).collect();
                     assert_eq!(markers, *tiers, "{prefix}");
-                    assert_eq!(staged.descriptor_map.len(), 3 * 4 * tiers.len(), "{prefix}");
+                    assert_eq!(staged.descriptor_map.len(), 3 * 4, "{prefix}");
                     for (index, tier) in staged.tiers.iter().enumerate() {
                         assert_eq!(tier.tile_bytes, tile_bytes(tier.marker as usize));
                         assert_eq!(tier.srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
@@ -168,16 +168,14 @@ mod tests {
                         let fc2 = CODES[layer].iter().filter(|(_, c)| tiers.iter().position(|t| t == c) == Some(index)).count();
                         assert_eq!((tier.gate_count, tier.up_count, tier.down_count), (fc1, fc1, fc2), "{prefix} tier {index}");
                     }
-                    // Every expert's descriptor names the slot of its own code, never the flat form's empty slot.
+                    // Every expert's descriptor names the slot of its own code.
                     for (expert, &(fc1, fc2)) in CODES[layer].iter().enumerate() {
                         for (row, code) in [(0, fc1), (1, fc1), (2, fc2)] {
-                            let word = staged.descriptor_map[row * 4 * tiers.len() + expert];
+                            let word = staged.descriptor_map[row * 4 + expert];
                             let slot = tiers.iter().position(|&t| t == code).unwrap();
                             assert_eq!(word >> 9, slot as i32, "{prefix} expert {expert} row {row}");
                         }
                     }
-                    // Padding columns stay -1.
-                    assert!(staged.descriptor_map.chunks(4 * tiers.len()).all(|row| row[4..].iter().all(|&w| w == -1)));
                     assert_eq!(staged.matrix_bytes.tiles, tiles(layer, world), "{prefix}");
                 }
                 let routed: Vec<_> = plan.values().collect();
@@ -208,55 +206,30 @@ mod tests {
 
     /// #1053 (a3): the slot ABI plans each layer's own codes (3, 2 and 1 slots, no empty sibling)
     /// over one expert stride: `3 x E` descriptors, one rotation set (zero replicated bytes), one
-    /// sign destination per projection, and each EP rank only the codes its experts use. It prices
-    /// below the paired layout by exactly the replicas and the dead descriptor columns.
+    /// sign destination per projection, and each EP rank only the codes its experts use.
     #[test]
     fn slot_abi_plans_per_layer_slots_over_one_expert_stride() -> Result<()> {
-        use crate::formats::fitq2::{
-            fitq2_routed_abi, plan_routed_layer_staging_abi, plan_routed_staging_abi,
-            Fitq2RoutedAbi,
-        };
+        use crate::formats::fitq2::plan_routed_layer_staging_ep;
         let (_dir, view) = view()?;
-        assert_eq!(fitq2_routed_abi(&view)?, Fitq2RoutedAbi::Slots);
         let expected: [&[usize]; 3] = [&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], &[FITQ_FQ1P25, FITQ_FQ2], &[FITQ_FQ1P25]];
         for world in [1, 2] {
-            let slots = plan_routed_staging_abi(&view, world, 0, false, false, ExpertTileOrder::InputMajor,
-                Fitq2RoutedAbi::Slots)?;
-            let paired = plan_routed_staging(&view, world, 0, false, false, ExpertTileOrder::InputMajor)?;
+            let slots = plan_routed_staging(&view, world, 0, false, false, ExpertTileOrder::InputMajor)?;
             for (layer, codes) in expected.iter().enumerate() {
-                let prefix = format!("model.layers.{layer}.mlp");
-                let (plan, legacy) = (&slots[&prefix], &paired[&prefix]);
-                assert_eq!(plan.abi, Fitq2RoutedAbi::Slots);
+                let plan = &slots[&format!("model.layers.{layer}.mlp")];
                 assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), *codes);
                 assert!(plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0));
                 assert_eq!((plan.descriptor_map.len(), plan.replicated_rotation_bytes), (3 * 4, 0));
                 assert!(plan.descriptor_map.iter().all(|&word| word >= 0), "every expert resident at stride E");
                 assert!(plan.projections.iter().all(|p| p.in_signs_destinations.len() == 1
                     && p.out_signs_destinations.len() == 1));
-                assert_eq!(plan.matrix_bytes, legacy.matrix_bytes);
-                let region = |plan: &RoutedLayerStaging, name: &str| plan.arena_regions.iter()
-                    .find(|(n, _)| n == name).map(|(_, bytes)| *bytes).unwrap();
-                let copies = legacy.tiers.len();
-                for name in ["gate_suh", "up_suh", "down_svh", "intermediate_rotations"] {
-                    assert_eq!(region(plan, name) * copies, region(legacy, name), "{prefix} {name}");
-                }
-                assert_eq!(region(plan, "descriptor_map") * copies, region(legacy, "descriptor_map"));
-                assert_eq!(legacy.descriptor_bytes - plan.descriptor_bytes, (3 * 4 * (copies - 1) * 4) as u64);
-                // The paired layout is serialized exactly as before #1053 (no abi key).
-                assert!(!serde_json::to_string(legacy)?.contains("\"abi\""));
-                assert!(serde_json::to_string(plan)?.contains("\"abi\":\"slots\""));
             }
             let slot_refs = slots.values().collect::<Vec<_>>();
-            let paired_refs = paired.values().collect::<Vec<_>>();
-            let (s, p) = (resident_accounting(&[], &[], &slot_refs)?, resident_accounting(&[], &[], &paired_refs)?);
-            assert_eq!(s.routed_replicated_rotation_bytes, 0);
-            assert_eq!(s.routed_matrix_bytes, p.routed_matrix_bytes);
-            assert!(s.total_resident_bytes < p.total_resident_bytes);
+            assert_eq!(resident_accounting(&[], &[], &slot_refs)?.routed_replicated_rotation_bytes, 0);
         }
         // EP2 over layer 0: experts 0-1 use fq1p25 + fq1p75, experts 2-3 fq2 (FC1) and fq1p75 + fq2 (FC2).
         for (ep_rank, codes) in [(0, vec![FITQ_FQ1P25, FITQ_FQ1P75]), (1, vec![FITQ_FQ1P75, FITQ_FQ2])] {
-            let plan = plan_routed_layer_staging_abi(&view, "model.layers.0.mlp", 1, 0, 2, ep_rank, false, false,
-                ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots)?;
+            let plan = plan_routed_layer_staging_ep(&view, "model.layers.0.mlp", 1, 0, 2, ep_rank, false, false,
+                ExpertTileOrder::InputMajor)?;
             assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), codes);
             assert_eq!(plan.descriptor_map.len(), 3 * 2);
         }

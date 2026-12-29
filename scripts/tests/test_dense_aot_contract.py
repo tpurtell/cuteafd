@@ -697,7 +697,7 @@ def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path)
 
 
 def test_routed_fitq_markers_reject_legacy_glm_flash_packages(tmp_path, monkeypatch):
-    """Routed .fitq markers select exl3-glmf-k4q4k6-fitq on both scopes; mixed or non-Flash FITQ fails closed."""
+    """A GLM Flash EXL3 checkpoint with routed .fitq markers is refused."""
     import json
     import pytest
     monkeypatch.setenv('HF_HOME', str(tmp_path))

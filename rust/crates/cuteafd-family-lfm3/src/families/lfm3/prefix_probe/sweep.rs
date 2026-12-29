@@ -90,6 +90,7 @@ pub(super) fn check(
                 "decode",
                 1,
                 width,
+                false,
             )?;
             compare(
                 "verify",
@@ -125,6 +126,7 @@ pub(super) fn check(
             "decode",
             width,
             width,
+            false,
         )?;
         compare(
             "decode",

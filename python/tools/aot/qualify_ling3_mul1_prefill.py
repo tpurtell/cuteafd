@@ -45,7 +45,7 @@ def validate_pair(root: Path, world: int, activation_class: str, revision: str) 
                 or meta.get("buffers", {}).get("fc2", {}).get("dtype") != "torch.float16"
                 or any(k in meta for k in ("ling_class", "descriptor_rows", "row_addresses",
                                            "input_format", "decode_schedule", "token_major_rotation",
-                                           "fitq_ws_a8", "fitq_ws_a16_fused_sum"))):
+                                           "fitq_ws_a8"))):
             raise ValueError(f"Ling {precision} prefill requires the packed BF16 input and class activation")
         objects = meta.get("objects", [])
         if ([obj["label"] for obj in objects] != ["v41_exl3_core", "v41_exl3_sum"]

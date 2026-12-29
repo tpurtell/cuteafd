@@ -510,12 +510,7 @@ fn layout_for_experts(
                         return empty(notes);
                     }
                     report.exl3_decode = Some(launch.decode.clone());
-                    let experts = fitq2_experts(launch.bank.routed);
-                    if catalog.routed != Some(launch.bank.routed) {
-                        notes.push(format!("this build has no expert programs of the smallest slot class that decodes this \
-                            package; {} of a wider class run it", experts.package));
-                    }
-                    report.experts = Some(experts);
+                    report.experts = Some(fitq2_experts(launch.bank.routed));
                     Some(launch)
                 }
                 Err(error) => {

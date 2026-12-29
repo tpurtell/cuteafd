@@ -197,7 +197,7 @@ fn fill(
 
     let dense: u64 = inputs.dense.cards.iter().map(|c| c.arena.bytes() as u64).sum();
     let sparks = inputs.spark_experts.iter().map(|ranks| ranks.iter()
-        .map(|rank| SparkCharge { experts: rank.experts, owners: rank.owners, runtime: rank.runtime }).collect()).collect::<Vec<_>>();
+        .map(|rank| SparkCharge { experts: rank.experts, owners: rank.owners, runtime: rank.runtime, load: Ok(rank.load) }).collect()).collect::<Vec<_>>();
     let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &sparks)?;
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
     report.bytes_by_owner.insert("routed expert weights".into(), experts.total);

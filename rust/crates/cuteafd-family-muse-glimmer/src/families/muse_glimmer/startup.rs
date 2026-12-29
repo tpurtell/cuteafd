@@ -40,6 +40,8 @@ use std::{collections::BTreeSet, path::Path, rc::Rc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FitqProgramFilter {
+    cores: BTreeSet<String>,
+    decode_inputs: BTreeSet<String>,
     inputs: BTreeSet<usize>,
     outputs: BTreeSet<(usize, &'static str)>,
     tp2: bool,
@@ -55,11 +57,26 @@ impl FitqProgramFilter {
         include_a8_decode: bool,
     ) -> Self {
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+        let mut cores = BTreeSet::new();
+        let mut decode_inputs = BTreeSet::new();
         let mut inputs = BTreeSet::new();
         let mut outputs = BTreeSet::new();
         for d in dense {
             let [n, k] = d.local_shape;
             inputs.insert(k);
+            let book = cuteafd_loader_io::Exl3Codebook::FitqF32.native_name(d.marker as usize);
+            let shape = match d.stem.rsplit('.').next().unwrap() {
+                "q_proj" | "gate_proj" if d.stem.contains(".self_attn.") => "q",
+                "k_proj" | "v_proj" => "kv",
+                "o_proj" => "o",
+                "gate_proj" | "up_proj" => "mlp_gu",
+                "down_proj" => "mlp_down",
+                _ => unreachable!("validated Glimmer dense inventory"),
+            };
+            let tp = if tp2 { "_tp2" } else { "" };
+            let suffix = if d.marker == 8 { "_k8" } else { "" };
+            cores.insert(format!("{shape}{tp}_{book}{suffix}"));
+            decode_inputs.insert(format!("trellis_input_k{k}_{book}_a8_decode"));
             let dtype = if d.side == TrellisSide::Input {
                 "f32"
             } else {
@@ -68,6 +85,8 @@ impl FitqProgramFilter {
             outputs.insert((n, dtype));
         }
         Self {
+            cores,
+            decode_inputs,
             inputs,
             outputs,
             tp2,
@@ -76,11 +95,7 @@ impl FitqProgramFilter {
         }
     }
 
-    /// Match only Muse-Glimmer FITQ2-K6 dense programs and their H128 transform
-    /// dependencies (`trellis_glimmer_*_fitq_q4k6[_a8|_a8_decode][_live]`,
-    /// `trellis_input_k*_bf16_fitq2[_live]`, `trellis_output_n*_{bf16,f32}[_live]`,
-    /// and Glimmer `h128` helpers). Excludes natural-order `trellis_input_k*_bf16`
-    /// and every other family's `fitq_q4k6` programs (`qwen4moe_*`, `glmf_*`, `nemochonk_*`, etc.).
+    /// Load the rank's exact shape/code pairs and shared FITQ2 transforms.
     pub(super) fn matches(&self, name: &str) -> bool {
         if self.inputs.is_empty() && self.outputs.is_empty() {
             return false;
@@ -93,16 +108,13 @@ impl FitqProgramFilter {
             if rest.contains("_tp2_") != self.tp2 {
                 return false;
             }
-            if rest.ends_with("_fitq_q4k6") {
-                return true;
-            }
-            if self.include_a8 && rest.ends_with("_fitq_q4k6_a8") {
-                return true;
-            }
-            if self.include_a8_decode && rest.ends_with("_fitq_q4k6_a8_decode") {
-                return true;
-            }
-            return rest.contains("h128");
+            return self.cores.contains(rest)
+                || (self.include_a8 && rest.strip_suffix("_a8").is_some_and(|s| self.cores.contains(s)))
+                || (self.include_a8_decode && rest.strip_suffix("_a8_decode").is_some_and(|s| self.cores.contains(s)))
+                || rest.contains("h128");
+        }
+        if self.include_a8_decode && self.decode_inputs.contains(base) {
+            return true;
         }
         if let Some(rest) = base.strip_prefix("glimmer_") {
             return rest.contains("h128")
@@ -114,12 +126,7 @@ impl FitqProgramFilter {
         {
             let width = rest
                 .strip_suffix("_bf16_fitq2")
-                .or_else(|| rest.strip_suffix("_bf16_h128"))
-                .or_else(|| {
-                    self.include_a8_decode
-                        .then(|| rest.strip_suffix("_fitq_q4k6_a8_decode"))
-                        .flatten()
-                });
+                .or_else(|| rest.strip_suffix("_bf16_h128"));
             return width
                 .and_then(|s| s.parse::<usize>().ok())
                 .is_some_and(|k| self.inputs.contains(&k));
@@ -736,33 +743,52 @@ mod tests {
     use super::*;
 
     fn test_filter(tp2: bool, include_a8: bool, include_a8_decode: bool) -> FitqProgramFilter {
-        if tp2 {
-            FitqProgramFilter {
-                inputs: BTreeSet::from([2048, 6656, 9984]),
-                outputs: BTreeSet::from([
-                    (128, "bf16"),
-                    (2048, "bf16"),
-                    (6656, "f32"),
-                    (9984, "bf16"),
-                ]),
-                tp2: true,
-                include_a8,
-                include_a8_decode,
-            }
-        } else {
-            FitqProgramFilter {
-                inputs: BTreeSet::from([4096, 6656, 19968]),
-                outputs: BTreeSet::from([
-                    (256, "bf16"),
-                    (4096, "bf16"),
-                    (6656, "bf16"),
-                    (19968, "bf16"),
-                ]),
-                tp2: false,
-                include_a8,
-                include_a8_decode,
+        use cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::GLIMMER_EXPORT_SHAPES;
+        let mut filter = FitqProgramFilter::for_rank(&[], tp2, include_a8, include_a8_decode);
+        for &(shape, k, n, _, dtype) in GLIMMER_EXPORT_SHAPES {
+            if shape.ends_with("_tp2") == tp2 {
+                let stem = shape.strip_prefix("glimmer_").unwrap();
+                filter.cores.insert(format!("{stem}_fitq_q4k6"));
+                filter.decode_inputs.insert(format!("trellis_input_k{k}_fitq_q4k6_a8_decode"));
+                filter.inputs.insert(k);
+                filter.outputs.insert((n, dtype));
             }
         }
+        filter
+    }
+
+    #[test]
+    fn mixed_dense_filter_matches_only_requested_shape_code_pairs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture_with_codes(
+            dir.path(), None, |_, stem| {
+                if stem.ends_with(".q_proj") {
+                    "plain8"
+                } else if stem.ends_with(".down_proj") {
+                    "fq2p5"
+                } else {
+                    "fq6"
+                }
+            },
+        )?;
+        let ck = Checkpoint::open(dir.path())?;
+        for (world, tp, k) in [(1, "", 19968), (2, "_tp2", 9984)] {
+            let layout = ck.weights(0, world)?;
+            let filter = FitqProgramFilter::for_rank(&layout.dense, world == 2, true, true);
+            let matches = |s: &str| filter.matches(&format!("dense_trellis_k6_trellis_{s}"));
+            for suffix in ["", "_live", "_a8", "_a8_decode", "_a8_decode_live"] {
+                // Q and attention gate have identical geometry and different codes.
+                assert!(matches(&format!("glimmer_q{tp}_fitq_plain8_k8{suffix}")));
+                assert!(matches(&format!("glimmer_q{tp}_fitq_q4k6{suffix}")));
+                assert!(matches(&format!("glimmer_mlp_down{tp}_fitq_q3k2p5{suffix}")));
+                assert!(!matches(&format!("glimmer_kv{tp}_fitq_plain8_k8{suffix}")));
+                assert!(!matches(&format!("glimmer_mlp_down{tp}_fitq_q4k6{suffix}")));
+            }
+            assert!(matches("input_k6656_fitq_plain8_a8_decode_live"));
+            assert!(matches(&format!("input_k{k}_fitq_q3k2p5_a8_decode")));
+            assert!(!matches(&format!("input_k{k}_fitq_q4k6_a8_decode")));
+        }
+        Ok(())
     }
 
     #[test]

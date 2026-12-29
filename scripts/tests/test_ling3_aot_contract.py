@@ -514,8 +514,10 @@ def _ling33_step_programs():
     """The names in `required` of the Ling-3.3 loader (`programs.rs`), at every KV format, KDA state, number of cards
     and decode width it takes. The planner asks for them without the live twins (`Twins::Planned`)."""
     source = (ROOT / "rust/crates/cuteafd-loader-ling33/src/families/ling33/programs.rs").read_text()
+    shared = (ROOT / "rust/crates/cuteafd-loader-placement/src/plan/fitq_programs.rs").read_text()
     constants = {"LIVE": "", "PREFILL_CAPACITY": re.search(r"PREFILL_CAPACITY: usize = (\d+);", source)[1]}
-    assert 'LIVE: &str = "_live"' in source
+    assert "pub use cuteafd_loader_placement::plan::fitq_programs::{Purpose, Twins, LIVE};" in source
+    assert 'LIVE: &str = "_live"' in shared
     tags = re.findall(r'MlaKvLayout::\w+ => "(\w+)"', source)
     assert len(tags) == 8
     body = re.search(r"pub fn required\(.*?\n}\n", source, re.S)[0]
@@ -694,17 +696,14 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     registry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(registry)
     assert len(classes) == 2
-    for checkpoint, slot_class in (("ling33-4bpw", "H"), ("ling33-2bpw", "M")):
+    for checkpoint, slot_class in (("ling33-4bpw", "X"), ("ling33-2bpw", "M")):
         stored = {dense.FITQ_EXTRA_CODES[code][1] for code in checkpoints[checkpoint]["experts"]}
-        menus = {name: set(menu) for name, menu in registry.FITQ_SLOT_CLASSES.items()}
-        menus["H"].add(1035)  # Class H holds fq5, whose INT8 decode is class X's.
-        assert next(name for name, menu in menus.items() if stored <= menu) == slot_class
+        assert next(name for name, menu in registry.FITQ_SLOT_CLASSES.items() if stored <= set(menu)) == slot_class
         menu = registry.FITQ_SLOT_CLASSES[slot_class]
         for geometry in classes:
             package = jobs[f"exl3/exl3-{geometry}-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"]
             assert option(package, "--geometry") == geometry and option(package, "--bits") == ",".join(map(str, menu))
             assert "--fitq-a8-decode" in package and "--layouts" not in package  # both layouts, rtx-tp1 and rtx-tp2
-            assert stored <= set(registry.FITQ_SLOT_CLASSES[registry.fitq_slot_a8_decode(geometry, slot_class)])
     for geometry in ("ling33", "ling33_post10"):
         assert option(jobs[f"fp8/fp8-{geometry}"], "--layouts") == "tp1,tp2"
 

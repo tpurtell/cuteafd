@@ -121,8 +121,7 @@ pub(super) fn adopt<'d>(
     ensure!(
         owner.id == device.id
             && std::ptr::eq(owner.library, device.library)
-            && arena.layout() == plan.layout()
-            && plan.mtp_routed().is_none(),
+            && arena.layout() == plan.layout(),
         "GLM Flash pushed target differs from admitted rank"
     );
     let views = arena
@@ -135,7 +134,6 @@ pub(super) fn adopt<'d>(
     bind_dense(
         plan,
         views,
-        None,
         None,
         StagingStats {
             peak_transient_bytes: 0,

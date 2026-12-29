@@ -21,6 +21,8 @@ pub struct Settings<'p> {
     pub prefix: &'p PrefixArgs,
     pub selector: SelectPlacement,
     pub graphs: &'p [placement::graph_reserve::Resolved],
+    /// The DFlash2 drafter on the one card, or none: the target alone.
+    pub drafter: Option<&'p cuteafd_loader_lfm3::families::lfm3::draft::Drafter>,
 }
 
 pub struct Admitted {
@@ -115,6 +117,7 @@ pub fn solve(
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
             host_prefix: host_prefix.as_ref().map(|c| (c.bytes, c.chunk_bytes)),
             graphs: s.graphs,
+            drafter: s.drafter,
         },
         budgets,
         scratch,
@@ -197,6 +200,7 @@ mod tests {
                 prefix: &prefix,
                 selector: SelectPlacement::Device,
                 graphs: &policy,
+                drafter: None,
             };
             let mut gpu = vec![(30 << 30, 32 << 30); world];
             let a = solve(&c, settings(), &gpu, None, host, scratch)?;
@@ -345,6 +349,7 @@ mod parity {
                     prefix: &prefix,
                     selector: SelectPlacement::Device,
                     graphs: &policy,
+                    drafter: None,
                 },
                 &gpu,
                 None,

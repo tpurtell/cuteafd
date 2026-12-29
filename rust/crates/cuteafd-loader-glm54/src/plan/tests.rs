@@ -42,7 +42,6 @@ fn a_plan_reports_every_device_and_the_host() {
         assert_eq!(report.decode_rows, 64);
         assert_eq!(report.fitq2.as_ref().unwrap().expert_tile_order.is_some(), true);
         // One code would fit a pair program, but GLM-5.4 has none.
-        assert_eq!(serde_json::to_value(&report).unwrap()["fitq2"]["routed_abi"], "slots");
     }
 }
 
@@ -305,4 +304,229 @@ fn same_sample_through_server_inputs_and_dry_run_gives_same_budgets_and_pool() {
             assert_eq!(dry_budget.available().unwrap(), server_budget.available().unwrap());
         }
     }
+}
+
+/// `#1567` `cuteafd plan` with `EXPERT_SWAP_BOUNDARY=static|on` on GLM-5.4:
+/// - Default `off` unchanged (zero `[UNQUALIFIED_WORK]` warnings for expert_swap_boundary).
+/// - `static` fits with drafter, emits `[UNQUALIFIED_WORK]`, charges `other_bytes == 0`, and records notes.
+/// - `on` fits without drafter, emits `[UNQUALIFIED_WORK]`, charges Spark export + pull + lane_meta_stage owners.
+/// - Fail-closed refusals for `on` + active drafter, TP2 (`gpus=2`), 0 Sparks, and `RTX_EXPERT_LAYERS=all`.
+#[test]
+fn expert_swap_boundary_plan_static_on_warnings_and_refusals() {
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, OWNER_LANE_META, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
+        OWNER_SPLIT_WORK,
+    };
+    use cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT;
+    use cuteafd_loader_placement::placement::OnboardSetting;
+
+    // 1) Default `off` is unchanged and emits no expert_swap_boundary warning.
+    let off = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        assert_eq!(layout.expert_swap_boundary, ExpertSwapBoundary::Off);
+        layout.pool_tokens = Some(524_288);
+    });
+    assert!(off.fits, "{:?}", off.hints);
+    assert!(
+        off.unqualified_work_warnings
+            .iter()
+            .all(|w| w.area != "expert_swap_boundary"),
+        "off mode must not emit expert_swap_boundary unqualified warning"
+    );
+
+    // 1b) Unbounded `POOL_TOKENS=auto` on 1xRTX (where KV fills 100% of VRAM at ~1.41M tokens):
+    //     never shrinks KV and explains the clean fallback in notes.
+    let auto_off = plan(1, 4, |_| {});
+    let auto_stat = plan(1, 4, |options| {
+        options.layout.as_mut().unwrap().expert_swap_boundary = ExpertSwapBoundary::Static;
+    });
+    assert!(auto_stat.fits, "{:?}", auto_stat.hints);
+    assert_eq!(
+        auto_stat.solver_placement.as_ref().unwrap().pool_tokens,
+        auto_off.solver_placement.as_ref().unwrap().pool_tokens
+    );
+    assert!(auto_stat
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .notes
+        .iter()
+        .any(|n| n.contains("EXPERT_SWAP_BOUNDARY=static: insufficient card VRAM above the")));
+
+    // 2) `static` succeeds on 1xRTX + 4xSpark with `pool_tokens=524288` (including with drafter,
+    //    `Onboard::Auto` -> `P_min = 0`), preserves `off`'s exact KV pool, emits `[UNQUALIFIED_WORK]`,
+    //    charges exact `other_bytes == 0` owners, and records plan note.
+    let stat = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::Static;
+        layout.pool_tokens = Some(524_288);
+    });
+    assert!(stat.fits, "static must fit: {:?} {:?}", stat.config_error, stat.hints);
+    assert_eq!(
+        stat.solver_placement.as_ref().unwrap().pool_tokens,
+        off.solver_placement.as_ref().unwrap().pool_tokens,
+        "static must preserve off's exact KV pool_tokens"
+    );
+    assert_eq!(stat.solver_placement.as_ref().unwrap().onboard_layers, 0);
+    assert!(
+        stat.unqualified_work_warnings
+            .iter()
+            .any(|w| w.area == "expert_swap_boundary" && w.family == "glm54"),
+        "static must emit [UNQUALIFIED_WORK] warning"
+    );
+    let stat_mem = stat.memory_layout.as_ref().unwrap();
+    assert!(
+        stat_mem.notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=static: pinned_layers=")),
+        "expected static note, got: {:?}",
+        stat_mem.notes
+    );
+    let stat_rtx0 = &stat_mem.devices[0];
+    assert!(
+        stat_rtx0.items.iter().all(|item| item.group != "other"),
+        "static must have zero 'other' bytes"
+    );
+    assert!(
+        stat_rtx0.items.iter().any(|item| item.group == OWNER_LANE_META),
+        "static must charge {OWNER_LANE_META} on RTX 0"
+    );
+    assert!(
+        stat_rtx0.items.iter().any(|item| item.group == OWNER_SPLIT_WORK),
+        "static must charge {OWNER_SPLIT_WORK} on RTX 0"
+    );
+
+    // 3) `on` succeeds without drafter, emits `[UNQUALIFIED_WORK]`, and charges pull + lane_meta_stage + Spark export.
+    let online = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::On;
+        layout.pool_tokens = Some(524_288);
+        layout.glm5_drafter_disabled = true;
+    });
+    assert!(online.fits, "on without drafter must fit: {:?} {:?}", online.config_error, online.hints);
+    assert!(
+        online
+            .unqualified_work_warnings
+            .iter()
+            .any(|w| w.area == "expert_swap_boundary" && w.family == "glm54"),
+        "on must emit [UNQUALIFIED_WORK] warning"
+    );
+    let on_mem = online.memory_layout.as_ref().unwrap();
+    assert!(
+        on_mem.notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on: pinned_layers=")),
+        "expected on note, got: {:?}",
+        on_mem.notes
+    );
+    assert!(
+        on_mem.devices[0]
+            .items
+            .iter()
+            .any(|item| item.group == OWNER_PULL_AREA),
+        "on must charge {OWNER_PULL_AREA} on RTX 0"
+    );
+    assert!(
+        online
+            .host_ledger
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| item.group == OWNER_LANE_META_STAGE),
+        "on must charge pinned {OWNER_LANE_META_STAGE} ring on host"
+    );
+    assert!(
+        on_mem.devices[1..]
+            .iter()
+            .all(|d| d.items.iter().any(|item| item.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT)),
+        "on must charge {OWNER_REMOTE_ARENA_EXPERT_EXPORT} on every Spark rank"
+    );
+
+    // 4) Fail-closed refusals:
+    //    a) `on` + active drafter
+    let on_draft = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::On;
+    });
+    assert!(!on_draft.fits);
+    let msg = refusal(&on_draft);
+    assert!(msg.contains("refuses speculative drafting"), "{msg}");
+
+    //    b) TP2 (`gpus=2`)
+    let tp2 = plan(2, 2, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::Static;
+    });
+    assert!(!tp2.fits);
+    assert!(refusal(&tp2).contains("1 coordinator GPU"));
+
+    //    c) 0 Sparks
+    let no_sparks = plan(1, 0, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::Static;
+    });
+    assert!(!no_sparks.fits);
+    assert!(refusal(&no_sparks).contains("active Sparks"));
+
+    //    d) `RTX_EXPERT_LAYERS=all`
+    let all_pinned = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::Static;
+        layout.onboard = Some(OnboardSetting::All);
+    });
+    assert!(!all_pinned.fits);
+    assert!(refusal(&all_pinned).contains("RTX_EXPERT_LAYERS="));
+}
+
+/// Review #5391 `[IMPORTANT]` #2: When `EXPERT_SWAP_BOUNDARY=on` falls back to whole-layer `off`
+/// because Sparks cannot fit online export allocations (`8 MiB` + registration overhead), the
+/// `plan` note must attribute the fallback to Spark capacity and must NOT falsely suggest lowering
+/// `POOL_TOKENS` or blame card VRAM.
+#[test]
+fn expert_swap_boundary_on_spark_shortfall_note_does_not_suggest_lowering_pool_tokens() {
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::placement::OnboardSetting;
+
+    // 1) Measure exact Spark peak + headroom needed by `off` at `onboard = Layers(0)` (all 75 on Sparks).
+    let off = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.pool_tokens = Some(524_288);
+        layout.onboard = Some(OnboardSetting::Layers(0));
+        layout.glm5_drafter_disabled = true;
+    });
+    assert!(off.fits, "{:?}", off.hints);
+    let ledger = off.phase_ledger.as_ref().unwrap();
+    let max_spark_need = (0..4)
+        .map(|rank| {
+            let id = format!("spark{rank}");
+            let headroom = ledger.budgets.iter().find(|b| b.id == id).unwrap().headroom;
+            let peak = ledger
+                .phases
+                .iter()
+                .filter(|p| p.budget == id)
+                .map(|p| p.owned.saturating_add(p.opaque))
+                .max()
+                .unwrap();
+            peak.saturating_add(headroom)
+        })
+        .max()
+        .unwrap();
+
+    // Give each Spark `max_spark_need + 2 MiB`: enough for `off`, strictly short of `on`'s 8 MiB export arena!
+    let tight_spark = max_spark_need + (2 << 20);
+    let online = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::On;
+        layout.pool_tokens = Some(524_288);
+        layout.onboard = Some(OnboardSetting::Layers(0));
+        layout.glm5_drafter_disabled = true;
+        layout.spark_bytes = tight_spark;
+    });
+    assert!(online.fits, "Spark-tight on must fall back cleanly to off: {:?}", online.hints);
+    let notes = &online.memory_layout.as_ref().unwrap().notes;
+    assert!(
+        notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on: Spark capacity could not fit online expert export allocations")),
+        "expected Spark export fallback note, got: {notes:?}"
+    );
+    assert!(
+        notes.iter().all(|n| !n.contains("POOL_TOKENS") && !n.contains("insufficient card VRAM")),
+        "Spark shortfall note must NOT blame card VRAM or suggest lowering POOL_TOKENS: {notes:?}"
+    );
 }

@@ -28,7 +28,8 @@ def load_script(name):
 def test_scoring_launch_admission_precedes_media_work(family):
     adapter = (family_dir(ROOT, family) / "serve.rs").read_text()
     if family == "qwen4":
-        source = (shared_dir(ROOT) / "qwen/scheduler.rs").read_text()
+        full_source = (shared_dir(ROOT) / "qwen/scheduler.rs").read_text()
+        source = full_source[full_source.index("fn schedule_inner"):]
         assert "super::media::prepare(" in adapter
         assert "super::media::probe_features(" in adapter
         operations = ("engine.prepare(", "engine.probe_features(")

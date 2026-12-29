@@ -223,7 +223,8 @@ def test_qwen_diagnostic_fixture_geometry(tokens):
 
 
 def test_qwen_cold_replay_echo_has_validated_prefill_decode_execution():
-    serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    full_serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    serve = full_serve[full_serve.index("fn schedule_inner"):]
     api = (ROOT / "rust/crates/cuteafd-api/src/openai/probe.rs").read_text()
     assert serve.index("probe.spec.validate_cold_steps(") < serve.index('probe::admitted(&job.probe, geometry.family,')
     assert "probe.spec.cold_steps.iter().map(|step| step.end).collect(), points: Vec::new()" in serve

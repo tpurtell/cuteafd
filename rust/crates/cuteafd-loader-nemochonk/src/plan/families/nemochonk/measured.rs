@@ -10,6 +10,9 @@ use cuteafd_loader_placement::plan::{checkpoint::Checkpoint, fitq_decode, fitq_p
 
 use crate::families::nemochonk::NemoChonkConfig;
 
+/// No hardware result yet. The slot INT8 warnings (`Measurement::SlotInt8DecodeOnCards`, `SlotInt8DecodeOnSparks`,
+/// `SlotInt8PrefillOnCards` and `SlotInt8PrefillOnSparks`) each end with one passed run: its row names the
+/// measurement and no setting, so that it covers every cell.
 const MEASURED: &[MeasuredCells] = &[];
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +33,12 @@ pub struct ServingCell<'a> {
     pub kv: NemoChonkKvFormats,
     pub host_prefix: bool,
     pub fitq_decode: fitq_decode::Decode,
+    /// Whether routed experts run on the cards: onboarded trunk layers, or the active drafter's FITQ 2.0 experts.
+    pub rtx_experts: bool,
+    /// Whether trunk layers are onboarded to the cards: they prefill there, and the drafter's experts never do.
+    pub rtx_trunk_experts: bool,
+    /// Whether routed experts run on Sparks.
+    pub spark_experts: bool,
 }
 
 impl ServingCell<'_> {
@@ -111,6 +120,25 @@ impl ServingCell<'_> {
         }
         if self.vision {
             wanted.push(Measurement::Vision);
+        }
+        // Nothing has run the slot INT8 decode kernel over NemoChonk's ungated experts on hardware: one warning for
+        // each place this launch runs them.
+        if self.fitq_decode.routed == fitq_decode::Policy::Int8 {
+            if self.rtx_experts {
+                wanted.push(Measurement::SlotInt8DecodeOnCards);
+            }
+            if self.spark_experts {
+                wanted.push(Measurement::SlotInt8DecodeOnSparks);
+            }
+        }
+        // Nor the slot INT8 prefill kernel: `fitq_prefill` is the resolved request, which names INT8 where it runs.
+        if self.fitq_prefill.routed() == fitq_prefill::Request::Int8 {
+            if self.rtx_trunk_experts {
+                wanted.push(Measurement::SlotInt8PrefillOnCards);
+            }
+            if self.spark_experts {
+                wanted.push(Measurement::SlotInt8PrefillOnSparks);
+            }
         }
         unmeasured("nemochonk", &self.settings(), &wanted, MEASURED)
     }

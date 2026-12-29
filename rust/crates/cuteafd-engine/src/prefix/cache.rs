@@ -217,6 +217,24 @@ pub struct Source {
     pub approximate_from: Option<usize>,
 }
 
+/// Read-only metadata snapshot of a retained device entry (used by `#1521` KV tiering to preserve
+/// exact retained logits, media spans, record format identity, and family metadata across vault
+/// eviction and restore).
+#[derive(Clone)]
+pub struct SnapshotEntryMeta<M = ()> {
+    pub kind: SnapshotKind,
+    pub tokens_len: usize,
+    pub after: After,
+    pub media: Vec<MediaSpan>,
+    pub identity: PrefixIdentity,
+    pub session: Option<String>,
+    pub family_meta: M,
+    pub approximate_from: Option<usize>,
+    /// True whenever the family requires positional marks (`layout.mark_bytes > 0`), including
+    /// entries whose mark was dropped/reaped (pages alone cannot synthesize an exact restore).
+    pub requires_positional_mark: bool,
+}
+
 /// An admitted request: its placement, the rows already in it, and the first token's source
 /// when the whole prompt was retained.
 pub struct Admitted<P> {
@@ -1598,12 +1616,87 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.entries.len()
     }
 
-    /// Select the LRU inactive snapshot victim via v10's `freeing_victim` rule (prompt-first
-    /// tiebreak at equal `last_use`, strictly excluding snapshots all of whose pages are pinned by
-    /// running requests even between steps).
-    pub fn freeing_victim_snapshot(&self, keep: Option<EntryId>) -> Option<EvictableSnapshot> {
-        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
-        let id = self.freeing_victim_with_set(keep, &freeable)?;
+    /// Configured per-bank retained snapshot capacity (`PrefixConfig::entries`).
+    pub fn max_entries(&self) -> usize {
+        self.config.entries
+    }
+
+    /// Number of currently retained snapshots in the `kind` bank (`Prompt` or `Turn`).
+    pub fn retained_bank_entries(&self, kind: SnapshotKind) -> usize {
+        self.retained.bank(kind).entries()
+    }
+
+    /// Non-mutating lookup returning `(EntryId, resume)` of the exact retained device snapshot
+    /// that admission will select for `(tokens, media, sampled, compatible, identity)`, so
+    /// pressure eviction can protect (`keep = Some(id)`) the right entry and compute exact fresh
+    /// page demand excluding shared full pages.
+    pub fn peek_device_hit_entry(
+        &self,
+        tokens: &[u32],
+        media: &[MediaSpan],
+        sampled: bool,
+        compatible: Option<&dyn Fn(&M, usize) -> bool>,
+        identity: Option<&PrefixIdentity>,
+    ) -> Option<(EntryId, usize)> {
+        if !self.enabled() || tokens.is_empty() {
+            return None;
+        }
+        if let Some(check) = compatible {
+            return self
+                .device_compatible_hit(tokens, media, sampled, check, identity)
+                .map(|h| (h.id, h.resume));
+        }
+        if !media.is_empty() {
+            return self
+                .device_media_hit(tokens, media, sampled, identity)
+                .0
+                .map(|h| (h.id, h.resume));
+        }
+        let mut query = tokens;
+        loop {
+            let (common, frontier, &id) = self.retained.peek_reusable(query)?;
+            let entry = self.entries.get(&id)?;
+            if identity.is_some_and(|i| entry.identity != *i) {
+                return None;
+            }
+            let resume = self.layout.reuse().skipped(common, frontier);
+            if resume == tokens.len() && !(common == frontier && entry.after.serves(sampled)) {
+                if query.len() < tokens.len() || tokens.len() < 2 {
+                    return None;
+                }
+                query = &tokens[..tokens.len() - 1];
+                continue;
+            }
+            if !verify_media(resume, &entry.media, media) {
+                return None;
+            }
+            return Some((id, resume));
+        }
+    }
+
+    /// Read-only metadata copy for retained device entry `id`.
+    pub fn snapshot_entry_meta(&self, id: EntryId) -> Option<SnapshotEntryMeta<M>> {
+        let entry = self.entries.get(&id)?;
+        Some(SnapshotEntryMeta {
+            kind: entry.kind,
+            tokens_len: entry.tokens.len(),
+            after: entry.after.clone(),
+            media: entry.media.clone(),
+            identity: entry.identity.clone(),
+            session: entry.session.clone(),
+            family_meta: entry.meta.clone(),
+            approximate_from: entry.approximate_from,
+            // Also true for an entry whose mark was dropped/reaped: pages alone cannot produce an
+            // exact positional restore.
+            requires_positional_mark: self.layout.mark_bytes > 0,
+        })
+    }
+
+    fn build_evictable_snapshot(
+        &self,
+        id: EntryId,
+        freeable: &std::collections::BTreeSet<u32>,
+    ) -> Option<EvictableSnapshot> {
         let entry = self.entries.get(&id)?;
         let mut entry_refs: BTreeMap<u32, u32> = BTreeMap::new();
         for &p in entry.pages.iter().chain(entry.mark_pages()) {
@@ -1637,6 +1730,38 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             snapshot_only_pages,
             sole_owner_pages,
         })
+    }
+
+    /// Select the LRU inactive snapshot victim via v10's `freeing_victim` rule (prompt-first
+    /// tiebreak at equal `last_use`, strictly excluding snapshots all of whose pages are pinned by
+    /// running requests even between steps).
+    pub fn freeing_victim_snapshot(&self, keep: Option<EntryId>) -> Option<EvictableSnapshot> {
+        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
+        let id = self.freeing_victim_with_set(keep, &freeable)?;
+        self.build_evictable_snapshot(id, &freeable)
+    }
+
+    /// Select the oldest freeable retained snapshot strictly within the `kind` bank (`Prompt` or
+    /// `Turn`) matching `prepare_capture`'s per-bank eviction order while skipping snapshots whose
+    /// pages are all pinned by active requests, so pre-capture KV tiering vaults a freeable victim
+    /// in the target bank rather than a pinned one (Review #5389 #1).
+    pub fn freeing_victim_snapshot_in_bank(
+        &self,
+        kind: SnapshotKind,
+        keep: Option<EntryId>,
+    ) -> Option<EvictableSnapshot> {
+        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
+        let id = victim(
+            self.entries
+                .iter()
+                .filter(|(&id, e)| {
+                    Some(id) != keep
+                        && e.kind == kind
+                        && e.pages.iter().chain(e.mark_pages()).any(|p| freeable.contains(p))
+                })
+                .map(|(&id, e)| (id, e.kind, e.last_use)),
+        )?;
+        self.build_evictable_snapshot(id, &freeable)
     }
 
     /// Retains an explicit pool reference for each page in `pages` independently of any retained
@@ -1694,6 +1819,80 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }
         self.evict(family, id)?;
         Ok(true)
+    }
+
+    /// Unlinks every retained device snapshot referencing any page in `pages` (e.g. after an
+    /// unproven DMA failure permanently quarantined those frames) so no future lookup can ever
+    /// hit or share quarantined frames. Non-quarantined pages are released cleanly if `family`
+    /// drains; quarantined pages keep their refcount permanently so they never return to `free`.
+    pub fn unlink_snapshots_referencing_pages<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+        pages: &[u32],
+    ) -> usize {
+        if pages.is_empty() {
+            return 0;
+        }
+        let bad: std::collections::BTreeSet<u32> = pages.iter().copied().collect();
+        let ids: Vec<EntryId> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.pages.iter().chain(e.mark_pages()).any(|p| bad.contains(p)))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut unlinked = 0usize;
+        for id in ids {
+            if let Some(entry) = self.entries.remove(&id) {
+                if let (Some(key), Some(host)) =
+                    (entry.host_mark, self.host.as_mut().filter(|h| h.enabled()))
+                {
+                    host.release_pin(key);
+                }
+                self.retained.bank_mut(entry.kind).remove_exact(&entry.tokens);
+                self.stats.evictions += 1;
+                unlinked += 1;
+                let safe_pages: Vec<u32> = entry
+                    .pages
+                    .iter()
+                    .copied()
+                    .filter(|p| !bad.contains(p))
+                    .collect();
+                let mut quarantined = false;
+                if !safe_pages.is_empty() && self.release(family, &safe_pages).is_err() {
+                    quarantined = true;
+                }
+                if self.release_draft(family, entry.draft.as_ref()).is_err() {
+                    quarantined = true;
+                }
+                if let Some(mark) = entry.mark {
+                    match mark {
+                        Mark::Slot(slot) => {
+                            if self.give_back(family, Some(Mark::Slot(slot))).is_err() {
+                                quarantined = true;
+                            }
+                        }
+                        // Review #5389 #5: never short-circuit releasing healthy mark pages when
+                        // a `Mark::Pages` set contains a mix of quarantined and healthy pages —
+                        // release every non-quarantined mark page back to the pool and retain
+                        // ONLY the quarantined mark pages permanently referenced.
+                        Mark::Pages(mp) => {
+                            let safe_mark: Vec<u32> =
+                                mp.iter().copied().filter(|p| !bad.contains(p)).collect();
+                            if safe_mark.len() < mp.len() {
+                                quarantined = true;
+                            }
+                            if !safe_mark.is_empty() && self.release(family, &safe_mark).is_err() {
+                                quarantined = true;
+                            }
+                        }
+                    }
+                }
+                if quarantined {
+                    self.stats.quarantined += 1;
+                }
+            }
+        }
+        unlinked
     }
 
     /// Pages every reference to which a retained snapshot holds.

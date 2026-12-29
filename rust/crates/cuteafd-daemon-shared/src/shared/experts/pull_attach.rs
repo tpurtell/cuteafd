@@ -78,6 +78,7 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
         tracing::info!(gpu, writes_ordering = probe.writes_ordering, "expert pull: card checked");
     }
     let budget = PortBudget::for_port(&rdma.device, rdma.port);
+    let monitor = budget.monitor();
     let ctx = NativeArenaContext::open(Arc::clone(library), rdma)?;
     let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&ctx)));
     let client = RemoteArenaClusterClient::new(Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx))));
@@ -120,9 +121,15 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
         }
     };
     let stamps = STAMPS.get_or_init(Stamps::default);
-    tracing::info!(cards = gpus.len(), sparks = peers.len(), area_bytes, experts = catalogs.iter().map(|catalog| catalog.layers().map(|layer| layer.1.len()).sum::<usize>()).sum::<usize>(),
+    tracing::info!(cards = gpus.len(), sparks = peers.len(), area_bytes, shared_port_monitor = monitor.is_some(),
+        experts = catalogs.iter().map(|catalog| catalog.layers().map(|layer| layer.1.len()).sum::<usize>()).sum::<usize>(),
         "expert pull attached");
-    Ok((PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| finish(link, stopped, &client, &control))?, tables))
+    Ok((PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| {
+        // Keep the monitor for the entire pull, even when no prefix engine is attached.
+        // It can stop on teardown even if an unproven drain keeps the link.
+        drop(monitor);
+        finish(link, stopped, &client, &control);
+    })?, tables))
 }
 
 /// Runs one transfer to its completion.
@@ -138,20 +145,29 @@ fn transfer(link: &mut NativeLink, rank: usize, op: Op, deadline: Instant) -> Re
     Ok(())
 }
 
-/// Reads `bytes` at `offset` of a Spark's arena. Only before the first request: nothing else
-/// reads on the port yet, so no credit is taken.
+/// Reads the catalog or diagnostic table at attach. Other engines may already use this port.
 fn read(link: &mut NativeLink, rank: usize, registrar: &Arc<NativeArenaRegistrar>, offset: usize, bytes: usize, deadline: Instant) -> Result<Vec<u8>> {
     let buffer = RegisteredHostBuffer::allocate_and_register(bytes.next_multiple_of(4096), Arc::clone(registrar))?;
-    let lane = &mut link.lanes[rank];
-    let ops = (0..bytes).step_by(ring::PIECE).map(|at| TransferOp { local_region: buffer.region(), local_offset: at as u64,
-        remote_offset: (offset + at) as u64, rkey: lane.rkey, bytes: (bytes - at).min(ring::PIECE) as u32 }).collect();
-    let done = lane.engine.submit(RemoteArenaOpcode::Read, ops, None).and_then(|id| lane.engine.wait(id, deadline.saturating_duration_since(Instant::now())));
-    if !matches!(done, Ok(true)) {
-        // The read is not proven finished: the Spark's bytes may still arrive, so the buffer
-        // and its registration stay for the process.
-        std::mem::forget(buffer);
-        ensure!(done?, "Spark rank {rank}: a read of its arena did not complete");
-        unreachable!("an unfinished read");
+    let mut at = 0;
+    while at < bytes {
+        ensure!(Instant::now() < deadline, "Spark rank {rank}: no credit on the RDMA port");
+        let Some(credit) = link.read_chunk(rank, 0, (bytes - at).min(ring::PIECE)) else {
+            std::thread::sleep(Duration::from_micros(100));
+            continue;
+        };
+        let lane = &mut link.lanes[rank];
+        let op = TransferOp { local_region: buffer.region(), local_offset: at as u64,
+            remote_offset: (offset + at) as u64, rkey: lane.rkey, bytes: credit.bytes() };
+        let done = lane.engine.submit(RemoteArenaOpcode::Read, vec![op], Some(Box::new(credit)))
+            .and_then(|id| lane.engine.wait(id, deadline.saturating_duration_since(Instant::now())));
+        if !matches!(done, Ok(true)) {
+            // The read is not proven finished: the Spark's bytes may still arrive, so the buffer
+            // and its registration stay for the process.
+            std::mem::forget(buffer);
+            ensure!(done?, "Spark rank {rank}: a read of its arena did not complete");
+            unreachable!("an unfinished read");
+        }
+        at += op.bytes as usize;
     }
     let read = buffer.as_slice()[..bytes].to_vec();
     buffer.deregister()?;

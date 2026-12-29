@@ -18,15 +18,29 @@ pub use crate::shared::memory::owners::Owner;
 /// - `expert-usage.history`: the bounded Rust host-heap history ring of [`cuteafd_ffi::expert_usage::ExpertUsage`] (no
 ///   single device/pinned allocation; its actual device/pinned owners `expert-usage.gpu0.{counters,snapshot,pinned}`
 ///   reconcile from `Host::owners`).
+/// - `glm54.expert_cache.0.pull_area` & `glm54.expert_cache.0.pull_words`: `#1518` `PullTransport` DMA-buf staging area and
+///   registered host status words owned inside `pull_attach::attach` (verified at attachment time and omitted cleanly when
+///   pull attach falls back to static residency). Every other expert-cache owner (`glm54.expert_cache.0.{bitsets,
+///   split_rtx_ids,split_cold_masks,split_hot_shared,lane_meta_stage}`, unified weight arena, and workspace) reconciles
+///   from actual runtime receipts in `Host::owners`.
 ///
 /// Everything else live at `Phase::Ready` — engine, dense weights, KV/index caches, prefix marks, card experts, route checks,
-/// expert-usage counters/snapshot/pinned buffers (`expert-usage.gpu*`), drafter weight arena (`glm54/draft/*`), draft
+/// expert-usage counters/snapshot/pinned buffers (`expert-usage.gpu*`), partial expert cache bitsets/split buffers/staging
+/// (`glm54.expert_cache.0.{bitsets,split_*,lane_meta_stage}`), drafter weight arena (`glm54/draft/*`), draft
 /// workspaces/rings/uploads (`glm54.draft.*`), and remote draft bridge + bridge exchange (`glm54.draft.bridge.*`) — must
 /// come from actual runtime receipts.
 const NAMES: Names = Names {
     family: "GLM-5.4",
     id: "glm54",
-    external: &["selector.", "host.prefix.", "glm54/vision.", "glm54.spark.", "expert-usage.history"],
+    external: &[
+        "selector.",
+        "host.prefix.",
+        "glm54/vision.",
+        "glm54.spark.",
+        "expert-usage.history",
+        "glm54.expert_cache.0.pull_area",
+        "glm54.expert_cache.0.pull_words",
+    ],
     route_check: Some(route_check),
 };
 
@@ -51,12 +65,16 @@ mod tests {
     fn external_owner_boundary_never_fabricates_draft_bridge_or_unknown_owners() {
         let alloc = |id: &str| Allocation::buffer(id, Location::coordinator(0), 256, Lifetime::RESIDENT, Category::Drafter, "test");
         for external in ["selector.output", "host.prefix.0", "glm54/vision.candidate0.copy0", "glm54.spark.0.experts.0",
-            "glm54.spark.intake.rank.0.storage", "expert-usage.history"] {
+            "glm54.spark.intake.rank.0.storage", "expert-usage.history",
+            "glm54.expert_cache.0.pull_area", "glm54.expert_cache.0.pull_words"] {
             assert!(NAMES.is_external(&alloc(external)), "{external} must be bounded as external");
         }
         for owned in ["glm54/draft/0", "glm54/draft/1", "glm/draft/0", "glm54.draft.workspace.h", "glm54.draft.bridge.taps",
             "glm54.draft.bridge.exchange.0.recv.0", "glm54.mount.source", "glm54.weights.0", "experts.exl3.gpu.0.abc",
-            "expert-usage.gpu0.counters", "expert-usage.gpu0.snapshot", "expert-usage.gpu0.pinned", "expert-usage.history.extra"] {
+            "expert-usage.gpu0.counters", "expert-usage.gpu0.snapshot", "expert-usage.gpu0.pinned", "expert-usage.history.extra",
+            "glm54.expert_cache.0.bitsets", "glm54.expert_cache.0.split_rtx_ids",
+            "glm54.expert_cache.0.split_cold_masks", "glm54.expert_cache.0.split_hot_shared",
+            "glm54.expert_cache.0.lane_meta_stage"] {
             assert!(!NAMES.is_external(&alloc(owned)), "{owned} must never be fabricated");
         }
     }

@@ -259,9 +259,6 @@ pub trait Family: Sync {
     /// contract and the resident accounting.
     fn fitq2_family_layout(&self) -> bool { false }
 
-    /// Whether the family runs every FITQ 2.0 package with the slot programs, also one whose codes fit a pair program.
-    fn fitq2_slots_only(&self) -> bool { false }
-
     /// Continue from validated staging into the shared family solver for a deployment.
     fn fitq2_staged_layout(&self, _ctx: &super::fitq2::Fitq2PlanContext<'_>) -> bool { false }
 

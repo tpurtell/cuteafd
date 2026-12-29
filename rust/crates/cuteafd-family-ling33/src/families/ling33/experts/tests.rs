@@ -2,7 +2,7 @@ use super::*;
 use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, routed::{ActivationClass, RoutedRequest}, testing};
-use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::formats::fitq2::SlotPrograms;
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode::{self, RoutedPrograms}, fitq_prefill::{Policy, Request}};
 use std::sync::OnceLock;
 
@@ -21,9 +21,8 @@ fn package() -> &'static Package {
     })
 }
 
-pub(in crate::families::ling33) fn class(routed: Fitq2RoutedPrograms) -> SlotClass {
-    let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("Ling-3.3 has slot programs only") };
-    slots.class
+pub(in crate::families::ling33) fn class(routed: SlotPrograms) -> SlotClass {
+    routed.class
 }
 
 /// The programs of both activations for `cards` cards in `build`, with the buffers the exporter writes.

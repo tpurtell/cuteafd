@@ -1701,8 +1701,6 @@ def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_row
     rank-local geometry.
     """
     entries = glmf_stage_programs(geometry, decode_rows, prefill_rows, kv_caches)
-    from b12x.integration.cuteafd import glmf
-
     if name == "glmf_stage":
         work = [(name, *item) for item in entries]
     else:
@@ -1711,12 +1709,6 @@ def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_row
             return work
         work += [("glmf_stage", *item) for item in glmf_stage_programs(
             whole_geometry, decode_rows, prefill_rows, kv_caches) if item[0].startswith("rank_norm_")]
-    # NextN runs on one rank even with a split target. Keep the compensated
-    # packed projection distinct from both target index-cache layouts.
-    for rows in ([64, 128] if decode_rows == 128 else [decode_rows]):
-        params = dict(max_rows=rows, compensated_wk=True)
-        work.append(("glmf_stage", f"nextn_index_m{rows}", "index_producer", params,
-                     lambda p=params: glmf.compile_glmf_index_producer_aot(whole_geometry, **p)))
     return work
 
 
@@ -4306,6 +4298,14 @@ def build_worklist(args, props):
         # Native decoder projections use MXFP8; only context fusion is BF16.
         work.append(("draft_bf16", "k30720_n6144", "bf16_projection", {"max_rows": 2048},
                      lambda: compile_draft_bf16_projection(30720, 6144)))
+    if "lfm3" in geometries:
+        # The LFM3 drafter's BF16 matrices that this export has no program for yet: all eight when LFM3 is exported
+        # without a family of the shared list, three beside one.
+        import lfm3_programs
+        existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+        work += [("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 4096},
+                  lambda k=k, n=n: compile_draft_bf16_projection(k, n))
+                 for k, n in sorted(lfm3_programs.draft_bf16_shapes()) if f"k{k}_n{n}" not in existing]
     if "native_attention" not in geometries and any(name in geometries for name in
             ("glm", "glm2", "kimik3", "kimik31", "step5", "step52", "muse", "muse2", "ml4")):
         work += [("native_attention", *item) for item in native_attention_programs()]

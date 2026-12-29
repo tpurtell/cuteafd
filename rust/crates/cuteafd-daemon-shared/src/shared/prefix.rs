@@ -55,6 +55,10 @@ pub struct PrefixArgs {
     /// (rejected fail-closed elsewhere).
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
     pub host_cache_placement: HostCachePlacementArg,
+    /// Opt-in `#1521` Landing 1 exclusive whole-page KV tiering (`off`, `spark`, or `host-ddr5`;
+    /// default `off` keeps v10 placement plans, memory owners, and CUDA graphs 100% unchanged).
+    #[arg(long, env = "CUTEAFD_KV_TIER", value_enum, default_value_t = KvTierModeArg::Off)]
+    pub kv_tier: KvTierModeArg,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).
     #[arg(long, default_value_t = cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS)]
     pub host_cache_evict_tokens: u64,
@@ -93,33 +97,79 @@ pub struct PrefixArgs {
 /// Declarative per-family prefix and KV-vault placement capabilities (R2.1 §5).
 ///
 /// Replaces hardcoded `"only supported for DeepSeek V4.1"` checks with an explicit capability
-/// declaration so opted-in families support Spark `remote-arena/kv` vaults cleanly while
-/// non-opted-in families remain fail-closed on explicit `spark` and preserve `Auto -> Local`.
+/// declaration so opted-in families support Spark `remote-arena/kv` vaults and `#1521` exclusive
+/// whole-page KV tiering cleanly while non-opted-in families remain fail-closed on explicit
+/// `spark` / `KV_TIER` and preserve `Auto -> Local` + `KV_TIER=off`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FamilyPrefixCapabilities {
     /// Whether this family declares support for Spark `remote-arena/kv` backing (prefix tier or
     /// exclusive KV vaults).
     pub supports_spark_kv_vault: bool,
+    /// Whether this family wires the shared `#1521` `KvTierCoordinator` serving runtime
+    /// (`KV_TIER=spark` also requires `supports_spark_kv_vault`; `KV_TIER=host_ddr5` requires
+    /// positive `HOST_CACHE_BYTES`).
+    pub supports_kv_tier_serving: bool,
 }
 
 impl FamilyPrefixCapabilities {
-    /// Default local-only family (`Auto -> Local`, explicit `Spark` fails closed).
+    /// Default local-only family (`Auto -> Local`, explicit `Spark` and `KV_TIER` fail closed).
     pub const LOCAL_ONLY: Self = Self {
         supports_spark_kv_vault: false,
+        supports_kv_tier_serving: false,
     };
 
-    /// Family declaring Spark `remote-arena/kv` support.
+    /// Family declaring Spark `remote-arena/kv` prefix tier support (V4.1: active KV tiering off).
     pub const SPARK_KV_VAULT: Self = Self {
         supports_spark_kv_vault: true,
+        supports_kv_tier_serving: false,
+    };
+
+    /// Family wiring `#1521` exclusive KV tiering over Host DDR5 (`KV_TIER=host_ddr5`).
+    pub const KV_TIER_HOST_DDR5: Self = Self {
+        supports_spark_kv_vault: false,
+        supports_kv_tier_serving: true,
+    };
+
+    /// Family wiring `#1521` exclusive KV tiering over Spark `#1519` vaults (`KV_TIER=spark`)
+    /// and Host DDR5 (`KV_TIER=host_ddr5`).
+    pub const KV_TIER_SPARK: Self = Self {
+        supports_spark_kv_vault: true,
+        supports_kv_tier_serving: true,
     };
 
     /// Declarative capability lookup by family identifier. Existing non-V4.1 families remain
-    /// local-only until explicitly opted in with a wired Spark KV vault backend.
+    /// local-only until explicitly opted in with a wired KV-tier / Spark vault backend.
     pub fn for_family(family: &str) -> Self {
         match family {
             "deepseek_v41" => Self::SPARK_KV_VAULT,
             _ => Self::LOCAL_ONLY,
         }
+    }
+}
+
+/// CLI selector for `#1521` Landing 1 exclusive whole-page KV tiering (`--kv-tier` / `CUTEAFD_KV_TIER`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvTierModeArg {
+    #[default]
+    Off,
+    Spark,
+    #[value(alias = "host_ddr5")]
+    HostDdr5,
+}
+
+impl KvTierModeArg {
+    pub const fn into_mode(self) -> crate::shared::kv_paging::KvTierMode {
+        match self {
+            Self::Off => crate::shared::kv_paging::KvTierMode::Off,
+            Self::Spark => crate::shared::kv_paging::KvTierMode::Spark,
+            Self::HostDdr5 => crate::shared::kv_paging::KvTierMode::HostDdr5,
+        }
+    }
+}
+
+impl From<KvTierModeArg> for crate::shared::kv_paging::KvTierMode {
+    fn from(arg: KvTierModeArg) -> Self {
+        arg.into_mode()
     }
 }
 
@@ -194,6 +244,7 @@ impl PrefixArgs {
             prefix_cache_min_tokens: 64,
             host_cache_bytes: HostBudget::Bytes(0),
             host_cache_placement: HostCachePlacementArg::Local,
+            kv_tier: KvTierModeArg::Off,
             host_cache_evict_tokens: cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS,
             host_cache_headroom_bytes: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
             host_cache_min_tokens: cuteafd_core::prefix::DEFAULT_HOST_CACHE_MIN_TOKENS,
@@ -348,6 +399,41 @@ impl PrefixArgs {
         Ok(())
     }
 
+    /// Fail closed when `--kv-tier spark|host-ddr5` (`CUTEAFD_KV_TIER`) is requested on a family
+    /// whose [`FamilyPrefixCapabilities`] does not opt into shared KV tiering, or when
+    /// `KV_TIER=host_ddr5` is paired with `HOST_CACHE_BYTES=0`.
+    pub fn check_kv_tier(
+        &self,
+        capabilities: FamilyPrefixCapabilities,
+        context: &str,
+    ) -> Result<()> {
+        match self.kv_tier.into_mode() {
+            crate::shared::kv_paging::KvTierMode::Off => Ok(()),
+            crate::shared::kv_paging::KvTierMode::Spark => {
+                anyhow::ensure!(
+                    capabilities.supports_kv_tier_serving && capabilities.supports_spark_kv_vault,
+                    "KV_TIER=spark (--kv-tier spark) requires shared KV tiering and Spark KV \
+                     vault support ({context} does not declare supports_kv_tier_serving + \
+                     supports_spark_kv_vault; use --kv-tier off)"
+                );
+                Ok(())
+            }
+            crate::shared::kv_paging::KvTierMode::HostDdr5 => {
+                anyhow::ensure!(
+                    capabilities.supports_kv_tier_serving,
+                    "KV_TIER=host_ddr5 (--kv-tier host-ddr5) requires shared KV tiering support \
+                     ({context} does not declare supports_kv_tier_serving; use --kv-tier off)"
+                );
+                anyhow::ensure!(
+                    self.host_cache_bytes.enabled(),
+                    "KV_TIER=host_ddr5 (--kv-tier host-ddr5) requires a positive HOST_CACHE_BYTES \
+                     allowance (got --host-cache-bytes 0 for {context})"
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// Fail closed when `--host-cache-placement spark` / `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is
     /// passed to a local-only family or helper (equivalent to
     /// `check_spark_placement(FamilyPrefixCapabilities::LOCAL_ONLY, context)`).
@@ -453,6 +539,7 @@ impl PrefixArgs {
             bytes,
             FamilyPrefixCapabilities {
                 supports_spark_kv_vault: allow_spark,
+                supports_kv_tier_serving: false,
             },
         )
     }
@@ -882,5 +969,70 @@ mod tests {
             assert!(cli.prefix.resolve_host_config(layout, 32768, 1).unwrap().is_some());
             assert!(cli.prefix.host_config_for(layout, 32768, 512 << 20).is_ok());
         }
+    }
+
+    #[test]
+    fn kv_tier_cli_defaults_off_and_validates_capabilities_and_host_budget() {
+        let default_cli = Cli::parse_from(["serve"]);
+        assert_eq!(default_cli.prefix.kv_tier, KvTierModeArg::Off);
+        assert_eq!(
+            default_cli.prefix.kv_tier.into_mode(),
+            crate::shared::kv_paging::KvTierMode::Off
+        );
+        assert!(default_cli
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54")
+            .is_ok());
+
+        let spark_cli = Cli::parse_from(["serve", "--kv-tier", "spark"]);
+        assert_eq!(
+            spark_cli.prefix.kv_tier.into_mode(),
+            crate::shared::kv_paging::KvTierMode::Spark
+        );
+        assert!(spark_cli
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54")
+            .is_err());
+        assert!(spark_cli
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::SPARK_KV_VAULT, "deepseek_v41")
+            .is_err());
+        assert!(spark_cli
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
+            .is_err());
+        assert!(spark_cli
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_SPARK, "glm54")
+            .is_ok());
+
+        for spelling in ["host-ddr5", "host_ddr5"] {
+            let ddr5_cli = Cli::parse_from(["serve", "--kv-tier", spelling]);
+            assert_eq!(
+                ddr5_cli.prefix.kv_tier.into_mode(),
+                crate::shared::kv_paging::KvTierMode::HostDdr5
+            );
+            assert!(ddr5_cli
+                .prefix
+                .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54")
+                .is_err());
+            assert!(ddr5_cli
+                .prefix
+                .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
+                .is_ok());
+            assert!(ddr5_cli
+                .prefix
+                .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_SPARK, "glm54")
+                .is_ok());
+        }
+
+        // HOST_CACHE_BYTES=0 must fail closed under --kv-tier host-ddr5 even on capable families!
+        let ddr5_zero =
+            Cli::parse_from(["serve", "--kv-tier", "host-ddr5", "--host-cache-bytes", "0"]);
+        let err = ddr5_zero
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
+            .unwrap_err();
+        assert!(err.to_string().contains("HOST_CACHE_BYTES"), "{err:#}");
     }
 }

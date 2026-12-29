@@ -31,7 +31,7 @@ FAMILY = "lfm3"
 # formats (``i4m``, ``i8:i4m``) stay exact-row with no live twins (#413).
 LIVE_OPS = frozenset({
     "embedding", "rms_norm", "post_norm_residual", "post_norm_residual_pre_norm", "linear",
-    "conv", "ffn", "qkvg_post", "gqa", "swa",
+    "conv", "conv_spec", "ffn", "qkvg_post", "gqa", "swa",
 })
 BMS_KV = frozenset({"i4m", "i8:i4m"})
 BMS_SUFFIXES = ("_i4m", "_i8_i4m")

@@ -459,8 +459,7 @@ impl Launch {
             cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime reserve")?;
         // For each rank, what its last layers take, by the number of layers the cards hold.
         let ranks: Vec<_> = (0..sparks).map(|rank| self.spark_layers(rank, &order)).collect::<Result<_>>()?;
-        let mut ws_cache =
-            std::collections::BTreeMap::<(usize, Vec<routed::ActivationClass>, usize), u64>::new();
+        let mut ws_cache = std::collections::BTreeMap::new();
 
         (0..=order.len())
             .map(|held| {
@@ -485,27 +484,13 @@ impl Launch {
                                 let bytes = match &self.bank {
                                     Bank::Fitq(bank) => bank.spark_workspace_for(rank, &executions, &spark_classes)?,
                                     Bank::Fp8(bank) => bank.spark_workspace(&executions, packages)?,
-                                }
-                                .total()
-                                .context("Spark workspace overflow")?;
+                                };
                                 ws_cache.insert(key, bytes);
                                 bytes
                             }
                         };
                         let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
-                        // An FP8 workspace already has the requests' rows, as the worker counts them.
-                        let intake = if matches!(self.bank, Bank::Fp8(_)) { 0 } else { io.intake };
-                        let owners = [
-                            intake,
-                            io.host_exchange,
-                            io.row_indices,
-                            io.mapped_rings,
-                            io.endpoint_staging,
-                            workspace,
-                        ]
-                        .into_iter()
-                        .try_fold(0u64, u64::checked_add)
-                        .context("Spark owners overflow")?;
+                        let owners = io.serve_owners(workspace)?;
                         let (experts, load) = match layers {
                             SparkLayers::Fitq(staged) => (rank_arena_layout(0, "spark-fitq2", &rising(&staged[held..]))?, 0),
                             SparkLayers::Fp8(regions, loads) => (

@@ -54,7 +54,7 @@ pub(super) fn mount<'a>(library: &'a NativeLibrary, programs: &std::path::Path, 
     let catalog = Catalog::open(&view)?;
     let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096, decode_rows,
         prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
-    ensure!(matches!(bank.routed, cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == class), "{:?} is not class {class}", bank.routed);
+    ensure!(bank.routed.class.name() == class, "{:?} is not class {class}", bank.routed);
     println!("class {class}: {}", bank.package.display());
     let ids: Vec<i32> = (0..cards as i32).collect();
     let devices: Vec<Device<'_>> = ids.iter().map(|&id| Device { library, id }).collect();
@@ -110,7 +110,7 @@ fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
     // The first and the last looped layer, and the one after the loop.
     let layers = [26, 53, 54];
     testing::write_live(dir.path(), &layers, live::code);
-    let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, "H", 64)?;
+    let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, "X", 64)?;
     let mut call = |phase, layer, rows: &Rows| -> Result<Vec<Vec<f32>>> {
         mounted.iter_mut().map(|card| card.call(&library, phase, layer, rows)).collect()
     };
@@ -179,7 +179,7 @@ fn a_decode_row_has_the_same_bits_alone_and_among_128() -> Result<()> {
     let (cards, programs, library) = setup()?;
     let dir = tempfile::tempdir()?;
     testing::write_live(dir.path(), &[26], live::code);
-    let mut mounted = mount(&library, &programs, cards, dir.path(), &[26], "H", 128)?;
+    let mut mounted = mount(&library, &programs, cards, dir.path(), &[26], "X", 128)?;
     let rows = Rows::new(128, 0);
     let mut call = |phase, rows: &Rows| -> Result<Vec<Vec<f32>>> {
         mounted.iter_mut().map(|card| card.call(&library, phase, 26, rows)).collect()
@@ -208,10 +208,10 @@ fn a_decode_row_has_the_same_bits_alone_and_among_128() -> Result<()> {
 }
 
 /// The package with 3 bits everywhere runs the programs of class M. The host can't decode it, so the same matrices in a
-/// package of class H are the reference; [`cards_run_the_experts_of_a_looped_layer`] compares that class with the host.
+/// package of class X are the reference; [`cards_run_the_experts_of_a_looped_layer`] compares that class with the host.
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAMS of a build with GLM-5.4's expert programs, and CUTEAFD_CARDS (1 or 2) RTX cards"]
-fn the_three_bit_package_gives_what_class_h_gives() -> Result<()> {
+fn the_three_bit_package_gives_what_class_x_gives() -> Result<()> {
     let (cards, programs, library) = setup()?;
     let (layers, rows) = ([26, 53], Rows::new(16, 0));
     let calls = [(UsagePhase::Decode, 64usize), (UsagePhase::Decode, 17), (UsagePhase::Prefill, 256), (UsagePhase::Prefill, 4096)];
@@ -228,11 +228,11 @@ fn the_three_bit_package_gives_what_class_h_gives() -> Result<()> {
         }
         Ok(out)
     };
-    let (got, want) = (run(live::three_bits, "M")?, run(live::three_bits_in_class_h, "H")?);
+    let (got, want) = (run(live::three_bits, "M")?, run(live::three_bits_in_class_x, "X")?);
     let errors: Vec<f64> = got.iter().zip(&want).map(|(got, want)| error(got, want)).collect();
     let other = error(&got[0], &want[calls.len()]);
-    println!("class M against class H, layers {layers:?} at 64 and 17 decode, 256 and 4096 prefill rows: {errors:.5?}, \
+    println!("class M against class X, layers {layers:?} at 64 and 17 decode, 256 and 4096 prefill rows: {errors:.5?}, \
         equal bits {:?}; against the other layer {other:.5}", got.iter().zip(&want).map(|(a, b)| a == b).collect::<Vec<_>>());
-    ensure!(errors.iter().all(|&error| error <= LIMIT) && other > LIMIT, "class M differs from class H, or two layers don't");
+    ensure!(errors.iter().all(|&error| error <= LIMIT) && other > LIMIT, "class M differs from class X, or two layers don't");
     Ok(())
 }

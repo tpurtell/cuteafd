@@ -732,7 +732,6 @@ mod tests {
             fitq2::{
                 dense_batch_peak_transient_bytes, dense_staging_arena_layout,
                 plan_dense_projection, plan_dense_staging, plan_exact_staging, plan_routed_staging,
-                plan_routed_staging_abi, Fitq2RoutedAbi,
                 resident_accounting, DenseTileTransform, ExpertTileOrder, RoutedWordTransform,
             },
             trellis_core::CoreSplit,
@@ -811,7 +810,7 @@ mod tests {
         let mut largest = 0;
         for order in [ExpertTileOrder::InputMajor, ExpertTileOrder::N64Major] {
             for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 1), (4, 3)] {
-                for (prefix, plan) in plan_routed_staging_abi(&view, world, rank, false, false, order, Fitq2RoutedAbi::Slots)? {
+                for (prefix, plan) in plan_routed_staging(&view, world, rank, false, false, order)? {
                     let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
                     let stats = stager.routed_layer(&plan, &mut sink)?;
                     sink.verify_complete()?;
@@ -1397,7 +1396,7 @@ mod tests {
             assert_eq!(got, host_routed.view_bytes(name)?, "device mismatch on {name}");
         }
         // Double-check fq6 tile width constant is exercised.
-        assert_eq!(layer_plan.tiers[1].tile_bytes, FITQ2_FQ6_TILE_BYTES);
+        assert_eq!(layer_plan.tiers.iter().map(|tier| tier.tile_bytes).collect::<Vec<_>>(), [FITQ2_FQ6_TILE_BYTES]);
         Ok(())
     }
 

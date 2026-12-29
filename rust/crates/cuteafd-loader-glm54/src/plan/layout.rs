@@ -1,10 +1,10 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{admit, gather, plan_transfer, FactsRequest, TooSmall},
+    admission::{admit_with_boundary, gather, plan_transfer, ExpertSwapOptions, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
-    placement::Glm54Inputs,
+    placement::{Glm54Inputs, PartialCacheFallback},
     routed, Catalog, Purpose,
 };
 use anyhow::{ensure, Context, Result};
@@ -56,6 +56,18 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     ensure!(matches!(gpus, 1 | 2), "GLM-5.4 runs on 1 or 2 cards, not on {gpus}");
     ensure!(!options.host_embedding, "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
     ensure!(!options.tp2_dflash, "GLM-5.4's drafter runs on one card; set TP2_DFLASH=off");
+    if options.expert_swap_boundary.is_enabled() {
+        let mode = options.expert_swap_boundary;
+        ensure!(gpus == 1, "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires 1 coordinator GPU (got {gpus})");
+        let routed_count = (0..catalog.cfg.layers).filter(|&layer| catalog.cfg.is_moe(layer)).count();
+        if let Onboard::Layers(p) = onboard {
+            ensure!(
+                p < routed_count,
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS={p} pins all {routed_count})"
+            );
+        }
+        ensure!(sparks > 0, "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (2 or 4 Sparks)");
+    }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;
     let prefill = match resolve_prefill(input, report, options, sparks, limits) {
@@ -79,6 +91,12 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         decode_rows: report.decode_rows as usize, prefill_rows: prefill.unit_rows as usize, waves: prefill.waves as usize, context,
         sequences, prefill: options.fitq_prefill, decode: options.fitq_decode })?;
     let snapshot = drafter(options)?;
+    ensure!(
+        !options.expert_swap_boundary.is_online() || snapshot.is_none(),
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
+         residency-independent combine preserves strict bitwise spec == decode invariance; \
+         disable the drafter (--no-speculator / --speculator off) or use EXPERT_SWAP_BOUNDARY=static"
+    );
     // Card 0 already has the embedding, the head and the exchange with the Sparks.
     let home = if gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
     let draft_sequences = usize::try_from(options.glm_draft_sequences())?;
@@ -110,13 +128,25 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
     })?;
-    fill(&launch, &inputs, report, options, onboard)
+    fill(&launch, inputs, report, options, onboard)
 }
 
 /// Solves the launch and writes what it decided into the report.
-fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options: &LayoutOptions, onboard: Onboard) -> Result<MemoryLayout> {
-    let admitted = admit(launch, inputs, onboard, options.spark_reply_formats)?;
-    let admitted = plan_transfer(launch, inputs, admitted)?;
+fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: &LayoutOptions, onboard: Onboard) -> Result<MemoryLayout> {
+    let swap = ExpertSwapOptions {
+        boundary: options.expert_swap_boundary,
+        ..Default::default()
+    };
+    let (inputs, admitted) = admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+    let admitted = plan_transfer(launch, &inputs, admitted)?;
+    if options.expert_swap_boundary.is_enabled() {
+        report
+            .unqualified_work_warnings
+            .push(routed::expert_swap_unqualified_warning(
+                options.expert_swap_boundary,
+                inputs.sparks,
+            ));
+    }
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
@@ -127,12 +157,22 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
     report.host_ledger = Some(crate::families::glm54::placement::host_ledger(&admitted.solved, inputs.host_prefix.quota_bytes)?);
     if let Some(inventory) = &mut report.fitq2 {
         inventory.expert_tile_order = Some(launch.bank.tile_order);
-        inventory.resident_accounting = Some(launch.accounting(held)?);
+        inventory.resident_accounting = Some(if let Some(cache) = &admitted.partial_expert_cache {
+            launch.accounting_for(&cache.rtx_layers)?
+        } else {
+            launch.accounting(held)?
+        });
     }
     let dense: u64 = inputs.dense.cards.iter().map(|card| card.arena.bytes() as u64).sum();
     let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?;
+    let routed_total = if let Some(cache) = &admitted.partial_expert_cache {
+        let spark_total: u64 = inputs.spark_experts[held].iter().map(|r| r.experts).sum();
+        cache.arena_layout.bytes() as u64 + spark_total
+    } else {
+        experts.total
+    };
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
-    report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
+    report.bytes_by_owner.insert("routed expert weights".into(), routed_total);
     report.spark_rank_share = experts.spark_rank_share();
 
     let mut on_cards = inputs.routed[..held].to_vec();
@@ -143,6 +183,43 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         inputs.shape.prefill_rows, inputs.shape.waves),
         format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
         "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
+    if let Some(cache) = &admitted.partial_expert_cache {
+        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+            format!(
+                ", pull_area_bytes={}, k_stage={}",
+                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+            )
+        });
+        notes.push(format!(
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            cache.plan.boundary,
+            held,
+            cache.partial_layer_ids.len(),
+            cache.plan.cached_expert_count,
+            cache.arena_layout.bytes(),
+        ));
+    } else if options.expert_swap_boundary.is_enabled() {
+        let mode = options.expert_swap_boundary;
+        let note = match &admitted.partial_cache_fallback {
+            Some(PartialCacheFallback::SparkCapacityShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
+            ),
+            Some(PartialCacheFallback::CardVramShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: insufficient card VRAM above the {} token KV pool ({detail}; off onboard_layers={held}); kept whole-layer placement (set POOL_TOKENS below {} to budget card VRAM for partial experts)",
+                placed.pool_tokens, placed.pool_tokens,
+            ),
+            Some(PartialCacheFallback::HostOrOtherShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: host/staging capacity could not fit partial cache staging ({detail}); kept whole-layer placement"
+            ),
+            Some(PartialCacheFallback::AllLayersOnCards) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: all {held} routed layers already live on cards; kept whole-layer placement"
+            ),
+            None => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: fell back to whole-layer placement (off onboard_layers={held})"
+            ),
+        };
+        notes.push(note);
+    }
     let devices = fitq_layout::devices(
         ID,
         &placed,

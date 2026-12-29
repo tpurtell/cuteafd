@@ -549,6 +549,58 @@ impl<'a> RankPrograms<Twin<'a>> {
     }
 }
 
+/// What a decode step runs in place of `conv` when its rows may be rejected, on the one card that drafts:
+/// `record` convolves as `conv` does, writes each row's gated input to a replay record and leaves the history;
+/// `commit` shifts the rows a sequence keeps from the record into its history.
+pub struct SpecPrograms<K> {
+    pub record: K,
+    pub commit: K,
+}
+
+impl<K> SpecPrograms<K> {
+    fn resolve(mut bind: impl FnMut(Contract) -> Result<K>) -> Result<Self> {
+        let geometry = || json!({"channels":2048,"taps":7,"history":"oldest_first","cache_abi":1});
+        Ok(Self {
+            record: bind(Contract::new(
+                "tp1_conv_spec",
+                &["proj", "weight", "history", "first", "slots", "out", "replay"],
+                b"il",
+                geometry(),
+            ))?,
+            commit: bind(Contract::new("tp1_conv_commit", &["history", "replay", "tables"], b"il", geometry()))?,
+        })
+    }
+
+    /// The exported names, record then commit.
+    pub fn names() -> Result<SpecPrograms<String>> {
+        SpecPrograms::resolve(|contract| Ok(contract.name))
+    }
+}
+
+impl<'a> SpecPrograms<Twin<'a>> {
+    /// Binds both for steps of at most `rows` rows. Neither takes scratch.
+    pub fn load(programs: &Programs<'a>, rows: usize) -> Result<Self> {
+        ensure!(rows > 0 && rows <= package_capacity(programs)?, "requested LFM3 row capacity exceeds the export");
+        Self::resolve(|contract| {
+            let spec = programs.spec(&contract.name)?;
+            contract.validate(spec, rows)?;
+            ensure!(contract.scratch(spec)? == 0, "{}: takes no scratch", contract.name);
+            Ok(Twin::new(programs.bound(&contract.name, contract.pointers)?))
+        })
+    }
+
+    /// Binds the record's `_live` twin for bucketed decode steps. The commit runs once per accepted step over the
+    /// sequences it names and has no twin.
+    pub fn bind_live(&self, programs: &Programs<'a>) -> Result<()> {
+        let name = Self::names()?.record;
+        let live = live_spec(programs, &name)?
+            .with_context(|| format!("bucketed LFM3 decode requires {}", cuteafd_ffi::live_program_name(&name)))?;
+        let pointers: Vec<&str> = live.pointers.iter().map(String::as_str).collect();
+        ensure!(self.record.live.set(programs.bound(&live.name, &pointers)?).is_ok(), "{name}: live twin already bound");
+        Ok(())
+    }
+}
+
 /// The `*_live` twins a bucketed LFM3 decode step on a rank of `world` needs and
 /// `programs` lacks, in bind order. Present twins are validated against their
 /// exact programs (`validate_live_twin`); a malformed one is an error.
@@ -673,6 +725,51 @@ fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool
         scratch_bytes,
         programs,
     })
+}
+
+/// [`synthetic_fused_manifest`] with what the one card of a drafter also binds: the recording convolution, its
+/// commit, and the BF16 projections of the published drafter's matrices.
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_drafter_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
+    let mut manifest = synthetic_fused_manifest(decode_rows, prefill_rows);
+    let cap = decode_rows.max(prefill_rows);
+    let ptr = |name: &str, dtype: &str, shape: &str, role: &str| json!({"name": name, "dtype": dtype, "shape": shape, "role": role});
+    let scalar = |name: &str, ty: &str| json!({"name": name, "type": ty});
+    let geometry = json!({"channels": 2048, "taps": 7, "history": "oldest_first", "cache_abi": 1});
+    let programs = manifest["programs"].as_array_mut().expect("programs");
+    programs.push(json!({
+        "name": "lfm3_tp1_conv_spec", "capacity_rows": cap,
+        "pointers": [
+            ptr("proj", "bfloat16", "[rows,3,2048]", "in"), ptr("weight", "bfloat16", "[2048,7]", "in"),
+            ptr("history", "bfloat16", "[slots,7,2048]", "in"), ptr("first", "int32", "[rows]", "in"),
+            ptr("slots", "int32", "[rows]", "in"), ptr("out", "bfloat16", "[rows,2048]", "out"),
+            ptr("replay", "bfloat16", "[rows,2048]", "out"),
+        ],
+        "scalars": [scalar("rows", "int32"), scalar("history_stride", "int64")],
+        "geometry": geometry, "scratch_bytes_at_capacity": {},
+    }));
+    programs.push(json!({
+        "name": "lfm3_tp1_conv_commit", "capacity_rows": cap,
+        "pointers": [
+            ptr("history", "bfloat16", "[slots,7,2048]", "inout"), ptr("replay", "bfloat16", "[rows,2048]", "in"),
+            ptr("tables", "int32", "[3,sequences]", "in"),
+        ],
+        "scalars": [scalar("sequences", "int32"), scalar("history_stride", "int64")],
+        "geometry": geometry, "scratch_bytes_at_capacity": {},
+    }));
+    // Hidden 2,048, five taps, 16 query and 4 KV heads of 128, MLP 6,144; the convolution and selector widths of
+    // the shared executor.
+    for (k, n) in [(10240, 2048), (2048, 3072), (2048, 1024), (2048, 2048), (2048, 12288), (6144, 2048), (2048, 512), (2048, 256)] {
+        programs.push(json!({
+            "name": format!("draft_bf16_k{k}_n{n}"),
+            "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+            "scalars": [{"type": "int32"}],
+            "capacity_rows": 2048,
+            "geometry": {"width": k, "outputs": n, "output_dtype": "torch.bfloat16", "reduction": "ordered_k16",
+                "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]},
+        }));
+    }
+    manifest
 }
 
 /// Complete 50-program SM120 fused LFM3 manifest matching sparkinfer @ 94d7f416 + modelopt FFN.
@@ -956,6 +1053,13 @@ pub mod tests {
     use super::*;
     use cuteafd_core::{GqaKvFormat, KvPrecision};
     use std::collections::HashSet;
+
+    #[test]
+    fn the_recording_convolution_and_its_commit_are_named_apart_from_the_rank_programs() -> Result<()> {
+        let names = SpecPrograms::<String>::names()?;
+        assert_eq!([names.record.as_str(), names.commit.as_str()], ["lfm3_tp1_conv_spec", "lfm3_tp1_conv_commit"]);
+        Ok(())
+    }
 
     fn ptr(name: &str, dtype: &str, shape: &str, role: &str) -> Value {
         json!({"name": name, "dtype": dtype, "shape": shape, "role": role})

@@ -202,14 +202,16 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
 }
 
 /// Fail closed at daemon startup if `--host-cache-placement spark` /
-/// `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is passed to any non-V4.1 command (only DeepSeek V4.1
-/// wires a Spark RemoteArena KV tier; all other families support `auto` or `local` only).
+/// `CUTEAFD_HOST_CACHE_PLACEMENT=spark` or `--kv-tier spark|host-ddr5` / `CUTEAFD_KV_TIER` is
+/// passed to any command whose family does not declare the required capabilities (or pairs
+/// `KV_TIER=host_ddr5` with `HOST_CACHE_BYTES=0`).
 ///
 /// Matches `Commands` exhaustively (no wildcard `_` arm) so the compiler forces an explicit
 /// decision whenever a new subcommand is added.
 fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
-    let local_only: Option<(&str, &shared::prefix::PrefixArgs)> = match command {
-        Commands::ServeNative(_) | Commands::V41Golden(_) => None,
+    let prefix_command: Option<(&str, &shared::prefix::PrefixArgs)> = match command {
+        Commands::ServeNative(args) => Some(("deepseek_v41", &args.prefix)),
+        Commands::V41Golden(args) => Some(("deepseek_v41", &args.serve.prefix)),
         Commands::ServeDsv4(args) => Some(("deepseek_v4", &args.prefix)),
         Commands::ServeGlm(args) => Some(("glm5", &args.prefix)),
         Commands::ServeGlmf(args) => Some(("glm5_flash", &args.prefix)),
@@ -270,11 +272,11 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         | Commands::BenchRemoteArena(_)
         | Commands::TransportCapabilities(_) => None,
     };
-    if let Some((family, prefix)) = local_only {
-        prefix.check_spark_placement(
-            shared::prefix::FamilyPrefixCapabilities::for_family(family),
-            &format!("family {family}"),
-        )?;
+    if let Some((family, prefix)) = prefix_command {
+        let caps = shared::prefix::FamilyPrefixCapabilities::for_family(family);
+        let context = format!("family {family}");
+        prefix.check_spark_placement(caps, &context)?;
+        prefix.check_kv_tier(caps, &context)?;
     }
     Ok(())
 }
@@ -871,6 +873,47 @@ mod media_defaults_tests {
                 ok_argv.extend_from_slice(&extra);
                 let ok_cmd = super::cli::Cli::try_parse_from(ok_argv)?.command;
                 super::validate_command_host_cache_placement(&ok_cmd)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kv_tier_startup_validation_defaults_off_and_fails_closed_for_unopted_commands() -> anyhow::Result<()> {
+        use clap::Parser;
+        let commands: Vec<(&str, &str, Vec<&str>)> = vec![
+            ("serve-native", "deepseek_v41", vec![]),
+            ("v41-golden", "deepseek_v41", vec!["--golden", "/golden"]),
+            ("serve-glm54", "glm54", vec![]),
+            ("serve-glmf", "glm5_flash", vec![]),
+            ("serve-ling33", "ling33", vec![]),
+            ("serve-hy4f", "hy4_flash", vec![]),
+            ("serve-nemochonk", "nemochonk", vec![]),
+            ("serve-qwen4", "qwen4", vec![]),
+        ];
+        for (sub, expected_family, extra) in commands {
+            // Default (`--kv-tier off`) always succeeds.
+            let mut off_argv = vec!["cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so"];
+            off_argv.extend_from_slice(&extra);
+            let off_cmd = super::cli::Cli::try_parse_from(off_argv)?.command;
+            super::validate_command_host_cache_placement(&off_cmd)?;
+
+            // Explicit `spark` and `host-ddr5` fail closed on non-opted-in families at startup.
+            for mode in ["spark", "host-ddr5", "host_ddr5"] {
+                let mut argv = vec![
+                    "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                    "--kv-tier", mode,
+                ];
+                argv.extend_from_slice(&extra);
+                let cmd = super::cli::Cli::try_parse_from(argv)?.command;
+                let err = super::validate_command_host_cache_placement(&cmd)
+                    .expect_err(&format!("{sub} --kv-tier {mode} must fail closed"));
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("supports_kv_tier_serving")
+                        && msg.contains(&format!("family {expected_family}")),
+                    "{sub} --kv-tier {mode}: unexpected error {msg}"
+                );
             }
         }
         Ok(())

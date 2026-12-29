@@ -167,19 +167,21 @@ impl Launch {
             ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None };
         let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(sparks)?;
         let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime reserve")?;
-        let ranks = (0..sparks).map(|rank| Ok((
-            self.bank.spark_layers(&self.view, rank, &order)?,
-            self.bank.spark_workspace(rank, &executions)?,
-        ))).collect::<Result<Vec<_>>>()?;
+        let ranks = (0..sparks).map(|rank| {
+            let staged = self.bank.spark_layers(&self.view, rank, &order)?;
+            let plans = staged.iter().map(|(_, plan)| plan).collect::<Vec<_>>();
+            let loads = cuteafd_loader_placement::push_load::fitq2_spark_load_suffixes(self.view.snapshot(), &plans);
+            Ok((staged, self.bank.spark_workspace(rank, &executions)?, loads))
+        }).collect::<Result<Vec<_>>>()?;
         (0..=order.len()).map(|held| {
-            if held == order.len() { return Ok(vec![SparkCharge::default(); sparks]); }
+            if held == order.len() { return Ok(vec![SparkCharge { experts: 0, owners: 0, runtime: 0, load: Ok(0) }; sparks]); }
             let working = fitq2_admission::working_set(&order, held, sparks);
-            ranks.iter().enumerate().map(|(rank, (staged, workspace))| {
+            ranks.iter().enumerate().map(|(rank, (staged, workspace, loads))| {
                 let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
                 // The execution slots already hold input rows, routes and the output plane.
                 let owners = io.serve_owners(*workspace)?;
                 let experts = rank_arena_layout(0, "spark-fitq2", &rising(&staged[held..]))?.bytes() as u64;
-                Ok(SparkCharge { experts, owners, runtime })
+                Ok(SparkCharge { experts, owners, runtime, load: loads[order.len() - held].clone() })
             }).collect()
         }).collect()
     }
@@ -208,8 +210,14 @@ impl Launch {
         let order = self.order();
         let staged = if held == 0 { self.bank.spark_layers(&self.view, 0, &order)? }
             else { self.bank.card_layers(&self.view, 0, &order[..held])? };
+        self.accounting_for(&staged)
+    }
+
+    /// Like [`Self::accounting`], using an explicit set of staged card layers (e.g. unified
+    /// whole-pinned + partial-cached `#1567` layers on GPU 0).
+    pub fn accounting_for(&self, staged: &[(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)]) -> Result<ResidentAccounting> {
         let card = &self.dense.cards[0];
-        fitq2_admission::card_accounting(&card.arena, &card.staging, &staged,
+        fitq2_admission::card_accounting(&card.arena, &card.staging, staged,
             "the dense arena is smaller than its encoded matrices")
     }
 }
