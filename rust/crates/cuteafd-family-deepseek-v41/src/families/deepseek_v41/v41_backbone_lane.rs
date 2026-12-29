@@ -266,12 +266,13 @@ impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for
     unsafe fn prepare(&mut self, stream: *mut std::ffi::c_void) -> Result<()> {
         unsafe { self.projection.prepare_chain_graph(self.tokens, stream) }
     }
-    fn supports_grouped_golden(&self) -> bool { self.projection.supports_grouped_golden() }
-    unsafe fn try_grouped_golden(&mut self,
+    fn supports_grouped_prefill(&self) -> bool { self.projection.supports_grouped_prefill() }
+    unsafe fn try_grouped_prefill(&mut self,
         attention: &super::v41_sparse_attention::QueuedSparseAttention,
         prefill: &cuteafd_ffi::V41GroupedPrefill<'_>, stream: *mut std::ffi::c_void) -> Result<bool> {
-        // SAFETY: same lane owners and stream as enqueue; only the WO-A producer changes.
-        let Some(projected) = (unsafe { self.projection.enqueue_grouped_golden(
+        // SAFETY: the lane retains both BF16 planes and all sparse inputs
+        // through attention, WO-A and any graph replay on this stream.
+        let Some(projected) = (unsafe { self.projection.enqueue_grouped_prefill(
             attention, prefill, self.split_output, stream)? }) else { return Ok(false); };
         if !self.split_output {
             unsafe { self.block.enqueue_ffn(self.binding, self.tokens.len(), projected, stream)?; }
