@@ -447,6 +447,7 @@ fn serve_worker(
     let mut ready = Some(ready);
     let result = opened.with_engine_media(
         &args,
+        true,
         |split_device| {
             let vision = super::media::ReadyVision::load(
                 &args,
@@ -508,7 +509,7 @@ fn serve_worker(
                     .collect(),
             );
             let config = opened.view.config()?;
-            let backend = GlmfBackend::new(engine, &opened, config, (args.prefix_marks, args.mark_arena));
+            let backend = GlmfBackend::new(engine, &opened.view, config, (args.prefix_marks, args.mark_arena));
             let drafts = engine
                 .drafter
                 .as_ref()
@@ -852,7 +853,7 @@ fn glmf_media_failure(error: cuteafd_engine::media::MediaError) -> cuteafd_api::
 /// GLM 5.3 Flash adapter for `crate::shared::qwen::scheduler::Backend`.
 struct GlmfBackend<'e, 'a> {
     engine: &'e GlmfEngine<'a>,
-    opened: &'e Opened,
+    view: &'e cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     config: serde_json::Value,
     marks: (PrefixMarks, super::prefix::ArenaMarks),
     profile: RefCell<[f64; 2]>,
@@ -867,7 +868,7 @@ struct GlmfBackend<'e, 'a> {
 impl<'e, 'a> GlmfBackend<'e, 'a> {
     fn new(
         engine: &'e GlmfEngine<'a>,
-        opened: &'e Opened,
+        view: &'e cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         config: serde_json::Value,
         marks: (PrefixMarks, super::prefix::ArenaMarks),
     ) -> Self {
@@ -877,7 +878,7 @@ impl<'e, 'a> GlmfBackend<'e, 'a> {
             .map_or(Vec::new(), |d| (0..d.slots()).rev().collect());
         Self {
             engine,
-            opened,
+            view,
             config,
             marks,
             profile: RefCell::new([0.0; 2]),
@@ -939,7 +940,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     fn shared_start_by_default(&self) -> bool { true }
 
     fn system_fingerprint(&self) -> Option<String> {
-        Some(self.opened.view.fingerprint().to_owned())
+        Some(self.view.fingerprint().to_owned())
     }
 
     fn extend_stats(&self, stats: &mut serde_json::Value, idle: bool) {
@@ -1011,7 +1012,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             }
             let mut target = TimingTarget {
                 engine: self.engine,
-                library: &self.opened.library,
+                library: self.engine.library,
                 selector,
                 logits: None,
             };
@@ -1019,15 +1020,17 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             probe::verify_timing::run(&mut target, Some(library), "glm5_flash", timing, tokens, &mut placements)
         })();
         // Drained before release: the scratch units' last readers are complete.
-        let drained = self.engine.synchronize();
+        if let Err(error) = self.guard_step_consumer(|| self.engine.synchronize()) {
+            return result.and(Err(error));
+        }
         for placement in &placements {
-            crate::shared::decode_graph::fatal_drain(family.finish_request(), "GLM Flash request acknowledgement");
+            family.finish_request()?;
             if let Err(error) = cache.release(family, &placement.units) {
                 tracing::error!(%error, "releasing a GLM 5.3 Flash verify-timing sequence's units");
             }
             free_slots.push(placement.slot);
         }
-        result.and_then(|record| drained.map(|()| record))
+        result
     }
 
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary {
@@ -1071,7 +1074,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         cache: &mut EmbeddingCache,
         _snapshot: &Path,
     ) -> Result<()> {
-        super::media::probe_features(prompt, media, cache, &self.opened.view)
+        super::media::probe_features(prompt, media, cache, self.view)
     }
 
     fn coordinates(&self, tokens: &[u32], _job: &NativeRequest, media: &RequestMedia) -> Result<()> {
@@ -1085,6 +1088,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     }
 
     fn prepare_admit(&self, slot: i32, neural: bool) -> Result<()> {
+        self.engine.require_live()?;
         let slot_idx = usize::try_from(slot).context("invalid KDA slot")?;
         if let Some(stale) = self.kda_to_draft_slot.borrow_mut().get_mut(slot_idx).and_then(Option::take) {
             self.free_draft_slots.borrow_mut().push(stale);
@@ -1109,6 +1113,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     }
 
     fn abort_admit(&self, slot: i32) {
+        if self.engine.require_live().is_err() { return; }
         if let Ok(slot_idx) = usize::try_from(slot) {
             if let Some(ring) = self.kda_to_draft_slot.borrow_mut().get_mut(slot_idx).and_then(Option::take) {
                 self.free_draft_slots.borrow_mut().push(ring);
@@ -1435,25 +1440,27 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         next: Option<u32>,
         draft: &mut GlmfDraftState,
     ) -> Result<()> {
-        if let (Some(drafter), Some(slot)) = (self.engine.drafter.as_ref(), draft.ring_slot) {
-            let n = chunk.len().min(TAP_ROWS);
-            let first = start + chunk.len() - n;
-            let draft_end = self.draft_context_end(placement.slot, start, placement.len);
-            if n > 0 && drafter.retain_context_chunk(first..first + n, draft_end) {
-                drafter.update(
-                    &(0..n)
-                        .map(|r| ContextRow {
-                            tap_row: r,
-                            slot,
-                            position: first + r,
-                        })
-                        .collect::<Vec<_>>(),
-                )?;
+        self.guard_step_consumer(|| {
+            if let (Some(drafter), Some(slot)) = (self.engine.drafter.as_ref(), draft.ring_slot) {
+                let n = chunk.len().min(TAP_ROWS);
+                let first = start + chunk.len() - n;
+                let draft_end = self.draft_context_end(placement.slot, start, placement.len);
+                if n > 0 && drafter.retain_context_chunk(first..first + n, draft_end) {
+                    drafter.update(
+                        &(0..n)
+                            .map(|r| ContextRow {
+                                tap_row: r,
+                                slot,
+                                position: first + r,
+                            })
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                let context = drafter.context_start(slot, placement.len)?;
+                draft.finish_prefill(start, context, next);
             }
-            let context = drafter.context_start(slot, placement.len)?;
-            draft.finish_prefill(start, context, next);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn draft(
@@ -1537,70 +1544,87 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     }
 
     fn accept(&self, verified: &mut [Verified<'_, GlmfPlacement, GlmfDraftState, ()>], speculative: bool) -> Result<()> {
-        for v in verified.iter_mut() {
-            if let Some((keep, _)) = v.kept {
-                v.placement.len = v.start + keep;
-            }
-        }
-        // Over BMS pages, seal every page this round's host commits completed (at most one per
-        // request: the verify clamp), on the engine stream before the KDA/drafter commit, the next
-        // step, a turn snapshot, or any release.
-        if self.engine.bms_pages() {
-            let bms_commits: Vec<(&GlmfPlacement, usize)> = verified
-                .iter()
-                .filter(|v| v.kept.is_some())
-                .map(|v| (&*v.placement, v.start))
-                .collect();
-            if !bms_commits.is_empty() {
-                self.engine.seal_committed(&bms_commits)?;
-            }
-        }
-        // A retained finished turn (`v.finished && v.kept.is_some()`) captures both KDA state and
-        // the drafter's rings at its kept length, so commit its last verified rows to both.
-        let mut round = Kept::default();
-        for v in verified.iter() {
-            if let Some((keep, _)) = v.kept {
-                let ring = v.neural.then_some(v.seq.ring_slot).flatten();
-                round.keep(v.placement.slot, ring, v.first_row, v.start, keep);
-            }
-        }
-        let Kept { commits, context } = round;
-        if speculative {
-            self.engine.commit(&commits)?;
+        self.guard_step_consumer(|| {
             for v in verified.iter_mut() {
                 if let Some((keep, _)) = v.kept {
                     v.placement.len = v.start + keep;
-                    v.placement.kda_len = v.placement.len;
-                } else {
-                    v.placement.len = v.start;
                 }
             }
-        }
-        if let Some(drafter) = self.engine.drafter.as_ref() {
-            if !context.is_empty() {
-                drafter.update(&context)?;
+            // Over BMS pages, seal every page this round's host commits completed (at most one per
+            // request: the verify clamp), on the engine stream before the KDA/drafter commit, the next
+            // step, a turn snapshot, or any release.
+            if self.engine.bms_pages() {
+                let bms_commits: Vec<(&GlmfPlacement, usize)> = verified
+                    .iter()
+                    .filter(|v| v.kept.is_some())
+                    .map(|v| (&*v.placement, v.start))
+                    .collect();
+                if !bms_commits.is_empty() {
+                    self.engine.seal_committed(&bms_commits)?;
+                }
             }
-            for v in verified.iter_mut() {
-                if !v.finished {
-                    if let Some((_, next)) = v.neural_kept() {
-                        if let Some(slot) = v.seq.ring_slot {
-                            if let Some(first) = drafter.context_start(slot, v.placement.len)? {
-                                v.seq.inner.valid_from = first;
+            // A retained finished turn (`v.finished && v.kept.is_some()`) captures both KDA state and
+            // the drafter's rings at its kept length, so commit its last verified rows to both.
+            let mut round = Kept::default();
+            for v in verified.iter() {
+                if let Some((keep, _)) = v.kept {
+                    let ring = v.neural.then_some(v.seq.ring_slot).flatten();
+                    round.keep(v.placement.slot, ring, v.first_row, v.start, keep);
+                }
+            }
+            let Kept { commits, context } = round;
+            if speculative {
+                self.engine.commit(&commits)?;
+                for v in verified.iter_mut() {
+                    if let Some((keep, _)) = v.kept {
+                        v.placement.len = v.start + keep;
+                        v.placement.kda_len = v.placement.len;
+                    } else {
+                        v.placement.len = v.start;
+                    }
+                }
+            }
+            if let Some(drafter) = self.engine.drafter.as_ref() {
+                if !context.is_empty() {
+                    drafter.update(&context)?;
+                }
+                for v in verified.iter_mut() {
+                    if !v.finished {
+                        if let Some((_, next)) = v.neural_kept() {
+                            if let Some(slot) = v.seq.ring_slot {
+                                if let Some(first) = drafter.context_start(slot, v.placement.len)? {
+                                    v.seq.inner.valid_from = first;
+                                }
+                                v.seq.inner.ready = true;
+                                v.seq.inner.anchor = Some(next);
                             }
-                            v.seq.inner.ready = true;
-                            v.seq.inner.anchor = Some(next);
                         }
                     }
                 }
             }
-        }
-        // Step-boundary online expert cache tick (`#1520` Step 3): zero-stall, no-op in `off`/`static`.
-        self.engine.tick_online_expert_cache()?;
-        Ok(())
+            // Step-boundary online expert cache tick (`#1520` Step 3): zero-stall, no-op in `off`/`static`.
+            self.engine.tick_online_expert_cache()?;
+            Ok(())
+        })
+    }
+
+    fn guard_step_consumer<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        crate::shared::experts::rtx::pair::submit(
+            || self.engine.require_live(), || self.engine.shutdown_submission(), body,
+        )
+    }
+
+    fn shutdown_elastic_vmm(&self, cache: &mut GlmfCache<'a>, family: &GlmfPrefix<'e, 'a>) -> Result<()> {
+        scheduler::retire_serving_queues(
+            self.engine.library, cache, family,
+            || self.engine.shutdown_submission(), || self.engine.retain_serving_storage(),
+        )
     }
 
     fn cancel(&self, placement: &GlmfPlacement) -> Result<()> {
-        crate::shared::decode_graph::fatal_drain(self.engine.finish_request(), "GLM Flash request acknowledgement");
+        // A retained engine rejects cancellation before either the drafter ring
+        // or the scheduler's pages and KDA slot can return to a free list.
+        self.engine.finish_request()?;
         if let Ok(slot) = usize::try_from(placement.slot) {
             if let Some(ring) = self.kda_to_draft_slot.borrow_mut().get_mut(slot).and_then(Option::take) {
                 self.free_draft_slots.borrow_mut().push(ring);
@@ -1731,6 +1755,82 @@ mod serve_cli_tests {
 mod scheduler_contract_tests {
     use super::*;
     use crate::shared::qwen::scheduler::Placement as _;
+
+    #[test]
+    fn failed_drain_retains_glmf_owners_and_fails_both_active_and_queued_clients() -> Result<()> {
+        use crate::shared::qwen::scheduler::{testing::native_request, Backend};
+        use crate::shared::token_io::SelectPlacement;
+        use cuteafd_api::openai::{InferenceChunk, NativeFailure};
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+
+        let _health = crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        library.cuda_set_device(0)?;
+        let programs = library.programs()?;
+        let engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
+        let weight = engine.weights.norm.buffer.ptr as usize;
+        let snapshot = tempfile::tempdir()?;
+        auto_vision_tests::chat_files(snapshot.path(), auto_vision_tests::TEXT_ONLY, false, None);
+        let tokenizer = snapshot.path().join("tokenizer.json");
+        std::fs::write(&tokenizer, std::fs::read_to_string(&tokenizer)?.replace("<boi>", "<|user|>"))?;
+        let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
+        let (tx, mut rx) = mpsc::channel(2);
+        let (active, mut a) = native_request("<|user|>", 4);
+        let (queued, mut b) = native_request("<think>", 4);
+        tx.try_send(active)?;
+        tx.try_send(queued)?;
+        drop(tx);
+        let before = fixture.events()?.len();
+        // The CPU fixture has no prefill programs. The first real submission
+        // fails after Ready, then its rank drain also fails.
+        let err = engine.with_serving_owners(&library, |engine| {
+            let backend = GlmfBackend::new(engine, &view, view.config()?, (PrefixMarks::Arena, Default::default()));
+            let mut media = MediaAdmission::new(EmbeddingCache::new(0), super::super::media::Encoder::Off, 4);
+            let mut prefix = PrefixArgs::sidecar_device_only(1);
+            prefix.prefix_cache_entries = 0;
+            let result = scheduler::schedule(
+                &backend, snapshot.path(), &mut rx, &Mutex::new(serde_json::Value::Null), 1,
+                Drafts::None, Default::default(), vec![0], DecodeShareArgs { decode_share: 0.2 },
+                &prefix, Default::default(), SelectPlacement::Host, &mut media, None, None,
+                || fixture.peer_stream_fault(&library, engine.stream),
+            );
+            assert!(library.is_quarantined_after_failed_drain(), "{result:?}");
+            assert!(engine.require_live().is_err());
+            assert!(engine.shutdown_submission().is_err(), "retention is irreversible");
+            // Check the same cancellation path with a draft ring assigned.
+            backend.kda_to_draft_slot.borrow_mut()[0] = Some(0);
+            let placement = backend.placement(vec![0], 0);
+            assert!(backend.cancel(&placement).is_err());
+            backend.abort_admit(0);
+            assert!(backend.prepare_admit(0, true).is_err());
+            assert_eq!(backend.kda_to_draft_slot.borrow()[0], Some(0));
+            assert!(backend.free_draft_slots.borrow().is_empty());
+            result
+        }).expect_err("failed drain must fail the scheduler");
+        assert!(format!("{err:#}").contains("rank drainage"), "{err:#}");
+        let events = fixture.events()?;
+        assert_eq!(events[before..].matches('f').count(), 1, "do not retry a failed drain");
+        assert!(!fixture.device_frees(&library)?.contains(&weight));
+        assert_eq!(Arc::strong_count(&library), 2, "the retained engine must pin its native module");
+        for (label, events) in [("active", &mut a), ("queued", &mut b)] {
+            let mut ready = false;
+            let mut failures = 0;
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    Ok(InferenceChunk::Ready { .. }) => ready = true,
+                    Err(NativeFailure::Worker(_)) => failures += 1,
+                    _ => panic!("unexpected {label} event during worker failure"),
+                }
+            }
+            assert_eq!(failures, 1, "{label} client must get one Worker error");
+            assert_eq!(ready, label == "active", "only the in-flight request should have been admitted");
+        }
+        Ok(())
+    }
 
     #[test]
     fn serve_delegates_to_shared_qwen_scheduler_without_legacy_loop() {

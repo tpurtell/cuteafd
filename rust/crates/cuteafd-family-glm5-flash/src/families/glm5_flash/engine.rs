@@ -1873,6 +1873,8 @@ pub struct GlmfEngine<'a> {
     peer: Option<GlmfPeer<'a>>,
     exchange: Option<std::rc::Rc<PeerExchange<'a>>>,
     terminal: Cell<crate::shared::peer_split::TerminalState>,
+    /// Only the serving callback has custody of all queued owners on a failed drain.
+    serving_owners: bool,
     tp2: Option<Tp2Experts<'a>>,
     local: Option<(Vec<usize>, Experts<'a>)>,
     static_partial: Option<StaticPartialCache<'a>>,
@@ -2178,7 +2180,7 @@ impl<'a> GlmfEngine<'a> {
             context_unit: Cell::new(0), context_reuse: Cell::new(false),
             staging_owner: RefCell::new([None; 2]), unit_prefill: Cell::new(false),
             layer_execution: None, layer_waves: RefCell::new(Vec::new()),
-            terminal: Cell::new(crate::shared::peer_split::TerminalState::Active),
+            terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), serving_owners: false,
             peer: None, exchange: None, drafter: None, pool_logical_host: RefCell::new(vec![0; pool_pages]), pool_pages,
             table_pages, table_pool_pages, decode_workspace: RefCell::new(None),
             prefill_slots: RefCell::new(Vec::new()),
@@ -2500,10 +2502,42 @@ impl<'a> GlmfEngine<'a> {
         Ok(())
     }
 
-    fn shutdown_submission(&self) -> Result<()> {
-        use crate::shared::{experts::rtx::pair::{teardown, Teardown}, peer_split::TerminalState};
-        if self.terminal.get() == TerminalState::Drained { return Ok(()); }
-        self.terminal.set(TerminalState::Aborting);
+    /// Run the serving callback with all engine-owned queues, streams and the
+    /// module pinned. Only a proven drain permits Drop, including on unwind.
+    /// SchedulerGpuOwners separately retains the selector, marks and host cache.
+    pub(super) fn with_serving_owners<T>(mut self, library: &std::sync::Arc<NativeLibrary>,
+        body: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        use std::mem::ManuallyDrop;
+        ensure!(std::ptr::eq(self.library, library.as_ref()), "GLM Flash native library owner mismatch");
+        self.serving_owners = true;
+        let owners = ManuallyDrop::new((self, library.clone()));
+        let engine = &owners.0;
+        let result = body(engine);
+        // A failed KV-tier shutdown bypasses the scheduler retirement hook.
+        // Do not touch DMA targets or retry drainage on a quarantined library.
+        if engine.library.is_quarantined_after_failed_drain() {
+            return result.and(Err(anyhow::anyhow!("GLM Flash serving storage quarantined")));
+        }
+        if let Err(error) = engine.shutdown_submission() {
+            engine.retain_serving_storage();
+            return result.and(Err(error));
+        }
+        drop(ManuallyDrop::into_inner(owners));
+        result
+    }
+
+    pub(super) fn retain_serving_storage(&self) {
+        self.terminal.set(crate::shared::peer_split::TerminalState::Retained);
+        self.library.quarantine_module_after_failed_drain();
+    }
+
+    pub(super) fn shutdown_submission(&self) -> Result<()> {
+        use crate::shared::{experts::rtx::pair::{teardown, Teardown}, peer_split::{TerminalPeerError, TerminalState}};
+        match self.terminal.get() {
+            TerminalState::Drained => return Ok(()),
+            TerminalState::Active => self.terminal.set(TerminalState::Aborting),
+            state => return Err(TerminalPeerError::Closed(state).into()),
+        }
         let result = teardown(&mut Teardown {
             abort: || {
                 let home = crate::shared::memory::device::Device { library: self.library, id: self.device };
@@ -2529,7 +2563,17 @@ impl<'a> GlmfEngine<'a> {
                 if let Some(drafter) = &self.drafter { drafter.finish_terminal(drained); }
             },
         });
-        crate::shared::decode_graph::fatal_drain(result, "GLM Flash submission shutdown"); Ok(())
+        if self.serving_owners {
+            result.inspect_err(|error| {
+                self.retain_serving_storage();
+                tracing::error!(%error, "GLM Flash submission failed to drain; retaining all serving owners");
+            })
+        } else {
+            // Standalone diagnostics own scratch outside the engine and cannot
+            // safely return to their caller while queued work may still use it.
+            crate::shared::decode_graph::fatal_drain(result, "GLM Flash diagnostic shutdown");
+            Ok(())
+        }
     }
 
     fn publish_tp2_abort(&self) -> Result<()> {
@@ -3846,7 +3890,19 @@ impl<'a> GlmfEngine<'a> {
     }
 
     pub fn finish_request(&self) -> Result<()> {
-        if let Some(drafter) = &self.drafter { drafter.finish_request()?; }
+        use crate::shared::peer_split::{TerminalPeerError, TerminalState};
+        match self.terminal.get() {
+            TerminalState::Drained => return Ok(()),
+            TerminalState::Active => (),
+            state => return Err(TerminalPeerError::Closed(state).into()),
+        }
+        if let Some(drafter) = &self.drafter {
+            if let Err(error) = drafter.finish_request() {
+                // Never return a ring with a missing remote acknowledgement.
+                let _ = self.shutdown_submission();
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -6689,7 +6745,7 @@ mod warm_exchange_tests;
 
 #[cfg(test)]
 #[path = "engine/prime_tests.rs"]
-mod prime_tests;
+pub(super) mod prime_tests;
 
 #[cfg(test)]
 mod tp2_tests {
@@ -7011,7 +7067,7 @@ mod prefill_lane_tests {
         let at = |needle: &str| teardown.find(needle).unwrap_or_else(|| panic!("teardown lost {needle}"));
         assert!(at("ranks: || self.drain_streams()") < at("link.terminal_quiesce()"));
         assert!(at("link.terminal_quiesce()") < at("link.terminal_release()"));
-        assert!(at("fatal_drain(result, \"GLM Flash submission shutdown\")") > at("link.terminal_release()"));
+        assert!(at("self.retain_serving_storage()") > at("link.terminal_release()"));
     }
 
     /// A link session registers the host pages that hold a lane's `wire` plane and refuses a

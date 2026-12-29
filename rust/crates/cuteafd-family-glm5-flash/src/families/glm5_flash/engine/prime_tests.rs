@@ -52,6 +52,36 @@ fn layer<'a>(device: Device<'a>, dense: bool) -> Result<GlmfLayer<'a>> {
     Ok(GlmfLayer::for_live_admission_test(GlmNextAttention::Kda, dense, false, AttentionShare::Whole, operands, Default::default()))
 }
 
+fn layers(device: Device<'_>) -> Result<Vec<GlmfLayer<'_>>> {
+    [true, false, false].map(|dense| layer(device, dense)).into_iter().collect()
+}
+
+pub(crate) fn fixture_engine<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>, tp2: bool) -> Result<GlmfEngine<'a>> {
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(3);
+    hf["text_config"]["layer_types"] = json!(vec!["linear_attention"; 3]);
+    let cfg = GlmNextConfig::from_hf(&hf)?;
+    let modes = [LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }; 3];
+    let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: 1, entry_gpu: 0, head_gpu: 0,
+        terminal: TerminalHome::Replicated };
+    let execution = LayerExecutionPlan::new(&Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
+        attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0, onboard_layers: 0,
+        max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
+        movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?, tp2: None, draft_experts: None,
+        items: vec![], hops: plan_hops(&modes, &spec)? }, spec)?;
+    let table = tempfile::NamedTempFile::new()?;
+    table.as_file().set_len((cfg.hidden * 2) as u64)?;
+    let (embedding, ()) = TokenEmbedding::load(library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
+        hidden: cfg.hidden, snapshot: None, tensor_name: "embed".into() }, EmbedPlacement::Gpu, || Ok(()))?;
+
+    let device = Device { library, id: 0 };
+    let small = || Ok::<_, anyhow::Error>(DeviceAllocation::from_allocation(Allocation::new(device, 256, TEST)?));
+    let weights = GlmfWeights { layers: layers(device)?, norm: small()?, head: GlmfHead::Bf16(small()?) };
+    GlmfEngine::new(library, programs, cfg, weights, Rc::new(Stream::new(device)?), 1024, ROWS, 1,
+        ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS,
+        target_attention_plan(None, None)?, None, None, false, &execution,
+        StepExperts { local_fp8: false, spark: false, tp2 })
+}
+
 /// Startup launches every program each set binds, so that none is loaded inside a graph capture. On two
 /// cards both shared experts, which may wait for each other, are queued before either card is drained.
 #[test]
@@ -83,30 +113,9 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
         fixture.accept_program_launches(&library)?;
         let programs = library.programs()?.with_manifest_value(json!({"families": {}, "programs": entries}))?;
 
-        let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(3);
-        hf["text_config"]["layer_types"] = json!(vec!["linear_attention"; 3]);
-        let cfg = GlmNextConfig::from_hf(&hf)?;
-        let modes = [LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }; 3];
-        let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: 1, entry_gpu: 0, head_gpu: 0,
-            terminal: TerminalHome::Replicated };
-        let execution = LayerExecutionPlan::new(&Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
-            attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0, onboard_layers: 0,
-            max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
-            movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?, tp2: None, draft_experts: None,
-            items: vec![], hops: plan_hops(&modes, &spec)? }, spec)?;
-        let table = tempfile::NamedTempFile::new()?;
-        table.as_file().set_len((cfg.hidden * 2) as u64)?;
-        let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
-            hidden: cfg.hidden, snapshot: None, tensor_name: "embed".into() }, EmbedPlacement::Gpu, || Ok(()))?;
-
         let devices = [0, 1].map(|id| Device { library: &library, id });
-        let layers = |device| [true, false, false].map(|dense| layer(device, dense)).into_iter().collect::<Result<Vec<_>>>();
-        let small = || Ok::<_, anyhow::Error>(DeviceAllocation::from_allocation(Allocation::new(devices[0], 256, TEST)?));
-        let weights = GlmfWeights { layers: layers(devices[0])?, norm: small()?, head: GlmfHead::Bf16(small()?) };
-        let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(devices[0])?), 1024, ROWS, 1,
-            ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS,
-            target_attention_plan(None, None)?, None, None, false, &execution,
-            StepExperts { local_fp8: false, spark: false, tp2: cards == 2 })?;
+        let mut engine = fixture_engine(&library, &programs, cards == 2)?;
+        let cfg = engine.cfg.clone();
         let ran = [0, 1].map(|_| Rc::new(RefCell::new(Vec::new())));
         let lane = |card: usize, shard| -> Result<Box<dyn RtxExpertLayer + '_>> { Ok(Box::new(TwoSets { shard, partial,
             output: Allocation::new(devices[card], ROWS * cfg.hidden * 4, TEST)?, ran: ran[card].clone(),

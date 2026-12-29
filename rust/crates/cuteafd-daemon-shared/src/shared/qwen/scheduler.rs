@@ -2863,6 +2863,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                     }
                                     Err(error) => {
                                         probe.fail(format!("verify timing: {error:#}"));
+                                        // A terminal device failure also invalidates every queued request.
+                                        // Keep this probe tracked so fail_in_flight delivers Worker to it too.
+                                        if engine.require_live().is_err() { return Err(error); }
                                         let _ = job.events.send(Err(NativeFailure::BadRequest(format!("verify timing: {error:#}"))));
                                     }
                                 }
