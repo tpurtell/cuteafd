@@ -193,31 +193,13 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         inputs.shape.prefill_rows, inputs.shape.waves),
         format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
         "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
-    if let Some(cache) = &admitted.partial_expert_cache {
-        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
-            format!(
-                ", pull_area_bytes={}, k_stage={}",
-                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
-            )
-        });
-        notes.push(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
-            cache.plan.boundary,
-            held,
-            cache.partial_layer_ids.len(),
-            cache.plan.cached_expert_count,
-            cache.arena_layout.bytes(),
-        ));
-    } else if options.expert_swap_boundary.is_enabled() {
-        notes.push(
-            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
-                options.expert_swap_boundary,
-                admitted.partial_cache_fallback.as_ref(),
-                placed.pool_tokens,
-                held,
-            ),
-        );
-    }
+    notes.extend(cuteafd_loader_placement::placement::expert_cache::partial_cache_note(
+        admitted.partial_expert_cache.as_ref(),
+        options.expert_swap_boundary,
+        admitted.partial_cache_fallback.as_ref(),
+        placed.pool_tokens,
+        held,
+    ));
     let mut devices = fitq_layout::devices(
         ID,
         &placed,

@@ -556,30 +556,7 @@ pub fn admit_with_boundary(
     };
 
     let target_pool_tokens = dry_admitted.placement.pool_tokens;
-    let mut slack = dry_admitted
-        .solved
-        .phases
-        .iter()
-        .filter(|pb| pb.budget == "rtx0")
-        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
-        .min()
-        .unwrap_or(0);
-    if let Some(limit) = inputs.resident_weight_limit {
-        let current_rw: u64 = dry_admitted
-            .solved
-            .facts
-            .resident_weights
-            .iter()
-            .filter(|rw| rw.location == Location::coordinator(0))
-            .map(|rw| rw.weights.0)
-            .sum();
-        slack = slack.min(limit.0.saturating_sub(current_rw));
-    }
-    // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
-    let mut cache_budget = slack.saturating_mul(995) / 1000;
-    if let Some(cap_bytes) = swap.budget_bytes {
-        cache_budget = cache_budget.min(cap_bytes);
-    }
+    let mut cache_budget = swap.partial_cache_budget(&dry_admitted.solved, inputs.resident_weight_limit);
 
     let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
 

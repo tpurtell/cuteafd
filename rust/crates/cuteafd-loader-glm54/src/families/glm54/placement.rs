@@ -828,37 +828,10 @@ impl Recipe for Glm54Inputs {
                 if self.sparks > 0 {
                     components.extend(when(self.held_on_sparks(held, maximum)?, &activation));
                     if let Some(online) = &pc.online {
-                        let mut export_comps = Vec::new();
-                        for rank in 0..self.sparks {
-                            let location = spark_location(rank);
-                            for (name, group, bytes, category) in [
-                                (
-                                    "expert_export",
-                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
-                                    online.spark_export_arena_bytes,
-                                    Category::Experts,
-                                ),
-                                (
-                                    "expert_export_reg",
-                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
-                                    online.spark_export_reg_bytes,
-                                    Category::Transport,
-                                ),
-                            ] {
-                                if bytes > 0 {
-                                    export_comps.extend(buffer(
-                                        format!("glm54.spark.{rank}.{name}.{held}"),
-                                        location,
-                                        bytes,
-                                        Lifetime::TARGET,
-                                        category,
-                                        group,
-                                        maximum,
-                                    ));
-                                }
-                            }
-                        }
-                        components.extend(when(export_comps, &activation));
+                        components.extend(when(
+                            online.spark_export_components("glm54", self.sparks, held, maximum),
+                            &activation,
+                        ));
                     }
                 }
                 continue;

@@ -299,31 +299,13 @@ fn fill(
     if let Some(note) = untested(launch.catalog.format, &inputs, held, report.encoder.as_ref(), options.decode_graphs) {
         notes.push(note);
     }
-    if let Some(cache) = &admitted.partial_expert_cache {
-        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
-            format!(
-                ", pull_area_bytes={}, k_stage={}",
-                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
-            )
-        });
-        notes.push(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
-            cache.plan.boundary,
-            held,
-            cache.partial_layer_ids.len(),
-            cache.plan.cached_expert_count,
-            cache.arena_layout.bytes(),
-        ));
-    } else if options.expert_swap_boundary.is_enabled() {
-        notes.push(
-            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
-                options.expert_swap_boundary,
-                admitted.partial_cache_fallback.as_ref(),
-                placed.pool_tokens,
-                held,
-            ),
-        );
-    }
+    notes.extend(cuteafd_loader_placement::placement::expert_cache::partial_cache_note(
+        admitted.partial_expert_cache.as_ref(),
+        options.expert_swap_boundary,
+        admitted.partial_cache_fallback.as_ref(),
+        placed.pool_tokens,
+        held,
+    ));
     if options.decode_graphs {
         notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
             Ling-3.2's, the driver's 20 MiB a card GLM-5.4's".into());
