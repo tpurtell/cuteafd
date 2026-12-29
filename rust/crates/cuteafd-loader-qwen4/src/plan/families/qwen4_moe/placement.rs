@@ -123,7 +123,7 @@ pub(super) fn build_shape(
         live_core: opts.decode_graph_buckets == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::On,
         prefill_rows,
         prefill_waves,
-        decode_rows: usize::try_from(opts.decode_rows).unwrap_or(DECODE_ROWS),
+        decode_rows: crate::families::qwen4::decode_capacity(opts.decode_rows as usize),
         separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
         sequences: u32::try_from(opts.resolved_state_slots(cfg.family_id())).unwrap_or(u32::MAX),

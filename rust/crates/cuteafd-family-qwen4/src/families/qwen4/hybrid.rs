@@ -471,7 +471,7 @@ impl Opened {
                 device: devices[rank].id, stream: streams[rank] });
             if attention == AttentionPlacement::Heads {
                 let lanes = if moe { 1 } else { args.prefill_shape()?.map_or(1, |shape| shape.waves as usize) };
-                let copy_streams = !moe || remote.is_empty();
+                let copy_streams = engine::head_split_needs_copy_streams(moe, remote.is_empty());
                 Some(engine::LocalRouted::Heads(engine::HeadSplit::new_with_copy_streams(
                     &self.library, ranks, pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows, lanes, copy_streams,
                 )?))
@@ -706,9 +706,10 @@ impl Opened {
         let local = match (attention, plan.target_mode, <[_; 2]>::try_from(targets)) {
             (AttentionPlacement::Heads, MoeOwnerMode::Tp2, Ok(pair)) => {
                 let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
+                let copy_streams = engine::head_split_needs_copy_streams(true, remote.is_empty());
                 Some(engine::LocalRouted::Heads(engine::HeadSplit::new_with_copy_streams(
                     &self.library, rank_devices(), pair, self.cfg.hidden, self.cfg.topk,
-                    rows, decode_rows, 1, remote.is_empty(),
+                    rows, decode_rows, 1, copy_streams,
                 )?))
             }
             (AttentionPlacement::Heads, MoeOwnerMode::None, Err(empty)) if empty.is_empty() => {

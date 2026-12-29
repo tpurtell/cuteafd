@@ -124,6 +124,15 @@ impl<'a> Workspace<'a> {
     pub(super) fn partials(&self) -> Result<&Partials<'a>> { self.half.as_ref().context("Qwen workspace without head-split partials") }
 }
 
+/// Whether a head-split local expert pair enables dedicated prefill overlap copy streams.
+///
+/// Flash Next always enables copy streams (`!moe`); Qwen4 MoE enables them only when all
+/// routed layers stay local on the two RTX GPUs (`remote_empty`), keeping Spark-hybrid
+/// allocations aligned with `moe_plan` slab accounting.
+pub(crate) const fn head_split_needs_copy_streams(moe: bool, remote_empty: bool) -> bool {
+    !moe || remote_empty
+}
+
 /// The routed halves (if any layers are RTX-resident) and the links the two GPUs sum their partials over.
 pub struct HeadSplit<'a> {
     pub pair: Option<Pair<'a>>,
@@ -2686,9 +2695,13 @@ pub(super) mod tests {
                 output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
             }))
         };
+        let copy_streams = head_split_needs_copy_streams(true, true);
+        assert!(copy_streams, "all-local 2x RTX Qwen4 MoE heads (remote.is_empty()==true) must enable copy streams");
         let mut split = devices[0].run(|| {
-            HeadSplit::unprimed(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1)
+            HeadSplit::unprimed_with_copy_streams(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1, copy_streams)
         })?;
+        assert!(split.exchange.copy_stream(0).is_some() && split.exchange.copy_stream(1).is_some(),
+            "all-local 2x RTX Qwen4 MoE heads must create copy streams on both ranks");
         split.pair.as_mut().unwrap().combine.exchange = ExchangeDtype::Bf16;
         split.pair.as_mut().unwrap().sum_on_host();
         split.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
@@ -2959,9 +2972,13 @@ pub(super) mod tests {
                 output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
             }))
         };
+        let copy_streams = head_split_needs_copy_streams(true, true);
+        assert!(copy_streams, "all-local 2x RTX Qwen4 MoE heads (remote.is_empty()==true) must enable copy streams");
         let mut split = devices[0].run(|| {
-            HeadSplit::unprimed(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1)
+            HeadSplit::unprimed_with_copy_streams(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1, copy_streams)
         })?;
+        assert!(split.exchange.copy_stream(0).is_some() && split.exchange.copy_stream(1).is_some(),
+            "all-local 2x RTX Qwen4 MoE heads must create copy streams on both ranks");
         split.pair.as_mut().unwrap().combine.exchange = ExchangeDtype::Bf16;
         split.pair.as_mut().unwrap().sum_on_host();
         split.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
@@ -3024,6 +3041,24 @@ pub(super) mod tests {
         let header_ptrs = [0usize, 1].map(|rank| {
             engine.workspace_slot(rank, true).unwrap().borrow().as_ref().unwrap().index_metadata.buffer.ptr as usize
         });
+        let read_header_live_and_bucket = |rank: usize| -> Result<(u32, u32)> {
+            let buf = engine.workspace_slot(rank, true).unwrap().borrow().as_ref().unwrap().index_metadata.buffer;
+            assert_eq!(buf.ptr as usize, header_ptrs[rank]);
+            let mut raw = [0u8; 8];
+            let bytes = raw.len();
+            engine.on_owner(rank, || library.copy_d2h_quiescent(&mut raw, CuteafdDeviceBuffer { bytes, ..buf }))?;
+            Ok((
+                u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            ))
+        };
+        for rank in 0..2 {
+            assert_eq!(
+                read_header_live_and_bucket(rank)?,
+                (5, 8),
+                "step 1 GPU {rank} index_metadata header at header_ptrs[{rank}] must hold live=5, bucket=8"
+            );
+        }
         let names1: Vec<&str> = launches1.iter().map(|l| entries[l.index as usize]["name"].as_str().unwrap()).collect();
         for required_live in [
             "qwen4moe_hc_pre_live",
@@ -3102,8 +3137,15 @@ pub(super) mod tests {
             .collect();
         assert_eq!(head2.len(), 1, "expected 1 eager qwen4moe_head launch on replayed step 2");
         assert_eq!((head2[0].device, head2[0].scalars[0]), (0, 6));
+        for rank in 0..2 {
+            assert_eq!(
+                read_header_live_and_bucket(rank)?,
+                (6, 8),
+                "step 2 GPU {rank} index_metadata header at header_ptrs[{rank}] must update live 5 -> 6 with bucket=8"
+            );
+        }
         // Note: on replayed steps, `heads_add` executes inside the captured graph so `last_sums`
-        // only records eager host sums (verify non-zero graph launches + exact eager head = 6).
+        // only records eager host sums (verify updated live_rows header = 6 + non-zero graph launches + exact eager head = 6).
 
         order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
         host_kernels::trace_sums(None);
@@ -3178,8 +3220,11 @@ pub(super) mod tests {
                         output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
                     }))
                 };
+                let remote_empty = expected_spark_layers.is_empty();
+                let copy_streams = head_split_needs_copy_streams(true, remote_empty);
+                assert!(!copy_streams, "{label}: remote Spark layers must disable copy streams");
                 let mut s = devices[0].run(|| {
-                    HeadSplit::unprimed_with_copy_streams(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1, false)
+                    HeadSplit::unprimed_with_copy_streams(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1, copy_streams)
                 })?;
                 s.pair.as_mut().unwrap().combine.exchange = ExchangeDtype::Bf16;
                 s.pair.as_mut().unwrap().sum_on_host();
@@ -3206,6 +3251,7 @@ pub(super) mod tests {
             fixture.trace_program_launches(&library)?;
             host_kernels::trace_sums(Some(Fixture::event_emitter(&library)?));
             let mut recorded = Recorded::new(&fixture, &library, entries, peers, &engine)?;
+            let mut expected_landed = 0u32;
             for (t, decode) in cases {
                 let work = [
                     engine.on_owner(0, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1))?,
@@ -3231,6 +3277,23 @@ pub(super) mod tests {
                 let launches = fixture.program_launches(&library)?;
                 for launch in &launches { check_pointers(&fixture, &library, &entries[launch.index as usize], launch)?; }
                 recorded.add(&launches)?;
+
+                // Wait for the asynchronous `mock-spark-exchange` worker thread to finish
+                // dispatching and publishing every wave submitted by this step (on the CPU mock
+                // fixture `cuda_stream_wait_value32` does not block the host thread).
+                expected_landed += expected_spark_layers.len() as u32;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !crate::shared::spark_waves::reached(
+                    mock.waves.words().load(crate::shared::spark_waves::Counter::Landed),
+                    expected_landed,
+                ) {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "{label} t={t}: timed out waiting for mock Spark worker to land {expected_landed} waves (landed={})",
+                        mock.waves.words().load(crate::shared::spark_waves::Counter::Landed),
+                    );
+                    std::thread::yield_now();
+                }
 
                 // Verify exact Spark waves captured (layers, BF16 dtype, row count).
                 let waves = mock.take_captured();
@@ -3288,5 +3351,13 @@ pub(super) mod tests {
             host_kernels::trace_sums(None);
         }
         Ok(())
+    }
+
+    #[test]
+    fn head_split_copy_streams_predicate_covers_moe_and_flash_next_remote_states() {
+        assert!(head_split_needs_copy_streams(false, false));
+        assert!(head_split_needs_copy_streams(false, true));
+        assert!(head_split_needs_copy_streams(true, true));
+        assert!(!head_split_needs_copy_streams(true, false));
     }
 }
