@@ -58,9 +58,15 @@ pub struct V41Exl3Residency {
     /// Number of expert-parallel groups (`1` for pure TP; e.g. `2` for `EP2 x TP2` on 4 Sparks).
     #[serde(skip_serializing_if = "is_one_usize")]
     pub ep_groups: usize,
-    /// Expert-parallel group index (`0..ep_groups`; global experts `[ep_rank * experts .. (ep_rank + 1) * experts)`).
+    /// Expert-parallel group index (`0..ep_groups`; global expert ownership follows
+    /// `cuteafd_core::tp_units::fitq_expert_group`: contiguous halves for `ep == 2`,
+    /// interleaved `expert % ep` for `ep >= 3`).
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub ep_rank: usize,
+    /// Total global routed experts across all EP groups (`0` falls back to `experts * ep_groups`
+    /// in legacy tests; set explicitly for all FITQ 2.0 EP layouts including uneven `E % ep != 0`).
+    #[serde(skip)]
+    pub total_experts: usize,
     #[serde(skip_serializing_if = "is_mcg_codebook")]
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
     /// The E2 Ergo native rank GEMM consumes exact H128-unit-major resident
@@ -833,6 +839,7 @@ impl V41Exl3Manifest {
             rank,
             ep_groups: 1,
             ep_rank: 0,
+            total_experts: experts,
             codebook: self.codebook,
             ergo_unit_major,
             ergo_spark_grouped,

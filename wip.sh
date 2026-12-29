@@ -256,10 +256,17 @@ wip_config_scopes() (
      && -v CUTEAFD_WIP_GENERIC_SPARK_COUNTS \
      && -v CUTEAFD_WIP_SPARK_TP_ROLES ]]; then
     scope_spark_count=0
-    scope_sets+=(--set "ERGO_SPARK_EXL3=")
+    scope_sets+=(--set "SPARK_COUNT=0" --set "ERGO_SPARK_EXL3=")
+  elif ((RELEASE_SPARK_COUNT_EXPLICIT == 0)); then
+    # Automatic Spark selection (#1505): pass available host count instead of an
+    # explicit SPARK_COUNT so FITQ 2.0 slot builds follow the same default auto
+    # world table as launch-time plan_spark_count (e.g. 6 hosts -> tp4).
+    scope_sets+=(--available-sparks "$RELEASE_AVAILABLE_SPARKS")
+  else
+    scope_sets+=(--set "SPARK_COUNT=$scope_spark_count")
   fi
   { error="$(python3 "$repo_root/scripts/lib/wip_aot_scopes.py" --config "$config" \
-    --set "SPARK_COUNT=$scope_spark_count" --set "RTX_GPUS=$RTX_GPUS" \
+    --set "RTX_GPUS=$RTX_GPUS" \
     ${scope_sets[@]+"${scope_sets[@]}"} 2>&1 >&3)"; } 3>&1 || status=$?
   ((status != 0)) || return 0
   case "${error##*$'\n'}" in

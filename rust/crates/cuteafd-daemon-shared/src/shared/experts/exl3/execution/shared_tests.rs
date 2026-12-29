@@ -221,7 +221,7 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
     let weights = Rc::new(vec![Exl3Weights {
         buffers: specs.iter().map(|s| WeightBuffer { buffer: CuteafdDeviceBuffer { bytes:s.bytes, ..arena.buffer } }).collect(),
         _arena: crate::shared::experts::exl3::ArenaOwner::Mount(arena),
-        layout: V41Exl3Residency { layer:V41Exl3Layer::Backbone(0),world:2,rank:1,ep_groups:1,ep_rank:0,
+        layout: V41Exl3Residency { layer:V41Exl3Layer::Backbone(0),world:2,rank:1,ep_groups:1,ep_rank:0,total_experts:6,
             codebook:cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
             partial_residency: false, resident_bitset: None,
             intermediate_start:1152,experts:6,intermediate:1152,tiers:vec![3,4],projection_counts:vec![[0;3];2],unit_map:None,buffers:specs,loads:vec![] },
@@ -339,6 +339,7 @@ fn nemochonk_ungated_clamped_relu2_fitq2_slot_manifest_and_residency_contract() 
         rank: 0,
         ep_groups: 1,
         ep_rank: 0,
+        total_experts: experts,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
         ergo_spark_grouped: false,

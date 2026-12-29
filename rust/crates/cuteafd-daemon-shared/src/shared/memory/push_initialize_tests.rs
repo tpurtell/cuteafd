@@ -209,6 +209,7 @@ fn exl3_semantics_reject_nonfinite_and_upload_exact_descriptors() -> Result<()> 
         rank: 0,
         ep_groups: 1,
         ep_rank: 0,
+        total_experts: 1,
         codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
         partial_residency: false, resident_bitset: None,
         intermediate_start: 0,

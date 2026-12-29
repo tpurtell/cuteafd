@@ -680,7 +680,7 @@ impl OnlinePullPlanSizing {
         );
         let ep_groups = spark_world / routed_tp;
         ensure!(
-            experts > 0 && experts % ep_groups == 0,
+            cuteafd_core::tp_units::fitq_ep_group_size(experts, ep_groups, 0).is_ok(),
             "invalid online pull EP split (experts={experts}, ep_groups={ep_groups})"
         );
         let codes_by_layer = crate::formats::fitq2::fitq2_layer_codes(view)?;

@@ -7848,6 +7848,114 @@ def test_nemochonk_params_json_only_snapshot_resolves_without_config_json(tmp_pa
     assert any("serve-nemochonk --snapshot" in line for line in result.stderr.splitlines()), result.stderr
 
 
+@pytest.mark.parametrize("variant,intermediate,available,expected_auto", [
+    ("nano", 4096, 6, 4),
+    ("nano", 4096, 7, 4),
+    ("flash", 7168, 6, 4),
+    ("flash", 7168, 7, 7),
+])
+def test_nemochonk_fitq2_implicit_inventory_uses_auto_spark_table_and_honors_explicit(
+    tmp_path, variant, intermediate, available, expected_auto
+):
+    """#1505: NemoChonk FITQ 2.0 with unset SPARK_COUNT/SPARK_HOSTS omits --spark-ranks so the
+    planner resolves the automatic Spark table matching wip.sh (Nano 6/7->4, Flash 6->4, 7->7),
+    while explicit SPARK_COUNT/SPARK_HOSTS overrides it and MXFP4 retains explicit inventory."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("wip_aot_scopes_nemo_auto", ROOT / "scripts/lib/wip_aot_scopes.py")
+    wip_scopes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wip_scopes)
+
+    cfg = _nemochonk_config(with_mtp=True)
+    if variant == "flash":
+        cfg["dim"] = 5632
+        cfg["hidden_dim"] = 22528
+        cfg["n_heads"] = 32
+        cfg["gdp"]["n_qk_heads"] = 40
+        cfg["gdp"]["n_v_heads"] = 40
+        cfg["moe"]["expert_latent_dim"] = 1536
+    cfg["moe"]["expert_hidden_dim"] = intermediate
+    cfg["quantization_config"] = {
+        "quant_method": "fitq",
+        "version": "2.0.1",
+        "tile_order": "input_major",
+        "manifest": "fitq_manifest.json",
+    }
+
+    ckpt = tmp_path / f"nemochonk_{variant}_fitq2"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+
+    # Matches wip.sh's auto Spark resolution for the same checkpoint and available host count.
+    model_id = (
+        "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ-2.0"
+        if variant == "flash"
+        else "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ-2.0"
+    )
+    assert wip_scopes._fitq2_auto_spark_count("nemochonk", {"MODEL_ID": str(ckpt)}, available) == expected_auto
+
+    # 1) Implicit inventory (no SPARK_COUNT / SPARK_HOSTS): planner gets --available-sparks only.
+    auto_res = _family_launch_result(
+        tmp_path / "auto", cfg, model_id,
+        "RTX_GPUS=1\nEXPERT_BACKEND=spark\nVISION=off\n",
+        extra_args=("--wip", "nemochonk-fitq2-auto"),
+        checkpoint_source=ckpt,
+        spark_inventory=available,
+        preferred_ranks=expected_auto,
+    )
+    assert auto_res.returncode == 0, auto_res.stderr
+    lines = auto_res.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan " in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--available-sparks") == str(available), plan
+    assert "--spark-ranks" not in shlex.split(plan), plan
+    assert sum("cuteafd expertd-native" in line for line in lines) == expected_auto
+    peers = _kv_flag(serve, "--peers")
+    assert peers is not None and len(peers.split(",")) == expected_auto, serve
+
+    # 2) Explicit SPARK_COUNT=6 overrides automatic table (forwards --spark-ranks 6).
+    explicit_res = _family_launch_result(
+        tmp_path / "explicit", cfg, model_id,
+        "RTX_GPUS=1\nSPARK_COUNT=6\nEXPERT_BACKEND=spark\nVISION=off\n",
+        extra_args=("--wip", "nemochonk-fitq2-explicit"),
+        checkpoint_source=ckpt,
+        spark_inventory=available,
+    )
+    assert explicit_res.returncode == 0, explicit_res.stderr
+    elines = explicit_res.stderr.splitlines()
+    eplan = next(line for line in elines if "cuteafd plan " in line and "--deployment" in line)
+    eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(eplan, "--spark-ranks") == "6", eplan
+    assert sum("cuteafd expertd-native" in line for line in elines) == 6
+    epeers = _kv_flag(eserve, "--peers")
+    assert epeers is not None and len(epeers.split(",")) == 6, eserve
+
+
+def test_nemochonk_mxfp4_implicit_inventory_keeps_explicit_spark_ranks(tmp_path):
+    """Non-FITQ (MXFP4) NemoChonk keeps its historical explicit-inventory launcher behavior."""
+    cfg = _nemochonk_config(with_mtp=True)
+    ckpt = tmp_path / "nemochonk_mxfp4"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    result = _family_launch_result(
+        tmp_path / "mxfp4", cfg, NEMOCHONK_MODEL,
+        "RTX_GPUS=1\nEXPERT_BACKEND=spark\nVISION=off\n",
+        extra_args=("--wip", "nemochonk-mxfp4-auto"),
+        checkpoint_source=ckpt,
+        spark_inventory=6,
+        preferred_ranks=4,
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--deployment" in line)
+    assert _kv_flag(plan, "--spark-ranks") == "6", plan
+
+
 def test_spark_hosts_without_numbered_spark_host_keys_updates_available_sparks(tmp_path):
     """SPARK_HOSTS alone (without SPARK_0_HOST..SPARK_N_HOST) must populate available_sparks,
     --deployment-peers, and Spark worker launches."""

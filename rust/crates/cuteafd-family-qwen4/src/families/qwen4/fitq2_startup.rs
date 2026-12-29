@@ -181,7 +181,7 @@ pub(super) fn validate_execution(
         .map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
     ensure!(
         sparks > 0 || args.local_experts,
-        "Qwen4 MoE FITQ 2.0 requires --peers (1, 2, 4 or 8 Spark ranks) or --local-experts"
+        "Qwen4 MoE FITQ 2.0 requires --peers (1 to 8 Spark ranks) or --local-experts"
     );
 
     // Strict batch-invariant decode contract: fixed 64-row decode slot, exact-row graphs
@@ -548,14 +548,22 @@ pub fn plan_fitq2_spark_admissions(
     for global_rank in 0..world {
         let expected_ep = global_rank / tp_world;
         let expected_tp = global_rank % tp_world;
+        let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(
+            catalog.geometry.experts,
+            ep_world,
+            expected_ep,
+        )
+        .map_err(|_| anyhow::anyhow!(
+            "invalid Qwen4 FITQ 2.0 EP group {expected_ep}/{ep_world}"
+        ))?;
         let part = topology.spark_partition(&catalog.geometry, global_rank)?;
         ensure!(
             part.ep_world == ep_world
                 && part.tp_world == tp_world
                 && part.ep_rank == expected_ep
                 && part.tp_rank == expected_tp
-                && part.expert_count == part0.expert_count
-                && part.expert_start == expected_ep * part0.expert_count
+                && part.expert_count == expected_experts
+                && part.compiled_experts == part0.compiled_experts
                 && part.width == part0.width,
             "Qwen4 FITQ 2.0 Spark rank {global_rank} partition disagrees with EP{ep_world}xTP{tp_world}"
         );
@@ -2171,23 +2179,34 @@ pub(super) mod tests {
             assert!(err.contains("CORE_VIEW") && err.contains("no MC views"), "{view_name}: {err}");
         }
 
-        // 3. Uneven Spark worlds (3, 5, 6, 7) and 9 refused.
-        for bad_sparks in [3usize, 5, 6, 7, 9] {
-            let peers = spark_peers(bad_sparks);
+        // 3. Odd Spark worlds (3, 5, 6, 7) are accepted under gcd(N, 4) (#1505); 9 Sparks is refused.
+        for ok_sparks in [3usize, 5, 6, 7] {
+            let peers = spark_peers(ok_sparks);
             let args = make_args(snap_dir.path(), &manifest, &["--peers", &peers])?;
-            assert!(
-                validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
-                    args: &args,
-                    rtx_budgets: &[96 << 30],
-                    spark_budgets: &vec![128 << 30; bad_sparks],
-                    spark_reply: SparkReplyFormat::Bf16,
-                    mount_mode: MountMode::DirectMount,
-                    rank_sms: &[188],
-                })
-                .is_err(),
-                "sparks={bad_sparks} must be refused"
-            );
+            validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args,
+                rtx_budgets: &[96 << 30],
+                spark_budgets: &vec![128 << 30; ok_sparks],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })
+            .unwrap_or_else(|e| panic!("sparks={ok_sparks} must be accepted: {e:#}"));
         }
+        let peers9 = spark_peers(9);
+        let args9 = make_args(snap_dir.path(), &manifest, &["--peers", &peers9])?;
+        assert!(
+            validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args9,
+                rtx_budgets: &[96 << 30],
+                spark_budgets: &[128 << 30; 9],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })
+            .is_err(),
+            "sparks=9 must be refused"
+        );
 
         // 4. Strict batch-invariant decode: --decode-graph-buckets=on and --mtp=3 refused.
         let live_args = make_args(
@@ -2714,20 +2733,26 @@ pub(super) mod tests {
             assert_eq!(sp8.layers, (0..40).collect::<Vec<_>>());
             let sp8_bytes = sp8.planned_rank_bytes();
             assert_eq!(sp8_bytes.len(), 8);
+            // Under interleaved EP2 on an alternating-code fixture, ranks within each EP group
+            // have identical bytes and EP0 + EP1 resident bytes conserve the full 4-Spark rank.
             assert!(
-                sp8_bytes.iter().all(|&b| b == sp8_bytes[0]),
-                "all 8 EP2xTP4 Spark ranks should have symmetric admitted bytes: {sp8_bytes:?}"
+                sp8_bytes[..4].iter().all(|&b| b == sp8_bytes[0])
+                    && sp8_bytes[4..].iter().all(|&b| b == sp8_bytes[4]),
+                "EP2xTP4 Spark ranks within each EP group must have symmetric admitted bytes: {sp8_bytes:?}"
             );
             let sp4_res = sp4.admission.assignments_for_test()[0].resident_bytes;
-            let sp8_res = sp8.admission.assignments_for_test()[0].resident_bytes;
+            let sp8_res_ep0 = sp8.admission.assignments_for_test()[0].resident_bytes;
+            let sp8_res_ep1 = sp8.admission.assignments_for_test()[4].resident_bytes;
+            let sp8_res_sum = sp8_res_ep0 + sp8_res_ep1;
             assert!(
-                sp8_res * 2 <= sp4_res + 4096 * 40 && sp8_res * 2 + 4096 * 40 >= sp4_res,
-                "8-Spark EP2xTP4 resident ({sp8_res}) must be ~half of 4-Spark TP4 resident ({sp4_res})"
+                sp8_res_sum <= sp4_res + 4096 * 40 && sp8_res_sum + 4096 * 40 >= sp4_res,
+                "8-Spark EP0+EP1 resident ({sp8_res_ep0} + {sp8_res_ep1} = {sp8_res_sum}) must match 4-Spark TP4 resident ({sp4_res})"
             );
             assert!(
-                sp8_bytes[0] < sp4_bytes[0] * 60 / 100,
-                "8-Spark EP2xTP4 rank bytes ({}) must be ~half of 4-Spark TP4 ({}) (tile_order={tile_order:?})",
+                sp8_bytes[0] < sp4_bytes[0] * 70 / 100 && sp8_bytes[4] < sp4_bytes[0] * 70 / 100,
+                "8-Spark EP2xTP4 rank bytes ({}, {}) must each be strictly smaller than 4-Spark TP4 ({}) (tile_order={tile_order:?})",
                 sp8_bytes[0],
+                sp8_bytes[4],
                 sp4_bytes[0]
             );
             // Verify contiguous EP0 (`0..128`) vs EP1 (`128..256`) global expert sets match
@@ -2736,11 +2761,9 @@ pub(super) mod tests {
                 let p0 = &gate_8sp.staging.spark_routed[rank][0].1;
                 assert!(p0.spark);
                 let globals = shared_exl3_fitq2::fitq2_plan_global_experts(p0)?;
-                let expected: std::collections::BTreeSet<usize> = if rank < 4 {
-                    (0..128).collect()
-                } else {
-                    (128..256).collect()
-                };
+                let ep_rank = rank / 4;
+                let expected: std::collections::BTreeSet<usize> =
+                    (ep_rank * 128..(ep_rank + 1) * 128).collect();
                 assert_eq!(globals, expected, "8-Spark rank {rank} global expert partition");
             }
             // Session binding across the single unified 8-rank `SparkAdmission` succeeds for 8

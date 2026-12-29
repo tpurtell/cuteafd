@@ -477,8 +477,18 @@ impl Catalog {
     pub fn routed_layer(&self, view: &CheckpointView, layer: usize, at: ExpertRank, a8: bool,
         tile_order: ExpertTileOrder) -> Result<RoutedLayerStaging> {
         ensure!(self.experts.contains_key(&layer), "Hy4-flash layer {layer} has no routed experts");
-        plan_routed_layer_staging_ep(view, &format!("model.layers.{layer}.mlp"), at.world, at.rank, 1, 0, at.spark,
-            a8, tile_order)
+        let (routed_tp, tp_rank, ep_groups, ep_rank) = if at.spark {
+            let split = cuteafd_core::tp_units::fitq_spark_split(at.world, self.cfg.moe_intermediate)
+                .map_err(|_| anyhow::anyhow!("invalid Hy4-flash FITQ 2.0 Spark world {}", at.world))?;
+            let (ep_rank, tp_rank) = split
+                .rank_coords(at.rank)
+                .map_err(|_| anyhow::anyhow!("invalid Hy4-flash FITQ 2.0 Spark rank {}/{}", at.rank, at.world))?;
+            (split.tp, tp_rank, split.ep, ep_rank)
+        } else {
+            (at.world, at.rank, 1, 0)
+        };
+        plan_routed_layer_staging_ep(view, &format!("model.layers.{layer}.mlp"), routed_tp, tp_rank, ep_groups, ep_rank,
+            at.spark, a8, tile_order)
     }
 }
 

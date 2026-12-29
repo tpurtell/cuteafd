@@ -78,8 +78,6 @@ pub enum LayoutError {
     ExcessOnboard { requested: usize, available: usize },
     #[error("NemoChonk checkpoint lacks ungated MXFP4 or EXL3/FITQ routed expert catalog")]
     MissingExperts,
-    #[error("NemoChonk FITQ routed experts require an even H128 Spark world; {sparks} Sparks do not divide {h128_blocks} H128 blocks evenly")]
-    UnevenFitqSparkWorld { sparks: usize, h128_blocks: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -89,9 +87,8 @@ pub(super) struct Layout<'a> {
     pub routed_layers: usize,
     pub has_supported_experts: bool,
     pub replies: spark_reply::SparkReplyFormats,
-    /// When routed experts use FITQ/FITQ 2.0, the intermediate H128 block count
-    /// (`expert_hidden_dim / 128`) that `peers.len()` must divide evenly.
-    pub fitq_h128_blocks: Option<usize>,
+    /// True when routed experts use FITQ/FITQ 2.0 (which disallows compressed Spark replies).
+    pub routed_is_fitq: bool,
 }
 
 pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), LayoutError> {
@@ -111,11 +108,8 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
     if layout.peers.iter().collect::<BTreeSet<_>>().len() != layout.peers.len() {
         return Err(LayoutError::RepeatedPeer);
     }
-    if let Some(h128_blocks) = layout.fitq_h128_blocks {
+    if layout.routed_is_fitq {
         let sparks = layout.peers.len();
-        if sparks > 0 && (h128_blocks == 0 || h128_blocks % sparks != 0) {
-            return Err(LayoutError::UnevenFitqSparkWorld { sparks, h128_blocks });
-        }
         if sparks > 0 && layout.replies.can_compress() {
             return Err(LayoutError::Capability(plan::ServingRefusal::Exl3SparkReplies));
         }
@@ -484,12 +478,13 @@ pub(super) fn plan_fitq2_spark_admission(
         return SparkAdmission::plan_fitq2(view, geometry, working, world, model, programs, &rank_inputs);
     }
     // Remote workers are priced from the coordinator's workspace formula.
-
-    ensure!(
-        world > 0 && cfg.moe.expert_hidden_dim % world == 0,
-        "NemoChonk FITQ 2.0 expert_hidden_dim {} does not divide {world} Spark ranks",
-        cfg.moe.expert_hidden_dim
-    );
+    let split = cuteafd_core::tp_units::fitq_spark_split(world, cfg.moe.expert_hidden_dim)
+        .map_err(|_| anyhow::anyhow!(
+            "NemoChonk FITQ 2.0 supports 1..=8 Spark ranks, got {world}"
+        ))?;
+    let compiled_experts =
+        cuteafd_core::tp_units::fitq_ep_compiled_experts(cfg.moe.num_experts, split.ep)
+            .map_err(|_| anyhow::anyhow!("invalid NemoChonk FITQ 2.0 EP world {}", split.ep))?;
     ensure!(
         matches!(rtx_gpus, 1 | 2),
         "NemoChonk FITQ 2.0 Spark admission requires 1 or 2 coordinator RTX GPUs, got {rtx_gpus}"
@@ -507,11 +502,12 @@ pub(super) fn plan_fitq2_spark_admission(
         model.executions.capacity() as usize,
         programs,
     )?;
-    let width = u32::try_from(cfg.moe.expert_hidden_dim / world)
+    let width = u32::try_from(split.width)
         .context("NemoChonk FITQ 2.0 Spark width overflows u32")?;
-    let ws = cuteafd_loader_nemochonk::families::nemochonk::workspace::spark_exl3_workspace(
+    let ws = cuteafd_loader_nemochonk::families::nemochonk::workspace::spark_exl3_workspace_with_experts(
         cfg,
         width,
+        compiled_experts,
         &model.executions,
         &catalog.routed_backend(),
         programs,
@@ -2221,6 +2217,21 @@ pub(super) fn serve(
                     )
                     .emit();
                 }
+                if cell.spark_experts
+                    && cuteafd_loader_nemochonk::families::nemochonk::fitq2::is_fitq2_checkpoint(
+                        cell.checkpoint,
+                    )
+                {
+                    if let Some(warning) =
+                        cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+                            "nemochonk",
+                            cell.cfg.moe.expert_hidden_dim,
+                            cell.sparks,
+                        )
+                    {
+                        warning.emit();
+                    }
+                }
                 initialized(
                     runtime.resolved,
                     runtime.onboard_layers,
@@ -2351,7 +2362,7 @@ mod tests {
             routed_layers: routed,
             has_supported_experts: true,
             replies: Default::default(),
-            fitq_h128_blocks: None,
+            routed_is_fitq: false,
         };
         assert_eq!(check(&resolved, &base), Ok(()));
         assert_eq!(
@@ -2405,7 +2416,7 @@ mod tests {
             routed_layers: routed,
             has_supported_experts: true,
             replies: Default::default(),
-            fitq_h128_blocks: None,
+            routed_is_fitq: false,
         };
         assert_eq!(check(&resolved, &base), Ok(()));
         assert_eq!(
@@ -2510,7 +2521,7 @@ mod tests {
                     routed_layers: nano_config().moe_blocks().len(),
                     has_supported_experts: true,
                     replies: Default::default(),
-                    fitq_h128_blocks: None,
+                    routed_is_fitq: false,
                 }
             ),
             Ok(())
@@ -3085,10 +3096,7 @@ mod tests {
             tiers: SlotClass::M.menu().to_vec(),
         };
 
-        for (label, params, even_worlds, uneven_worlds) in [
-            ("Nano", nano_params_json(), &[0usize, 1, 2, 4, 8][..], &[3usize, 5, 6, 7][..]),
-            ("Flash", flash_params_json(), &[0usize, 1, 2, 4, 7, 8][..], &[3usize, 5, 6][..]),
-        ] {
+        for (label, params) in [("Nano", nano_params_json()), ("Flash", flash_params_json())] {
             let dir = tempfile::tempdir().unwrap();
             let cfg = write_fitq2_nemochonk_snapshot_with_sha(
                 dir.path(),
@@ -3097,9 +3105,8 @@ mod tests {
                 &sha,
             );
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-            let h128 = cfg.moe.expert_hidden_dim / 128;
 
-            for &sparks in even_worlds {
+            for sparks in 0..=8usize {
                 let peers: Vec<std::net::SocketAddr> = (0..sparks)
                     .map(|i| format!("127.0.0.1:{}", 19000 + i).parse().unwrap())
                     .collect();
@@ -3119,43 +3126,10 @@ mod tests {
                         routed_layers: cfg.moe_blocks().len(),
                         has_supported_experts: true,
                         replies: SparkReplyFormats::default(),
-                        fitq_h128_blocks: Some(h128),
+                        routed_is_fitq: true,
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label} {sparks} Sparks should pass startup::check: {e}"));
-            }
-
-            for &bad_sparks in uneven_worlds {
-                let peers: Vec<std::net::SocketAddr> = (0..bad_sparks)
-                    .map(|i| format!("127.0.0.1:{}", 19100 + i).parse().unwrap())
-                    .collect();
-                let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])
-                    .unwrap()
-                    .args;
-                let resolved = options::resolve_for_checkpoint_view(
-                    &args, &cfg, &view, true, bad_sparks, &backend,
-                )
-                .unwrap();
-                let err = check(
-                    &resolved,
-                    &Layout {
-                        peers: &peers,
-                        onboard: OnboardSetting::Auto,
-                        routed_layers: cfg.moe_blocks().len(),
-                        has_supported_experts: true,
-                        replies: SparkReplyFormats::default(),
-                        fitq_h128_blocks: Some(h128),
-                    },
-                )
-                .unwrap_err();
-                assert_eq!(
-                    err,
-                    LayoutError::UnevenFitqSparkWorld {
-                        h128_blocks: h128,
-                        sparks: bad_sparks,
-                    },
-                    "{label} {bad_sparks} Sparks must return UnevenFitqSparkWorld"
-                );
             }
 
             // Compressed Spark replies fail closed on FITQ 2.0 (`Exl3SparkReplies`).
@@ -3178,7 +3152,7 @@ mod tests {
                         prefill: Some(SparkReplyFormat::Fp8),
                         decode: None,
                     },
-                    fitq_h128_blocks: Some(h128),
+                    routed_is_fitq: true,
                 },
             )
             .unwrap_err();

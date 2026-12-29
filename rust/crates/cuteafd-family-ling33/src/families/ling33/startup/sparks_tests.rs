@@ -117,8 +117,11 @@ fn is_planned_and_admitted(cards: usize, sparks: usize, code: Code, flags: &[&st
                 + io.host_exchange + io.row_indices + io.mapped_rings + io.endpoint_staging, "{case}, Spark {rank}");
             let serve = assignment.resident_bytes + assignment.io.serve_owners(owners[rank])?;
             assert!(assignment.resident_bytes > 0 && serve <= budgets[rank] as u64, "{case}, Spark {rank}: {serve} of {}", budgets[rank]);
-            // Halves and groups: every Spark of a layout holds as much as the others.
-            assert_eq!(assignment.resident_bytes, assignments[0].resident_bytes, "{case}, Spark {rank}");
+            // Within each EP group, TP peers hold identical resident bytes; different EP groups
+            // can differ when interleaved even/odd experts carry different bitrates (#1505).
+            let tp = cuteafd_core::tp_units::fitq_spark_split(sparks, 1280)?.tp;
+            let group_lead = (rank / tp) * tp;
+            assert_eq!(assignment.resident_bytes, assignments[group_lead].resident_bytes, "{case}, Spark {rank}");
         }
         if installed {
             println!("{case}: {} layers on the cards, {} on the Sparks, {:.1} GiB of experts and {:.2} GiB of workspace a Spark, budget {:.1} GiB",
@@ -184,7 +187,7 @@ fn a_spark_with_too_little_memory_holds_less_or_is_refused() -> Result<()> {
     let uneven = |fixture: &Fixture, bytes: u64| Machine { sparks: vec![115 << 30, bytes], ..machine(&fixture.args) };
     let one = on(1, 2, BPW4, &[])?;
     let error = format!("{:#}", one.planned_on(uneven(&one, 4 << 30)).err().context("planned with a Spark of 4 GiB")?);
-    assert!(error.contains("Ling-3.3 does not fit") && error.contains("spark1 lacks") && error.contains("Use 4 Sparks"), "{error}");
+    assert!(error.contains("Ling-3.3 does not fit") && error.contains("spark1 lacks") && error.contains("Use more Sparks (up to 8)"), "{error}");
 
     // Halves are equal, so the smaller Spark decides: the cards take more layers if they have the room.
     let two = on(2, 2, BPW4, &[])?;

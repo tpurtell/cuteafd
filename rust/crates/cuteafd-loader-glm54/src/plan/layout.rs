@@ -33,7 +33,17 @@ pub(super) fn layout(catalog: &Catalog, input: &PlanInput, report: &mut PlanRepo
         Ok(memory) => memory,
         Err(error) => {
             let what = format!("GLM-5.4 with {} card(s) and {sparks} Spark(s): {error:#}", options.rtx_bytes.len());
-            let how = error.downcast_ref::<TooSmall>().map_or("GLM-5.4 runs on 1 or 2 cards with 2 or 4 Sparks.", |error| &error.remedy).to_owned();
+            let how = if let Some(too_small) = error.downcast_ref::<TooSmall>() {
+                too_small.remedy.clone()
+            } else if let Some(swap_err) = error.downcast_ref::<routed::UnsupportedOnlineSwapWorld>() {
+                swap_err.remedy.clone()
+            } else {
+                format!(
+                    "GLM-5.4 runs on 1 or 2 cards with {} to {} Sparks.",
+                    routed::SPARK_WORLDS[0],
+                    routed::SPARK_WORLDS[routed::SPARK_WORLDS.len() - 1]
+                )
+            };
             report.refuse_placement(what.clone(), how);
             empty(what)
         }
@@ -66,7 +76,15 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
                 "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS={p} pins all {routed_count})"
             );
         }
-        ensure!(sparks > 0, "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (2 or 4 Sparks)");
+        ensure!(
+            sparks > 0,
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires active Sparks ({} to {} Sparks)",
+            routed::SPARK_WORLDS[0],
+            routed::SPARK_WORLDS[routed::SPARK_WORLDS.len() - 1]
+        );
+        if mode.is_online() {
+            routed::check_online_swap_sparks(sparks)?;
+        }
     }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;

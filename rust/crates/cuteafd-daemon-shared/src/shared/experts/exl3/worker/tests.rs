@@ -36,7 +36,7 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
 
 fn sparse_layout(layer: cuteafd_loader_placement::V41Exl3Layer) -> cuteafd_loader_placement::V41Exl3Residency {
     cuteafd_loader_placement::V41Exl3Residency {
-        layer, world: 4, rank: 3, ep_groups: 1, ep_rank: 0, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
+        layer, world: 4, rank: 3, ep_groups: 1, ep_rank: 0, total_experts: 256, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
         partial_residency: false, resident_bitset: None,
         intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
@@ -1442,7 +1442,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             layer_ids: vec![1],
             layer: 0,
             executor_id: 1,
-            first_expert: 0,
+            ep_group: None,
             deferred: false,
             pending: crate::shared::experts::execution::timing::PendingUnits::new(&library, 1)?,
             epilogue: Exl3Epilogue::PartialReplies,
@@ -1836,7 +1836,7 @@ fn shared_slab_worker_drop_order_and_event_handoff_invariants() -> Result<()> {
         layer_ids: vec![0],
         layer: 0,
         executor_id: 1,
-        first_expert: 0,
+        ep_group: None,
         deferred: true,
         pending,
         epilogue: Exl3Epilogue::Sum,

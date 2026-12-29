@@ -57,7 +57,7 @@ pub struct EngineArgs {
     /// `auto` is `layers` on two cards, the only placement there.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto")]
     pub attention_placement: String,
-    /// The 1, 2 or 4 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
+    /// The 1 to 8 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
     /// Served context: `auto` fits the pool, a number pins it.
@@ -176,7 +176,7 @@ impl EngineArgs {
             );
             ensure!(
                 !self.peers.is_empty(),
-                "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (1, 2, or 4 Sparks)"
+                "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (1 to 8 Sparks)"
             );
             routed::check_sparks(self.peers.len())?;
             ensure!(

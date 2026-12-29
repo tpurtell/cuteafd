@@ -87,14 +87,16 @@ pub fn mount<'a>(
         "expected nonempty GLM Flash FITQ Spark suffix"
     );
 
+    let split = cuteafd_core::tp_units::fitq_spark_split(ranks, geometry.intermediate as usize)
+        .map_err(|_| anyhow::anyhow!("invalid GLM Flash FITQ Spark world {ranks}"))?;
     let (_, plans) = glmf_fitq2::plans(view, &layers, ranks, rank, staging, true)?;
     let refs = layers.iter().copied().zip(&plans).collect::<Vec<_>>();
     let plan = Fitq2RankPlan::new(&refs, ranks, rank, geometry.experts as usize, device_budget)?;
     let workspace = SparkAdmission::fitq2_workspace(
         model,
         geometry,
-        ranks,
-        1,
+        split.tp,
+        split.ep,
         rank,
         package,
         programs,
@@ -194,7 +196,8 @@ pub fn mount<'a>(
                 modules.take_exl3()?,
                 format,
                 Some(extent),
-            )?;
+            )?
+            .for_rank(world, rank)?;
             worker.defer(
                 extent.buffered_units.into(),
                 extent.staging_rows as usize,

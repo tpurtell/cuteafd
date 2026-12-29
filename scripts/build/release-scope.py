@@ -133,7 +133,7 @@ def entries_for(repo, matrix, scope):
             # The 4bpw cal-v5 and auto targets both use class X, on the cards and the Sparks.
             registry = scopes_module(repo)._load_fitq_aot_registry()
             target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES['X']]}-fitq"
-            for world in FITQ_ENGINE_WORLDS['glmf']:
+            for world in FITQ_SPARK_WORLDS:
                 entries.append(dict(name=f'glmf-fitq2-export-tp{world}', family='glm5_flash',
                                     coordinator_only=[target], spark_experts=target,
                                     set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
@@ -218,9 +218,8 @@ LING33_OFFLINE_SLOTS = {
     ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'X',
 }
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
-# The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
-# (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4). GLM Flash also runs on eight, which no release ships.
-FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), 'glmf': (1, 2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
+# Every FITQ 2.0 family serves 1..8 Sparks by one rule (#1505): tp = gcd(N, U), ep = N // tp.
+FITQ_SPARK_WORLDS = (1, 2, 3, 4, 5, 6, 7, 8)
 
 
 def entry_scopes(repo, entry, environ=None):
@@ -254,8 +253,13 @@ def entry_scopes(repo, entry, environ=None):
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
-                require(count in (1, 2, 4), 'Qwen4 MoE expert packages require Spark TP 1, 2 or 4')
-                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
+                if package.endswith('-fitq'):
+                    require(count in FITQ_SPARK_WORLDS,
+                            f'Qwen4 MoE FITQ 2.0 packages require Spark TP in {FITQ_SPARK_WORLDS}')
+                    scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe:fitq={count}'
+                else:
+                    require(count in (1, 2, 4), 'Qwen4 MoE expert packages require Spark TP 1, 2 or 4')
+                    scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'qwen4_moe', values, scopes
         package = ML4_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
@@ -305,9 +309,8 @@ def entry_scopes(repo, entry, environ=None):
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
                 geometries = sorted(pkg.split(':')[0] for pkg in tokens(package))
-                for geometry in geometries:
-                    worlds = FITQ_ENGINE_WORLDS[geometry]
-                    require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
+                require(count in FITQ_SPARK_WORLDS,
+                        f'{family} FITQ 2.0 packages require Spark TP in {FITQ_SPARK_WORLDS}')
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = ';'.join(f'{g}:fitq={count}' for g in geometries)
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return family, values, scopes
@@ -347,17 +350,9 @@ def qwen4_fitq_packages(repo):
     return sorted(f'qwen4moe:exl3-k{tag}-fitq' for tag in registry.FITQ_SLOT_TAGS.values())
 
 
-def fitq_worlds(packages, family):
-    if family in LING33_EXPERTS:
-        # EP2 × TP2 on four Sparks, not a four-way split of ten H128 blocks.
-        return list(FITQ_ENGINE_WORLDS[family])
-    if family == 'v41':
-        # FITQ exports exact H128 slices, including the full TP1 width absent from MUL1.
-        return list(range(1, 9))
-    # Other FITQ families require even H128 splits.
-    blocks = packages.package_entry(family, 'exl3')['intermediate'] // 128
-    worlds = [world for world in packages.package_worlds(family, 'exl3') if blocks % world == 0]
-    return [world for world in worlds if world in FITQ_ENGINE_WORLDS.get(family, worlds)]
+def fitq_worlds(_packages, _family):
+    """FITQ 2.0 Spark worlds for any family (#1505): 1..8 via tp = gcd(N, U), ep = N // tp (or exact contiguous TP for V4.1)."""
+    return list(FITQ_SPARK_WORLDS)
 
 
 # The capacities of every EXL3 package of a regular build (CUTEAFD_EXL3_CAPACITIES in native/cmake/shared/exl3.cmake).
@@ -486,10 +481,15 @@ DENSE_EXPORTER = 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py'
 def expert_packager(repo):
     # Its CUDA-free tables, from the build revision, never from the image under test.
     search_path = sys.path[:]
+    cached_fitq_aot = sys.modules.pop('_fitq_aot', None)
     try:
         return runpy.run_path(str(repo / EXPERT_PACKAGER))
     finally:
         sys.path[:] = search_path
+        if cached_fitq_aot is None:
+            sys.modules.pop('_fitq_aot', None)
+        else:
+            sys.modules['_fitq_aot'] = cached_fitq_aot
 
 
 def flash_reply_geometry(repo):
@@ -618,7 +618,7 @@ def requirements(repo, matrix, scope):
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
         if family == 'ling33' and count:
             require(set(spark_experts) == experts
-                    and ('ling33:fp8' in experts or count in FITQ_ENGINE_WORLDS['ling33_unclamped']),
+                    and ('ling33:fp8' in experts or count in FITQ_SPARK_WORLDS),
                     'Ling-3.3 Spark experts require both coordinator packages at a supported TP degree')
         spark_layouts = {item: [layout.removesuffix('/m1') for layout in scopes_module(repo).exl3_spark_layouts(item, tp)]
                          for item in spark_experts if ':exl3-' in item}

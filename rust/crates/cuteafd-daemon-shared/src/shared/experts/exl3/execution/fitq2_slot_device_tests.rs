@@ -35,8 +35,8 @@ fn fitq2_slot_programs_device() -> Result<()> {
     let view = CheckpointView::select(&path("CUTEAFD_FITQ2_SNAPSHOT")?, CoreView::Original)?;
     let catalog = Qwen4Fitq2Catalog::open(&view)?;
     let part = Qwen4Fitq2RankPartition { rank: case.rank, ep_world: 1, ep_rank: 0, tp_world: case.world,
-        tp_rank: case.rank, width, intermediate_start: case.rank * width, expert_start: 0, expert_count: experts,
-        layout_name: format!("tp{}-rank{}", case.world, case.rank) };
+        tp_rank: case.rank, width, intermediate_start: case.rank * width, expert_count: experts,
+        compiled_experts: experts, layout_name: format!("tp{}-rank{}", case.world, case.rank) };
     let staged = plan_qwen4_routed_layer_staging(&view, &catalog, case.layer, &part, spark, true, order)?;
     let residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(case.layer), &staged)?;
     println!("layer {} codes {:?} counts {:?}", case.layer, residency.tiers, residency.projection_counts);

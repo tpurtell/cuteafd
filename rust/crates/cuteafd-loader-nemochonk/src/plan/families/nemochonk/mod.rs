@@ -1082,17 +1082,42 @@ impl Family for NemoChonk {
         })?;
         let sparks = ctx.options.placement.spark_ranks();
         let tile_order = ExpertTileOrder::InputMajor;
-        let routed_by_sub = fitq2::plan_trunk_routed_staging(
-            &cfg,
-            &catalog,
-            ctx.view,
-            ctx.inventory.routed_tp,
-            0,
-            sparks != 0,
-            tile_order,
-        )?;
-        let routed_refs: Vec<&RoutedLayerStaging> = routed_by_sub.values().collect();
-        let accounting = resident_accounting(&exact, &dense, &routed_refs)?;
+        let routed_world = if sparks == 0 { ctx.inventory.routed_tp } else { sparks };
+        let routed_ep = ctx.inventory.routed_ep;
+        let routed_tp = ctx.inventory.routed_tp;
+        let mut widest_by_sub: BTreeMap<usize, MatrixBytes> = BTreeMap::new();
+        let mut accounting_opt = None;
+        for ep_rank in 0..routed_ep {
+            let rank = ep_rank * routed_tp;
+            let routed_by_sub = fitq2::plan_trunk_routed_staging(
+                &cfg,
+                &catalog,
+                ctx.view,
+                routed_world,
+                rank,
+                sparks != 0,
+                tile_order,
+            )?;
+            for (&sub, layer) in &routed_by_sub {
+                let entry = widest_by_sub
+                    .entry(sub)
+                    .or_insert_with(|| layer.matrix_bytes.clone());
+                if layer.matrix_bytes.total()? > entry.total()? {
+                    *entry = layer.matrix_bytes.clone();
+                }
+            }
+            let routed_refs: Vec<&RoutedLayerStaging> = routed_by_sub.values().collect();
+            let acc = resident_accounting(&exact, &dense, &routed_refs)?;
+            let replace = accounting_opt
+                .as_ref()
+                .is_none_or(|prev: &cuteafd_loader_placement::formats::fitq2::ResidentAccounting| {
+                    acc.total_resident_bytes > prev.total_resident_bytes
+                });
+            if replace {
+                accounting_opt = Some(acc);
+            }
+        }
+        let accounting = accounting_opt.context("NemoChonk FITQ 2.0 missing routed staging")?;
         ensure!(
             accounting.other_bytes == 0,
             "NemoChonk FITQ 2.0 resident accounting forbids nonzero other_bytes"
@@ -1136,17 +1161,18 @@ impl Family for NemoChonk {
         for layer_bytes in ctx.inventory.routed_per_rank.values() {
             sum_matrix(&mut inv_routed, layer_bytes)?;
         }
+        let mut widest_routed = MatrixBytes::default();
+        for layer_bytes in widest_by_sub.values() {
+            sum_matrix(&mut widest_routed, layer_bytes)?;
+        }
         ensure!(
-            inv_routed == accounting.routed_matrix_bytes,
+            inv_routed == widest_routed,
             "NemoChonk FITQ 2.0 routed staging matrix bytes differ from inventory routed_per_rank"
         );
 
         let routed_backend = catalog.routed_backend();
         let tiers = catalog.routed_manifest.decoder_tiers();
-        let h128_blocks = cfg.moe.expert_hidden_dim / 128;
-        let spark_worlds: Vec<usize> = (1..=8)
-            .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
-            .collect();
+        let spark_worlds = cuteafd_core::tp_units::FITQ_SPARK_WORLDS.to_vec();
         let fitq2_experts = spark_exl3_package_key(&cfg, Exl3Codebook::FitqF32, tiers).map(
             |package| ExpertContract {
                 package,
@@ -1289,7 +1315,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
-                        how: "Use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
+                        how: "Use 0 or 1 to 8 Spark ranks, automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));

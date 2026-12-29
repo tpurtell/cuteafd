@@ -389,16 +389,17 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
     let exports = Exl3Exports { prefill: bank.programs.prefill.into(), int8_decode: bank.programs.decode == Policy::Int8, ..Default::default() };
     let capacities = exports.capacities(ROWS as u32)?;
     const TOPK: u32 = GEOMETRY.topk;
-    // Rows whose routes go through all experts, so that both halves get some in every row; or through one half only.
+    // Rows whose routes go through all experts, or strictly through contiguous EP0 (0..HALF) / EP1 (HALF..E).
     let spread = |route: u32| (route * 67) % GEOMETRY.experts;
     let first = |route: u32| (route * 67) % HALF;
     let second = |route: u32| HALF + (route * 67) % HALF;
+    let weight_for = |route: u32| 0.125f32 + 0.001 * (route % 17) as f32;
     let request = |layer: usize, rows: u32, expert: &dyn Fn(u32) -> u32| -> Result<Vec<u8>> {
         let mut request = ExpertProtocolV2Request::new(layer as u64, 1, layer as u32, GEOMETRY.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
             (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: ExpertV2SourceKind::Prefill,
                 source_request_id: layer as u64, token_position: row.into(), route_offset: row * TOPK, route_count: TOPK }).collect(),
             (0..rows * TOPK).map(|route| ExpertProtocolV2RouteEntry { row_index: route / TOPK, expert_id: expert(route),
-                gate_weight: 0.125 }).collect(),
+                gate_weight: weight_for(route) }).collect(),
             vec![0; rows as usize * GEOMETRY.hidden as usize * 33 / 32])?;
         request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
         Ok(request.encode()?)
@@ -452,11 +453,21 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
                 assert_eq!(routed.iter().map(|launch| launch.rows).sum::<usize>(), rows as usize, "{case}: {routed:?}");
                 // SAFETY: the stand-in's device memory is host memory; the worker keeps these numbers until its next request.
                 let ids = unsafe { std::slice::from_raw_parts(routed[0].ptrs[0] as *const i32, (rows * TOPK) as usize) };
-                for (route, &id) in ids.iter().enumerate() {
+                let (_, weights_buf) = worker.census_views().into_iter().find(|(n, _)| n == "input.route_weights")
+                    .context("missing input.route_weights view")?;
+                let mut weight_bytes = vec![0u8; (rows * TOPK) as usize * std::mem::size_of::<f32>()];
+                library.copy_d2h_quiescent(&mut weight_bytes, weights_buf)?;
+                let ep_rank = rank / 2;
+                for (route, (&id, raw_w)) in ids.iter().zip(weight_bytes.chunks_exact(4)).enumerate() {
                     let asked = expert(route as u32);
-                    let own = asked / HALF == rank as u32 / 2;
-                    assert_eq!((0..HALF as i32).contains(&id), own, "{case}: expert {asked} arrives as {id}");
-                    if own { assert_eq!(id as u32, asked % HALF, "{case}: expert {asked}"); served[asked as usize] += 1; }
+                    let expected = cuteafd_core::tp_units::fitq_ep_translate_route(
+                        asked as i32, GEOMETRY.experts as usize, 2, ep_rank,
+                    );
+                    assert_eq!(id, expected, "{case}: expert {asked} arrives as {id}");
+                    if id >= 0 { served[asked as usize] += 1; }
+                    // Gate weights stay bit-for-bit untouched even for foreign (-1) routes (#1505 DESIGN §8c).
+                    let got_w = f32::from_ne_bytes(raw_w.try_into().unwrap());
+                    assert_eq!(got_w.to_bits(), weight_for(route as u32).to_bits(), "{case}: route {route} weight mutated");
                 }
             }
         }
@@ -468,6 +479,166 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
     // The calls of 100 rows only asked for replies in the slot.
     for route in 0..100 * TOPK { for expert in [first(route), second(route)] { asked[expert as usize] += 8; } }
     assert_eq!(served, asked);
+    Ok(())
+}
+
+/// #1505 DESIGN §6 (b), (g), (h), (i): uneven EP Spark worlds (3 = EP3xTP1: 171/171/170, 5 = EP1xTP5: 512,
+/// 6 = EP3xTP2: 171/171/170, 7 = EP7xTP1: 74 + 6x73) bind short groups with Method C (real descriptor/rotation
+/// count, trailing -1 in global_to_combined, no repeated descriptor entry), drop foreign routes on group 0 and
+/// short groups while preserving gate weights bit-for-bit, and run whole waves with zero local routes cleanly.
+#[test]
+fn uneven_ep_worlds_3_5_6_7_short_groups_foreign_routes_and_empty_waves() -> Result<()> {
+    use crate::shared::experts::{execution::HostExpertExchange, exl3::{
+        execution::{Exl3Epilogue, Exl3Exports, Exl3InputFormat}, fitq2::{mount_fitq2_spark_layers, residency_for_fitq2_layer},
+        worker::Exl3Worker}};
+    use cuteafd_core::{tp_units, ExecutionOwner, ExpertGeometry, OwnerExtent};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::{expert::{BackboneRequest, SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16}, ExpertProtocolV2Request,
+        ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind};
+
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) { ensure!(set == GEOMETRY, "geometry {set:?}"); }
+    let Package { view, catalog, .. } = package();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+    library.cuda_set_device(0)?;
+    const TOPK: u32 = GEOMETRY.topk;
+    let total_experts = GEOMETRY.experts as usize;
+    let weight_for = |route: u32| 0.0625f32 + 0.003 * (route % 23) as f32;
+    let build_request = |layer: usize, rows: u32, kind: ExpertV2SourceKind, expert: &dyn Fn(u32) -> u32| -> Result<Vec<u8>> {
+        let mut request = ExpertProtocolV2Request::new(layer as u64, 1, layer as u32, GEOMETRY.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: kind,
+                source_request_id: layer as u64, token_position: row.into(), route_offset: row * TOPK, route_count: TOPK }).collect(),
+            (0..rows * TOPK).map(|route| ExpertProtocolV2RouteEntry { row_index: route / TOPK, expert_id: expert(route),
+                gate_weight: weight_for(route) }).collect(),
+            vec![0; rows as usize * GEOMETRY.hidden as usize * 33 / 32])?;
+        request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        Ok(request.encode()?)
+    };
+
+    for (sparks, want_ep, want_tp) in [(3usize, 3usize, 1usize), (5, 1, 5), (6, 3, 2), (7, 7, 1)] {
+        let split = tp_units::fitq_spark_split(sparks, GEOMETRY.intermediate as usize)?;
+        assert_eq!((split.ep, split.tp), (want_ep, want_tp), "{sparks} Sparks split");
+        let compiled_experts = tp_units::fitq_ep_compiled_experts(total_experts, split.ep)?;
+        let build = tempfile::tempdir_in(fixture.directory())?;
+        let bank = bank(package(), build.path(), 1, sparks)?;
+        let exports = Exl3Exports { prefill: bank.programs.prefill.into(), int8_decode: bank.programs.decode == Policy::Int8, ..Default::default() };
+        let capacities = exports.capacities(ROWS as u32)?;
+        let world = SparkWorld::canonical(sparks)?;
+
+        let spread = |route: u32| (route * 73) % GEOMETRY.experts;
+        let only_group0 = |route: u32| ((route * 13) % (GEOMETRY.experts / split.ep as u32)) * split.ep as u32;
+        let only_last_group = |route: u32| {
+            let last_count = tp_units::fitq_ep_group_size(total_experts, split.ep, split.ep - 1).unwrap() as u32;
+            ((route * 13) % last_count) * split.ep as u32 + (split.ep - 1) as u32
+        };
+
+        let mut served_spread = vec![0usize; total_experts];
+        let mut saw_short_group = false;
+        let mut saw_empty_wave_group0 = false;
+        let mut saw_empty_wave_short = false;
+
+        for rank in 0..sparks {
+            let (ep_rank, _) = split.rank_coords(rank)?;
+            let real_experts = tp_units::fitq_ep_group_size(total_experts, split.ep, ep_rank)?;
+            let is_short = real_experts < compiled_experts;
+            if is_short { saw_short_group = true; }
+
+            let modules = ActivationClass::ALL.map(|held| {
+                let directory = bank.spark_dir(held, rank);
+                let compiled_geom = ExpertGeometry { experts: compiled_experts as u32, ..held.geometry() };
+                write_programs(&directory, held, compiled_geom, split.tp, true, class(bank.routed), bank.programs, bank.rows).unwrap();
+                let directories: Vec<_> = capacities.iter().map(|&capacity| exports.directory(&directory, capacity)).collect();
+                install_cpu_slot_modules(&directories, compiled_geom, split.tp, class(bank.routed), 2).unwrap()
+            });
+            let packages = bank.spark_packages(&catalog.cfg, rank);
+            let workspace = Exl3Worker::plan_for_packages_with_geometry(&packages.iter().collect::<Vec<_>>(), GEOMETRY, ROWS as u32, exports,
+                Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32)?;
+            let staged_layers = bank.spark_layers(view, rank, &[63, 64])?;
+            for (_, plan) in &staged_layers {
+                // Method C (#1505 DESIGN §8b): real descriptor count (NO repeated descriptor entry),
+                // compiled-length global_to_combined ending in -1 for short groups.
+                assert_eq!(plan.experts, real_experts, "{sparks} Sparks rank {rank}");
+                assert_eq!(plan.descriptor_map.len(), 3 * real_experts, "{sparks} Sparks rank {rank}");
+                assert_eq!(plan.global_to_combined.len(), compiled_experts, "{sparks} Sparks rank {rank}");
+                assert_eq!(plan.global_to_combined[..real_experts].iter().copied().collect::<Vec<_>>(),
+                    (0..real_experts as i32).collect::<Vec<_>>());
+                assert!(plan.global_to_combined[real_experts..].iter().all(|&v| v == -1));
+                if is_short {
+                    assert_eq!(plan.global_to_combined.last().copied(), Some(-1));
+                }
+            }
+            let plans = staged_layers.into_iter()
+                .map(|(layer, plan)| Ok((residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), &plan)?, plan)))
+                .map(|staged: Result<_>| staged.map(|(residency, plan)| (plan, residency))).collect::<Result<Vec<_>>>()?;
+            let weights = std::rc::Rc::new(mount_fitq2_spark_layers(Device { library: &library, id: 0 }, view, plans, workspace, usize::MAX)?);
+            let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: ROWS as u32, compiled: ROWS as u32,
+                staging_rows: ROWS as u32, buffered_units: 1 };
+            for (extent, kind, rows) in [(None, ExpertV2SourceKind::Decode, 1u32), (Some(prefill), ExpertV2SourceKind::Prefill, 16u32)] {
+                let mut worker = Exl3Worker::with_packages_and_extent(&library, weights.clone(), &packages, ROWS as u32, usize::MAX, exports,
+                    Exl3Epilogue::Sum, None, Exl3InputFormat::Fp8K32, extent)?.for_rank(world, rank)?;
+                let mut exchange = HostExpertExchange::new(ROWS as u32)?;
+                let mut indices = vec![0u32; ROWS];
+                let calls: [(&str, &dyn Fn(u32) -> u32); 3] = [
+                    ("spread", &spread), ("only_group0", &only_group0), ("only_last_group", &only_last_group),
+                ];
+                for (name, expert) in calls {
+                    for module in modules.iter().flatten() { Fixture::take_exl3_launches(module)?; }
+                    let frame = build_request(63, rows, kind, expert)?;
+                    let req = BackboneRequest::parse(&frame, ROWS as u32)?;
+                    let executor = world.topology().executor_id(rank)?;
+                    worker.bind_layer(0)?;
+                    worker.execute_host_chunks(&req, executor, &mut exchange, &mut indices, 64 << 20, |_| Ok(()))?;
+                    worker.synchronize()?;
+                    let launches: Vec<_> = modules[0].iter().flat_map(|m| Fixture::take_exl3_launches(m).unwrap()).collect();
+                    let routed: Vec<_> = launches.iter().filter(|l| l.kind == 'r').collect();
+                    assert_eq!(routed.iter().map(|l| l.rows).sum::<usize>(), rows as usize,
+                        "{sparks} Sparks rank {rank} {kind:?} {name}");
+                    let ids = unsafe { std::slice::from_raw_parts(routed[0].ptrs[0] as *const i32, (rows * TOPK) as usize) };
+                    let (_, weights_buf) = worker.census_views().into_iter().find(|(n, _)| n == "input.route_weights")
+                        .context("missing input.route_weights view")?;
+                    let mut weight_bytes = vec![0u8; (rows * TOPK) as usize * std::mem::size_of::<f32>()];
+                    library.copy_d2h_quiescent(&mut weight_bytes, weights_buf)?;
+                    let mut local_hits = 0usize;
+                    for (route, (&id, raw_w)) in ids.iter().zip(weight_bytes.chunks_exact(4)).enumerate() {
+                        let asked = expert(route as u32) as usize;
+                        let expected = tp_units::fitq_ep_translate_route(asked as i32, total_experts, split.ep, ep_rank);
+                        assert_eq!(id, expected, "{sparks} Sparks rank {rank} {kind:?} {name} route {route} expert {asked}");
+                        if id >= 0 {
+                            assert!((id as usize) < real_experts);
+                            local_hits += 1;
+                            if name == "spread" && kind == ExpertV2SourceKind::Prefill {
+                                served_spread[asked] += 1;
+                            }
+                        }
+                        let got_w = f32::from_ne_bytes(raw_w.try_into().unwrap());
+                        assert_eq!(got_w.to_bits(), weight_for(route as u32).to_bits(),
+                            "{sparks} Sparks rank {rank} {kind:?} {name} route {route} weight mutated");
+                    }
+                    // Whole wave with zero local routes must arrive as all -1 and complete cleanly!
+                    if split.ep > 1 && name == "only_last_group" && ep_rank == 0 {
+                        assert_eq!(local_hits, 0, "group 0 must see 0 local routes on only_last_group");
+                        saw_empty_wave_group0 = true;
+                    }
+                    if is_short && name == "only_group0" {
+                        assert_eq!(local_hits, 0, "short group {ep_rank} must see 0 local routes on only_group0");
+                        saw_empty_wave_short = true;
+                    }
+                }
+            }
+        }
+        // Union of local routes across all ranks hits every requested expert exactly `tp` times!
+        let mut expected_spread = vec![0usize; total_experts];
+        for route in 0..16 * TOPK { expected_spread[spread(route) as usize] += split.tp; }
+        assert_eq!(served_spread, expected_spread, "{sparks} Sparks union of local routes");
+        if split.ep > 1 {
+            assert!(saw_short_group, "{sparks} Sparks (512 % {} != 0) must exercise short group", split.ep);
+            assert!(saw_empty_wave_group0, "{sparks} Sparks must exercise empty wave on group 0");
+            assert!(saw_empty_wave_short, "{sparks} Sparks must exercise empty wave on short group");
+        }
+    }
     Ok(())
 }
 

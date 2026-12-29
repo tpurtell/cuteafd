@@ -10,7 +10,8 @@ use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 pub mod push;
 
 const CONTROL_LIMIT: usize = 64 * 1024;
-const VERSION: u32 = 12;
+// v13 (#1505): FITQ 2.0 EP>=3 interleaved `e % ep` + short-group ownership across 1..=8 Sparks (EP2 stays contiguous).
+const VERSION: u32 = 13;
 
 /// Per-attempt bound on one rank's `Ready` before the coordinator re-handshakes on a fresh
 /// connection. Healthy multi-Spark starts admit in about 23-47 s end to end, so 60 s never
@@ -4115,7 +4116,7 @@ mod tests {
     fn model_admission_response_requires_remote_engram_and_validates_against_selection() -> Result<()> {
         use cuteafd_core::{ModelAdmissionResponse, RemoteEngramAdmissionOutcome};
 
-        assert_eq!(VERSION, 12);
+        assert_eq!(VERSION, 13);
 
         let base = admission_selection();
         let base_report = admission_report(&base);

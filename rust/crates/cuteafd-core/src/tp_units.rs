@@ -19,6 +19,238 @@ pub enum UnitMapError {
     Index,
 }
 
+/// All valid FITQ 2.0 Spark world sizes (`1..=8`), independent of family or checkpoint.
+pub const FITQ_SPARK_WORLDS: [usize; crate::MAX_SPARK_WORLD] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+/// Universal FITQ 2.0 Spark layout split: `tp = gcd(world, intermediate / 128)`, `ep = world / tp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FitqSparkSplit {
+    pub world: usize,
+    pub ep: usize,
+    pub tp: usize,
+    pub width: usize,
+}
+
+impl FitqSparkSplit {
+    /// Physical rank coordinates `(ep_rank, tp_rank)` = `(rank / tp, rank % tp)`.
+    pub fn rank_coords(self, rank: usize) -> Result<(usize, usize), UnitMapError> {
+        if rank >= self.world {
+            return Err(UnitMapError::Index);
+        }
+        Ok((rank / self.tp, rank % self.tp))
+    }
+}
+
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Compute the universal FITQ 2.0 Spark `(ep, tp, width)` split from `world` (`1..=8`) and
+/// `intermediate` (positive multiple of 128): `tp = gcd(world, intermediate / 128)`, `ep = world / tp`.
+pub fn fitq_spark_split(world: usize, intermediate: usize) -> Result<FitqSparkSplit, UnitMapError> {
+    if !(1..=crate::MAX_SPARK_WORLD).contains(&world)
+        || intermediate == 0
+        || intermediate % 128 != 0
+    {
+        return Err(UnitMapError::Geometry);
+    }
+    let blocks = intermediate / 128;
+    let tp = gcd_usize(world, blocks);
+    let ep = world / tp;
+    let width = intermediate / tp;
+    Ok(FitqSparkSplit { world, ep, tp, width })
+}
+
+/// EP ownership of one global expert.
+///
+/// - `ep == 1`: all experts `[0..total_experts)` on group `0`.
+/// - `ep == 2`: contiguous halves (`first = ceil(total_experts / 2)`: group `0` holds `0..first`,
+///   group `1` holds `first..total_experts`), preserving existing `dev` EP2 layouts bit-identically.
+/// - `ep >= 3`: interleaved (`ep_rank = expert % ep`, `local = expert / ep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FitqExpertSlot {
+    pub ep_rank: usize,
+    pub local: usize,
+    pub group_size: usize,
+}
+
+/// Real expert count held by EP group `ep_rank`.
+///
+/// The first `total_experts % ep` groups receive `ceil(total_experts / ep)` experts and the
+/// remaining groups receive `floor(total_experts / ep)` (for both `ep == 2` contiguous halves
+/// and `ep >= 3` interleaved groups). Fails closed if any group would be empty.
+pub fn fitq_ep_group_size(
+    total_experts: usize,
+    ep: usize,
+    ep_rank: usize,
+) -> Result<usize, UnitMapError> {
+    if total_experts == 0 || ep == 0 || ep > total_experts {
+        return Err(UnitMapError::Geometry);
+    }
+    if ep_rank >= ep {
+        return Err(UnitMapError::Index);
+    }
+    let base = total_experts / ep;
+    let extra = total_experts % ep;
+    Ok(base + usize::from(ep_rank < extra))
+}
+
+/// Upper-limit expert count compiled into FITQ 2.0 slot programs for `(total_experts, ep)`:
+/// `ceil(total_experts / ep)`.
+pub fn fitq_ep_compiled_experts(total_experts: usize, ep: usize) -> Result<usize, UnitMapError> {
+    if total_experts == 0 || ep == 0 || ep > total_experts {
+        return Err(UnitMapError::Geometry);
+    }
+    Ok(total_experts.div_ceil(ep))
+}
+
+/// Single authoritative mapping from global expert `expert` to its EP group, local index, and
+/// group size:
+/// - `ep == 1`: `(0, expert)`
+/// - `ep == 2`: contiguous halves (`0..first` -> group `0`, `first..total_experts` -> group `1`,
+///   where `first = ceil(total_experts / 2)`)
+/// - `ep >= 3`: interleaved (`ep_rank = expert % ep`, `local = expert / ep`).
+pub fn fitq_expert_group(
+    expert: usize,
+    total_experts: usize,
+    ep: usize,
+) -> Result<FitqExpertSlot, UnitMapError> {
+    if total_experts == 0 || ep == 0 || ep > total_experts {
+        return Err(UnitMapError::Geometry);
+    }
+    if expert >= total_experts {
+        return Err(UnitMapError::Index);
+    }
+    let (ep_rank, local) = if ep == 2 {
+        let first = total_experts.div_ceil(2);
+        if expert < first {
+            (0, expert)
+        } else {
+            (1, expert - first)
+        }
+    } else {
+        (expert % ep, expert / ep)
+    };
+    let group_size = fitq_ep_group_size(total_experts, ep, ep_rank)?;
+    Ok(FitqExpertSlot { ep_rank, local, group_size })
+}
+
+/// Inverse mapping: global expert index for `(ep_rank, local)`.
+///
+/// Matches [`fitq_expert_group`]: contiguous halves for `ep == 2`, interleaved `ep_rank + local * ep`
+/// for `ep == 1` and `ep >= 3`.
+pub fn fitq_ep_global_expert(
+    total_experts: usize,
+    ep: usize,
+    ep_rank: usize,
+    local: usize,
+) -> Result<usize, UnitMapError> {
+    let group_size = fitq_ep_group_size(total_experts, ep, ep_rank)?;
+    if local >= group_size {
+        return Err(UnitMapError::Index);
+    }
+    if ep == 2 {
+        Ok(if ep_rank == 0 {
+            local
+        } else {
+            total_experts.div_ceil(2) + local
+        })
+    } else {
+        Ok(ep_rank + local * ep)
+    }
+}
+
+/// Host route translation for one global expert id in EP group `ep_rank` of `ep` groups.
+///
+/// Delegates to [`fitq_expert_group`] as the single source of truth: returns `local as i32` when
+/// `route` is a valid global expert in `0..total_experts` owned by `ep_rank` (contiguous halves
+/// for `ep == 2`, interleaved for `ep >= 3`), and `-1` otherwise (foreign or already masked).
+#[inline]
+pub fn fitq_ep_translate_route(
+    route: i32,
+    total_experts: usize,
+    ep: usize,
+    ep_rank: usize,
+) -> i32 {
+    let Ok(expert) = usize::try_from(route) else {
+        return -1;
+    };
+    match fitq_expert_group(expert, total_experts, ep) {
+        Ok(slot) if slot.ep_rank == ep_rank => slot.local as i32,
+        _ => -1,
+    }
+}
+
+/// Per-family default auto-selected FITQ 2.0 Spark counts (the even-split counts each family
+/// allowed prior to `#1505`; not every entry in this table has a live hardware run yet — consult
+/// each model's docs for measured layouts).
+///
+/// Automatic Spark-count selection (`SPARK_COUNT` unset) stays within this table so launches do
+/// not silently pick newly added uneven/EP layouts. Explicit `SPARK_COUNT=1..=8` is always
+/// admitted on every FITQ 2.0 family and emits a structured `[UNQUALIFIED_WORK]` warning when
+/// outside this table (never refusal).
+pub fn fitq_auto_spark_worlds(
+    family: &str,
+    intermediate: Option<usize>,
+) -> Option<&'static [usize]> {
+    match family {
+        "glm5_flash" => Some(&[1, 2, 4, 8]),
+        "qwen4_moe" => Some(&[1, 2, 4, 8]),
+        "hy4_flash" => Some(&[1, 2, 4]),
+        "glm54" => Some(&[2, 4]),
+        "ling33" => Some(&[1, 2, 4]),
+        "nemochonk" => match intermediate {
+            // NemoChonk Flash (`expert_hidden_dim = 7168`, U = 56) allowed 7 Sparks prior to #1505;
+            // NemoChonk Nano (`expert_hidden_dim = 4096`) and any other width allow [1, 2, 4, 8].
+            Some(7168) => Some(&[1, 2, 4, 7, 8]),
+            _ => Some(&[1, 2, 4, 8]),
+        },
+        _ => None,
+    }
+}
+
+/// Returns `true` when `sparks` is `0` (local RTX), `family` is outside the FITQ 2.0 auto table,
+/// or `sparks` is in [`fitq_auto_spark_worlds`] for `(family, intermediate)`.
+pub fn fitq_spark_world_is_auto(
+    family: &str,
+    intermediate: Option<usize>,
+    sparks: usize,
+) -> bool {
+    if sparks == 0 {
+        return true;
+    }
+    fitq_auto_spark_worlds(family, intermediate).is_none_or(|worlds| worlds.contains(&sparks))
+}
+
+/// Structured `[UNQUALIFIED_WORK]` warning emitted when a FITQ 2.0 launch uses a Spark count
+/// outside [`fitq_auto_spark_worlds`]. Returns `None` for counts in the default auto table or
+/// `sparks == 0`. Never silently drops the warning if `fitq_spark_split` fails (falls back to an
+/// explicit `{sparks}xSpark/I{intermediate}` cell label).
+pub fn fitq_unqualified_spark_world_warning(
+    family: &'static str,
+    intermediate: usize,
+    sparks: usize,
+) -> Option<crate::unqualified_work::UnqualifiedWorkWarning> {
+    if fitq_spark_world_is_auto(family, Some(intermediate), sparks) {
+        return None;
+    }
+    let cell = match fitq_spark_split(sparks, intermediate) {
+        Ok(split) => format!("{sparks}xSpark/EP{}xTP{}", split.ep, split.tp),
+        Err(_) => format!("{sparks}xSpark/I{intermediate}"),
+    };
+    Some(crate::unqualified_work::UnqualifiedWorkWarning::new(
+        "fitq2_spark_world",
+        family,
+        cell,
+        "FITQ 2.0 Spark world outside default auto-selected counts (explicit SPARK_COUNT); not yet hardware-qualified",
+    ))
+}
+
 /// Checkpoint-provenanced export coverage, shared by planner and wire admission.
 pub fn spark_package_entry(key: &str) -> &'static serde_json::Value {
     static DATA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
@@ -703,5 +935,274 @@ mod tests {
         }
         assert_eq!(balanced_rule(32, 64, 6), UnitRule::LayerRotation);
         assert_eq!(balanced_rule(128, 16, 6), UnitRule::Rotated);
+    }
+
+    #[test]
+    fn fitq_spark_split_matches_all_existing_worlds_and_covers_1_to_8() {
+        // Test (a): every previously supported FITQ 2.0 world keeps its exact (ep, tp, width).
+        let existing = [
+            // GLM Flash (U = 16)
+            (2048usize, 1usize, 1usize, 1usize, 2048usize),
+            (2048, 2, 1, 2, 1024),
+            (2048, 4, 1, 4, 512),
+            (2048, 8, 1, 8, 256),
+            // Qwen4 MoE (U = 4)
+            (512, 1, 1, 1, 512),
+            (512, 2, 1, 2, 256),
+            (512, 4, 1, 4, 128),
+            (512, 8, 2, 4, 128),
+            // Hy4-flash / Hy4.1-flash (U = 12)
+            (1536, 1, 1, 1, 1536),
+            (1536, 2, 1, 2, 768),
+            (1536, 4, 1, 4, 384),
+            // GLM-5.4 (U = 16)
+            (2048, 2, 1, 2, 1024),
+            (2048, 4, 1, 4, 512),
+            // Ling-3.3 (U = 10)
+            (1280, 1, 1, 1, 1280),
+            (1280, 2, 1, 2, 640),
+            (1280, 4, 2, 2, 640),
+            // NemoChonk Nano (U = 32) & Flash (U = 56)
+            (4096, 1, 1, 1, 4096),
+            (4096, 2, 1, 2, 2048),
+            (4096, 4, 1, 4, 1024),
+            (4096, 8, 1, 8, 512),
+            (7168, 1, 1, 1, 7168),
+            (7168, 2, 1, 2, 3584),
+            (7168, 4, 1, 4, 1792),
+            (7168, 7, 1, 7, 1024),
+            (7168, 8, 1, 8, 896),
+        ];
+        for (intermediate, world, ep, tp, width) in existing {
+            assert_eq!(
+                fitq_spark_split(world, intermediate).unwrap(),
+                FitqSparkSplit { world, ep, tp, width },
+                "intermediate={intermediate} world={world}"
+            );
+        }
+
+        // Exact new layouts across all 6 families from DESIGN.md §3.
+        let new_layouts = [
+            // GLM Flash / GLM-5.4 (U = 16)
+            (2048, 3, 3, 1, 2048),
+            (2048, 5, 5, 1, 2048),
+            (2048, 6, 3, 2, 1024),
+            (2048, 7, 7, 1, 2048),
+            // Qwen4 MoE (U = 4)
+            (512, 3, 3, 1, 512),
+            (512, 5, 5, 1, 512),
+            (512, 6, 3, 2, 256),
+            (512, 7, 7, 1, 512),
+            // Hy4-flash / Hy4.1-flash (U = 12)
+            (1536, 3, 1, 3, 512),
+            (1536, 5, 5, 1, 1536),
+            (1536, 6, 1, 6, 256),
+            (1536, 7, 7, 1, 1536),
+            (1536, 8, 2, 4, 384),
+            // Ling-3.3 (U = 10)
+            (1280, 3, 3, 1, 1280),
+            (1280, 5, 1, 5, 256),
+            (1280, 6, 3, 2, 640),
+            (1280, 7, 7, 1, 1280),
+            (1280, 8, 4, 2, 640),
+            // NemoChonk Nano (U = 32)
+            (4096, 3, 3, 1, 4096),
+            (4096, 5, 5, 1, 4096),
+            (4096, 6, 3, 2, 2048),
+            (4096, 7, 7, 1, 4096),
+            // NemoChonk Flash (U = 56)
+            (7168, 3, 3, 1, 7168),
+            (7168, 5, 5, 1, 7168),
+            (7168, 6, 3, 2, 3584),
+        ];
+        for (intermediate, world, ep, tp, width) in new_layouts {
+            let split = fitq_spark_split(world, intermediate).unwrap();
+            assert_eq!(split, FitqSparkSplit { world, ep, tp, width });
+            assert_eq!(split.ep * split.tp, world);
+            assert_eq!(split.width % 128, 0);
+            for rank in 0..world {
+                let (ep_rank, tp_rank) = split.rank_coords(rank).unwrap();
+                assert_eq!(ep_rank * split.tp + tp_rank, rank);
+                assert!(ep_rank < split.ep && tp_rank < split.tp);
+            }
+            assert_eq!(split.rank_coords(world), Err(UnitMapError::Index));
+        }
+
+        // Invalid geometries fail closed.
+        for (world, intermediate) in [(0, 2048), (9, 2048), (4, 0), (4, 192)] {
+            assert_eq!(fitq_spark_split(world, intermediate), Err(UnitMapError::Geometry));
+        }
+    }
+
+    #[test]
+    fn fitq_expert_group_ep2_contiguous_and_ep3_plus_interleaved_bijection() {
+        // EP == 2 stays contiguous halves (preserving existing dev layouts bit-identically):
+        // even E = 256 -> group 0 = 0..128, group 1 = 128..256.
+        assert_eq!(fitq_ep_group_size(256, 2, 0).unwrap(), 128);
+        assert_eq!(fitq_ep_group_size(256, 2, 1).unwrap(), 128);
+        assert_eq!(fitq_expert_group(0, 256, 2).unwrap(), FitqExpertSlot { ep_rank: 0, local: 0, group_size: 128 });
+        assert_eq!(fitq_expert_group(1, 256, 2).unwrap(), FitqExpertSlot { ep_rank: 0, local: 1, group_size: 128 });
+        assert_eq!(fitq_expert_group(127, 256, 2).unwrap(), FitqExpertSlot { ep_rank: 0, local: 127, group_size: 128 });
+        assert_eq!(fitq_expert_group(128, 256, 2).unwrap(), FitqExpertSlot { ep_rank: 1, local: 0, group_size: 128 });
+        assert_eq!(fitq_expert_group(255, 256, 2).unwrap(), FitqExpertSlot { ep_rank: 1, local: 127, group_size: 128 });
+        assert_eq!(fitq_ep_global_expert(256, 2, 0, 1).unwrap(), 1);
+        assert_eq!(fitq_ep_global_expert(256, 2, 1, 0).unwrap(), 128);
+        assert_eq!(fitq_ep_translate_route(127, 256, 2, 0), 127);
+        assert_eq!(fitq_ep_translate_route(128, 256, 2, 0), -1);
+        assert_eq!(fitq_ep_translate_route(127, 256, 2, 1), -1);
+        assert_eq!(fitq_ep_translate_route(128, 256, 2, 1), 0);
+
+        // Odd E = 255 on EP == 2: first = ceil(255/2) = 128 -> group 0 = 0..128 (128), group 1 = 128..255 (127).
+        assert_eq!(fitq_ep_compiled_experts(255, 2).unwrap(), 128);
+        assert_eq!(fitq_ep_group_size(255, 2, 0).unwrap(), 128);
+        assert_eq!(fitq_ep_group_size(255, 2, 1).unwrap(), 127);
+        assert_eq!(fitq_expert_group(127, 255, 2).unwrap(), FitqExpertSlot { ep_rank: 0, local: 127, group_size: 128 });
+        assert_eq!(fitq_expert_group(128, 255, 2).unwrap(), FitqExpertSlot { ep_rank: 1, local: 0, group_size: 127 });
+        assert_eq!(fitq_expert_group(254, 255, 2).unwrap(), FitqExpertSlot { ep_rank: 1, local: 126, group_size: 127 });
+        assert_eq!(fitq_ep_global_expert(255, 2, 1, 126).unwrap(), 254);
+        assert_eq!(fitq_ep_global_expert(255, 2, 1, 127), Err(UnitMapError::Index));
+        assert_eq!(fitq_ep_translate_route(254, 255, 2, 1), 126);
+
+        // Test (d): EP >= 3 is interleaved: 256 experts on EP5 (sizes 52, 51, 51, 51, 51).
+        let sizes5: Vec<usize> = (0..5).map(|g| fitq_ep_group_size(256, 5, g).unwrap()).collect();
+        assert_eq!(sizes5, vec![52, 51, 51, 51, 51]);
+        assert_eq!(fitq_ep_compiled_experts(256, 5).unwrap(), 52);
+        assert_eq!(fitq_expert_group(0, 256, 5).unwrap(), FitqExpertSlot { ep_rank: 0, local: 0, group_size: 52 });
+        assert_eq!(fitq_expert_group(4, 256, 5).unwrap(), FitqExpertSlot { ep_rank: 4, local: 0, group_size: 51 });
+        assert_eq!(fitq_expert_group(5, 256, 5).unwrap(), FitqExpertSlot { ep_rank: 0, local: 1, group_size: 52 });
+        assert_eq!(fitq_expert_group(254, 256, 5).unwrap(), FitqExpertSlot { ep_rank: 4, local: 50, group_size: 51 });
+        assert_eq!(fitq_expert_group(255, 256, 5).unwrap(), FitqExpertSlot { ep_rank: 0, local: 51, group_size: 52 });
+
+        // 256 experts on EP7 (sizes 37, 37, 37, 37, 36, 36, 36).
+        let sizes7: Vec<usize> = (0..7).map(|g| fitq_ep_group_size(256, 7, g).unwrap()).collect();
+        assert_eq!(sizes7, vec![37, 37, 37, 37, 36, 36, 36]);
+        assert_eq!(fitq_ep_compiled_experts(256, 7).unwrap(), 37);
+
+        // Full bijection + route translation across every family expert count (and odd E) and EP in 1..=8.
+        for total in [7usize, 255, 256, 288, 512] {
+            for ep in 1..=8usize.min(total) {
+                let compiled = fitq_ep_compiled_experts(total, ep).unwrap();
+                let mut seen = vec![false; total];
+                let mut group_counts = vec![0usize; ep];
+                let first_half = total.div_ceil(2);
+                for expert in 0..total {
+                    let slot = fitq_expert_group(expert, total, ep).unwrap();
+                    assert!(slot.ep_rank < ep);
+                    assert!(slot.local < slot.group_size);
+                    assert!(slot.group_size == compiled || slot.group_size + 1 == compiled);
+                    if ep == 2 {
+                        let want_ep = usize::from(expert >= first_half);
+                        let want_local = if want_ep == 0 { expert } else { expert - first_half };
+                        assert_eq!((slot.ep_rank, slot.local), (want_ep, want_local));
+                    } else {
+                        assert_eq!((slot.ep_rank, slot.local), (expert % ep, expert / ep));
+                    }
+                    assert_eq!(
+                        fitq_ep_global_expert(total, ep, slot.ep_rank, slot.local).unwrap(),
+                        expert
+                    );
+                    group_counts[slot.ep_rank] += 1;
+                    assert!(!seen[expert]);
+                    seen[expert] = true;
+
+                    // Route translation: owns exactly one group; all other groups return -1.
+                    for g in 0..ep {
+                        let translated = fitq_ep_translate_route(expert as i32, total, ep, g);
+                        if g == slot.ep_rank {
+                            assert_eq!(translated, slot.local as i32);
+                        } else {
+                            assert_eq!(translated, -1);
+                        }
+                    }
+                }
+                assert!(seen.into_iter().all(|v| v));
+                for g in 0..ep {
+                    assert_eq!(group_counts[g], fitq_ep_group_size(total, ep, g).unwrap());
+                    // No global expert ever maps to `group_size` (including the unused slot of a short group).
+                    assert_eq!(fitq_ep_global_expert(total, ep, g, group_counts[g]), Err(UnitMapError::Index));
+                    assert_eq!(fitq_ep_translate_route(-1, total, ep, g), -1);
+                    assert_eq!(fitq_ep_translate_route(total as i32, total, ep, g), -1);
+                }
+            }
+        }
+
+        // Fail-closed bounds.
+        assert_eq!(fitq_ep_group_size(0, 1, 0), Err(UnitMapError::Geometry));
+        assert_eq!(fitq_ep_group_size(256, 0, 0), Err(UnitMapError::Geometry));
+        assert_eq!(fitq_ep_group_size(4, 5, 0), Err(UnitMapError::Geometry));
+        assert_eq!(fitq_ep_group_size(256, 5, 5), Err(UnitMapError::Index));
+        assert_eq!(fitq_expert_group(256, 256, 5), Err(UnitMapError::Index));
+    }
+
+    #[test]
+    fn fitq_ep2_matches_dev_contiguous_halves_and_ep3_plus_interleaves() {
+        // Pin exact pre-#1505 dev EP2 contiguous-halves contract (Qwen4 MoE 8S EP2xTP4 E=256
+        // and Ling-3.3 4S EP2xTP2 E=512): group 0 owns 0..E/2, group 1 owns E/2..E.
+        for total in [256usize, 512] {
+            let half = total / 2;
+            for expert in 0..total {
+                let dev_ep = expert / half;
+                let dev_local = expert % half;
+                let slot = fitq_expert_group(expert, total, 2).unwrap();
+                assert_eq!((slot.ep_rank, slot.local, slot.group_size), (dev_ep, dev_local, half));
+                assert_eq!(fitq_ep_global_expert(total, 2, dev_ep, dev_local).unwrap(), expert);
+                assert_eq!(fitq_ep_translate_route(expert as i32, total, 2, dev_ep), dev_local as i32);
+                assert_eq!(fitq_ep_translate_route(expert as i32, total, 2, 1 - dev_ep), -1);
+            }
+        }
+        // Ling-3.3 8S EP4xTP2 (E=512): interleaved expert % 4, NOT contiguous 128-expert blocks.
+        assert_eq!(fitq_ep_global_expert(512, 4, 1, 0).unwrap(), 1);
+        assert_eq!(fitq_ep_global_expert(512, 4, 1, 1).unwrap(), 5);
+        assert_eq!(fitq_expert_group(1, 512, 4).unwrap(), FitqExpertSlot { ep_rank: 1, local: 0, group_size: 128 });
+        assert_eq!(fitq_ep_translate_route(1, 512, 4, 1), 0);
+        assert_eq!(fitq_ep_translate_route(128, 512, 4, 1), -1);
+    }
+
+    #[test]
+    fn fitq_auto_spark_worlds_table_matches_dev_and_warns_outside_auto() {
+        let cases: &[(&'static str, usize, &[usize])] = &[
+            ("glm5_flash", 2048, &[1, 2, 4, 8]),
+            ("qwen4_moe", 512, &[1, 2, 4, 8]),
+            ("hy4_flash", 1536, &[1, 2, 4]),
+            ("glm54", 2048, &[2, 4]),
+            ("ling33", 1280, &[1, 2, 4]),
+            ("nemochonk", 4096, &[1, 2, 4, 8]),
+            ("nemochonk", 7168, &[1, 2, 4, 7, 8]),
+        ];
+        for &(family, intermediate, allowed) in cases {
+            assert_eq!(fitq_auto_spark_worlds(family, Some(intermediate)), Some(allowed));
+            assert!(fitq_spark_world_is_auto(family, Some(intermediate), 0));
+            assert!(fitq_unqualified_spark_world_warning(family, intermediate, 0).is_none());
+            for sparks in 1..=8usize {
+                let is_auto = allowed.contains(&sparks);
+                assert_eq!(
+                    fitq_spark_world_is_auto(family, Some(intermediate), sparks),
+                    is_auto,
+                    "{family} inter={intermediate} sparks={sparks}"
+                );
+                let warning = fitq_unqualified_spark_world_warning(family, intermediate, sparks);
+                assert_eq!(warning.is_none(), is_auto, "{family} inter={intermediate} sparks={sparks}");
+                if let Some(w) = warning {
+                    let split = fitq_spark_split(sparks, intermediate).unwrap();
+                    assert_eq!(w.area, "fitq2_spark_world");
+                    assert_eq!(w.family, family);
+                    assert_eq!(w.cell, format!("{sparks}xSpark/EP{}xTP{}", split.ep, split.tp));
+                }
+            }
+        }
+        // Only exact NemoChonk Flash intermediate 7168 gets 7-Spark auto selection (not 2688 or unaligned 897).
+        assert_eq!(fitq_auto_spark_worlds("nemochonk", Some(2688)), Some(&[1, 2, 4, 8][..]));
+        assert_eq!(fitq_auto_spark_worlds("nemochonk", Some(897)), Some(&[1, 2, 4, 8][..]));
+        assert_eq!(fitq_auto_spark_worlds("nemochonk", None), Some(&[1, 2, 4, 8][..]));
+        // Out-of-range worlds or non-128-aligned intermediates must still emit [UNQUALIFIED_WORK], never None.
+        let oob = fitq_unqualified_spark_world_warning("glm54", 2048, 9)
+            .expect("out-of-range world must emit fallback warning");
+        assert_eq!(oob.cell, "9xSpark/I2048");
+        let unaligned = fitq_unqualified_spark_world_warning("glm54", 2000, 3)
+            .expect("non-128-aligned intermediate must emit fallback warning");
+        assert_eq!(unaligned.cell, "3xSpark/I2000");
+
+        assert_eq!(fitq_auto_spark_worlds("deepseek_v41", Some(2048)), None);
+        assert!(fitq_spark_world_is_auto("deepseek_v41", Some(2048), 5));
     }
 }

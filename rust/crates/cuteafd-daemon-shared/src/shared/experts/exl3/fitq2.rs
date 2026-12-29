@@ -322,14 +322,24 @@ pub fn residency_for_fitq2_layer(
     let expected_descriptor_words = 3usize
         .checked_mul(plan.experts)
         .context("FITQ 2.0 descriptor extent overflow")?;
+    let valid_g2c = (plan.global_to_combined.len() == plan.experts
+        || plan.global_to_combined.len() == plan.experts + 1)
+        && plan.global_to_combined[..plan.experts]
+            .iter()
+            .copied()
+            .eq(0..plan.experts as i32)
+        && plan.global_to_combined[plan.experts..]
+            .iter()
+            .all(|&v| v == -1);
     ensure!(
         plan.descriptor_map.len() == expected_descriptor_words
-            && plan.global_to_combined.len() == plan.experts
+            && valid_g2c
             && plan.dummy_scales.len() == 1
             && plan.unit_scales.len() == plan.experts,
-        "{}: FITQ 2.0 descriptor/scale table lengths disagree with {} experts",
+        "{}: FITQ 2.0 descriptor/scale table lengths disagree with {} experts (g2c len={})",
         plan.layer_prefix,
-        plan.experts
+        plan.experts,
+        plan.global_to_combined.len()
     );
 
     let mut buffers = plan
@@ -360,6 +370,7 @@ pub fn residency_for_fitq2_layer(
         rank: plan.rank,
         ep_groups: plan.ep_groups.max(1),
         ep_rank: plan.ep_rank,
+        total_experts: plan.total_experts,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
         ergo_spark_grouped: false,
@@ -1300,6 +1311,30 @@ mod tests {
             verify_fitq2_ep_expert_block(&ep1, 1, 2, 4)?,
             BTreeSet::from([2usize, 3])
         );
+
+        // Uneven EP3 on 4 experts: groups {0, 3}, {1}, {2} (compiled=2, short groups real=1 with trailing -1).
+        let ep3_0 = plan_routed_layer_staging_ep(
+            &view, "model.layers.0.mlp", 2, 0, 3, 0, true, false, ExpertTileOrder::InputMajor,
+        )?;
+        let ep3_1 = plan_routed_layer_staging_ep(
+            &view, "model.layers.0.mlp", 2, 0, 3, 1, true, false, ExpertTileOrder::InputMajor,
+        )?;
+        let ep3_2 = plan_routed_layer_staging_ep(
+            &view, "model.layers.0.mlp", 2, 0, 3, 2, true, false, ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(verify_fitq2_ep_expert_block(&ep3_0, 0, 3, 4)?, BTreeSet::from([0usize, 3]));
+        assert_eq!(verify_fitq2_ep_expert_block(&ep3_1, 1, 3, 4)?, BTreeSet::from([1usize]));
+        assert_eq!(verify_fitq2_ep_expert_block(&ep3_2, 2, 3, 4)?, BTreeSet::from([2usize]));
+        assert_eq!(ep3_0.global_to_combined, vec![0, 1]);
+        assert_eq!(ep3_1.global_to_combined, vec![0, -1]);
+        assert_eq!(ep3_2.global_to_combined, vec![0, -1]);
+        // Short group missing trailing -1 fails closed!
+        let mut bad_g2c = ep3_2.clone();
+        bad_g2c.global_to_combined = vec![0, 0];
+        assert!(verify_fitq2_ep_expert_block(&bad_g2c, 2, 3, 4).is_err());
+        // Oversized compiled gap (len 3 for real 1) fails closed!
+        bad_g2c.global_to_combined = vec![0, -1, -1];
+        assert!(verify_fitq2_ep_expert_block(&bad_g2c, 2, 3, 4).is_err());
 
         // Swapped EP blocks MUST fail closed.
         assert!(verify_fitq2_ep_expert_block(&ep1, 0, 2, 4).is_err());

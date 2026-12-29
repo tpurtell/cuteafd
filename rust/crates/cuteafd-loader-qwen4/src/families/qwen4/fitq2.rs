@@ -98,9 +98,8 @@ pub const FITQ2_ROTATION_WIDTH: usize = 128;
 /// Fixed batch-invariant decode/verify capacity for Qwen4 MoE.
 pub const FITQ2_DECODE_ROWS: usize = DECODE_ROWS;
 
-/// Supported Spark world sizes for Qwen4 MoE native FITQ 2.0 (`1, 2, 4` pure TP;
-/// `8` = EP2 x TP4 so every rank stays H128-aligned at width 128).
-pub const FITQ2_SPARK_WORLDS: &[usize] = &[1, 2, 4, 8];
+/// Supported Spark world sizes for Qwen4 MoE native FITQ 2.0 (`1..=8`, via `tp = gcd(N, U)`).
+pub const FITQ2_SPARK_WORLDS: &[usize] = &cuteafd_core::tp_units::FITQ_SPARK_WORLDS;
 
 /// Supported RTX coordinator world sizes.
 pub const FITQ2_RTX_WORLDS: &[usize] = &[1, 2];
@@ -962,14 +961,28 @@ impl Qwen4Fitq2Catalog {
             .routed_layers
             .get(&layer)
             .with_context(|| format!("missing FITQ 2.0 routed layer {layer}"))?;
-        let end = part.expert_start + part.expert_count;
+        let total = codes.experts.len();
+        let expected = cuteafd_core::tp_units::fitq_ep_group_size(total, part.ep_world, part.ep_rank)
+            .map_err(|_| anyhow::anyhow!(
+                "invalid EP group {}/{} for layer {layer} expert count {total}",
+                part.ep_rank,
+                part.ep_world
+            ))?;
         ensure!(
-            end <= codes.experts.len(),
-            "partition experts {}..{end} exceed layer {layer} expert count {}",
-            part.expert_start,
-            codes.experts.len()
+            part.expert_count == expected,
+            "partition expert_count {} differs from EP{} group {} size {expected} (layer {layer} total {total})",
+            part.expert_count,
+            part.ep_world,
+            part.ep_rank
         );
-        let local = codes.experts[part.expert_start..end].iter().flatten().copied().collect();
+        let mut local = BTreeSet::new();
+        for (expert, expert_codes) in codes.experts.iter().enumerate() {
+            let slot = cuteafd_core::tp_units::fitq_expert_group(expert, total, part.ep_world)
+                .map_err(|_| anyhow::anyhow!("invalid EP group for expert {expert}/{total}"))?;
+            if slot.ep_rank == part.ep_rank {
+                local.extend(expert_codes.iter().copied());
+            }
+        }
         slot_layer_tiers(self.routed, &local)
             .with_context(|| format!("Qwen4 MoE FITQ 2.0 layer {layer} on {}", part.layout_name))
     }
@@ -1011,14 +1024,16 @@ pub struct Qwen4Fitq2RankPartition {
     pub tp_world: usize,
     pub ep_rank: usize,
     pub tp_rank: usize,
-    pub expert_start: usize,
+    /// Real experts held by this rank's EP group (contiguous halves for `ep == 2`, interleaved for `ep >= 3`).
     pub expert_count: usize,
+    /// Upper-limit expert count compiled into the slot program (`ceil(E / ep_world)`).
+    pub compiled_experts: usize,
     pub intermediate_start: usize,
     pub width: usize,
     pub layout_name: String,
 }
 
-/// Validated Qwen4 MoE native FITQ 2.0 cluster topology (`1, 2` RTX; `0, 1, 2, 4, 8` Sparks).
+/// Validated Qwen4 MoE native FITQ 2.0 cluster topology (`1, 2` RTX; `0..=8` Sparks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4Fitq2Topology {
     pub rtx_ranks: usize,
@@ -1051,8 +1066,7 @@ impl Qwen4Fitq2Topology {
         );
         ensure!(
             spark_ranks == 0 || FITQ2_SPARK_WORLDS.contains(&spark_ranks),
-            "Qwen4 MoE FITQ 2.0 supports 0, 1, 2, 4 or 8 Spark ranks (even H128 / EP2xTP4 only; \
-             no compact FITQ storage), got {spark_ranks}"
+            "Qwen4 MoE FITQ 2.0 supports 0 to 8 Spark ranks, got {spark_ranks}"
         );
         ensure!(total_layers > 0, "total_layers must be positive");
         ensure!(
@@ -1154,55 +1168,60 @@ impl Qwen4Fitq2Topology {
             tp_world: self.rtx_ranks,
             ep_rank: 0,
             tp_rank: rank,
-            expert_start: 0,
             expert_count: cfg.experts,
+            compiled_experts: cfg.experts,
             intermediate_start: rank * width,
             width,
             layout_name: format!("rtx-tp{}", self.rtx_ranks),
         })
     }
 
-    /// Spark partition for rank `0..spark_ranks`:
-    /// - `1, 2, 4` Sparks: pure intermediate TP (`ep=1, tp=spark_ranks, experts=256, width=512/tp`)
-    /// - `8` Sparks: EP2 x TP4 (`ep=2, tp=4, experts=128, width=128`) so every rank preserves
-    ///   `rot_in = rot_out = 128` without splitting below 128.
+    /// Spark partition for rank `0..spark_ranks` via the universal `tp = gcd(N, U)` rule
+    /// and EP expert assignment (`fitq_expert_group`: contiguous halves for `ep == 2`, interleaved for `ep >= 3`).
     pub fn spark_partition(&self, cfg: &Qwen4Config, rank: usize) -> Result<Qwen4Fitq2RankPartition> {
         ensure!(
             self.spark_ranks > 0 && rank < self.spark_ranks,
             "Spark rank {rank} invalid for spark_ranks={}",
             self.spark_ranks
         );
-        let (ep_world, tp_world) = match self.spark_ranks {
-            1 => (1, 1),
-            2 => (1, 2),
-            4 => (1, 4),
-            8 => (2, 4),
-            other => bail!("unsupported Qwen4 MoE FITQ 2.0 Spark world {other}"),
-        };
-        ensure!(
-            cfg.experts % ep_world == 0,
-            "experts ({}) not divisible by ep_world ({ep_world})",
-            cfg.experts
-        );
-        let width = cfg.moe_intermediate / tp_world;
+        let split = cuteafd_core::tp_units::fitq_spark_split(self.spark_ranks, cfg.moe_intermediate)
+            .map_err(|_| anyhow::anyhow!(
+                "unsupported Qwen4 MoE FITQ 2.0 Spark world {}",
+                self.spark_ranks
+            ))?;
+        let (ep_rank, tp_rank) = split
+            .rank_coords(rank)
+            .map_err(|_| anyhow::anyhow!("Spark rank {rank} out of bounds for {}", self.spark_ranks))?;
+        let expert_count = cuteafd_core::tp_units::fitq_ep_group_size(cfg.experts, split.ep, ep_rank)
+            .map_err(|_| anyhow::anyhow!(
+                "experts ({}) invalid for ep_world ({})",
+                cfg.experts,
+                split.ep
+            ))?;
+        let compiled_experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(cfg.experts, split.ep)
+            .map_err(|_| anyhow::anyhow!(
+                "experts ({}) invalid for ep_world ({})",
+                cfg.experts,
+                split.ep
+            ))?;
+        let width = split.width;
         ensure!(
             width >= FITQ2_ROTATION_WIDTH
                 && width % FITQ2_ROTATION_WIDTH == 0
-                && width * tp_world == cfg.moe_intermediate,
-            "Spark world {} (ep={ep_world}, tp={tp_world}) width {width} violates H128 alignment",
-            self.spark_ranks
+                && width * split.tp == cfg.moe_intermediate,
+            "Spark world {} (ep={}, tp={}) width {width} violates H128 alignment",
+            self.spark_ranks,
+            split.ep,
+            split.tp
         );
-        let expert_count = cfg.experts / ep_world;
-        let ep_rank = rank / tp_world;
-        let tp_rank = rank % tp_world;
         Ok(Qwen4Fitq2RankPartition {
             rank,
-            ep_world,
-            tp_world,
+            ep_world: split.ep,
+            tp_world: split.tp,
             ep_rank,
             tp_rank,
-            expert_start: ep_rank * expert_count,
             expert_count,
+            compiled_experts,
             intermediate_start: tp_rank * width,
             width,
             layout_name: format!("tp{}-rank{rank}", self.spark_ranks),
@@ -1244,17 +1263,33 @@ pub fn layer_routed_arena_layout(
     let hidden = catalog.geometry.hidden;
     let width = part.width;
     let experts = part.expert_count;
-    let end_expert = part.expert_start + experts;
+    let total = layer_codes.experts.len();
+    let expected = cuteafd_core::tp_units::fitq_ep_group_size(total, part.ep_world, part.ep_rank)
+        .map_err(|_| anyhow::anyhow!(
+            "invalid EP group {}/{} for layer {layer} expert count {total}",
+            part.ep_rank,
+            part.ep_world
+        ))?;
+    let compiled = cuteafd_core::tp_units::fitq_ep_compiled_experts(total, part.ep_world)
+        .map_err(|_| anyhow::anyhow!(
+            "invalid EP world {} for layer {layer} expert count {total}",
+            part.ep_world
+        ))?;
     ensure!(
-        end_expert <= layer_codes.experts.len(),
-        "partition experts {}..{} exceed layer {layer} expert count {}",
-        part.expert_start,
-        end_expert,
-        layer_codes.experts.len()
+        experts == expected && part.compiled_experts == compiled,
+        "partition experts ({experts}, compiled={}) differ from EP{} group {} ({expected}, compiled={compiled})",
+        part.compiled_experts,
+        part.ep_world,
+        part.ep_rank
     );
 
     let mut counts = vec![[0usize; 3]; tiers.len()];
-    for expert_codes in &layer_codes.experts[part.expert_start..end_expert] {
+    for (expert, expert_codes) in layer_codes.experts.iter().enumerate() {
+        let slot = cuteafd_core::tp_units::fitq_expert_group(expert, total, part.ep_world)
+            .map_err(|_| anyhow::anyhow!("invalid EP group for expert {expert}/{total}"))?;
+        if slot.ep_rank != part.ep_rank {
+            continue;
+        }
         for (proj, &code) in expert_codes.iter().enumerate() {
             let tier = tiers
                 .iter()
@@ -1278,7 +1313,7 @@ pub fn layer_routed_arena_layout(
     raw.push(("down_svh".into(), experts * hidden * 2));
     raw.push(("intermediate_rotations".into(), experts * width * 3 * 2));
     raw.push(("descriptor_map".into(), 3 * experts * 4));
-    raw.push(("global_to_combined".into(), experts * 4));
+    raw.push(("global_to_combined".into(), compiled * 4));
     raw.push(("dummy_scales".into(), 4));
     raw.push(("unit_scales".into(), experts * 4));
     for (tier, &bit) in tiers.iter().enumerate() {
@@ -1746,7 +1781,7 @@ pub fn spark_census_workspace_bound(
 /// The manifests of what a Spark runs at `caps`, without an installed SM121 layout. An INT8 decode program has
 /// the 16-bit one's buffers.
 fn spark_program_manifests(part: &Qwen4Fitq2RankPartition, caps: &[u32], programs: RoutedPrograms) -> Vec<Value> {
-    caps.iter().map(|&cap| offline_capacity_manifest(true, part.width, part.expert_count, cap,
+    caps.iter().map(|&cap| offline_capacity_manifest(true, part.width, part.compiled_experts, cap,
         !programs.a8_decode(cap) && programs.prefill.routed_a8(cap))).collect()
 }
 
@@ -2436,7 +2471,7 @@ pub fn verify_program_bank_with_draft_and_swap(
     let layout = |part: &Qwen4Fitq2RankPartition, spark| RoutedLayout {
         geometry: ExpertGeometry::QWEN4_MOE,
         width: part.width,
-        experts: part.expert_count,
+        experts: part.compiled_experts,
         routed: catalog.routed,
         spark,
     };
@@ -2473,7 +2508,7 @@ pub fn verify_program_bank_with_draft_and_swap(
         }
     }
 
-    // 4. Verify Spark routed program bank for every rank in 1, 2, 4, or 8 Sparks.
+    // 4. Verify Spark routed program bank for every rank in 1 to 8 Sparks.
     // On combined/test banks (any `tp{spark_ranks}-rank*` present beside `PROGRAMS.json`),
     // verify EVERY active Spark rank fail-closed. On separated SM120-only coordinator builds
     // (no local `tp{spark_ranks}-rank*` beside coordinator `PROGRAMS.json`), verify the
@@ -2631,10 +2666,10 @@ pub mod test_fixture {
         pub fused_gate_up: bool,
         /// Include an inactive `mtp.layers.0.mlp.experts.0.down_proj.weight` record.
         pub include_mtp: bool,
-        /// When true, assign the routed codes to contiguous expert blocks (`routed_codes[0]` to
-        /// `0..E/n`, ...) instead of alternating `expert % n`: with 2 codes each EP2 group holds
-        /// one, with 4 each holds its own 2 (for testing asymmetric EP group pricing).
-        pub routed_codes_by_contiguous_ep_half: bool,
+        /// When true, assign routed codes by EP2 group (`fitq_expert_group`, contiguous halves
+        /// `0..E/2` vs `E/2..E`): with an even number `2*k` of `routed_codes`, EP2 group 0 takes
+        /// `routed_codes[..k]` and EP2 group 1 takes `routed_codes[k..]` (for testing asymmetric EP2 pricing).
+        pub routed_codes_by_ep2_group: bool,
         /// Emit a minimal valid mapped PLE `ngram_embedding.shard_0.weight` (`[16, width]`,
         /// `F8_E4M3`) on each active PLE layer (set `false` only when attaching a custom
         /// multi-shard PLE table immediately after writing the snapshot).
@@ -2654,7 +2689,7 @@ pub mod test_fixture {
                 own_sign: None,
                 fused_gate_up: false,
                 include_mtp: true,
-                routed_codes_by_contiguous_ep_half: false,
+                routed_codes_by_ep2_group: false,
                 include_default_ple_shard: true,
                 vision_tensors: 0,
             }
@@ -2670,10 +2705,22 @@ pub mod test_fixture {
                 own_sign: None,
                 fused_gate_up: false,
                 include_mtp: true,
-                routed_codes_by_contiguous_ep_half: false,
+                routed_codes_by_ep2_group: false,
                 include_default_ple_shard: true,
                 vision_tensors: 0,
             }
+        }
+
+        fn routed_code_index(&self, expert: usize, total_experts: usize, count: usize) -> usize {
+            if self.routed_codes_by_ep2_group {
+                let half = count / 2;
+                if half > 0 && count % 2 == 0 {
+                    let slot = cuteafd_core::tp_units::fitq_expert_group(expert, total_experts, 2)
+                        .expect("valid EP2 expert slot");
+                    return slot.ep_rank * half + slot.local % half;
+                }
+            }
+            expert % count
         }
     }
 
@@ -3271,11 +3318,7 @@ pub mod test_fixture {
                 .map(|&c| code_spec(c))
                 .collect::<Result<_>>()?;
             for expert in 0..cfg.experts {
-                let code_idx = if spec.routed_codes_by_contiguous_ep_half {
-                    expert * routed_specs.len() / cfg.experts
-                } else {
-                    expert % routed_specs.len()
-                };
+                let code_idx = spec.routed_code_index(expert, cfg.experts, routed_specs.len());
                 let (cname, words, unit) = routed_specs[code_idx];
                 let (down_name, down_words, down_unit) =
                     routed_specs[(code_idx + spec.down_code_shift) % routed_specs.len()];
@@ -3795,10 +3838,13 @@ pub mod test_fixture {
         Ok(manifest_path)
     }
 
-    /// Every Spark layout with its width and experts.
+    /// Every Spark layout with its width and compiled expert count under `tp = gcd(N, U)` (#1505).
     fn spark_layouts() -> impl Iterator<Item = (String, usize, usize)> {
-        FITQ2_SPARK_WORLDS.iter().flat_map(|&world| (0..world).map(move |rank|
-            (format!("tp{world}-rank{rank}"), 512 / world.min(4), if world == 8 { 128 } else { 256 })))
+        FITQ2_SPARK_WORLDS.iter().flat_map(|&world| {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, 512).unwrap();
+            let compiled = cuteafd_core::tp_units::fitq_ep_compiled_experts(256, split.ep).unwrap();
+            (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), split.width, compiled))
+        })
     }
 
     /// Add what an export with `--fitq-a8-decode` adds to an installed bank: the dense INT8 decode core of every
@@ -4516,11 +4562,7 @@ pub mod test_fixture {
         for layer in 0..cfg.layers {
             for expert in 0..cfg.experts {
                 let shard_idx = (layer + expert) % total_shards;
-                let code_idx = if spec.routed_codes_by_contiguous_ep_half {
-                    expert * routed_specs.len() / cfg.experts
-                } else {
-                    expert % routed_specs.len()
-                };
+                let code_idx = spec.routed_code_index(expert, cfg.experts, routed_specs.len());
                 let (cname, words, unit) = routed_specs[code_idx];
                 let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
                 if spec.fused_gate_up {
@@ -5402,13 +5444,11 @@ mod tests {
             true,
         )?;
 
-        // Uneven Spark worlds (3, 5, 6, 7) and > 8 fail closed.
-        for bad_sparks in [3usize, 5, 6, 7, 9] {
-            assert!(
-                Qwen4Fitq2Topology::new(1, bad_sparks, 0, 40, 2752, 1, 64, MountMode::DirectMount).is_err(),
-                "sparks={bad_sparks} must fail closed"
-            );
-        }
+        // Spark worlds > 8 fail closed; every world 1..=8 succeeds under gcd(N, 4) (#1505).
+        assert!(
+            Qwen4Fitq2Topology::new(1, 9, 0, 40, 2752, 1, 64, MountMode::DirectMount).is_err(),
+            "sparks=9 must fail closed"
+        );
 
         // 1, 2 RTX local (0 Sparks).
         for rtx in [1usize, 2] {
@@ -5446,9 +5486,9 @@ mod tests {
             assert!(!verified.dense_core_programs.is_empty());
         }
 
-        // 1, 2, 4, 8 Sparks (verifying 8 Sparks = EP2 x TP4 halves per-rank arena vs 4 Sparks!).
+        // All 1..=8 Sparks (including odd EPxTP splits 3, 5, 6, 7 and 8-Spark EP2 x TP4).
         let mut spark_arena_by_world = BTreeMap::new();
-        for sparks in [1usize, 2, 4, 8] {
+        for &sparks in FITQ2_SPARK_WORLDS {
             let topo = Qwen4Fitq2Topology::new(1, sparks, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
             let table = Qwen4Fitq2MemoryTable::build(
                 &catalog,
@@ -5461,18 +5501,21 @@ mod tests {
             assert_eq!(table.spark_ranks.len(), sparks);
             // #1194: gated experts (including fq2p5+fq3p5) auto-select Spark INT8 when shipped.
             assert_eq!(table.resolved_prefill.spark_routed, Some(Policy::Int8));
-            let expected_width = if sparks == 8 { 128 } else { 512 / sparks };
-            let expected_experts = if sparks == 8 { 128 } else { 256 };
+            let split = cuteafd_core::tp_units::fitq_spark_split(sparks, 512)?;
             for (rank, s) in table.spark_ranks.iter().enumerate() {
+                let (ep_rank, _) = split.rank_coords(rank)?;
+                let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(256, split.ep, ep_rank)?;
                 assert_eq!(s.partition.rank, rank);
-                assert_eq!(s.partition.width, expected_width);
+                assert_eq!(s.partition.width, split.width);
                 assert_eq!(s.partition.expert_count, expected_experts);
                 assert_eq!(s.partition.layout_name, format!("tp{sparks}-rank{rank}"));
                 assert_eq!(s.other_bytes(), 0);
                 assert!(s.driver_page_table_bytes > 0);
                 assert!(s.serving_bytes() > s.weight_arena.bytes() as u64);
             }
-            spark_arena_by_world.insert(sparks, table.spark_ranks[0].weight_arena.bytes());
+            // Store average rank weight arena across all Spark ranks.
+            let avg_arena = table.spark_ranks.iter().map(|s| s.weight_arena.bytes()).sum::<usize>() / sparks;
+            spark_arena_by_world.insert(sparks, avg_arena);
 
             let verified = verify_program_bank(
                 &catalog,
@@ -5496,12 +5539,16 @@ mod tests {
             table.check_weight_and_workspace_lower_bound_budgets(&[96 << 30], &vec![128 << 30; sparks])?;
         }
 
-        // Strict monotonic arena reduction across 1 -> 2 -> 4 -> 8 Sparks (8 Sparks ~ half of 4 Sparks!).
-        assert!(spark_arena_by_world[&1] > spark_arena_by_world[&2]);
-        assert!(spark_arena_by_world[&2] > spark_arena_by_world[&4]);
-        assert!(spark_arena_by_world[&4] > spark_arena_by_world[&8]);
+        // Strict monotonic average arena reduction across 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 Sparks!
+        for pair in [1usize, 2, 3, 4, 5, 6, 7, 8].windows(2) {
+            assert!(
+                spark_arena_by_world[&pair[0]] > spark_arena_by_world[&pair[1]],
+                "expected monotonic arena reduction {} -> {}: {} vs {}",
+                pair[0], pair[1], spark_arena_by_world[&pair[0]], spark_arena_by_world[&pair[1]]
+            );
+        }
         let ratio_4_to_8 = spark_arena_by_world[&4] as f64 / spark_arena_by_world[&8] as f64;
-        assert!((1.9..=2.1).contains(&ratio_4_to_8), "expected ~2x reduction 4->8 Sparks, got {ratio_4_to_8:.3}");
+        assert!((1.9..=2.1).contains(&ratio_4_to_8), "expected ~2x avg reduction 4->8 Sparks, got {ratio_4_to_8:.3}");
 
         // Use the same verified fq6 bank with identical routed experts.
         check_extra_core_banks(&manifest)

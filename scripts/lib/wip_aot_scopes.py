@@ -1056,16 +1056,9 @@ def dense_switch(values):
 def exl3_spark_layouts(scope, tp):
     if not 1 <= tp <= 8:
         raise ValueError(f'invalid Spark TP {tp}')
-    family, _ = scope.split(':', 1)
-    if family in ('ling33_unclamped', 'ling33_clamp10'):
-        if tp == 6:
-            raise ValueError(
-                'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
-                '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
-            )
-        if tp not in (1, 2, 4):
-            raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {tp}')
-        # EP1xTP1 (I=1280), EP1xTP2 (I=640), EP2xTP2 (E=256, I=640): all even 128-col blocks (no -compact).
+    family, kind = scope.split(':', 1)
+    if kind.endswith('-fitq') or family in ('ling33_unclamped', 'ling33_clamp10'):
+        # FITQ 2.0 serves every world 1..8 with even H128 slices per EP group (no -compact, #1505).
         return [f'tp{tp}-rank{rank}/m1' for rank in range(tp)]
     try:
         intermediate = spark_packages.package_entry(family, 'exl3')['intermediate']
@@ -1202,11 +1195,11 @@ def family_scopes(cards, config_reader):
         if family == 'hy4_flash':
             env['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
             if is_fitq2_card:
+                if not 0 <= count <= 8:
+                    raise ValueError(f'invalid Spark TP {count}')
                 native = fitq2_native_scope(family, values)
                 scopes.add('hy4f' + native)
                 if count:
-                    if count not in (1, 2, 4):
-                        raise ValueError(f'Hy4-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {count}')
                     counts.add(f'hy4f:fitq={count}')
             else:
                 suffix = exl3_codebook_suffix(family, values)
@@ -1220,25 +1213,20 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_GLM54_AOT'] = 'ON'
             if not is_fitq2_card:
                 raise ValueError('GLM-5.4 runs FITQ 2.0 checkpoints only')
+            if not 0 <= count <= 8:
+                raise ValueError(f'invalid Spark TP {count}')
             native = fitq2_native_scope(family, values)
             scopes.add('glm' + native)
             if count:
-                if count not in (2, 4):
-                    raise ValueError(f'GLM-5.4 Spark experts need 2 or 4 Sparks, not {count}')
                 counts.add(f'glm:fitq={count}')
         if family == 'ling33':
             env['CUTEAFD_WIP_LING33_AOT'] = 'ON'
             if is_fitq2_card:
+                if not 0 <= count <= 8:
+                    raise ValueError(f'invalid Spark TP {count}')
                 native = fitq2_native_scope(family, values)
                 scopes.update(('ling33_unclamped' + native, 'ling33_clamp10' + native))
                 if count:
-                    if count == 6:
-                        raise ValueError(
-                            'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
-                            '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
-                        )
-                    if count not in (1, 2, 4):
-                        raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 0, 1, 2 or 4 Sparks, not {count}')
                     counts.update((f'ling33_unclamped:fitq={count}', f'ling33_clamp10:fitq={count}'))
             else:
                 fmt = config_quant_format(card_config) if card_config is not None else model_id_format(card_model)
@@ -1336,12 +1324,6 @@ def family_scopes(cards, config_reader):
                 native = fitq2_native_scope(family, values)
                 scopes.add(geom + native)
                 if count:
-                    blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
-                    if blocks % count != 0:
-                        raise ValueError(
-                            f'NemoChonk {geom} FITQ Spark experts require an even H128 world '
-                            f'(dividing {blocks} blocks), not {count}'
-                        )
                     counts.add(f'{geom}:fitq={count}')
             elif fmt == 'exl3':
                 raise ValueError('NemoChonk EXL3 WIP AOT scopes require FITQ 2.0 checkpoints')
@@ -1366,9 +1348,7 @@ def family_scopes(cards, config_reader):
                 native = fitq2_native_scope(family, values)
                 scopes.add('qwen4moe' + native)
                 if count:
-                    if count not in (1, 2, 4):
-                        raise ValueError(f'Qwen4 MoE FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {count}')
-                    counts.add(f'qwen4moe={count}')
+                    counts.add(f'qwen4moe:fitq={count}')
             elif fmt == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
                 package = qwen4_moe_exl3_package(values, suffix)
@@ -1390,12 +1370,6 @@ def family_scopes(cards, config_reader):
                         raise ValueError(f'invalid Spark TP {count}')
                     scopes.add('glmf' + fitq2_native_scope(family, values))
                     if count:
-                        blocks = 2048 // 128
-                        if blocks % count != 0:
-                            raise ValueError(
-                                f'GLM 5.3 Flash FITQ 2.0 Spark experts require an even H128 world '
-                                f'(dividing {blocks} blocks), not {count}'
-                            )
                         counts.add(f'glmf:fitq={count}')
                     continue
                 if fam == 'mimo_v2' and fmt == 'exl3':
@@ -1498,15 +1472,63 @@ def config_family(values):
                      'download its metadata or set FAMILY in the build config')
 
 
-def config_scopes(values):
+def _fitq2_auto_spark_count(family: str, values: dict, available: int) -> int:
+    """Resolve an automatic (unset SPARK_COUNT) Spark count for FITQ 2.0 configs.
+
+    Mirrors ``cuteafd_loader_plan::plan::plan_spark_count`` so WIP slot builds
+    and launches pick the exact same Spark world when SPARK_COUNT is unset
+    (e.g. 6 available hosts -> 4 Sparks on GLM-5.4 / Ling-3.3 / Qwen4 MoE).
+    """
+    if available <= 0 or family not in _FITQ2_FAMILIES:
+        return max(available, 0)
+    config = _local_checkpoint_config(values)
+    model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+    is_fitq2 = (
+        _validate_fitq2_config(config) is not None
+        if config is not None
+        else bool(model) and not Path(model).expanduser().is_dir() and model_id_format(model) == 'fitq'
+    )
+    if not is_fitq2:
+        return available
+    intermediate = None
+    if family == 'nemochonk':
+        moe = config.get('moe') if isinstance(config, dict) and isinstance(config.get('moe'), dict) else {}
+        raw_inter = moe.get('expert_hidden_dim')
+        if type(raw_inter) is int:
+            intermediate = raw_inter
+        else:
+            slug = model.rsplit('/', 1)[-1].lower()
+            if 'flash' in slug:
+                intermediate = 7168
+            elif 'nano' in slug:
+                intermediate = 4096
+    allowed = _load_fitq_aot_registry().fitq_auto_spark_worlds(family, intermediate)
+    if allowed is None:
+        return available
+    return max((w for w in allowed if w <= available), default=0)
+
+
+def config_scopes(values, *, available_sparks: int | None = None):
     family = config_family(values)
     resolved = dict(values)
     # Auto exports both coordinator shapes without probing a GPU. Explicit 1/2
     # stays narrow, as on cards; the launcher chooses placement at run time.
     if resolved.get('RTX_GPUS') == 'auto':
         resolved['RTX_GPUS'] = '2'
-    if 'SPARK_COUNT' not in resolved:
-        resolved['SPARK_COUNT'] = str(sum(bool(values.get(f'SPARK_{i}_HOST')) for i in range(8)))
+    explicit_count = str(resolved.get('SPARK_COUNT', '')).strip()
+    explicit_hosts = [h.strip() for h in str(resolved.get('SPARK_HOSTS', '')).split(',') if h.strip()]
+    if explicit_count:
+        resolved['SPARK_COUNT'] = explicit_count
+    elif explicit_hosts:
+        resolved['SPARK_COUNT'] = str(len(explicit_hosts))
+    else:
+        if available_sparks is not None:
+            if type(available_sparks) is not int or available_sparks < 0:
+                raise ValueError(f'invalid available Spark count {available_sparks!r}')
+            available = available_sparks
+        else:
+            available = sum(bool(values.get(f'SPARK_{i}_HOST')) for i in range(8))
+        resolved['SPARK_COUNT'] = str(_fitq2_auto_spark_count(family, resolved, available))
     card = dict(family=family, name='', config=None)
     scopes = family_scopes([card], lambda _: resolved)
     if family in ('glm5', 'glm54', 'glm5_flash'):
@@ -2049,6 +2071,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
+    parser.add_argument('--available-sparks', type=int)
     family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk', 'muse_glimmer', 'ling33'}) or None
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
@@ -2088,7 +2111,7 @@ def main():
                 parser.error('--config is required')
             values = read_config(args.config)
             values.update(setting.split('=', 1) for setting in args.set)
-            family, scopes = config_scopes(values)
+            family, scopes = config_scopes(values, available_sparks=args.available_sparks)
             print('CUTEAFD_WIP_PROGRAM_FAMILY=' + family)
             for key, value in sorted(scopes.items()):
                 print(key + '=' + value)

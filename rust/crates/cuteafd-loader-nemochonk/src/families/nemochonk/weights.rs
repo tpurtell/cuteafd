@@ -1132,12 +1132,11 @@ pub fn routed_layers_fitq2(
         "NemoChonk FITQ 2.0 inventory expects 1 or 2 RTX GPUs (got {gpus})"
     );
     if world > 0 {
-        let h128_blocks = cfg.moe.expert_hidden_dim / super::fitq2::FITQ2_ROTATION_WIDTH;
-        ensure!(
-            h128_blocks > 0 && h128_blocks % world == 0,
-            "NemoChonk FITQ 2.0 routed experts require an even H128 Spark world \
-             ({world} Sparks do not divide {h128_blocks} H128 blocks)"
-        );
+        cuteafd_core::tp_units::fitq_spark_split(world, cfg.moe.expert_hidden_dim).map_err(|_| {
+            anyhow::anyhow!(
+                "NemoChonk FITQ 2.0 routed experts support 1..=8 Sparks (got {world})"
+            )
+        })?;
     }
     let pack_plan = |plan: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging| -> Packed {
         let mut packed = Packed::default();

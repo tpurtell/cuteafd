@@ -3886,6 +3886,13 @@ impl Opened {
                 warning.emit();
             }
         }
+        if let Some(warning) = cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+            "qwen4_moe",
+            live_fitq2.catalog.geometry.moe_intermediate,
+            active_spark_world,
+        ) {
+            warning.emit();
+        }
         if let Some(drafter) = draft_admission {
             crate::shared::draft::report::publish(admission::fitq2_drafter_report(
                 &device_ids,
