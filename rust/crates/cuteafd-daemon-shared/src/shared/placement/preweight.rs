@@ -412,6 +412,12 @@ impl SparkPreweight {
         Self { samples: Vec::new() }
     }
 
+    /// Physical ceilings for enumerating tower candidates before reconciling
+    /// their owners. Admission must use the sampled budgets below.
+    pub fn physical_bytes(&self) -> Vec<u64> {
+        self.samples.iter().map(|sample| sample.physical_bytes).collect()
+    }
+
     /// Worker sessions in rank order, for `WorkerSelection::with_expected_worker_sessions`.
     pub fn sessions(&self) -> Vec<u64> {
         self.samples.iter().map(|sample| sample.session_id).collect()

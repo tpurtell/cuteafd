@@ -8097,6 +8097,16 @@ def test_glm54_serves_images_where_the_plan_says(tmp_path):
     assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:1"
 
 
+def test_glm54_passes_physical_tower_ranks_to_worker_admission(tmp_path):
+    planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+               "encoder": {"kind": {"kind": "spark", "rank": 1}, "replicas": [3]}}
+    result, serve, _ = _glm54_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=4\nVISION_REPLICAS=2\n", encoder_plan=planned)
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(serve, "--vision") == "spark:1"
+    assert _kv_flag(serve, "--vision-peer-ranks") == "1,3"
+    assert _kv_flag(serve, "--vision-replicas") == "2"
+
+
 @pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
 def test_glm54_block_records_leave_graphs_and_waves_to_their_defaults(tmp_path, record):
     keys = f"RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nMLA_KV_CACHE={record}\n"

@@ -508,7 +508,7 @@ fn the_tower_is_charged_once_where_it_runs() {
     let (card, on_card, most) = towers(MediaMode::Rtx(None));
     assert_eq!((card, most), (on(Location::coordinator(0)), Some(8000)));
     // On the card the tower takes its room from the pool: 53,940 bytes per token.
-    assert!((WEIGHTS + SCRATCH).abs_diff((alone - on_card) * (78 * 656 + 21 * 132)) < 16 << 20);
+    assert!((WEIGHTS + SCRATCH + (66 << 20)).abs_diff((alone - on_card) * (78 * 656 + 21 * 132)) < 16 << 20);
     let (spark, on_spark, _) = towers(MediaMode::Spark(None));
     assert_eq!(spark, on(spark_location(0)));
     // The Sparks hold equal halves of the experts, so a layer has to go to the card for it, which takes more.
@@ -551,6 +551,10 @@ fn draft_and_bridge_owners_use_aligned_physical_names() {
     assert!(!local_owners.keys().any(|id| id.starts_with("glm54.draft.bridge.")));
 
     let (inputs, Admitted { solved: remote, .. }) = admitted(Case { gpus: 2, sparks: 4, ..CASE });
+    for plan in [&local, &remote] {
+        assert!(!plan.facts.allowances.iter().any(|a| a.source.starts_with("cuBLAS")
+            || a.source.starts_with(serving::BLAS_INITIALIZATION_OWNER)), "encoded head and no tower");
+    }
     let remote_owners = owners(&remote);
     assert!(remote_owners.contains_key("glm54/draft/1"));
     assert!(!remote_owners.contains_key("glm54/draft/0"));
@@ -694,6 +698,26 @@ fn stock_fitq2_placement_admits_tp1_and_tp2_with_fq6_head_vision_and_bf16_shared
         let solved = admit(&inputs).unwrap();
         let placed = inputs.vision.as_ref().unwrap().admitted(&solved.solved).unwrap();
         assert_eq!(placed.kind, expected_kind, "TP{gpus} {vision_mode:?}");
+        let (location, expected) = match expected_kind {
+            EncoderKind::Spark { rank } => (spark_location(rank), spark_vision_blas_bytes(rank).unwrap()),
+            EncoderKind::Rtx { gpu } => (Location::coordinator(gpu as u8), 66 << 20),
+            _ => unreachable!(),
+        };
+        for phase in [Phase::Load, Phase::Ready, Phase::Growth] {
+            let blas: Vec<_> = solved.solved.facts.allowances.iter()
+                .filter(|a| a.lifetime.contains(phase, solved.solved.facts.phase_order)
+                    && (a.source.starts_with("cuBLAS") || a.source.starts_with(serving::BLAS_INITIALIZATION_OWNER)))
+                .collect();
+            assert_eq!(blas.len(), 2, "TP{gpus} {vision_mode:?} {phase:?}: {blas:?}");
+            assert!(blas.iter().all(|a| a.location == location));
+            assert_eq!(blas.iter().map(|a| a.bytes).sum::<u64>(), expected);
+        }
+        let mut sampled = inputs.clone();
+        let (budgets, samples) = cuteafd_loader_placement::placement::sampled_baseline::testing::sampled(&inputs.budgets);
+        sampled.budgets = budgets;
+        let measured = admit(&sampled).unwrap();
+        cuteafd_loader_placement::placement::sampled_baseline::testing::assert_charged_once(
+            &solved.solved, &measured.solved, &samples);
         // Verify exact owner uniqueness and exact `"vision Bf16Rows host decode"` placement.
         owners(&solved.solved);
         let decodes: Vec<_> = solved.solved.facts.allocations.iter()

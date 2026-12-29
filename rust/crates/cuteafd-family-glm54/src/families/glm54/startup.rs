@@ -18,7 +18,7 @@ use crate::shared::{
     fitq2, inventory::RuntimeInventory,
     memory::{budget, device::Device},
     memory_report,
-    placement::load_while_admitting,
+    placement::{load_while_admitting, preweight::SparkPreweight},
     prefix::{budget::HostBudget, PrefixArgs},
     qwen::{scheduler::Prompt, Encoder},
     selection_dump,
@@ -39,7 +39,7 @@ use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_loader_placement::{
     placement::{reserve, SparkWorkingSet},
     plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_prefill},
-    serving_capacity::{prefill_waves::PrefillPlan, spark_memory},
+    serving_capacity::prefill_waves::PrefillPlan,
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
 use std::sync::{atomic::AtomicBool, Arc};
@@ -83,20 +83,29 @@ pub(super) fn open_catalog(args: &EngineArgs, view: &CheckpointView, catalog: Ca
 }
 
 impl Planned {
+    #[cfg(test)]
     pub fn solve(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, sms: &[u32], machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
+        let inputs = Self::gather(args, &launch, sms, machine, replies)?;
+        Self::admit(args, launch, prefill, inputs, replies)
+    }
+
+    fn gather(args: &EngineArgs, launch: &Launch, sms: &[u32], machine: Machine, replies: SparkReplyFormats) -> Result<Glm54Inputs> {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
         // Card 0 already has the embedding, the head and the exchange with the Sparks.
         let home = if launch.shape.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
         let draft = args.draft.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home, context_slots: args.context_slots(),
             sequences: args.draft_sequences, fp8: args.draft_fp8, kv_cache: args.draft_kv_cache, sms: *sms.last().context("a card")? as usize })).transpose()?;
-        let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,
+        admission::gather(&FactsRequest { checkpoint: &checkpoint, launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
             prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()),
-            kv_tier: args.prefix.kv_tier.into_plan_mode() })?;
+            kv_tier: args.prefix.kv_tier.into_plan_mode() })
+    }
+
+    fn admit(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, inputs: Glm54Inputs, replies: SparkReplyFormats) -> Result<Self> {
         let (onboard, _) = args.onboard(inputs.routed.len());
         let swap = admission::ExpertSwapOptions {
             boundary: args.expert_swap_boundary,
@@ -269,19 +278,27 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     let wanted = launch.program_set();
     let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, "fitq2", |_| &wanted)?;
-    let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
-    let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards, sparks, host }, spark_reply::requested())?;
+    let preweight = if launch.bank.sparks == 0 {
+        SparkPreweight::empty_for_zero_expert_ranks()
+    } else {
+        SparkPreweight::probe(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>(), std::time::Duration::from_secs(30))?
+    };
+    let replies = spark_reply::requested();
+    let machine = Machine { cards, sparks: preweight.physical_bytes(), host };
+    let mut inputs = Planned::gather(args, &launch, &sms, machine, replies)?;
+    let workers = workers::Measured::install(args, &mut inputs, &preweight, cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap)?;
+    let mut planned = Planned::admit(args, launch, prefill, inputs, replies)?;
     let transfer = planned.prepare_transfer(main, &ids)?;
     let solved = &planned.admitted.solved;
     planned.publish(args);
     reserve::log_plan(solved, ID);
-    record(args, &inventory, &planned)?;
 
     let working = SparkWorkingSet { rtx_layers: planned.on_cards(), spark_layers: planned.on_sparks(),
         spark_ranks: args.peers.len(), prefill_lanes: 1 };
     let remote = !working.spark_layers.is_empty();
     let admission = remote.then(|| experts::admit_sparks(&view, &planned.launch.bank, &working,
-        planned.spark_model()?, &planned.budgets("spark", args.peers.len())?)).transpose()?;
+        planned.spark_model()?, &workers.expert_budgets)?.with_expected_worker_sessions(workers.sessions.clone())).transpose()?;
+    record(args, &inventory, &planned, &workers)?;
     let start_media = || -> Result<_> {
         let Vision { images, admission: media, preparer, push: tower } =
             media::start(&args.media, &view, &args.native_lib, &library, &ids, &planned.inputs, solved)?;
@@ -407,10 +424,13 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     run(Runtime { planned: &planned, backend, media, preparer, health, check_usage: &|| memory_report::ready::check_usage(&library, &ids, solved) })
 }
 
+mod workers;
+
 /// What a memory report needs to know of this launch.
-fn record(args: &EngineArgs, inventory: &RuntimeInventory, planned: &Planned) -> Result<()> {
+fn record(args: &EngineArgs, inventory: &RuntimeInventory, planned: &Planned, workers: &workers::Measured) -> Result<()> {
     fitq2::record(inventory, ID, &args.native_lib, &args.manifest, &planned.admitted.solved,
         (planned.launch.shape.gpus, planned.launch.shape.sequences, planned.launch.bank.sparks), |data| {
+            workers.record(planned, data);
             data["onboard_layers"] = serde_json::json!(planned.admitted.placement.onboard_layers);
             data["kv_cache"] = serde_json::json!(planned.launch.catalog.cfg.kv_cache.to_string());
             data["graph_basis"] = serde_json::json!({ "basis": "bytes", "enabled": args.decode_graphs, "reserve_policy": planned.inputs.graph_reserve });
