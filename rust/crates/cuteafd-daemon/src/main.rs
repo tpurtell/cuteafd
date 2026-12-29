@@ -1483,7 +1483,6 @@ mod media_defaults_tests {
             "cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs",
             "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
             "cuteafd-family-glm5/src/families/glm5/serve.rs",
-            "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
             "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
         ];
         let strip_line_comments = |block: &str| -> String {
@@ -1716,6 +1715,7 @@ mod media_defaults_tests {
             ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
             ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
             ("cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs", "shared::qwen::scheduler::schedule("),
             ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
             ("cuteafd-family-ling33/src/families/ling33/serve.rs", "schedule(backend,"),
             ("cuteafd-family-qwen4/src/families/qwen4/serve.rs", "scheduler::schedule("),

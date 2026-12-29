@@ -1,14 +1,42 @@
 //! Callback-local GPU owners must retire before the enclosing engine closes.
-use super::{engine::MimoEngine, prefix::MimoPrefix};
-use crate::shared::prefix::HostCopyEngine;
+use super::{engine::MimoEngine, prefix::MimoPrefix, scheduler::MimoCache};
+#[cfg(test)]
 use crate::shared::token_io::TokenSelector;
 use anyhow::Result;
-use super::serve::MimoCache;
 use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_hostcache::copy::Stream;
 
+/// Retire engine compute queues, prefix copy streams, and host-cache copy
+/// streams strictly before `SchedulerGpuOwners` drops its CUDA allocations.
+/// On any drainage failure, escalate the enclosing engine to retained storage,
+/// quarantine the native library, and trigger `fatal_drain` so unproven GPU or
+/// pinned storage is never freed.
+pub(super) fn retire_serving_queues<'e, 'a>(
+    engine: &'e MimoEngine<'a>,
+    cache: &mut MimoCache<'a>,
+    family: &MimoPrefix<'e, 'a>,
+) -> Result<()> {
+    let drained = (|| -> Result<()> {
+        engine.terminal_shutdown()?;
+        retire_copy_queues(
+            || family.drain().map_err(|error| anyhow::anyhow!("{error:#}")),
+            |stream| cache.host_engine_mut().map_or(Ok(()), |copy| copy.synchronize(stream)),
+        )
+    })();
+    if let Err(error) = drained {
+        engine.retain_serving_storage();
+        engine.library.quarantine_module_after_failed_drain();
+        let message = format!("{error:#}");
+        tracing::error!(%error, "MiMo serving queues did not drain; quarantining engine and serving storage");
+        crate::shared::decode_graph::fatal_drain(Err(error), "MiMo serving owner teardown");
+        anyhow::bail!("{message}");
+    }
+    Ok(())
+}
+
 /// Unlike request/grammar metadata, these owners contain CUDA allocations or
 /// pinned storage addressed by asynchronous compute and host-copy queues.
+#[cfg(test)]
 struct Buffers<'e, 'a> {
     prefix: Option<(MimoPrefix<'e, 'a>, MimoCache<'a>)>,
     selector: Option<TokenSelector<'a>>,
@@ -16,11 +44,13 @@ struct Buffers<'e, 'a> {
 
 /// Installed before the first serving-owned GPU buffer is created. This also
 /// protects partially initialized serving state and non-engine body errors.
+#[cfg(test)]
 pub(super) struct ServingOwners<'e, 'a> {
     engine: &'e MimoEngine<'a>,
     buffers: Option<Buffers<'e, 'a>>,
 }
 
+#[cfg(test)]
 impl<'e, 'a> ServingOwners<'e, 'a> {
     pub(super) fn new(engine: &'e MimoEngine<'a>) -> Self {
         Self { engine, buffers: Some(Buffers { prefix: None, selector: None }) }
@@ -44,6 +74,7 @@ impl<'e, 'a> ServingOwners<'e, 'a> {
 
 /// No owner drops on a failed retirement proof. The callback escalates the
 /// enclosing engine too, preserving its native library, streams and buffers.
+#[cfg(test)]
 fn retire_or_retain<T>(mut owners: T, retire: impl FnOnce(&mut T) -> Result<()>,
     retained: impl FnOnce(anyhow::Error)) {
     match retire(&mut owners) {
@@ -66,6 +97,7 @@ fn retire_copy_queues(prefix: impl FnOnce() -> Result<()>, mut copy: impl FnMut(
     Ok(())
 }
 
+#[cfg(test)]
 impl Drop for ServingOwners<'_, '_> {
     fn drop(&mut self) {
         let Some(buffers) = self.buffers.take() else { return; };

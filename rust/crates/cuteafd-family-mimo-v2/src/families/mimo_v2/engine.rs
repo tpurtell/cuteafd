@@ -258,6 +258,7 @@ pub struct MimoPlacement {
     /// The sequence's slot in the DFlash drafter's rings, if it drafts.
     pub context: Option<usize>,
     pub len: usize,
+    pub media: Option<cuteafd_engine::media::RequestMedia>,
 }
 
 impl MimoPlacement {
@@ -309,7 +310,7 @@ impl Allocator {
             self.pages.release(&pages);
             anyhow::bail!("SWA rings exhausted");
         };
-        Ok(MimoPlacement { pages, ring, context: None, len: 0 })
+        Ok(MimoPlacement { pages, ring, context: None, len: 0, media: None })
     }
 
     /// A second sequence starting as `source`'s first `len` rows: full pages shared, the
@@ -321,7 +322,7 @@ impl Allocator {
             self.pages.release(&fork.pages);
             anyhow::bail!("SWA rings exhausted");
         };
-        Ok((MimoPlacement { pages: fork.pages, ring, context: None, len: 0 }, fork.copy))
+        Ok((MimoPlacement { pages: fork.pages, ring, context: None, len: 0, media: None }, fork.copy))
     }
 
     /// Returns a finished sequence's pages and ring.
@@ -3827,8 +3828,8 @@ mod tests {
         // before the terminal guard, so the same guard remains usable for the
         // corrected request. The test has no device or queue operands.
         let chunks = [(0, 64), (64, 64)];
-        let placements = [MimoPlacement { pages: vec![8, 9], ring: 0, context: None, len: 0 },
-            MimoPlacement { pages: vec![10, 11], ring: 1, context: None, len: 64 }];
+        let placements = [MimoPlacement { pages: vec![8, 9], ring: 0, context: None, len: 0, media: None },
+            MimoPlacement { pages: vec![10, 11], ring: 1, context: None, len: 64, media: None }];
         let segments = prefill_packing::plan(&chunks, &prefill_packing::Limits {
             rows: 128, chunk_rows: 128, max_context: 256, taps: None })?;
         let mut members = placements.iter().zip(segments).map(|(p, segment)| Ok(PackedMember {
@@ -3873,16 +3874,20 @@ mod tests {
         assert!(packed.find("validate_packed_members(").unwrap() < packed.find("self.submit(||").unwrap());
         assert!(packed.find("self.finish_tp2_route_step()").unwrap() < packed.find("prepared.finish()").unwrap());
         assert!(packed.find("prepared.finish()").unwrap() < packed.find("prefill_packing::finish_members(").unwrap());
-        // Serving wrappers must not reintroduce an encompassing terminal
+        // Serving adapters must not reintroduce an encompassing terminal
         // guard around those engine entries. Their later device consumers
-        // remain guarded, including separate cold-replay partial-append work.
-        let serving = include_str!("serve.rs");
-        let group = serving.split_once("fn prefill_group(").unwrap().1.split_once("\nfn prefill_one(").unwrap().0;
-        assert!(group.find("engine.prefill_packed(").unwrap() < group.find("engine.submit(||").unwrap());
-        let single = serving.split_once("fn prefill_one(").unwrap().1.split_once("\nfn complete_prefill_chunk(").unwrap().0;
-        assert!(!single.contains("isolated_phases(&engine.profile, || engine.submit"));
-        let ordinary = single.split_once("engine.prefill_media_device(").unwrap().1;
-        assert!(ordinary.contains("engine.submit(|| consume_prefill_chunk("));
+        // remain guarded, including separate drafter context updates.
+        let adapter = include_str!("scheduler.rs");
+        let packed = adapter.split_once("fn prefill_packed(").unwrap().1
+            .split_once("\n    fn verify_device(").unwrap().0;
+        assert!(packed.find("self.engine.prefill_packed(").unwrap() < packed.find("self.engine.submit(||").unwrap());
+        let single = adapter.split_once("fn prefill_device(").unwrap().1
+            .split_once("\n    fn streamed_prefill_scoring(").unwrap().0;
+        assert!(!single.contains("self.engine.submit("));
+        assert!(single.contains("self.engine.prefill_media_device("));
+        let draft_pf = adapter.split_once("fn prefill_draft(").unwrap().1
+            .split_once("\n    fn draft(").unwrap().0;
+        assert!(draft_pf.contains("self.engine.submit(||"));
         Ok(())
     }
 
@@ -4387,8 +4392,8 @@ mod tests {
     #[test]
     fn packed_attention_rejects_a_swapped_member_start() -> anyhow::Result<()> {
         use super::*;
-        let placements = [MimoPlacement { pages: vec![8, 9], ring: 2, context: None, len: 3 },
-            MimoPlacement { pages: vec![10, 11], ring: 4, context: None, len: 70 }];
+        let placements = [MimoPlacement { pages: vec![8, 9], ring: 2, context: None, len: 3, media: None },
+            MimoPlacement { pages: vec![10, 11], ring: 4, context: None, len: 70, media: None }];
         let chunks = [(3, 7), (70, 13)];
         let layout = crate::shared::prefill_packing::plan(&chunks, &crate::shared::prefill_packing::Limits {
             rows: 64, chunk_rows: 64, max_context: 128, taps: None })?;
@@ -4609,8 +4614,8 @@ mod tests {
     fn independent_tables_preserve_different_cached_frontiers_and_private_write_pages() {
         // Both own a shared read-only prefix page but append to distinct tail
         // pages/rings at different cached positions; no packed attention rows.
-        let a = MimoPlacement { pages: vec![3, 7], ring: 2, context: None, len: PAGE_ROWS };
-        let b = MimoPlacement { pages: vec![3, 9], ring: 7, context: None, len: PAGE_ROWS + 2 };
+        let a = MimoPlacement { pages: vec![3, 7], ring: 2, context: None, len: PAGE_ROWS, media: None };
+        let b = MimoPlacement { pages: vec![3, 9], ring: 7, context: None, len: PAGE_ROWS + 2, media: None };
         let a_table = a.prefill_tables(3, 128).unwrap();
         let b_table = b.prefill_tables(1, 128).unwrap();
         assert_eq!(a_table.positions, [64, 65, 66]);
@@ -4718,7 +4723,7 @@ mod bms_route_tests {
     /// blocked the host. Hooked and forced BMS steps queue rank 1 behind rank 0's layer.
     #[test]
     fn bms_prefill_steps_queue_rank1_behind_rank0s_layer() -> anyhow::Result<()> {
-        let at = |len| MimoPlacement { pages: (0..64).collect(), ring: 1, context: None, len };
+        let at = |len| MimoPlacement { pages: (0..64).collect(), ring: 1, context: None, len, media: None };
         // 64..2816 (the hung step: seals before and after attention), 0..2752 (likewise), 0..64
         // (after only).
         for (len, rows) in [(64, 2752), (0, 2752), (0, 64)] {
@@ -4742,7 +4747,7 @@ mod bms_route_tests {
         let tag = kv.record_layout(MimoAttention::Full).program_tag();
         for width in 1..=64 {
             // A verify anchored at 64 with `width - 1` drafts (the clamp allows up to 63).
-            let placement = MimoPlacement { pages: vec![5, 9], ring: 2, context: None, len: 64 };
+            let placement = MimoPlacement { pages: vec![5, 9], ring: 2, context: None, len: 64, media: None };
             let tables = verify_tables(&[(&placement, width)], 2, 1 << 20, true).unwrap();
             assert!(tables.decode && tables.seals.is_empty(), "verify seals after the host commit, never inside");
             assert_eq!(attention_program("full", tag, &tables, "m64"), "mimo_full_attention_kv_i4m_decode_m64");
@@ -4750,7 +4755,7 @@ mod bms_route_tests {
             assert_eq!(tables.slots, (0..width as i64).map(|row| 9 * PAGE_ROWS as i64 + row).collect::<Vec<_>>());
         }
         // Other records stage nothing, on the same route.
-        let placement = MimoPlacement { pages: vec![5], ring: 2, context: None, len: 3 };
+        let placement = MimoPlacement { pages: vec![5], ring: 2, context: None, len: 3, media: None };
         let tables = verify_tables(&[(&placement, 4)], 1, 1 << 20, false).unwrap();
         assert!(tables.bms_slots.is_empty());
         assert_eq!(attention_program("full", "_kvint8", &tables, "m64"), "mimo_full_attention_kvint8_decode_m64");
