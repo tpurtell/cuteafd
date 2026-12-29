@@ -3408,6 +3408,12 @@ impl Opened {
                         )?,
                     );
                 } else if rank == 0 && swap.boundary.is_enabled() {
+                    // `verify_program_bank_with_draft_and_swap` above already verified that this
+                    // `rtx-tp1` package exists when `EXPERT_SWAP_BOUNDARY` is enabled. Preloading
+                    // MUST happen here inside `PreWeight` (before `admit_fitq2_live_memory_with_swap`)
+                    // so `inventory` measures the module bytes with zero late loads; if live VRAM
+                    // or host admission later falls back to whole-layer `Off`, `load_fitq2_hybrid`
+                    // drops these preloaded modules unused.
                     let pkg_root = cuteafd_loader_plan::plan::fitq_bank::package_root_beside(
                         &args.manifest,
                         &live_fitq2.catalog.package_name(),
@@ -3721,8 +3727,8 @@ impl Opened {
         {
             warning.emit();
         }
-        if swap.boundary.is_enabled() {
-            expert_swap_unqualified_warning(swap.boundary, active_spark_world).emit();
+        if let Some(cache) = partial_expert_cache.as_ref() {
+            expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world).emit();
         }
         if let Some(drafter) = draft_admission {
             crate::shared::draft::report::publish(admission::fitq2_drafter_report(
