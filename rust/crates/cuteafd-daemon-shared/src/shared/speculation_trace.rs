@@ -74,6 +74,8 @@ pub fn shutdown() {
 
 impl Trace {
     pub fn open() -> Result<Option<Self>> {
+        // Round and request ids in this file belong to the primary engine.
+        if super::console::is_sidecar_scope() { return Ok(None); }
         std::env::var("CUTEAFD_SPECULATION_TRACE").ok().filter(|path| !path.is_empty())
             .map(|path| Self::open_path(Path::new(&path)).with_context(|| format!("CUTEAFD_SPECULATION_TRACE {path}")))
             .transpose()

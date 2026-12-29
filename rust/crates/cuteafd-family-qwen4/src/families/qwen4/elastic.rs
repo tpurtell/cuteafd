@@ -59,7 +59,8 @@ pub struct ElasticPlaneGeometry {
 /// Calibrated SM120 RTX PRO 6000 (CUDA 13.2) extra cuBLAS/cuBLASLt module residency when
 /// `CUDA_MODULE_LOADING=EAGER` is active above the 2 MiB `LAZY` BLAS initialization budget
 /// (measured `+256,516,096 B` at `ready`; `244 MiB = 255,852,544 B`, `< 1 MiB` residual).
-pub const ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES: usize = 244 << 20;
+pub const ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES: usize =
+    cuteafd_loader_placement::placement::planner::serving::SM120_EAGER_BLAS_EXTRA_BYTES as usize;
 
 /// Extra static VRAM bytes required for cuBLAS/cuBLASLt EAGER module loading when
 /// `CUDA_MODULE_LOADING=EAGER` is active in an elastic VMM coordinator process.

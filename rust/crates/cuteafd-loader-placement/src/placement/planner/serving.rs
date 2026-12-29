@@ -184,6 +184,13 @@ pub struct BlasOwners {
     pub activation: Activation,
 }
 
+/// SM120 / CUDA 13.2 device owners, shared by primary and sidecar admission.
+pub const SM120_BLAS_HANDLE_BYTES: u64 = 64 << 20;
+pub const SM120_BLAS_INIT_BYTES: u64 = 2 << 20;
+/// Extra cuBLAS/cuBLASLt residency above LAZY initialization on RTX PRO 6000.
+/// Measured +256,516,096 B at Ready, calibrated to 244 MiB (residual < 1 MiB).
+pub const SM120_EAGER_BLAS_EXTRA_BYTES: u64 = 244 << 20;
+
 /// SM120/driver 13020: 64 MiB/cuBLAS handle, shared 2 MiB initialization;
 /// first SGEMM and representative Lt plans add zero (explicit 4 MiB scratch).
 /// SM121/driver 13020, LAZY: four warmed handles average 67,508,224 B;
@@ -198,7 +205,7 @@ pub struct BlasOwners {
 pub fn blas_components(arch: &str, owners: &[BlasOwners], maximum: u64,
     order: PhaseOrder) -> Result<Vec<Component>, Refusal> {
     let per_handle = match arch {
-        "sm_120" => 64 << 20,
+        "sm_120" => SM120_BLAS_HANDLE_BYTES,
         "sm_121" => 67_508_224,
         _ => return Err(Refusal::InvalidFact(format!("unmeasured BLAS owner architecture {arch}"))),
     };
@@ -261,7 +268,7 @@ pub fn blas_components(arch: &str, owners: &[BlasOwners], maximum: u64,
         }
     }
     let initialization = if arch == "sm_120" {
-        vec![("BLAS device initialization (cuBLAS/cuBLASLt shared)", 2 << 20, false)]
+        vec![("BLAS device initialization (cuBLAS/cuBLASLt shared)", SM120_BLAS_INIT_BYTES, false)]
     } else {
         vec![("cuBLAS first use", 158_674_944, false), ("cuBLASLt first plan", 201_461_760, true)]
     };

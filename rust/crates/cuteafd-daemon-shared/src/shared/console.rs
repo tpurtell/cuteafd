@@ -59,6 +59,14 @@ pub struct EngineTotals {
     verified: AtomicU64,
     accepted: AtomicU64,
     loop_aborts: AtomicU64,
+    draft: DraftTotals,
+}
+
+#[derive(Default)]
+pub(super) struct DraftTotals {
+    pub(super) enabled: std::sync::atomic::AtomicBool,
+    pub(super) draft_policy: std::sync::Mutex<Option<Arc<Value>>>,
+    pub(super) constrained: super::constraints::RoundStats,
 }
 
 impl EngineTotals {
@@ -153,6 +161,16 @@ pub fn scope_sidecar(totals: Arc<EngineTotals>) -> SidecarConsoleGuard {
 #[inline]
 pub fn is_sidecar_scope() -> bool {
     SIDECAR_TOTALS.with(|slot| slot.borrow().is_some())
+}
+
+/// Draft telemetry follows the worker's engine, including when a nested scope ends.
+/// The primary's HTTP stats readers run outside the worker thread.
+pub(super) fn with_draft_totals<T>(read: impl FnOnce(&DraftTotals) -> T) -> T {
+    static PRIMARY: std::sync::LazyLock<DraftTotals> = std::sync::LazyLock::new(DraftTotals::default);
+    SIDECAR_TOTALS.with(|slot| match slot.borrow().as_ref() {
+        Some(engine) => read(&engine.draft),
+        None => read(&PRIMARY),
+    })
 }
 
 fn current_sidecar_totals() -> Option<Arc<EngineTotals>> {
@@ -472,7 +490,7 @@ impl Ticket {
     pub fn new(id: u64, lane: u8, usage: Option<cuteafd_api::usage::UsageHandle>) -> Self {
         let sidecar = current_sidecar_totals();
         if let Some(usage) = &usage {
-            if sidecar.is_none() && crate::shared::draft::history::speculation_enabled() {
+            if crate::shared::draft::history::speculation_enabled() {
                 usage.enable_speculation();
             }
             if sidecar.is_none() {

@@ -1311,6 +1311,8 @@ def test_sidecar_asr_live_sampling_fails_closed_on_missing_spark_host(tmp_path: 
                 *) echo "${{2:-}}" ;;
               esac
             }}
+            lfm3_enabled=0 lfm3_pinned=0
+            lfm3_mount_args=()
             shared_sidecar_args glm5_flash {shlex.quote(deploy_json)} {shlex.quote(FAKE_GPU_UUIDS[0])} 2 9100 ""
             """,
         ],
