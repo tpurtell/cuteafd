@@ -486,17 +486,9 @@ impl<'w, 'a> BackboneBlockWave<'w, 'a> {
                 "block attention result differs"
             );
             let stream = self.attention.stream_raw();
-            let enqueued = (|| -> Result<CuteafdDeviceBuffer> {
-                unsafe { self.attention.enqueue_finish(Some(output.projected), stream)?; }
-                // Keep the existing residual/pre buffers, but copy on the same
-                // stream after attention post and before FFN pre/mixing.
-                for ((dst, src), bytes) in self.ffn.inputs().into_iter()
-                    .zip(self.attention.output_storage())
-                    .zip([rows * 40960, rows * 16]) {
-                    unsafe { self.library.copy_d2d_async(dst, src, bytes, stream)?; }
-                }
-                unsafe { self.ffn.enqueue_begin(rows, None, stream) }
-            })();
+            // SAFETY: the projection is validated above. Both owners stay
+            // borrowed through the unconditional drain below.
+            let enqueued = unsafe { self.enqueue_ffn_geometry(rows, output.projected, stream) };
             // Always drain, including partial enqueue failure: both mHC owners
             // must be safe to reset/rebind when this function returns.
             let drained = unsafe { self.library.cuda_stream_synchronize(stream) };
@@ -565,6 +557,14 @@ impl<'w, 'a> BackboneBlockWave<'w, 'a> {
         &mut self, rows: usize, projected: CuteafdDeviceBuffer,
         stream: *mut std::ffi::c_void,
     ) -> Result<CuteafdDeviceBuffer> {
+        if self.layer < 20 {
+            // SAFETY: both owners remain exclusive until this stream drains.
+            if let Some(values) = unsafe {
+                self.attention.enqueue_fused_ffn(&mut self.ffn, projected, rows, stream)?
+            } {
+                return Ok(values);
+            }
+        }
         // SAFETY: either a validated live query or a capture-only owner supplies
         // these same stable planes. Both paths record exactly these operations.
         unsafe { self.attention.enqueue_finish(Some(projected), stream)?; }
@@ -788,6 +788,92 @@ mod capture_rejection_tests {
     use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
     use super::super::v41_tensors::NativeRtxTensors;
 
+    #[test]
+    fn encoder_post_writes_only_the_selected_ffn_window() -> Result<()> {
+        for rows in [1, 16, 17, 64, 255, 256, 257] {
+            check_encoder_window(rows)?;
+        }
+        Ok(())
+    }
+
+    fn check_encoder_window(rows: usize) -> Result<()> {
+        use crate::shared::memory::{DeviceAllocation, TEST, row_window::RowWindow};
+        use super::super::v41_hc::HcStorage;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let weights = NativeRtxTensors::hc_fixture(&library)?;
+        let boundary = || HcSublayer::on_storage(&library, &weights,
+            ["projection", "scale", "base", "norm"].map(str::to_owned),
+            HcStorage::new(&library, rows + 2)?, rows);
+        let mut block = BackboneBlockWave::new(&library, 0, boundary()?, boundary()?, rows);
+        let full = block.ffn.inputs()[0];
+        let projected = DeviceAllocation::new(&library, rows * 10240, TEST)?;
+        library.copy_h2d(projected.buffer, &vec![3; rows * 10240])?;
+
+        // Reuse one owner across both encoder ends, decoder, and unwindowed
+        // graph geometry. All cases have identical row counts.
+        for (layer, slot) in [(0, Some(1)), (19, Some(2)), (20, Some(1)), (0, None)] {
+            block.reset();
+            block.layer = layer;
+            let binding = QueryBinding::new(layer)?;
+            let offset = slot.unwrap_or(0);
+            block.select_window(slot.map_or(RowWindow::NONE, |i| RowWindow::rows(i..i+rows)))?;
+            library.copy_h2d(full, &vec![0x55; full.bytes])?;
+            library.copy_h2d(block.inputs()[0], &vec![7; rows * 40960])?;
+            library.copy_h2d(block.inputs()[1], &vec![0; rows * 16])?;
+            // SAFETY: CPU fixture inputs are initialized. The owner lives
+            // until the stream is drained, including any enqueue error.
+            unsafe { block.attention.begin(rows)?; }
+            block.phase = Phase::Attention(binding, rows);
+            block.tokens = vec![9; rows];
+            let stream = block.finish_stream();
+            if layer == 0 && slot.is_some() {
+                // Force the coefficient copy to fail after a successful post.
+                // Drain before reset, then check that no alias survives retry.
+                fixture.configure_pack(&library, 98, 0)?;
+                let result = unsafe { block.enqueue_ffn(binding, rows, projected.buffer, stream) };
+                unsafe { library.cuda_stream_synchronize(stream)?; }
+                assert!(result.is_err());
+                block.reset();
+                assert!(block.attention.output().is_err());
+                assert_ne!(block.attention.output_storage()[0].ptr, block.ffn.inputs()[0].ptr);
+                fixture.configure_pack(&library, 0, 0)?;
+                // SAFETY: the same initialized operands survived the reset.
+                unsafe { block.attention.begin(rows)?; }
+                block.phase = Phase::Attention(binding, rows);
+                block.tokens = vec![9; rows];
+            }
+            let fused_calls = fixture.events()?.matches('~').count();
+            let copies = fixture.events()?.matches('C').count();
+            let queued = unsafe { block.enqueue_ffn(binding, rows, projected.buffer, stream) };
+            unsafe { library.cuda_stream_synchronize(stream)?; }
+            let values = queued?;
+            let direct = slot.is_some() && layer < 20;
+            assert_eq!(fixture.events()?.matches('C').count() - copies, if direct { 1 } else { 2 });
+            assert_eq!(fixture.events()?.matches('~').count() - fused_calls, usize::from(direct));
+            assert!(block.select_window(RowWindow::NONE).is_err());
+            let input = unsafe { block.complete_queued_ffn(values)? };
+            let residual = input.residual;
+            let incoming_pre = input.incoming_pre;
+            assert_eq!(block.attention.output()?[0].ptr == residual.ptr, direct);
+            let mut bytes = vec![0; full.bytes];
+            library.copy_d2h_quiescent(&mut bytes, full)?;
+            for (i, row) in bytes.chunks_exact(40960).enumerate() {
+                let marker = if (offset..offset + rows).contains(&i) { 10 } else { 0x55 };
+                assert!(row.iter().all(|&x| x == marker), "layer {layer}, slot {slot:?}, row {i}");
+            }
+            let mut incoming = vec![0; rows * 16];
+            library.copy_d2h_quiescent(&mut incoming, incoming_pre)?;
+            assert!(incoming.chunks_exact(4).all(|v| v == 1f32.to_ne_bytes()));
+            let mut normalized = vec![0; rows * 10240];
+            library.copy_d2h_quiescent(&mut normalized, values)?;
+            assert!(normalized.chunks_exact(2).all(|v| v == 0x0a0bu16.to_ne_bytes()));
+        }
+        Ok(())
+    }
+
     /// How a capture fails, and whether the step may then run without a graph.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Failure { Small, CacheEager, Launch, Begin, OomAtBegin, OomRecording, OomAtEnd, OomInstantiating }
@@ -903,6 +989,73 @@ mod input_storage_tests {
         v41_hc::HcStorage, v41_target_embedding::TargetEmbeddingWave,
         v41_tensors::NativeRtxTensors};
     use crate::shared::memory::{chain::StageChain, row_window::RowWindow};
+
+    /// Exercise the actual Rust FFN handoff, including the installed AOT begin
+    /// and the long-row mixes workspace. Distinct checkpoint embedding rows
+    /// stand in for projected values, just as in the native boundary probe.
+    #[test]
+    #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT and a GPU"]
+    fn windowed_mhc_ffn_matches_stock_on_checkpoint_rows() -> Result<()> {
+        // SAFETY: the library outlives all allocations, streams and weights.
+        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
+            &std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let names = |site: &str| [
+            format!("layers.0.hc_{site}_fn"), format!("layers.0.hc_{site}_scale"),
+            format!("layers.0.hc_{site}_base"), format!("layers.0.{site}_norm.weight"),
+        ];
+        let mut files = [names("attn"), names("ffn")].concat();
+        files.push("embed.weight".to_owned());
+        let weights = NativeRtxTensors::load(&library, &catalog, &files,
+            NativeRtxTensors::plan(&catalog, &files)?, 1 << 20)?;
+        let table = weights.get("embed.weight")?;
+        ensure!(table.bytes >= (256 + 6 * 4096) * 10240, "embedding table too short");
+        let boundary = |site| HcSublayer::on_storage(&library, &weights, names(site),
+            HcStorage::new(&library, 8192)?, 4096);
+        let mut block = BackboneBlockWave::new(&library, 0, boundary("attn")?, boundary("ffn")?, 4096);
+        let mut embedding = TargetEmbeddingWave::new(&library, &weights, 4096, usize::MAX)?;
+        for rows in [1usize, 16, 17, 64, 255, 256, 257, 1024, 2048, 2688, 2752, 4096] {
+            let tokens: Vec<_> = (0..rows as u32).collect();
+            let positions: Vec<_> = (0..rows as u64).collect();
+            let initial = embedding.execute(&tokens, &positions)?;
+            let plane = |offset, count| RowWindow::rows(offset..offset + count).apply(table, 10240);
+            let projected = plane(256 + 4 * 4096, rows);
+            let mut run = |window: RowWindow| -> Result<Vec<Vec<u8>>> {
+                block.reset();
+                let direct = window.is_windowed();
+                block.select_window(window)?;
+                library.copy_d2d(block.inputs()[0], plane(256, 4 * rows), rows * 40960)?;
+                library.copy_d2d(block.inputs()[1], initial.pre, rows * 16)?;
+                let binding = QueryBinding::new(0)?;
+                // SAFETY: synchronous copies initialized both inputs. Retain
+                // weights and both slot owners through even a partial enqueue.
+                unsafe { block.attention.begin(rows)?; }
+                block.tokens.clone_from(&positions);
+                block.phase = Phase::Attention(binding, rows);
+                let stream = block.finish_stream();
+                let queued = unsafe { block.enqueue_ffn(binding, rows, projected, stream) };
+                unsafe { library.cuda_stream_synchronize(stream)?; }
+                // SAFETY: the stream has drained without any reuse.
+                let input = unsafe { block.complete_queued_ffn(queued?)? };
+                let [residual, incoming, normalized] = [input.residual, input.incoming_pre, input.values];
+                assert_eq!(block.attention.output()?[0].ptr == residual.ptr, direct);
+                library.copy_d2d(block.ffn.sublayer_result(), plane(256 + 5 * 4096, rows), rows * 10240)?;
+                // SAFETY: completed checkpoint rows supply the FFN result.
+                let [post, pre] = unsafe { block.ffn.finish()? };
+                [residual, incoming, normalized, post, pre].into_iter().map(|buffer| {
+                    let mut bytes = vec![0; buffer.bytes];
+                    library.copy_d2h_quiescent(&mut bytes, buffer)?;
+                    Ok(bytes)
+                }).collect()
+            };
+            let stock = run(RowWindow::NONE)?;
+            let windowed = run(RowWindow::rows(4096..4096 + rows))?;
+            for (i, (want, got)) in stock.iter().zip(&windowed).enumerate() {
+                ensure!(want == got, "FFN handoff differs at {rows} rows, plane {i}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT and a GPU"]

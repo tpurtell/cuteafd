@@ -80,6 +80,9 @@ impl Drop for HcStorage<'_> {
 
 pub struct HcSublayer<'weights, 'library> {
     storage: std::rc::Rc<HcStorage<'library>>,
+    // For windowed encoder attention only. Retain the destination owner, never
+    // a raw view into a possibly retired slot. Graphs always use local output.
+    forwarded: Option<std::rc::Rc<HcStorage<'library>>>,
     kernel: V41Hc<'library>,
     weights: &'weights NativeRtxTensors<'library>,
     retained_weights: Vec<&'weights NativeRtxTensors<'library>>,
@@ -144,6 +147,7 @@ impl<'weights, 'library> HcSublayer<'weights, 'library> {
         }
         Ok(HcSublayer {
             storage,
+            forwarded: None,
             kernel: library.v41_hc()?,
             weights,
             retained_weights: vec![weights],
@@ -203,6 +207,39 @@ impl HcSublayer<'_, '_> {
     pub fn inputs(&self) -> [CuteafdDeviceBuffer; 2] {
         [self.window.apply(self.storage.residual.buffer, 40960), self.window.apply(self.storage.incoming_pre.buffer, 16)]
     }
+    /// # Safety
+    /// Same projection ordering and drain requirements as enqueue_finish. Keep
+    /// both owners exclusive until completion, even on partial enqueue failure.
+    pub(super) unsafe fn enqueue_fused_ffn(
+        &mut self, next: &mut Self, projected: CuteafdDeviceBuffer,
+        rows: usize, stream: *mut c_void,
+    ) -> Result<Option<CuteafdDeviceBuffer>> {
+        if !self.window.is_windowed() { return Ok(None); }
+        ensure!(self.window == next.window && self.window.admits(rows) && rows <= next.capacity
+            && self.begun == Some(rows) && next.begun.is_none() && next.pending.is_none()
+            && !std::rc::Rc::ptr_eq(&self.storage, &next.storage)
+            && self.inputs()[0].device_id == next.inputs()[0].device_id,
+            "mHC fused post requires distinct owners with matching idle destination rows");
+        self.invalidate();
+        next.invalidate();
+        self.forwarded = Some(next.storage.clone());
+        let [residual, incoming] = next.inputs();
+        let lagged = self.output_storage()[1];
+        let collapsed = next.window.apply(next.storage.collapsed.buffer, 10240);
+
+        // SAFETY: the retained FFN owner supplies distinct destinations in the
+        // same window. All dependencies are ordered on the caller's stream.
+        unsafe {
+            self.kernel.post_pre(
+                projected, self.inputs()[0], self.window.apply(self.storage.post.buffer, 16),
+                self.window.apply(self.storage.comb.buffer, 64), lagged, residual, collapsed,
+                rows, stream,
+            )?;
+            self.pending = Some(rows);
+            next.storage.residual.library.copy_d2d_async(incoming, lagged, rows * 16, stream)?;
+            Ok(Some(next.enqueue_begin_inner(rows, None, stream, true)?))
+        }
+    }
     /// Destination for the attention/FFN result; finish producer writes before finish.
     pub fn sublayer_result(&self) -> CuteafdDeviceBuffer {
         self.window.apply(self.storage.sublayer.buffer, 10240)
@@ -240,10 +277,14 @@ impl HcSublayer<'_, '_> {
             ensure!(range.end <= self.storage.rows && range.len() <= self.capacity,
                 "mHC window {range:?} outside {} rows or wider than the {}-row unit", self.storage.rows, self.capacity);
         }
+        // A forwarded view is valid only in the producer/consumer window
+        // selected at launch. Never take it into a new slot or graph record.
+        if self.forwarded.is_some() && self.window != window { self.invalidate(); }
         self.window = window;
         Ok(())
     }
     pub fn invalidate(&mut self) {
+        self.forwarded = None;
         self.begun = None;
         self.ready = None;
         self.pending = None;
@@ -256,6 +297,15 @@ impl HcSublayer<'_, '_> {
         normalized: Option<CuteafdDeviceBuffer>,
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
+        // SAFETY: the ordinary begin path computes its own collapse.
+        unsafe { self.enqueue_begin_inner(rows, normalized, stream, false) }
+    }
+    // Same contract as enqueue_begin. When precollapsed, post_pre has written
+    // the lagged BF16 collapse into this window on the same stream.
+    unsafe fn enqueue_begin_inner(
+        &mut self, rows: usize, normalized: Option<CuteafdDeviceBuffer>,
+        stream: *mut c_void, precollapsed: bool,
+    ) -> Result<CuteafdDeviceBuffer> {
         self.invalidate();
         let normalized = normalized.unwrap_or(self.window.apply(self.storage.normalized.buffer, 10240));
         ensure!(
@@ -266,6 +316,9 @@ impl HcSublayer<'_, '_> {
             rows > 0 && rows <= self.capacity && self.window.admits(rows),
             "mHC rows exceed capacity or the unit's window"
         );
+        let collapsed = self.window.apply(self.storage.collapsed.buffer, 10240);
+        // The stock AOT begin computes normalization itself. It may overwrite
+        // the redundant collapse as scratch and never consumes it afterwards.
         unsafe {
             if !self.kernel.try_begin(
                 self.window.apply(self.storage.residual.buffer, 40960),
@@ -278,12 +331,12 @@ impl HcSublayer<'_, '_> {
                 self.window.apply(self.storage.post.buffer, 16),
                 self.window.apply(self.storage.comb.buffer, 64),
                 normalized,
-                self.window.apply(self.storage.collapsed.buffer, 10240),
+                collapsed,
                 rows,
                 stream,
             )? {
-                // Mixes finish reading partials before pre writes collapsed on this
-                // same stream. Reuse its storage without adding a serving allocation.
+                // Without AOT begin, protect a live collapse by borrowing the
+                // internal normalized plane until mixes finishes on this stream.
                 self.kernel.mixes_workspace(
                     self.window.apply(self.storage.residual.buffer, 40960),
                     self.weights.get(&self.names[0])?,
@@ -292,20 +345,22 @@ impl HcSublayer<'_, '_> {
                     self.window.apply(self.storage.next_pre.buffer, 16),
                     self.window.apply(self.storage.post.buffer, 16),
                     self.window.apply(self.storage.comb.buffer, 64),
-                    self.window.apply(self.storage.collapsed.buffer, 10240),
+                    if precollapsed { normalized } else { collapsed },
                     rows,
                     stream,
                 )?;
-                // The newly generated pre belongs to the NEXT sublayer.
-                self.kernel.pre(
-                    self.window.apply(self.storage.residual.buffer, 40960),
-                    self.window.apply(self.storage.incoming_pre.buffer, 16),
-                    self.window.apply(self.storage.collapsed.buffer, 10240),
-                    rows,
-                    stream,
-                )?;
+                if !precollapsed {
+                    // The newly generated pre belongs to the NEXT sublayer.
+                    self.kernel.pre(
+                        self.window.apply(self.storage.residual.buffer, 40960),
+                        self.window.apply(self.storage.incoming_pre.buffer, 16),
+                        collapsed,
+                        rows,
+                        stream,
+                    )?;
+                }
                 self.storage.residual.library.cuda_ds4_rmsnorm_bf16_rne_async(
-                    self.window.apply(self.storage.collapsed.buffer, 10240),
+                    collapsed,
                     self.weights.get(&self.names[3])?,
                     normalized,
                     rows as i32,
@@ -413,14 +468,15 @@ impl HcSublayer<'_, '_> {
     }
     /// Raw destinations for a containing owner that serializes GPU consumers.
     pub fn output_storage(&self) -> [CuteafdDeviceBuffer; 2] {
-        [self.window.apply(self.storage.output.buffer, 40960), self.window.apply(self.storage.next_pre.buffer, 16)]
+        let residual = self.storage.output.buffer;
+        let residual = self.forwarded.as_ref().map_or(residual, |owner| owner.residual.buffer);
+        [self.window.apply(residual, 40960), self.window.apply(self.storage.next_pre.buffer, 16)]
     }
     /// BF16 residual [rows,4,5120] and FP32 next_pre [rows,4], borrowed until reuse.
     pub fn output(&self) -> Result<[CuteafdDeviceBuffer; 2]> {
         let rows = self.ready.context("mHC sublayer output is incomplete")?;
-        let mut residual = self.window.apply(self.storage.output.buffer, 40960);
+        let [mut residual, mut pre] = self.output_storage();
         residual.bytes = rows * 40960;
-        let mut pre = self.window.apply(self.storage.next_pre.buffer, 16);
         pre.bytes = rows * 16;
         Ok([residual, pre])
     }

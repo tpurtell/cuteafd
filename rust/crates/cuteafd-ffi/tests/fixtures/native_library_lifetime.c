@@ -2302,18 +2302,42 @@ int cuteafd_v41_hc_post(const uint16_t *result, const uint16_t *residual,
 }
 int cuteafd_v41_hc_pre(const uint16_t *residual, const float *pre, uint16_t *out,
     int rows, void *stream) {
-    (void)residual; (void)pre; (void)out; (void)rows; (void)stream; return 98;
+    RECORD_OR_RUN(stream);
+    for (int row = 0; row < rows; ++row)
+        for (int col = 0; col < 5120; ++col)
+            out[row * 5120 + col] = residual[row * 20480 + col] + (uint16_t)pre[row * 4];
+    return 0;
+}
+int cuteafd_v41_hc_post_pre(const uint16_t *result, const uint16_t *residual,
+    const float *post, const float *comb, const float *pre, uint16_t *out,
+    uint16_t *collapsed, int rows, void *stream) {
+    event('~');
+    int rc = cuteafd_v41_hc_post(result, residual, post, comb, out, rows, stream);
+    return rc ? rc : cuteafd_v41_hc_pre(out, pre, collapsed, rows, stream);
+}
+int cuteafd_cuda_ds4_rmsnorm_bf16_rne_async(const uint16_t *x, const uint16_t *weight,
+    uint16_t *out, int rows, int hidden, float eps, void *stream) {
+    (void)weight; (void)eps;
+    if (rows <= 256 || hidden != 5120) return 98;
+    RECORD_OR_RUN(stream);
+    memcpy(out, x, rows * hidden * sizeof(*x));
+    return 0;
 }
 int cuteafd_v41_hc_mixes(const uint16_t *residual, const float *projection,
     const float *scale, const float *base, float *pre, float *post, float *comb,
     int rows, void *stream) {
     (void)residual; (void)projection; (void)scale; (void)base; (void)pre;
-    (void)post; (void)comb; (void)rows; (void)stream; return 98;
+    (void)post; (void)comb;
+    if (rows <= 256) return 98;
+    RECORD_OR_RUN(stream);
+    for (int i = 0; i < rows * 4; ++i) pre[i] = 1;
+    return 0;
 }
 int cuteafd_v41_hc_mixes_workspace(const uint16_t *residual, const float *projection,
     const float *scale, const float *base, float *pre, float *post, float *comb,
     void *scratch, uint64_t bytes, int rows, void *stream) {
-    (void)scratch; (void)bytes;
+    // Poison any live collapse if the fused path lends it as workspace.
+    if (rows > 256) memset(scratch, 0xa5, bytes);
     return cuteafd_v41_hc_mixes(residual, projection, scale, base, pre, post, comb, rows, stream);
 }
 static int accept_fp8_linear;

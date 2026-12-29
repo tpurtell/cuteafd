@@ -51,6 +51,10 @@ type Post = unsafe extern "C" fn(
     i32,
     *mut c_void,
 ) -> i32;
+type PostPre = unsafe extern "C" fn(
+    *const u16, *const u16, *const f32, *const f32, *const f32,
+    *mut u16, *mut u16, i32, *mut c_void,
+) -> i32;
 type PreLive = unsafe extern "C" fn(*const u16, *const f32, *mut u16, i32, *const u32, *mut c_void) -> i32;
 type PostLive = unsafe extern "C" fn(*const u16, *const u16, *const f32, *const f32, *mut u16, i32,
     *const u32, *mut c_void) -> i32;
@@ -58,6 +62,7 @@ pub struct V41Hc<'a> {
     _library: &'a NativeLibrary,
     pre: Pre,
     post: Post,
+    post_pre: PostPre,
     mixes: Mixes,
     mixes_workspace: MixesWorkspace,
     begin: Option<Begin>,
@@ -74,6 +79,8 @@ impl NativeLibrary {
         crate::cuda_status_to_result("mHC AOT initialization", status)?;
         Ok(V41Hc {
             _library: self,
+            // SAFETY: cuteafd_v41_hc.h ABI. The library outlives this handle.
+            post_pre: unsafe { *self.lib.get::<PostPre>(b"cuteafd_v41_hc_post_pre")? },
             begin: unsafe {
                 self.lib
                     .get::<Begin>(b"cuteafd_v41_hc_begin")
@@ -107,6 +114,26 @@ fn buffers(rows: usize, views: &[(CuteafdDeviceBuffer, usize)]) -> Result<()> {
     Ok(())
 }
 impl V41Hc<'_> {
+    /// # Safety
+    /// All inputs are initialized on stream. The two outputs are disjoint from
+    /// each other and the inputs. All planes remain live through completion.
+    pub unsafe fn post_pre(
+        &self, sublayer: CuteafdDeviceBuffer, residual: CuteafdDeviceBuffer,
+        post: CuteafdDeviceBuffer, comb: CuteafdDeviceBuffer, pre: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer, collapsed: CuteafdDeviceBuffer,
+        rows: usize, stream: *mut c_void,
+    ) -> Result<()> {
+        buffers(rows, &[(sublayer, 10240), (residual, 40960), (post, 16), (comb, 64),
+            (pre, 16), (output, 40960), (collapsed, 10240)])?;
+        // SAFETY: caller guarantees stream ordering and independent destinations.
+        let status = unsafe {
+            (self.post_pre)(sublayer.ptr.cast(), residual.ptr.cast(), post.ptr.cast(),
+                comb.ptr.cast(), pre.ptr.cast(), output.ptr.cast(), collapsed.ptr.cast(),
+                rows as i32, stream)
+        };
+        crate::cuda_status_to_result("mHC post and lagged pre", status)
+    }
+
     /// # Safety
     /// Inputs are initialized on this device. Outputs and scratch are disjoint
     /// from every input and each other, and remain live through stream completion.
