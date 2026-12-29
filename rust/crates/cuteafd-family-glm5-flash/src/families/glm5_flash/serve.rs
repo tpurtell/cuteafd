@@ -1498,13 +1498,6 @@ struct DecodeLane {
     trace_round: u64,
 }
 
-/// The lane's commit. The target half replays the kept rows of a speculative
-/// step into the KDA state (`GlmfEngine::commit`, queued on the rank streams);
-/// the drafter half updates the drafter's context from the committed rows'
-/// taps. Publishing advances each kept sequence's committed KDA length. Both
-/// halves are ordered on the device ahead of the next step, so the commit is
-/// ready as soon as it is enqueued. A failed enqueue is fatal to the
-/// scheduler, and the engine's teardown drains every rank before release.
 /// What a verify round leaves of the requests that go on or whose turn is retained: a turn snapshot holds the KDA state
 /// and the drafter's context at the kept length, so a finished request commits its last rows to both as well.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1525,6 +1518,13 @@ impl Kept {
     }
 }
 
+/// The lane's commit. The target half replays the kept rows of a speculative
+/// step into the KDA state (`GlmfEngine::commit`, queued on the rank streams);
+/// the drafter half updates the drafter's context from the committed rows'
+/// taps. Publishing advances each kept sequence's committed KDA length. Both
+/// halves are ordered on the device ahead of the next step, so the commit is
+/// ready as soon as it is enqueued. A failed enqueue is fatal to the
+/// scheduler, and the engine's teardown drains every rank before release.
 struct Commit<'r, 'e, 'a, 'q> {
     engine: &'e GlmfEngine<'a>,
     drafter: Option<&'e super::dspark::Drafter<'a>>,
