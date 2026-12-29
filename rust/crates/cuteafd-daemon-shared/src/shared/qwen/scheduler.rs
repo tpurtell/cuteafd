@@ -1150,7 +1150,6 @@ mod readiness_tests {
         assert!(releases.iter().chain(&failed).all(|line| line.contains("|| engine.cancel(")));
         // A failed accept cancels every member's replay through the lane commit.
         assert!(round.contains("lanes::commit(&mut Accept { engine, verified, spec, page_rows: cache.pool().page_rows() }).await?;"));
-        assert!(source.contains("for verified in &self.verified { self.engine.cancel(verified.placement)?; }"));
     }
 
     #[test]
@@ -3647,8 +3646,12 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     fn ready(&mut self) -> Result<bool> { Ok(true) }
     fn publish(&mut self) -> Result<()> { Ok(()) }
     fn abort_and_drain(&mut self) -> Result<()> {
-        for verified in &self.verified { self.engine.cancel(verified.placement)?; }
-        Ok(())
+        // Each member may own pending replay. Attempt every cancellation and keep the first error.
+        let mut result = Ok(());
+        for verified in &self.verified {
+            result = result.and(self.engine.cancel(verified.placement));
+        }
+        result
     }
 }
 
@@ -4879,6 +4882,7 @@ mod probed_decode_tests {
         Shape(usize, usize, usize),
         Verify(Vec<Vec<u32>>),
         Commit(Vec<(Vec<u32>, Option<(usize, u32)>)>),
+        Cancel(i32),
     }
 
     /// Writes each step's logits (a function of the row's slot and position)
@@ -5008,6 +5012,12 @@ mod probed_decode_tests {
                 self.hint_events.borrow_mut().push(HintEvent::Commit(verified.iter()
                     .map(|v| (v.rows.to_vec(), v.kept)).collect()));
             }
+            Ok(())
+        }
+        fn cancel(&self, placement: &Placed) -> Result<()> {
+            self.hint_events.borrow_mut().push(HintEvent::Cancel(placement.slot));
+            // Negative fixture slots inject independent cancellation failures.
+            anyhow::ensure!(placement.slot >= 0, "cancel failed for slot {}", placement.slot);
             Ok(())
         }
         fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
@@ -5761,6 +5771,26 @@ mod probed_decode_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn abort_cancels_every_verified_member_in_order_and_returns_first_error() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library,
+            head: Default::default(), stream: std::ptr::null_mut(), profile: RefCell::new([0.0; 2]),
+            served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(), sealer: None,
+            rounds: RefCell::default(), poison: Cell::new(None) };
+        let slots = [-2, 1, -1, 0];
+        let mut members = slots.map(|slot| (Placed { slot, ..Default::default() }, Draft));
+        let verified = members.iter_mut().enumerate().map(|(first_row, (placement, seq))| Verified {
+            placement, seq, start: 0, history: (), rows: &[1], first_row, kept: None, finished: true, neural: true,
+        }).collect();
+        let mut accept = Accept { engine: &engine, verified, spec: true, page_rows: 64 };
+        let error = accept.abort_and_drain().unwrap_err();
+        assert_eq!(engine.hint_events.take(), slots.map(HintEvent::Cancel));
+        assert_eq!(error.to_string(), "cancel failed for slot -2");
         Ok(())
     }
 
