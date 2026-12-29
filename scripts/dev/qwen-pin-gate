@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# CPU-only, once per SparkInfer pin. Use the real checkout path so submodule
+# gitfiles and the baseline archive resolve through the mounted object store.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source_dir="$PWD/third_party/sparkinfer"
+if [[ $# != 1 || $1 != "$(git -C "$source_dir" rev-parse HEAD)" ]]; then
+    echo "usage: scripts/dev/qwen-pin-gate <checked-out SparkInfer SHA>" >&2
+    exit 2
+fi
+test_name=test_qwen_nonlive_byte_exact_and_warm_cache_determinism
+exec scripts/build/cuteafd-dev.sh cpu -- nice -n 19 python3 -c '
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+source, test = sys.argv[1:]
+with tempfile.TemporaryDirectory() as tmp:
+    report = Path(tmp) / "qwen.xml"
+    status = pytest.main([
+        "-q", "-rs", "-p", "no:cacheprovider", f"--junitxml={report}",
+        f"{source}/tests/integration/test_qwen_live_rows_aot.py::{test}",
+    ])
+    if status:
+        sys.exit(status)
+    cases = ET.parse(report).findall(".//testcase")
+    if (sorted(case.get("name") for case in cases) != [f"{test}[sm120]", f"{test}[sm121]"]
+            or any(case.find("skipped") is not None for case in cases)):
+        sys.exit("Qwen pin gate requires both SM120 and SM121 to pass, including baseline archive access")
+' "$source_dir" "$test_name"
