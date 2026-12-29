@@ -351,7 +351,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
                 layout.mark_bytes > 0,
                 has_parity,
                 true,
-                "Qwen4 KV_TIER does not support warm DFlash2 (--qwen4-moe-prefix-draft ring marks are not yet vaulted; use cold DFlash2 or SPECULATOR=off; #1521)",
+                "Qwen4 KV_TIER does not support warm DFlash2 (PREFIX_DRAFT=on ring marks are not yet vaulted; use PREFIX_DRAFT=off/auto or SPECULATOR=off; #1521)",
             );
         }
         if self.engine.elastic_vmm().is_some() {

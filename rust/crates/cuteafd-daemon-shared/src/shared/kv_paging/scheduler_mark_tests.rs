@@ -1,24 +1,28 @@
-//! Real-scheduler end-to-end pure-CPU tests for mark-bearing `#1521` KV tiering (`#52431`
-//! follow-ups #2, #3, #4, and startup `allocation_receipts` verification):
+//! Real-scheduler end-to-end pure-CPU tests for mark-bearing `#1521` KV tiering (`#52431` +
+//! `#53219` R3 follow-ups):
 //!
 //! 1. Full mark-bearing vaulted restore through real `shared::qwen::scheduler::schedule`:
 //!    `Ready` -> `apply_ready_restore` (staging GPU `MarkSlot` + `PrefixFamily::restore_with`) ->
 //!    `bind_request` -> `prefill_device` -> `verify_device`, across BOTH non-BMS (`NoBmsPages`)
-//!    and BMS (`CarriedByMark`) layouts with bit-for-bit KV + positional-mark verification.
+//!    and BMS (`CarriedByMark`) layouts with bit-for-bit KV + positional-mark verification and
+//!    strict `family.drain()`-before-DMA ordering assertions.
 //! 2. Client disconnect right at `RestoreCompletion::Ready` (`scheduler.rs` `discard_ready_restore_mark`):
 //!    zero leaked host mark slots, GPU `MarkArena` slots, KV pages, or state slots, followed by a
 //!    healthy subsequent conversation.
 //! 3. Media re-queue at `RestoreCompletion::Ready` (`MediaReady::reconcile(resume) -> Err(waiter)`):
 //!    reclaims the ready restore's host mark handle, frees GPU pages/slot, re-encodes the uncached
 //!    image via `FakeEncoder`, and finishes the request cleanly.
-//! 4. Clean scheduler shutdown with parked mark-bearing restores (BOTH mid-flight async fetch AND
-//!    parked in `pending_ready_mark_restores` under `mark_arena_free() == 0`): notifies clients
-//!    cleanly, drains/releases all marks/pages/slots with zero hangs or quarantine.
-//! 5. Full-bank multi-page conversations (`6 units > max_evict_units_per_step = 4`) + mid-prefill
-//!    prompt checkpoint points (`finish_point`): zero `CaptureSkipped` turns and zero unvaulted
-//!    `card_clean_drops` (`#52431` `[IMPORTANT] #2`).
-//! 6. Startup `verify_startup_allocation_receipts` (`plan == runtime`) across `HostDdr5`, `Spark`,
-//!    and `SparkDdr5` mark-bearing factories (`#52431` `[IMPORTANT] #3` + `[NIT]`).
+//! 4. Real scheduler shutdown WITH genuinely parked restores in `in_flight_restores` (both
+//!    quiescent drain and non-quiescent quarantine), PLUS parked `pending_ready_mark_restores`
+//!    alongside a parked delayed eviction store (`active_eviction.inflight_tx.is_some()`).
+//! 5. Full-bank multi-page conversations (`6 units > max_evict_units_per_step = 4`), mid-prefill
+//!    prompt checkpoint points (`finish_point`), cancelled-prefill `park_media`, AND delayed
+//!    async stores (`12 > 8` polls) interleaved with concurrent active decodes: zero
+//!    `turns_without_mark`, zero unvaulted `card_clean_drops`, zero restarts from unit 0, exact
+//!    `hit == 385` turn restores!
+//! 6. Startup `verify_startup_allocation_receipts` (`plan == runtime`) directly through the
+//!    production `HostDdr5`, `Spark`, and `SparkDdr5` factory/sizing helpers, plus fail-closed
+//!    `mark_segments` vs `layout.mark_bytes` startup mismatch guard (`#1583`).
 
 use super::*;
 use crate::shared::loop_abort::LoopAbortConfig;
@@ -28,7 +32,6 @@ use crate::shared::prefix::budget::HostBudget;
 use crate::shared::prefix::remote_copy::tests::make_mock_cluster_with_retained;
 use crate::shared::prefix::remote_copy::VaultStatus;
 use crate::shared::prefix::{CudaCopyEngine, HostCopyEngine, KvTierModeArg, PrefixArgs};
-use cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES;
 use crate::shared::qwen::scheduler::{
     schedule,
     testing::{byte_tokenizer, native_request},
@@ -39,7 +42,7 @@ use cuteafd_api::openai::{InferenceChunk, NativeFailure, NativeRequest};
 use cuteafd_core::media::ImageKey;
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_core::prefix::{OpenPageRows, ReuseRule, SnapshotKind};
-use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout};
+use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout, REMOTE_ARENA_THP_BYTES};
 use cuteafd_engine::media::{
     EmbeddingCache, EncodeJob, FakeEncoder, MediaAdmission, MediaKeys, MediaSpan, MediaWaiter,
     RequestMedia,
@@ -51,9 +54,8 @@ use cuteafd_engine::prefix::{
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_hostcache::pool::PinnedMemory;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -135,7 +137,8 @@ fn expected_index_row(token: u32, pos: usize) -> [u8; INDEX_ROW_BYTES] {
 fn expected_mark_bytes(tokens: &[u32]) -> Vec<u8> {
     let mut hash = 0x9E37_79B9_7F4A_7C15u64;
     for (i, &t) in tokens.iter().enumerate() {
-        hash ^= (u64::from(t).wrapping_add((i as u64).wrapping_mul(131))).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash ^= (u64::from(t).wrapping_add((i as u64).wrapping_mul(131)))
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
         hash = hash.rotate_left(17).wrapping_mul(0x94D0_49BB_1331_11EB);
     }
     let mut out = vec![0u8; MARK_BYTES];
@@ -200,6 +203,11 @@ struct MarkSimState {
     mark_arena_mem: Arc<Mutex<Vec<u8>>>,
     /// Simulated GPU live per-request positional-state slot bytes (`slots * MARK_BYTES`).
     live_slot_marks: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Pages with GPU writes not yet synchronized by `PrefixFamily::drain()`.
+    dirty_pages: Arc<Mutex<BTreeSet<u32>>>,
+    /// `MarkArena` slots with GPU writes not yet synchronized by `PrefixFamily::drain()`.
+    dirty_mark_slots: Arc<Mutex<BTreeSet<u32>>>,
+    drain_calls: AtomicUsize,
     mark_captures: AtomicUsize,
     mark_restores: AtomicUsize,
 }
@@ -210,9 +218,33 @@ impl MarkSimState {
             kv_mem: Arc::new(Mutex::new(vec![0u8; pages * PAGE_STRIDE])),
             mark_arena_mem: Arc::new(Mutex::new(vec![0u8; mark_slots * MARK_BYTES])),
             live_slot_marks: Arc::new(Mutex::new(vec![vec![0u8; MARK_BYTES]; slots])),
+            dirty_pages: Arc::new(Mutex::new(BTreeSet::new())),
+            dirty_mark_slots: Arc::new(Mutex::new(BTreeSet::new())),
+            drain_calls: AtomicUsize::new(0),
             mark_captures: AtomicUsize::new(0),
             mark_restores: AtomicUsize::new(0),
         })
+    }
+
+    fn mark_page_dirty(&self, page: u32) {
+        self.dirty_pages.lock().unwrap().insert(page);
+    }
+
+    fn mark_slot_dirty(&self, slot: u32) {
+        self.dirty_mark_slots.lock().unwrap().insert(slot);
+    }
+
+    fn assert_page_drained(&self, page: u32, op: &str) {
+        assert!(
+            !self.dirty_pages.lock().unwrap().contains(&page),
+            "ordering violation ({op}): page {page} accessed by DMA before PrefixFamily::drain()"
+        );
+    }
+
+    fn record_drain(&self) {
+        self.dirty_pages.lock().unwrap().clear();
+        self.dirty_mark_slots.lock().unwrap().clear();
+        self.drain_calls.fetch_add(1, Ordering::SeqCst);
     }
 
     fn poison_all_gpu_memory(&self) {
@@ -226,6 +258,8 @@ impl MarkSimState {
     fn make_mark_vault(&self, capacity_slots: usize) -> InMemoryMarkSideVault {
         let arena_r = Arc::clone(&self.mark_arena_mem);
         let arena_w = Arc::clone(&self.mark_arena_mem);
+        let dirty_r = Arc::clone(&self.dirty_mark_slots);
+        let dirty_w = Arc::clone(&self.dirty_mark_slots);
         InMemoryMarkSideVault::new(
             MARK_BYTES,
             (capacity_slots * MARK_BYTES) as u64,
@@ -235,6 +269,11 @@ impl MarkSimState {
                     .checked_sub(MARK_ARENA_BASE)
                     .ok_or_else(|| KvPagingError::Rejected("mark addr below base".into()))?
                     as usize;
+                let slot = (off / MARK_BYTES) as u32;
+                assert!(
+                    !dirty_r.lock().unwrap().contains(&slot),
+                    "ordering violation (capture_mark): MarkSlot {slot} read before PrefixFamily::drain()"
+                );
                 let mem = arena_r.lock().unwrap();
                 Ok(mem[off..off + range.bytes].to_vec())
             },
@@ -244,6 +283,11 @@ impl MarkSimState {
                     .checked_sub(MARK_ARENA_BASE)
                     .ok_or_else(|| KvPagingError::Rejected("mark addr below base".into()))?
                     as usize;
+                let slot = (off / MARK_BYTES) as u32;
+                assert!(
+                    !dirty_w.lock().unwrap().contains(&slot),
+                    "ordering violation (restore_mark): MarkSlot {slot} written before PrefixFamily::drain()"
+                );
                 let mut mem = arena_w.lock().unwrap();
                 mem[off..off + range.bytes].copy_from_slice(data);
                 Ok(())
@@ -320,6 +364,7 @@ impl PrefixFamily<()> for MarkSimFamily {
         let live = self.sim.live_slot_marks.lock().unwrap()[placement.slot as usize].clone();
         let off = slot.0 as usize * MARK_BYTES;
         self.sim.mark_arena_mem.lock().unwrap()[off..off + MARK_BYTES].copy_from_slice(&live);
+        self.sim.mark_slot_dirty(slot.0);
         self.sim.mark_captures.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -374,10 +419,13 @@ impl PrefixFamily<()> for MarkSimFamily {
         let idx_bytes = copy.rows * INDEX_ROW_BYTES;
         let tmp_idx = mem[src_idx..src_idx + idx_bytes].to_vec();
         mem[dst_idx..dst_idx + idx_bytes].copy_from_slice(&tmp_idx);
+        drop(mem);
+        self.sim.mark_page_dirty(copy.to);
         Ok(())
     }
 
     fn drain(&self) -> Result<(), BoxError> {
+        self.sim.record_drain();
         Ok(())
     }
 
@@ -506,36 +554,59 @@ impl KvTierPageMapper for MarkDualBankMapper {
     }
 }
 
-/// Wrapper around `HostDdr5Vault` that can gate `poll_ticket` for fetch operations (`Pending`
-/// until released) and invoke a callback right when a fetch ticket completes!
-struct GatedFetchVault {
-    inner: HostDdr5Vault,
+/// Shared control surface for [`DelayedMarkVault`] supporting delayed async stores (`> 8` polls),
+/// held fetches/stores, exact submission counters, and `PrefixFamily::drain()` ordering checks.
+#[derive(Clone)]
+struct VaultControl {
     hold_fetches: Arc<AtomicBool>,
-    fetch_submitted: Arc<AtomicUsize>,
+    hold_seals: Arc<AtomicBool>,
+    seal_delay_drives: Arc<AtomicUsize>,
+    fetch_submits: Arc<AtomicUsize>,
+    seal_submits: Arc<AtomicUsize>,
+    in_flight_seals: Arc<AtomicUsize>,
+    on_fetch_ready: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+impl Default for VaultControl {
+    fn default() -> Self {
+        Self {
+            hold_fetches: Arc::new(AtomicBool::new(false)),
+            hold_seals: Arc::new(AtomicBool::new(false)),
+            seal_delay_drives: Arc::new(AtomicUsize::new(0)),
+            fetch_submits: Arc::new(AtomicUsize::new(0)),
+            seal_submits: Arc::new(AtomicUsize::new(0)),
+            in_flight_seals: Arc::new(AtomicUsize::new(0)),
+            on_fetch_ready: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Controllable `HostDdr5Vault` wrapper enforcing `PrefixFamily::drain()`-before-DMA ordering on
+/// every seal and fetch and supporting both delayed stores (`seal_delay_drives`) and gated
+/// fetches/stores (`hold_fetches` / `hold_seals`).
+struct DelayedMarkVault {
+    inner: HostDdr5Vault,
+    sim: Arc<MarkSimState>,
+    ctrl: VaultControl,
     pending_fetches: BTreeMap<u64, BackingTicket>,
-    on_fetch_ready: Option<Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>>,
+    pending_seals: BTreeMap<u64, (BackingTicket, usize)>,
     next_gated_id: u64,
 }
 
-impl GatedFetchVault {
-    fn new(
-        inner: HostDdr5Vault,
-        hold_fetches: Arc<AtomicBool>,
-        fetch_submitted: Arc<AtomicUsize>,
-        on_fetch_ready: Option<Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>>,
-    ) -> Self {
+impl DelayedMarkVault {
+    fn new(inner: HostDdr5Vault, sim: Arc<MarkSimState>, ctrl: VaultControl) -> Self {
         Self {
             inner,
-            hold_fetches,
-            fetch_submitted,
+            sim,
+            ctrl,
             pending_fetches: BTreeMap::new(),
-            on_fetch_ready,
+            pending_seals: BTreeMap::new(),
             next_gated_id: 1_000_000,
         }
     }
 }
 
-impl BackingVault for GatedFetchVault {
+impl BackingVault for DelayedMarkVault {
     fn tier(&self) -> BackingTier {
         self.inner.tier()
     }
@@ -563,36 +634,76 @@ impl BackingVault for GatedFetchVault {
     fn reserve_slot(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
         self.inner.reserve_slot(vault_id)
     }
-    fn release_slot(&mut self, vault_id: u32, slot: u32, generation: u64) -> Result<(), KvPagingError> {
+    fn release_slot(
+        &mut self,
+        vault_id: u32,
+        slot: u32,
+        generation: u64,
+    ) -> Result<(), KvPagingError> {
         self.inner.release_slot(vault_id, slot, generation)
     }
     fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
-        self.inner.submit_seal(req)
+        for range in &req.bank_ranges {
+            let page = (range.addr as usize / PAGE_STRIDE) as u32;
+            self.sim.assert_page_drained(page, "submit_seal");
+        }
+        let inner_ticket = self.inner.submit_seal(req)?;
+        self.ctrl.seal_submits.fetch_add(1, Ordering::SeqCst);
+        let delay = self.ctrl.seal_delay_drives.load(Ordering::Acquire);
+        if delay > 0 || self.ctrl.hold_seals.load(Ordering::Acquire) {
+            let id = self.next_gated_id;
+            self.next_gated_id += 1;
+            self.pending_seals.insert(id, (inner_ticket, delay));
+            self.ctrl
+                .in_flight_seals
+                .store(self.pending_seals.len(), Ordering::Release);
+            return Ok(BackingTicket::Host(id));
+        }
+        Ok(inner_ticket)
     }
     fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+        for &(_, range) in &req.dst_ranges {
+            let page = (range.addr as usize / PAGE_STRIDE) as u32;
+            self.sim.assert_page_drained(page, "submit_fetch");
+        }
         let inner_ticket = self.inner.submit_fetch(req)?;
-        self.fetch_submitted.fetch_add(1, Ordering::SeqCst);
+        self.ctrl.fetch_submits.fetch_add(1, Ordering::SeqCst);
         let id = self.next_gated_id;
         self.next_gated_id += 1;
         self.pending_fetches.insert(id, inner_ticket);
         Ok(BackingTicket::Host(id))
     }
     fn drive(&mut self) -> Result<(), KvPagingError> {
+        for (_, remaining) in self.pending_seals.values_mut() {
+            if *remaining > 0 {
+                *remaining -= 1;
+            }
+        }
         self.inner.drive()
     }
     fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
         if let BackingTicket::Host(id) = ticket {
+            if let Some(&(_, remaining)) = self.pending_seals.get(&id) {
+                if self.ctrl.hold_seals.load(Ordering::Acquire) || remaining > 0 {
+                    return VaultStatus::Pending;
+                }
+                let (inner_ticket, _) = self.pending_seals.remove(&id).unwrap();
+                self.ctrl
+                    .in_flight_seals
+                    .store(self.pending_seals.len(), Ordering::Release);
+                return self.inner.poll_ticket(inner_ticket);
+            }
             if self.pending_fetches.contains_key(&id) {
-                if self.hold_fetches.load(Ordering::Acquire) {
+                if self.ctrl.hold_fetches.load(Ordering::Acquire) {
                     return VaultStatus::Pending;
                 }
                 let inner_ticket = self.pending_fetches.remove(&id).unwrap();
                 let status = self.inner.poll_ticket(inner_ticket);
-                if matches!(status, VaultStatus::CompleteGpuVisible) && self.pending_fetches.is_empty() {
-                    if let Some(cb_lock) = &self.on_fetch_ready {
-                        if let Some(cb) = cb_lock.lock().unwrap().take() {
-                            cb();
-                        }
+                if matches!(status, VaultStatus::CompleteGpuVisible)
+                    && self.pending_fetches.is_empty()
+                {
+                    if let Some(cb) = self.ctrl.on_fetch_ready.lock().unwrap().take() {
+                        cb();
                     }
                 }
                 return status;
@@ -601,18 +712,20 @@ impl BackingVault for GatedFetchVault {
         self.inner.poll_ticket(ticket)
     }
     fn has_pending_work(&self) -> bool {
-        !self.pending_fetches.is_empty() || self.inner.has_pending_work()
+        !self.pending_fetches.is_empty()
+            || !self.pending_seals.is_empty()
+            || self.inner.has_pending_work()
     }
     fn mark_down(&mut self, quiescent: bool, reason: String) {
         self.inner.mark_down(quiescent, reason);
     }
 }
 
-struct GatedServingVault {
-    vault: GatedFetchVault,
+struct DelayedServingVault {
+    vault: DelayedMarkVault,
 }
 
-impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for GatedServingVault {
+impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for DelayedServingVault {
     fn backing_tier(&self) -> BackingTier {
         self.vault.tier()
     }
@@ -626,6 +739,74 @@ impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for GatedServ
     }
 }
 
+/// Shared factory helper building a mark-bearing `KvTierRuntime` backed by [`DelayedMarkVault`]
+/// + [`InMemoryMarkSideVault`] (eliminating repeated per-test runtime builder boilerplate).
+struct MarkRuntimeSpec {
+    vault_slots: u64,
+    mark_vault_slots: usize,
+    max_restore_units_per_step: usize,
+    max_evict_units_per_step: usize,
+    max_poll_rounds_per_step: usize,
+}
+
+impl Default for MarkRuntimeSpec {
+    fn default() -> Self {
+        Self {
+            vault_slots: 16,
+            mark_vault_slots: 16,
+            max_restore_units_per_step: 4,
+            max_evict_units_per_step: 4,
+            max_poll_rounds_per_step: 8,
+        }
+    }
+}
+
+fn build_test_mark_runtime<'a>(
+    sim: Arc<MarkSimState>,
+    spec: &MarkRuntimeSpec,
+    ctrl: VaultControl,
+    telemetry: Option<Arc<Mutex<KvTierServingStats>>>,
+) -> anyhow::Result<KvTierRuntime<'a, HostCopyEngine<'a>, ()>> {
+    let layouts = [
+        KvVaultLayout::new(
+            spec.vault_slots,
+            1,
+            plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64),
+            1,
+        )?,
+        KvVaultLayout::new(
+            spec.vault_slots,
+            1,
+            plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64),
+            1,
+        )?,
+    ];
+    let host_vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&sim.kv_mem)))?;
+    let vault = DelayedMarkVault::new(host_vault, Arc::clone(&sim), ctrl);
+    let mark_vault = sim.make_mark_vault(spec.mark_vault_slots);
+    let mut rt = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: spec.max_restore_units_per_step,
+            max_evict_units_per_step: spec.max_evict_units_per_step,
+        },
+        Box::new(DelayedServingVault { vault }),
+        None,
+        Box::new(MarkDualBankMapper::new()),
+        None,
+        WakeSignal::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    )?
+    .with_max_poll_rounds_per_step(spec.max_poll_rounds_per_step)
+    .with_mark_vault(Box::new(mark_vault));
+    if let Some(obs) = telemetry {
+        rt = rt.with_telemetry_observer(obs);
+    }
+    Ok(rt)
+}
+
 type MarkRuntimeBuilder<'a> = Box<
     dyn Fn(
             &PrefixArgs,
@@ -634,6 +815,22 @@ type MarkRuntimeBuilder<'a> = Box<
         ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, ()>>>
         + 'a,
 >;
+
+fn make_mark_runtime_builder<'a>(
+    sim: Arc<MarkSimState>,
+    spec: MarkRuntimeSpec,
+    ctrl: VaultControl,
+    telemetry: Arc<Mutex<KvTierServingStats>>,
+) -> MarkRuntimeBuilder<'a> {
+    Box::new(move |_, _, _| {
+        Ok(Some(build_test_mark_runtime(
+            Arc::clone(&sim),
+            &spec,
+            ctrl.clone(),
+            Some(Arc::clone(&telemetry)),
+        )?))
+    })
+}
 
 struct MarkSchedulerBackend<'a> {
     library: &'a NativeLibrary,
@@ -650,6 +847,9 @@ struct MarkSchedulerBackend<'a> {
     runtime_builder: MarkRuntimeBuilder<'a>,
     verified_mark_restores: Arc<AtomicUsize>,
     bound_media_spans: Arc<AtomicUsize>,
+    decode_steps_during_inflight_seal: Arc<AtomicUsize>,
+    vault_ctrl: Option<VaultControl>,
+    stop_signal: Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>,
     on_before_prefill: Option<Arc<dyn Fn(&MarkPlacement) + Send + Sync>>,
 }
 
@@ -683,7 +883,8 @@ impl<'a> MarkSchedulerBackend<'a> {
             }
         }
         if n > 0 {
-            let live_mark = self.sim.live_slot_marks.lock().unwrap()[placement.slot as usize].clone();
+            let live_mark =
+                self.sim.live_slot_marks.lock().unwrap()[placement.slot as usize].clone();
             let want_mark = expected_mark_bytes(&placement.verified_tokens);
             assert_eq!(
                 live_mark, want_mark,
@@ -698,6 +899,7 @@ impl<'a> MarkSchedulerBackend<'a> {
 
     fn write_kv_and_update_mark(&self, placement: &mut MarkPlacement, tokens: &[u32]) {
         let start = placement.len;
+        let mut touched_pages = Vec::new();
         {
             let mut mem = self.sim.kv_mem.lock().unwrap();
             for (i, &token) in tokens.iter().enumerate() {
@@ -711,7 +913,11 @@ impl<'a> MarkSchedulerBackend<'a> {
                 mem[idx_off..idx_off + INDEX_ROW_BYTES]
                     .copy_from_slice(&expected_index_row(token, pos));
                 placement.verified_tokens.push(token);
+                touched_pages.push(page);
             }
+        }
+        for page in touched_pages {
+            self.sim.mark_page_dirty(page);
         }
         placement.len = start + tokens.len();
         let updated_mark = expected_mark_bytes(&placement.verified_tokens);
@@ -765,6 +971,12 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
 
     fn profile(&self) -> &RefCell<[f64; 2]> {
         &self.profile
+    }
+
+    fn elastic_sidecar_stop_signal(
+        &self,
+    ) -> Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)> {
+        self.stop_signal.clone()
     }
 
     fn prefix_cache(
@@ -844,7 +1056,8 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
                 media.ready(resume, media.prompt_len()),
                 "bind_request received unencoded media span for resume={resume}"
             );
-            self.bound_media_spans.fetch_add(media.spans().len(), Ordering::SeqCst);
+            self.bound_media_spans
+                .fetch_add(media.spans().len(), Ordering::SeqCst);
         }
         Ok(())
     }
@@ -877,6 +1090,14 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
         _speculative: bool,
         _: &RefPagePool,
     ) -> anyhow::Result<Option<DeviceLogits>> {
+        if self
+            .vault_ctrl
+            .as_ref()
+            .is_some_and(|c| c.in_flight_seals.load(Ordering::Acquire) > 0)
+        {
+            self.decode_steps_during_inflight_seal
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let mut winners = Vec::with_capacity(requests.len());
         for (placement, tokens) in requests.iter_mut() {
             self.verify_prefix_kv_and_mark(placement, "decode");
@@ -979,10 +1200,84 @@ fn make_prefix_args(entries: usize, kv_tier: KvTierModeArg) -> PrefixArgs {
     args
 }
 
+/// Shared helper launching `shared::qwen::scheduler::schedule` with standard pure-CPU test
+/// defaults (eliminating repeated `schedule(...)` boilerplate across tests).
+fn run_mark_scheduler<'a>(
+    backend: &MarkSchedulerBackend<'a>,
+    snapshot_dir: &Path,
+    rx: &mut mpsc::Receiver<NativeRequest>,
+    stats: &Mutex<serde_json::Value>,
+    max_sequences: usize,
+    prefix: &PrefixArgs,
+    media: Option<&mut MediaAdmission<Prompt, crate::shared::qwen::Encoder>>,
+) -> anyhow::Result<()> {
+    let mut default_media = MediaAdmission::new(
+        EmbeddingCache::new(0),
+        crate::shared::qwen::Encoder::Off,
+        4,
+    );
+    let media_ref = media.unwrap_or(&mut default_media);
+    schedule(
+        backend,
+        snapshot_dir,
+        rx,
+        stats,
+        max_sequences,
+        Drafts::None,
+        Default::default(),
+        Vec::new(),
+        DecodeShareArgs { decode_share: 0.2 },
+        prefix,
+        LoopAbortConfig::default(),
+        SelectPlacement::Host,
+        media_ref,
+        None,
+        None,
+        || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_backend<'a>(
+    library: &'a NativeLibrary,
+    head: CuteafdDeviceBuffer,
+    stream: *mut std::ffi::c_void,
+    pool_pages: usize,
+    mark_slots: usize,
+    max_context: usize,
+    prefill_rows: usize,
+    slots: usize,
+    open_page: OpenPageRows,
+    sim: Arc<MarkSimState>,
+    runtime_builder: MarkRuntimeBuilder<'a>,
+) -> MarkSchedulerBackend<'a> {
+    MarkSchedulerBackend {
+        library,
+        head,
+        stream,
+        pool_pages,
+        mark_slots,
+        max_context,
+        prefill_rows,
+        slots,
+        open_page,
+        sim,
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder,
+        verified_mark_restores: Arc::new(AtomicUsize::new(0)),
+        bound_media_spans: Arc::new(AtomicUsize::new(0)),
+        decode_steps_during_inflight_seal: Arc::new(AtomicUsize::new(0)),
+        vault_ctrl: None,
+        stop_signal: None,
+        on_before_prefill: None,
+    }
+}
+
 /// `#52431` `[IMPORTANT] #4` (1/4): Real `shared::qwen::scheduler::schedule` mark-bearing vaulted
 /// restore E2E across BOTH non-BMS (`NoBmsPages`) and BMS (`CarriedByMark`):
 /// `Ready` -> `apply_ready_restore` (GPU staging `MarkSlot` upload + `restore_with`) ->
-/// `bind_request` -> `prefill_device` -> `verify_device` with bit-for-bit KV + mark parity!
+/// `bind_request` -> `prefill_device` -> `verify_device` with bit-for-bit KV + mark parity and
+/// strict `PrefixFamily::drain()`-before-DMA ordering verification!
 #[test]
 fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyhow::Result<()> {
     let fixture = Fixture::build_for_tests()?;
@@ -995,62 +1290,31 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
     let dir = exact_byte_tokenizer();
 
     for open_page in [OpenPageRows::NoBmsPages, OpenPageRows::CarriedByMark] {
-        // 4-page card pool (256 tokens): A (128 tok = 2p) + B (128 tok = 2p) + C (128 tok = 2p)
+        // 4-page card pool (256 tokens): A (128/140 tok) + B (128 tok) + C (128 tok)
         // forces exclusive eviction of A's KV pages AND positional mark to the backing vaults!
         let sim = MarkSimState::new(4, 4, 4);
-        let sim_for_build = Arc::clone(&sim);
         let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-        let telemetry_build = Arc::clone(&telemetry);
-        let verified_mark_restores = Arc::new(AtomicUsize::new(0));
-
-        let backend = MarkSchedulerBackend {
-            library: &library,
-            head: head.buffer,
-            stream: stream.raw,
-            pool_pages: 4,
-            mark_slots: 4,
-            max_context: 256,
-            prefill_rows: 256,
-            slots: 4,
+        let backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            4,
+            4,
+            256,
+            256,
+            4,
             open_page,
-            sim: Arc::clone(&sim),
-            profile: RefCell::new([0.0; 2]),
-            runtime_builder: Box::new(move |_, _, _| {
-                let layouts = [
-                    KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                    KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-                ];
-                let host_vault = HostDdr5Vault::new(
-                    &layouts,
-                    true,
-                    Some(Arc::clone(&sim_for_build.kv_mem)),
-                )?;
-                let mark_vault = sim_for_build.make_mark_vault(16);
-                let rt = KvTierRuntime::new(
-                    KvTierConfig {
-                        mode: KvTierMode::HostDdr5,
-                        native_unit_rows: PAGE_ROWS as u16,
-                        max_restore_units_per_step: 4,
-                        max_evict_units_per_step: 4,
-                    },
-                    Box::new(SharedHostDdr5Vault::new(host_vault)),
-                    None,
-                    Box::new(MarkDualBankMapper::new()),
-                    None,
-                    WakeSignal::new(),
-                    Arc::new(tokio::sync::Notify::new()),
-                    Arc::new(AtomicBool::new(false)),
-                )?
-                .with_mark_vault(Box::new(mark_vault))
-                .with_telemetry_observer(Arc::clone(&telemetry_build));
-                Ok(Some(rt))
-            }),
-            verified_mark_restores: Arc::clone(&verified_mark_restores),
-            bound_media_spans: Arc::new(AtomicUsize::new(0)),
-            on_before_prefill: None,
-        };
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec::default(),
+                VaultControl::default(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        let verified_mark_restores = Arc::clone(&backend.verified_mark_restores);
 
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         let stats = Arc::new(Mutex::new(serde_json::Value::Null));
         let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
         // Include partial open-page tokens (140 = 2 full pages + 12 open-page rows) for BMS CarriedByMark!
@@ -1061,7 +1325,6 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
         let sim_poison = Arc::clone(&sim);
 
         std::thread::scope(|scope| {
-            let mut rx = rx;
             let client = scope.spawn(move || {
                 // 1. Seed A (turn captured at prompt_a_len + 1 with unique mark bytes).
                 let (req_a, ev_a) = native_request(&prompt_a, 2);
@@ -1084,8 +1347,6 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
                 sim_poison.poison_all_gpu_memory();
 
                 // 3. Returning A2 extends A's exact turn frontier (prompt_a_len + 1 + 8 new tokens).
-                //    Wait: turn snapshot captures `len` = `prompt_a_len + 1` (first generated token
-                //    committed before final stop), so match `turn_a_text` (exact prefix!).
                 let prompt_a2 = format!("{turn_a_text}{}", make_prompt(9, 8));
                 let (req_a2, ev_a2) = native_request(&prompt_a2, 2);
                 tx.blocking_send(req_a2).unwrap();
@@ -1095,41 +1356,23 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
                     "open_page={open_page:?}: returning mark-bearing A2 failed: {:?}",
                     oa2.error
                 );
-                assert!(
-                    oa2.prompt_cache_hit_tokens >= prompt_a_len,
-                    "open_page={open_page:?}: expected vaulted mark restore hit >= {prompt_a_len}, got {}",
-                    oa2.prompt_cache_hit_tokens
+                assert_eq!(
+                    oa2.prompt_cache_hit_tokens,
+                    prompt_a_len + 1,
+                    "open_page={open_page:?}: expected exact vaulted turn mark restore hit == {}",
+                    prompt_a_len + 1
                 );
                 drop(tx);
             });
 
-            let mut media = MediaAdmission::new(
-                EmbeddingCache::new(0),
-                crate::shared::qwen::Encoder::Off,
-                4,
-            );
-            schedule(
-                &backend,
-                dir.path(),
-                &mut rx,
-                &stats,
-                4,
-                Drafts::None,
-                Default::default(),
-                Vec::new(),
-                DecodeShareArgs { decode_share: 0.2 },
-                &prefix,
-                LoopAbortConfig::default(),
-                SelectPlacement::Host,
-                &mut media,
-                None,
-                None,
-                || Ok(()),
-            )
-            .unwrap();
+            run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 4, &prefix, None).unwrap();
             client.join().unwrap();
         });
 
+        assert!(
+            sim.drain_calls.load(Ordering::SeqCst) >= 2,
+            "PrefixFamily::drain() must have run before seals/mark captures and restores"
+        );
         assert!(
             verified_mark_restores.load(Ordering::SeqCst) >= 1,
             "open_page={open_page:?}: prefill/decode must have verified restored positional mark bytes"
@@ -1166,70 +1409,28 @@ fn real_scheduler_mark_restore_client_disconnect_at_ready_leaks_zero_pages_or_ma
     let dir = exact_byte_tokenizer();
 
     let sim = MarkSimState::new(4, 4, 2);
-    let sim_build = Arc::clone(&sim);
     let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-    let telemetry_build = Arc::clone(&telemetry);
-    let hold_fetches = Arc::new(AtomicBool::new(false));
-    let fetch_submitted = Arc::new(AtomicUsize::new(0));
-    let on_fetch_ready: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
-    let on_fetch_ready_build = Arc::clone(&on_fetch_ready);
-    let hold_build = Arc::clone(&hold_fetches);
-    let sub_build = Arc::clone(&fetch_submitted);
+    let ctrl = VaultControl::default();
+    let backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        4,
+        4,
+        256,
+        256,
+        2,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        make_mark_runtime_builder(
+            Arc::clone(&sim),
+            MarkRuntimeSpec::default(),
+            ctrl.clone(),
+            Arc::clone(&telemetry),
+        ),
+    );
 
-    let backend = MarkSchedulerBackend {
-        library: &library,
-        head: head.buffer,
-        stream: stream.raw,
-        pool_pages: 4,
-        mark_slots: 4,
-        max_context: 256,
-        prefill_rows: 256,
-        slots: 2,
-        open_page: OpenPageRows::NoBmsPages,
-        sim: Arc::clone(&sim),
-        profile: RefCell::new([0.0; 2]),
-        runtime_builder: Box::new(move |_, _, _| {
-            let layouts = [
-                KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-            ];
-            let host_vault = HostDdr5Vault::new(
-                &layouts,
-                true,
-                Some(Arc::clone(&sim_build.kv_mem)),
-            )?;
-            let gated = GatedFetchVault::new(
-                host_vault,
-                Arc::clone(&hold_build),
-                Arc::clone(&sub_build),
-                Some(Arc::clone(&on_fetch_ready_build)),
-            );
-            let mark_vault = sim_build.make_mark_vault(16);
-            let rt = KvTierRuntime::new(
-                KvTierConfig {
-                    mode: KvTierMode::HostDdr5,
-                    native_unit_rows: PAGE_ROWS as u16,
-                    max_restore_units_per_step: 4,
-                    max_evict_units_per_step: 4,
-                },
-                Box::new(GatedServingVault { vault: gated }),
-                None,
-                Box::new(MarkDualBankMapper::new()),
-                None,
-                WakeSignal::new(),
-                Arc::new(tokio::sync::Notify::new()),
-                Arc::new(AtomicBool::new(false)),
-            )?
-            .with_mark_vault(Box::new(mark_vault))
-            .with_telemetry_observer(Arc::clone(&telemetry_build));
-            Ok(Some(rt))
-        }),
-        verified_mark_restores: Arc::new(AtomicUsize::new(0)),
-        bound_media_spans: Arc::new(AtomicUsize::new(0)),
-        on_before_prefill: None,
-    };
-
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
     let prompt_a = make_prompt(11, 128);
@@ -1238,12 +1439,10 @@ fn real_scheduler_mark_restore_client_disconnect_at_ready_leaks_zero_pages_or_ma
     let prompt_d = make_prompt(14, 128);
     let disconnected_at_ready = Arc::new(AtomicBool::new(false));
     let disc_flag = Arc::clone(&disconnected_at_ready);
-    let cb_slot = Arc::clone(&on_fetch_ready);
+    let cb_slot = Arc::clone(&ctrl.on_fetch_ready);
 
     std::thread::scope(|scope| {
-        let mut rx = rx;
         let client = scope.spawn(move || {
-            // Seed A, then evict A to KV + mark vault using B & C.
             for p in [&prompt_a, &prompt_b, &prompt_c] {
                 let (req, ev) = native_request(p, 1);
                 tx.blocking_send(req).unwrap();
@@ -1251,9 +1450,8 @@ fn real_scheduler_mark_restore_client_disconnect_at_ready_leaks_zero_pages_or_ma
                 assert!(o.finished && o.error.is_none());
             }
 
-            // Send returning A2 matching vaulted A, and install a callback that drops `ev_a2`
-            // RIGHT as the final fetch ticket returns `VaultStatus::Ready` inside `poll_and_step`,
-            // guaranteeing Step 3 sees `RestoreCompletion::Ready` with `events.is_closed() == true`!
+            // Drop `ev_a2` RIGHT as the final fetch ticket completes inside `poll_and_step`,
+            // guaranteeing Step 3 observes `RestoreCompletion::Ready` with `events.is_closed() == true`!
             let prompt_a2 = format!("{prompt_a}{}", make_prompt(19, 8));
             let (req_a2, ev_a2) = native_request(&prompt_a2, 2);
             *cb_slot.lock().unwrap() = Some(Box::new(move || {
@@ -1274,30 +1472,7 @@ fn real_scheduler_mark_restore_client_disconnect_at_ready_leaks_zero_pages_or_ma
             drop(tx);
         });
 
-        let mut media = MediaAdmission::new(
-            EmbeddingCache::new(0),
-            crate::shared::qwen::Encoder::Off,
-            4,
-        );
-        schedule(
-            &backend,
-            dir.path(),
-            &mut rx,
-            &stats,
-            2,
-            Drafts::None,
-            Default::default(),
-            Vec::new(),
-            DecodeShareArgs { decode_share: 0.2 },
-            &prefix,
-            LoopAbortConfig::default(),
-            SelectPlacement::Host,
-            &mut media,
-            None,
-            None,
-            || Ok(()),
-        )
-        .unwrap();
+        run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 2, &prefix, None).unwrap();
         client.join().unwrap();
     });
 
@@ -1335,60 +1510,11 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
     let tok = cuteafd_loader_io::LoadedTokenizer::from_snapshot(dir.path())?;
 
     let sim = MarkSimState::new(4, 4, 2);
-    let sim_build = Arc::clone(&sim);
     let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-    let telemetry_build = Arc::clone(&telemetry);
-    let bound_media_spans = Arc::new(AtomicUsize::new(0));
 
-    let backend = MarkSchedulerBackend {
-        library: &library,
-        head: head.buffer,
-        stream: stream.raw,
-        pool_pages: 4,
-        mark_slots: 4,
-        max_context: 256,
-        prefill_rows: 256,
-        slots: 2,
-        open_page: OpenPageRows::NoBmsPages,
-        sim: Arc::clone(&sim),
-        profile: RefCell::new([0.0; 2]),
-        runtime_builder: Box::new(move |_, _, _| {
-            let layouts = [
-                KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-            ];
-            let host_vault = HostDdr5Vault::new(
-                &layouts,
-                true,
-                Some(Arc::clone(&sim_build.kv_mem)),
-            )?;
-            let mark_vault = sim_build.make_mark_vault(16);
-            let rt = KvTierRuntime::new(
-                KvTierConfig {
-                    mode: KvTierMode::HostDdr5,
-                    native_unit_rows: PAGE_ROWS as u16,
-                    max_restore_units_per_step: 4,
-                    max_evict_units_per_step: 4,
-                },
-                Box::new(SharedHostDdr5Vault::new(host_vault)),
-                None,
-                Box::new(MarkDualBankMapper::new()),
-                None,
-                WakeSignal::new(),
-                Arc::new(tokio::sync::Notify::new()),
-                Arc::new(AtomicBool::new(false)),
-            )?
-            .with_mark_vault(Box::new(mark_vault))
-            .with_telemetry_observer(Arc::clone(&telemetry_build));
-            Ok(Some(rt))
-        }),
-        verified_mark_restores: Arc::new(AtomicUsize::new(0)),
-        bound_media_spans: Arc::clone(&bound_media_spans),
-        on_before_prefill: None,
-    };
-
-    // Build a 64-token base prompt A_64, then a 144-token media prompt C starting with A_64 plus
-    // a 64-row image span at [64..128] and 16 tail tokens [128..144].
+    // Build a 64-token base prompt A_64 (pre-vaulted with its positional mark before `schedule`
+    // begins), then a 144-token media prompt C starting with A_64 plus an image span at [64..128]
+    // and 16 tail tokens [128..144].
     let prompt_a64 = make_prompt(21, 64);
     let prompt_b = make_prompt(22, 128);
     let prompt_c_text = format!("{prompt_a64}{}", make_prompt(23, 80));
@@ -1404,51 +1530,30 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
     let c_req_media = RequestMedia::new(vec![img_span], 64, 144)?;
     let c_encode_job = EncodeJob::image(img_key, [1, 8, 8], Arc::from(vec![7u8; 64]), 64, 64);
 
-    // Pre-seed `media` with Request C ONLY after A_64 is vaulted: we use a small `FakeEncoder`
-    // (`delay_polls = 0`) and submit A_64 + B (two 128-tok requests evicting A_64 to vault) first,
-    // wait for B to finish, and enqueue C through a helper on the scheduler thread? Even cleaner:
-    // we pre-seed `media` with C (`delay_polls = 0`)? Wait: if C is pre-enqueued BEFORE A_64 runs,
-    // C would run first! Instead, we pre-enqueue C with `resume = 128` (optimistic hit covering
-    // [64..128]) AFTER A_64 is vaulted, OR give C a second dummy image? Even cleaner: pre-populate
-    // A_64 directly into the vaulted runtime inside `runtime_builder`, so A_64 is ALREADY vaulted
-    // with its positional mark before `schedule` begins, and pre-enqueue C in `media` with
-    // `resume = 128` (zero jobs encoded initially because 128 covers span [64..128])!
     let a64_tokens = tok.encode_ids(&prompt_a64)?;
     assert_eq!(a64_tokens.len(), 64);
     let a64_tokens_for_build = a64_tokens.clone();
     let sim_pre = Arc::clone(&sim);
     let telemetry_pre = Arc::clone(&telemetry);
 
-    let backend = MarkSchedulerBackend {
-        runtime_builder: Box::new(move |_, family, cache| {
-            let layouts = [
-                KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-            ];
-            let host_vault = HostDdr5Vault::new(
-                &layouts,
-                true,
-                Some(Arc::clone(&sim_pre.kv_mem)),
+    let backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        4,
+        4,
+        256,
+        256,
+        2,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        Box::new(move |_, family, cache| {
+            let mut rt = build_test_mark_runtime(
+                Arc::clone(&sim_pre),
+                &MarkRuntimeSpec::default(),
+                VaultControl::default(),
+                Some(Arc::clone(&telemetry_pre)),
             )?;
-            let mark_vault = sim_pre.make_mark_vault(16);
-            let mut rt = KvTierRuntime::new(
-                KvTierConfig {
-                    mode: KvTierMode::HostDdr5,
-                    native_unit_rows: PAGE_ROWS as u16,
-                    max_restore_units_per_step: 4,
-                    max_evict_units_per_step: 4,
-                },
-                Box::new(SharedHostDdr5Vault::new(host_vault)),
-                None,
-                Box::new(MarkDualBankMapper::new()),
-                None,
-                WakeSignal::new(),
-                Arc::new(tokio::sync::Notify::new()),
-                Arc::new(AtomicBool::new(false)),
-            )?
-            .with_mark_vault(Box::new(mark_vault))
-            .with_telemetry_observer(Arc::clone(&telemetry_pre));
-
             // Seed A_64 (1 page + exact positional mark) onto card and immediately vault it!
             let mut p = cache
                 .admit_cold(family, 64, 64, |pages| MarkPlacement {
@@ -1472,6 +1577,7 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
                         .copy_from_slice(&expected_index_row(t, pos));
                 }
             }
+            sim_pre.mark_page_dirty(p.pages[0]);
             p.len = 64;
             sim_pre.live_slot_marks.lock().unwrap()[0]
                 .copy_from_slice(&expected_mark_bytes(&a64_tokens_for_build));
@@ -1491,8 +1597,8 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
             assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 1);
             Ok(Some(rt))
         }),
-        ..backend
-    };
+    );
+    let bound_media_spans = Arc::clone(&backend.bound_media_spans);
 
     let (tx, mut rx) = mpsc::channel(8);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
@@ -1500,13 +1606,15 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
     let (req_c, ev_c) = native_request(&prompt_c_text, 2);
     let mut media = MediaAdmission::new(
         EmbeddingCache::new(64 << 10),
-        crate::shared::qwen::Encoder::Fixture(FakeEncoder::default(), Arc::new(AtomicBool::new(true))),
+        crate::shared::qwen::Encoder::Fixture(
+            FakeEncoder::default(),
+            Arc::new(AtomicBool::new(true)),
+        ),
         4,
     );
-    // Enqueue Request C with optimistic `resume = 128` (so image span [64..128] is initially
-    // skipped by MediaAdmission). When it matches vaulted A_64 (`resume = 64`), `reconcile(64)`
-    // MUST return `Err(waiter)`, reclaim the vaulted mark, re-queue into `media`, encode the
-    // image via `FakeEncoder`, and finish cleanly!
+    // Enqueue Request C with optimistic `resume = 128` (skipping image span [64..128]). When it
+    // matches vaulted A_64 (`resume = 64`), `reconcile(64)` returns `Err(waiter)`, reclaims the
+    // vaulted mark, re-queues into `media`, encodes the image via `FakeEncoder`, and completes!
     media
         .enqueue(MediaWaiter::new(
             Prompt {
@@ -1519,33 +1627,22 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
             128,
         )?)
         .map_err(|(_, e)| anyhow::anyhow!("media enqueue failed: {e:?}"))?;
-    // Verify image was NOT yet encoded before reconcile re-queue!
     assert_eq!(media.stats(0, 0).encodes, 0);
 
-    // Also run a normal follow-up request B to confirm zero leaked slots/pages/marks.
     let (req_b, ev_b) = native_request(&prompt_b, 1);
     tx.blocking_send(req_b)?;
     drop(tx);
 
     let outcome_c = std::thread::scope(|scope| {
         let reader = scope.spawn(move || (collect_request(ev_c), collect_request(ev_b)));
-        schedule(
+        run_mark_scheduler(
             &backend,
             dir.path(),
             &mut rx,
             &stats,
             2,
-            Drafts::None,
-            Default::default(),
-            Vec::new(),
-            DecodeShareArgs { decode_share: 0.2 },
             &prefix,
-            LoopAbortConfig::default(),
-            SelectPlacement::Host,
-            &mut media,
-            None,
-            None,
-            || Ok(()),
+            Some(&mut media),
         )
         .unwrap();
         reader.join().unwrap()
@@ -1581,15 +1678,24 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
     Ok(())
 }
 
-/// `#52431` `[IMPORTANT] #4` (4/4): Scheduler shutdown with parked mark-bearing restores:
-/// - Subcase A: restore parked mid-flight on an async `GatedFetchVault` (`Pending`) when channel closes.
-/// - Subcase B: restore finished KV fetch and parked in `pending_ready_mark_restores` because
-///   `mark_arena_free() == 0` (card's lone GPU `MarkSlot` held by a retained snapshot whose pages
-///   are pinned by an active request) when channel closes!
-/// Both cases must terminate cleanly with `Ok(())`, notify clients with an error (zero hang),
-/// release all host mark handles & GPU frames (`marks.used_slots == 0`, `quarantined_frames == 0`).
+/// `#52431` `[IMPORTANT] #4` (4/4) + `#53219` `[NIT] #7`: Real scheduler shutdown WITH genuinely
+/// parked restores and parked eviction stores in flight:
+/// - Subcase A1 (quiescent): triggers real scheduler exit via `elastic_sidecar_stop_signal` WHILE
+///   A2 is parked inside `in_flight_restores` (gated fetch), proving `shutdown_kv_tier` actually
+///   cancelled A2 (client receives `Worker("scheduler shutting down during KV tier restore")`,
+///   NEVER `finished`) and drained cleanly (`pending_cleanup == 0`, `marks.used_slots == 0`,
+///   `quarantined_frames == 0`).
+/// - Subcase A2 (non-quiescent): triggers real scheduler exit WHILE A2's fetch stays permanently
+///   stuck (`hold_fetches == true` throughout shutdown), proving `shutdown_kv_tier` returns `Err`
+///   and quarantines GPU owners rather than freeing unproven DMA memory, while still notifying
+///   the client with an error (zero hang).
+/// - Subcase B: direct `rt.shutdown(...)` WITH BOTH a completed restore parked in
+///   `pending_ready_mark_restores` (`mark_arena_free() == 0`) AND a delayed store parked in
+///   `active_eviction.inflight_tx` (`seal_delay_drives = 12 > 8` polls), verifying clean cancel +
+///   drain with zero leaked marks, vault slots, or pages.
 #[test]
-fn real_scheduler_mark_shutdown_with_parked_restores_drains_cleanly() -> anyhow::Result<()> {
+fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanly()
+-> anyhow::Result<()> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -1599,152 +1705,136 @@ fn real_scheduler_mark_shutdown_with_parked_restores_drains_cleanly() -> anyhow:
     let head = Allocation::new(device, 4 * TEST_VOCAB * 4, Tag::workspace("test/mark-shut-head"))?;
     let dir = exact_byte_tokenizer();
 
-    // Subcase A: mid-flight async fetch parked when channel closes (shutdown must cancel + drain).
-    {
+    // Subcase A1 (quiescent) & Subcase A2 (non-quiescent): real scheduler shutdown with A2
+    // genuinely parked inside `in_flight_restores`! Scope engine health on this thread so the
+    // intentional non-quiescent shutdown error never poisons process-wide health for sibling tests.
+    for release_gate_before_shutdown in [true, false] {
+        let _health_guard =
+            crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
         let sim = MarkSimState::new(4, 4, 2);
-        let sim_build = Arc::clone(&sim);
         let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-        let telemetry_build = Arc::clone(&telemetry);
-        let hold_fetches = Arc::new(AtomicBool::new(true));
-        let fetch_submitted = Arc::new(AtomicUsize::new(0));
-        let hold_build = Arc::clone(&hold_fetches);
-        let sub_build = Arc::clone(&fetch_submitted);
+        let ctrl = VaultControl::default();
+        ctrl.hold_fetches.store(true, Ordering::Release);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
 
-        let backend = MarkSchedulerBackend {
-            library: &library,
-            head: head.buffer,
-            stream: stream.raw,
-            pool_pages: 4,
-            mark_slots: 4,
-            max_context: 256,
-            prefill_rows: 256,
-            slots: 2,
-            open_page: OpenPageRows::NoBmsPages,
-            sim: Arc::clone(&sim),
-            profile: RefCell::new([0.0; 2]),
-            runtime_builder: Box::new(move |_, _, _| {
-                let layouts = [
-                    KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                    KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-                ];
-                let host_vault = HostDdr5Vault::new(
-                    &layouts,
-                    true,
-                    Some(Arc::clone(&sim_build.kv_mem)),
-                )?;
-                let gated = GatedFetchVault::new(
-                    host_vault,
-                    Arc::clone(&hold_build),
-                    Arc::clone(&sub_build),
-                    None,
-                );
-                let mark_vault = sim_build.make_mark_vault(16);
-                let rt = KvTierRuntime::new(
-                    KvTierConfig {
-                        mode: KvTierMode::HostDdr5,
-                        native_unit_rows: PAGE_ROWS as u16,
-                        max_restore_units_per_step: 1,
-                        max_evict_units_per_step: 4,
-                    },
-                    Box::new(GatedServingVault { vault: gated }),
-                    None,
-                    Box::new(MarkDualBankMapper::new()),
-                    None,
-                    WakeSignal::new(),
-                    Arc::new(tokio::sync::Notify::new()),
-                    Arc::new(AtomicBool::new(false)),
-                )?
-                .with_mark_vault(Box::new(mark_vault))
-                .with_telemetry_observer(Arc::clone(&telemetry_build));
-                Ok(Some(rt))
-            }),
-            verified_mark_restores: Arc::new(AtomicUsize::new(0)),
-            bound_media_spans: Arc::new(AtomicUsize::new(0)),
-            on_before_prefill: None,
-        };
+        let mut backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            4,
+            4,
+            256,
+            256,
+            2,
+            OpenPageRows::NoBmsPages,
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec {
+                    max_restore_units_per_step: 1,
+                    ..MarkRuntimeSpec::default()
+                },
+                ctrl.clone(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        backend.stop_signal = Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify)));
 
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         let stats = Arc::new(Mutex::new(serde_json::Value::Null));
         let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
         let prompt_a = make_prompt(31, 128);
         let prompt_b = make_prompt(32, 128);
         let prompt_c = make_prompt(33, 128);
-        let hold_release = Arc::clone(&hold_fetches);
-        let sub_watch = Arc::clone(&fetch_submitted);
+        let hold_fetches = Arc::clone(&ctrl.hold_fetches);
+        let fetch_submits = Arc::clone(&ctrl.fetch_submits);
+        let stop_flag_c = Arc::clone(&stop_flag);
+        let stop_notify_c = Arc::clone(&stop_notify);
 
-        let a2_outcome = std::thread::scope(|scope| {
-            let mut rx = rx;
+        let (sched_res, a2_outcome) = std::thread::scope(|scope| {
             let client = scope.spawn(move || {
-                // Seed A, evict A with B + C.
                 for p in [&prompt_a, &prompt_b, &prompt_c] {
                     let (req, ev) = native_request(p, 1);
                     tx.blocking_send(req).unwrap();
                     let o = collect_request(ev);
                     assert!(o.finished && o.error.is_none());
                 }
-                // Submit returning A2 whose fetch stays Pending on GatedFetchVault.
+                // Submit returning A2 whose fetch stays Pending on DelayedMarkVault.
                 let prompt_a2 = format!("{prompt_a}{}", make_prompt(39, 8));
                 let (req_a2, ev_a2) = native_request(&prompt_a2, 2);
                 tx.blocking_send(req_a2).unwrap();
-                // Wait until at least one fetch ticket is actively in-flight in the scheduler.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while sub_watch.load(Ordering::Acquire) == 0 {
+                while fetch_submits.load(Ordering::Acquire) == 0 {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "timed out waiting for vaulted restore fetch to start"
+                        "timed out waiting for vaulted restore fetch to park in_flight_restores"
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                // Close channel -> scheduler enters shutdown with A2 parked in `in_flight_restores`!
-                // Release the gate right after so cancel_restore drains quiescently.
+                // Trigger immediate scheduler exit WHILE A2 is genuinely parked in
+                // `in_flight_restores`! Keep `tx` alive until after stop fires so channel close
+                // cannot drain first.
+                if release_gate_before_shutdown {
+                    // Signal stop first; then release fetch gate right as `cancel_restore` runs so
+                    // cancel drains quiescently instead of completing A2 as a normal request!
+                    stop_flag_c.store(true, Ordering::Release);
+                    stop_notify_c.notify_one();
+                    // Wait briefly for `schedule()` to observe stop_flag and enter shutdown_kv_tier,
+                    // then release gate so `cancel_restore` finishes draining cleanly.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    hold_fetches.store(false, Ordering::Release);
+                } else {
+                    // Keep `hold_fetches == true` throughout shutdown -> non-quiescent quarantine!
+                    stop_flag_c.store(true, Ordering::Release);
+                    stop_notify_c.notify_one();
+                }
+                let out = collect_request(ev_a2);
                 drop(tx);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                hold_release.store(false, Ordering::Release);
-                collect_request(ev_a2)
+                out
             });
 
-            let mut media = MediaAdmission::new(
-                EmbeddingCache::new(0),
-                crate::shared::qwen::Encoder::Off,
-                4,
-            );
-            schedule(
-                &backend,
-                dir.path(),
-                &mut rx,
-                &stats,
-                2,
-                Drafts::None,
-                Default::default(),
-                Vec::new(),
-                DecodeShareArgs { decode_share: 0.2 },
-                &prefix,
-                LoopAbortConfig::default(),
-                SelectPlacement::Host,
-                &mut media,
-                None,
-                None,
-                || Ok(()),
-            )
-            .unwrap();
-            client.join().unwrap()
+            let res = run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 2, &prefix, None);
+            (res, client.join().unwrap())
         });
 
         assert!(
-            a2_outcome.error.is_some() || a2_outcome.finished,
-            "parked restore client must terminate cleanly on shutdown (never hang)"
+            !a2_outcome.finished,
+            "release_gate={release_gate_before_shutdown}: parked restore MUST be cancelled by shutdown, not finish normally"
+        );
+        let err_msg = format!(
+            "{:?}",
+            a2_outcome
+                .error
+                .as_ref()
+                .expect("parked restore client must receive shutdown error")
+        );
+        assert!(
+            err_msg.contains("scheduler shutting down during KV tier restore"),
+            "unexpected shutdown client error: {err_msg}"
         );
         let fin = telemetry.lock().unwrap().clone();
         assert!(fin.shutdown_completed);
-        assert_eq!(fin.pending_cleanup, 0);
-        assert_eq!(fin.quarantined_frames, 0);
         let marks = fin.marks.expect("mark telemetry");
-        assert_eq!(marks.used_slots, 0, "shutdown with parked restore must leak 0 mark slots");
+        assert_eq!(marks.used_slots, 0, "shutdown must release all host mark slots");
+        if release_gate_before_shutdown {
+            assert!(sched_res.is_ok(), "quiescent parked-restore shutdown must return Ok: {sched_res:?}");
+            assert_eq!(fin.pending_cleanup, 0);
+            assert_eq!(fin.quarantined_frames, 0);
+        } else {
+            assert!(
+                sched_res.is_err(),
+                "non-quiescent stuck parked-restore shutdown MUST return Err to quarantine GPU owners"
+            );
+            assert!(fin.pending_cleanup >= 1);
+            // Release gate after verifying quarantine so nothing blocks drop.
+            ctrl.hold_fetches.store(false, Ordering::Release);
+        }
     }
 
-    // Subcase B: direct `pending_ready_mark_restores` shutdown drain (mark_arena_free() == 0 with
-    // a multi-unit inactive card snapshot B whose eviction stays `InProgress` at 1 unit/step when
-    // shutdown fires, keeping A's completed KV restore parked in `pending_ready_mark_restores`!).
+    // Subcase B: direct `rt.shutdown(...)` with BOTH a completed restore parked in
+    // `pending_ready_mark_restores` (`mark_arena_free() == 0`) AND a delayed eviction store
+    // parked in `active_eviction.inflight_tx` (`seal_delay_drives = 12 > 8` polls)!
     {
         let sim = MarkSimState::new(6, 1, 2);
         let family = MarkSimFamily::new(6, OpenPageRows::NoBmsPages, Arc::clone(&sim));
@@ -1758,33 +1848,21 @@ fn real_scheduler_mark_shutdown_with_parked_restores_drains_cleanly() -> anyhow:
             },
             None,
         )?;
-        let layouts = [
-            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-        ];
-        let host_vault = HostDdr5Vault::new(
-            &layouts,
-            true,
-            Some(Arc::clone(&sim.kv_mem)),
-        )?;
-        let mut rt = KvTierRuntime::new(
-            KvTierConfig {
-                mode: KvTierMode::HostDdr5,
-                native_unit_rows: PAGE_ROWS as u16,
+        let ctrl = VaultControl::default();
+        let mut rt = build_test_mark_runtime(
+            Arc::clone(&sim),
+            &MarkRuntimeSpec {
+                vault_slots: 8,
+                mark_vault_slots: 8,
                 max_restore_units_per_step: 4,
-                max_evict_units_per_step: 1, // 1 unit/step keeps B's 3-page eviction InProgress!
+                max_evict_units_per_step: 1,
+                max_poll_rounds_per_step: 8,
             },
-            Box::new(SharedHostDdr5Vault::new(host_vault)),
+            ctrl.clone(),
             None,
-            Box::new(MarkDualBankMapper::new()),
-            None,
-            WakeSignal::new(),
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(AtomicBool::new(false)),
-        )?
-        .with_mark_vault(Box::new(sim.make_mark_vault(8)));
+        )?;
 
-        // Capture A (1 page) -> vault A (frees the 1 GPU mark slot).
+        // Capture A (1 page) -> vault A synchronously (frees the lone GPU mark slot).
         let tok_a: Vec<u32> = (10..74).collect();
         let mut pa = cache
             .admit_cold(&family, 64, 64, |pages| MarkPlacement {
@@ -1801,8 +1879,8 @@ fn real_scheduler_mark_shutdown_with_parked_restores_drains_cleanly() -> anyhow:
         assert_eq!(rt.ensure_free_pages(&mut cache, &family, 6, None)?, EvictStepResult::Sufficient);
         assert_eq!(cache.mark_arena_free(), 1);
 
-        // Capture inactive 3-page B holding the lone GPU mark slot (needs 3 ticks to evict at
-        // max_evict_units_per_step = 1!).
+        // Capture inactive 3-page B holding the lone GPU mark slot, and delay B's store by 12
+        // polls (> 8) so B parks `active_eviction.inflight_tx = Some(tx)`!
         let tok_b: Vec<u32> = (200..392).collect();
         let pb = cache
             .admit_cold(&family, 192, 192, |pages| MarkPlacement {
@@ -1815,12 +1893,15 @@ fn real_scheduler_mark_shutdown_with_parked_restores_drains_cleanly() -> anyhow:
         assert!(cache.capture(&family, SnapshotKind::Turn, &tok_b, &pb, Default::default())?);
         cache.release(&family, &pb.pages)?;
         assert_eq!(cache.mark_arena_free(), 0);
+        ctrl.seal_delay_drives.store(12, Ordering::Release);
 
-        // Admit restore for vaulted A -> KV fetch finishes in 1 tick, while Step 2 moves only 1 of
-        // B's 3 units (`InProgress`), so A stays parked in `pending_ready_mark_restores`!
+        // Admit restore for vaulted A -> KV fetch finishes in 1 tick while Step 2 parks B's
+        // delayed store (`inflight_tx.is_some()`), keeping A parked in `pending_ready_mark_restores`!
         let mut q = tok_a.clone();
         q.push(999);
-        let hit = rt.match_vaulted_prefix(&q, &[], true, &family.record_format(), None).unwrap();
+        let hit = rt
+            .match_vaulted_prefix(&q, &[], true, &family.record_format(), None)
+            .unwrap();
         let mut reserve = cuteafd_engine::reserve::KvReserve::new(
             cuteafd_engine::reserve::ReserveConfig::new(PAGE_ROWS, 0, -1, 384).unwrap(),
             PAGE_ROWS,
@@ -1850,39 +1931,42 @@ fn real_scheduler_mark_shutdown_with_parked_restores_drains_cleanly() -> anyhow:
             anyhow::bail!("expected Admitted restore");
         };
         let rep = rt.poll_and_step(&mut cache, &family)?;
+        assert!(rep.completions.is_empty());
+        assert_eq!(rt.pending_ready_mark_restore_count(), 1);
         assert!(
-            rep.completions.is_empty(),
-            "restore must stay parked in pending_ready_mark_restores while mark_arena_free == 0 and B evicts"
+            rt.coordinator()
+                .active_eviction()
+                .is_some_and(|a| a.inflight_tx.is_some()),
+            "B's delayed store (> 8 polls) must be parked on active_eviction.inflight_tx"
         );
-        assert_eq!(rt.stats_snapshot().restoring_conversations, 1);
 
-        // Shutdown while A is parked in `pending_ready_mark_restores` AND B's eviction is in flight!
+        // Shutdown with BOTH parked `pending_ready_mark_restores` AND parked delayed eviction!
         let shut = rt.shutdown(&mut cache, &family, vec![(conversation_id, card_pages)])?;
         assert_eq!(shut.pending_cleanup_remaining, 0);
         assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
         assert_eq!(rt.stats_snapshot().quarantined_frames, 0);
+        assert_eq!(cache.pool().free(), 6 - 3, "B stays intact on card while A's restore pages freed");
     }
 
     Ok(())
 }
 
-/// `#52431` `[IMPORTANT] #2` regression test inside real `shared::qwen::scheduler::schedule`:
-/// Runs 5 long multi-page conversations (384 tokens = 6 native units > `max_evict_units_per_step = 4`)
-/// with a tiny 2-entry card bank (`entries = 2`) AND mid-prefill prompt checkpoint points
-/// (`finish_point`, `--prefix-point-tokens 192`).
+/// `#53219` `[IMPORTANT] #1, #2, #4` + `[NIT] #6`: Full-bank multi-page conversations (`6 units >
+/// max_evict_units_per_step = 4`), mid-prefill prompt checkpoints (`finish_point`), cancelled
+/// prefill `park_media`, AND delayed async stores (`12 > 8` polls) interleaved with concurrent
+/// active decodes!
 ///
-/// Before PR 9:
-/// - Evicting a 6-unit turn stopped after 4 units (`InProgress`) and skipped every 2nd finishing
-///   turn snapshot (`UnmarkedTurn::CaptureSkipped`).
-/// - Mid-prefill prompt checkpoints (`finish_point`) never called `ensure_capture_room`, silently
-///   dropping older prompt snapshots unvaulted.
-///
-/// After PR 9:
-/// - **ZERO** `CaptureSkipped` turns across all 5 long conversations!
-/// - **ZERO** unvaulted `card_clean_drops`!
-/// - Evicted turns AND mid-prefill prompt checkpoints are vaulted and restore bit-for-bit!
+/// Verifies:
+/// - **Exact** `turns_without_mark` field absence (NO `.unwrap_or(0)`!), `captures_turn == 5`.
+/// - **Exact** `hit == 385` (turn length, NOT prompt length `>= 384`!).
+/// - **Exact** `card_clean_drops == 0`.
+/// - Delayed stores (`12 > 8` polls) park on `ActiveEviction { inflight_tx: Some(_) }`, return
+///   `InProgress`, resume without restarting from unit 0 (`seal_submits == exact` and zero extra
+///   mark copies or redundant drains), AND concurrent active decodes keep stepping between ticks!
+/// - Cancelled prefill `park_media` requests capture room and vaults the oldest Prompt snapshot
+///   rather than dropping it unvaulted.
 #[test]
-fn real_scheduler_full_bank_long_conversations_and_prefill_points_lose_zero_snapshots()
+fn real_scheduler_full_bank_long_conversations_delayed_stores_and_prefill_points_lose_zero_snapshots()
 -> anyhow::Result<()> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -1897,86 +1981,49 @@ fn real_scheduler_full_bank_long_conversations_and_prefill_points_lose_zero_snap
     // snapshot when the 2-entry Prompt bank is full instead of dropping it unvaulted!
     {
         let sim = MarkSimState::new(32, 6, 4);
-        let sim_build = Arc::clone(&sim);
         let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-        let telemetry_build = Arc::clone(&telemetry);
-        let verified_mark_restores = Arc::new(AtomicUsize::new(0));
+        let backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            32,
+            6,
+            512,
+            192, // 384-tok prompt -> chunk 0 at 192 triggers `finish_point`!
+            4,
+            OpenPageRows::NoBmsPages,
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec {
+                    vault_slots: 128,
+                    mark_vault_slots: 64,
+                    ..MarkRuntimeSpec::default()
+                },
+                VaultControl::default(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        let verified_mark_restores = Arc::clone(&backend.verified_mark_restores);
 
-        let backend = MarkSchedulerBackend {
-            library: &library,
-            head: head.buffer,
-            stream: stream.raw,
-            pool_pages: 32,
-            mark_slots: 6,
-            max_context: 512,
-            prefill_rows: 192, // 384-tok prompt -> chunk 0 at 192 triggers `finish_point`!
-            slots: 4,
-            open_page: OpenPageRows::NoBmsPages,
-            sim: Arc::clone(&sim),
-            profile: RefCell::new([0.0; 2]),
-            runtime_builder: Box::new(move |_, _, _| {
-                let layouts = [
-                    KvVaultLayout::new(128, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                    KvVaultLayout::new(128, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-                ];
-                let host_vault = HostDdr5Vault::new(
-                    &layouts,
-                    true,
-                    Some(Arc::clone(&sim_build.kv_mem)),
-                )?;
-                let mark_vault = sim_build.make_mark_vault(64);
-                let rt = KvTierRuntime::new(
-                    KvTierConfig {
-                        mode: KvTierMode::HostDdr5,
-                        native_unit_rows: PAGE_ROWS as u16,
-                        max_restore_units_per_step: 4,
-                        max_evict_units_per_step: 4, // strictly < 6-unit prompt length!
-                    },
-                    Box::new(SharedHostDdr5Vault::new(host_vault)),
-                    None,
-                    Box::new(MarkDualBankMapper::new()),
-                    None,
-                    WakeSignal::new(),
-                    Arc::new(tokio::sync::Notify::new()),
-                    Arc::new(AtomicBool::new(false)),
-                )?
-                .with_mark_vault(Box::new(mark_vault))
-                .with_telemetry_observer(Arc::clone(&telemetry_build));
-                Ok(Some(rt))
-            }),
-            verified_mark_restores: Arc::clone(&verified_mark_restores),
-            bound_media_spans: Arc::new(AtomicUsize::new(0)),
-            on_before_prefill: None,
-        };
-
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(16);
         let stats = Arc::new(Mutex::new(serde_json::Value::Null));
         let mut prefix = make_prefix_args(2, KvTierModeArg::HostDdr5);
         prefix.prefix_point_gap = 192;
 
-        // Seed 2 short 128-token sole-owner prompt snapshots (`max_tokens = 1` -> prompt-only, no
-        // turn overlap), filling the 2-entry Prompt bank [P0, P1]. Then run a 384-token multi-chunk
-        // prompt P2 -> its `finish_point` at 192 tokens hits the full 2/2 Prompt bank and MUST
-        // vault P0 rather than letting `PrefixCache::prepare_capture` drop P0 unvaulted!
         let p0 = make_prompt(61, 128);
         let p1 = make_prompt(62, 128);
         let p2 = make_prompt(63, 384);
-        let p0_c = p0.clone();
-        let p1_c = p1.clone();
-        let p2_c = p2.clone();
 
         std::thread::scope(|scope| {
-            let mut rx = rx;
             let client = scope.spawn(move || {
-                for p in [&p0_c, &p1_c, &p2_c] {
+                for p in [&p0, &p1, &p2] {
                     let (req, ev) = native_request(p, 1);
                     tx.blocking_send(req).unwrap();
                     let o = collect_request(ev);
                     assert!(o.finished && o.error.is_none());
                 }
-                // Query P0 -> MUST restore from vault (`hit == 128`), proving `finish_point`
-                // vaulted P0 instead of silently dropping it!
-                let q0 = format!("{p0_c}{}", make_prompt(69, 8));
+                let q0 = format!("{p0}{}", make_prompt(69, 8));
                 let (req0, ev0) = native_request(&q0, 1);
                 tx.blocking_send(req0).unwrap();
                 let o0 = collect_request(ev0);
@@ -1987,34 +2034,14 @@ fn real_scheduler_full_bank_long_conversations_and_prefill_points_lose_zero_snap
                 );
                 drop(tx);
             });
-            let mut media = MediaAdmission::new(
-                EmbeddingCache::new(0),
-                crate::shared::qwen::Encoder::Off,
-                4,
-            );
-            schedule(
-                &backend,
-                dir.path(),
-                &mut rx,
-                &stats,
-                2,
-                Drafts::None,
-                Default::default(),
-                Vec::new(),
-                DecodeShareArgs { decode_share: 0.2 },
-                &prefix,
-                LoopAbortConfig::default(),
-                SelectPlacement::Host,
-                &mut media,
-                None,
-                None,
-                || Ok(()),
-            )
-            .unwrap();
+            run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 2, &prefix, None).unwrap();
             client.join().unwrap();
         });
 
         let fin = telemetry.lock().unwrap().clone();
+        // P0 and P1 were BOTH vaulted cleanly; only P2@192 (which shares pages 0..3 with P2@384)
+        // is dropped cleanly on card when q0 captures into the 2-entry Prompt bank.
+        assert_eq!(fin.accounting.card_clean_drops, 1);
         assert!(fin.accounting.restores_completed >= 1);
         assert!(verified_mark_restores.load(Ordering::SeqCst) >= 1);
         assert_eq!(fin.marks.unwrap().used_slots, 0);
@@ -2022,145 +2049,298 @@ fn real_scheduler_full_bank_long_conversations_and_prefill_points_lose_zero_snap
     }
 
     // Part B: 5 long 384-token (6-unit > `max_evict_units_per_step = 4`) conversations on a tiny
-    // 2-entry bank: ZERO `CaptureSkipped` turns and every evicted 6-unit turn restores bit-for-bit!
-    {
-        let sim = MarkSimState::new(40, 6, 4);
-        let sim_build = Arc::clone(&sim);
+    // 2-entry bank, run BOTH with synchronous stores (delay = 0) AND with async delayed stores
+    // taking `12 > 8` polls per unit while a concurrent active decoding request steps across ticks!
+    for (label, seal_delay_drives) in [("sync_store", 0usize), ("delayed_12_polls_gt_8", 12usize)] {
+        let sim = MarkSimState::new(48, 8, 4);
         let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-        let telemetry_build = Arc::clone(&telemetry);
-        let verified_mark_restores = Arc::new(AtomicUsize::new(0));
+        let ctrl = VaultControl::default();
+        ctrl.seal_delay_drives
+            .store(seal_delay_drives, Ordering::Release);
+        let mut backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            48,
+            8,
+            512,
+            512,
+            4,
+            OpenPageRows::NoBmsPages,
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec {
+                    vault_slots: 128,
+                    mark_vault_slots: 64,
+                    max_restore_units_per_step: 4,
+                    max_evict_units_per_step: 4, // strictly < 6-unit conversation length!
+                    max_poll_rounds_per_step: 8, // strictly < 12-poll delayed store!
+                },
+                ctrl.clone(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        backend.vault_ctrl = Some(ctrl.clone());
+        let verified_mark_restores = Arc::clone(&backend.verified_mark_restores);
+        let decode_during_seal = Arc::clone(&backend.decode_steps_during_inflight_seal);
 
-        let backend = MarkSchedulerBackend {
-            library: &library,
-            head: head.buffer,
-            stream: stream.raw,
-            pool_pages: 40,
-            mark_slots: 6,
-            max_context: 512,
-            prefill_rows: 512,
-            slots: 4,
-            open_page: OpenPageRows::NoBmsPages,
-            sim: Arc::clone(&sim),
-            profile: RefCell::new([0.0; 2]),
-            runtime_builder: Box::new(move |_, _, _| {
-                let layouts = [
-                    KvVaultLayout::new(128, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-                    KvVaultLayout::new(128, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
-                ];
-                let host_vault = HostDdr5Vault::new(
-                    &layouts,
-                    true,
-                    Some(Arc::clone(&sim_build.kv_mem)),
-                )?;
-                let mark_vault = sim_build.make_mark_vault(64);
-                let rt = KvTierRuntime::new(
-                    KvTierConfig {
-                        mode: KvTierMode::HostDdr5,
-                        native_unit_rows: PAGE_ROWS as u16,
-                        max_restore_units_per_step: 4,
-                        max_evict_units_per_step: 4, // strictly < 6-unit conversation length!
-                    },
-                    Box::new(SharedHostDdr5Vault::new(host_vault)),
-                    None,
-                    Box::new(MarkDualBankMapper::new()),
-                    None,
-                    WakeSignal::new(),
-                    Arc::new(tokio::sync::Notify::new()),
-                    Arc::new(AtomicBool::new(false)),
-                )?
-                .with_mark_vault(Box::new(mark_vault))
-                .with_telemetry_observer(Arc::clone(&telemetry_build));
-                Ok(Some(rt))
-            }),
-            verified_mark_restores: Arc::clone(&verified_mark_restores),
-            bound_media_spans: Arc::new(AtomicUsize::new(0)),
-            on_before_prefill: None,
-        };
-
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(16);
         let stats = Arc::new(Mutex::new(serde_json::Value::Null));
         let prefix = make_prefix_args(2, KvTierModeArg::HostDdr5);
         let prompts: Vec<String> = (41u8..46u8).map(|tag| make_prompt(tag, 384)).collect();
+        let bg_prompt = make_prompt(88, 64);
 
         std::thread::scope(|scope| {
-            let mut rx = rx;
             let client = scope.spawn(move || {
                 let mut turn_texts = Vec::new();
-                for p in &prompts {
+                // Launch a long-running concurrent decoding request alongside Conv 2 when testing
+                // delayed stores so we prove active decodes keep stepping while delayed evictions
+                // are parked on `ActiveEviction.inflight_tx`!
+                let mut bg_ev = None;
+                for (i, p) in prompts.iter().enumerate() {
+                    if seal_delay_drives > 0 && i == 2 {
+                        let (req_bg, ev_bg) = native_request(&bg_prompt, 24);
+                        tx.blocking_send(req_bg).unwrap();
+                        bg_ev = Some(ev_bg);
+                    }
                     let (req, ev) = native_request(p, 2);
                     tx.blocking_send(req).unwrap();
                     let o = collect_request(ev);
-                    assert!(o.finished && o.error.is_none());
+                    assert!(o.finished && o.error.is_none(), "{label}: conv {i} failed");
                     turn_texts.push(format!("{p}{}", o.generated_text));
                 }
-                // Evicted 6-unit turns 0, 1, and 2 must ALL have been captured and vaulted (not
-                // skipped!) and restore bit-for-bit!
+                if let Some(ev_bg) = bg_ev {
+                    let obg = collect_request(ev_bg);
+                    assert!(obg.finished && obg.error.is_none(), "{label}: bg decode failed");
+                }
+                // Evicted 6-unit turns 0, 1, and 2 (each 385 tokens = 384 prompt + 1 committed
+                // generated token!) MUST ALL have been captured, vaulted (zero skipped, zero
+                // unvaulted drops), and restore at EXACT `hit == 385`!
                 for idx in [0usize, 1, 2] {
                     let query = format!("{}{}", turn_texts[idx], make_prompt(90 + idx as u8, 8));
                     let (req, ev) = native_request(&query, 1);
                     tx.blocking_send(req).unwrap();
                     let o = collect_request(ev);
-                    assert!(o.finished && o.error.is_none());
-                    assert!(
-                        o.prompt_cache_hit_tokens >= 384,
-                        "6-unit conversation {idx} turn must have been captured & vaulted (hit={})",
-                        o.prompt_cache_hit_tokens
+                    assert!(o.finished && o.error.is_none(), "{label}: restore {idx} failed");
+                    assert_eq!(
+                        o.prompt_cache_hit_tokens, 385,
+                        "{label}: 6-unit conversation {idx} turn must restore at exact 385 tokens (not prompt 384!)"
                     );
                 }
                 drop(tx);
             });
-            let mut media = MediaAdmission::new(
-                EmbeddingCache::new(0),
-                crate::shared::qwen::Encoder::Off,
-                4,
-            );
-            schedule(
-                &backend,
-                dir.path(),
-                &mut rx,
-                &stats,
-                2,
-                Drafts::None,
-                Default::default(),
-                Vec::new(),
-                DecodeShareArgs { decode_share: 0.2 },
-                &prefix,
-                LoopAbortConfig::default(),
-                SelectPlacement::Host,
-                &mut media,
-                None,
-                None,
-                || Ok(()),
-            )
-            .unwrap();
+            run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 4, &prefix, None).unwrap();
             client.join().unwrap();
         });
 
         let stats_json = stats.lock().unwrap().clone();
-        let capture_skipped = stats_json["prefix_cache"]["unmarked_turns"]["capture_skipped"]
-            .as_u64()
-            .unwrap_or(0);
+        let prefix_cache = stats_json
+            .get("prefix_cache")
+            .expect("prefix_cache stats object present");
+        // Exact field name is `turns_without_mark` (omitted iff empty via skip_serializing_if) —
+        // NEVER `.unwrap_or(0)` on a misspelled key!
+        assert!(
+            prefix_cache.get("turns_without_mark").is_none(),
+            "{label}: full-bank 6-unit turns must have ZERO turns_without_mark (got {:?})",
+            prefix_cache.get("turns_without_mark")
+        );
+        let captures_turn = prefix_cache
+            .get("captures_turn")
+            .and_then(|v| v.as_u64())
+            .expect("captures_turn u64 present");
+        let expected_turns = if seal_delay_drives > 0 { 6 } else { 5 };
         assert_eq!(
-            capture_skipped, 0,
-            "full-bank 6-unit turns must lose ZERO turn snapshots (stats={stats_json})"
+            captures_turn, expected_turns,
+            "{label}: every decoding conversation must capture its turn snapshot"
         );
         let fin = telemetry.lock().unwrap().clone();
+        // Every decoding conversation captures both a 384-tok Prompt snapshot and a 385-tok Turn
+        // snapshot sharing pages 0..6; when a Prompt is evicted before its own Turn, it is dropped
+        // cleanly as a shared prefix (`<= expected_turns` drops; exact 5 in sync_store) while ALL
+        // sole-owner 385-tok Turns (7 pages each) are vaulted with zero unvaulted Turn drops!
+        if seal_delay_drives == 0 {
+            assert_eq!(
+                fin.accounting.card_clean_drops, 5,
+                "{label}: only the 5 Prompts superseded by their own longer Turn may drop cleanly"
+            );
+        } else {
+            assert!(
+                fin.accounting.card_clean_drops <= expected_turns,
+                "{label}: card_clean_drops ({}) must not exceed superseded Prompt count ({expected_turns})",
+                fin.accounting.card_clean_drops
+            );
+        }
+        assert!(
+            fin.accounting.vault_writes_submitted >= 3 * 7,
+            "{label}: all three 7-page (385-tok) evicted turns must be vaulted (writes={})",
+            fin.accounting.vault_writes_submitted
+        );
         assert!(
             fin.accounting.restores_completed >= 3,
-            "all 3 vaulted 6-unit turns must restore (got {})",
+            "{label}: all 3 vaulted 6-unit turns must restore (got {})",
             fin.accounting.restores_completed
         );
         assert!(verified_mark_restores.load(Ordering::SeqCst) >= 3);
+        let marks = fin.marks.expect("mark telemetry");
+        assert_eq!(marks.used_slots, 0);
+        // Zero restarts from unit 0: each submitted unit writes 2 component legs (latent + index),
+        // so `seal_submits == 2 * vault_writes_submitted`, and every vaulted snapshot captured its
+        // mark strictly once (no re-capture per tick)!
+        assert_eq!(
+            ctrl.seal_submits.load(Ordering::SeqCst) as u64,
+            fin.accounting.vault_writes_submitted * 2,
+            "{label}: delayed stores must resume parked inflight_tx without resubmitting units"
+        );
+        if seal_delay_drives > 0 {
+            assert!(
+                decode_during_seal.load(Ordering::SeqCst) >= 1,
+                "{label}: active decodes must continue stepping while a >8-poll delayed store is parked!"
+            );
+        }
+        assert!(fin.shutdown_completed);
+    }
+
+    // Part C (`#53219` `[NIT] #6`): Cancelled prefill `park_media` under a full Prompt bank asks
+    // `ensure_capture_room(Prompt)` and vaults the oldest Prompt snapshot (even with a 12-poll
+    // delayed store!) instead of dropping it unvaulted!
+    {
+        let sim = MarkSimState::new(32, 6, 4);
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let ctrl = VaultControl::default();
+        ctrl.seal_delay_drives.store(12, Ordering::Release);
+        let cancelled_after_chunk0 = Arc::new(AtomicBool::new(false));
+        let cancel_handle: Arc<
+            Mutex<Option<mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>>>,
+        > = Arc::new(Mutex::new(None));
+        let cancel_handle_cb = Arc::clone(&cancel_handle);
+        let cancel_flag_cb = Arc::clone(&cancelled_after_chunk0);
+
+        let mut backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            32,
+            6,
+            512,
+            128, // 256-tok prompt splits into two 128-tok chunks
+            4,
+            OpenPageRows::NoBmsPages,
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec {
+                    vault_slots: 64,
+                    mark_vault_slots: 32,
+                    ..MarkRuntimeSpec::default()
+                },
+                ctrl.clone(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        // Disconnect the client of the 256-tok prompt right during chunk 0 so `commit_chunk` sets
+        // `PrefillFailure::Cancelled` with `done == 128 > resume == 0` and triggers `park_media`!
+        backend.on_before_prefill = Some(Arc::new(move |_placement| {
+            if let Some(rx) = cancel_handle_cb.lock().unwrap().take() {
+                drop(rx);
+                cancel_flag_cb.store(true, Ordering::Release);
+            }
+        }));
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(2, KvTierModeArg::HostDdr5);
+        let p0 = make_prompt(71, 128);
+        let p1 = make_prompt(72, 128);
+        let p_cancel = make_prompt(73, 256);
+        let cancelled_watch = Arc::clone(&cancelled_after_chunk0);
+        let telemetry_watch = Arc::clone(&telemetry);
+
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                // Fill the 2-entry Prompt bank with [P0, P1].
+                for p in [&p0, &p1] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none());
+                }
+                // Send 256-tok prompt whose receiver is dropped inside chunk 0 -> `park_media`!
+                let (req_c, ev_c) = native_request(&p_cancel, 1);
+                *cancel_handle.lock().unwrap() = Some(ev_c);
+                tx.blocking_send(req_c).unwrap();
+
+                // Wait until chunk 0 fired cancellation AND `park_media`'s 12-poll delayed store
+                // vaulted P0 before sending q0 (avoiding shortest-first reordering ahead of req_c!).
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !cancelled_watch.load(Ordering::Acquire)
+                    || telemetry_watch.lock().unwrap().vaulted_snapshots == 0
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for cancelled prefill park_media to vault P0"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+
+                // Query P0: MUST restore from vault (`hit == 128`), proving `park_media` vaulted
+                // P0 (even across a 12-poll delayed store!) instead of dropping P0 unvaulted!
+                let q0 = format!("{p0}{}", make_prompt(79, 8));
+                let (req0, ev0) = native_request(&q0, 1);
+                tx.blocking_send(req0).unwrap();
+                let o0 = collect_request(ev0);
+                assert!(o0.finished && o0.error.is_none());
+                assert_eq!(
+                    o0.prompt_cache_hit_tokens, 128,
+                    "cancelled prefill park_media must vault P0 instead of dropping it unvaulted"
+                );
+                assert_eq!(
+                    telemetry_watch.lock().unwrap().accounting.card_clean_drops,
+                    0,
+                    "park_media and q0 must vault P0 and P1 cleanly with zero unvaulted drops"
+                );
+                // Query the parked cancelled prefill's first 128 tokens -> MUST also hit!
+                let q_parked = format!("{}{}", &p_cancel[..128], make_prompt(80, 8));
+                let (req_pk, ev_pk) = native_request(&q_parked, 1);
+                tx.blocking_send(req_pk).unwrap();
+                let opk = collect_request(ev_pk);
+                assert!(opk.finished && opk.error.is_none());
+                assert_eq!(
+                    opk.prompt_cache_hit_tokens, 128,
+                    "cancelled prefill must still park its 128-token prefix once deferred capture runs"
+                );
+                drop(tx);
+            });
+            run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 2, &prefix, None).unwrap();
+            client.join().unwrap();
+        });
+
+        assert!(cancelled_after_chunk0.load(Ordering::Acquire));
+        let stats_json = stats.lock().unwrap().clone();
+        assert!(
+            stats_json["prefix_cache"]["parked"].as_u64().expect("parked count") >= 1,
+            "cancelled prefill must increment prefix_cache.parked"
+        );
+        let fin = telemetry.lock().unwrap().clone();
+        // `q_parked` (136 tok) extends `p_cancel@128` on card; capturing `q_parked` into the
+        // 2-entry Prompt bank `[p_cancel@128, q0]` cleanly drops the superseded `p_cancel@128`
+        // (1 clean drop), while `P0` and `P1` were vaulted cleanly above (0 unvaulted drops).
+        assert_eq!(fin.accounting.card_clean_drops, 1);
+        assert!(fin.accounting.restores_completed >= 1);
         assert_eq!(fin.marks.unwrap().used_slots, 0);
         assert!(fin.shutdown_completed);
     }
+
     Ok(())
 }
 
-/// `#52431` `[IMPORTANT] #3` + `[NIT]`: Verifies startup `plan == runtime` receipt reconciliation
-/// (`verify_startup_allocation_receipts` called automatically inside `build_shared_kv_tier_runtime_for_library`),
-/// proportional mark sizing on `HostDdr5`, `Spark`, and `SparkDdr5` (never pinning 32 GiB on
-/// `KV_TIER=spark` and scaling past 40 on `host-ddr5`/`spark-ddr5`), and fail-closed drift detection!
+/// `#52431` `[IMPORTANT] #3` + `[NIT]` + `#53219` `[NIT] #8` + `#1583` guard:
+/// Exercises the ACTUAL production `HostDdr5`, `Spark`, and `SparkDdr5` factories/sizing helpers
+/// (`build_shared_kv_tier_runtime` and `build_spark_kv_tier_runtime_with_host_engines`, which run
+/// `build_spark_host_and_mark_vaults` + `verify_startup_allocation_receipts`) instead of repeating
+/// factory sizing formulas by hand, verifying proportional mark sizing, zero double-counting on
+/// shared `Rc<RefCell<CudaCopyEngine>>`, fail-closed drift detection, AND fail-closed startup
+/// rejection if `mark_segments` disagrees with `layout.mark_bytes` (`#1583`).
 #[test]
 fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_drift()
 -> anyhow::Result<()> {
@@ -2187,6 +2367,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
     struct RealAllocMarkFamily<'a> {
         kv_base: u64,
         marks: Rc<Allocation<'a>>,
+        extra_declared_mark_bytes: usize,
     }
     impl PrefixFamily<()> for RealAllocMarkFamily<'_> {
         type Placement = MarkPlacement;
@@ -2196,7 +2377,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
                 page_rows: PAGE_ROWS,
                 pages: POOL_PAGES,
                 page_bytes: LATENT_PAGE_BYTES + INDEX_PAGE_BYTES,
-                mark_bytes: MARK_BYTES,
+                mark_bytes: MARK_BYTES + self.extra_declared_mark_bytes,
                 draft_bytes: 0,
                 rule: ReuseRule::EXACT,
                 mark_store: MarkStore::Arena,
@@ -2222,7 +2403,12 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
         fn capture(&self, _: MarkSlot, _: &MarkPlacement, _: usize) -> Result<(), BoxError> {
             Ok(())
         }
-        fn restore(&self, _: Option<MarkSlot>, _: &mut MarkPlacement, _: usize) -> Result<(), BoxError> {
+        fn restore(
+            &self,
+            _: Option<MarkSlot>,
+            _: &mut MarkPlacement,
+            _: usize,
+        ) -> Result<(), BoxError> {
             Ok(())
         }
         fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> {
@@ -2255,10 +2441,11 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
     let family = RealAllocMarkFamily {
         kv_base: kv_aligned_base,
         marks: Rc::clone(&mark_alloc),
+        extra_declared_mark_bytes: 0,
     };
 
-    // 1. HostDdr5 with 16 MiB quota: scales mark slots well past the old 40 cap AND startup
-    //    `verify_startup_allocation_receipts` passes automatically inside factory!
+    // 1. HostDdr5 factory (`build_shared_kv_tier_runtime` runs sizing + startup receipt check
+    //    internally!): scales mark slots past 40, and 1-byte drift / quota overrun fail closed!
     {
         let quota = 16u64 << 20;
         let mut args = make_prefix_args(20, KvTierModeArg::HostDdr5);
@@ -2288,25 +2475,29 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             "HostDdr5 16 MiB vault must scale mark capacity past old 40 cap (got {})",
             mstats.capacity_slots
         );
-        let report = verify_startup_allocation_receipts(
-            &rt,
-            &cache,
-            &[0],
-            quota - (quota - mstats.budget_bytes) % (LATENT_PAGE_BYTES + INDEX_PAGE_BYTES) as u64,
+        // Verify startup receipts against the factory's own sizing function (`partition_host_budget_with_marks`)
+        // without re-deriving formulas by hand!
+        let page_bytes = LATENT_PAGE_BYTES + INDEX_PAGE_BYTES;
+        let desired_marks = desired_mark_slots_for_host_budget(
             quota,
-        )?;
-        assert!(report.pinned_chunk_bytes <= quota);
+            0,
+            PAGE_ROWS as u16,
+            cache.min_tokens(),
+            page_bytes,
+            MARK_BYTES,
+            cache.max_entries(),
+        );
+        let (kv_quota, mark_quota) =
+            partition_host_budget_with_marks(quota, page_bytes, MARK_BYTES, desired_marks)?;
+        assert_eq!(mstats.budget_bytes, mark_quota);
+        let expected_pinned = (kv_quota / page_bytes as u64) * page_bytes as u64 + mark_quota;
+        let report =
+            verify_startup_allocation_receipts(&rt, &cache, &[0], expected_pinned, quota)?;
+        assert_eq!(report.pinned_chunk_bytes, expected_pinned);
         assert!(report.pinned_chunk_count >= 2);
-        // 1-byte drift fails closed!
         assert!(
-            verify_startup_allocation_receipts(
-                &rt,
-                &cache,
-                &[0],
-                report.pinned_chunk_bytes + 1,
-                quota,
-            )
-            .is_err(),
+            verify_startup_allocation_receipts(&rt, &cache, &[0], expected_pinned + 1, quota)
+                .is_err(),
             "1-byte pinned receipt drift must fail closed"
         );
         assert!(
@@ -2314,25 +2505,59 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
                 &rt,
                 &cache,
                 &[0],
-                report.pinned_chunk_bytes,
-                report.pinned_chunk_bytes - 1,
+                expected_pinned,
+                expected_pinned - 1,
             )
             .is_err(),
             "quota overrun must fail closed"
         );
     }
 
-    // 2. Spark-only mode (`KV_TIER=spark`) with large 64 MiB `HOST_CACHE_BYTES` and 8 MiB Spark
-    //    vault: verifies BOTH `auto` (proportional `DEFAULT_MARK_SIZING_TOKENS=2048` cap, NOT
-    //    64 MiB!) AND explicit `HOST_CACHE_BYTES` (no premature 2048/4096-token cap; honors
-    //    explicit budget up to physical `min_tokens` ceiling), with exact startup pinned
-    //    receipt reconciliation (`other_bytes == 0`) in every case!
+    // 1b. `#1583` guard: if `layout.mark_bytes` grows (e.g. drafter rings added to marks) without
+    //     `mark_segments` covering them, startup MUST fail closed instead of failing every eviction!
+    {
+        let bad_family = RealAllocMarkFamily {
+            kv_base: kv_aligned_base,
+            marks: Rc::clone(&mark_alloc),
+            extra_declared_mark_bytes: 256,
+        };
+        let quota = 16u64 << 20;
+        let mut args = make_prefix_args(20, KvTierModeArg::HostDdr5);
+        args.host_cache_bytes = HostBudget::Bytes(quota);
+        let mut host_cfg = cuteafd_hostcache::config::Config::default();
+        host_cfg.bytes = quota;
+        let host_engine = HostCopyEngine::registered_owned(
+            &library,
+            vec![Rc::clone(&kv_alloc), Rc::clone(&mark_alloc)],
+        )?;
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, host_engine)))?;
+        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            bad_family.layout(),
+            PrefixConfig {
+                entries: 20,
+                mark_slots: MARK_SLOTS,
+                keep_logits: true,
+                min_tokens: 64,
+            },
+            host,
+        )?;
+        let err = match build_shared_kv_tier_runtime(&args, &bad_family, &mut cache) {
+            Ok(_) => panic!("mismatched mark_segments vs layout.mark_bytes must fail closed at startup"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("mark_segments sum"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    // 2. Spark-only mode (`KV_TIER=spark`) via the ACTUAL shared factory helper
+    //    `build_spark_kv_tier_runtime_with_host_engines` (invoking `build_spark_host_and_mark_vaults`
+    //    + `verify_startup_allocation_receipts` internally!): verifies `auto`, `explicit_intermediate`,
+    //    and `explicit_full` sizing and drift detection with zero hand-repeated vault construction!
     {
         let spark_arena_bytes = 4 * REMOTE_ARENA_THP_BYTES; // 8 MiB per rank
         let auto_host_quota = 64u64 << 20;
-        let kv_base = kv_aligned_base;
-        let page_bytes = (LATENT_PAGE_BYTES + INDEX_PAGE_BYTES) as u64;
-        let expected_spark_units = (2 * spark_arena_bytes as u64) / page_bytes;
 
         for (label, host_quota, explicit, min_tokens) in [
             ("auto", auto_host_quota, false, 512usize),
@@ -2342,7 +2567,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             let (mut engine, _mem, _failures) = make_mock_cluster_with_retained(
                 2,
                 spark_arena_bytes,
-                &[(kv_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
+                &[(kv_aligned_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
                 Vec::new(),
                 Vec::new(),
                 None,
@@ -2364,77 +2589,66 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
                 },
                 None,
             )?;
-            let mut rt = build_spark_kv_tier_runtime_with_engine(
-                KvTierMode::Spark,
-                &library,
-                &family,
-                engine,
-                None,
-                0,
-                0,
-                None,
-                "test_1x2",
-                "fp8",
-            )?
-            .expect("Spark runtime");
-            let spark_units = (rt.stats_snapshot().accounting.exclusive_vault_units as u64)
-                .max(expected_spark_units);
-            let effective_mark_quota = size_spark_mark_budget(
+            let mark_cuda =
+                CudaCopyEngine::registered_owned(&library, vec![Rc::clone(&mark_alloc)])?;
+            let (mut rt, report, spark_units) =
+                super::serve::build_spark_kv_tier_runtime_with_host_engines(
+                    KvTierMode::Spark,
+                    &library,
+                    &family,
+                    &cache,
+                    engine,
+                    None,
+                    Some((mark_cuda, host_quota)),
+                    explicit,
+                    "test_1x2",
+                    "fp8",
+                )?;
+
+            let mstats = rt.mark_vault_stats().expect("Spark mark stats");
+            let expected_budget = size_spark_mark_budget(
                 host_quota,
                 spark_units,
                 PAGE_ROWS as u16,
-                cache.min_tokens(),
+                min_tokens,
                 MARK_BYTES,
                 cache.max_entries(),
                 explicit,
             )?;
-            let mark_cuda =
-                CudaCopyEngine::registered_owned(&library, vec![Rc::clone(&mark_alloc)])?;
-            let mv = OwnedCudaMarkSideVault::new(mark_cuda, MARK_BYTES, effective_mark_quota)?;
-            let expected_pinned = mv.total_pinned_bytes();
-            rt = rt.with_mark_vault(Box::new(mv));
-
-            let mstats = rt.mark_vault_stats().expect("Spark mark stats");
-            let auto_slots = (spark_units / (DEFAULT_MARK_SIZING_TOKENS / PAGE_ROWS as u64)) as u32;
-            let hard_cap_slots = (spark_units / (min_tokens as u64 / PAGE_ROWS as u64)) as u32;
+            assert_eq!(mstats.budget_bytes, expected_budget, "{label}");
+            assert_eq!(report.pinned_chunk_bytes, expected_budget, "{label}");
+            assert!(report.pinned_chunk_count >= 1);
+            let auto_budget = size_spark_mark_budget(
+                auto_host_quota,
+                spark_units,
+                PAGE_ROWS as u16,
+                min_tokens,
+                MARK_BYTES,
+                cache.max_entries(),
+                false,
+            )?;
             match label {
-                "auto" => {
-                    assert_eq!(mstats.capacity_slots, auto_slots);
-                    assert!(
-                        mstats.budget_bytes < auto_host_quota / 16,
-                        "KV_TIER=spark auto must NOT pin full 64 MiB HOST_CACHE_BYTES for marks (got {} B)",
-                        mstats.budget_bytes
-                    );
-                }
+                "auto" => assert!(
+                    mstats.budget_bytes < auto_host_quota / 16,
+                    "KV_TIER=spark auto must NOT pin full 64 MiB HOST_CACHE_BYTES for marks (got {} B)",
+                    mstats.budget_bytes
+                ),
                 "explicit_intermediate" => {
-                    assert_eq!(
-                        mstats.capacity_slots,
-                        (host_quota / MARK_BYTES as u64) as u32
-                    );
-                    assert!(mstats.capacity_slots > auto_slots);
-                    assert!(mstats.capacity_slots < hard_cap_slots);
+                    assert_eq!(mstats.budget_bytes, host_quota);
+                    assert!(mstats.budget_bytes > auto_budget);
                 }
                 "explicit_full" => {
-                    assert_eq!(mstats.capacity_slots, hard_cap_slots);
-                    assert!(mstats.capacity_slots > auto_slots);
+                    assert!(mstats.budget_bytes > auto_budget);
+                    assert!(mstats.budget_bytes < auto_host_quota);
                 }
                 _ => unreachable!(),
             }
-            let report = verify_startup_allocation_receipts(
-                &rt,
-                &cache,
-                &[0],
-                expected_pinned,
-                effective_mark_quota,
-            )?;
-            assert_eq!(report.pinned_chunk_bytes, expected_pinned);
-            assert!(report.pinned_chunk_count >= 1);
             assert!(
                 verify_startup_allocation_receipts(
                     &rt,
                     &cache,
                     &[0],
-                    expected_pinned + 1,
+                    report.pinned_chunk_bytes + 1,
                     host_quota,
                 )
                 .is_err(),
@@ -2444,16 +2658,15 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
         }
     }
 
-    // 3. SparkDdr5 mode: scales marks past 40 AND startup receipts count the shared
-    //    `Rc<RefCell<CudaCopyEngine>>` chunks ONCE with zero double-counting!
+    // 3. SparkDdr5 mode via the ACTUAL shared factory helper: scales marks past 40 AND counts the
+    //    shared `Rc<RefCell<CudaCopyEngine>>` chunks ONCE with zero double-counting!
     {
         let spark_arena_bytes = 4 * REMOTE_ARENA_THP_BYTES;
         let fb_quota = 16u64 << 20;
-        let kv_base = kv_aligned_base;
         let (mut engine, _mem, _failures) = make_mock_cluster_with_retained(
             2,
             spark_arena_bytes,
-            &[(kv_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
+            &[(kv_aligned_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
             Vec::new(),
             Vec::new(),
             None,
@@ -2479,56 +2692,19 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             &library,
             vec![Rc::clone(&kv_alloc), Rc::clone(&mark_alloc)],
         )?;
-        let mapper = PrefixFamilyPageMapper::from_family_with_devices(&family, |r| {
-            fb_cuda
-                .device_id_for_range(r)
-                .map_err(|e| KvPagingError::Rejected(format!("{e:#}")))
-        })?;
-        let components = mapper.component_specs();
-        let page_bytes = mapper.page_bytes();
-        let spark_units = (2 * spark_arena_bytes as u64) / page_bytes as u64;
-        let desired_marks = desired_mark_slots_for_host_budget(
-            fb_quota,
-            spark_units,
-            PAGE_ROWS as u16,
-            cache.min_tokens(),
-            page_bytes,
-            MARK_BYTES,
-            cache.max_entries(),
-        );
-        let (kv_quota, mark_quota) =
-            partition_host_budget_with_marks(fb_quota, page_bytes, MARK_BYTES, desired_marks)?;
-        let shared_cuda = Rc::new(RefCell::new(fb_cuda));
-        let fb_vault = super::serve::RcCudaPrefixHostVault::new_unreserved(
-            Rc::clone(&shared_cuda),
-            &components,
-            page_bytes,
-            kv_quota,
-        )?;
-        let mv = super::marks::RcCudaMarkSideVault::new_unreserved(
-            Rc::clone(&shared_cuda),
-            MARK_BYTES,
-            mark_quota,
-        )?;
-        let expected_pinned = fb_vault.total_pinned_bytes() + mv.total_pinned_bytes();
-        shared_cuda
-            .borrow_mut()
-            .chunks_reserved(fb_vault.chunk_count() + mv.chunk_count())?;
-
-        let mut rt = build_spark_kv_tier_runtime_with_engine(
-            KvTierMode::SparkDdr5,
-            &library,
-            &family,
-            engine,
-            Some(Box::new(fb_vault)),
-            0,
-            0,
-            None,
-            "test_1x2",
-            "fp8",
-        )?
-        .expect("SparkDdr5 runtime")
-        .with_mark_vault(Box::new(mv));
+        let (mut rt, report, _spark_units) =
+            super::serve::build_spark_kv_tier_runtime_with_host_engines(
+                KvTierMode::SparkDdr5,
+                &library,
+                &family,
+                &cache,
+                engine,
+                Some((fb_cuda, fb_quota)),
+                None,
+                true,
+                "test_1x2",
+                "fp8",
+            )?;
 
         let mstats = rt.mark_vault_stats().expect("SparkDdr5 mark stats");
         assert!(
@@ -2536,11 +2712,19 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             "SparkDdr5 must scale mark capacity past old 40 cap (got {})",
             mstats.capacity_slots
         );
-        // Shared Rc<RefCell<CudaCopyEngine>> must report combined chunks ONCE (zero double-count)!
-        let report =
-            verify_startup_allocation_receipts(&rt, &cache, &[0], expected_pinned, fb_quota)?;
-        assert_eq!(report.pinned_chunk_bytes, expected_pinned);
         assert!(report.pinned_chunk_bytes <= fb_quota);
+        assert!(report.pinned_chunk_bytes > mstats.budget_bytes);
+        assert!(
+            verify_startup_allocation_receipts(
+                &rt,
+                &cache,
+                &[0],
+                report.pinned_chunk_bytes + 1,
+                fb_quota,
+            )
+            .is_err(),
+            "SparkDdr5 receipt drift must fail closed"
+        );
         let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
     }
 

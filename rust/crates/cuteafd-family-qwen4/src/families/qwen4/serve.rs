@@ -905,4 +905,47 @@ mod bucket_vision_intent_tests {
         assert!(requested_vision_off(Rtx(Some(0)), Some(Rtx(Some(1)))).is_err());
         Ok(())
     }
+
+    #[test]
+    fn qwen4_prefix_draft_auto_resolves_off_under_kv_tier_while_on_stays_enabled() {
+        use clap::Parser;
+        use cuteafd_core::prefix::PrefixDraft;
+        use cuteafd_daemon_shared::shared::prefix::{KvTierModeArg, PrefixArgs};
+
+        #[derive(Parser)]
+        struct PrefixCli {
+            #[command(flatten)]
+            prefix: PrefixArgs,
+        }
+
+        // Default Qwen4 MoE launch with KV_TIER=off keeps PREFIX_DRAFT=auto active.
+        let off = PrefixCli::parse_from(["serve-qwen4"]);
+        assert_eq!(off.prefix.kv_tier, KvTierModeArg::Off);
+        assert_eq!(off.prefix.prefix_draft, PrefixDraft::Auto);
+        assert!(off.prefix.keeps_draft());
+
+        // With KV_TIER enabled, PREFIX_DRAFT=auto resolves to off (cold DFlash2) so Qwen4 MoE +
+        // DFlash2 + KV_TIER is accepted by default matching `cuteafd plan`, while explicit `on`
+        // still resolves true so startup validation fails closed.
+        for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+            let auto = PrefixCli::parse_from(["serve-qwen4", "--kv-tier", mode]);
+            assert_eq!(auto.prefix.prefix_draft, PrefixDraft::Auto);
+            assert!(
+                !auto.prefix.keeps_draft(),
+                "KV_TIER={mode} with default PREFIX_DRAFT=auto must resolve off for cold DFlash2"
+            );
+
+            let explicit_on = PrefixCli::parse_from([
+                "serve-qwen4",
+                "--kv-tier",
+                mode,
+                "--prefix-draft",
+                "on",
+            ]);
+            assert!(
+                explicit_on.prefix.keeps_draft(),
+                "KV_TIER={mode} with explicit PREFIX_DRAFT=on must stay true so startup fails closed"
+            );
+        }
+    }
 }

@@ -10926,7 +10926,7 @@ mod tests {
 
         // `qwen4` / `qwen4_moe` (1x/2x RTX Layers/Heads, non-BMS & BMS CarriedByMark, cold
         // DFlash2 or SPECULATOR=off): succeeds across host-ddr5/ddr5/spark/spark-ddr5; fails
-        // closed on native MTP, warm DFlash2 (`--qwen4-moe-prefix-draft`), HOST_CACHE_BYTES=0,
+        // closed on native MTP, warm DFlash2 (`--prefix-draft on`), HOST_CACHE_BYTES=0,
         // and 0 Sparks under spark/spark-ddr5.
         for (mode_flag, expected_label) in [
             ("host-ddr5", "host_ddr5"),

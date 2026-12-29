@@ -5278,10 +5278,13 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
         .unwrap());
     cache.release(&family, &p.pages).unwrap();
 
-    // Delay store ticket by 6 drives, poll budget = 1 (1 initial + 1 cancel poll -> still 4 left!).
+    // Delay store ticket by 12 drives (> default 8 polls): with poll budget = 1, the store MUST
+    // park on `ActiveEviction { inflight_tx: Some(_) }` and return `InProgress` (NOT roll back!).
+    // Then explicit cancellation (`cancel_active_eviction`) with poll budget = 1 reports
+    // `PendingCleanup` (never `DrainedClean`) while keeping source frame pinned & vault slot held!
     vault.push_fault(HostVaultFault::DelayNextTicket {
         vault_id: 0,
-        drives: 6,
+        drives: 12,
     });
     let leg_specs = [tx::StoreLegSpec {
         vault_id: 0,
@@ -5289,46 +5292,76 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
         format_tag: 1,
         subpage_rows: 64,
     }];
+    let mk_reqs = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange {
+                addr: 0,
+                bytes: 4096,
+            }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
     let out = coord
-        .evict_inactive_snapshot_to_vault(
-            &mut cache,
-            &family,
-            &mut vault,
-            None,
-            &leg_specs,
-            |_pages, legs| {
-                vec![VaultStoreReq {
-                    vault_id: legs[0].vault_id,
-                    slot: legs[0].slot,
-                    generation: legs[0].generation,
-                    bank_ranges: vec![DeviceRange {
-                        addr: 0,
-                        bytes: 4096,
-                    }],
-                    producer_ready_token: 0,
-                    device_id: 0,
-                }]
-            },
-            1,
-        )
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 1)
         .unwrap();
 
     assert!(
         matches!(
             out,
-            EvictOutcome::RolledBack {
-                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+            EvictOutcome::InProgress {
+                units_moved_this_step: 0,
+                units_moved_total: 0,
+                total_units: 1,
                 ..
             }
         ),
-        "poll budget exhaustion MUST report PendingCleanup (never quarantined: false), got {out:?}"
+        "delayed store exceeding per-step poll budget MUST park and return InProgress, got {out:?}"
     );
-    assert_eq!(coord.pending_cleanup_count(), 1);
+    assert!(
+        coord
+            .active_eviction()
+            .is_some_and(|a| a.inflight_tx.is_some()),
+        "in-flight eviction tx must be parked on ActiveEviction"
+    );
+    assert_eq!(coord.accounting().vault_writes_submitted, 1);
+    assert_eq!(coord.pending_cleanup_count(), 0);
     assert_eq!(
         cache.retained_entry_count(),
         1,
         "source snapshot must remain valid on card"
     );
+    assert!(
+        !coord.fences().is_recyclable(src_page, src_gen),
+        "source frame transport pin must remain live while parked store tx is in flight"
+    );
+    assert_eq!(
+        vault.vault_free_slots(0).unwrap(),
+        1,
+        "vault slot stays reserved while parked store tx is in flight"
+    );
+
+    // Resuming with poll budget = 1 advances the SAME parked tx (no resubmit / no restart from 0!).
+    let out2 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 1)
+        .unwrap();
+    assert!(matches!(out2, EvictOutcome::InProgress { .. }));
+    assert_eq!(
+        coord.accounting().vault_writes_submitted,
+        1,
+        "resuming parked store MUST NOT resubmit or restart from unit 0"
+    );
+
+    // Explicit cancellation while delayed store is still in flight MUST report PendingCleanup!
+    let cancel_out = coord.cancel_active_eviction(&mut vault, 1).unwrap();
+    assert!(
+        matches!(cancel_out, CancelOutcome::PendingCleanup { remaining_txs: 1 }),
+        "cancelling unfinished store MUST report PendingCleanup (never quarantined: false), got {cancel_out:?}"
+    );
+    assert_eq!(coord.pending_cleanup_count(), 1);
     assert!(
         !coord.fences().is_recyclable(src_page, src_gen),
         "source frame transport pin must remain live while tx drains in pending_cleanup"
@@ -5340,7 +5373,7 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
     );
 
     // Poll cleanup until the delayed store ticket drains cleanly -> pin & slot both released!
-    for _ in 0..8 {
+    for _ in 0..16 {
         let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
         if rep.remaining == 0 {
             assert_eq!(rep.drained_clean, 1);
@@ -5350,6 +5383,34 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
     assert_eq!(coord.pending_cleanup_count(), 0);
     assert!(coord.fences().is_recyclable(src_page, src_gen));
     assert_eq!(vault.vault_free_slots(0).unwrap(), 2);
+
+    // Also verify a delayed store (> 8 polls, e.g. 12 drives with poll budget = 8) parks on tick 1
+    // and completes cleanly on tick 2 without restarting or resubmitting!
+    vault.push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 12,
+    });
+    let writes_before = coord.accounting().vault_writes_submitted;
+    let tick1 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(tick1, EvictOutcome::InProgress { .. }));
+    assert!(coord.active_eviction().is_some_and(|a| a.inflight_tx.is_some()));
+    assert_eq!(coord.accounting().vault_writes_submitted, writes_before + 1);
+    let tick2 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(
+        matches!(tick2, EvictOutcome::MovedToVault { units_moved: 1, .. }),
+        "tick 2 must complete parked store without restarting, got {tick2:?}"
+    );
+    assert_eq!(
+        coord.accounting().vault_writes_submitted,
+        writes_before + 1,
+        "completed multi-tick delayed store must submit exactly once"
+    );
+    assert_eq!(cache.retained_entry_count(), 0);
+    assert_eq!(coord.vaulted_snapshots().len(), 1);
 }
 
 
@@ -6507,23 +6568,18 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         let ev = coord
             .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
             .unwrap();
-        assert!(matches!(
-            ev,
-            EvictOutcome::RolledBack {
-                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
-                ..
-            }
-        ));
-        assert_eq!(coord.pending_cleanup_held_pages(), vec![src_page]);
-        assert_eq!(cache.pool().refs(src_page), 2, "snapshot + pending store DMA ref");
+        assert!(matches!(ev, EvictOutcome::InProgress { .. }));
+        assert!(coord.active_eviction().is_some_and(|a| a.inflight_tx.is_some()));
+        assert_eq!(cache.pool().refs(src_page), 2, "snapshot + parked store DMA ref");
 
-        // Force cache pressure: evict ALL snapshots via `clear` and try to allocate all 3 pages!
+        // Force cache pressure: evict ALL snapshots via `clear` while store DMA is parked, and try
+        // to allocate all 3 pages!
         cache.clear(&family).unwrap();
         assert_eq!(cache.retained_entry_count(), 0);
         assert_eq!(
             cache.pool().refs(src_page),
             1,
-            "pending store DMA ref MUST keep source page allocated after snapshot eviction"
+            "parked store DMA ref MUST keep source page allocated after snapshot eviction"
         );
         assert_eq!(cache.pool().generation(src_page), src_gen, "generation must not bump");
         assert_eq!(cache.pool().free(), 2, "source page MUST NOT return to RefPagePool free list");
@@ -6531,6 +6587,21 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
             cache.admit_cold(&family, 192, 192, |pages| CpuPlacement { pages }).is_err(),
             "RefPagePool must not recycle source page while store DMA is live"
         );
+
+        // Next eviction step sees snapshot vanished -> cancels cleanly into `pending_cleanup`
+        // while continuing to pin `src_page` until DMA drains!
+        let ev_cancel = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
+        assert!(matches!(
+            ev_cancel,
+            EvictOutcome::RolledBack {
+                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+                ..
+            }
+        ));
+        assert_eq!(coord.pending_cleanup_held_pages(), vec![src_page]);
+        assert_eq!(cache.pool().refs(src_page), 1);
 
         // Drain store to quiescent completion -> NOW source page is cleanly released!
         for _ in 0..8 {
@@ -6583,15 +6654,20 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         let ev = coord
             .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
             .unwrap();
+        assert!(matches!(ev, EvictOutcome::InProgress { .. }));
+        cache.clear(&family).unwrap();
+        assert_eq!(cache.pool().refs(src_page), 1);
+
+        let ev_cancel = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
         assert!(matches!(
-            ev,
+            ev_cancel,
             EvictOutcome::RolledBack {
                 outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
                 ..
             }
         ));
-        cache.clear(&family).unwrap();
-        assert_eq!(cache.pool().refs(src_page), 1);
 
         let mut final_rep = CleanupPollReport::default();
         for _ in 0..8 {
@@ -6611,10 +6687,11 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         assert!(coord.fences().is_quarantined(src_page, src_gen));
     }
 
-    // (b) Immediate full-vault retry while a store is pending in `pending_cleanup`!
+    // (b) Immediate full-vault retry while a cancelled store is pending in `pending_cleanup`!
     //     Use a 96-token snapshot (1 complete 64-tok unit on `src_page` + 32-tok partial tail on
     //     `tail_page`) against a 1-slot vault so:
-    //     1. Unit 0 (`src_page`) parks in `pending_cleanup`, occupying the ONLY vault slot (`free=0`).
+    //     1. Unit 0 (`src_page`) starts async store (`InProgress`) and then cancels into
+    //        `pending_cleanup`, occupying the ONLY vault slot (`free=0`).
     //     2. Immediate retry sees `tail_page` still snapshot-only, picks the snapshot, and drops
     //        it cleanly (`DroppedCleanly` -> `cache.evict_snapshot`)!
     //     3. `tail_page` (no DMA) frees cleanly, while `src_page` (LIVE STORE DMA!) STAYS PINNED
@@ -6654,12 +6731,11 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         let ev1 = coord
             .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
             .unwrap();
+        assert!(matches!(ev1, EvictOutcome::InProgress { .. }));
+        let cancel_ev1 = coord.cancel_active_eviction(&mut vault, 1).unwrap();
         assert!(matches!(
-            ev1,
-            EvictOutcome::RolledBack {
-                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
-                ..
-            }
+            cancel_ev1,
+            CancelOutcome::PendingCleanup { remaining_txs: 1 }
         ));
         assert_eq!(vault.vault_free_slots(0).unwrap(), 0, "vault is now full");
         assert_eq!(cache.pool().refs(src_page), 2);

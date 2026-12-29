@@ -305,8 +305,15 @@ impl PrefixArgs {
     }
 
     /// Whether this launch's marks hold the drafter's context, for a family that can.
+    ///
+    /// Under `KV_TIER != off`, warm DFlash2 prefix rings are not vaulted, so `PREFIX_DRAFT=auto`
+    /// resolves to off (cold DFlash2) while explicit `PREFIX_DRAFT=on` still resolves to `true`
+    /// so startup validation fails closed.
     pub fn keeps_draft(&self) -> bool {
-        self.prefix_cache_entries > 0 && self.prefix_draft.keeps(self.host_cache_bytes.enabled())
+        self.prefix_cache_entries > 0
+            && self
+                .prefix_draft
+                .keeps(self.host_cache_bytes.enabled() && !self.kv_tier.into_mode().is_enabled())
     }
 
     pub fn resolve_entries(&mut self, concurrency: usize) {
@@ -1214,6 +1221,35 @@ mod tests {
                     && !caps.supports_kv_tier_spark,
                 "{local_fam}: {caps:?}"
             );
+        }
+    }
+
+    #[test]
+    fn prefix_draft_auto_resolves_off_when_kv_tier_is_enabled_while_on_stays_true() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            prefix: PrefixArgs,
+        }
+        // Default `KV_TIER=off` + `HOST_CACHE_BYTES=auto` + `PREFIX_DRAFT=auto` keeps draft rings.
+        let off_auto = Cli::parse_from(["serve"]);
+        assert!(off_auto.prefix.keeps_draft());
+
+        // Enabled `KV_TIER` treats `PREFIX_DRAFT=auto` as off (cold DFlash2), while explicit `on`
+        // stays `true` so startup validation fails closed and explicit `off` stays `false`.
+        for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+            let auto_cli = Cli::parse_from(["serve", "--kv-tier", mode, "--prefix-draft", "auto"]);
+            assert!(
+                !auto_cli.prefix.keeps_draft(),
+                "KV_TIER={mode} with PREFIX_DRAFT=auto must resolve keeps_draft() == false"
+            );
+            let on_cli = Cli::parse_from(["serve", "--kv-tier", mode, "--prefix-draft", "on"]);
+            assert!(
+                on_cli.prefix.keeps_draft(),
+                "KV_TIER={mode} with explicit PREFIX_DRAFT=on must keep keeps_draft() == true"
+            );
+            let off_cli = Cli::parse_from(["serve", "--kv-tier", mode, "--prefix-draft", "off"]);
+            assert!(!off_cli.prefix.keeps_draft());
         }
     }
 }

@@ -318,6 +318,14 @@ enum UnitEvictResult {
         lru_dropped: usize,
         release_dma_pages: Vec<u32>,
     },
+    /// Transfer still in-flight on the backing vault after the per-step poll budget: park the
+    /// `MigrationTx` and its retained DMA source pages on [`ActiveEviction`] and return
+    /// [`EvictOutcome::InProgress`] without cancelling or restarting from unit 0.
+    InFlight {
+        tx: MigrationTx,
+        lru_dropped: usize,
+        held_dma_pages: Vec<u32>,
+    },
     DropCleanly {
         release_dma_pages: Vec<u32>,
     },
@@ -1295,10 +1303,14 @@ impl KvTierCoordinator {
     /// - When a component vault is full, drops the LRU unpinned vaulted snapshot first and
     ///   retries; if no vaulted snapshot can be dropped, drops the inactive card snapshot cleanly
     ///   (`EvictOutcome::DroppedCleanly`) with zero `H_swap`, zero cooldown, and zero jam.
-    /// - If poll budget expires on a unit and cancellation does not drain within the bounded poll
-    ///   attempt, retains the `MigrationTx` safely in `pending_cleanup` and reports
-    ///   `EvictOutcome::RolledBack { outcome: CancelOutcome::PendingCleanup { .. }, .. }` (never
-    ///   dropping the handle or falsely reporting `quarantined: false`).
+    /// - When a store transfer does not finish within `max_poll_rounds` (e.g. async Spark RDMA or
+    ///   PCIe copy), parks the in-flight `MigrationTx` and its retained DMA source page refs on
+    ///   [`ActiveEviction`] and returns [`EvictOutcome::InProgress`] so subsequent ticks resume
+    ///   from the exact in-flight unit without rolling back or restarting from unit 0.
+    /// - If explicit cancellation (`cancel_active_eviction`) or an ownership-change rollback cannot
+    ///   drain within bounded cancel polls, retains the `MigrationTx` safely in `pending_cleanup`
+    ///   and reports `CancelOutcome::PendingCleanup` (never dropping the handle or falsely
+    ///   reporting `quarantined: false`).
     #[allow(clippy::too_many_arguments)]
     pub fn evict_inactive_snapshot_to_vault<E, M, F, V>(
         &mut self,
@@ -1512,15 +1524,43 @@ impl KvTierCoordinator {
 
             // Verify EVERY page in the vaulted units is SOLELY owned by this victim snapshot
             // (zero running-request refs, zero pending DMA refs, AND zero other retained inactive
-            // snapshots sharing it!).
-            let sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
+            // snapshots sharing it!). If `victim` is a `Turn` snapshot blocked ONLY by its own
+            // superseded inactive `Prompt` prefix snapshot(s), evict those superseded Prompt
+            // snapshots first so the longer Turn snapshot vaults exclusively rather than dropping!
             let total_unit_pages = complete_units
                 .checked_mul(pages_per_unit)
                 .ok_or(KvPagingError::Overflow("evict_total_unit_pages"))?;
-            let all_complete_pages_sole_owned = victim
+            let mut victim = victim;
+            let mut sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
+            let mut all_complete_pages_sole_owned = victim
                 .pages
                 .get(..total_unit_pages)
                 .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
+            if !all_complete_pages_sole_owned && victim.kind == SnapshotKind::Turn {
+                if let Some(req_pages) = victim.pages.get(..total_unit_pages) {
+                    let superseded =
+                        cache.superseded_prompt_entries_for_turn(victim.id, req_pages, keep);
+                    if !superseded.is_empty() {
+                        for pid in superseded {
+                            if cache
+                                .evict_snapshot(family, pid)
+                                .map_err(|e| KvPagingError::Prefix(e.to_string()))?
+                            {
+                                self.accounting.card_clean_drops =
+                                    self.accounting.card_clean_drops.saturating_add(1);
+                            }
+                        }
+                        if let Some(refreshed) = cache.evictable_snapshot_by_id(victim.id) {
+                            victim = refreshed;
+                            sole_owned = victim.sole_owner_pages.iter().copied().collect();
+                            all_complete_pages_sole_owned = victim
+                                .pages
+                                .get(..total_unit_pages)
+                                .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
+                        }
+                    }
+                }
+            }
             if !all_complete_pages_sole_owned {
                 // Victim shares complete-unit pages with a running request, pending DMA, or another
                 // retained inactive snapshot: drop only this victim's refs cleanly (zero duplicate
@@ -1565,19 +1605,37 @@ impl KvTierCoordinator {
         }
 
         let mut active = self.active_eviction.take().expect("active eviction set");
+        let budget = self.config.max_evict_units_per_step.max(1);
 
-        // Re-verify sole ownership, unchanged page generations, and intact mark slot before
-        // continuing an incremental eviction across steps (a running request or newly captured
-        // snapshot could have forked from `active.entry_id` between steps!).
+        // O(budget) per-step re-verification of sole ownership (accounting for any DMA refs held
+        // by a parked `active.inflight_tx`), unchanged page generations, and intact mark slot
+        // before continuing an incremental eviction across steps! Checking logical unit 0 catches
+        // any prefix fork from `active.entry_id` immediately without O(N^2) per-step full-entry
+        // rescans; a single full O(N) check runs once at final ownership flip below.
+        let step_start_idx = active.next_unit_idx.saturating_mul(active.pages_per_unit);
+        let step_end_idx = active
+            .next_unit_idx
+            .saturating_add(budget)
+            .min(active.complete_units)
+            .saturating_mul(active.pages_per_unit);
+        let root_end_idx = active.pages_per_unit.min(active.unit_pages.len());
+        let checked_indices =
+            (0..root_end_idx).chain(step_start_idx.max(root_end_idx)..step_end_idx);
         let still_sole_owned = Some(active.entry_id) != keep
-            && cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
+            && cache.is_sole_entry_owner_at(
+                active.entry_id,
+                &active.unit_pages,
+                checked_indices.clone(),
+                &active.held_cache_pages,
+            )
             && active
                 .expected_mark_slot
                 .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))
-            && active
-                .unit_frames
-                .iter()
-                .all(|&(p, g)| u64::from(cache.pool().generation(p)) == g);
+            && checked_indices.into_iter().all(|idx| {
+                active.unit_frames.get(idx).is_some_and(|&(p, g)| {
+                    u64::from(cache.pool().generation(p)) == g
+                })
+            });
         if !still_sole_owned {
             let (outcome, release_now) = vault.with_vault(cache, |v| {
                 Self::release_units_from_vault(&active.moved_units, v);
@@ -1609,7 +1667,6 @@ impl KvTierCoordinator {
             });
         }
 
-        let budget = self.config.max_evict_units_per_step.max(1);
         let mut units_moved_this_step = 0usize;
         let mut lru_dropped_this_step = 0usize;
 
@@ -1824,20 +1881,14 @@ impl KvTierCoordinator {
                         }
                     }
                     _ => {
-                        // Poll budget expired: cancel and drain within bounded cancel polls, or
-                        // retain BOTH `tx` AND `retained_dma_pages` safely in `pending_cleanup`!
-                        Self::release_units_from_vault(&active.moved_units, v);
-                        let (outcome, rel) = self.cancel_eviction_tx(
+                        // Still in-flight after the per-step poll budget: park `tx` AND its
+                        // retained DMA source pages on `ActiveEviction` just like restores do,
+                        // returning `InProgress` so the next scheduler tick resumes without
+                        // cancelling or restarting from unit 0 (`#53219` `[IMPORTANT] #1`).
+                        Ok(UnitEvictResult::InFlight {
                             tx,
-                            active.tier,
-                            retained_dma_pages,
-                            v,
-                            max_poll_rounds,
-                        )?;
-                        Ok(UnitEvictResult::RolledBack {
-                            outcome,
-                            reason: "eviction did not finalize within poll budget".into(),
-                            release_dma_pages: rel,
+                            lru_dropped,
+                            held_dma_pages: retained_dma_pages,
                         })
                     }
                 }
@@ -1872,6 +1923,17 @@ impl KvTierCoordinator {
                     active.total_vault_lru_dropped += lru_dropped;
                     lru_dropped_this_step += lru_dropped;
                     units_moved_this_step += 1;
+                }
+                UnitEvictResult::InFlight {
+                    tx,
+                    lru_dropped,
+                    held_dma_pages,
+                } => {
+                    active.inflight_tx = Some(tx);
+                    active.held_cache_pages = held_dma_pages;
+                    active.total_vault_lru_dropped += lru_dropped;
+                    lru_dropped_this_step += lru_dropped;
+                    break;
                 }
                 UnitEvictResult::DropCleanly { release_dma_pages } => {
                     self.release_or_park_cache_pages(
@@ -1946,8 +2008,13 @@ impl KvTierCoordinator {
             });
         }
 
-        // Final exclusive-ownership, mark-slot, and recyclability verification before flip!
+        // Final full-snapshot exclusive-ownership, generation, mark-slot, and recyclability
+        // verification ONCE before ownership flip (O(N) total across the whole eviction)!
         if !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
+            || !active
+                .unit_frames
+                .iter()
+                .all(|&(p, g)| u64::from(cache.pool().generation(p)) == g)
             || !active
                 .expected_mark_slot
                 .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))

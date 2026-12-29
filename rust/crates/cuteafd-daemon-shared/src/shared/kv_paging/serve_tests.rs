@@ -2754,6 +2754,10 @@ fn kv_tier_eviction_tier_failure_reports_inflight_restore_completion_and_no_hang
         BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
         _ => panic!("expected R1 admitted"),
     };
+    spark_ctrl.lock().unwrap().push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 10,
+    });
     let (conv2, p2) = match runtime.begin_vaulted_restore(
         &mut cache,
         &family,
@@ -2769,7 +2773,10 @@ fn kv_tier_eviction_tier_failure_reports_inflight_restore_completion_and_no_hang
         _ => panic!("expected R2 admitted"),
     };
 
-    // Now trigger an eviction-side non-quiescent store failure on S3!
+    // Advance one tick so R1 consumes `DelayNextTicket(10)` and both R1/R2 are actively in flight,
+    // then trigger an eviction-side non-quiescent store failure on S3!
+    let pre = runtime.poll_and_step(&mut cache, &family)?;
+    assert!(pre.completions.is_empty(), "R1/R2 must stay in flight before store failure");
     spark_ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
         vault_id: 0,
         after_drives: 1,
@@ -7795,14 +7802,21 @@ mod mark_side_payload_tests {
         cache.release(&family, &pa.pages)?;
         cache.tick();
 
-        // 2. Start a delayed store of A with `max_poll_rounds = 1` -> store times out polling,
-        //    rolls back, and parks A's in-flight store DMA + page ref in `pending_cleanup`!
+        // 2. Start a delayed store of A with `max_poll_rounds = 1` -> store parks on
+        //    `ActiveEviction { inflight_tx: Some(_) }` (`InProgress`); then protecting A via
+        //    `keep = Some(entry_a)` rolls it back and parks A's in-flight store DMA + page ref in
+        //    `pending_cleanup`!
+        let entry_a = cache.freeing_victim_snapshot(None).expect("A freeable").id;
         kv_ctrl.lock().unwrap().push_fault(HostVaultFault::DelayNextTicket {
             vault_id: 0,
             drives: 5,
         });
-        assert!(matches!(
+        assert_eq!(
             rt.ensure_free_pages(&mut cache, &family, pages, None)?,
+            EvictStepResult::InProgress
+        );
+        assert!(matches!(
+            rt.ensure_free_pages(&mut cache, &family, pages, Some(entry_a))?,
             EvictStepResult::RolledBack { .. }
         ));
         let qa = extend_query(&tokens_a);
@@ -8472,7 +8486,6 @@ mod mark_side_payload_tests {
         struct RepeatingRollbackSealVault {
             inner: HostDdr5Vault,
             delay_seals: Arc<AtomicBool>,
-            seal_delay_drives: u32,
         }
         impl BackingVault for RepeatingRollbackSealVault {
             fn tier(&self) -> BackingTier {
@@ -8507,9 +8520,11 @@ mod mark_side_payload_tests {
             }
             fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
                 if self.delay_seals.load(Ordering::SeqCst) {
-                    self.inner.push_fault(HostVaultFault::DelayNextTicket {
+                    self.inner.push_fault(HostVaultFault::FailNextTicket {
                         vault_id: req.vault_id,
-                        drives: self.seal_delay_drives,
+                        after_drives: 0,
+                        quiescent: true,
+                        reason: "transient store rollback without tier down".into(),
                     });
                 }
                 self.inner.submit_seal(req)
@@ -8558,10 +8573,6 @@ mod mark_side_payload_tests {
         let kv_vault = RepeatingRollbackSealVault {
             inner: family.make_kv_vault(16),
             delay_seals: Arc::clone(&delay_seals),
-            // With `max_poll_rounds_per_step = 1`, drive #1 (store poll) decrements 2->1 and
-            // drive #2 (cancel poll) decrements 1->0 without completing, parking the tx in
-            // `pending_cleanup`; drive #3 on the next tick's Step 1 drains it cleanly (`drained_clean = 1`).
-            seal_delay_drives: 2,
         };
         let mark_vault = family.make_mark_vault((4 * MARK_BYTES) as u64)?;
         let mapper = PrefixFamilyPageMapper::from_family(&family)?;
@@ -8652,14 +8663,26 @@ mod mark_side_payload_tests {
         };
         family.live_slot_marks.lock().unwrap()[1].fill(0xCC);
 
-        // 4. Step tick-by-tick: every tick after tick 1 drains the prior rolled-back cleanup
-        //    (`drained_clean == 1`) and immediately parks a fresh rollback; the stall guard MUST
-        //    still trigger within `MAX_MARK_SLOT_EVICT_STALLS + 2` ticks and emit `Ready`!
+        // 4. Step tick-by-tick: pin S2's frame with a transient GPU fence around each rolled-back
+        //    store so every tick parks a fresh rollback in `pending_cleanup` and the next tick's
+        //    Step 1 drains it cleanly (`drained_clean == 1`); the stall guard MUST still trigger
+        //    within `MAX_MARK_SLOT_EVICT_STALLS` ticks and emit `Ready`!
+        let s2_frame = (p2.pages[0], u64::from(cache.pool().generation(p2.pages[0])));
         let max_ticks = crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS + 2;
         let mut ticks_to_ready = None;
         let mut ready_meta = None;
         let mut drained_clean_ticks = 0usize;
+        let mut prev_fence: Option<ConsumerEventId> = None;
         for tick in 1..=max_ticks {
+            if let Some(ev) = prev_fence.take() {
+                rt.retire_gpu_step(ev);
+            }
+            // Pin S2's frame on odd ticks so the rolled-back store parks in `pending_cleanup`,
+            // then retire before even ticks so Step 1 drains it (`drained_clean == 1`) while Step
+            // 2 rolls back cleanly — proving `drained_clean == 1` never resets stalls!
+            if tick % 2 == 1 {
+                prev_fence = Some(rt.pin_gpu_step(0, vec![s2_frame])?);
+            }
             let rep = rt.poll_and_step(&mut cache, &family)?;
             if rep.cleanup.drained_clean > 0 {
                 drained_clean_ticks += 1;
@@ -8684,11 +8707,16 @@ mod mark_side_payload_tests {
                 "tick {tick} must keep S1 parked until stall bound is reached"
             );
             assert!(rt.has_blocking_work());
-            assert_eq!(
-                rt.coordinator().pending_cleanup_holding_card_pages_count(),
-                1,
-                "tick {tick} must have parked the rolled-back store tx in pending_cleanup"
-            );
+            if tick % 2 == 1 {
+                assert_eq!(
+                    rt.coordinator().pending_cleanup_holding_card_pages_count(),
+                    1,
+                    "odd tick {tick} must have parked the rolled-back store tx in pending_cleanup"
+                );
+            }
+        }
+        if let Some(ev) = prev_fence.take() {
+            rt.retire_gpu_step(ev);
         }
 
         let ready_tick = ticks_to_ready.expect(
@@ -8702,8 +8730,8 @@ mod mark_side_payload_tests {
         assert!(ready_tick <= max_ticks);
         assert!(
             drained_clean_ticks
-                >= (crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize) - 1,
-            "expected repeated cleanup drains on ticks 2..={ready_tick}, observed {drained_clean_ticks}"
+                >= (crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize) / 2,
+            "expected repeated cleanup drains on even ticks, observed {drained_clean_ticks}"
         );
         assert_eq!(rt.pending_ready_mark_restore_count(), 0);
         assert!(
@@ -8743,10 +8771,9 @@ mod mark_side_payload_tests {
         assert_eq!(cache.mark_arena_free(), 1);
         cache.release(&family, &p1_restored.pages)?;
 
-        // 6. One final `poll_and_step` drains the last tick's parked rollback tx, leaving
-        //    `has_blocking_work() == false` and every GPU page + host mark slot reclaimed cleanly!
+        // 6. Final `poll_and_step` leaves `has_blocking_work() == false` and every GPU page +
+        //    host mark slot reclaimed cleanly!
         let drain_rep = rt.poll_and_step(&mut cache, &family)?;
-        assert_eq!(drain_rep.cleanup.drained_clean, 1);
         assert_eq!(drain_rep.cleanup.remaining, 0);
         assert_eq!(rt.coordinator().pending_cleanup_count(), 0);
         assert!(
@@ -8780,7 +8807,6 @@ mod mark_side_payload_tests {
         struct DelayNonFirstUnitSealVault {
             inner: HostDdr5Vault,
             delayed_addrs: Arc<Mutex<BTreeSet<u64>>>,
-            seal_delay_drives: u32,
             unit0_seals: Arc<AtomicUsize>,
             delayed_seals: Arc<AtomicUsize>,
         }
@@ -8820,9 +8846,11 @@ mod mark_side_payload_tests {
                 if !delayed.is_empty() {
                     if req.bank_ranges.iter().any(|r| delayed.contains(&r.addr)) {
                         self.delayed_seals.fetch_add(1, Ordering::SeqCst);
-                        self.inner.push_fault(HostVaultFault::DelayNextTicket {
+                        self.inner.push_fault(HostVaultFault::FailNextTicket {
                             vault_id: req.vault_id,
-                            drives: self.seal_delay_drives,
+                            after_drives: 0,
+                            quiescent: true,
+                            reason: "unit 1 transient rollback".into(),
                         });
                     } else {
                         self.unit0_seals.fetch_add(1, Ordering::SeqCst);
@@ -8877,9 +8905,6 @@ mod mark_side_payload_tests {
         let kv_vault = DelayNonFirstUnitSealVault {
             inner: family.make_kv_vault(16),
             delayed_addrs: Arc::clone(&delayed_addrs),
-            // With `max_poll_rounds_per_step = 1`, unit 1 exceeds store poll (2->1) and cancel
-            // poll (1->0), parking in `pending_cleanup` and draining cleanly on the next tick.
-            seal_delay_drives: 2,
             unit0_seals: Arc::clone(&unit0_seals),
             delayed_seals: Arc::clone(&delayed_seals),
         };
@@ -8982,15 +9007,26 @@ mod mark_side_payload_tests {
 
         // 4. Step tick-by-tick:
         //    - Odd tick `2*k - 1`: unit 0 commits cleanly (`InProgress`, `next_unit_idx == 1`),
-        //      leaving `mark_slot_evict_stalls` UNCHANGED at `k - 1` (never reset on restart!).
-        //    - Even tick `2*k`: unit 1 rolls back and parks cleanup, advancing stalls to `k`.
+        //      leaving `mark_slot_evict_stalls` UNCHANGED at `k - 1` (never reset on restart!),
+        //      while Step 1 drains the prior even tick's parked unit-1 cleanup (`drained_clean == 1`).
+        //    - Even tick `2*k`: unit 1 fails quiescently under a transient GPU fence, rolling back
+        //      and parking cleanup, advancing stalls to `k`.
         //    - On tick `2 * MAX_MARK_SLOT_EVICT_STALLS`, breakout fires deterministically!
+        let s2_unit1_frame = (p2.pages[1], u64::from(cache.pool().generation(p2.pages[1])));
         let expected_ready_tick = 2 * crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS;
         let max_ticks = expected_ready_tick + 4;
         let mut ticks_to_ready = None;
         let mut ready_meta = None;
         let mut drained_clean_ticks = 0usize;
+        let mut unit1_fence: Option<ConsumerEventId> = None;
         for tick in 1..=max_ticks {
+            if tick % 2 == 1 {
+                if let Some(ev) = unit1_fence.take() {
+                    rt.retire_gpu_step(ev);
+                }
+            } else {
+                unit1_fence = Some(rt.pin_gpu_step(0, vec![s2_unit1_frame])?);
+            }
             let rep = rt.poll_and_step(&mut cache, &family)?;
             if rep.cleanup.drained_clean > 0 {
                 drained_clean_ticks += 1;
@@ -9076,6 +9112,9 @@ mod mark_side_payload_tests {
         );
         assert_eq!(rt.pending_ready_mark_restore_count(), 0);
         assert_eq!(rt.mark_slot_evict_stalls(), 0);
+        if let Some(ev) = unit1_fence.take() {
+            rt.retire_gpu_step(ev);
+        }
         assert!(
             rt.coordinator().tier_health(BackingTier::HostDdr5).is_active(),
             "backing vault stayed Active throughout repeated multi-unit rollbacks"

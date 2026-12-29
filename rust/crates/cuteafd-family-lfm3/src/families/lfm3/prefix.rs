@@ -298,6 +298,10 @@ impl PrefixFamily for Prefix<'_> {
             })
             .collect()
     }
+    // NOTE(#1583): if LFM3 adds drafter rings into its prefix marks (growing `layout.mark_bytes`),
+    // `mark_segments` must cover every ring segment so the summed byte length matches
+    // `layout.mark_bytes` (validated fail-closed at KV_TIER startup), or `kv_tier_spec` must
+    // refuse `KV_TIER` when drafter rings are carried in marks.
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
         self.caches
             .iter()

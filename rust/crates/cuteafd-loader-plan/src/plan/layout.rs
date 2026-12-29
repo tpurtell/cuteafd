@@ -486,8 +486,15 @@ impl LayoutOptions {
     }
 
     /// Whether `family`'s prefix marks hold the drafter's context, if it can keep it.
+    ///
+    /// Under `KV_TIER != off`, warm DFlash2 prefix rings are not vaulted, so `PREFIX_DRAFT=auto`
+    /// resolves to off (cold DFlash2) while explicit `PREFIX_DRAFT=on` still resolves to `true`
+    /// so plan validation fails closed.
     pub fn keeps_draft(&self, family: &str) -> bool {
-        self.prefix_entries(family) > 0 && self.prefix_draft.keeps(self.host_cache_bytes != Some(0))
+        self.prefix_entries(family) > 0
+            && self
+                .prefix_draft
+                .keeps(self.host_cache_bytes != Some(0) && !self.kv_tier.is_enabled())
     }
 
     pub fn glm_draft_sequences(&self) -> u64 {
@@ -2334,5 +2341,34 @@ mod spark_capacity_tests {
             .expect("valid Spark rank count must plan cleanly");
         assert!(ok.per_rank_arena_bytes > 0);
         assert_eq!(ok.spark_plan.per_rank_accounting.other_bytes(), 0);
+    }
+
+    #[test]
+    fn layout_options_keeps_draft_auto_resolves_off_under_kv_tier() {
+        use cuteafd_core::prefix::{KvTierPlanMode, PrefixDraft};
+        let mut opts = LayoutOptions::default();
+        opts.prefix_draft = PrefixDraft::Auto;
+        opts.kv_tier = KvTierPlanMode::Off;
+        assert!(opts.keeps_draft("qwen4_moe"));
+
+        for mode in [
+            KvTierPlanMode::Spark,
+            KvTierPlanMode::SparkDdr5,
+            KvTierPlanMode::HostDdr5,
+        ] {
+            opts.kv_tier = mode;
+            opts.prefix_draft = PrefixDraft::Auto;
+            assert!(
+                !opts.keeps_draft("qwen4_moe"),
+                "plan LayoutOptions::keeps_draft must treat PREFIX_DRAFT=auto as off under KV_TIER={mode:?}"
+            );
+            opts.prefix_draft = PrefixDraft::On;
+            assert!(
+                opts.keeps_draft("qwen4_moe"),
+                "explicit PREFIX_DRAFT=on must remain true so plan validation fails closed"
+            );
+            opts.prefix_draft = PrefixDraft::Off;
+            assert!(!opts.keeps_draft("qwen4_moe"));
+        }
     }
 }

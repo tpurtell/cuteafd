@@ -1904,6 +1904,110 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         })
     }
 
+    /// O(`indices.len()`) check that retained entry `id` still exists, still owns the exact
+    /// physical pages at the checked logical indices, and holds EVERY remaining pool reference to
+    /// those pages aside from explicit DMA page references (`held_dma_pages`, retained via
+    /// [`Self::retain_pages_for_dma`]) held by an in-flight eviction of `id`.
+    ///
+    /// Avoids quadratic per-step full-entry rescans during multi-unit evictions while preserving
+    /// immediate detection of prefix forks (by checking logical unit 0 plus the current step's
+    /// pages) before a single full [`Self::is_sole_entry_owner`] verification at final flip.
+    pub fn is_sole_entry_owner_at(
+        &self,
+        id: EntryId,
+        unit_pages: &[u32],
+        indices: impl IntoIterator<Item = usize>,
+        held_dma_pages: &[u32],
+    ) -> bool {
+        let Some(entry) = self.entries.get(&id) else {
+            return false;
+        };
+        if entry.pages.len() < unit_pages.len() {
+            return false;
+        }
+        let mark_pages = entry.mark_pages();
+        for idx in indices {
+            let Some(&p) = unit_pages.get(idx) else {
+                return false;
+            };
+            if entry.pages[idx] != p {
+                return false;
+            }
+            let mark_refs = mark_pages.iter().filter(|&&mp| mp == p).count() as u32;
+            let dma_refs = held_dma_pages.iter().filter(|&&dp| dp == p).count() as u32;
+            let expected = 1u32.saturating_add(mark_refs).saturating_add(dma_refs);
+            if self.pool.refs(p) != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True if `kind`'s retained bank already holds an exact-token snapshot matching `tokens`
+    /// (used by KV tiering to distinguish exact-token replacement from unvaulted card eviction).
+    pub fn has_exact_snapshot(&self, kind: SnapshotKind, tokens: &[u32]) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.kind == kind && e.tokens.as_slice() == tokens)
+    }
+
+    /// Returns inactive `SnapshotKind::Prompt` entries that are strict token prefixes of retained
+    /// `SnapshotKind::Turn` entry `turn_id`, share at least one page in `required_pages`, and
+    /// whose eviction makes `turn_id` the sole remaining pool owner of EVERY page in
+    /// `required_pages` (zero running-request refs, zero pending DMA refs, and zero third-party
+    /// snapshot refs).
+    ///
+    /// Prevents a conversation's own superseded Prompt snapshot from blocking its longer Turn
+    /// snapshot from vaulting cleanly when the Turn bank evicts ahead of the Prompt bank.
+    pub fn superseded_prompt_entries_for_turn(
+        &self,
+        turn_id: EntryId,
+        required_pages: &[u32],
+        keep: Option<EntryId>,
+    ) -> Vec<EntryId> {
+        let Some(turn) = self.entries.get(&turn_id) else {
+            return Vec::new();
+        };
+        if turn.kind != SnapshotKind::Turn || required_pages.is_empty() {
+            return Vec::new();
+        }
+        let req_set: std::collections::BTreeSet<u32> = required_pages.iter().copied().collect();
+        let candidates: Vec<EntryId> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, e)| {
+                (id != turn_id
+                    && Some(id) != keep
+                    && e.kind == SnapshotKind::Prompt
+                    && e.tokens.len() <= turn.tokens.len()
+                    && turn.tokens.starts_with(&e.tokens)
+                    && e.pages.iter().chain(e.mark_pages()).any(|p| req_set.contains(p)))
+                .then_some(id)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut combined_refs: BTreeMap<u32, u32> = BTreeMap::new();
+        for &p in turn.pages.iter().chain(turn.mark_pages()) {
+            *combined_refs.entry(p).or_default() += 1;
+        }
+        for &cid in &candidates {
+            let entry = &self.entries[&cid];
+            for &p in entry.pages.iter().chain(entry.mark_pages()) {
+                *combined_refs.entry(p).or_default() += 1;
+            }
+        }
+        let becomes_sole_owner = required_pages.iter().all(|p| {
+            let owned = combined_refs.get(p).copied().unwrap_or(0);
+            owned > 0 && owned == self.pool.refs(*p)
+        });
+        if !becomes_sole_owner {
+            return Vec::new();
+        }
+        candidates
+    }
+
     /// Evict a previously selected retained snapshot after its exclusive move-out completes (or
     /// when dropping an un-vaultable inactive snapshot under full-card + full-vault pressure).
     /// Returns `Ok(true)` if the entry existed and was evicted.

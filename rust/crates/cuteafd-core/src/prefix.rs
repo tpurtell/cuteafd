@@ -2011,7 +2011,7 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         supports_kv_tier_host_ddr5: true,
         supports_kv_tier_spark: true,
         requires_host_mark_budget: true,
-        summary_reason: "qwen4 (qwen4 / qwen4_moe) supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted GDN/PLE/index-tail (+ optional BMS open-page) positional marks and Frontier metadata bounded within HOST_CACHE_BYTES when native MTP is off (--mtp 0), warm DFlash2 rings (--qwen4-moe-prefix-draft) are off, and ELASTIC_VMM=off (draft-off and cold DFlash2 supported; #1521)",
+        summary_reason: "qwen4 (qwen4 / qwen4_moe) supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted GDN/PLE/index-tail (+ optional BMS open-page) positional marks and Frontier metadata bounded within HOST_CACHE_BYTES when native MTP is off (--mtp 0), warm DFlash2 rings (PREFIX_DRAFT=on) are off (PREFIX_DRAFT=auto resolves off under KV_TIER), and ELASTIC_VMM=off (draft-off and cold DFlash2 supported; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "step5",

@@ -657,21 +657,58 @@ impl<P: Placement, D> Prefill<'_, P, D> {
     }
 
     fn retire<M: Clone + Default, F: PrefixFamily<M, Placement = P>, E: cuteafd_hostcache::copy::CopyEngine>(
-        &mut self, family: &F, cache: &mut PrefixCache<E, M>, slots: &mut Vec<i32>, name: &str,
+        &mut self, family: &F, cache: &mut PrefixCache<E, M>,
+        mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'_, E, M>>,
+        slots: &mut Vec<i32>, name: &str,
         error: &anyhow::Error, cancel: impl FnOnce() -> Result<()>,
-    ) {
+    ) -> Option<DeferredKvTierCapture<P>>
+    where
+        P: Clone,
+    {
         if self.failure == PrefillFailure::Evicted {
             tracing::warn!("elastic sidecar prefill evicted: {error:#}");
             let _ = self.job.events.send(Err(NativeFailure::ElasticUnavailable(format!("{error:#}"))));
             slots.push(self.placement.slot());
             cache.pool_mut_release_evicted(self.placement.units());
-            return;
+            return None;
         }
         if self.failure == PrefillFailure::Cancelled {
             self.ticket.cancel();
             if self.placement.len() == self.done && self.done > self.resume && !probe::cold(&self.job.probe) {
+                let capture_blocked = kv_tier.as_deref_mut().is_some_and(|tier| {
+                    match tier.ensure_capture_room(cache, family, SnapshotKind::Prompt) {
+                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => true,
+                        Ok(_) => false,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "kv_tier ensure_capture_room failed before parking cancelled prefill");
+                            false
+                        }
+                    }
+                });
+                if capture_blocked {
+                    return Some(DeferredKvTierCapture {
+                        kind: SnapshotKind::Prompt,
+                        park: true,
+                        rows: self.keys.tokens()[..self.done].to_vec(),
+                        spans: self.keys.spans().to_vec(),
+                        after: After::default(),
+                        session: self.ticket.session(),
+                        placement: self.placement.clone(),
+                        generated: 0,
+                    });
+                }
                 cache.capture_session(self.ticket.session());
-                if let Err(error) = cache.park_media(family, &self.keys.tokens()[..self.done], self.keys.spans(), &self.placement) {
+                if let Err(error) = capture_with_kv_tier_drop_tracking(
+                    cache,
+                    family,
+                    kv_tier,
+                    SnapshotKind::Prompt,
+                    true,
+                    &self.keys.tokens()[..self.done],
+                    self.keys.spans(),
+                    &self.placement,
+                    After::default(),
+                ) {
                     tracing::warn!("parking a cancelled prefill: {error:#}");
                 }
             }
@@ -686,6 +723,7 @@ impl<P: Placement, D> Prefill<'_, P, D> {
         } else {
             release(family, cache, slots, &self.placement, name, cancel);
         }
+        None
     }
 }
 
@@ -1535,8 +1573,17 @@ fn finish_point<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
             continue;
         }
         cache.capture_session(p.ticket.session());
-        if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
-            p.keys.spans(), &p.placement, After::default()) {
+        if let Err(error) = capture_with_kv_tier_drop_tracking(
+            cache,
+            family,
+            kv_tier.as_deref_mut(),
+            SnapshotKind::Prompt,
+            false,
+            &p.keys.tokens()[..point],
+            p.keys.spans(),
+            &p.placement,
+            After::default(),
+        ) {
             tracing::warn!("snapshot point {point} not retained: {error:#}");
         }
     }
@@ -1920,6 +1967,60 @@ async fn await_with_pending_handshake<F: std::future::Future>(fut: F) -> F::Outp
     .await
 }
 
+/// Retiring request capture (`Turn`, finished `Prompt`, or cancelled-prefill `park_media`)
+/// parked while a bounded KV-tier eviction finishes vacating its target bank or GPU `MarkArena`
+/// across scheduler ticks without blocking active decodes or dropping an unvaulted snapshot
+/// (`#53219` `[IMPORTANT] #1 & #2`, `[NIT] #6`).
+struct DeferredKvTierCapture<P> {
+    kind: SnapshotKind,
+    park: bool,
+    rows: Vec<u32>,
+    spans: Vec<cuteafd_engine::media::MediaSpan>,
+    after: After,
+    session: Option<String>,
+    placement: P,
+    generated: usize,
+}
+
+/// Runs `PrefixCache::capture_media` or `park_media` and records any unvaulted card snapshot
+/// evictions performed directly by `PrefixCache` (for example after `NoEvictableVictim` or a
+/// genuine rollback) into `kv_tier`'s `card_clean_drops` counter.
+#[allow(clippy::too_many_arguments)]
+fn capture_with_kv_tier_drop_tracking<
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+    E: cuteafd_hostcache::copy::CopyEngine,
+>(
+    cache: &mut PrefixCache<E, M>,
+    family: &F,
+    mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'_, E, M>>,
+    kind: SnapshotKind,
+    park: bool,
+    rows: &[u32],
+    spans: &[cuteafd_engine::media::MediaSpan],
+    placement: &F::Placement,
+    after: After,
+) -> std::result::Result<bool, cuteafd_engine::prefix::PrefixError> {
+    let evictions_before = cache.stats().evictions;
+    let replaces_exact = kv_tier
+        .as_ref()
+        .is_some_and(|_| cache.has_exact_snapshot(kind, rows));
+    let res = if park {
+        cache.park_media(family, rows, spans, placement)
+    } else {
+        cache.capture_media(family, kind, rows, spans, placement, after)
+    };
+    if let Some(tier) = kv_tier.as_deref_mut() {
+        let extra = cache
+            .stats()
+            .evictions
+            .saturating_sub(evictions_before)
+            .saturating_sub(u64::from(replaces_exact));
+        tier.record_unvaulted_card_drops(cache, extra);
+    }
+    res
+}
+
 /// Returning conversation currently restoring its vaulted KV units non-blocking via
 /// `KvTierRuntime` while active GPU requests keep stepping uninterrupted.
 struct PendingVaultRestore<'a, 'g, B: Backend<'a>> {
@@ -1937,8 +2038,11 @@ struct PendingVaultRestore<'a, 'g, B: Backend<'a>> {
 }
 
 /// Non-blocking per-tick progression of `#1521` KV tiering: handles client cancellation of
-/// restoring requests, drives `KvTierRuntime::poll_and_step`, promotes `Ready` restores into
-/// `prefills` with exact restored KV pages + retained logits, and fails closed on restore errors.
+/// restoring requests, drives `KvTierRuntime::poll_and_step`, completes any parked retiring
+/// captures (`deferred_captures`) once bounded eviction vacates their bank/mark slot, promotes
+/// `Ready` restores into `prefills`, and fails closed on restore errors.
+///
+/// Returns `Ok(true)` if this call executed the tick's bounded eviction step.
 #[allow(clippy::too_many_arguments)]
 fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
     kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
@@ -1951,13 +2055,14 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
     media: &mut MediaAdmission<Prompt, B::Encoder>,
     prefills: &mut PrefillQueue<Prefill<'g, B::Placement, B::Draft>>,
     in_flight_restores: &mut std::collections::BTreeMap<u64, PendingVaultRestore<'a, 'g, B>>,
+    deferred_captures: &mut std::collections::VecDeque<DeferredKvTierCapture<B::Placement>>,
     free_slots: &mut Vec<i32>,
     accepted_events: &mut AcceptedEvents,
     admissions: &mut u64,
     sidecar_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(tier) = kv_tier else {
-        return Ok(());
+        return Ok(false);
     };
 
     // 1. Cancel any restoring conversation whose client disconnected before completion.
@@ -2000,10 +2105,68 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
         Ok(report) => report,
         Err(err) => {
             tracing::warn!(error = %err, "kv_tier poll_and_step returned error");
-            return Ok(());
+            return Ok(false);
         }
     };
+    let mut eviction_stepped = report.eviction_stepped;
     free_slots.extend(report.released_state_slots);
+
+    // 2b. Complete parked retiring captures (`Turn`, finished `Prompt`, or cancelled-prefill
+    //     `park_media`) once their target bank and GPU `MarkArena` have room, executing at most
+    //     ONE bounded eviction step per tick so active decodes are never stalled (`#53219` #1/#2).
+    while let Some(front) = deferred_captures.front() {
+        let kind = front.kind;
+        let room_ready = if !tier.needs_capture_room(cache, kind) {
+            true
+        } else if eviction_stepped || tier.coordinator().active_eviction().is_some() {
+            false
+        } else {
+            eviction_stepped = true;
+            match tier.ensure_capture_room(cache, family, kind) {
+                Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => false,
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::warn!(error = %err, ?kind, "kv_tier ensure_capture_room failed for deferred capture");
+                    true
+                }
+            }
+        };
+        if !room_ready {
+            break;
+        }
+        let cap = deferred_captures.pop_front().expect("checked front");
+        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn)?;
+        cache.capture_session(cap.session);
+        match capture_with_kv_tier_drop_tracking(
+            cache,
+            family,
+            Some(tier),
+            cap.kind,
+            cap.park,
+            &cap.rows,
+            &cap.spans,
+            &cap.placement,
+            cap.after,
+        ) {
+            Ok(true) => {
+                tracing::debug!(kind = ?cap.kind, frontier = cap.rows.len(), park = cap.park, "deferred kv_tier snapshot retained");
+            }
+            Ok(false) => {
+                if cap.kind == SnapshotKind::Turn {
+                    cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, cap.generated);
+                }
+            }
+            Err(error) => {
+                if cap.kind == SnapshotKind::Turn {
+                    cache.note_unmarked_turn(UnmarkedTurn::CaptureError, cap.generated);
+                }
+                tracing::warn!(kind = ?cap.kind, "deferred snapshot not retained: {error:#}");
+            }
+        }
+        release(family, cache, free_slots, &cap.placement, geometry.family, || {
+            engine.cancel(&cap.placement)
+        });
+    }
 
     // 3. Finalize completed or failed restores.
     for completion in report.completions {
@@ -2231,7 +2394,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
             }
         }
     }
-    Ok(())
+    Ok(eviction_stepped)
 }
 
 /// Deterministic bounded teardown of `#1521` KV tiering on scheduler exit (clean or fault).
@@ -2244,11 +2407,16 @@ fn shutdown_kv_tier<'a, 'g, B: Backend<'a>>(
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
     family: &B::Prefix,
     in_flight_restores: &mut std::collections::BTreeMap<u64, PendingVaultRestore<'a, 'g, B>>,
+    deferred_captures: &mut std::collections::VecDeque<DeferredKvTierCapture<B::Placement>>,
     accepted_events: &mut AcceptedEvents,
 ) -> Result<()> {
     let Some(tier) = kv_tier else {
         return Ok(());
     };
+    for cap in deferred_captures.drain(..) {
+        let _ = engine.cancel(&cap.placement);
+        let _ = cache.release(family, cap.placement.units());
+    }
     let mut remaining = Vec::with_capacity(in_flight_restores.len());
     for (conv_id, pending) in std::mem::take(in_flight_restores) {
         let _ = pending.ready.job().job.events.send(Err(NativeFailure::Worker(
@@ -2411,6 +2579,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     // Decoding requests waiting for KV pages: they keep their slot and units, skip rounds.
     let mut stalled: Vec<Active<'_, B::Placement, B::Draft>> = Vec::new();
     let mut in_flight_restores: std::collections::BTreeMap<u64, PendingVaultRestore<'_, '_, B>> = std::collections::BTreeMap::new();
+    let mut deferred_captures: std::collections::VecDeque<DeferredKvTierCapture<B::Placement>> = std::collections::VecDeque::new();
     let kv_tier_wakeup = kv_tier.as_ref().map(|t| t.scheduler_wakeup());
     let (mut requests, mut generated_total, mut admissions) = (0u64, 0u64, 0u64);
     let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
@@ -2451,7 +2620,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
         if kv_tier.is_some() {
-            progress_kv_tier(
+            let eviction_stepped = progress_kv_tier(
                 kv_tier.as_mut(),
                 engine,
                 &geometry,
@@ -2462,29 +2631,32 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 media,
                 &mut prefills,
                 &mut in_flight_restores,
+                &mut deferred_captures,
                 &mut free_slots,
                 &mut accepted_events,
                 &mut admissions,
                 sidecar_turn.as_deref(),
             )?;
-            if let Some(tier) = kv_tier.as_mut() {
-                let min_tok = cache.min_tokens().max(1);
-                let active_prompt_capture = prefills.iter().any(|p| {
-                    !probe::cold(&p.job.probe)
-                        && (!p.plan.points.is_empty()
-                            || (p.resume < p.tokens.len() && p.tokens.len() >= min_tok))
-                });
-                let active_turn_capture = active.iter().any(|a| {
-                    !probe::cold(&a.job.probe)
-                        && a.placement.len().saturating_add(1) >= min_tok
-                });
-                if let Err(err) = tier.step_capture_headroom(
-                    cache,
-                    family,
-                    active_prompt_capture,
-                    active_turn_capture,
-                ) {
-                    tracing::warn!(error = %err, "kv_tier proactive capture headroom eviction failed");
+            if !eviction_stepped && deferred_captures.is_empty() {
+                if let Some(tier) = kv_tier.as_mut() {
+                    let min_tok = cache.min_tokens().max(1);
+                    let active_prompt_capture = prefills.iter().any(|p| {
+                        !probe::cold(&p.job.probe)
+                            && (!p.plan.points.is_empty()
+                                || (p.resume < p.tokens.len() && p.tokens.len() >= min_tok))
+                    });
+                    let active_turn_capture = active.iter().any(|a| {
+                        !probe::cold(&a.job.probe)
+                            && a.placement.len().saturating_add(1) >= min_tok
+                    });
+                    if let Err(err) = tier.step_capture_headroom(
+                        cache,
+                        family,
+                        active_prompt_capture,
+                        active_turn_capture,
+                    ) {
+                        tracing::warn!(error = %err, "kv_tier proactive capture headroom eviction failed");
+                    }
                 }
             }
         }
@@ -2508,9 +2680,10 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             anyhow::bail!("all scheduler state slots permanently quarantined by unproven KV tier DMA");
         }
         let admit_cap = max_sequences.min(usable_slots);
-        while active.len() + stalled.len() + prefills.len() + in_flight_restores.len() < admit_cap {
+        while active.len() + stalled.len() + prefills.len() + in_flight_restores.len() + deferred_captures.len() < admit_cap {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty()
                 || !in_flight_restores.is_empty()
+                || !deferred_captures.is_empty()
                 || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
             let kv = kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
                 |ready| {
@@ -2519,7 +2692,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     closed
                 });
             let remaining = admit_cap - active.len() - stalled.len() - prefills.len()
-                - in_flight_restores.len();
+                - in_flight_restores.len() - deferred_captures.len();
             let ready = match poll_admission(kv, &mut followers, &prefills, remaining) {
                 AdmissionPoll::Blocked => break,
                 AdmissionPoll::Ready(ready) => ready,
@@ -2763,6 +2936,24 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let identity = family.record_format();
             let filter_fn: Option<&dyn Fn(&B::Meta, usize) -> bool> =
                 engine.needs_snapshot_filter(request_neural).then_some(&compatible as &dyn Fn(&B::Meta, usize) -> bool);
+            // If an immediate follow-up extends a retiring snapshot parked in `deferred_captures`,
+            // wait for that capture to publish (releasing its placement & bumping release_epoch)
+            // so same-conversation follow-ups get an exact hit while unrelated prompts admit immediately.
+            if !cold
+                && !deferred_captures.is_empty()
+                && deferred_captures
+                    .iter()
+                    .any(|c| ready.job().keys.tokens().starts_with(&c.rows))
+            {
+                drop(holding);
+                match kv_waiter.defer_until_release(ready, true, cache.pool().release_epoch()) {
+                    Ok(()) => break,
+                    Err(ready) => {
+                        reject(&mut accepted_events, &ready, "KV tier deferred capture pending".into());
+                        continue;
+                    }
+                }
+            }
             // Opt-in `#1521` KV tiering returning-conversation / vaulted-prefix restore path.
             // Completely skipped when `kv_tier` is `None` (`KV_TIER=off`, zero overhead).
             if let Some(tier) = kv_tier.as_mut() {
@@ -2860,6 +3051,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 media,
                                 &mut prefills,
                                 &mut in_flight_restores,
+                                &mut deferred_captures,
                                 &mut free_slots,
                                 &mut accepted_events,
                                 &mut admissions,
@@ -3270,7 +3462,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     } else {
                         None
                     };
-                    p.retire(family, cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
+                    if let Some(deferred) = p.retire(family, cache, kv_tier.as_mut(), &mut free_slots, geometry.family, error, || engine.cancel(&placement)) {
+                        deferred_captures.push_back(deferred);
+                    }
                     accepted_events.retire(&p.job.events);
                     continue;
                 }
@@ -3310,6 +3504,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
                 let mut turn_closed_error: Option<anyhow::Error> = None;
+                let mut prompt_capture_blocked = false;
                 let mut retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, placement: &B::Placement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
                         match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
@@ -3324,10 +3519,21 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                         }
                                     }
                                 });
-                                if !capture_blocked {
+                                if capture_blocked {
+                                    prompt_capture_blocked = true;
+                                } else {
                                     cache.capture_session(session.clone());
-                                    if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, prompt, &spans, placement,
-                                        After::from_logits(logits, true)) {
+                                    if let Err(error) = capture_with_kv_tier_drop_tracking(
+                                        cache,
+                                        family,
+                                        kv_tier.as_mut(),
+                                        SnapshotKind::Prompt,
+                                        false,
+                                        prompt,
+                                        &spans,
+                                        placement,
+                                        After::from_logits(logits, true),
+                                    ) {
                                         tracing::warn!("prompt snapshot not retained: {error:#}");
                                     }
                                 }
@@ -3364,7 +3570,26 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         if request.emit_first(|placement| retain_prompt(cache, placement), &mut requests, &mut generated_total) {
                             accepted_events.retire(&request.job.events);
                             if turn_closed_error.is_none() {
-                                release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                                let deferred = prompt_capture_blocked
+                                    .then(|| {
+                                        let (rows, logits) = (prompt.clone()?, logits.as_deref()?);
+                                        Some(DeferredKvTierCapture {
+                                            kind: SnapshotKind::Prompt,
+                                            park: false,
+                                            rows,
+                                            spans: spans.clone(),
+                                            after: After::from_logits(logits, true),
+                                            session: session.clone(),
+                                            placement: request.placement.clone(),
+                                            generated: 0,
+                                        })
+                                    })
+                                    .flatten();
+                                if let Some(deferred) = deferred {
+                                    deferred_captures.push_back(deferred);
+                                } else {
+                                    release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                                }
                             }
                         } else {
                             active.push(request);
@@ -3429,6 +3654,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 && stalled.is_empty()
                 && prefills.is_empty()
                 && in_flight_restores.is_empty()
+                && deferred_captures.is_empty()
                 && media.is_empty()
                 && kv_waiter.len() == 0
                 && followers.is_empty()
@@ -3438,6 +3664,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             }
             if let Some(wake) = kv_tier_wakeup.as_ref().filter(|_| {
                 !in_flight_restores.is_empty()
+                    || !deferred_captures.is_empty()
                     || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work())
             }) {
                 runtime.block_on(async {
@@ -3557,7 +3784,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 experts_s = phases[1], "request complete");
             engine.log_table_stats("decode");
             (lane.steps, lane.verify_s, lane.timing) = (0, 0.0, DraftTiming::default());
-            if let Some(row) = &request.turn {
+            let mut deferred_turn_capture: Option<DeferredKvTierCapture<B::Placement>> = None;
+            if let Some(row) = request.turn.take() {
                 // The conversation so far: every committed row (the last token is not in it).
                 let rows = &request.keyed_history[..request.placement.len()];
                 let spans = request.placement.spans();
@@ -3573,11 +3801,36 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     }
                 });
                 if capture_blocked {
-                    cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated);
+                    let rows_vec = rows.to_vec();
+                    let spans_vec = spans.to_vec();
+                    let session = request.ticket.session();
+                    let generated = request.generated;
+                    if let Err(error) = request.keep_reply(&tokenizer) {
+                        tracing::warn!("reply tokens not kept: {error:#}");
+                    }
+                    deferred_turn_capture = Some(DeferredKvTierCapture {
+                        kind: SnapshotKind::Turn,
+                        park: false,
+                        rows: rows_vec,
+                        spans: spans_vec,
+                        after: After::from_logits(&row, true),
+                        session,
+                        placement: request.placement.clone(),
+                        generated,
+                    });
                 } else {
                     cache.capture_session(request.ticket.session());
-                    match cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
-                        After::from_logits(row, true)) {
+                    match capture_with_kv_tier_drop_tracking(
+                        cache,
+                        family,
+                        kv_tier.as_mut(),
+                        SnapshotKind::Turn,
+                        false,
+                        rows,
+                        spans,
+                        &request.placement,
+                        After::from_logits(&row, true),
+                    ) {
                         Ok(true) => tracing::debug!(frontier = rows.len(), generated = request.generated, "turn snapshot retained"),
                         Ok(false) => cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated),
                         Err(error) => {
@@ -3585,12 +3838,16 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             tracing::warn!("turn snapshot not retained: {error:#}");
                         }
                     }
-                }
-                if let Err(error) = request.keep_reply(&tokenizer) {
-                    tracing::warn!("reply tokens not kept: {error:#}");
+                    if let Err(error) = request.keep_reply(&tokenizer) {
+                        tracing::warn!("reply tokens not kept: {error:#}");
+                    }
                 }
             }
-            release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            if let Some(deferred) = deferred_turn_capture {
+                deferred_captures.push_back(deferred);
+            } else {
+                release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            }
         }
         cache.tick();
         if kv_tier.is_some() {
@@ -3605,13 +3862,15 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 media,
                 &mut prefills,
                 &mut in_flight_restores,
+                &mut deferred_captures,
                 &mut free_slots,
                 &mut accepted_events,
                 &mut admissions,
                 sidecar_turn.as_deref(),
             )?;
         }
-        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty();
+        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty()
+            && in_flight_restores.is_empty() && deferred_captures.is_empty();
         if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],
             Instant::now()) {
             publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
@@ -3636,6 +3895,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             cache,
             family,
             &mut in_flight_restores,
+            &mut deferred_captures,
             &mut accepted_events,
         );
         if let Err(error) = &kv_tier_shutdown {
@@ -5323,7 +5583,7 @@ mod probed_decode_tests {
             }
             for (member, outcome) in group.iter_mut().zip(outcomes) {
                 if let Err(error) = outcome {
-                    member.retire(&family, &mut cache, &mut slots, "fixture", &error, || Ok(()));
+                    member.retire(&family, &mut cache, None, &mut slots, "fixture", &error, || Ok(()));
                 }
             }
             if failed {
