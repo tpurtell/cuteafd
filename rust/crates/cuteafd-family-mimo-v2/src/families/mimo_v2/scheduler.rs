@@ -59,6 +59,8 @@ pub(super) struct MimoDraftState {
 }
 
 impl MimoDraftState {
+    /// On a whole-prompt hit with an assigned but empty ring, MiMo can
+    /// draft from the anchor alone. Without a slot it stays target-only.
     fn restore_dflash(&mut self, ring_slot: Option<usize>, valid_from: usize) {
         self.ring_slot = ring_slot;
         self.valid_from = valid_from;
@@ -1447,7 +1449,7 @@ mod tests {
             profile: RefCell<[f64; 2]>,
             row_logits: fn(usize, usize) -> Vec<f32>,
             draft_rounds: Cell<usize>,
-            accept_commits: Cell<usize>,
+            multirow_commits: Cell<usize>,
         }
 
         impl<'a> ScriptedMimoBackend<'a> {
@@ -1563,7 +1565,9 @@ mod tests {
                         if v.neural && v.seq.mtp_mode {
                             // Drive production `MimoDraftState::commit_mtp_verified` on every accepted speculative step.
                             v.seq.commit_mtp_verified(v.start, v.rows, kept, next)?;
-                            self.accept_commits.set(self.accept_commits.get() + 1);
+                            if kept > 1 {
+                                self.multirow_commits.set(self.multirow_commits.get() + 1);
+                            }
                         }
                     }
                 }
@@ -1590,7 +1594,7 @@ mod tests {
                 profile: RefCell::new([0.0; 2]),
                 row_logits,
                 draft_rounds: Cell::new(0),
-                accept_commits: Cell::new(0),
+                multirow_commits: Cell::new(0),
             };
             // Note: free_slots pops from back (0..4 rev -> 0, 1, 2, 3 in admission order).
             let specs = [
@@ -1655,7 +1659,7 @@ mod tests {
             )?;
             if drafts_on {
                 assert!(backend.draft_rounds.get() > 0, "speculative run must invoke Backend::draft");
-                assert!(backend.accept_commits.get() > 0, "production accept/commit_mtp_verified must run");
+                assert!(backend.multirow_commits.get() > 0, "MTP must commit at least one drafted row beyond the anchor");
             }
 
             let mut results = Vec::with_capacity(4);

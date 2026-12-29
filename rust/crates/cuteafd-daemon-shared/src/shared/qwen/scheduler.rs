@@ -4040,7 +4040,8 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let mut proposals: Vec<Vec<u32>> = match shared.as_mut().filter(|_| neural) {
         None => vec![Vec::new(); active.len()],
         Some(policy) => {
-            // A whole-prompt prefix hit drafts at once when its drafter rings were restored; otherwise after its first step.
+            // A whole-prompt hit supplies an anchor. The backend decides whether
+            // that anchor can be used before any new context row is committed.
             let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)|
                 (a.ticket.id(), if a.draft.pending_rows() == 0 { 0 } else { limit })).collect();
             let depths = policy.plan(&requests, geometry.decode_rows);

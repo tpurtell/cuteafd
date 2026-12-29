@@ -620,7 +620,8 @@ struct GlmfDraftState {
 impl GlmfDraftState {
     /// Applies the restored drafter ring state at `frontier`: warm (`Some(first)`)
     /// marks the drafter ready immediately so a whole-prompt hit drafts on step 0;
-    /// cold (`None`) starts empty at `frontier`.
+    /// cold (`None`) waits one target step to fill the assigned ring. MiMo
+    /// can already draft from the anchor in an empty ring.
     fn restore_context(&mut self, frontier: usize, context_start: Option<usize>) {
         if let Some(first) = context_start {
             self.inner.valid_from = first;
@@ -643,6 +644,32 @@ impl GlmfDraftState {
     }
 }
 
+/// Keep the scheduler index when compacting a mixed batch for the drafter.
+fn draft_members(sequences: &mut [DraftSeq<'_, GlmfPlacement, GlmfDraftState>]) -> Vec<(usize, DflashSeq)> {
+    let mut wanted = Vec::new();
+    for (n, seq) in sequences.iter_mut().enumerate() {
+        seq.seq.inner.confidence.clear();
+        if seq.depth == 0 {
+            continue;
+        }
+        let Some(slot) = seq.seq.ring_slot else { continue };
+        if !seq.seq.inner.ready {
+            continue;
+        }
+        let Some(anchor) = seq.seq.inner.anchor else { continue };
+        wanted.push((
+            n,
+            DflashSeq {
+                slot,
+                anchor,
+                position: seq.placement.len,
+                valid_from: seq.seq.inner.valid_from,
+            },
+        ));
+    }
+    wanted
+}
+
 /// What a verify round leaves of the requests that go on or whose turn is retained: a turn snapshot
 /// holds the KDA state and the drafter's context at the kept length, so a finished request commits
 /// its last rows to both as well.
@@ -654,6 +681,17 @@ struct Kept {
 }
 
 impl Kept {
+    fn from_verified(verified: &[Verified<'_, GlmfPlacement, GlmfDraftState, ()>]) -> Self {
+        let mut round = Kept::default();
+        for v in verified.iter() {
+            if let Some((keep, _)) = v.kept {
+                let ring = v.neural.then_some(v.seq.ring_slot).flatten();
+                round.keep(v.placement.slot, ring, v.first_row, v.start, keep);
+            }
+        }
+        round
+    }
+
     /// `rows` verified rows of a request from verify row `offset` on, at positions from `start` on.
     fn keep(&mut self, kda: i32, ring: Option<usize>, offset: usize, start: usize, rows: usize) {
         self.commits.push((kda, offset, rows));
@@ -1473,27 +1511,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             return Ok(vec![Vec::new(); sequences.len()]);
         };
         let started = Instant::now();
-        let mut wanted = Vec::new();
-        for (n, seq) in sequences.iter_mut().enumerate() {
-            seq.seq.inner.confidence.clear();
-            if seq.depth == 0 {
-                continue;
-            }
-            let Some(slot) = seq.seq.ring_slot else { continue };
-            if !seq.seq.inner.ready {
-                continue;
-            }
-            let Some(anchor) = seq.seq.inner.anchor else { continue };
-            wanted.push((
-                n,
-                DflashSeq {
-                    slot,
-                    anchor,
-                    position: seq.placement.len,
-                    valid_from: seq.seq.inner.valid_from,
-                },
-            ));
-        }
+        let wanted = draft_members(sequences);
         let mut out = vec![Vec::new(); sequences.len()];
         for batch in wanted.chunks(drafter.max_batch_sequences()) {
             let draft_seqs: Vec<DflashSeq> = batch.iter().map(|&(_, s)| s).collect();
@@ -1565,14 +1583,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             }
             // A retained finished turn (`v.finished && v.kept.is_some()`) captures both KDA state and
             // the drafter's rings at its kept length, so commit its last verified rows to both.
-            let mut round = Kept::default();
-            for v in verified.iter() {
-                if let Some((keep, _)) = v.kept {
-                    let ring = v.neural.then_some(v.seq.ring_slot).flatten();
-                    round.keep(v.placement.slot, ring, v.first_row, v.start, keep);
-                }
-            }
-            let Kept { commits, context } = round;
+            let Kept { commits, context } = Kept::from_verified(verified);
             if speculative {
                 self.engine.commit(&commits)?;
                 for v in verified.iter_mut() {
@@ -1936,6 +1947,42 @@ mod scheduler_contract_tests {
     }
 
     #[test]
+    fn mixed_step_keeps_both_kda_commits_but_only_the_assigned_ring_gets_taps() {
+        let mut first = GlmfPlacement::new(vec![0], 5);
+        let mut second = GlmfPlacement::new(vec![1], 7);
+        first.len = 16;
+        second.len = 64;
+        second.ring = Some(2);
+        let mut plain = GlmfDraftState::default();
+        plain.finish_prefill(0, None, Some(11));
+        let mut warm = GlmfDraftState { ring_slot: second.ring, ..Default::default() };
+        warm.restore_context(64, Some(32));
+        warm.close(21);
+        assert_eq!((plain.pending_rows(), warm.pending_rows()), (0, 1));
+        let members = draft_members(&mut [
+            DraftSeq { placement: &first, seq: &mut plain, depth: 0 },
+            DraftSeq { placement: &second, seq: &mut warm, depth: 2 },
+        ]);
+        assert_eq!(members.len(), 1);
+        let (index, d) = members[0];
+        assert_eq!((index, d.slot, d.position, d.valid_from, d.anchor), (1, 2, 64, 32, 21));
+
+        // The first request verifies its anchor. The second retains a finished
+        // turn with one accepted draft and one rejected draft.
+        let kept = Kept::from_verified(&[
+            Verified { placement: &mut first, seq: &mut plain, start: 16, first_row: 0, history: (),
+                rows: &[11], kept: Some((1, 12)), finished: false, neural: true },
+            Verified { placement: &mut second, seq: &mut warm, start: 64, first_row: 1, history: (),
+                rows: &[21, 22, 23], kept: Some((2, 24)), finished: true, neural: true },
+        ]);
+        assert_eq!(kept.commits, [(5, 0, 1), (7, 1, 2)]);
+        assert_eq!(kept.context, [
+            ContextRow { tap_row: 1, slot: 2, position: 64 },
+            ContextRow { tap_row: 2, slot: 2, position: 65 },
+        ]);
+    }
+
+    #[test]
     fn prefix_draft_lifecycle_is_preserved_on_shared_scheduler() {
         let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
         for required in [
@@ -1948,7 +1995,6 @@ mod scheduler_contract_tests {
             "fn abort_admit(&self, slot: i32)",
             "GlmfPlacement { ring, ..GlmfPlacement::new(units, slot) }",
             "drafter.context_start(ring, frontier)",
-            "round.keep(v.placement.slot, ring, v.first_row, v.start, keep);",
         ] {
             assert!(prod.contains(required), "glm5_flash/serve.rs missing PREFIX_DRAFT invariant `{required}`");
         }
