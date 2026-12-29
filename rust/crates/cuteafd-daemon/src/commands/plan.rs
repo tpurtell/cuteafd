@@ -5463,7 +5463,7 @@ mod tests {
         }
     }
 
-    /// Settings-only plans check installed int8 support before a restart.
+    /// Settings-only plans check checkpoint eligibility. The layout checks installed programs.
     #[test]
     fn settings_only_plan_refuses_int8_prefill_the_checkpoint_cannot_run() {
         use cuteafd_loader_placement::plan::testing;
@@ -5471,10 +5471,13 @@ mod tests {
         for (config, runs) in [
             (testing::v41_exl3_config(testing::V41_EXL3_MIN), true),
             (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3"})), false),
-            (testing::glm5_flash_config(2), false), (testing::qwen4_moe_mc_config("mul1", 4), false),
+            (testing::glm5_flash_config(2), false),
+            (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3", "codebook": "mul1"})), true),
+            (testing::qwen4_moe_mc_config("mul1", 4), true),
+            (testing::qwen4_moe_mc_config("mul1", 2), true),
             (testing::qwen4_config(2), false), (testing::kimi_k3_config(), false),
         ] {
-            for (value, refused) in [("auto", false), ("exact", false), ("int8", !runs)] {
+            for (value, refused) in [("auto", false), ("exact", false), ("int8", !runs), ("rtx:int8", !runs)] {
                 let dir = tempfile::tempdir().unwrap();
                 std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
                 let launch = dir.path().join("launch.config");

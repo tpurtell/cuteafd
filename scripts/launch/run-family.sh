@@ -5208,11 +5208,9 @@ audio_encoder_hash=""
   ((${#deployment_peers[@]} == 0)) || deployment_args+=(--deployment-peers "$(IFS=,; printf '%s' "${deployment_peers[*]}")")
   restart_stopped=""
   previous_csv=""
-  # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given
-  # twice, rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the
-  # old workers gone, refuses a package without the programs.
+  # Check the checkpoint and part syntax without probing worker memory.
   if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then release_kv_record_check "${exl3_request[@]}"; fi
-  if ((restart && !dry_run)); then
+  restart_generic_services() {
     if ((configured_ranks > 0)); then
       # Capture the previous coordinator's --peers and --engram-peers BEFORE removing the
       # container so switching to local experts or a 0-selected-rank plan can still discover
@@ -5259,14 +5257,26 @@ audio_encoder_hash=""
       done
     fi
     restart_stopped=1
-  fi
-  spark_memory_samples=""
-  if ((dry_run == 0 && ranks > 0)) && [[ "$backend" != local && ( -z "$(get SPARK_MEMORY_CAP)" || "$family" == ernie55_flash ) ]]; then
-    sample_hosts=()
-    for ((rank = 0; rank < ranks; rank++)); do sample_hosts+=("$(get "SPARK_${rank}_HOST")"); done
-    spark_memory_samples="$(release_spark_memory_samples "${sample_hosts[@]}")" || exit 1
-    deployment_args+=(--spark-memory-samples "$spark_memory_samples")
-    family_args+=(--spark-memory-samples "$spark_memory_samples")
+  }
+  sample_generic_spark_memory() {
+    spark_memory_samples=""
+    if ((dry_run == 0 && ranks > 0)) && [[ "$backend" != local && ( -z "$(get SPARK_MEMORY_CAP)" || "$family" == ernie55_flash ) ]]; then
+      sample_hosts=()
+      for ((rank = 0; rank < ranks; rank++)); do sample_hosts+=("$(get "SPARK_${rank}_HOST")"); done
+      spark_memory_samples="$(release_spark_memory_samples "${sample_hosts[@]}")" || exit 1
+      deployment_args+=(--spark-memory-samples "$spark_memory_samples")
+      family_args+=(--spark-memory-samples "$spark_memory_samples")
+    fi
+  }
+  # Only the layout knows whether Sparks will actually host experts. Check routed
+  # INT8 programs with cold budgets before stopping a working deployment (#912).
+  check_restart_layout=0
+  if ((restart && !dry_run)) && [[ "$family" == glm5_flash || "$family" == qwen4_moe ]] &&
+      [[ "$fitq_prefill" == int8 || "$fitq_prefill" == *rtx:int8* || "$fitq_prefill" == *sparks:int8* ]]; then
+    check_restart_layout=1
+  else
+    if ((restart && !dry_run)); then restart_generic_services; fi
+    sample_generic_spark_memory
   fi
   [[ -z "$(get KV_POOL_SIZE)" ]] || deployment_args+=(--kv-pool-size "$(get KV_POOL_SIZE)")
   shared_deployment_args
@@ -5342,6 +5352,27 @@ audio_encoder_hash=""
       "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
+  if ((check_restart_layout)); then
+    # The old coordinator still holds host memory. Neither fits nor the exit
+    # status determines admission here. Read only program refusals, including
+    # errors emitted before the planner can produce a deployment report.
+    preflight_err="$(mktemp "$plan_config_dir/int8-check-XXXXXX")"
+    preflight_json="$(deployment_plan 2>"$preflight_err")" || :
+    preflight_hints="$(jq -r '.report.hints[]? | if type == "object" then .what else . end' \
+      <<<"$preflight_json" 2>/dev/null || :)"
+    preflight_stderr="$(<"$preflight_err")"
+    rm -f "$preflight_err"
+    [[ -z "$preflight_stderr" ]] || printf '%s\n' "$preflight_stderr" >&2
+    if refusal="$(grep -F -e 'EXL3_PREFILL=int8 needs int8 prefill programs' \
+        -e 'int8 prefill needs this export' -e 'only some of the INT8 prefill programs' \
+        -e 'MUL1 int8 prefill runs programs of the form' -e 'export activations differ from routed prefill int8' \
+        <<<"$preflight_hints"$'\n'"$preflight_stderr")"; then
+      release_die "$refusal; nothing was stopped"
+    fi
+    restart_generic_services
+    # Admission still uses fresh samples after the old workers release memory.
+    sample_generic_spark_memory
+  fi
   plan_json="$(deployment_plan)"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }

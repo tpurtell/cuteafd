@@ -1117,6 +1117,16 @@ mod tests {
         let kit = tempfile::tempdir()?;
         let manifest = kit.path().join("PROGRAMS.json");
         crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mul1", [4, 5]);
+        // Isolate the Spark check from the A16-only RTX fixture. Settings accept
+        // MUL1, but the two-rank Spark census has no INT8 prefill siblings.
+        let requested = "rtx:int8".parse::<Request>().map_err(anyhow::Error::msg)?;
+        requested.check_checkpoint(dir.path(), "qwen4_moe", Some(cuteafd_loader_io::Exl3Codebook::Mul1))?;
+        let rtx = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Request::Exact)?;
+        let error = rtx.with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, requested)
+            .err().expect("two Spark ranks accepted MUL1 INT8 prefill without programs");
+        let reason = format!("{error:#}");
+        assert!(reason.contains(&catalog.model_name()) && reason.contains("the MUL1 expert package this layout runs has none"),
+            "{reason}");
         let mut workspaces = Vec::new();
         for (request, policy) in [(Request::Auto, Policy::Exact), (Request::Exact, Policy::Exact)] {
             let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, request)?

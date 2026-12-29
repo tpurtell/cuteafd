@@ -1443,12 +1443,13 @@ exec python3 -c "$code" "$@"
     deployment_stub.write_text(inspect.getsource(fake_resolved_settings) + "\n" + """import json, os, re, subprocess, sys
 args = sys.argv[1:]
 def check_exl3_prefill(request):
-    # Request::check_checkpoint for the families that take the key: V4.1's MUL1 experts, FITQ ones elsewhere.
+    # Request::check_checkpoint permits both codebooks for GLM Flash and Qwen4 MoE.
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     codebook = "mul1" if checkpoint.get("model_type") == "deepseek_v41" else "fitq"
     qcfg = checkpoint.get("quantization_config") or {}
     declared = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
-    if request == "int8" and declared != codebook:
+    mul1 = declared == "mul1" and checkpoint.get("model_type") in ("glm5_next", "glm5_flash", "qwen4_moe")
+    if request == "int8" and declared != codebook and not mul1:
         print("Error: test/model: EXL3_PREFILL=int8 needs int8 prefill programs", file=sys.stderr)
         sys.exit(2)
     # Request::from_str: a part given twice, and rtx and sparks apart, are refused.
@@ -1875,6 +1876,10 @@ family, _, first, last = described
 ranks = int(os.environ["STUB_PREFERRED_RANKS"] if os.environ["STUB_FORCE_PREFERRED"] else value("--spark-ranks", os.environ["STUB_PREFERRED_RANKS"]))
 peers = value("--deployment-peers", "").split(",")[:ranks] if ranks else []
 report = json.loads(os.environ["STUB_ENCODER_PLAN"])
+if "--spark-memory-samples" not in args and os.environ.get("STUB_COLD_PLAN"):
+    report = json.loads(os.environ["STUB_COLD_PLAN"])
+    if report.get("error"):
+        sys.exit(report["error"])
 report.update(spark_ranks=ranks)
 if family == "mimo_v2":
     report["prefill_lanes"] = 3
@@ -3595,21 +3600,38 @@ def test_parts_the_plan_refuses_are_refused_before_a_restart_stops_anything(tmp_
     assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
 
 
-def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path):
+@pytest.mark.parametrize("value", ["int8", "rtx:int8"])
+def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value):
     config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4, "codebook": "mul1"}}
-    keys = EXL3_PREFILL_KEYS + "EXL3_PREFILL=int8\n"
-    result = _family_launch_result(tmp_path, config, "test/glmf", keys, restart=True)
-    assert result.returncode != 0 and "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped" in result.stderr, result.stderr
-    assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
+    keys = EXL3_PREFILL_KEYS + f"RTX_EXPERT_LAYERS=0\nEXL3_PREFILL={value}\n"
+    refusal = "test/glmf: EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"
+    cold = {"error": refusal} if value == "int8" else {"fits": False, "hints": [{"what": refusal}]}
+    result = _family_launch_result(tmp_path, config, "test/glmf", keys, restart=True,
+        extra_env={"STUB_COLD_PLAN": json.dumps(cold)})
+    assert result.returncode != 0 and refusal in result.stderr, result.stderr
+    _nothing_stopped(result)
+    assert "cuteafd-phase0-tcp-expertd-h0" not in result.stderr
+    plan, = _deployment_plans(result)
+    assert plan[plan.index("--spark-ranks") + 1] == "2" and plan[plan.index("--exl3-prefill") + 1] == value
     probe = next(line for line in result.stderr.splitlines() if "--resolve-settings-only" in line)
     assert _kv_flag(probe, "--speculator") == "off"
     assert _kv_flag(probe, "--config") == "/run/cuteafd-kv-check.config"
     mount = next(arg for arg in shlex.split(probe) if arg.endswith(":/run/cuteafd-kv-check.config:ro"))
     assert not Path(mount.split(":")[0]).exists()
-    (tmp_path / "fitq").mkdir()
-    result = _family_launch_result(tmp_path / "fitq", GLMF_FITQ_CONFIG, "test/glmf", keys, restart=True)
-    assert result.returncode == 0 and _deployment_plans(result), result.stderr
-    assert "docker rm -f" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_int8_restart_admits_memory_only_after_stopping_old_workers(tmp_path, fits):
+    keys = EXL3_PREFILL_KEYS + "EXL3_PREFILL=rtx:int8\n"
+    cold = {"fits": False, "hints": [{"what": "glm5_flash coordinator host memory shortfall 1024 bytes"}]}
+    final = {"fits": fits, "hints": [] if fits else [{"what": "post-stop host memory shortfall"}]}
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", keys, restart=True,
+        encoder_plan=final, extra_env={"STUB_COLD_PLAN": json.dumps(cold)})
+    assert (result.returncode == 0) == fits, result.stderr
+    before, after = _deployment_plans(result)
+    assert "--spark-memory-samples" not in before and after.count("--spark-memory-samples") == 1
+    assert result.stderr.index("--deployment ") < result.stderr.index("cuteafd-phase0-tcp-expertd-h0") < result.stderr.index("--spark-memory-samples")
+    assert ("post-stop host memory shortfall" in result.stderr) == (not fits), result.stderr
 
 
 ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
