@@ -2843,6 +2843,12 @@ whether a key is accepted at all, not whether all its values are supported.
 Kimi, Hy4-flash, Hy4, MiniMax and Ling-3.3. Other families reject an explicit key instead of accepting a no-op;
 the `/experts` placeholder remains available without telemetry.
 
+With `--expert-swap-boundary on`, `cuteafd plan` disables automatic drafting
+(unset or `auto`) on GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash
+and Qwen4 MoE. It prints a note and skips the default drafter download check.
+Explicit drafter or MTP requests remain incompatible with online swaps.
+The `off` and `static` modes keep the usual drafting defaults.
+
 Speculator (`SPECULATOR`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling | Ling-3.3 |

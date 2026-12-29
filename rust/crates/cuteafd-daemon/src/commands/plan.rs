@@ -1890,6 +1890,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             args.attention.core_view,
         )?;
     }
+    let paging_override = paging_disables_auto_draft(&args, family, &cfg);
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     validate_plan_kv_tier(&args, family)?;
@@ -1899,7 +1900,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
-    if family == "glm5_flash" {
+    if paging_override {
+        settings.insert("speculator".into(), setting(cuteafd_core::launch_settings::selected(
+            None, None, args.speculator.clone(), PAGING_DRAFT_NOTE)));
+    } else if family == "glm5_flash" {
         settings.insert("speculator".into(), setting(cuteafd_core::launch_settings::glmf_speculator(
             (requested_speculator != "auto" || args.explicit_settings.contains("speculator")).then_some(requested_speculator.as_str()), cfg.get("SPECULATOR").map(String::as_str))));
     }
@@ -2533,8 +2537,35 @@ fn apply_declared_native_mtp_policy(
     Ok(())
 }
 
+const PAGING_DRAFT_NOTE: &str = "EXPERT_SWAP_BOUNDARY=on disables automatic drafting";
+
+fn paging_disables_auto_draft(args: &PlanArgs, family: &str,
+    cfg: &std::collections::BTreeMap<String, String>) -> bool {
+    if args.expert_swap_boundary != cuteafd_core::expert_cache::ExpertSwapBoundary::On
+        || !matches!(family, "glm5_flash" | "glm54" | "hy4_flash" | "nemochonk" | "ling33" | "qwen4_moe")
+        || args.speculator != "auto" || args.no_speculator || args.include_speculator
+        || args.drafter_snapshot.is_some() || args.role.as_deref() == Some("drafter")
+        || cfg.get("SPECULATOR_MODEL_ID").is_some_and(|model| !model.is_empty())
+    {
+        return false;
+    }
+    // GLM Flash lets an explicit CLI auto override the configuration.
+    if family == "glm5_flash" {
+        return args.explicit_settings.contains("speculator")
+            || cfg.get("SPECULATOR").is_none_or(|v| v.is_empty() || v == "auto");
+    }
+    cfg.get("SPECULATOR").map_or_else(|| !cfg.contains_key("DSPARK"), |v| v == "auto")
+}
+
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    // Decide before probing default drafter files. Later inventory/layout passes see off.
+    if paging_disables_auto_draft(args, family, cfg) {
+        eprintln!("note: {PAGING_DRAFT_NOTE}");
+        args.speculator = "off".into();
+        args.native_mtp_layers = 0;
+        return Ok(());
+    }
     let family_entry = cuteafd_loader::plan::family_registry::by_id(family);
     let declared_mtp = family_entry.and_then(|entry| entry.native_mtp());
     if family == "kimi_k3" {
@@ -3295,6 +3326,44 @@ mod tests {
     }
 
     #[test]
+    fn online_expert_swaps_disable_only_automatic_drafting() {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary::{Off, On, Static};
+        let target = tempfile::tempdir().unwrap();
+        let dir = target.path();
+        let empty = std::collections::BTreeMap::new();
+        for (family, named) in [
+            ("glm5_flash", "dflash2"), ("glm54", "dflash2"), ("hy4_flash", "dfly2"),
+            ("ling33", "dspark"), ("qwen4_moe", "mtp"), ("qwen4_moe", "dflash2"),
+        ] {
+            let mut request = args(dir, 1, false);
+            request.expert_swap_boundary = On;
+            request.hf_home = Some(dir.to_owned());
+            for config in [empty.clone(), std::collections::BTreeMap::from([("SPECULATOR".into(), "auto".into())])] {
+                let mut auto = request.clone();
+                resolve_speculator(&mut auto, dir, family, &config).unwrap();
+                assert_eq!(auto.speculator, "off", "{family}");
+                assert_eq!(auto.native_mtp_layers, 0);
+                assert!(!paging_disables_auto_draft(&auto, family, &config));
+            }
+            // Leave named requests intact for the family's placement refusal.
+            let config = std::collections::BTreeMap::from([("SPECULATOR".into(), named.into())]);
+            resolve_speculator(&mut request, dir, family, &config).unwrap();
+            assert_eq!(request.speculator, named, "{family}");
+        }
+        for mode in [Off, Static] {
+            let mut request = args(dir, 1, false);
+            request.expert_swap_boundary = mode;
+            resolve_speculator(&mut request, dir, "glm54", &empty).unwrap();
+            assert_eq!(request.speculator, "dflash2");
+        }
+        let mut request = args(dir, 1, false);
+        request.expert_swap_boundary = On;
+        request.drafter_snapshot = Some(dir.join("draft"));
+        resolve_speculator(&mut request, dir, "ling33", &empty).unwrap();
+        assert_eq!(request.speculator, "dspark");
+    }
+
+    #[test]
     fn nemochonk_speculator_defaults_to_mtp_when_weights_present() {
         let with_index = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3305,6 +3374,14 @@ mod tests {
             with_index.path().join("consolidated.safetensors.index.json"),
             r#"{"weight_map":{"mtp_linear.weight":"consolidated-0001-of-0001.safetensors"}}"#,
         ).unwrap();
+        for (selected, expected, depth) in [("auto", "off", 0), ("mtp", "mtp", 3)] {
+            let mut request = args(with_index.path(), 4, false);
+            request.expert_swap_boundary = cuteafd_core::expert_cache::ExpertSwapBoundary::On;
+            request.speculator = selected.into();
+            resolve_speculator(&mut request, with_index.path(), "nemochonk", &Default::default()).unwrap();
+            assert_eq!(request.speculator, expected);
+            assert_eq!(request.native_mtp_layers, depth);
+        }
         let without_mtp = tempfile::tempdir().unwrap();
         std::fs::write(without_mtp.path().join("params.json"), r#"{"dim":3072}"#).unwrap();
         std::fs::write(
