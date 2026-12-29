@@ -799,6 +799,7 @@ impl<'a> GlmfEngine<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::target_attention_plan;
 
     /// FITQ programs name their row-scale ABI, as an export does.
     fn tag_fitq_abi(entries: &mut [serde_json::Value]) {
@@ -993,7 +994,8 @@ mod tests {
             let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
                 hidden: cfg.hidden, snapshot: None, tensor_name: "embed".into() }, EmbedPlacement::Gpu, || Ok(()))?;
             let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(device)?), 1024, 64, 1,
-                64, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, ROWS, None, None, false, &execution,
+                64, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, ROWS,
+                target_attention_plan(None, None)?, None, None, false, &execution,
                 StepExperts { local_fp8: false, spark: false, tp2: false })?;
             let charges = |precision| CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,false,precision,&[188],&manifest);
             // 16-bit decode binds no INT8 program, though this package has them all.
@@ -1259,7 +1261,8 @@ mod tests {
             let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
                 hidden: cfg.hidden, snapshot: None, tensor_name: "embed".into() }, EmbedPlacement::Gpu, || Ok(()))?;
             let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(devices[0])?), 1024, ROWS, 1,
-                ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS, None, None, false, &execution,
+                ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS,
+                target_attention_plan(None, None)?, None, None, false, &execution,
                 StepExperts { local_fp8: false, spark: false, tp2: false })?;
             let installed = install(&library, &programs, devices[0], &engine.weights.layers)?;
             engine.core.push(installed);

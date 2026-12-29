@@ -1,6 +1,7 @@
 //! What startup launches of the routed experts, on one card and on two, over the stub library.
 
 use super::*;
+use cuteafd_loader_glm5_flash::placement::families::glm5_flash::target_attention_plan;
 use crate::shared::{memory::{device::{Allocation, Device, Stream}, TEST}, placement::layers::AttentionShare,
     token_io::{EmbedPlacement, EmbedSource}};
 use cuteafd_ffi::{expert_usage::UsagePhase, native_library_lifetime_fixture::Fixture};
@@ -103,7 +104,8 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
         let small = || Ok::<_, anyhow::Error>(DeviceAllocation::from_allocation(Allocation::new(devices[0], 256, TEST)?));
         let weights = GlmfWeights { layers: layers(devices[0])?, norm: small()?, head: GlmfHead::Bf16(small()?) };
         let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(devices[0])?), 1024, ROWS, 1,
-            ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS, None, None, false, &execution,
+            ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS,
+            target_attention_plan(None, None)?, None, None, false, &execution,
             StepExperts { local_fp8: false, spark: false, tp2: cards == 2 })?;
         let ran = [0, 1].map(|_| Rc::new(RefCell::new(Vec::new())));
         let lane = |card: usize, shard| -> Result<Box<dyn RtxExpertLayer + '_>> { Ok(Box::new(TwoSets { shard, partial,
