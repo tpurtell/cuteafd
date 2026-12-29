@@ -372,12 +372,12 @@ pub fn admit_with_boundary(
         launch.bank.routed.abi() == Fitq2RoutedAbi::Slots,
         "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires a FITQ 2.0 slot-ABI checkpoint"
     );
+    ensure!(
+        launch.bank.tile_order == ExpertTileOrder::InputMajor,
+        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires InputMajor tile order, got {:?}",
+        launch.bank.tile_order
+    );
     if online_mode {
-        ensure!(
-            launch.bank.tile_order == ExpertTileOrder::InputMajor,
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",
-            launch.bank.tile_order
-        );
         ensure!(
             inputs.draft.is_none(),
             "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \

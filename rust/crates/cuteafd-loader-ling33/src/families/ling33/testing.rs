@@ -2688,8 +2688,9 @@ mod tests {
         let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
 
         // Test both 2 Sparks (EP1xTP2) and 4 Sparks (EP2xTP2) on 1x RTX PRO 6000 (96 GiB).
+        let mut spark_charges_4 = Vec::new();
         for (sparks, expected_tp) in [(2usize, 2usize), (4usize, 2usize)] {
-            let launch = Launch::open(
+            let mut launch = Launch::open(
                 &view,
                 catalog.clone(),
                 &LaunchRequest {
@@ -2831,7 +2832,8 @@ mod tests {
             bad_ws.partial_expert_cache.as_mut().unwrap().workspace_rows = 0;
             assert!(bad_ws.admit(bad_ws.request(Onboard::Layers(held_on), replies)).is_err());
 
-            // 4) Fail-closed `admit_with_boundary` checks: all 68 pinned and off + diagnostic override.
+            // 4) Fail-closed `admit_with_boundary` checks: all 68 pinned, off + diagnostic
+            //    override, and non-InputMajor (`N64Major`) tile order for BOTH `static` and `on`.
             let all_err = admit_with_boundary(
                 &launch,
                 base_inputs.clone(),
@@ -2857,6 +2859,45 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(diag_err.contains("require EXPERT_SWAP_BOUNDARY=static or on"), "{diag_err}");
+
+            {
+                use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+                launch.bank.tile_order = ExpertTileOrder::N64Major;
+                for (mode, label) in [
+                    (ExpertSwapBoundary::Static, "EXPERT_SWAP_BOUNDARY=static"),
+                    (ExpertSwapBoundary::On, "EXPERT_SWAP_BOUNDARY=on"),
+                ] {
+                    let err = admit_with_boundary(
+                        &launch,
+                        base_inputs.clone(),
+                        Onboard::Auto,
+                        replies,
+                        &ExpertSwapOptions { boundary: mode, ..Default::default() },
+                    )
+                    .unwrap_err()
+                    .to_string();
+                    assert!(
+                        err.contains(label)
+                            && err.contains("requires InputMajor tile order")
+                            && err.contains("N64Major"),
+                        "mode={mode}: unexpected N64Major refusal: {err}"
+                    );
+                }
+                // Default `off` remains unaffected by the paging tile-order gate.
+                assert!(admit_with_boundary(
+                    &launch,
+                    base_inputs.clone(),
+                    Onboard::Auto,
+                    replies,
+                    &ExpertSwapOptions::default(),
+                )
+                .is_ok());
+                launch.bank.tile_order = ExpertTileOrder::InputMajor;
+            }
+
+            if sparks == 4 {
+                spark_charges_4 = launch.spark_charges().unwrap();
+            }
 
             // 5) Spark-tight `on` falls back cleanly to `Off` preserving `SparkCapacityShortfall`,
             //    and card-tight Pass-2 capacity retries fall back cleanly to `Off` preserving
@@ -3018,7 +3059,30 @@ mod tests {
         assert!(off_report.fits, "{:?}", off_report.hints);
         assert!(off_report.unqualified_work_warnings.is_empty());
 
-        // `static` and `on` emit `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`, `family="ling33"`, `#1571`)!
+        let assert_share_matches_routed_total = |rep: &cuteafd_loader_plan::plan::PlanReport, label: &str| {
+            let held = rep.solver_placement.as_ref().unwrap().onboard_layers;
+            let widest = spark_charges_4[held].iter().map(|r| r.experts).max().unwrap();
+            let routed_total = *rep
+                .bytes_by_owner
+                .get("routed expert weights")
+                .unwrap_or_else(|| panic!("{label}: missing routed expert weights"));
+            assert!(routed_total > 0, "{label}: expected nonzero routed_total");
+            assert_eq!(
+                rep.spark_rank_share,
+                widest as f64 / routed_total as f64,
+                "{label}: spark_rank_share must divide widest Spark rank ({widest}) by routed_total ({routed_total})"
+            );
+            (held, widest, routed_total)
+        };
+        assert_share_matches_routed_total(&off_report, "off auto");
+
+        // `static` and `on` emit `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`, `family="ling33"`, `#1571`)
+        // and compute `spark_rank_share` using the same unified-arena `routed_total`!
+        let off_l0 = run_plan(1, 4, &|lo| {
+            lo.onboard = Some(OnboardSetting::Layers(0));
+        });
+        assert!(off_l0.fits);
+        let (_, widest_l0, off_l0_routed_total) = assert_share_matches_routed_total(&off_l0, "off l0");
         for (mode, tag) in [
             (ExpertSwapBoundary::Static, "EXPERT_SWAP_BOUNDARY=static:"),
             (ExpertSwapBoundary::On, "EXPERT_SWAP_BOUNDARY=on:"),
@@ -3033,13 +3097,31 @@ mod tests {
             assert!(w.detail.contains("#1571"), "{}", w.detail);
             let notes = &rep.memory_layout.as_ref().unwrap().notes;
             assert!(notes.iter().any(|n| n.contains(tag)), "{notes:?}");
+            assert_share_matches_routed_total(&rep, &format!("{mode} auto"));
+
+            // With `Layers(0)` held, paging adds RTX cached experts onto GPU 0 while keeping the
+            // same Spark charges, so `routed_total` grows and `spark_rank_share` must decrease!
+            let rep_l0 = run_plan(1, 4, &|lo| {
+                lo.expert_swap_boundary = mode;
+                lo.onboard = Some(OnboardSetting::Layers(0));
+            });
+            assert!(rep_l0.fits, "{mode} l0: {:?}", rep_l0.hints);
+            let (held_l0, w_l0, paged_l0_routed_total) =
+                assert_share_matches_routed_total(&rep_l0, &format!("{mode} l0"));
+            assert_eq!((held_l0, w_l0), (0, widest_l0));
+            assert!(
+                paged_l0_routed_total > off_l0_routed_total,
+                "{mode} l0: cached RTX experts must increase routed_total ({paged_l0_routed_total} > {off_l0_routed_total})"
+            );
+            assert!(
+                rep_l0.spark_rank_share < off_l0.spark_rank_share,
+                "{mode} l0: spark_rank_share ({}) must be strictly below whole-layer share ({})",
+                rep_l0.spark_rank_share,
+                off_l0.spark_rank_share
+            );
         }
 
         // Spark-tight `on` plan note attributes Spark capacity, NEVER falsely blaming card VRAM or POOL_TOKENS!
-        let off_l0 = run_plan(1, 4, &|lo| {
-            lo.onboard = Some(OnboardSetting::Layers(0));
-        });
-        assert!(off_l0.fits);
         let ledger = off_l0.phase_ledger.as_ref().unwrap();
         let max_spark_need = (0..4)
             .map(|rank| {

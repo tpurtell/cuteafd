@@ -219,15 +219,16 @@ fn fill(
     }
 
     let dense: u64 = inputs.dense.cards.iter().map(|c| c.arena.bytes() as u64).sum();
-    let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?;
-    let routed_total = if let Some(cache) = &admitted.partial_expert_cache {
-        let spark_total: u64 = inputs.spark_experts[held].iter().map(|r| r.experts).sum();
-        cache.arena_layout.bytes() as u64 + spark_total
-    } else {
-        experts.total
-    };
+    let experts = routed_expert_bytes(
+        fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?,
+        admitted
+            .partial_expert_cache
+            .as_ref()
+            .map(|cache| cache.arena_layout.bytes() as u64),
+        &inputs.spark_experts[held],
+    )?;
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
-    report.bytes_by_owner.insert("routed expert weights".into(), routed_total);
+    report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
     report.spark_rank_share = experts.spark_rank_share();
 
     let mut on_cards = inputs.routed[..held].to_vec();
@@ -305,4 +306,71 @@ fn fill(
     let pool_tokens = placed.pool_tokens;
     report.solver_placement = Some(placed);
     Ok(MemoryLayout { devices, pool_tokens, waste: Vec::new(), notes })
+}
+
+fn routed_expert_bytes(
+    mut whole: fitq_layout::ExpertBytes,
+    partial_arena_bytes: Option<u64>,
+    spark_ranks: &[crate::families::ling33::launch::SparkCharge],
+) -> Result<fitq_layout::ExpertBytes> {
+    if let Some(arena_bytes) = partial_arena_bytes {
+        let spark_total = spark_ranks
+            .iter()
+            .try_fold(0u64, |acc, rank| acc.checked_add(rank.experts))
+            .context("routed expert byte total overflow")?;
+        whole.total = arena_bytes
+            .checked_add(spark_total)
+            .context("routed expert byte total overflow")?;
+    }
+    Ok(whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::ling33::launch::SparkCharge;
+
+    #[test]
+    fn routed_expert_bytes_uses_unified_cache_total_for_spark_rank_share_and_guards_zero() -> Result<()> {
+        let rank = |experts| SparkCharge { experts, ..Default::default() };
+        let sparks = [rank(1000), rank(1000), rank(1000), rank(1000)];
+        let whole = fitq_layout::ExpertBytes { total: 4000, widest: 1000 };
+
+        // Whole-layer placement keeps the original total and share.
+        let off = routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: whole.total, widest: whole.widest },
+            None,
+            &sparks,
+        )?;
+        assert_eq!(off.total, 4000);
+        assert_eq!(off.spark_rank_share(), 1000.0 / 4000.0);
+
+        // Paging adds unified RTX cache arena bytes to total and lowers spark_rank_share accordingly.
+        let paged = routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: whole.total, widest: whole.widest },
+            Some(1000),
+            &sparks,
+        )?;
+        assert_eq!(paged.total, 5000);
+        assert_eq!(paged.spark_rank_share(), 1000.0 / 5000.0);
+        assert!(paged.spark_rank_share() < off.spark_rank_share());
+
+        // Zero-total guard is preserved when both arena and Spark bytes are zero.
+        let empty = routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: 0, widest: 0 },
+            Some(0),
+            &[],
+        )?;
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.spark_rank_share(), 0.0);
+
+        // Addition overflow fails closed.
+        assert!(routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: 0, widest: 1 },
+            Some(u64::MAX),
+            &[rank(1)],
+        )
+        .is_err());
+        Ok(())
+    }
 }

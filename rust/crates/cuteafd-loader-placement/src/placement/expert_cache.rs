@@ -717,25 +717,59 @@ pub struct ExpertSwapOptions {
 }
 
 /// Load a diagnostic `--expert-static-ranking-json` map (`{"<layer_id>": [<expert_id>, ...]}`),
-/// rejecting duplicate parsed numeric layer IDs (such as `"1"` and `"01"`).
+/// rejecting duplicate numeric layer IDs as each JSON object entry is read (both identical
+/// repeated keys such as `"1"` twice and numeric aliases such as `"1"` and `"01"`).
 pub fn load_expert_static_ranking(path: &std::path::Path) -> Result<BTreeMap<usize, Vec<usize>>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
-    let parsed: BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
-    let mut out = BTreeMap::new();
-    for (k, v) in parsed {
-        let layer_id: usize = k
-            .parse()
-            .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
-        if out.insert(layer_id, v).is_some() {
-            bail!(
-                "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
-                path.display()
-            );
+    struct ExpertStaticRanking(BTreeMap<usize, Vec<usize>>);
+
+    struct ExpertStaticRankingVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ExpertStaticRankingVisitor {
+        type Value = ExpertStaticRanking;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object mapping numeric layer IDs to expert ID lists")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some(k) = map.next_key::<String>()? {
+                let layer_id: usize = k.parse().map_err(|err| {
+                    serde::de::Error::custom(format!("invalid layer key {k:?}: {err}"))
+                })?;
+                if out.contains_key(&layer_id) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate numeric layer id {layer_id} (key {k:?})"
+                    )));
+                }
+                let v = map.next_value::<Vec<usize>>()?;
+                out.insert(layer_id, v);
+            }
+            Ok(ExpertStaticRanking(out))
         }
     }
-    Ok(out)
+
+    impl<'de> serde::Deserialize<'de> for ExpertStaticRanking {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_map(ExpertStaticRankingVisitor)
+        }
+    }
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
+    let parsed: ExpertStaticRanking = serde_json::from_str(&raw).map_err(|err| {
+        anyhow::anyhow!(
+            "parsing --expert-static-ranking-json {}: {err}",
+            path.display()
+        )
+    })?;
+    Ok(parsed.0)
 }
 
 /// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
@@ -1181,16 +1215,39 @@ mod tests {
     fn load_expert_static_ranking_rejects_duplicate_parsed_numeric_keys() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let valid = dir.path().join("valid.json");
-        std::fs::write(&valid, r#"{"4": [3, 2, 1, 0]}"#)?;
+        std::fs::write(&valid, r#"{"4": [3, 2, 1, 0], "64": [0, 1]}"#)?;
         let parsed = load_expert_static_ranking(&valid)?;
         assert_eq!(parsed.get(&4), Some(&vec![3, 2, 1, 0]));
+        assert_eq!(parsed.get(&64), Some(&vec![0, 1]));
 
-        let dup = dir.path().join("dup.json");
-        std::fs::write(&dup, r#"{"1": [0, 1], "01": [1, 0]}"#)?;
-        let err = load_expert_static_ranking(&dup).unwrap_err();
+        // Identical repeated JSON keys (`"1"` twice) must be rejected during map deserialization.
+        let identical = dir.path().join("identical_dup.json");
+        std::fs::write(&identical, r#"{"1": [0, 1], "1": [1, 0]}"#)?;
+        let err = load_expert_static_ranking(&identical).unwrap_err().to_string();
         assert!(
-            format!("{err:#}").contains("duplicate numeric layer id 1"),
-            "unexpected error: {err:#}"
+            err.contains("duplicate numeric layer id 1")
+                && err.contains(&identical.display().to_string()),
+            "unexpected identical-key error: {err}"
+        );
+
+        // Distinct string aliases (`"1"` and `"01"`) parsing to the same numeric layer ID must be rejected.
+        let alias = dir.path().join("alias_dup.json");
+        std::fs::write(&alias, r#"{"1": [0, 1], "01": [1, 0]}"#)?;
+        let err = load_expert_static_ranking(&alias).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate numeric layer id 1")
+                && err.contains(&alias.display().to_string()),
+            "unexpected alias error: {err}"
+        );
+
+        // Non-numeric key fails closed with the bad key and file path.
+        let bad_key = dir.path().join("bad_key.json");
+        std::fs::write(&bad_key, r#"{"layer1": [0, 1]}"#)?;
+        let err = load_expert_static_ranking(&bad_key).unwrap_err().to_string();
+        assert!(
+            err.contains("invalid layer key \"layer1\"")
+                && err.contains(&bad_key.display().to_string()),
+            "unexpected bad-key error: {err}"
         );
         Ok(())
     }

@@ -239,21 +239,27 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
 #[test]
 fn load_expert_static_ranking_rejects_duplicate_numeric_layer_keys() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let dup_path = dir.path().join("dup_ranking.json");
-    std::fs::write(&dup_path, r#"{"4": [0, 1], "04": [1, 0]}"#)?;
-    let args = parse_checked(&[
-        "--expert-swap-boundary",
-        "static",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--expert-static-ranking-json",
-        &dup_path.display().to_string(),
-    ])?;
-    let err = args.load_expert_static_ranking().unwrap_err().to_string();
-    assert!(
-        err.contains("duplicate numeric layer id 4") && err.contains(&dup_path.display().to_string()),
-        "unexpected error: {err}"
-    );
+    for (filename, content) in [
+        ("identical_dup_ranking.json", r#"{"4": [0, 1], "4": [1, 0]}"#),
+        ("alias_dup_ranking.json", r#"{"4": [0, 1], "04": [1, 0]}"#),
+    ] {
+        let dup_path = dir.path().join(filename);
+        std::fs::write(&dup_path, content)?;
+        let args = parse_checked(&[
+            "--expert-swap-boundary",
+            "static",
+            "--peers",
+            "127.0.0.1:19441,127.0.0.1:19442",
+            "--expert-static-ranking-json",
+            &dup_path.display().to_string(),
+        ])?;
+        let err = args.load_expert_static_ranking().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate numeric layer id 4")
+                && err.contains(&dup_path.display().to_string()),
+            "{filename}: unexpected error: {err}"
+        );
+    }
 
     let ok_path = dir.path().join("valid_ranking.json");
     std::fs::write(&ok_path, r#"{"4": [0, 1], "64": [1, 0]}"#)?;
@@ -507,6 +513,9 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
                 // Verify `PartialStub` + `PartialExpertCache` reconcile with `owners::check`
                 // (`other_bytes == 0`) on a lightweight CPU fixture!
                 if !push && sparks == 4 {
+                    let _graphs = crate::shared::decode_graph::sections::testing::GRAPHS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let fixture = Fixture::build_with_live_rows()?;
                     let library = Arc::new(fixture.load()?);
                     let dev = Device { library: &library, id: 0 };
@@ -616,6 +625,9 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
         .args;
         args.check()?;
 
+        let _graphs = crate::shared::decode_graph::sections::testing::GRAPHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let fixture = Fixture::build_with_live_rows()?;
         let library = Arc::new(fixture.load()?);
         fixture.extent_only(&library)?;
