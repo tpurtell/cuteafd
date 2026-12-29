@@ -867,7 +867,7 @@ def _export_exl3(extra, output, compute=None):
         # EP x TP, #1505, or exact contiguous H128 widths for V4.1). Older baselines without a
         # codebook-aware profile selector keep their historical filter for FITQ.
         if (native_slot or (codebook == "fitq" and not profile_kw)) and role == "spark" and hasattr(package, "even_world"):
-            allowed = package.even_world if native_slot else getattr(package, "fitq_world", package.even_world)
+            allowed = package.even_world if (native_slot or geometry != "v41") else getattr(package, "fitq_world", package.even_world)
             profiles = [entry for entry in profiles
                         if allowed(geometry, int(entry[0].split("-")[0][2:]))]
     qualify = "--qualify-mul1-a8" in extra

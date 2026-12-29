@@ -2715,7 +2715,11 @@ def test_fitq_spark_compare_exports_match_profiles_for_role_all_geometries(monke
             for profile, width, experts, topk, dtype, _ in package.profiles_for_role("spark", geometry, codebook="fitq")
         ]
         assert seen_profiles == expected, (geometry, source_layouts)
-        assert [int(p.split("-")[0][2:]) for p, *_ in seen_profiles] == list(range(1, 9)), geometry
+        worlds = [int(p.split("-")[0][2:]) for p, *_ in seen_profiles]
+        if geometry == "v41":
+            assert sorted(set(worlds)) == list(range(1, 9)), geometry
+        else:
+            assert worlds == list(range(1, 9)), geometry
         by_world = {int(p.split("-")[0][2:]): (w, e) for p, w, e, _, _ in seen_profiles}
         if geometry == "glmf":
             # Uneven EP worlds (tp3/5/6/7) with ceil(288/ep) compiled experts must be exported.
@@ -2731,7 +2735,13 @@ def test_fitq_spark_compare_exports_match_profiles_for_role_all_geometries(monke
             assert by_world[7] == (1280, 74)
             assert by_world[8] == (640, 128)
         shipped = _shipped_exl3(monkeypatch, package, extra, out)
-        assert sorted(spec for _, spec in recorded) == sorted(shipped), (geometry, source_layouts)
+        if geometry == "v41":
+            # V4.1 contiguous uneven TP shares rank widths (512/384/256) across worlds;
+            # package.build deduplicates identical compile payloads while compare-sm-exports
+            # records per-profile targets.
+            assert sorted({spec for _, spec in recorded}) == sorted(shipped), (geometry, source_layouts)
+        else:
+            assert sorted(spec for _, spec in recorded) == sorted(shipped), (geometry, source_layouts)
 
 
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])

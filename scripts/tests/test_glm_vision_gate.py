@@ -322,9 +322,9 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     # Attach the admitted cache before first-use capture can run.
     startup = opening.index("let result = with_startup_graphs(")
     attach = opening.index("engine.configure_graph_cache(admitted_graphs)?")
-    assert startup < attach < opening.index("|| body(&engine)")
+    assert startup < attach < opening.index("|| body(engine)")
     assert opening.index("engine.prepare_serving_workspaces()") < startup
-    assert startup < opening.index("|| body(&engine)")
+    assert startup < opening.index("|| body(engine)")
     assert "if args.serving_graph_policy.is_some()" in opening
     drafter = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
     from test_resolved_report_settings import production

@@ -79,19 +79,33 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     for filename, contracts in {
         "qwen4_gdn.py": ("fixed = isinstance(g, Qwen4MoeGeometry)",
                          "gemv_rows = decode_gemv_rows(max_rows)",
-                         ("self.in_proj = projection(p, g.hidden, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,\n"
-                          "                                      fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())"),
+                         "head_split = fixed and g.kv_heads == 1",
+                         ("self.in_proj = projection(\n"
+                          "                p, g.hidden, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,\n"
+                          "                fixed_tiles=qwen4moe_decode_tiles(p, g.hidden, head_split=head_split) if fixed else (),\n"
+                          "            )"),
                          # The head split (#863) keeps the FP32 accumulators of one GPU's half.
-                         ("self.o_proj = Fp32Projection(g.hidden, v) if fp32_out else projection(\n"
+                         ("self.o_proj = Fp32Projection(\n"
+                          "                g.hidden, v, fixed_tma=fixed,\n"
+                          "                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v, head_split=head_split) if fixed else (),\n"
+                          "            ) if fp32_out else projection(\n"
                           "                g.hidden, v, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,\n"
-                          "                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())")),
+                          "                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v, head_split=head_split) if fixed else (),\n"
+                          "            )")),
         "qwen4_attention.py": ("self.proj = projection(g.attn_in_width, g.hidden, self.fp8, decode_rows=decode_gemv_rows(max_rows))",
                                "moe = isinstance(g, Qwen4MoeGeometry)",
-                               ("self.proj = projection(g.attn_in_width, g.hidden, fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,\n"
-                                "                               fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden) if moe else ())"),
-                               ("self.o_proj = Fp32Projection(g.hidden, g.heads * g.head_dim) if fp32_out else projection(\n"
+                               "head_split = moe and g.kv_heads == 1",
+                               ("self.proj = projection(\n"
+                                "            g.attn_in_width, g.hidden, fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,\n"
+                                "            fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden, head_split=head_split) if moe else (),\n"
+                                "        )"),
+                               ("self.o_proj = Fp32Projection(\n"
+                                "            g.hidden, g.heads * g.head_dim, fixed_tma=moe,\n"
+                                "            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim, head_split=head_split) if moe else (),\n"
+                                "        ) if fp32_out else projection(\n"
                                 "            g.hidden, g.heads * g.head_dim, self.fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,\n"
-                                "            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())")),
+                                "            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim, head_split=head_split) if moe else (),\n"
+                                "        )")),
         "glmf.py": ("self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32, max_skinny_rows=decode_rows)",),
     }.items():
         source = (fork / "integration/cuteafd" / filename).read_text()
@@ -99,7 +113,10 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
             assert contract in source
     qwen = (fork / "integration/cuteafd/qwen4.py").read_text()
     for contract in ("if isinstance(geometry, Qwen4MoeGeometry):",
-                     "return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=qwen4moe_decode_tiles(n, k))",
+                     ("return TmaBf16Projection(\n"
+                      "            n, k, out_dtype=out_dtype,\n"
+                      "            tiles_by_rows=qwen4moe_decode_tiles(n, k, head_split=geometry.kv_heads == 1),\n"
+                      "        )"),
                      "if (k // 8) % 32:", "return TmaBf16Projection(n, k, out_dtype=out_dtype)",
                      "return RoutedBf16Projection(n, k, out_dtype=out_dtype, max_skinny_rows=decode_rows)",
                      "self.kv = _projection(c + h, g.ple_dim, geometry=g)",
@@ -107,7 +124,6 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
                      "self.up_mix = Qwen4TmaHcUpMix(",
                      "self.rows = _shared_rows(g)",
                      "self.gate_up = _projection(self.rows, g.hidden, geometry=g, decode_rows=HC_DECODE_MAX_ROWS)",
-                     "self.down = _projection(g.hidden, i, geometry=g)",
                      "self.down = _projection(g.hidden, i, cutlass.Float32 if fp32_out else cutlass.BFloat16, geometry=g)",
                      "self.fc = _projection(g.hidden, g.hidden, geometry=g)"):
         assert contract in qwen
@@ -226,11 +242,11 @@ def test_qwen_cold_replay_echo_has_validated_prefill_decode_execution():
     full_serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
     serve = full_serve[full_serve.index("fn schedule_inner"):]
     api = (ROOT / "rust/crates/cuteafd-api/src/openai/probe.rs").read_text()
-    assert serve.index("probe.spec.validate_cold_steps(") < serve.index('probe::admitted(&job.probe, geometry.family,')
+    assert serve.index("probe.spec.validate_cold_steps(") < serve.index('probe::admitted(&job.probe, geometry.family, &tokens, resume)')
     assert "probe.spec.cold_steps.iter().map(|step| step.end).collect(), points: Vec::new()" in serve
     assert "probe.spec.cold_steps.get(p.chunks)" in serve
     assert "let logits = if decode { score_appended(engine, &mut p.placement, chunk, cache.pool())? }" in serve
-    assert "else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };" in serve
+    assert "engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())?" in serve
     assert 'matches!(engine, "mimo_v2" | "glm5_flash" | "qwen4" | "qwen4_moe" | "deepseek_v41")' in api
     assert "else if logits.is_some() { PointPlan::default() } else { plan }" in serve
 
