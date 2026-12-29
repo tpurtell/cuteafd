@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit_by_route, admit_with_boundary, gather, plan_transfer, DraftFacts, ExpertSwapOptions, FactsRequest, TooSmall},
+    admission::{admit_by_route, admit_with_boundary, gather, name_the_way_out, plan_transfer, DraftFacts, ExpertSwapOptions, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::{Catalog, Format},
     launch::{self, Bank, Launch, LaunchRequest},
@@ -54,7 +54,11 @@ pub(super) fn layout(
     } else {
         requested.spark_ranks()
     };
-    match with_sparks(catalog, input, report, options, sparks, onboard) {
+    let without_drafter = options.ling33_drafter_snapshot.is_some()
+        .then(|| (report.clone(), LayoutOptions { ling33_drafter_snapshot: None, ..options.clone() }));
+    let planned = with_sparks(catalog, input, report, options, sparks, onboard).map_err(|error| name_the_way_out(error, ||
+        without_drafter.is_some_and(|(mut report, mut options)| with_sparks(catalog, input, &mut report, &mut options, sparks, onboard).is_ok())));
+    match planned {
         Ok(memory) => memory,
         Err(error) => {
             let what = format!(
@@ -118,7 +122,7 @@ fn with_sparks(
             !mode.is_online() || options.ling33_drafter_snapshot.is_none(),
             "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
              residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
+             disable the drafter (--no-speculator / --speculator off) or use EXPERT_SWAP_BOUNDARY=static"
         );
     }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;

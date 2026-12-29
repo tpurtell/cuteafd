@@ -1188,7 +1188,6 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           extra_args: tuple[str, ...] = (), with_nest: bool = True,
                           extra_env: dict[str, str] | None = None,
                           program_manifest: dict | None = None,
-                          launcher_source: Path | None = None,
                           deployment_overrides: dict | None = None,
                           probe_fails: bool = False, root_launcher: bool = False,
                           checkpoint_source: Path | None = None,
@@ -1209,7 +1208,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     (repo / "scripts" / "launch").mkdir(parents=True)
     if root_launcher:
         copy_input(ROOT / "run.sh", repo / "run.sh")
-    copy_input(launcher_source or ROOT / "scripts" / "launch" / "run-family.sh", repo / "scripts" / "launch")
+    copy_input(ROOT / "scripts" / "launch" / "run-family.sh", repo / "scripts" / "launch")
     copy_input(ROOT / "scripts" / "launch" / "preflight-native-media.py", repo / "scripts" / "launch")
     copy_input(ROOT / "scripts" / "launch" / "preflight-fp8-bf16.py", repo / "scripts" / "launch")
     copy_input(ROOT / "scripts" / "launch" / "spark-memory-probe.py", repo / "scripts" / "launch")
@@ -4617,11 +4616,12 @@ def _ling33_config(suffix=""):
 
 
 @pytest.mark.parametrize("rtx,sparks,spec", [
-    (1, 4, "SPECULATOR=dspark\n"), (2, 0, "SPECULATOR=off\n"), (1, 4, ""), (1, 4, "SPECULATOR=auto\n"),
+    (1, 4, ""), (1, 0, ""), (2, 4, "SPECULATOR=auto\n"), (2, 0, ""), (1, 4, "SPECULATOR=dspark\n"),
+    (1, 4, "SPECULATOR=off\n"), (2, 0, "SPECULATOR=off\n"),
 ])
 def test_ling33_launch(tmp_path, rtx, sparks, spec):
-    # Until a run on the cards has shown what the drafter gains (#1396), only an explicit SPECULATOR=dspark selects it.
-    drafts = "dspark" in spec
+    # The dSpark drafter is the default on every layout (#1396); only SPECULATOR=off serves without it.
+    drafts = "off" not in spec
     result = _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
         f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
@@ -4630,7 +4630,7 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     )
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
-    assert ("note: Ling-3.3 serves without a drafter" in result.stderr) == (spec in ("", "SPECULATOR=auto\n"))
+    assert ("note: Ling-3.3 drafts with dSpark" in result.stderr) == (spec in ("", "SPECULATOR=auto\n"))
     serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
@@ -4648,21 +4648,6 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     else:
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
         assert "--draft-kv-cache" not in plan and "--draft-kv-cache" not in serve
-
-
-def test_ling33_default_speculator_is_one_line(tmp_path):
-    # The switch for after the card test: with this one line changed, a launch that names no SPECULATOR drafts.
-    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert launcher.count("ling33_auto_speculator=off\n") == 1
-    switched = tmp_path / "run-family.sh"
-    switched.write_text(launcher.replace("ling33_auto_speculator=off\n", "ling33_auto_speculator=dspark\n"))
-    result = _ling33_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nVISION=off\n", stage_ling33_dspark=True, launcher_source=switched)
-    assert result.returncode == 0, result.stderr
-    assert "note: Ling-3.3 drafts with dSpark" in result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert _kv_flag(plan, "--speculator") == "dspark" and _kv_flag(plan, "--drafter-snapshot") == _kv_flag(serve, "--draft")
 
 
 @pytest.mark.parametrize("spec,ring,planned", [
@@ -4757,9 +4742,10 @@ def test_ling33_drafter_as_primary_refused(tmp_path):
     ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
 ])
 def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
-    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=dspark\n" + override)
+    # The default drafter is required like a named one: no quiet start without it.
+    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\n" + override)
     assert result.returncode != 0, result.stderr
-    assert f"hf download {model} --revision {revision}" in result.stderr
+    assert f"hf download {model} --revision {revision}) or set SPECULATOR=off" in result.stderr
     assert "serve-ling33 --snapshot" not in result.stderr
 
 
@@ -4771,7 +4757,7 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     config["quantization_config"] = json.loads(writer.read_text())["quantization_config"]
     result = _family_launch_result(
         tmp_path, config, "test/ling33-fitq2", f"RTX_GPUS=2\nSPARK_COUNT={sparks}\nATTENTION_PLACEMENT=auto\n"
-        "SPECULATOR=dspark\nSPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
+        "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
         f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
         "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
         "DECODE_GRAPH_BUCKETS=auto\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"

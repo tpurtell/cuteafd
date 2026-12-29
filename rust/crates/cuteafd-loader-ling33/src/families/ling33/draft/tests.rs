@@ -8,7 +8,7 @@ use crate::families::ling33::{
     placement::{Admitted, Ling33Inputs},
     programs::Purpose,
     testing::{dense_code_4bpw, expert_code_2bpw, expert_code_4bpw, fixture, full_dense_ladder_code, official_config,
-        write_planner_inputs},
+        write_official_planner_inputs, write_planner_inputs},
 };
 use cuteafd_loader_placement::placement::planner::{Location, Refusal};
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
@@ -47,9 +47,14 @@ struct Case { dir: tempfile::TempDir, programs: PathBuf, drafter: PathBuf }
 
 impl Case {
     fn new(two_bit: bool) -> Self {
+        Self::of(|dir| if two_bit { write_planner_inputs(dir, full_dense_ladder_code, expert_code_2bpw) }
+            else { write_planner_inputs(dir, dense_code_4bpw, expert_code_4bpw) })
+    }
+
+    /// The checkpoint that `write` puts into a folder, with the programs it names.
+    fn of(write: impl FnOnce(&Path) -> PathBuf) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let programs = if two_bit { write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw) }
-            else { write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw) };
+        let programs = write(dir.path());
         let drafter = drafter_snapshot(dir.path());
         let case = Self { dir, programs, drafter };
         // A build lists the drafter's programs for every ring format, each once: nine of them are the same for all.
@@ -68,16 +73,16 @@ impl Case {
     }
 
     fn inputs(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Launch, Ling33Inputs)> {
-        self.inputs_with_marks(gpus, sparks, draft, 0)
+        self.inputs_with(gpus, sparks, draft, 0, SLOTS)
     }
 
-    /// As [`Self::inputs`], for a launch that keeps `marks` snapshots on the cards.
-    fn inputs_with_marks(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>, marks: u64) -> anyhow::Result<(Launch, Ling33Inputs)> {
+    /// As [`Self::inputs`], for a launch that keeps `marks` snapshots on the cards and serves `requests` at once.
+    fn inputs_with(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>, marks: u64, requests: usize) -> anyhow::Result<(Launch, Ling33Inputs)> {
         let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
         let sms = vec![188u32; gpus];
         let launch = Launch::open(&view, Arc::new(Catalog::open(&view)?), &LaunchRequest { purpose: Purpose::Plan,
             programs: &self.programs, sms: &sms, sparks, drafts: draft.is_some(), kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
-            decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
+            decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: requests,
             prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
         let host = SimulatedHost::raptor();
         let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(self.dir.path())?,
@@ -191,6 +196,167 @@ fn the_plan_has_the_drafter_whole_on_its_home_card_before_the_experts() {
             pool {} and {} tokens", without.solved.pool_tokens, with.solved.pool_tokens);
         assert!(after < before, "{gpus} card(s): {after} layers with the drafter, {before} without");
         assert!(with.solved.pool_tokens >= 2_097_152 && without.solved.pool_tokens >= 2_097_152);
+    }
+}
+
+/// The drafter is the default, so every example layout has room for it beside a KV pool of 2 M tokens (#1396), and so
+/// has the original checkpoint on the layout it has run on and on one card with five Sparks.
+#[test]
+fn the_example_layouts_have_room_for_the_default_drafter() {
+    macro_rules! example { ($name:literal) => { include_str!(concat!("../../../../../../../examples/configs/ling33-fitq2-", $name, ".config")) } }
+    let layout = |config: &str| {
+        let key = |name: &str| config.lines().find_map(|line| line.strip_prefix(name)).unwrap().to_owned();
+        assert_eq!(key("SPECULATOR="), "auto");
+        (key("RTX_GPUS=").parse::<usize>().unwrap(), key("SPARK_COUNT=").parse::<usize>().unwrap())
+    };
+    for (label, case, layouts) in [
+        ("2 bpw", Case::new(true), [example!("2bpw-min"), example!("2bpw-max")].map(layout).to_vec()),
+        ("4 bpw", Case::new(false), [example!("4bpw-min"), example!("4bpw-max")].map(layout).to_vec()),
+        ("FP8", Case::of(write_official_planner_inputs), vec![(2, 4), (1, 5)]),
+    ] {
+        for (gpus, sparks) in layouts {
+            let (_, admitted) = case.admitted(gpus, sparks, Some(MlaKvLayout::Fp8))
+                .unwrap_or_else(|error| panic!("{label}, {gpus} RTX, {sparks} Sparks: {error:#}"));
+            eprintln!("{label}, {gpus} RTX, {sparks} Sparks: {} expert layers on the cards, {} tokens",
+                admitted.placement.onboard_layers, admitted.solved.pool_tokens);
+            assert!(admitted.solved.pool_tokens >= 2_097_152, "{label}, {gpus} RTX, {sparks} Sparks");
+        }
+    }
+}
+
+/// The drafter is the default for every number of requests that is served, up to 64. All of them draft in one pass, which is what
+/// its programs take (#1396).
+#[test]
+fn every_served_number_of_requests_has_a_plan_with_the_drafter() {
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, Family, PlanInput, PlanOptions};
+    static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+    for (two_bit, cards, sparks) in [(true, 2, 0), (false, 1, 2)] {
+        let case = Case::new(two_bit);
+        let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
+        for requests in [1, 16, 32, 33, 64] {
+            let what = format!("{cards} RTX, {sparks} Sparks, {requests} requests");
+            let (_, inputs) = case.inputs_with(cards, sparks, Some(MlaKvLayout::Fp8), 0, requests).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            let capacity = inputs.draft.unwrap().drafter.capacity;
+            assert_eq!((capacity.context_slots, capacity.max_batch_sequences), (requests, requests), "{what}");
+            // Larger cards than there are, so that only the drafter's own limits can refuse.
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision: MediaMode::Off,
+                layout: Some(LayoutOptions { host_memory: Some(SimulatedHost::raptor().host_ram), rtx_bytes: vec![128 << 30; cards], spark_bytes: 115 << 30,
+                    workspace_manifest: Some(case.programs.clone()), context_tokens: 262_144, concurrency: requests as u64,
+                    ling33_drafter_snapshot: Some(case.drafter.clone()), ..Default::default() }), ..Default::default() }).unwrap();
+            assert!(report.fits, "{what}: {}", report.hints.iter().map(|hint| hint.what.as_str()).collect::<String>());
+        }
+    }
+}
+
+/// A launch with default settings and no decode graphs on two cards that a server measured (#40553).
+fn measured(case: &Case, sparks: usize, drafts: bool, vision: MediaMode) -> (Ling33Inputs, Admitted) {
+    let view = CheckpointView::select(case.dir.path(), CoreView::Original).unwrap();
+    let sms = [188u32; 2];
+    let launch = Launch::open(&view, Arc::new(Catalog::open(&view).unwrap()), &LaunchRequest { purpose: Purpose::Plan,
+        programs: &case.programs, sms: &sms, sparks, drafts, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
+        decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
+        prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO }).unwrap();
+    let card = |physical, free| admission::MeasuredCard { physical, limit: physical, free, pending_code: ONE_HANDLE };
+    let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(case.dir.path()).unwrap(),
+        launch: &launch, cards: admission::Cards::Measured(vec![card(101_973_491_712, 101_275_926_528), card(101_970_345_984, 101_262_295_040)]),
+        sparks: vec![115 << 30; sparks], explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision,
+        vision_replicas: 1, media_cache_bytes: None, host: SimulatedHost::raptor().host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
+        prefix_mark_budget: 0, prefix_slots: None, replies: Default::default(), decode_graphs: false,
+        expert_usage: false, resident_weight_limit: None,
+        draft: drafts.then(|| DraftFacts { snapshot: &case.drafter, kv_cache: MlaKvLayout::Fp8, sms: &sms, programs: &case.programs }) }).unwrap();
+    let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();
+    (inputs, admitted)
+}
+
+/// A cuBLAS handle and what its library takes once on the card, in the code of every card.
+const ONE_HANDLE: u64 = 71_303_168;
+
+/// What the plan charges on card `gpu` under names with `part`.
+fn allowed(admitted: &Admitted, gpu: u8, part: &str) -> u64 {
+    admitted.solved.facts.allowances.iter().filter(|a| a.location == Location::coordinator(gpu) && a.source.contains(part)).map(|a| a.bytes).sum()
+}
+
+/// The drafter makes a cuBLAS handle on the first card and the tower one on its own, each for its thread. A plan has one for
+/// every card, and a second only where both are (#1396).
+#[test]
+fn a_card_with_the_drafters_and_the_towers_blas_handle_is_charged_for_both() {
+    use cuteafd_loader_plan::plan::encoder::EncoderKind::{Rtx, Spark};
+    let case = Case::new(true);
+    for (sparks, drafts, vision, home, handles) in [
+        (0, true, MediaMode::Auto, Some(Rtx { gpu: 0 }), [2, 1]),
+        (0, true, MediaMode::Off, None, [1, 1]),
+        (0, false, MediaMode::Auto, Some(Rtx { gpu: 1 }), [1, 1]),
+        (2, true, MediaMode::Auto, Some(Spark { rank: 0 }), [1, 1]),
+    ] {
+        let what = format!("{sparks} Sparks, drafter {drafts}, vision {vision:?}");
+        let (inputs, admitted) = measured(&case, sparks, drafts, vision);
+        assert_eq!(inputs.vision.as_ref().and_then(|tower| tower.admitted(&admitted.solved)).map(|tower| tower.kind), home, "{what}");
+        let charged = [0, 1].map(|gpu| {
+            assert_eq!(allowed(&admitted, gpu, "program code"), ONE_HANDLE, "{what}: card {gpu}");
+            let more = allowed(&admitted, gpu, "cublas-handle");
+            assert_eq!(more % (64 << 20), 0, "{what}: card {gpu}");
+            1 + more / (64 << 20)
+        });
+        assert_eq!(charged, handles, "{what}");
+
+        // The drafter takes no handle for an encoded head.
+        let mut encoded = inputs.clone();
+        encoded.dense.cards[0].head_scratch = encoded.dense.cards[0].scratch.clone();
+        let admitted = encoded.admit(encoded.request(Default::default(), Default::default())).unwrap();
+        assert_eq!(allowed(&admitted, 0, "cublas-handle"), 0, "{what}, encoded head");
+    }
+}
+
+/// The Ready check of the server, with what the first card of start #39619 used: the drafter and the tower are both there. That
+/// start had decode graphs, whose unused reserve hid what the plan had not charged; here the graphs are off.
+#[test]
+fn the_ready_check_accepts_what_a_card_with_the_drafter_and_the_tower_was_measured_to_use() {
+    use cuteafd_loader_placement::placement::planner::{reconcile_usage, Phase};
+    let (observed, owned, opaque) = (91_569_258_496u64, 90_418_354_040u64, 1_467_590_796u64);
+    let (graph_reserve, graph_arena) = (603_979_776u64, 222_298_112u64);
+    // Of that start's charge, only one handle and 20 MiB for the driver are left out: this is what they really took.
+    let took = (observed - graph_arena) - (owned + opaque - graph_reserve - ONE_HANDLE - (20 << 20));
+    assert_eq!(took >> 20, 149);
+
+    let (_, admitted) = measured(&Case::new(true), 0, true, MediaMode::Auto);
+    let ready = admitted.solved.phases.iter().find(|row| row.budget == "rtx0" && row.phase == Phase::Ready).unwrap();
+    let charged = ["program code", "driver-after-sample", "cublas-handle"].map(|part| allowed(&admitted, 0, part)).iter().sum::<u64>();
+    let used = ready.owned + ready.opaque - charged + took;
+    reconcile_usage(&admitted.solved, "rtx0", Phase::Ready, used)
+        .unwrap_or_else(|error| panic!("{} MiB charged for {} MiB: {error}", charged >> 20, took >> 20));
+}
+
+/// The drafter is the default, so a plan that only lacks its memory says how to start without it (#1396). One that doesn't
+/// fit without it either doesn't promise that.
+#[test]
+fn a_plan_that_lacks_only_the_drafters_memory_names_the_way_out() {
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, Family, PlanInput, PlanOptions};
+    static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+    const WAY_OUT: &str = "It fits without the drafter: SPECULATOR=off serves without it.";
+    let host = SimulatedHost::raptor();
+    // Two cards alone have the MLA layers elsewhere without the drafter, so there it is the cards that are too small.
+    for (two_bit, cards, sparks) in [(true, 2, 0), (false, 1, 2), (false, 2, 2)] {
+        let case = Case::new(two_bit);
+        let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
+        let refused = |gib: u64, drafts: bool| {
+            let (card, spark) = if sparks == 0 { (gib, 0) } else { (96, gib) };
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision: MediaMode::Off,
+                layout: Some(LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![card << 30; cards], spark_bytes: spark << 30,
+                    workspace_manifest: Some(case.programs.clone()), context_tokens: 262_144, concurrency: SLOTS as u64,
+                    ling33_drafter_snapshot: drafts.then(|| case.drafter.clone()), ..Default::default() }), ..Default::default() }).unwrap();
+            (!report.fits).then(|| report.hints.iter().map(|hint| format!("{} {}", hint.what, hint.how)).collect::<String>())
+        };
+        let what = format!("{cards} RTX, {sparks} Sparks");
+        let (mut small, mut enough) = (40, 128);
+        assert!(refused(small, false).is_some() && refused(enough, true).is_none(), "{what}");
+        while enough - small > 1 {
+            let gib = (small + enough) / 2;
+            if refused(gib, false).is_some() { small = gib } else { enough = gib }
+        }
+        let said = refused(enough, true).expect("the drafter takes memory of a card");
+        assert!(said.contains("lacks") && said.contains(WAY_OUT), "{what}, {enough} GiB: {said}");
+        let said = refused(small, true).unwrap();
+        assert!(said.contains("lacks") && !said.contains("SPECULATOR"), "{what}, {small} GiB: {said}");
     }
 }
 
@@ -366,7 +532,7 @@ fn the_plan_has_the_drafters_part_of_every_prefix_mark() -> anyhow::Result<()> {
         .map(|a| (a.id.clone(), a.location, a.bytes)).collect::<Vec<_>>();
     for (gpus, home) in [(1usize, 0u8), (2, 1)] {
         for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
-            let (launch, inputs) = case.inputs_with_marks(gpus, 4, Some(rings), marks)?;
+            let (launch, inputs) = case.inputs_with(gpus, 4, Some(rings), marks, SLOTS)?;
             let mark = 16 + (3 * RING * rings.record_bytes()) as u64;
             assert_eq!((inputs.mark_slots as u64, inputs.draft.as_ref().unwrap().drafter.mark_bytes()? as u64), (marks, mark));
             let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
@@ -376,7 +542,7 @@ fn the_plan_has_the_drafters_part_of_every_prefix_mark() -> anyhow::Result<()> {
             let both = host_cache_geometry(&inputs.cfg, gpus, inputs.kv_cache, inputs.kda_state, mark as usize)?;
             assert_eq!((both.mark_bytes - target.mark_bytes, both.page_bytes, both.draft_bytes), (mark, target.page_bytes, 0));
         }
-        let (launch, inputs) = case.inputs_with_marks(gpus, 4, None, marks)?;
+        let (launch, inputs) = case.inputs_with(gpus, 4, None, marks, SLOTS)?;
         assert!(ours(&admission::admit(&launch, &inputs, Default::default(), Default::default())?).is_empty(), "marks without a drafter");
         assert!(ours(&case.admitted(gpus, 4, Some(MlaKvLayout::Fp8))?.1).is_empty(), "a drafter without marks");
     }

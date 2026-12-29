@@ -111,6 +111,70 @@ fn a_pushed_drafter_is_charged_in_main_memory_while_it_loads() -> Result<()> {
     Ok(())
 }
 
+/// A start drafts for every number of requests it accepts, and all of them in one pass (#1396). 65 are refused with or without it.
+#[test]
+fn a_start_drafts_for_every_number_of_requests_it_accepts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let mut fixture = Fixture::on(2, testing::expert_code_2bpw, &["--draft", &dir.path().display().to_string()])?;
+    fixture.list_drafter()?;
+    for requests in [1, 16, 32, 33, 64] {
+        fixture.args.max_sequences = requests;
+        fixture.args.check()?;
+        // Larger cards than there are, so that only the drafter's own limits can refuse.
+        let cards = Machine { cards: Cards::Planned(vec![128 << 30; 2]), ..machine(&fixture.args) };
+        let planned = fixture.planned_on(cards).with_context(|| format!("{requests} requests"))?;
+        let capacity = planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter.capacity;
+        assert_eq!((planned.sizes()?.slots, capacity.context_slots, capacity.max_batch_sequences), (requests, requests, requests));
+    }
+    fixture.args.max_sequences = 65;
+    assert!(fixture.args.check().is_err());
+    Ok(())
+}
+
+/// A start that is refused with the drafter plans again without it, and that is the plan of a start with `SPECULATOR=off`, to the
+/// last charge (#1396). Two cards alone have their MLA layers elsewhere then.
+#[test]
+fn a_start_without_room_for_the_drafter_is_planned_again_as_one_without_it() -> Result<()> {
+    use cuteafd_loader_ling33::families::ling33::cache::MlaOwners::{ByTurns, MostOnFirst};
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let drafter = dir.path().display().to_string();
+    for (cards, peers, owners) in [(2, None, MostOnFirst), (1, Some(SPARKS), ByTurns), (2, Some(SPARKS), ByTurns)] {
+        let mut flags = vec!["--draft", &drafter];
+        if let Some(peers) = peers { flags.extend(["--peers", peers]); }
+        let code = if peers.is_some() { testing::expert_code_4bpw } else { testing::expert_code_2bpw };
+        let mut fixture = Fixture::on(cards, code, &flags)?;
+        fixture.list_drafter()?;
+        let what = format!("{cards} cards, {peers:?}");
+        let facts = |planned: &Planned| format!("{:?}\n{:?}\n{:?}", planned.inputs, planned.admitted, planned.launch.shape);
+        let drafting = fixture.planned()?;
+        assert_eq!(drafting.launch.shape.owners, owners, "{what}");
+        let again = Planned::without_drafter(&fixture.args, &fixture.view()?, machine(&fixture.args), SparkReplyFormats::default())?;
+        assert_eq!(again.launch.shape.owners, ByTurns, "{what}");
+
+        // Cards that hold the launch without the drafter and not with it.
+        let sized = |gib: u64| Machine { cards: Cards::Planned(vec![gib << 30; cards]), ..machine(&fixture.args) };
+        let fits = |gib: u64| Planned::without_drafter(&fixture.args, &fixture.view()?, sized(gib), SparkReplyFormats::default()).map(drop);
+        if peers.is_none() {
+            let (mut small, mut enough) = (40, 96);
+            while enough - small > 1 {
+                let gib = (small + enough) / 2;
+                if fits(gib).is_err() { small = gib } else { enough = gib }
+            }
+            let error = format!("{:#}", fixture.planned_on(sized(enough)).err().context("the drafter takes memory of a card")?);
+            assert!(error.contains("Ling-3.3 does not fit") && error.contains("It fits without the drafter: SPECULATOR=off serves without it."), "{error}");
+            let error = format!("{:#}", fixture.planned_on(sized(small)).err().context("planned")?);
+            assert!(error.contains("Ling-3.3 does not fit") && !error.contains("SPECULATOR"), "{error}");
+        }
+
+        fixture.args.draft = None;
+        assert!(facts(&fixture.planned()?) == facts(&again), "{what}: the plan again differs from that of a start without the drafter");
+        assert!(facts(&drafting) != facts(&again), "{what}");
+    }
+    Ok(())
+}
+
 fn charged(planned: &Planned, part: &str) -> u64 {
     planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.contains(part)).map(|owner| owner.bytes).sum()
 }

@@ -52,6 +52,7 @@ pub use group::register_push_planner;
 use group::{Pushed, Transfer};
 
 /// What the plan needs to know of the machine, measured before the first weight.
+#[derive(Clone)]
 pub struct Machine {
     pub cards: Cards,
     /// Bytes of each Spark.
@@ -91,6 +92,25 @@ impl Planned {
     /// Admits the launch on `machine`. A snapshot that SparkNest pushes is admitted with the receivers of the push, and an
     /// error on that way ends the start: nothing falls back to the mount.
     pub fn solve(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
+        let without_drafter = args.draft.is_some().then(|| (launch.view.clone(), machine.clone()));
+        Self::settle(args, launch, prefill, machine, replies).map_err(|error| {
+            let error = admission::name_the_way_out(error, ||
+                without_drafter.is_some_and(|(view, machine)| Self::without_drafter(args, &view, machine, replies).is_ok()));
+            match error.downcast::<TooSmall>() {
+                Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// The launch as `SPECULATOR=off` plans it. The cards were measured with the drafter's programs on them, which take a little.
+    fn without_drafter(args: &EngineArgs, view: &CheckpointView, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
+        let args = EngineArgs { draft: None, ..args.clone() };
+        let (launch, prefill) = open(&args, view, &machine.sms)?;
+        Self::settle(&args, launch, prefill, machine, replies)
+    }
+
+    fn settle(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, vision: args.media.vision,
@@ -111,10 +131,7 @@ impl Planned {
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
         };
-        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
-            Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
-            Err(error) => error,
-        })?;
+        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap)?;
         let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
             Some(Pushed { inputs, admitted, transfer }) => (inputs, admitted, Some(transfer)),
             None => (inputs, admitted, None),
