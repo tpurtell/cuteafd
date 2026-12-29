@@ -223,6 +223,8 @@ pub enum OptionError {
     Exl3Decode(anyhow::Error),
     #[error("{0}")]
     ExpertSwapBoundary(String),
+    #[error("{0}")]
+    RaggedSparkUnsupported(String),
     #[error(transparent)]
     Prefill(#[from] PrefillError),
 }
@@ -616,6 +618,14 @@ fn resolve_inner(
     };
     let has_vision = vision != MediaMode::Off;
     let spark_replies = cuteafd_core::spark_reply::requested();
+    if spark_ranks > 0
+        && fitq2_manifest.is_some_and(|m| m.ragged.as_ref().is_some_and(|r| r.has_ragged_layers()))
+    {
+        return Err(OptionError::RaggedSparkUnsupported(format!(
+            "NemoChonk FITQ 2.0 ragged Spark offload ({spark_ranks} Sparks) is not yet supported \
+             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)"
+        )));
+    }
     if spark_ranks > 0 {
         recipe::check_spark_reply_backend(cfg, routed, spark_replies)?;
     }

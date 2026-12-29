@@ -578,6 +578,8 @@ lfm3_aot="${{CUTEAFD_WIP_LFM3_AOT:-OFF}}"
 ergo_aot="${{CUTEAFD_WIP_ERGO_AOT:-OFF}}"
 qwen4_moe_aot="${{CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}}"
 fitq_dense_codes="${{CUTEAFD_WIP_FITQ_DENSE_CODES:-}}"
+fitq_ragged="${{CUTEAFD_WIP_FITQ_RAGGED:-}}"
+fitq_ragged="${{fitq_ragged//,/;}}"
 fitq_a8_decode="${{CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}}"
 host_isas=(x86-64-v4)
 source "$source_dir/scripts/build/wip-native-store.sh"

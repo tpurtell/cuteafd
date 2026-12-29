@@ -250,6 +250,7 @@ fn ep_routed_per_rank(
     manifest: &Manifest,
     layers: usize,
     routed_tp: usize,
+    tp_rank: Option<usize>,
     routed_ep: usize,
     sparks: usize,
     rtx: usize,
@@ -272,7 +273,7 @@ fn ep_routed_per_rank(
             format!("{name}: invalid FITQ routed expert index {expert_str:?}")
         })?;
         let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
-        let slice = local_routed_slice(manifest, layer, expert_str, proj, r, routed_tp, None, family_gated)
+        let slice = local_routed_slice(manifest, layer, expert_str, proj, r, routed_tp, tp_rank, family_gated)
             .with_context(|| name.clone())?;
         accumulate_matrix_bytes(
             by_layer
@@ -536,25 +537,73 @@ fn inventory(
     if !codes.is_empty() {
         fitq2_routed_programs_of(&codes, family_gated.unwrap_or(true)).context(UnsupportedRoutedCodes)?;
     }
-    let (routed_layers, all_routed_slices) = if uneven {
-        cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
-            view, routed_tp, 0, sparks != 0, prefill == Request::Int8)?
+    let ragged_asymmetric = routed_tp > 1
+        && manifest
+            .ragged
+            .as_ref()
+            .is_some_and(cuteafd_loader_io::formats::fitq2::RaggedExpertIntermediate::has_ragged_layers);
+    let (routed_layers, routed_per_rank) = if ragged_asymmetric {
+        let mut layers_map = BTreeMap::new();
+        let mut widest_per_layer: BTreeMap<String, MatrixBytes> = BTreeMap::new();
+        for tp_rank in 0..routed_tp {
+            let (l, rank_slices) = cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
+                view,
+                routed_tp,
+                tp_rank,
+                sparks != 0,
+                prefill == Request::Int8,
+            )?;
+            let rank_per = if routed_ep == 1 {
+                rank_slices
+            } else {
+                ep_routed_per_rank(
+                    manifest,
+                    count,
+                    routed_tp,
+                    Some(tp_rank),
+                    routed_ep,
+                    sparks,
+                    rtx,
+                    family_gated,
+                    &rank_slices,
+                )?
+            };
+            if tp_rank == 0 {
+                layers_map = l;
+                widest_per_layer = rank_per;
+            } else {
+                for (layer, mb) in rank_per {
+                    let cur = widest_per_layer.entry(layer).or_default();
+                    if mb.total()? > cur.total()? {
+                        *cur = mb;
+                    }
+                }
+            }
+        }
+        (layers_map, widest_per_layer)
     } else {
-        routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?
-    };
-    let routed_per_rank = if routed_ep == 1 {
-        all_routed_slices
-    } else {
-        ep_routed_per_rank(
-            manifest,
-            count,
-            routed_tp,
-            routed_ep,
-            sparks,
-            rtx,
-            family_gated,
-            &all_routed_slices,
-        )?
+        let (routed_layers, all_routed_slices) = if uneven {
+            cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
+                view, routed_tp, 0, sparks != 0, prefill == Request::Int8)?
+        } else {
+            routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?
+        };
+        let routed_per_rank = if routed_ep == 1 {
+            all_routed_slices
+        } else {
+            ep_routed_per_rank(
+                manifest,
+                count,
+                routed_tp,
+                None,
+                routed_ep,
+                sparks,
+                rtx,
+                family_gated,
+                &all_routed_slices,
+            )?
+        };
+        (routed_layers, routed_per_rank)
     };
     let mut inventory = Inventory {
         routed_tp,

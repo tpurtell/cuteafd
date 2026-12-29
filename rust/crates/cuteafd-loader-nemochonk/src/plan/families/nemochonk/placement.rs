@@ -980,6 +980,12 @@ pub(super) fn solve_fitq2(
              BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
         );
     }
+    if sparks > 0 && catalog.has_ragged_trunk_layers() {
+        anyhow::bail!(
+            "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported \
+             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)"
+        );
+    }
     if opts.expert_swap_boundary.is_enabled() && catalog.is_ragged {
         anyhow::bail!(
             "NemoChonk EXPERT_SWAP_BOUNDARY={} does not yet support ragged FITQ 2.0 checkpoints; \
@@ -1127,14 +1133,21 @@ pub(super) fn solve_fitq2(
         None
     };
 
-    // Prefer exact installed SM120 RTX/MTP manifests (covering the slot class's `slot_sentinel`); fall back to the exact offline SM120 formula when no
-    // valid C5/C6 SM120 bank is installed yet so pre-C5/C6 plans still preserve their
-    // solved `memory_layout` while `verify_fitq2_program_bank` refuses executability.
-    let rtx_expert_workspace = if !matches!(onboard, p::Pin::Exact(0)) {
+    // Prefer exact installed SM120 RTX/MTP manifests (covering the slot class's `slot_sentinel`
+    // and multi-package uniform + `-ragged` bindings when ragged layers coexist with filled layers);
+    // fall back to the exact offline SM120 formula when no valid C5/C6 SM120 bank is installed yet
+    // so pre-C5/C6 plans still preserve their solved `memory_layout` while
+    // `verify_fitq2_program_bank` refuses executability.
+    let planned_onboard = match onboard {
+        p::Pin::Exact(n) => n as usize,
+        p::Pin::Auto => inv.routed.len(),
+    };
+    let trunk_ragged_modes = catalog.trunk_ragged_modes(cfg, planned_onboard);
+    let rtx_expert_workspace = if !matches!(onboard, p::Pin::Exact(0)) && !trunk_ragged_modes.is_empty() {
         let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
             unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
         };
-        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+        workspace::rtx_exl3_workspace_from_fitq2_packages_if_installed(
             cfg,
             *codebook,
             tiers,
@@ -1144,6 +1157,7 @@ pub(super) fn solve_fitq2(
             effective_decode,
             inv.a8_block,
             manifest_path,
+            &trunk_ragged_modes,
         )
         .ok()
         .flatten()
@@ -1151,7 +1165,7 @@ pub(super) fn solve_fitq2(
         None
     };
     let mtp_expert_workspace = if mtp && catalog.mtp_routed_is_fitq2 {
-        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+        workspace::rtx_exl3_workspace_from_fitq2_packages_if_installed(
             cfg,
             cuteafd_loader_io::Exl3Codebook::FitqF32,
             catalog.routed_manifest.draft_decoder_tiers(),
@@ -1161,6 +1175,7 @@ pub(super) fn solve_fitq2(
             effective_decode,
             inv.a8_block,
             manifest_path,
+            &[catalog.mtp_is_ragged],
         )
         .ok()
         .flatten()
@@ -1215,7 +1230,12 @@ pub(super) fn solve_fitq2(
     };
     let rtx_ws_for_rows = |ws_rows: usize| -> Result<workspace::RtxExpertWorkspace> {
         let rows_u64 = u64::try_from(ws_rows)?;
-        if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+        let modes = if trunk_ragged_modes.is_empty() {
+            vec![false]
+        } else {
+            trunk_ragged_modes.clone()
+        };
+        if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_packages_if_installed(
             cfg,
             *routed_codebook,
             routed_tiers,
@@ -1225,6 +1245,7 @@ pub(super) fn solve_fitq2(
             effective_decode,
             inv.a8_block,
             manifest_path,
+            &modes,
         )
         .ok()
         .flatten()
@@ -1241,12 +1262,13 @@ pub(super) fn solve_fitq2(
             decode: effective_decode.routed,
             c6_decode: false,
         };
-        workspace::rtx_exl3_workspace_parts_for_backend(
+        workspace::rtx_exl3_workspace_parts_for_backend_packages(
             cfg,
             (cfg.moe.expert_hidden_dim / gpus) as u64,
             rows_u64,
             &inv.routed_backend,
             programs,
+            modes.len(),
         )
     };
     let admitted = recipe::admit_with_boundary(

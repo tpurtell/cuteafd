@@ -283,6 +283,7 @@ impl SparkAdmission {
             geometry,
             package: ranks.first().map(|r| r.package.to_path_buf()).unwrap_or_default(),
             layers: working.spark_layers.clone(),
+            ragged: false,
         }];
         let internal: Vec<Fitq2SparkRankInternal<'_>> = ranks
             .iter()
@@ -292,6 +293,7 @@ impl SparkAdmission {
                     geometry,
                     package: r.package.to_path_buf(),
                     layers: working.spark_layers.clone(),
+                    ragged: false,
                 }])),
                 device_budget: r.device_budget,
             })
@@ -345,6 +347,7 @@ impl SparkAdmission {
             geometry,
             package: std::path::PathBuf::new(),
             layers: working.spark_layers.clone(),
+            ragged: false,
         }];
         Self::plan_fitq2_remote_workers_packages(view, &single_entry, working, world, model, programs, ranks)
     }
@@ -677,6 +680,7 @@ impl SparkAdmission {
             geometry,
             package: package.to_path_buf(),
             layers: Vec::new(),
+            ragged: false,
         }];
         Self::fitq2_packages_workspace(model, &entry, &[], world, 1, rank, programs.into(), order, &[])
     }
@@ -697,6 +701,7 @@ impl SparkAdmission {
             geometry,
             package: package.to_path_buf(),
             layers: Vec::new(),
+            ragged: false,
         }];
         Self::fitq2_packages_workspace(
             model, &entry, &[], routed_tp, ep_groups, rank, programs, tile_order, residencies,
@@ -744,6 +749,10 @@ impl SparkAdmission {
             ExpertPackage::held(entries, layers).into_iter().map(|(entry, _)| entry).collect()
         };
         ensure!(!active.is_empty(), "FITQ 2.0 Spark rank {rank} has no active expert packages");
+        ensure!(
+            active.iter().all(|entry| !entry.ragged),
+            "FITQ 2.0 Spark rank {rank} does not yet support ragged expert packages (pending PR 4 / #1615)"
+        );
         let lead = active[0].geometry;
 
         let input_format = Exl3Worker::input_format(Some(model))?;

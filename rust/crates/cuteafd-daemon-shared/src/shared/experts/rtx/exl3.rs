@@ -32,19 +32,27 @@ pub(super) struct LanePackage {
     pub package: PathBuf,
     /// Ascending indices into the lane's layers.
     pub members: Vec<usize>,
+    /// Whether these layers bind the ragged (`-ragged`) sibling exports inside `package` (`#1537`).
+    pub ragged: bool,
 }
 
 impl LanePackage {
     /// The one package of a lane whose `layers` layers all run the same programs.
     pub(super) fn only(geometry: ExpertGeometry, package: &Path, layers: usize) -> Vec<Self> {
-        vec![Self { geometry, package: package.to_owned(), members: (0..layers).collect() }]
+        vec![Self { geometry, package: package.to_owned(), members: (0..layers).collect(), ragged: false }]
     }
 
     /// Of the deployment's `entries`, those with one of the lane's `layers`, each with its layers. An entry without a
     /// layer here binds no program and allocates nothing.
     pub(super) fn held(entries: &[cuteafd_core::ExpertPackage], layers: &[usize]) -> Vec<Self> {
         cuteafd_core::ExpertPackage::held(entries, layers).into_iter()
-            .map(|(entry, members)| Self { geometry: entry.geometry, package: entry.package.clone(), members }).collect()
+            .map(|(entry, members)| Self {
+                geometry: entry.geometry,
+                package: entry.package.clone(),
+                members,
+                ragged: entry.ragged,
+            })
+            .collect()
     }
 }
 
@@ -177,8 +185,12 @@ impl<'a> Exl3Tp2Weights<'a> {
     /// The same resident weights admitted at another row capacity: lanes built
     /// from it select packages, workspace and output at `max_rows`.
     pub fn with_max_rows(&self, max_rows: usize) -> Result<Self> {
-        let packages: Vec<&Path> = self.packages.iter().map(|package| package.package.as_path()).collect();
-        let [scratch, output] = Exl3Tp2::allocation_sizes_for_packages(&packages, self.geometry.hidden as usize,
+        let packages: Vec<(&Path, bool)> = self
+            .packages
+            .iter()
+            .map(|package| (package.package.as_path(), package.ragged))
+            .collect();
+        let [scratch, output] = Exl3Tp2::allocation_sizes_for_package_specs(&packages, self.geometry.hidden as usize,
             max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry), self.prefill,
             Exl3WorkspaceAlign::for_rtx_geometry(self.geometry))?;
         let workspace_bytes = scratch.checked_add(output).context("EXL3 TP2 workspace overflow")?;
@@ -201,7 +213,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         let reduction_plans = self.packages.iter().map(|package| Ok(match self.selection {
             RtxSelectionPolicy::FirstCapacity | RtxSelectionPolicy::FixedCapacity => None,
             RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode | RtxSelectionPolicy::C6Decode => Some(Exl3ReductionPlan::new(
-                &selected_directories(&package.package, self.max_rows, self.row_policy, self.selection, self.prefill)?)?),
+                &selected_directories_for(&package.package, self.max_rows, self.row_policy, self.selection, self.prefill, package.ragged)?)?),
         })).collect::<Result<_>>()?;
         let mut lane = Exl3Tp2 {
             completion: RankCompletion::new(Event::new(self.device)?),
@@ -332,9 +344,20 @@ fn selected_directories(
     selection: RtxSelectionPolicy,
     prefill: Exl3Prefill,
 ) -> Result<Vec<PathBuf>> {
+    selected_directories_for(package, max_rows, row_policy, selection, prefill, false)
+}
+
+pub(super) fn selected_directories_for(
+    package: &Path,
+    max_rows: usize,
+    row_policy: Exl3RowPolicy,
+    selection: RtxSelectionPolicy,
+    prefill: Exl3Prefill,
+    ragged: bool,
+) -> Result<Vec<PathBuf>> {
     Ok(selected_capacities(max_rows, row_policy, selection)?
         .into_iter()
-        .map(|capacity| package.join(programs(selection, prefill).export(capacity)))
+        .map(|capacity| package.join(programs(selection, prefill).export_for(capacity, ragged)))
         .collect())
 }
 
@@ -506,8 +529,26 @@ impl<'a> Exl3Tp2<'a> {
         prefill: Exl3Prefill,
         align: Exl3WorkspaceAlign,
     ) -> Result<[usize; 2]> {
-        let paths = packages.iter().map(|package| Self::checked_directories(package, hidden, max_rows, row_policy,
-            selection, prefill)).collect::<Result<Vec<_>>>()?;
+        let specs: Vec<(&Path, bool)> = packages.iter().map(|&p| (p, false)).collect();
+        Self::allocation_sizes_for_package_specs(&specs, hidden, max_rows, row_policy, selection, format, prefill, align)
+    }
+
+    /// [`Self::allocation_sizes_for_packages`] where each package entry also specifies whether it
+    /// binds the ragged (`-ragged`) sibling exports inside its directory (`#1537`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocation_sizes_for_package_specs(
+        packages: &[(&Path, bool)],
+        hidden: usize,
+        max_rows: usize,
+        row_policy: Exl3RowPolicy,
+        selection: RtxSelectionPolicy,
+        format: Exl3InputFormat,
+        prefill: Exl3Prefill,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<[usize; 2]> {
+        let paths = packages.iter().map(|&(package, ragged)| {
+            Self::checked_directories(package, hidden, max_rows, row_policy, selection, prefill, ragged)
+        }).collect::<Result<Vec<_>>>()?;
         Ok([Exl3Workspace::plan_packages(&paths, format, Exl3Epilogue::Sum, align)?,
             usize::try_from(cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
                 max_rows as u64, hidden as u64)?)?])
@@ -515,8 +556,8 @@ impl<'a> Exl3Tp2<'a> {
 
     /// The exports of one package that a lane of up to `max_rows` rows binds, each checked against its record.
     fn checked_directories(package: &Path, hidden: usize, max_rows: usize, row_policy: Exl3RowPolicy,
-        selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> Result<Vec<PathBuf>> {
-        let paths = selected_directories(package, max_rows, row_policy, selection, prefill)?;
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill, ragged: bool) -> Result<Vec<PathBuf>> {
+        let paths = selected_directories_for(package, max_rows, row_policy, selection, prefill, ragged)?;
         for (path, capacity) in paths.iter().zip(selected_capacities(max_rows, row_policy, selection)?) {
             let metadata = path.join("v41_exl3.json");
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&metadata)
@@ -525,7 +566,7 @@ impl<'a> Exl3Tp2<'a> {
             ensure!(manifest["hidden"].as_u64() == Some(hidden as u64)
                 && manifest["capacity"].as_u64() == Some(u64::from(capacity)),
                 "EXL3 TP2 manifest geometry/capacity mismatch");
-            programs(selection, prefill).check_export(capacity, &manifest)
+            programs(selection, prefill).check_export_for(capacity, &manifest, ragged)
                 .with_context(|| format!("EXL3 TP2 workspace metadata {}", metadata.display()))?;
         }
         if matches!(selection, RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode | RtxSelectionPolicy::C6Decode) {
@@ -811,13 +852,46 @@ impl<'a> Exl3Tp2<'a> {
             prefill)
     }
 
-    pub(super) fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
-        policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat, prefill: Exl3Prefill)
-        -> Result<Vec<Exl3Modules<'a>>> {
-        device.run(|| selected_directories(package, rows, policy, selection, prefill)?.iter().map(|path| {
+    pub(super) fn preload_selected_modules_for(device: Device<'a>, package: &Path, rows: usize,
+        policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat, prefill: Exl3Prefill,
+        ragged: bool) -> Result<Vec<Exl3Modules<'a>>> {
+        device.run(|| selected_directories_for(package, rows, policy, selection, prefill, ragged)?.iter().map(|path| {
             // SAFETY: sealed modules remain retained until their execution owners retire.
             unsafe { Exl3Modules::load(device.library, path, format) }
         }).collect())
+    }
+
+    pub(super) fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
+        policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat, prefill: Exl3Prefill)
+        -> Result<Vec<Exl3Modules<'a>>> {
+        Self::preload_selected_modules_for(device, package, rows, policy, selection, format, prefill, false)
+    }
+
+    /// Narrow a preloaded module list (which may span uniform and ragged sibling exports) to the
+    /// exact ordered exports required by `entries` (for `layers`) at `(rows, selection, prefill)`.
+    pub fn select_preloaded_modules_for_packages(
+        mut preloaded: Vec<Exl3Modules<'a>>,
+        entries: &[cuteafd_core::ExpertPackage],
+        layers: &[usize],
+        rows: usize,
+        geometry: ExpertGeometry,
+        selection: RtxSelectionPolicy,
+        prefill: Exl3Prefill,
+    ) -> Result<Vec<Exl3Modules<'a>>> {
+        let policy = Exl3RowPolicy::for_geometry(geometry);
+        let held = LanePackage::held(entries, layers);
+        let mut expected = Vec::new();
+        for pkg in &held {
+            expected.extend(selected_directories_for(&pkg.package, rows, policy, selection, prefill, pkg.ragged)?);
+        }
+        let mut selected = Vec::with_capacity(expected.len());
+        for path in &expected {
+            let pos = preloaded.iter().position(|module| module.directory() == path.as_path()).with_context(|| {
+                format!("preloaded EXL3 module set missing export {}", path.display())
+            })?;
+            selected.push(preloaded.remove(pos));
+        }
+        Ok(selected)
     }
 
     pub fn preload_whole_modules(device: Device<'a>, package: &Path,
@@ -1014,12 +1088,13 @@ impl<'a> Exl3Tp2<'a> {
     fn initialize_lane_with_serial(&mut self, modules: Option<Vec<Exl3Modules<'a>>>,
         serial: Option<(Rc<Exl3Workspace<'a>>, *mut c_void)>) -> Result<()> {
         // By package; preloaded modules come in the same order, package after package.
-        let paths = self.packages.iter().map(|package| selected_directories(
+        let paths = self.packages.iter().map(|package| selected_directories_for(
             &package.package,
             self.max_rows,
             self.row_policy,
             self.selection,
             self.prefill,
+            package.ragged,
         )).collect::<Result<Vec<_>>>()?;
         let exports = paths.iter().map(Vec::len).sum::<usize>();
         if let Some(preloaded) = &modules {

@@ -321,8 +321,14 @@ impl RoutedPrograms {
 
     /// The slot kernel a capacity runs over a FITQ 2.0 slot package.
     pub fn slot_kernel(self, capacity: u32) -> SlotKernel {
+        self.slot_kernel_for(capacity, false)
+    }
+
+    /// The slot kernel a capacity runs over a FITQ 2.0 slot package, accounting for opt-in
+    /// ragged siblings (`#1537`, where A16 decode runs the generic kernel, never C6).
+    pub fn slot_kernel_for(self, capacity: u32, ragged: bool) -> SlotKernel {
         if self.a8_decode(capacity) { SlotKernel::A8Decode }
-        else if self.c6(capacity) { SlotKernel::C6Decode }
+        else if !ragged && self.c6(capacity) { SlotKernel::C6Decode }
         else if capacity <= ROUTED_DECODE_ROWS { SlotKernel::A16Decode }
         else if self.prefill.routed_a8(capacity) { SlotKernel::A8Prefill }
         else { SlotKernel::A16Prefill }
@@ -385,31 +391,90 @@ impl RoutedPrograms {
         }
     }
 
-    /// The export directory name of a capacity.
+    /// The export directory name of a capacity (uniform `ragged = false`).
     pub fn export(self, capacity: u32) -> String {
-        if self.a8_decode(capacity) { Self::int8_decode_export(capacity) }
-        else if self.c6(capacity) { format!("m{capacity}-c6") }
-        else { self.prefill.routed_export(capacity) }
+        self.export_for(capacity, false)
+    }
+
+    /// The export directory name of a capacity, selecting `-ragged` sibling directories when
+    /// `ragged == true` (`m<c>-ragged`, `m<c>-a8-ragged`, `m<c>-a8-decode-ragged`; never C6).
+    pub fn export_for(self, capacity: u32, ragged: bool) -> String {
+        if !ragged {
+            if self.a8_decode(capacity) { Self::int8_decode_export(capacity) }
+            else if self.c6(capacity) { format!("m{capacity}-c6") }
+            else { self.prefill.routed_export(capacity) }
+        } else if self.a8_decode(capacity) {
+            format!("m{capacity}-a8-decode-ragged")
+        } else if self.prefill.routed_a8(capacity) {
+            format!("m{capacity}-a8-ragged")
+        } else {
+            format!("m{capacity}-ragged")
+        }
     }
 
     /// The export of a capacity records that capacity, and the activations and the phase it runs.
     pub fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
+        self.check_export_for(capacity, manifest, false)
+    }
+
+    /// [`Self::check_export`] enforcing exact `ragged` parity (`manifest["ragged"] == true` iff
+    /// `ragged`, absent otherwise) and ragged generic decode (no C6).
+    pub fn check_export_for(self, capacity: u32, manifest: &serde_json::Value, ragged: bool) -> Result<()> {
         check_capacity(capacity, manifest)?;
+        let export_ragged = manifest_ragged(manifest)?;
+        ensure!(
+            export_ragged == ragged,
+            "EXL3 {} export {} a ragged program, and the launch needs ragged={ragged}",
+            self.export_for(capacity, ragged),
+            if export_ragged { "is" } else { "is not" }
+        );
         let slots = Fitq2SlotsRecord::export_of(manifest)?;
-        ensure!(!self.c6(capacity) || slots.is_some(), "EXL3 {} export is not a FITQ 2.0 slot program", self.export(capacity));
+        ensure!(
+            !(!ragged && self.c6(capacity)) || slots.is_some(),
+            "EXL3 {} export is not a FITQ 2.0 slot program",
+            self.export_for(capacity, ragged)
+        );
+        if ragged {
+            ensure!(
+                slots.is_some(),
+                "EXL3 {} ragged export must be a FITQ 2.0 slot program",
+                self.export_for(capacity, ragged)
+            );
+        }
         if let Some(slots) = slots {
-            let kernel = self.slot_kernel(capacity);
-            ensure!(slots.kernel == kernel, "EXL3 {} export runs the {:?} slot kernel, and the launch needs {kernel:?}",
-                self.export(capacity), slots.kernel);
+            let kernel = self.slot_kernel_for(capacity, ragged);
+            ensure!(
+                slots.kernel == kernel,
+                "EXL3 {} export runs the {:?} slot kernel, and the launch needs {kernel:?}",
+                self.export_for(capacity, ragged),
+                slots.kernel
+            );
         }
         let decode = manifest_a8_decode(manifest)?;
-        ensure!(decode == self.a8_decode(capacity), "EXL3 m{capacity} export {} an int8 decode program, and the launch \
-            needs {}", if decode { "is" } else { "is not" }, self.export(capacity));
+        ensure!(
+            decode == self.a8_decode(capacity),
+            "EXL3 m{capacity} export {} an int8 decode program, and the launch needs {}",
+            if decode { "is" } else { "is not" },
+            self.export_for(capacity, ragged)
+        );
         if decode { return Ok(()); }
         let a8 = super::fitq_prefill::manifest_a8(manifest)?;
-        ensure!(a8 == self.prefill.routed_a8(capacity), "EXL3 m{capacity} export activations differ from routed prefill {}",
-            self.prefill);
+        ensure!(
+            a8 == self.prefill.routed_a8(capacity),
+            "EXL3 m{capacity} export activations differ from routed prefill {}",
+            self.prefill
+        );
         super::fitq_prefill::check_a8_form(manifest)
+    }
+}
+
+/// Parse the strict optional boolean `ragged` field from an EXL3 export manifest (`#1537`):
+/// omitted means `false`, `true` means `true`, any other value (including explicit `false`) is refused.
+pub fn manifest_ragged(manifest: &serde_json::Value) -> Result<bool> {
+    match manifest.get("ragged") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(true)) => Ok(true),
+        Some(other) => anyhow::bail!("invalid EXL3 ragged flag {other} (omit unless true)"),
     }
 }
 

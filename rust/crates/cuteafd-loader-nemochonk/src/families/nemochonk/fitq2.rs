@@ -853,6 +853,12 @@ pub struct Fitq2Catalog {
     pub head_is_input_rotated: bool,
     /// True iff the manifest declares `required_features` `"ragged_expert_intermediate"` (`FORMAT-3b.md` §1).
     pub is_ragged: bool,
+    /// Trunk MoE sublayers whose kept width is strictly below `RAGGED_FILLED_THRESHOLD_PCT` (95%)
+    /// and therefore dispatch through compact ragged programs (`#1537`). Layers at or above 95%
+    /// stay `ZeroFilledFull` on uniform Program A.
+    pub trunk_ragged_sublayers: BTreeSet<usize>,
+    /// True iff `mtp_layers.0` uses compact ragged storage (`< 95%` kept width).
+    pub mtp_is_ragged: bool,
     pub a8_block: A8Block,
     pub reply_ref_layers: Option<Vec<NemoChonkReplyRefLayer>>,
     /// Logical `(name, shape, byte_length)` of every non-trellis device tensor owned by the core/MTP
@@ -1017,11 +1023,15 @@ impl Fitq2Catalog {
         }
 
         let mut backbone_projections = BTreeMap::new();
+        let mut trunk_ragged_sublayers = BTreeSet::new();
         for &sub in &moe_sublayers {
             let layer_prefix = format!("layers.{sub}");
             let style = RoutedPairStyle::detect(manifest, &layer_prefix)?;
             let (fc1_suffix, down_suffix) = style.names();
             let layer_ragged = manifest.ragged_layer(&layer_prefix);
+            if layer_ragged.is_some_and(io_fitq2::RaggedLayerSummary::uses_ragged_storage) {
+                trunk_ragged_sublayers.insert(sub);
+            }
             for e in 0..cfg.moe.num_experts {
                 // FORMAT-3b.md §1: listed layer checks per-expert 128*n_e; unlisted layer MUST have full config width.
                 let expected_inter = match layer_ragged {
@@ -1191,6 +1201,7 @@ impl Fitq2Catalog {
         //    or native OCP MXFP4 (`Kind::Exact` U8 `weight` + `weight_scale`). Zero BF16 fallback!
         let mut all_projections = backbone_projections;
         let mut mtp_routed_is_fitq2 = false;
+        let mut mtp_is_ragged = false;
         let mut draft_decoder_tiers = None;
         if has_mtp && cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
             let mtp_prefix = "mtp_layers.0";
@@ -1204,6 +1215,8 @@ impl Fitq2Catalog {
                 Kind::Linear { .. } => {
                     mtp_routed_is_fitq2 = true;
                     let mtp_ragged = manifest.ragged_layer(mtp_prefix);
+                    mtp_is_ragged = mtp_ragged
+                        .is_some_and(io_fitq2::RaggedLayerSummary::uses_ragged_storage);
                     let mut codes = BTreeSet::new();
                     for e in 0..cfg.moe.num_experts {
                         let expected_inter = match mtp_ragged {
@@ -1371,12 +1384,85 @@ impl Fitq2Catalog {
             embedding_is_int8row,
             head_is_input_rotated,
             is_ragged,
+            trunk_ragged_sublayers,
+            mtp_is_ragged,
             a8_block: manifest.a8,
             reply_ref_layers,
             exact_tensors,
             exact_headers,
             exact_shards,
         })
+    }
+
+    pub fn has_ragged_trunk_layers(&self) -> bool {
+        !self.trunk_ragged_sublayers.is_empty()
+    }
+
+    pub fn sublayer_is_ragged(&self, sublayer: usize) -> bool {
+        self.trunk_ragged_sublayers.contains(&sublayer)
+    }
+
+    /// Distinct ragged dispatch modes (`false` = uniform `ZeroFilledFull` Program A, `true` = compact
+    /// ragged programs) required by the first `onboard_layers` trunk MoE sublayers.
+    pub fn trunk_ragged_modes(&self, cfg: &NemoChonkConfig, onboard_layers: usize) -> Vec<bool> {
+        let moe = cfg.moe_blocks();
+        let count = onboard_layers.min(moe.len());
+        let mut has_uniform = false;
+        let mut has_ragged = false;
+        for &block in &moe[..count] {
+            let sub = cfg.blocks[block].mixer_sublayer;
+            if self.sublayer_is_ragged(sub) {
+                has_ragged = true;
+            } else {
+                has_uniform = true;
+            }
+        }
+        let mut modes = Vec::with_capacity(2);
+        if has_uniform {
+            modes.push(false);
+        }
+        if has_ragged {
+            modes.push(true);
+        }
+        modes
+    }
+
+    /// Partition `sublayers` into uniform (`ragged = false`) and compact ragged (`ragged = true`)
+    /// [`cuteafd_core::ExpertPackage`] bindings sharing `package` and one scratch/arena on RTX.
+    pub fn trunk_expert_packages(
+        &self,
+        cfg: &NemoChonkConfig,
+        package: &Path,
+        sublayers: &[usize],
+    ) -> Vec<cuteafd_core::ExpertPackage> {
+        let geometry = crate::placement::families::nemochonk::geometry(cfg);
+        let mut uniform_layers = Vec::new();
+        let mut ragged_layers = Vec::new();
+        for &sub in sublayers {
+            if self.sublayer_is_ragged(sub) {
+                ragged_layers.push(sub);
+            } else {
+                uniform_layers.push(sub);
+            }
+        }
+        let mut entries = Vec::with_capacity(2);
+        if !uniform_layers.is_empty() {
+            entries.push(cuteafd_core::ExpertPackage {
+                geometry,
+                package: package.to_path_buf(),
+                layers: uniform_layers,
+                ragged: false,
+            });
+        }
+        if !ragged_layers.is_empty() {
+            entries.push(cuteafd_core::ExpertPackage {
+                geometry,
+                package: package.to_path_buf(),
+                layers: ragged_layers,
+                ragged: true,
+            });
+        }
+        entries
     }
 
     pub fn routed_backend(&self) -> RoutedBackend {
@@ -1942,6 +2028,7 @@ pub fn plan_trunk_routed_staging(
             layer.spark
         );
         const CUDA_PAGE_BYTES: u64 = 2 << 20;
+        layer.verify_accounting()?;
         let expected_arena = catalog.routed_manifest.resident_arena_bytes(
             V41Exl3Layer::Backbone(sublayer),
             world,
@@ -1952,11 +2039,27 @@ pub fn plan_trunk_routed_staging(
             .arena_bytes
             .checked_next_multiple_of(CUDA_PAGE_BYTES)
             .context("NemoChonk FITQ 2.0 routed arena 2 MiB rounding overflow")?;
-        ensure!(
-            rounded_arena == expected_arena,
-            "{prefix}: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
-            layer.arena_bytes,
-        );
+        if layer.is_ragged() {
+            ensure!(
+                catalog.sublayer_is_ragged(sublayer),
+                "{prefix}: staged ragged layer disagrees with Fitq2Catalog trunk_ragged_sublayers"
+            );
+            ensure!(
+                layer.arena_bytes <= expected_arena,
+                "{prefix}: ragged routed arena {} B exceeds full-width upper bound {expected_arena} B",
+                layer.arena_bytes
+            );
+        } else {
+            ensure!(
+                !catalog.sublayer_is_ragged(sublayer),
+                "{prefix}: staged uniform layer disagrees with Fitq2Catalog trunk_ragged_sublayers"
+            );
+            ensure!(
+                rounded_arena == expected_arena,
+                "{prefix}: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
+                layer.arena_bytes,
+            );
+        }
         by_sublayer.insert(sublayer, layer);
     }
     ensure!(
@@ -1988,6 +2091,7 @@ pub fn plan_mtp_routed_staging(
         "NemoChonk MTP routed layer must carry spark=false provenance"
     );
     const CUDA_PAGE_BYTES: u64 = 2 << 20;
+    layer.verify_accounting()?;
     let expected_arena =
         catalog
             .routed_manifest
@@ -1996,11 +2100,27 @@ pub fn plan_mtp_routed_staging(
         .arena_bytes
         .checked_next_multiple_of(CUDA_PAGE_BYTES)
         .context("NemoChonk FITQ 2.0 MTP routed arena 2 MiB rounding overflow")?;
-    ensure!(
-        rounded_arena == expected_arena,
-        "mtp_layers.0: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
-        layer.arena_bytes,
-    );
+    if layer.is_ragged() {
+        ensure!(
+            catalog.mtp_is_ragged,
+            "mtp_layers.0: staged ragged layer disagrees with Fitq2Catalog.mtp_is_ragged"
+        );
+        ensure!(
+            layer.arena_bytes <= expected_arena,
+            "mtp_layers.0: ragged routed arena {} B exceeds full-width upper bound {expected_arena} B",
+            layer.arena_bytes
+        );
+    } else {
+        ensure!(
+            !catalog.mtp_is_ragged,
+            "mtp_layers.0: staged uniform layer disagrees with Fitq2Catalog.mtp_is_ragged"
+        );
+        ensure!(
+            rounded_arena == expected_arena,
+            "mtp_layers.0: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
+            layer.arena_bytes,
+        );
+    }
     Ok(Some(layer))
 }
 
@@ -2143,6 +2263,35 @@ pub fn verify_fitq2_routed_manifest_for(
     fitq_decode: fitq_decode::Decode,
     expected_capacity: Option<u32>,
 ) -> Result<fitq_prefill::Policy> {
+    verify_fitq2_routed_manifest_with_experts_ragged(
+        manifest,
+        cfg,
+        tiers,
+        expected_intermediate,
+        cfg.moe.num_experts,
+        expected_compute,
+        a8_block,
+        requested,
+        fitq_decode,
+        expected_capacity,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fitq2_routed_manifest_with_experts_ragged(
+    manifest: &Value,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    expected_intermediate: Option<usize>,
+    expected_experts: usize,
+    expected_compute: Option<[u64; 2]>,
+    a8_block: Option<A8Block>,
+    requested: fitq_prefill::Request,
+    fitq_decode: fitq_decode::Decode,
+    expected_capacity: Option<u32>,
+    expected_ragged: bool,
+) -> Result<fitq_prefill::Policy> {
     let routed = RoutedBackend::Exl3 {
         codebook: Exl3Codebook::FitqF32,
         tiers: tiers.to_vec(),
@@ -2279,12 +2428,12 @@ pub fn verify_fitq2_routed_manifest_for(
         .context("NemoChonk FITQ 2.0 routed manifest lacks top_k")?;
     ensure!(
         hidden == cfg.moe.expert_latent_dim as u64
-            && experts == cfg.moe.num_experts as u64
+            && experts == expected_experts as u64
             && topk == cfg.moe.num_experts_per_tok as u64,
         "NemoChonk FITQ 2.0 routed manifest geometry (hidden={hidden}, experts={experts}, topk={topk}) \
          differs from config ({}, {}, {})",
         cfg.moe.expert_latent_dim,
-        cfg.moe.num_experts,
+        expected_experts,
         cfg.moe.num_experts_per_tok
     );
     if let Some(want_inter) = expected_intermediate {
@@ -2319,16 +2468,30 @@ pub fn verify_fitq2_routed_manifest_for(
         bits.as_slice() == tiers,
         "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
     );
+    let is_ragged = fitq_decode::manifest_ragged(manifest)?;
+    ensure!(
+        is_ragged == expected_ragged,
+        "NemoChonk FITQ 2.0 routed manifest {} a ragged program (expected ragged={expected_ragged})",
+        if is_ragged { "is" } else { "is not" }
+    );
+    if expected_ragged {
+        let order = parse_fitq2_routed_layout(manifest)?;
+        ensure!(
+            order == ExpertTileOrder::InputMajor,
+            "NemoChonk FITQ 2.0 ragged routed manifest requires option_c_input_major layout, got {order:?}"
+        );
+    }
     // The exports are the slot class's programs (#1053): the record's own rules are applied where it is
     // parsed, so its presence and the capacity's kernel are left.
     let slots = Fitq2SlotsRecord::export_of(manifest)?.with_context(|| {
         format!("NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record")
     })?;
     let capacity = manifest_cap.context("NemoChonk FITQ 2.0 slot export lacks its capacity")?;
-    let kernel = programs.slot_kernel(capacity);
+    let kernel = programs.slot_kernel_for(capacity, expected_ragged);
     ensure!(
         slots.kernel == kernel,
-        "NemoChonk FITQ 2.0 m{capacity} slot export runs the {:?} kernel; expected {kernel:?}",
+        "NemoChonk FITQ 2.0 m{capacity}{} slot export runs the {:?} kernel; expected {kernel:?}",
+        if expected_ragged { "-ragged" } else { "" },
         slots.kernel
     );
     Ok(policy)
@@ -2579,27 +2742,55 @@ pub fn fitq2_package_tile_order_for(
     max_rows: usize,
     programs: impl Into<RoutedPrograms>,
 ) -> Result<ExpertTileOrder> {
+    let entry = cuteafd_core::ExpertPackage {
+        geometry,
+        package: package.to_path_buf(),
+        layers: vec![0],
+        ragged: false,
+    };
+    fitq2_package_tile_order_for_entries(&[entry], max_rows, programs)
+}
+
+/// Read and enforce one consistent Option-C [`ExpertTileOrder`] across every required
+/// capacity manifest of every bound [`cuteafd_core::ExpertPackage`] entry (both uniform and
+/// `-ragged` siblings when present, requiring `InputMajor` whenever any entry is ragged).
+pub fn fitq2_package_tile_order_for_entries(
+    entries: &[cuteafd_core::ExpertPackage],
+    max_rows: usize,
+    programs: impl Into<RoutedPrograms>,
+) -> Result<ExpertTileOrder> {
     let programs = programs.into();
-    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    ensure!(
+        !entries.is_empty(),
+        "NemoChonk FITQ 2.0 routed package tile-order check requires at least one entry"
+    );
     let mut resolved: Option<ExpertTileOrder> = None;
-    for cap in programs.capacities(row_policy, max_rows)? {
-        let path = package.join(programs.export(cap)).join("v41_exl3.json");
-        let doc: Value = read_json_file(&path).with_context(|| {
-            format!(
-                "reading NemoChonk FITQ 2.0 routed manifest {}",
-                path.display()
-            )
-        })?;
-        let order = parse_fitq2_routed_layout(&doc)
-            .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
-        merge_consistent_tile_order(&mut resolved, order, &path, "routed")?;
+    for entry in entries {
+        let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(entry.geometry);
+        for cap in programs.capacities(row_policy, max_rows)? {
+            let path = entry
+                .package
+                .join(programs.export_for(cap, entry.ragged))
+                .join("v41_exl3.json");
+            let doc: Value = read_json_file(&path).with_context(|| {
+                format!(
+                    "reading NemoChonk FITQ 2.0 routed manifest {}",
+                    path.display()
+                )
+            })?;
+            let order = parse_fitq2_routed_layout(&doc)
+                .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
+            if entry.ragged {
+                ensure!(
+                    order == ExpertTileOrder::InputMajor,
+                    "{}: ragged FITQ 2.0 routed export requires option_c_input_major layout, got {order:?}",
+                    path.display()
+                );
+            }
+            merge_consistent_tile_order(&mut resolved, order, &path, "routed")?;
+        }
     }
-    resolved.with_context(|| {
-        format!(
-            "NemoChonk FITQ 2.0 routed package {} resolved zero capacities",
-            package.display()
-        )
-    })
+    resolved.context("NemoChonk FITQ 2.0 routed packages resolved zero capacities")
 }
 
 /// Read and enforce one consistent Option-C [`ExpertTileOrder`] across every required
@@ -3308,9 +3499,30 @@ impl Fitq2Catalog {
                 )?;
                 // The Sparks' layouts count where this build holds them.
                 let local = sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)?;
-                let layouts = std::iter::once(format!("rtx-tp{gpus}"))
-                    .chain((0..if local { sparks } else { 0 }).map(|rank| format!("tp{sparks}-rank{rank}")));
-                request.routed_for_spark_slots(bank_ships_a8(request, layouts.map(|layout| trunk.join(layout)), &capacities)?)?
+                let layouts: Vec<PathBuf> = std::iter::once(format!("rtx-tp{gpus}"))
+                    .chain((0..if local { sparks } else { 0 }).map(|rank| format!("tp{sparks}-rank{rank}")))
+                    .map(|layout| trunk.join(layout))
+                    .collect();
+                let ships_a8 = if self.has_ragged_trunk_layers() {
+                    let modes = self.trunk_ragged_modes(cfg, cfg.moe_blocks().len());
+                    let mut a8_progs = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
+                    for dir in &layouts {
+                        for &ragged in &modes {
+                            for &c in capacities.iter().filter(|&&c| c > fitq_prefill::ROUTED_DECODE_ROWS) {
+                                let p = dir.join(programs.export_for(c, ragged)).join("v41_exl3.json");
+                                if p.try_exists().with_context(|| p.display().to_string())? {
+                                    a8_progs.found();
+                                } else {
+                                    a8_progs.missing(p.display().to_string());
+                                }
+                            }
+                        }
+                    }
+                    a8_progs.prefill()?
+                } else {
+                    bank_ships_a8(request, layouts.into_iter(), &capacities)?
+                };
+                request.routed_for_spark_slots(ships_a8)?
             }
             _ => asked(request)?,
         };
@@ -3360,13 +3572,30 @@ impl Fitq2Catalog {
             .context("unknown NemoChonk routed geometry")?;
         let root = |tiers| package_root_beside(manifest, &Exl3Codebook::FitqF32.package_name(family, tiers));
         let trunk = root(self.routed_manifest.decoder_tiers())?;
-        let mut layouts = vec![trunk.join(format!("rtx-tp{gpus}"))];
+        let rtx_layout = trunk.join(format!("rtx-tp{gpus}"));
+        let mut layouts = vec![rtx_layout.clone()];
         if let Some(tiers) = draft {
             layouts.push(root(tiers)?.join("rtx-tp1"));
         }
         // A separate SM121 build verifies the sealed policy on each remote worker.
         if sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)? {
             layouts.extend((0..sparks).map(|rank| trunk.join(format!("tp{sparks}-rank{rank}"))));
+        }
+        if self.has_ragged_trunk_layers() {
+            let modes = self.trunk_ragged_modes(cfg, cfg.moe_blocks().len());
+            let mut any = false;
+            for &ragged in &modes {
+                let suffix = if ragged { "-a8-decode-ragged" } else { "-a8-decode" };
+                for cap in fitq_decode::ROUTED_CAPACITIES {
+                    let path = rtx_layout.join(format!("m{cap}{suffix}/v41_exl3.json"));
+                    if path.try_exists().with_context(|| path.display().to_string())? {
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                return Ok(());
+            }
         }
         for layout in layouts {
             if bank_a8_decode(&layout, &fitq_decode::ROUTED_CAPACITIES)?.has_any() {
@@ -3644,33 +3873,51 @@ pub fn verify_fitq2_program_bank_with_partial(
         );
         let expected_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
-        for cap in programs.capacities(row_policy, max_rows)? {
-            let export_dir = layout_dir.join(programs.export(cap));
-            let path = export_dir.join("v41_exl3.json");
-            let doc: Value = read_json_file(&path).with_context(|| {
-                format!(
-                    "missing NemoChonk FITQ 2.0 RTX routed AOT manifest {}",
-                    path.display()
+        let active_modes = if req.onboard_layers > 0 {
+            catalog.trunk_ragged_modes(cfg, req.onboard_layers)
+        } else {
+            vec![false]
+        };
+        for ragged in active_modes {
+            for cap in programs.capacities(row_policy, max_rows)? {
+                let export_name = programs.export_for(cap, ragged);
+                let export_dir = layout_dir.join(&export_name);
+                let path = export_dir.join("v41_exl3.json");
+                let doc: Value = read_json_file(&path).with_context(|| {
+                    if ragged {
+                        format!(
+                            "missing NemoChonk FITQ 2.0 ragged RTX routed AOT manifest {} \
+                             (rebuild with CUTEAFD_FITQ_RAGGED=nemochonk_flash / --fitq-ragged)",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "missing NemoChonk FITQ 2.0 RTX routed AOT manifest {}",
+                            path.display()
+                        )
+                    }
+                })?;
+                verify_fitq2_routed_manifest_with_experts_ragged(
+                    &doc,
+                    cfg,
+                    trunk_tiers,
+                    Some(expected_inter),
+                    cfg.moe.num_experts,
+                    Some([12, 0]),
+                    Some(catalog.a8_block),
+                    req.fitq_prefill,
+                    decode,
+                    Some(cap),
+                    ragged,
                 )
-            })?;
-            verify_fitq2_routed_manifest_for(
-                &doc,
-                cfg,
-                trunk_tiers,
-                Some(expected_inter),
-                Some([12, 0]),
-                Some(catalog.a8_block),
-                req.fitq_prefill,
-                decode,
-                Some(cap),
-            )
-            .with_context(|| format!("verifying {}", path.display()))?;
-            let order = parse_fitq2_routed_layout(&doc)
-                .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-            merge_consistent_tile_order(&mut rtx_tile_order, order, &path, "RTX routed export")?;
-            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
-                .with_context(|| format!("verifying RTX routed export {}", export_dir.display()))?;
-            rtx_routed_manifests_verified += 1;
+                .with_context(|| format!("verifying {}", path.display()))?;
+                let order = parse_fitq2_routed_layout(&doc)
+                    .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+                merge_consistent_tile_order(&mut rtx_tile_order, order, &path, "RTX routed export")?;
+                verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
+                    .with_context(|| format!("verifying RTX routed export {}", export_dir.display()))?;
+                rtx_routed_manifests_verified += 1;
+            }
         }
     }
 
@@ -3681,8 +3928,9 @@ pub fn verify_fitq2_program_bank_with_partial(
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
         let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
+        let mtp_ragged = catalog.mtp_is_ragged;
         for cap in programs.capacities(row_policy, req.decode_rows)? {
-            let export_dir = layout_dir.join(programs.export(cap));
+            let export_dir = layout_dir.join(programs.export_for(cap, mtp_ragged));
             let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
@@ -3690,16 +3938,18 @@ pub fn verify_fitq2_program_bank_with_partial(
                     path.display()
                 )
             })?;
-            verify_fitq2_routed_manifest_for(
+            verify_fitq2_routed_manifest_with_experts_ragged(
                 &doc,
                 cfg,
                 draft_tiers,
                 Some(cfg.moe.expert_hidden_dim),
+                cfg.moe.num_experts,
                 Some([12, 0]),
                 Some(catalog.a8_block),
                 req.fitq_prefill,
                 decode,
                 Some(cap),
+                mtp_ragged,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
             let order = parse_fitq2_routed_layout(&doc)
@@ -3714,8 +3964,17 @@ pub fn verify_fitq2_program_bank_with_partial(
     let mut spark_routed_manifests_verified = 0usize;
     let mut spark_bank_verified_locally = false;
     let mut spark_tile_order: Option<ExpertTileOrder> = None;
-    let moe_layers = cfg.moe_blocks().len();
+    let moe_blocks = cfg.moe_blocks();
+    let moe_layers = moe_blocks.len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
+        let spark_has_ragged = moe_blocks[req.onboard_layers..]
+            .iter()
+            .any(|&b| catalog.sublayer_is_ragged(cfg.blocks[b].mixer_sublayer));
+        ensure!(
+            !spark_has_ragged,
+            "NemoChonk FITQ 2.0 ragged Spark offload is not yet supported (scoped to PR 4 / #1615); \
+             serve locally on 2x RTX (0 Sparks)"
+        );
         let h128_blocks = cfg.moe.expert_hidden_dim / FITQ2_ROTATION_WIDTH;
         ensure!(
             h128_blocks > 0 && h128_blocks % req.sparks == 0,

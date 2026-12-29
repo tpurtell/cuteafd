@@ -311,6 +311,7 @@ impl RoutedBank {
                     .into_iter()
                     .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
                     .collect(),
+                ragged: false,
             })
             .collect()
     }
@@ -327,6 +328,7 @@ impl RoutedBank {
                     .into_iter()
                     .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
                     .collect(),
+                ragged: false,
             })
             .collect()
     }

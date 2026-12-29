@@ -975,14 +975,16 @@ pub fn slice_mxfp4_expert_bytes(
     Ok((kept / (intermediate as u128)) as u64)
 }
 
-/// One routed MoE block's exact MXFP4 expert bytes: whole on 1 RTX, TP2 halves on 2 RTX,
+/// One routed MoE block's exact expert bytes: whole on 1 RTX, per-rank TP2 slices on 2 RTX
+/// (symmetric for uniform checkpoints, rank-asymmetric for ragged FITQ 2.0 layers),
 /// and balanced `LayerShard` slices on each Spark rank.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutedLayer {
     pub block: usize,
     pub sublayer: usize,
     pub whole: Packed,
-    pub halves: Packed,
+    pub rtx: [Packed; 2],
+    pub is_ragged: bool,
     pub spark: Vec<Packed>,
 }
 
@@ -1011,7 +1013,8 @@ pub fn routed_layers(
                 block,
                 sublayer: cfg.blocks[block].mixer_sublayer,
                 whole: Packed::default(),
-                halves: Packed::default(),
+                rtx: [Packed::default(), Packed::default()],
+                is_ragged: false,
                 spark: vec![Packed::default(); world],
             }
         })
@@ -1056,7 +1059,9 @@ pub fn routed_layers(
         let entry = &mut layers[ord];
         found += 1;
         entry.whole.push(*bytes);
-        entry.halves.push(slice_mxfp4_expert_bytes(name, *bytes, intermediate, half, block_unit.min(32))?);
+        let half_bytes = slice_mxfp4_expert_bytes(name, *bytes, intermediate, half, block_unit.min(32))?;
+        entry.rtx[0].push(half_bytes);
+        entry.rtx[1].push(half_bytes);
         if world > 0 {
             for &width in &spark_widths[ord] {
                 // Validate that every checkpoint tensor slices cleanly at each Spark rank's logical width.
@@ -1132,7 +1137,8 @@ pub fn routed_layers_exl3(
             block,
             sublayer,
             whole,
-            halves,
+            rtx: [halves, halves],
+            is_ragged: false,
             spark,
         });
     }
@@ -1194,7 +1200,12 @@ pub fn routed_layers_fitq2(
     } else {
         None
     };
-    let halves_plans = if gpus == 2 {
+    ensure!(
+        world == 0 || !catalog.has_ragged_trunk_layers(),
+        "NemoChonk FITQ 2.0 ragged Spark offload ({world} Sparks) is not yet supported (scoped to PR 4 / #1615); \
+         serve locally on 2x RTX (0 Sparks)"
+    );
+    let rtx_tp2_plans = if gpus == 2 {
         let r0 = super::fitq2::plan_trunk_routed_staging(
             cfg,
             catalog,
@@ -1218,11 +1229,27 @@ pub fn routed_layers_fitq2(
                 .get(&sub)
                 .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 1 missing sublayer {sub}"))?;
             ensure!(
-                p0.arena_regions == p1.arena_regions,
-                "NemoChonk FITQ 2.0 TP2 sublayer {sub} rank 0/1 arena regions disagree"
+                p0.layer_prefix == p1.layer_prefix
+                    && p0.world == 2
+                    && p1.world == 2
+                    && p0.rank == 0
+                    && p1.rank == 1
+                    && p0.experts == p1.experts
+                    && p0.hidden == p1.hidden
+                    && p0.global_intermediate == p1.global_intermediate
+                    && p0.gated == p1.gated
+                    && p0.tile_order == p1.tile_order
+                    && p0.is_ragged() == p1.is_ragged(),
+                "NemoChonk FITQ 2.0 TP2 sublayer {sub} rank 0/1 staging metadata disagree"
             );
+            if !p0.is_ragged() {
+                ensure!(
+                    p0.arena_regions == p1.arena_regions,
+                    "NemoChonk FITQ 2.0 TP2 uniform sublayer {sub} rank 0/1 arena regions disagree"
+                );
+            }
         }
-        Some(r0)
+        Some([r0, r1])
     } else {
         None
     };
@@ -1251,12 +1278,18 @@ pub fn routed_layers_fitq2(
             ),
             None => Packed::default(),
         };
-        let halves = match &halves_plans {
-            Some(map) => pack_plan(
-                map.get(&sublayer)
-                    .with_context(|| format!("NemoChonk FITQ 2.0 TP2 missing sublayer {sublayer}"))?,
-            ),
-            None => Packed::default(),
+        let rtx = match &rtx_tp2_plans {
+            Some([m0, m1]) => [
+                pack_plan(
+                    m0.get(&sublayer)
+                        .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 0 missing sublayer {sublayer}"))?,
+                ),
+                pack_plan(
+                    m1.get(&sublayer)
+                        .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 1 missing sublayer {sublayer}"))?,
+                ),
+            ],
+            None => [Packed::default(), Packed::default()],
         };
         let mut spark = Vec::with_capacity(world);
         for (rank, map) in spark_plans.iter().enumerate() {
@@ -1269,7 +1302,8 @@ pub fn routed_layers_fitq2(
             block,
             sublayer,
             whole,
-            halves,
+            rtx,
+            is_ragged: catalog.sublayer_is_ragged(sublayer),
             spark,
         });
     }

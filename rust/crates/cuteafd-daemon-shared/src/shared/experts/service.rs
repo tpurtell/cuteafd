@@ -975,11 +975,13 @@ impl Fitq2SparkSource {
                     geometry: ExpertGeometry::LING33_UNCLAMPED,
                     package: unclamped_dir,
                     layers: unclamped_layers,
+                    ragged: false,
                 },
                 ExpertPackage {
                     geometry: ExpertGeometry::LING33_CLAMP10,
                     package: clamp10_dir,
                     layers: clamp10_layers,
+                    ragged: false,
                 },
             ];
             ExpertPackage::check(&entries)?;
@@ -989,6 +991,7 @@ impl Fitq2SparkSource {
             geometry: self.geometry,
             package: self.package_directory(config)?,
             layers: self.layer_prefixes.keys().copied().collect(),
+            ragged: false,
         }];
         ExpertPackage::check(&entries)?;
         Ok(entries)
@@ -1006,6 +1009,12 @@ impl Fitq2SparkSource {
         cuteafd_core::ExpertPackage::check_cover(packages, selected_layers)?;
         let mut order: Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> = None;
         for (entry, _) in cuteafd_core::ExpertPackage::held(packages, selected_layers) {
+            ensure!(
+                !entry.ragged,
+                "{} Spark rank {} does not yet support ragged FITQ 2.0 expert packages (pending PR 4 / #1615)",
+                self.family,
+                config.rank
+            );
             // Both of a deployment's packages have one geometry key: name the directory and the activation.
             let entry_order = self.validate_directory_for_geometry(config, &entry.package, entry.geometry)
                 .with_context(|| format!("expert package {} ({:?})", entry.package.display(), entry.geometry.activation))?;

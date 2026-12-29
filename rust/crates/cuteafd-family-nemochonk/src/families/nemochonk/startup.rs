@@ -15,7 +15,10 @@ use crate::shared::{
     experts::{
         exl3::execution::{Exl3Modules, Exl3Prefill},
         fp8::Fp8Modules,
-        rtx::{exl3::Exl3Tp2, RtxSelectionPolicy},
+        rtx::{
+            exl3::{fitq2::preload_fitq2_packages_modules, Exl3Tp2},
+            RtxSelectionPolicy,
+        },
     },
     inventory::{InventoryPhase, RuntimeInventory},
     memory::{
@@ -721,6 +724,7 @@ fn rtx_selection(resolved: &Resolved) -> RtxSelectionPolicy {
     crate::shared::experts::rtx::exl3::fitq2::selection(routed_programs(resolved))
 }
 
+#[cfg(test)]
 fn plan_fitq2_routed_startup(
     resolved: &Resolved,
     geom: ExpertGeometry,
@@ -729,6 +733,34 @@ fn plan_fitq2_routed_startup(
     max_expert_rows: usize,
     mtp_pkg: Option<&std::path::Path>,
 ) -> Result<Fitq2RoutedStartupPlan> {
+    let trunk_entries = trunk_pkg.map(|pkg| {
+        vec![cuteafd_core::ExpertPackage {
+            geometry: geom,
+            package: pkg.to_path_buf(),
+            layers: vec![0],
+            ragged: false,
+        }]
+    });
+    plan_fitq2_routed_startup_packages(
+        resolved,
+        geom,
+        ranks,
+        trunk_entries.as_deref(),
+        max_expert_rows,
+        mtp_pkg,
+        false,
+    )
+}
+
+fn plan_fitq2_routed_startup_packages(
+    resolved: &Resolved,
+    geom: ExpertGeometry,
+    ranks: usize,
+    trunk_entries: Option<&[cuteafd_core::ExpertPackage]>,
+    max_expert_rows: usize,
+    mtp_pkg: Option<&std::path::Path>,
+    mtp_ragged: bool,
+) -> Result<Fitq2RoutedStartupPlan> {
     let charge_fitq2 = |[scratch, output]: [usize; 2]| -> Result<workspace::RtxExpertWorkspace> {
         Ok(workspace::RtxExpertWorkspace {
             scratch: u64::try_from(scratch)?,
@@ -736,12 +768,11 @@ fn plan_fitq2_routed_startup(
         })
     };
     let programs = routed_programs(resolved);
-    let trunk = if let Some(pkg) = trunk_pkg {
+    let trunk = if let Some(entries) = trunk_entries {
         let tile_order =
-            fitq2::fitq2_package_tile_order_for(pkg, geom, max_expert_rows, programs)?;
-        let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
-            pkg,
-            geom,
+            fitq2::fitq2_package_tile_order_for_entries(entries, max_expert_rows, programs)?;
+        let workspace = RoutedExperts::plan_trunk_fitq2_packages_workspace(
+            entries,
             ranks,
             max_expert_rows,
             programs,
@@ -753,14 +784,21 @@ fn plan_fitq2_routed_startup(
         None
     };
     let mtp = if let Some(pkg) = mtp_pkg {
+        let mtp_entry = cuteafd_core::ExpertPackage {
+            geometry: geom,
+            package: pkg.to_path_buf(),
+            layers: vec![geom.layers as usize],
+            ragged: mtp_ragged,
+        };
         let tile_order =
-            fitq2::fitq2_package_tile_order_for(pkg, geom, resolved.decode_rows, programs)?;
-        let workspace = MtpExpertsBackend::plan_fitq2_workspace(
+            fitq2::fitq2_package_tile_order_for_entries(&[mtp_entry], resolved.decode_rows, programs)?;
+        let workspace = MtpExpertsBackend::plan_fitq2_workspace_for(
             pkg,
             geom,
             resolved.decode_rows,
             programs,
             tile_order,
+            mtp_ragged,
         )?;
         let charged = charge_fitq2(workspace.requests)?;
         Some((tile_order, workspace, charged))
@@ -1081,15 +1119,29 @@ pub(super) fn with_runtime<T>(
         None
     };
 
-    let mut fitq2_startup = if fitq2_catalog.is_some() {
-        Some(plan_fitq2_routed_startup(
+    let trunk_fitq2_entries = fitq2_catalog
+        .as_ref()
+        .filter(|_| onboard_may_run)
+        .map(|fitq2_cat| {
+            let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
+            fitq2_cat.trunk_expert_packages(cfg, pkg, &trunk_sublayers)
+        });
+    let mut fitq2_startup = if let Some(fitq2_cat) = fitq2_catalog.as_ref() {
+        ensure!(
+            peers.is_empty() || !fitq2_cat.has_ragged_trunk_layers(),
+            "NemoChonk FITQ 2.0 ragged Spark offload ({} Sparks) is not yet supported \
+             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)",
+            peers.len()
+        );
+        Some(plan_fitq2_routed_startup_packages(
             &resolved,
             geom,
             ranks,
-            onboard_may_run.then(|| trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package")),
+            trunk_fitq2_entries.as_deref(),
             trunk_preload_rows,
             (drafting && mtp_is_exl3)
                 .then(|| mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package")),
+            fitq2_cat.mtp_is_ragged,
         )?)
     } else {
         None
@@ -1286,7 +1338,38 @@ pub(super) fn with_runtime<T>(
             }
             if let Some(rows) = preload_plan.trunk_exl3_rows {
                 let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
-                if ranks == 1 && rank == 0 {
+                if let (Some(entries), Some((tile_order, _))) =
+                    (trunk_fitq2_entries.as_deref(), trunk_fitq2_plan.as_ref())
+                {
+                    if entries.len() > 1 || entries.iter().any(|e| e.ragged) {
+                        preloaded_trunk_exl3[rank] = Some(preload_fitq2_packages_modules(
+                            devices[rank],
+                            entries,
+                            ranks,
+                            rows,
+                            routed_programs(&resolved),
+                            *tile_order,
+                        )?);
+                    } else if ranks == 1 && rank == 0 {
+                        preloaded_trunk_exl3[0] = Some(Exl3Tp2::preload_whole_modules_with_prefill(
+                            devices[0],
+                            pkg,
+                            rows,
+                            geom,
+                            rtx_selection,
+                            trunk_prefill,
+                        )?);
+                    } else if ranks == 2 {
+                        preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules_with_prefill(
+                            devices[rank],
+                            pkg,
+                            rows,
+                            geom,
+                            rtx_selection,
+                            trunk_prefill,
+                        )?);
+                    }
+                } else if ranks == 1 && rank == 0 {
                     preloaded_trunk_exl3[0] = Some(Exl3Tp2::preload_whole_modules_with_prefill(
                         devices[0],
                         pkg,
@@ -1322,13 +1405,42 @@ pub(super) fn with_runtime<T>(
             if rank == head {
                 if let Some(rows) = preload_plan.mtp_exl3_rows {
                     let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
-                    preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
-                        devices[head],
-                        pkg,
-                        rows,
-                        geom,
-                        rtx_selection,
-                    )?);
+                    if let (Some(fitq2_cat), Some((tile_order, _))) =
+                        (fitq2_catalog.as_ref(), mtp_fitq2_plan.as_ref())
+                    {
+                        if fitq2_cat.mtp_is_ragged {
+                            let mtp_entry = cuteafd_core::ExpertPackage {
+                                geometry: geom,
+                                package: pkg.to_path_buf(),
+                                layers: vec![cfg.n_layers],
+                                ragged: true,
+                            };
+                            preloaded_mtp_exl3 = Some(preload_fitq2_packages_modules(
+                                devices[head],
+                                &[mtp_entry],
+                                1,
+                                rows,
+                                routed_programs(&resolved),
+                                *tile_order,
+                            )?);
+                        } else {
+                            preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
+                                devices[head],
+                                pkg,
+                                rows,
+                                geom,
+                                rtx_selection,
+                            )?);
+                        }
+                    } else {
+                        preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
+                            devices[head],
+                            pkg,
+                            rows,
+                            geom,
+                            rtx_selection,
+                        )?);
+                    }
                 }
             }
             Ok(())
@@ -1774,6 +1886,30 @@ pub(super) fn with_runtime<T>(
                                 .context("NemoChonk FITQ 2.0 trunk experts require CheckpointView")?;
                             let (tile_order, workspace) = trunk_fitq2_plan
                                 .context("NemoChonk FITQ 2.0 trunk Option-C tile order and workspace plan missing")?;
+                            let rtx_entries = fitq2_cat.trunk_expert_packages(cfg, pkg, &rtx_sublayers);
+                            let selected_preloaded = if rtx_entries.len() > 1
+                                || rtx_entries.iter().any(|e| e.ragged)
+                            {
+                                preloaded_trunk_exl3
+                                    .into_iter()
+                                    .map(|opt| {
+                                        opt.map(|mods| {
+                                            Exl3Tp2::select_preloaded_modules_for_packages(
+                                                mods,
+                                                &rtx_entries,
+                                                &rtx_sublayers,
+                                                max_expert_rows,
+                                                geom,
+                                                rtx_selection,
+                                                trunk_prefill,
+                                            )
+                                        })
+                                        .transpose()
+                                    })
+                                    .collect::<Result<Vec<_>>>()?
+                            } else {
+                                preloaded_trunk_exl3
+                            };
                             RoutedExperts::load_trunk_fitq2(
                                 &devices,
                                 cfg,
@@ -1785,7 +1921,7 @@ pub(super) fn with_runtime<T>(
                                 workspace,
                                 &trunk_budgets,
                                 tile_order,
-                                preloaded_trunk_exl3,
+                                selected_preloaded,
                             )?
                         } else {
                             ensure!(

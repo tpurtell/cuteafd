@@ -62,6 +62,23 @@ pub const INDEX: &str = "model.safetensors.index.json";
 pub const RAGGED_FEATURE: &str = "ragged_expert_intermediate";
 /// Kernel `ragged_map` 12-bit block-count ceiling (`n_e <= 4095`).
 pub const RAGGED_MAX_BLOCKS: usize = 4095;
+/// Kernel `ragged_map` 19-bit prefix-sum block-offset ceiling (`offset <= 2^19 - 1`, `KERNEL-DESIGN.md` §2).
+pub const RAGGED_MAX_OFFSET: usize = (1 << 19) - 1;
+/// Minimum kept-width percentage (`sum(blocks) / (E * full_blocks) >= 95%`) at which a ragged
+/// routed layer stays `ZeroFilledFull` on uniform Program A (`ragged=False`); layers strictly
+/// below this threshold dispatch through ragged programs (`ragged=True`) (`#1537`, Claude `#53306`).
+pub const RAGGED_FILLED_THRESHOLD_PCT: usize = 95;
+
+/// Storage and dispatch mode for one routed layer listed in `meta.ragged_expert_intermediate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaggedLayerMode {
+    /// Layer keeps `>= RAGGED_FILLED_THRESHOLD_PCT`% of its full width: split-first, trailing
+    /// zero-filled full width (MUST 1 + MUST 2) on uniform (`ragged=False`) Program A.
+    ZeroFilledFull,
+    /// Layer keeps `< RAGGED_FILLED_THRESHOLD_PCT`% of its full width: compact prefix-sum
+    /// ragged storage + `ragged_map` dispatched through ragged (`ragged=True`) programs.
+    Ragged,
+}
 
 pub fn detected(config: &Value) -> bool {
     config["quantization_config"]["quant_method"] == "fitq"
@@ -284,6 +301,44 @@ impl RaggedLayerSummary {
     pub fn expert_intermediate(&self, expert: usize) -> Option<usize> {
         self.expert_blocks(expert).map(|n| n * 128)
     }
+
+    /// Total kept 128-neuron blocks across all experts in this layer (`sum(blocks)`).
+    pub fn kept_blocks(&self) -> usize {
+        self.blocks.iter().copied().sum()
+    }
+
+    /// Total full-width 128-neuron blocks across all experts in this layer (`E * full_blocks`).
+    pub fn total_blocks(&self) -> usize {
+        self.blocks.len().saturating_mul(self.full_blocks)
+    }
+
+    /// Kept-width fraction (`sum(blocks) / (E * full_blocks)`).
+    pub fn kept_ratio(&self) -> f64 {
+        let total = self.total_blocks();
+        if total == 0 {
+            1.0
+        } else {
+            self.kept_blocks() as f64 / total as f64
+        }
+    }
+
+    /// Hybrid dispatch decision using exact integer comparison against [`RAGGED_FILLED_THRESHOLD_PCT`]:
+    /// `sum(blocks) * 100 >= E * full_blocks * RAGGED_FILLED_THRESHOLD_PCT` -> `ZeroFilledFull`,
+    /// strictly below -> `Ragged`.
+    pub fn dispatch_mode(&self) -> RaggedLayerMode {
+        let kept = self.kept_blocks() as u128;
+        let total = self.total_blocks() as u128;
+        if kept * 100 >= total * (RAGGED_FILLED_THRESHOLD_PCT as u128) {
+            RaggedLayerMode::ZeroFilledFull
+        } else {
+            RaggedLayerMode::Ragged
+        }
+    }
+
+    /// True iff this layer dispatches through compact ragged storage + ragged programs (`< 95%` kept width).
+    pub fn uses_ragged_storage(&self) -> bool {
+        self.dispatch_mode() == RaggedLayerMode::Ragged
+    }
 }
 
 /// Validated `meta.ragged_expert_intermediate` header summary (`FORMAT-3b.md` §1).
@@ -292,6 +347,14 @@ pub struct RaggedExpertIntermediate {
     pub block: usize,
     pub align_blocks: usize,
     pub layers: BTreeMap<String, RaggedLayerSummary>,
+}
+
+impl RaggedExpertIntermediate {
+    /// True iff at least one listed layer falls strictly below [`RAGGED_FILLED_THRESHOLD_PCT`]%
+    /// and therefore requires compact ragged storage and ragged programs.
+    pub fn has_ragged_layers(&self) -> bool {
+        self.layers.values().any(RaggedLayerSummary::uses_ragged_storage)
+    }
 }
 
 /// Per-rank contiguous 128-neuron block slice of one ragged expert (`FORMAT-3b.md` §4, MUST 1).

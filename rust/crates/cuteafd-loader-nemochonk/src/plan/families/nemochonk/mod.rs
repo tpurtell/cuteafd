@@ -1082,17 +1082,100 @@ impl Family for NemoChonk {
         })?;
         let sparks = ctx.options.placement.spark_ranks();
         let tile_order = ExpertTileOrder::InputMajor;
-        let routed_by_sub = fitq2::plan_trunk_routed_staging(
-            &cfg,
-            &catalog,
-            ctx.view,
-            ctx.inventory.routed_tp,
-            0,
-            sparks != 0,
-            tile_order,
-        )?;
-        let routed_refs: Vec<&RoutedLayerStaging> = routed_by_sub.values().collect();
-        let accounting = resident_accounting(&exact, &dense, &routed_refs)?;
+        let routed_backend = catalog.routed_backend();
+        let tiers = catalog.routed_manifest.decoder_tiers();
+        let h128_blocks = cfg.moe.expert_hidden_dim / 128;
+        let spark_worlds: Vec<usize> = (1..=8)
+            .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
+            .collect();
+        let fitq2_experts = spark_exl3_package_key(&cfg, Exl3Codebook::FitqF32, tiers).map(
+            |package| ExpertContract {
+                package,
+                block: 128,
+                spark_worlds,
+                local: Ok(format!(
+                    "RTX FITQ 2.0 K{} ungated clamped-ReLU^2 LatentMoE",
+                    tier_tag(tiers)
+                )),
+            },
+        );
+        let moe_sublayers: Vec<u32> = cfg
+            .moe_blocks()
+            .into_iter()
+            .map(|b| cfg.blocks[b].mixer_sublayer as u32)
+            .collect();
+        let base_deployment = |mtp: bool| ExecutableDeployment {
+            experts: fitq2_experts.clone(),
+            spec: Some(build_spec(
+                &cfg,
+                mtp,
+                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
+                catalog.core_mode,
+                true,
+                Some(Exl3Codebook::FitqF32),
+                tiers,
+            )),
+            ..Default::default()
+        };
+        let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
+        if sparks > 0 && catalog.has_ragged_trunk_layers() {
+            let accounting = resident_accounting(&exact, &dense, &[])?;
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: format!(
+                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to PR 4 / #1615)"
+                    ),
+                    how: "Serve locally on 2x RTX (0 Sparks) until PR 4 (#1615) adds ragged Spark mount and SparkNest push.".into(),
+                }],
+                deployment: base_deployment(default_mtp),
+            }));
+        }
+        let routed_tp = ctx.inventory.routed_tp;
+        let tp_ranks = if catalog.is_ragged && routed_tp > 1 {
+            routed_tp
+        } else {
+            1
+        };
+        let mut widest_by_sub: BTreeMap<usize, MatrixBytes> = BTreeMap::new();
+        let mut accounting_opt = None;
+        for tp_rank in 0..tp_ranks {
+            let routed_by_sub = fitq2::plan_trunk_routed_staging(
+                &cfg,
+                &catalog,
+                ctx.view,
+                routed_tp,
+                tp_rank,
+                sparks != 0,
+                tile_order,
+            )?;
+            for (&sub, layer) in &routed_by_sub {
+                let entry = widest_by_sub
+                    .entry(sub)
+                    .or_insert_with(|| layer.matrix_bytes.clone());
+                if layer.matrix_bytes.total()? > entry.total()? {
+                    *entry = layer.matrix_bytes.clone();
+                }
+            }
+            let routed_refs: Vec<&RoutedLayerStaging> = routed_by_sub.values().collect();
+            let acc = resident_accounting(&exact, &dense, &routed_refs)?;
+            let replace = accounting_opt
+                .as_ref()
+                .is_none_or(|prev: &cuteafd_loader_placement::formats::fitq2::ResidentAccounting| {
+                    acc.total_resident_bytes > prev.total_resident_bytes
+                });
+            if replace {
+                accounting_opt = Some(acc);
+            }
+        }
+        let accounting = accounting_opt.context("NemoChonk FITQ 2.0 missing routed staging")?;
         ensure!(
             accounting.other_bytes == 0,
             "NemoChonk FITQ 2.0 resident accounting forbids nonzero other_bytes"
@@ -1136,47 +1219,14 @@ impl Family for NemoChonk {
         for layer_bytes in ctx.inventory.routed_per_rank.values() {
             sum_matrix(&mut inv_routed, layer_bytes)?;
         }
+        let mut widest_routed = MatrixBytes::default();
+        for layer_bytes in widest_by_sub.values() {
+            sum_matrix(&mut widest_routed, layer_bytes)?;
+        }
         ensure!(
-            inv_routed == accounting.routed_matrix_bytes,
+            inv_routed == widest_routed,
             "NemoChonk FITQ 2.0 routed staging matrix bytes differ from inventory routed_per_rank"
         );
-
-        let routed_backend = catalog.routed_backend();
-        let tiers = catalog.routed_manifest.decoder_tiers();
-        let h128_blocks = cfg.moe.expert_hidden_dim / 128;
-        let spark_worlds: Vec<usize> = (1..=8)
-            .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
-            .collect();
-        let fitq2_experts = spark_exl3_package_key(&cfg, Exl3Codebook::FitqF32, tiers).map(
-            |package| ExpertContract {
-                package,
-                block: 128,
-                spark_worlds,
-                local: Ok(format!(
-                    "RTX FITQ 2.0 K{} ungated clamped-ReLU^2 LatentMoE",
-                    tier_tag(tiers)
-                )),
-            },
-        );
-        let moe_sublayers: Vec<u32> = cfg
-            .moe_blocks()
-            .into_iter()
-            .map(|b| cfg.blocks[b].mixer_sublayer as u32)
-            .collect();
-        let base_deployment = |mtp: bool| ExecutableDeployment {
-            experts: fitq2_experts.clone(),
-            spec: Some(build_spec(
-                &cfg,
-                mtp,
-                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
-                catalog.core_mode,
-                true,
-                Some(Exl3Codebook::FitqF32),
-                tiers,
-            )),
-            ..Default::default()
-        };
-        let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
         let layout_prefill = ctx.options.layout.as_ref().map(|l| l.fitq_prefill);
         for req in [Some(ctx.options.fitq_prefill), layout_prefill]
             .into_iter()

@@ -21,7 +21,7 @@ use cuteafd_loader_io::Exl3Codebook;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
     formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RtxWorkspace},
-    placement::rtx_onboard::routed_capacity_manifest,
+    placement::rtx_onboard::routed_capacity_manifest_for,
     plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
 use std::{path::{Path, PathBuf}, rc::Rc};
@@ -51,7 +51,7 @@ pub fn fitq2_rtx_workspace_requests(
     policy: impl Into<RoutedPrograms>,
     tile_order: ExpertTileOrder,
 ) -> Result<[usize; 2]> {
-    packages_workspace_requests(&[(geometry, package)], tp, rows, policy.into(), tile_order)
+    packages_workspace_requests(&[(geometry, package, false)], tp, rows, policy.into(), tile_order)
 }
 
 /// [`fitq2_rtx_workspace_requests`] of a rank that binds the programs of several packages, chosen by layer: the
@@ -65,7 +65,10 @@ pub fn fitq2_rtx_packages_workspace_requests(
     tile_order: ExpertTileOrder,
 ) -> Result<[usize; 2]> {
     lane_geometry(entries)?;
-    let packages: Vec<_> = entries.iter().map(|entry| (entry.geometry, entry.package.as_path())).collect();
+    let packages: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.geometry, entry.package.as_path(), entry.ragged))
+        .collect();
     packages_workspace_requests(&packages, tp, rows, policy.into(), tile_order)
 }
 
@@ -86,19 +89,19 @@ pub fn lane_geometry(entries: &[ExpertPackage]) -> Result<ExpertGeometry> {
 }
 
 fn packages_workspace_requests(
-    packages: &[(ExpertGeometry, &Path)],
+    packages: &[(ExpertGeometry, &Path, bool)],
     tp: usize,
     rows: usize,
     policy: RoutedPrograms,
     tile_order: ExpertTileOrder,
 ) -> Result<[usize; 2]> {
-    let (geometry, _) = *packages.first().context("FITQ 2.0 RTX rank without an expert package")?;
+    let (geometry, _, _) = *packages.first().context("FITQ 2.0 RTX rank without an expert package")?;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    for &(geometry, package) in packages {
-        check_package_exports(geometry, package, tp, rows, policy, tile_order)?;
+    for &(geometry, package, ragged) in packages {
+        check_package_exports(geometry, package, tp, rows, policy, tile_order, ragged)?;
     }
-    let directories: Vec<&Path> = packages.iter().map(|&(_, package)| package).collect();
-    Exl3Tp2::allocation_sizes_for_packages(
+    let directories: Vec<(&Path, bool)> = packages.iter().map(|&(_, package, ragged)| (package, ragged)).collect();
+    Exl3Tp2::allocation_sizes_for_package_specs(
         &directories,
         geometry.hidden as usize,
         rows,
@@ -110,7 +113,7 @@ fn packages_workspace_requests(
     )
 }
 
-/// Every capacity record of one package against its own geometry, activation included.
+/// Every capacity record of one package against its own geometry, activation, and ragged mode.
 fn check_package_exports(
     geometry: ExpertGeometry,
     package: &Path,
@@ -118,6 +121,7 @@ fn check_package_exports(
     rows: usize,
     policy: RoutedPrograms,
     tile_order: ExpertTileOrder,
+    ragged: bool,
 ) -> Result<()> {
     ensure!(
         matches!(tp, 1 | 2) && (geometry.intermediate as usize) % tp == 0,
@@ -127,20 +131,21 @@ fn check_package_exports(
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     let mut paths = Vec::new();
     for capacity in policy.capacities(row_policy, rows)? {
-        let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
+        let meta = routed_capacity_manifest_for(package, Exl3Codebook::FitqF32, capacity, policy, ragged)?;
         if geometry == ExpertGeometry::GLM5_FLASH {
             ensure!(tile_order == ExpertTileOrder::InputMajor, "GLM Flash requires input-major FITQ");
             Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
         } else {
             Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, 1, tile_order, [12, 0])
-                .with_context(|| format!("FITQ 2.0 RTX TP{tp} m{capacity} routed program"))?;
+                .with_context(|| format!("FITQ 2.0 RTX TP{tp} {} routed program", policy.export_for(capacity, ragged)))?;
             ensure!(
                 meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
-                "RTX FITQ 2.0 {} m{capacity} TP{tp} requires SM120 non-segment FP32-output Option-C export",
-                geometry.key()
+                "RTX FITQ 2.0 {} {} TP{tp} requires SM120 non-segment FP32-output Option-C export",
+                geometry.key(),
+                policy.export_for(capacity, ragged)
             );
         }
-        paths.push(package.join(policy.export(capacity)));
+        paths.push(package.join(policy.export_for(capacity, ragged)));
     }
     Exl3ReductionPlan::new(&paths)?;
     Ok(())
@@ -213,7 +218,12 @@ impl RtxRoutedPreflight {
         layers: &[(usize, RoutedLayerStaging)],
         budget: usize,
     ) -> Result<Self> {
-        let entry = ExpertPackage { geometry, package, layers: layers.iter().map(|(layer, _)| *layer).collect() };
+        let entry = ExpertPackage {
+            geometry,
+            package,
+            layers: layers.iter().map(|(layer, _)| *layer).collect(),
+            ragged: false,
+        };
         Self::check_packages(view, &[entry], [rank, tp], device, rows, policy, tile_order, layers, budget)
     }
 
@@ -238,8 +248,15 @@ impl RtxRoutedPreflight {
         ExpertPackage::check_cover(entries, &ids)?;
         let held = LanePackage::held(entries, &ids);
         let requests = packages_workspace_requests(
-            &held.iter().map(|package| (package.geometry, package.package.as_path())).collect::<Vec<_>>(), tp, rows, policy,
-            tile_order)?;
+            &held
+                .iter()
+                .map(|package| (package.geometry, package.package.as_path(), package.ragged))
+                .collect::<Vec<_>>(),
+            tp,
+            rows,
+            policy,
+            tile_order,
+        )?;
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         let mut residencies = Vec::with_capacity(layers.len());
         for (layer, plan) in layers {
@@ -256,9 +273,17 @@ impl RtxRoutedPreflight {
         for package in &held {
             let residencies: Vec<&_> = package.members.iter().map(|&member| &residencies[member]).collect();
             for capacity in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
-                Exl3Execution::validate_planned_residencies(&package.package.join(policy.export(capacity)), &residencies,
-                    package.geometry)
-                    .with_context(|| format!("{family} FITQ 2.0 RTX rank {rank} m{capacity} routed program"))?;
+                Exl3Execution::validate_planned_residencies(
+                    &package.package.join(policy.export_for(capacity, package.ragged)),
+                    &residencies,
+                    package.geometry,
+                )
+                .with_context(|| {
+                    format!(
+                        "{family} FITQ 2.0 RTX rank {rank} {} routed program",
+                        policy.export_for(capacity, package.ragged)
+                    )
+                })?;
             }
         }
         let required_budget_bytes = arena_bytes.checked_add(workspace_bytes).context("FITQ 2.0 RTX routed budget overflow")?;
@@ -313,6 +338,39 @@ pub fn preload_fitq2_modules<'a>(
         Exl3Tp2::input_format_for(geometry),
         Exl3Prefill::from(policy.prefill),
     )
+}
+
+/// Preload every Option-C FITQ 2.0 routed-expert capacity module across one or more
+/// [`ExpertPackage`] entries (e.g. uniform + ragged hybrid entries) on `device` inside
+/// `PreWeight`, in exact `initialize_lane_with_serial` package order.
+pub fn preload_fitq2_packages_modules<'a>(
+    device: Device<'a>,
+    entries: &[ExpertPackage],
+    tp: usize,
+    rows: usize,
+    policy: impl Into<RoutedPrograms>,
+    tile_order: ExpertTileOrder,
+) -> Result<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>> {
+    let policy = policy.into();
+    let geometry = lane_geometry(entries)?;
+    fitq2_rtx_packages_workspace_requests(entries, tp, rows, policy, tile_order)?;
+    let row_policy = Exl3RowPolicy::for_geometry(geometry);
+    let format = Exl3Tp2::input_format_for(geometry);
+    let prefill = Exl3Prefill::from(policy.prefill);
+    let mut loaded = Vec::new();
+    for entry in entries {
+        loaded.extend(Exl3Tp2::preload_selected_modules_for(
+            device,
+            &entry.package,
+            rows,
+            row_policy,
+            selection(policy),
+            format,
+            prefill,
+            entry.ragged,
+        )?);
+    }
+    Ok(loaded)
 }
 
 /// How a lane picks its exports: INT8 decode, C6 decode, or canonical 16-bit decode.
@@ -546,15 +604,22 @@ impl<'a> Exl3Tp2Weights<'a> {
 
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let actual = packages_workspace_requests(
-            &held.iter().map(|package| (package.geometry, package.package.as_path())).collect::<Vec<_>>(), world, max_rows,
-            policy, tile_order)?;
+            &held
+                .iter()
+                .map(|package| (package.geometry, package.package.as_path(), package.ragged))
+                .collect::<Vec<_>>(),
+            world,
+            max_rows,
+            policy,
+            tile_order,
+        )?;
         ensure!(actual == requests, "FITQ RTX package workspace changed after admission");
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         for package in &held {
             let residencies: Vec<&_> = package.members.iter().map(|&member| &staged[member].1).collect();
             for capacity in policy.capacities(row_policy, max_rows)? {
                 Exl3Execution::validate_planned_residencies(
-                    &package.package.join(policy.export(capacity)),
+                    &package.package.join(policy.export_for(capacity, package.ragged)),
                     &residencies,
                     package.geometry,
                 )?;
@@ -2021,7 +2086,12 @@ mod tests {
         };
         let (plain_dir, plain_modules) = install("plain", plain)?;
         let (clamped_dir, clamped_modules) = install("clamped", clamped)?;
-        let entry = |geometry, package: &Path, layers: &[usize]| ExpertPackage { geometry, package: package.to_owned(), layers: layers.to_vec() };
+        let entry = |geometry, package: &Path, layers: &[usize]| ExpertPackage {
+            geometry,
+            package: package.to_owned(),
+            layers: layers.to_vec(),
+            ragged: false,
+        };
         // The deployment's packages: the clamp starts at layer 54.
         let entries = [entry(plain, &plain_dir, &(3..54).collect::<Vec<_>>()), entry(clamped, &clamped_dir, &(54..78).collect::<Vec<_>>())];
         let ids = [25usize, 26, 54];
