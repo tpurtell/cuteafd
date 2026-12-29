@@ -305,10 +305,10 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
                         prefix.kv_tier.into_mode().label()
                     );
                 }
-                if args.qwen4_moe_prefix_draft {
+                if args.prefix.prefix_draft == cuteafd_core::prefix::PrefixDraft::On {
                     anyhow::bail!(
-                        "KV_TIER={} for {context} does not yet support --qwen4-moe-prefix-draft \
-                         (warm DFlash2 prefix rings are not vaulted; use cold DFlash2 or --kv-tier off) (#1521)",
+                        "KV_TIER={} for {context} does not yet support --prefix-draft on \
+                         (warm DFlash2 prefix rings are not vaulted; use --prefix-draft off or --kv-tier off) (#1521)",
                         prefix.kv_tier.into_mode().label()
                     );
                 }

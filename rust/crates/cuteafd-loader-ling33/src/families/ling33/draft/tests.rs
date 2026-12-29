@@ -264,7 +264,7 @@ fn measured(case: &Case, sparks: usize, drafts: bool, vision: MediaMode) -> (Lin
         vision_replicas: 1, media_cache_bytes: None, host: SimulatedHost::raptor().host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
         prefix_mark_budget: 0, prefix_slots: None, replies: Default::default(), decode_graphs: false,
         expert_usage: false, resident_weight_limit: None,
-        draft: drafts.then(|| DraftFacts { snapshot: &case.drafter, kv_cache: MlaKvLayout::Fp8, sms: &sms, programs: &case.programs }) }).unwrap();
+        draft: drafts.then(|| DraftFacts { snapshot: &case.drafter, kv_cache: MlaKvLayout::Fp8, sms: &sms, programs: &case.programs }), kv_tier: Default::default() }).unwrap();
     let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();
     (inputs, admitted)
 }

@@ -78,10 +78,10 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
         }
     }
     if canonical == "qwen4" {
-        if args.qwen4_moe_prefix_draft {
+        if args.prefix_draft == cuteafd_core::prefix::PrefixDraft::On {
             anyhow::bail!(
-                "KV_TIER={} on qwen4 does not support --qwen4-moe-prefix-draft \
-                 (warm DFlash2 prefix rings are not yet vaulted; use cold DFlash2 or SPECULATOR=off; #1521)",
+                "KV_TIER={} on qwen4 does not support --prefix-draft on \
+                 (warm DFlash2 prefix rings are not yet vaulted; use --prefix-draft off or SPECULATOR=off; #1521)",
                 mode.label()
             );
         }
@@ -10955,7 +10955,7 @@ mod tests {
                 assert!(validate_plan_kv_tier(&qwen_mtp, fam).is_err());
 
                 let mut qwen_warm = parse(&["--kv-tier", mode_flag, "--native-mtp-layers", "0"]);
-                qwen_warm.qwen4_moe_prefix_draft = true;
+                qwen_warm.prefix_draft = cuteafd_core::prefix::PrefixDraft::On;
                 assert!(validate_plan_kv_tier(&qwen_warm, fam).is_err());
 
                 let qwen_zero_host = parse(&[

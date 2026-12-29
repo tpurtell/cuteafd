@@ -140,11 +140,6 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
             kv_tier_mode.label()
         );
         anyhow::ensure!(
-            !args.qwen4_moe_prefix_draft,
-            "{family} KV_TIER={} does not support --qwen4-moe-prefix-draft (warm DFlash2 prefix rings are not yet vaulted; use cold DFlash2; #1521)",
-            kv_tier_mode.label()
-        );
-        anyhow::ensure!(
             !args.api.sidecar.elastic_vmm_config().enabled,
             "{family} KV_TIER={} cannot combine with ELASTIC_VMM=on (use ELASTIC_VMM=off or KV_TIER=off; #1521)",
             kv_tier_mode.label()
@@ -197,6 +192,13 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
     engine_args.elastic_vmm_config = args.api.sidecar.elastic_vmm_config();
     if args.prefix.keeps_draft() { engine_args.keep_rings()?; }
+    if kv_tier_mode.is_enabled() {
+        anyhow::ensure!(
+            engine_args.mark_ring_bytes == 0,
+            "{family} KV_TIER={} does not support warm DFlash2 prefix rings (PREFIX_DRAFT=on; use PREFIX_DRAFT=off or KV_TIER=off; #1521)",
+            kv_tier_mode.label()
+        );
+    }
     cuteafd_bench::context::set_resolved("prefix-draft", if engine_args.mark_ring_bytes > 0 { "on" } else { "off" });
     engine_args.elastic_host_cache_placement = args.prefix.host_cache_placement.into_mode();
     let decode_rows = engine_args.resolved_decode_rows_for(family, args.max_sequences as u64)?;

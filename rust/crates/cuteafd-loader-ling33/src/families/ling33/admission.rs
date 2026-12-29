@@ -119,7 +119,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         );
         if request.kv_tier.uses_spark() {
             ensure!(
-                launch.bank.sparks > 0,
+                launch.bank.sparks() > 0,
                 "Ling-3.3-flash KV_TIER={} requires at least one Spark rank (got 0; #1521)",
                 request.kv_tier.label()
             );

@@ -4197,6 +4197,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         devices.push(dev);
     }
 
+    if let Some(pc) = partial_cache {
         if let Some(what) = check_fitq2_partial_cache_host_budget(
             &qwen_host,
             host_memory,

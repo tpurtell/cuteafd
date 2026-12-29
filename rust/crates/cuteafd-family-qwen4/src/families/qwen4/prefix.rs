@@ -343,7 +343,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
                 "Qwen4 KV_TIER does not support native MTP (MTP drafter KV arena & lagging frontier are not yet vaulted; set SPECULATOR=off or dflash2; #1521)",
             );
         }
-        if self.engine.dflash().and_then(|draft| draft.warm_mark()).is_some() {
+        if self.engine.mark_ring_bytes > 0 {
             return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
                 "qwen4",
                 cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
@@ -1389,7 +1389,7 @@ mod rollback_tests {
                 p.len
             }
             fn capture_meta(&self, _p: &HarnessPlacement, len: usize) -> Result<Frontier, BoxError> {
-                Ok(Frontier { target: len, predictors: Vec::new(), pending: false, warm: None })
+                Ok(Frontier { target: len, predictors: Vec::new(), pending: false, ring: None })
             }
             fn restore_with(
                 &self,
@@ -1687,7 +1687,7 @@ mod rollback_tests {
             assert_eq!((resume, dst.len), (len, len));
             let frontier = dst.restored_frontier.borrow().clone().expect("restored Frontier metadata");
             assert_eq!(frontier.target, len);
-            assert!(frontier.predictors.is_empty() && !frontier.pending && frontier.warm.is_none());
+            assert!(frontier.predictors.is_empty() && !frontier.pending && frontier.ring.is_none());
 
             let mut restored_mark = vec![0u8; h.mark_layout.bytes];
             library.copy_d2h_quiescent(&mut restored_mark, h.live_buf(1)?)?;

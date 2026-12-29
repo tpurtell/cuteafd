@@ -1735,6 +1735,8 @@ mod tests {
                 engram_staging_bytes: 0,
                 resident_weight_limit: None,
                 vision: None,
+                bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+                partial_expert_cache: None,
                 dmabuf_kv: true,
             };
             assert_eq!(
