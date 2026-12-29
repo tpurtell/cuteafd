@@ -100,8 +100,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let fitq2_core = catalog.fitq2().is_some();
     if let Some(slots) = catalog.fitq2() {
         use cuteafd_loader_placement::plan::fitq_decode::Decision;
-        options.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41",
-            Some(cuteafd_loader_io::Exl3Codebook::FitqF32))?;
+        options.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
         let decode = options.fitq_decode.v41_fitq2();
         report.exl3_decode = Some(Decision { decode, why_exact: None });
         report.sizing_admitted = true;

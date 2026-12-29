@@ -188,11 +188,7 @@ pub fn dense_precision(prefill: Request) -> Precision {
 /// Keep the checkpoint qualification gate ahead of both planner and worker selection.
 pub fn launch_prefill(catalog: &cuteafd_loader_placement::OfficialV41Catalog, request: Request, decode: u32, sparks: usize)
     -> anyhow::Result<Request> {
-    let codebook = catalog
-        .fitq2()
-        .map(|_| cuteafd_loader_io::Exl3Codebook::FitqF32)
-        .or_else(|| catalog.exl3().map(|e| e.codebook()));
-    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", codebook)?;
+    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
     if catalog.fitq2().is_some() {
         let manifest = catalog.selected_view().and_then(|view| view.fitq2())
             .ok_or_else(|| anyhow::anyhow!("missing V4.1 FITQ manifest"))?;
