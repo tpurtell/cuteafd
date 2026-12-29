@@ -94,6 +94,7 @@ pub struct VaultPageStore<'s, 'a> {
     pub producer_ready: &'s ProducerReady<'a>,
 }
 
+#[derive(Debug)]
 pub struct VaultPageFetch {
     pub slot: u64,
     pub generation: u64,
