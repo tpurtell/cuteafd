@@ -111,6 +111,27 @@ fn a_pushed_drafter_is_charged_in_main_memory_while_it_loads() -> Result<()> {
     Ok(())
 }
 
+/// A start drafts for every number of requests it accepts, and all of them in one pass (#1396). 65 are refused with or without it.
+#[test]
+fn a_start_drafts_for_every_number_of_requests_it_accepts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let mut fixture = Fixture::on(2, testing::expert_code_2bpw, &["--draft", &dir.path().display().to_string()])?;
+    fixture.list_drafter()?;
+    for requests in [1, 16, 32, 33, 64] {
+        fixture.args.max_sequences = requests;
+        fixture.args.check()?;
+        // Larger cards than there are, so that only the drafter's own limits can refuse.
+        let cards = Machine { cards: Cards::Planned(vec![128 << 30; 2]), ..machine(&fixture.args) };
+        let planned = fixture.planned_on(cards).with_context(|| format!("{requests} requests"))?;
+        let capacity = planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter.capacity;
+        assert_eq!((planned.sizes()?.slots, capacity.context_slots, capacity.max_batch_sequences), (requests, requests, requests));
+    }
+    fixture.args.max_sequences = 65;
+    assert!(fixture.args.check().is_err());
+    Ok(())
+}
+
 /// A start that is refused with the drafter plans again without it, and that is the plan of a start with `SPECULATOR=off`, to the
 /// last charge (#1396). Two cards alone have their MLA layers elsewhere then.
 #[test]
