@@ -281,7 +281,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                 layout.mark_bytes > 0,
                 parity,
                 layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-                "minimax_m3 with dSpark drafter or BMS open-page staging carries positional marks; vaulted mark payloads are not yet implemented (#1521)",
+                "minimax_m3 with dSpark drafter or BMS open-page staging carries positional marks; family mark-vault KV-tier wiring is not yet implemented for minimax_m3 BMS/dSpark (#1521)",
             )
         }
     }

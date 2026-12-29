@@ -1678,6 +1678,206 @@ mod tests {
             }
         }
     }
+
+    /// Review #5437 `[IMPORTANT #5]` & `[NIT #6]`: exercises the REAL `PageBank::with_bms_and_dmabuf(.., true)`
+    /// allocation path across 1-GPU, 2-GPU Heads, and 2-GPU Layers for BOTH `Fp8` and `i8:i4`
+    /// (asymmetric K/V sizes), checking:
+    /// 1. Raw backing bytes (`logical + DMABUF_AFFINE_OVERALLOC_BYTES`) and `bank.inventory()`
+    ///    receipts match admitted `Owner::Kv` / `Owner::HeadsKv` bytes,
+    /// 2. 4 KiB dma-buf alignment on every `layer.*` plane,
+    /// 3. `MiniMaxPrefix::kv_page_owners()` covers EVERY `DeviceRange` returned by
+    ///    `page_segments(p)` across all pages `0..pages`, and
+    /// 4. `PrefixFamilyPageMapper::from_family_with_devices(..).component_specs()` equals
+    ///    `spark_kv_components_for(..)` (`MiniMaxInputs::spark_kv_components()`) 1-to-1!
+    #[test]
+    fn minimax_dmabuf_kv_page_bank_alignment_owners_and_mapper_component_parity() -> Result<()> {
+        use super::super::prefix::MiniMaxPrefix;
+        use crate::shared::kv_paging::PrefixFamilyPageMapper;
+        use cuteafd_core::remote_arena::{
+            DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN,
+        };
+        use cuteafd_core::GqaPlaneIntKvLayout;
+        use cuteafd_engine::prefix::{validate_family_kv_tier_spec, PrefixFamily};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        use cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout;
+        use cuteafd_loader_minimax_m3::placement::families::minimax_m3::{
+            layer_owners, spark_kv_components_for,
+        };
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 1 << 30)?;
+        }
+
+        let cfg = config();
+        let context = 257u32;
+        let pool_pages = 5u32; // intentionally non-4KiB-multiple total size for odd planes!
+        let capacity = RequestCapacity::new(4, 128)?;
+
+        for kv_layout in [KvLayout::Fp8, KvLayout::Integer(GqaPlaneIntKvLayout::I8I4)] {
+            for (gpus, heads) in [(1usize, false), (2usize, true), (2usize, false)] {
+                let ids: Vec<i32> = (0..gpus as i32).collect();
+                let owners_map = if heads { Vec::new() } else { layer_owners(cfg.layers, gpus) };
+                let mut banks = Vec::with_capacity(gpus);
+                let mut expected_kv_receipts: BTreeMap<String, u64> = BTreeMap::new();
+
+                for rank in 0..gpus {
+                    let device = Device { library: &library, id: ids[rank] };
+                    let readers = vec![Rc::new(Stream::new(device)?)];
+                    let (layer_range, layout) = if heads {
+                        let hl = HeadsLayout::new(&cfg, rank as u8, capacity.execution_rows())?;
+                        let mut lay = MsaCache::for_heads_with_layout(
+                            &hl,
+                            pool_pages,
+                            capacity.requests,
+                            context,
+                            kv_layout,
+                        )?;
+                        lay.layers = cfg.layers as u32;
+                        (0..cfg.layers, lay)
+                    } else {
+                        let first = rank * cfg.layers / gpus;
+                        let end = (rank + 1) * cfg.layers / gpus;
+                        let lay = MsaCache::with_layout(
+                            (end - first) as u32,
+                            pool_pages,
+                            capacity.requests,
+                            context,
+                            kv_layout,
+                        )?;
+                        (first..end, lay)
+                    };
+                    let bank = Rc::new(PageBank::with_bms_and_dmabuf(
+                        readers,
+                        &cfg,
+                        capacity,
+                        layout.clone(),
+                        MsaRope::new(&cfg, context)?,
+                        layer_range.clone(),
+                        None,
+                        true,
+                    )?);
+                    // 1 & 2. Check raw bytes + 4 KiB alignment on every `layer.*` plane.
+                    let kv_owners = bank.kv_owners();
+                    assert_eq!(
+                        kv_owners.len(),
+                        layer_range.len() * layout.page_planes().len(),
+                        "kv_owners must contain strictly every per-layer KV/index plane"
+                    );
+                    for layer in layer_range.clone() {
+                        for (plane, page_bytes) in layout.page_planes() {
+                            let logical = u64::from(pool_pages) * page_bytes;
+                            let want_raw = logical + DMABUF_AFFINE_OVERALLOC_BYTES as u64;
+                            let alloc = bank
+                                .planes
+                                .get(&format!("layer.{layer}.{plane}"))
+                                .expect("layer plane");
+                            assert_eq!(alloc.raw_buffer().bytes as u64, want_raw);
+                            assert_eq!(alloc.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                            assert_eq!(alloc.buffer.bytes % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                            let owner_id = if heads {
+                                Owner::HeadsKv { gpu: rank, layer, plane }.id()
+                            } else {
+                                Owner::Kv { layer, plane }.id()
+                            };
+                            expected_kv_receipts.insert(owner_id, want_raw);
+                        }
+                    }
+                    banks.push(bank);
+                }
+
+                // Verify `bank.inventory()` receipts match admitted `Owner::Kv` / `Owner::HeadsKv` bytes!
+                let mut inv = Inventory::new(
+                    CoordinatorDevices::new(&ids)?,
+                    "minimax",
+                    Lifetime::TARGET,
+                    Category::Workspace,
+                    "MiniMax dmabuf KV fixture",
+                );
+                for (rank, bank) in banks.iter().enumerate() {
+                    bank.inventory(&mut inv, rank as u8)?;
+                }
+                for (owner_id, want_bytes) in &expected_kv_receipts {
+                    let rec = inv
+                        .receipts
+                        .iter()
+                        .find(|r| &r.allocation.id == owner_id)
+                        .unwrap_or_else(|| panic!("missing inventory receipt {owner_id}"));
+                    assert_eq!(
+                        rec.allocation.bytes, *want_bytes,
+                        "kv={kv_layout:?} gpus={gpus} heads={heads} {owner_id}"
+                    );
+                }
+
+                // 3. Build `MiniMaxPrefix` and verify `kv_page_owners()` covers EVERY `page_segments`
+                //    range across all physical pages `0..pool_pages`!
+                let scratch = Rc::new(Allocation::new(
+                    banks[0].stream.device,
+                    256,
+                    Tag::workspace("minimax/unit"),
+                )?);
+                let prefix = MiniMaxPrefix::new(banks.clone(), scratch)?;
+                validate_family_kv_tier_spec(&prefix.kv_tier_spec(), prefix.layout())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let kv_owner_ranges: Vec<(i32, u64, u64)> = prefix
+                    .kv_page_owners()
+                    .iter()
+                    .map(|a| (a.buffer.device_id, a.buffer.ptr as u64, a.buffer.bytes as u64))
+                    .collect();
+                for p in 0..pool_pages {
+                    let segs = prefix.page_segments(p);
+                    assert!(!segs.is_empty());
+                    for seg in segs {
+                        assert!(
+                            kv_owner_ranges.iter().any(|&(_, base, len)| {
+                                seg.addr >= base && seg.addr + seg.bytes as u64 <= base + len
+                            }),
+                            "kv={kv_layout:?} gpus={gpus} heads={heads} page {p} segment {seg:?} not covered by kv_page_owners()"
+                        );
+                    }
+                }
+
+                // 4. Live `PrefixFamilyPageMapper::component_specs()` MUST match
+                //    `MiniMaxInputs::spark_kv_components()` (`spark_kv_components_for`) 1-to-1!
+                let mapper = PrefixFamilyPageMapper::from_family_with_devices(&prefix, |r| {
+                    kv_owner_ranges
+                        .iter()
+                        .find(|&&(_, base, len)| {
+                            r.addr >= base && r.addr + r.bytes as u64 <= base + len
+                        })
+                        .map(|&(dev, _, _)| dev)
+                        .ok_or_else(|| {
+                            crate::shared::kv_paging::KvPagingError::Rejected(format!(
+                                "unmapped MiniMax page segment {r:?}"
+                            ))
+                        })
+                })?;
+                let planned = spark_kv_components_for(
+                    &cfg,
+                    gpus,
+                    heads,
+                    &owners_map,
+                    kv_layout,
+                    capacity,
+                    context,
+                )?;
+                assert_eq!(
+                    mapper.component_specs(),
+                    planned,
+                    "kv={kv_layout:?} gpus={gpus} heads={heads}: live mapper must match MiniMaxInputs::spark_kv_components 1:1"
+                );
+                assert_eq!(mapper.device_ids().len(), gpus);
+
+                drop(prefix);
+                drop(banks);
+            }
+        }
+        assert_eq!(fixture.device_free_mismatch(&library)?, (0, -1, -1));
+        Ok(())
+    }
 }
 
 pub use crate::shared::rope::rotary_bytes_64 as rotary_bytes;

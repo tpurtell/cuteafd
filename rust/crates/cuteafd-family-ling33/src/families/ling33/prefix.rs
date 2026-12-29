@@ -333,7 +333,7 @@ impl PrefixFamily for Kept<'_> {
             self.layout.mark_bytes > 0,
             self.layout.page_owners == PageOwners::Parity,
             self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
-            "ling33 carries positional recurrent, conv-tail, open-block, and optional BMS/draft-ring marks; vaulted mark payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("ling33"),
         )
     }
     fn record_format(&self) -> PrefixIdentity { self.identity }

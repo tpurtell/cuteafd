@@ -278,6 +278,13 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         prefix.check_spark_placement(caps, &context)?;
         prefix.check_kv_tier(caps, family, &context)?;
         if prefix.kv_tier.into_mode().is_enabled() {
+            if matches!(command, Commands::Glm54Golden(_) | Commands::NemoChonkGolden(_)) {
+                anyhow::bail!(
+                    "KV_TIER={} is not supported for golden identity commands on {context}; \
+                     golden runs do not attach KvTierRuntime (use --kv-tier off) (#1521)",
+                    prefix.kv_tier.into_mode().label()
+                );
+            }
             if let Commands::ServeNemoChonk(args) = command {
                 if args.engine.mtp.is_some_and(|n| n > 0) {
                     anyhow::bail!(
@@ -1085,6 +1092,33 @@ mod media_defaults_tests {
             }
             let ok_cmd = super::cli::Cli::try_parse_from(ok_argv)?.command;
             super::validate_command_host_cache_placement(&ok_cmd)?;
+        }
+
+        // Review #5437 [IMPORTANT #4]: golden commands must reject enabled `--kv-tier` up front
+        // before probing devices or loading weights (they do not attach `KvTierRuntime`).
+        for (golden_sub, extra) in [
+            ("glm54-golden", vec!["--peers", "10.55.0.1:19441"]),
+            ("nemochonk-golden", vec!["--peers", "10.55.0.1:19441", "--host-cache-bytes", "auto", "--mtp", "0"]),
+        ] {
+            for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+                let mut argv = vec![
+                    "cuteafd", golden_sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                    "--kv-tier", mode,
+                ];
+                argv.extend_from_slice(&extra);
+                let cmd = super::cli::Cli::try_parse_from(argv)?.command;
+                let err = super::validate_command_host_cache_placement(&cmd)
+                    .expect_err(&format!("{golden_sub} --kv-tier {mode} must fail closed up front"));
+                let msg = format!("{err:#}");
+                assert!(msg.contains("golden") && msg.contains("--kv-tier off"), "{golden_sub} {mode}: {msg}");
+            }
+            let mut off_argv = vec![
+                "cuteafd", golden_sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", "off",
+            ];
+            off_argv.extend_from_slice(&extra);
+            let off_cmd = super::cli::Cli::try_parse_from(off_argv)?.command;
+            super::validate_command_host_cache_placement(&off_cmd)?;
         }
         Ok(())
     }

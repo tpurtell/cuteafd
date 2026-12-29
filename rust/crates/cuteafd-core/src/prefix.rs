@@ -2002,6 +2002,14 @@ pub fn family_kv_tier_descriptor(family: &str) -> Option<&'static FamilyKvTierDe
         .find(|d| d.family == canonical)
 }
 
+/// Returns the canonical `#1521` `summary_reason` from [`ALL_FAMILY_KV_TIER_DESCRIPTORS`] for
+/// `family`, keeping runtime `PrefixFamily::kv_tier_spec` fail-closed diagnostics strictly in sync
+/// with the central catalog.
+pub fn family_kv_tier_summary_reason(family: &str) -> &'static str {
+    family_kv_tier_descriptor(family)
+        .map_or("family KV-tier wiring is not yet implemented (#1521)", |d| d.summary_reason)
+}
+
 /// Builds the structured `[UNQUALIFIED_WORK]` warning emitted whenever `--kv-tier` is enabled on
 /// an unverified family (`#1521` / `#1566` impl-vs-verify split; never emitted when `off`).
 pub fn kv_tier_unqualified_warning(

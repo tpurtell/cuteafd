@@ -26,7 +26,17 @@ pub struct OpenPages<'a> {
     rows: Rc<Allocation<'a>>,
 }
 
-impl OpenPages<'_> {
+impl<'a> OpenPages<'a> {
+    /// Allocates an open-page BF16 staging buffer for `staging` on `device` without binding live
+    /// seal programs (also used by `CardPages::new` and CPU fixture tests).
+    pub fn allocate(device: Device<'a>, family: &'static str, staging: BmsStaging) -> Result<Self> {
+        Ok(Self {
+            family,
+            staging,
+            rows: Rc::new(allocate(device, BmsOwner::OpenPages, staging.bytes()?)?),
+        })
+    }
+
     /// Of `bank` in the first slot, up to the end: the programs step from slot to slot.
     pub fn bank(&self, bank: usize) -> Result<Buffer> {
         let offset = self.staging.offset(0, bank).with_context(|| format!("{} has no open page of bank {bank}", self.family))?;

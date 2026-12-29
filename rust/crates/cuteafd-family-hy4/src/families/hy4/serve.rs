@@ -484,7 +484,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
     if kv_tier.is_enabled() {
         ensure!(
             !args.kv_format.is_bms(),
-            "KV_TIER={} is not supported for Hy4 BMS open-page launches (MLA_KV_CACHE={}); vaulted mark payloads are not yet implemented (#1521)",
+            "KV_TIER={} is not supported for Hy4 BMS open-page launches (MLA_KV_CACHE={}); family mark-vault KV-tier wiring is not yet implemented for hy4 BMS (#1521)",
             kv_tier.label(),
             args.kv_format
         );
@@ -1923,50 +1923,247 @@ mod tests {
             super::reconcile_runtime_inventory(&fused_admitted.solved, &fused_in, &fw, &fr)?;
         }
 
-        // KV_TIER=spark|spark-ddr5 (`dmabuf_kv = true`): charges exact +DMABUF_AFFINE_OVERALLOC_BYTES
-        // on `dsa_kv`/`dsa_index` pools, matches Allocation::dmabuf_exportable_exact_raw 4 KiB
-        // alignment, and reconciles 1-to-1 with zero `"other"` bytes!
+        // Review #5437 [IMPORTANT #3]: exercise the REAL `Hy4CacheRank::new_with_dmabuf(.., true)`
+        // allocation path across 1-GPU, 2-GPU Heads, and 2-GPU ContextSplit, verifying:
+        // (1) real `Hy4CacheRank::inventory()` receipts for `dsa_kv`/`dsa_index` match admitted
+        //     bytes and reconcile with `other_bytes == 0` (no curve-synthesized receipts!),
+        // (2) 4 KiB dma-buf alignment on every rank's `dsa_kv` and `dsa_index` pools, and
+        // (3) live `PrefixFamilyPageMapper::from_family_with_devices(..).component_specs()`
+        //     equals `Hy4Inputs::spark_kv_components()` 1-to-1!
         {
-            use cuteafd_core::remote_arena::{DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN};
-            let dmabuf_inputs = Hy4Inputs { dmabuf_kv: true, ..inputs.clone() };
-            let dmabuf_admitted = dmabuf_inputs.admit(req.clone())?;
-            let dmabuf_contract = dmabuf_inputs.prepare(&dmabuf_admitted.solved.request)?;
-            let dmabuf_pages = dmabuf_admitted.solved.pool_tokens.div_ceil(dmabuf_admitted.solved.pool_page_rows);
+            use crate::families::hy4::cache::{Hy4CacheRank, Hy4Prefix};
+            use crate::shared::kv_paging::PrefixFamilyPageMapper;
+            use crate::shared::memory::device::{Device as DevHandle, Stream};
+            use crate::shared::memory::receipts::Inventory;
+            use cuteafd_core::remote_arena::{
+                DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN,
+            };
+            use cuteafd_engine::prefix::{validate_family_kv_tier_spec, PrefixFamily};
+            use cuteafd_loader_placement::placement::planner::{
+                CoordinatorDevices, Lifetime,
+            };
+            use std::rc::Rc;
+
             let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
             let library = fixture.load()?;
-            fixture.configure_memory(&library, 0, 1 << 30)?;
-            let dev = crate::shared::memory::device::Device { library: &library, id: 0 };
-            let sample = crate::shared::memory::device::Allocation::dmabuf_exportable_exact_raw(
-                dev,
-                37_376,
-                37_376 + DMABUF_AFFINE_OVERALLOC_BYTES,
-                cuteafd_core::memory_layout::Tag::kv("hy4.cache.0.dsa_kv"),
-            )?;
-            assert_eq!(sample.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
-            assert_eq!(sample.buffer.bytes % REMOTE_ARENA_DMABUF_ALIGN, 0);
-            assert_eq!(sample.raw_buffer().bytes, 37_376 + DMABUF_AFFINE_OVERALLOC_BYTES);
-
-            let (mut dw, mut dr) = (Vec::new(), Vec::new());
-            for alloc in dmabuf_admitted.solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
-                if alloc.id.starts_with("hy4/target/gpu") {
-                    dw.push(Receipt { allocation: alloc.clone(), address: addr });
-                } else if super::retained_owner(&alloc.id)
-                    && alloc.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, dmabuf_contract.phase_order)
-                {
-                    let curve = dmabuf_contract.components.iter().find_map(|c| match &c.kind {
-                        ComponentKind::Allocation { template, .. } if template.id == alloc.id => Some(&c.bytes),
-                        _ => None,
-                    }).expect("dmabuf contract curve");
-                    let piece = curve.0.iter().find(|p| (p.first..=p.last).contains(&dmabuf_pages)).unwrap();
-                    let mut rec = alloc.clone();
-                    rec.bytes = piece.bytes_at_first + piece.bytes_per_page * (dmabuf_pages - piece.first);
-                    dr.push(Receipt { allocation: rec, address: addr });
-                } else {
-                    continue;
-                }
-                addr += 0x1000;
+            for gpu in 0..2 {
+                fixture.configure_memory(&library, gpu, 2 << 30)?;
             }
-            super::reconcile_runtime_inventory(&dmabuf_admitted.solved, &dmabuf_inputs, &dw, &dr)?;
+
+            for (gpus, placement, parity) in [
+                (1usize, AttentionPlacement::Heads, false),
+                (2usize, AttentionPlacement::Heads, false),
+                (2usize, AttentionPlacement::Context, true),
+            ] {
+                let dmabuf_targets: Vec<_> = (0..gpus)
+                    .map(|gpu| {
+                        Ok(CoordinatorWeights {
+                            rank: gpu,
+                            layers: (0..inputs.cfg.layers).collect(),
+                            arena: WeightArenaLayout::new(
+                                format!("hy4/target/gpu{gpu}"),
+                                vec![("lm_head.weight".to_string(), 120_832 * 6144 * 2)],
+                            )?,
+                            core: BTreeMap::new(),
+                            fp8: BTreeMap::new(),
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let mut dmabuf_in = inputs.clone();
+                dmabuf_in.gpus = gpus;
+                dmabuf_in.dmabuf_kv = true;
+                dmabuf_in.targets = dmabuf_targets;
+                dmabuf_in.placement = placement;
+                dmabuf_in.modes = hy4_place::layer_modes(&dmabuf_in.cfg, gpus, placement);
+                dmabuf_in.index_topk =
+                    IndexTopkScratch::from_manifest_value(None, gpus, parity, 262_144)?;
+                let mut budgets = (0..gpus)
+                    .map(|gpu| {
+                        hy4_place::planned_budget(gpu as u8, 96u64 << 30, 96u64 << 30, 1u64 << 30)
+                    })
+                    .collect::<Vec<_>>();
+                budgets.extend(inputs.budgets[1..].iter().cloned());
+                dmabuf_in.budgets = budgets;
+                dmabuf_in.code = vec![256u64 << 20; gpus];
+                dmabuf_in.graph_reserve = vec![0; gpus];
+                let unit_rows = if parity { 128 } else { 64 };
+                let mut pfacts = PoolFacts::new(context, Some(256), unit_rows);
+                pfacts.memory =
+                    vec![PoolMemory { available_bytes: 96u64 << 30, bytes_per_unit: 78 * 64 * 1024 }; gpus];
+                dmabuf_in.pool = cuteafd_loader_placement::placement::prepare_pool(pfacts)?;
+
+                let dmabuf_req = hy4_place::request(
+                    dmabuf_in.context,
+                    Some(256),
+                    Onboard::Layers(0),
+                    prefill,
+                    Operation::Serving,
+                    None,
+                    replies,
+                );
+                let dmabuf_admitted = dmabuf_in.admit(dmabuf_req)?;
+                let dmabuf_contract = dmabuf_in.prepare(&dmabuf_admitted.solved.request)?;
+                let dmabuf_pages =
+                    dmabuf_admitted.solved.pool_tokens / dmabuf_admitted.solved.pool_page_rows;
+                let pages_per_rank = usize::try_from(dmabuf_pages)?;
+                assert!(pages_per_rank >= 2, "gpus={gpus} placement={placement:?}");
+
+                // Allocate REAL `Hy4CacheRank::new_with_dmabuf(.., true)` on every rank!
+                let dev_ids: Vec<i32> = (0..gpus as i32).collect();
+                let mut cache_inv = Inventory::new(
+                    CoordinatorDevices::new(&dev_ids)?,
+                    "retained",
+                    Lifetime::TARGET,
+                    cuteafd_core::memory_layout::Category::Workspace,
+                    "Hy4 dmabuf cache fixture",
+                );
+                let mut ranks = Vec::with_capacity(gpus);
+                let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
+                for gpu in 0..gpus {
+                    let dev = DevHandle { library: &library, id: gpu as i32 };
+                    let stream = Rc::new(Stream::new(dev)?);
+                    let rank = Rc::new(Hy4CacheRank::new_with_dmabuf(
+                        vec![stream],
+                        &dmabuf_in.cfg,
+                        dmabuf_in.kv_format,
+                        pages_per_rank,
+                        usize::try_from(dmabuf_in.sequences)?,
+                        None,
+                        true,
+                    )?);
+                    assert_eq!(rank.dsa_kv.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                    assert_eq!(rank.dsa_kv.buffer.bytes % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                    assert_eq!(rank.dsa_index.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                    assert_eq!(rank.dsa_index.buffer.bytes % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                    assert_eq!(
+                        rank.dsa_kv.raw_buffer().bytes,
+                        rank.kv_layers * pages_per_rank * rank.layout.kv_page_bytes
+                            + DMABUF_AFFINE_OVERALLOC_BYTES
+                    );
+                    assert_eq!(
+                        rank.dsa_index.raw_buffer().bytes,
+                        rank.full_index_layers * pages_per_rank * rank.layout.index_page_bytes
+                            + DMABUF_AFFINE_OVERALLOC_BYTES
+                    );
+                    rank.inventory(&mut cache_inv)?;
+                    gpu_ranges.push((
+                        gpu as i32,
+                        rank.dsa_kv.buffer.ptr as u64,
+                        rank.dsa_kv.buffer.bytes as u64,
+                    ));
+                    gpu_ranges.push((
+                        gpu as i32,
+                        rank.dsa_index.buffer.ptr as u64,
+                        rank.dsa_index.buffer.bytes as u64,
+                    ));
+                    ranks.push(rank);
+                }
+
+                // Feed REAL `Hy4CacheRank::inventory()` receipts for `dsa_kv`/`dsa_index` directly
+                // into `reconcile_runtime_inventory` (zero curve-synthesized KV receipts!).
+                let mut dw = Vec::new();
+                let mut dr = Vec::new();
+                for gpu in 0..gpus {
+                    for (suffix, expected_raw) in [
+                        (
+                            "dsa_kv",
+                            (ranks[gpu].kv_layers * pages_per_rank * ranks[gpu].layout.kv_page_bytes
+                                + DMABUF_AFFINE_OVERALLOC_BYTES) as u64,
+                        ),
+                        (
+                            "dsa_index",
+                            (ranks[gpu].full_index_layers
+                                * pages_per_rank
+                                * ranks[gpu].layout.index_page_bytes
+                                + DMABUF_AFFINE_OVERALLOC_BYTES) as u64,
+                        ),
+                    ] {
+                        let owner_id = format!("hy4.cache.{gpu}.{suffix}");
+                        let receipt_id = format!("retained.{owner_id}");
+                        let receipt = cache_inv
+                            .receipts
+                            .iter()
+                            .find(|r| r.allocation.id == receipt_id)
+                            .unwrap_or_else(|| panic!("missing real inventory receipt {receipt_id}"))
+                            .clone();
+                        assert_eq!(
+                            receipt.allocation.bytes, expected_raw,
+                            "gpus={gpus} placement={placement:?} {owner_id}: real inventory bytes must equal exact dmabuf raw bytes"
+                        );
+                        dr.push(receipt);
+                    }
+                }
+                for alloc in dmabuf_admitted
+                    .solved
+                    .facts
+                    .allocations
+                    .iter()
+                    .filter(|a| a.view.is_none())
+                {
+                    if alloc.id.starts_with("hy4/target/gpu") {
+                        dw.push(Receipt { allocation: alloc.clone(), address: addr });
+                    } else if super::retained_owner(&alloc.id)
+                        && !alloc.id.ends_with(".dsa_kv")
+                        && !alloc.id.ends_with(".dsa_index")
+                        && alloc.lifetime.contains(
+                            cuteafd_loader_placement::placement::planner::Phase::Ready,
+                            dmabuf_contract.phase_order,
+                        )
+                    {
+                        let curve = dmabuf_contract
+                            .components
+                            .iter()
+                            .find_map(|c| match &c.kind {
+                                ComponentKind::Allocation { template, .. }
+                                    if template.id == alloc.id =>
+                                {
+                                    Some(&c.bytes)
+                                }
+                                _ => None,
+                            })
+                            .expect("dmabuf contract curve");
+                        let piece = curve
+                            .0
+                            .iter()
+                            .find(|p| (p.first..=p.last).contains(&dmabuf_pages))
+                            .unwrap();
+                        let mut rec = alloc.clone();
+                        rec.bytes =
+                            piece.bytes_at_first + piece.bytes_per_page * (dmabuf_pages - piece.first);
+                        dr.push(Receipt { allocation: rec, address: addr });
+                    } else {
+                        continue;
+                    }
+                    addr += 0x1000;
+                }
+                super::reconcile_runtime_inventory(&dmabuf_admitted.solved, &dmabuf_in, &dw, &dr)?;
+
+                // Build live `Hy4Prefix` + `PrefixFamilyPageMapper` and assert exact 1:1 parity
+                // with `Hy4Inputs::spark_kv_components()`!
+                let prefix = Hy4Prefix::new(ranks, parity)?;
+                validate_family_kv_tier_spec(&prefix.kv_tier_spec(), prefix.layout())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mapper = PrefixFamilyPageMapper::from_family_with_devices(&prefix, |r| {
+                    gpu_ranges
+                        .iter()
+                        .find(|&&(_, base, len)| {
+                            r.addr >= base && r.addr + r.bytes as u64 <= base + len
+                        })
+                        .map(|&(dev, _, _)| dev)
+                        .ok_or_else(|| {
+                            crate::shared::kv_paging::KvPagingError::Rejected(format!(
+                                "unmapped Hy4 page segment {r:?}"
+                            ))
+                        })
+                })?;
+                let planned = dmabuf_in.spark_kv_components()?;
+                assert_eq!(
+                    mapper.component_specs(),
+                    planned,
+                    "gpus={gpus} placement={placement:?}: live mapper components must equal Hy4Inputs::spark_kv_components() 1:1"
+                );
+                assert_eq!(mapper.device_ids().len(), gpus);
+            }
         }
         Ok(())
     }

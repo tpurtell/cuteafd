@@ -4146,7 +4146,7 @@ case $family in
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement")
     release_kv_tier_normalize "$(get KV_TIER off)" family_kv_tier
     if [[ "$family_kv_tier" == spark || "$family_kv_tier" == spark-ddr5 ]]; then
-      [[ "$SPARK_COUNT" -gt 0 ]] || release_die "KV_TIER=$family_kv_tier requires at least one Spark peer"
+      ((ranks > 0)) || release_die "KV_TIER=$family_kv_tier requires at least one Spark peer"
     fi
     [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac

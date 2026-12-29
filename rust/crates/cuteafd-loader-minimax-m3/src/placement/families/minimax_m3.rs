@@ -648,59 +648,86 @@ impl MiniMaxInputs {
         let capacity = self.request_capacity()?;
         let context = u32::try_from(self.context.maximum)
             .map_err(|_| Refusal::Overflow("MiniMax Spark KV context"))?;
-        let mut groups: Vec<(usize, u64, u32)> = Vec::new();
-        for gpu in 0..self.gpus {
-            let rank_layers = if self.heads() {
-                self.cfg.layers
+        spark_kv_components_for(
+            &self.cfg,
+            self.gpus,
+            self.heads(),
+            &self.owners,
+            self.kv_layout,
+            capacity,
+            context,
+        )
+    }
+}
+
+/// Exact homogeneous single-GPU `#1519` KV vault component specs (`(group_banks, KvBankPage)`)
+/// matching `PrefixFamilyPageMapper::from_family_with_devices` 1-to-1 across 1x RTX, 2x RTX
+/// Heads, and 2x RTX Layers (called by [`MiniMaxInputs::spark_kv_components`] and family mapper
+/// parity tests).
+pub fn spark_kv_components_for(
+    cfg: &MiniMaxM3Config,
+    gpus: usize,
+    heads: bool,
+    owners: &[u8],
+    kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
+    capacity: RequestCapacity,
+    context: u32,
+) -> Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>, Refusal> {
+    let mut groups: Vec<(usize, u64, u32)> = Vec::new();
+    for gpu in 0..gpus {
+        let rank_layers = if heads {
+            cfg.layers
+        } else {
+            owners
+                .iter()
+                .filter(|&&owner| usize::from(owner) == gpu)
+                .count()
+        };
+        if rank_layers == 0 {
+            continue;
+        }
+        let cache = if heads {
+            MsaCache::for_heads_with_layout(
+                &HeadsLayout::new(cfg, gpu as u8, capacity.prefill.rows)?,
+                1,
+                capacity.requests,
+                context,
+                kv_layout,
+            )?
+        } else {
+            MsaCache::with_layout(1, 1, capacity.requests, context, kv_layout)?
+        };
+        for (_, seg_bytes) in cache.page_planes() {
+            if let Some((_, _, count)) = groups
+                .iter_mut()
+                .find(|(g, sz, _)| *g == gpu && *sz == seg_bytes)
+            {
+                *count = count
+                    .checked_add(rank_layers as u32)
+                    .ok_or(Refusal::Overflow("MiniMax Spark KV group_banks"))?;
             } else {
-                self.owners
-                    .iter()
-                    .filter(|&&owner| usize::from(owner) == gpu)
-                    .count()
-            };
-            if rank_layers == 0 {
-                continue;
-            }
-            let cache = if self.heads() {
-                MsaCache::for_heads_with_layout(
-                    &HeadsLayout::new(&self.cfg, gpu as u8, capacity.prefill.rows)?,
-                    1,
-                    capacity.requests,
-                    context,
-                    self.kv_layout,
-                )?
-            } else {
-                MsaCache::with_layout(1, 1, capacity.requests, context, self.kv_layout)?
-            };
-            for (_, seg_bytes) in cache.page_planes() {
-                if let Some((_, _, count)) = groups
-                    .iter_mut()
-                    .find(|(g, sz, _)| *g == gpu && *sz == seg_bytes)
-                {
-                    *count = count
-                        .checked_add(rank_layers as u32)
-                        .ok_or(Refusal::Overflow("MiniMax Spark KV group_banks"))?;
-                } else {
-                    groups.push((gpu, seg_bytes, rank_layers as u32));
-                }
+                groups.push((gpu, seg_bytes, rank_layers as u32));
             }
         }
-        Ok(groups
-            .into_iter()
-            .map(|(_, seg_bytes, banks)| {
-                (
-                    banks,
-                    cuteafd_core::remote_arena::KvBankPage {
-                        page_bytes: seg_bytes,
-                        records_per_page: PAGE_ROWS,
-                        record_bytes: seg_bytes / PAGE_ROWS,
-                        format_version: 1,
-                        bms: None,
-                    },
-                )
-            })
-            .collect())
     }
+    Ok(groups
+        .into_iter()
+        .map(|(_, seg_bytes, banks)| {
+            (
+                banks,
+                cuteafd_core::remote_arena::KvBankPage {
+                    page_bytes: seg_bytes,
+                    records_per_page: PAGE_ROWS,
+                    record_bytes: seg_bytes / PAGE_ROWS,
+                    format_version: 1,
+                    bms: None,
+                },
+            )
+        })
+        .collect())
+}
+
+impl MiniMaxInputs {
 
     pub fn admit(&self, request: Request) -> Result<AdmittedMiniMax, Refusal> {
         let solved = solve_prepared(request, self.budgets.clone(), self, &self.pool)?;

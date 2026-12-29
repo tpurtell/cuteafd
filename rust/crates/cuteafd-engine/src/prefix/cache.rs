@@ -1713,18 +1713,21 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Reserves a temporary device arena [`MarkSlot`] for staging a vaulted positional mark
     /// restore (`#1521`). Drains `family` before reusing any slot; if all arena slots are
-    /// currently held by retained device snapshots, evicts the LRU mark-bearing snapshot to free
-    /// one slot. Returns `Ok(None)` if this cache has no arena mark slots or none can be freed.
+    /// currently held by retained device snapshots, evicts the LRU mark-bearing snapshot other
+    /// than `keep` (protecting any in-progress eviction victim) as a last resort to free one slot.
+    /// Returns `Ok(None)` if this cache has no arena mark slots or none can be freed without
+    /// evicting `keep`.
     pub fn take_staging_mark_slot<F: PrefixFamily<M>>(
         &mut self,
         family: &F,
+        keep: Option<EntryId>,
     ) -> Result<Option<MarkSlot>, PrefixError> {
         if !self.arena_marks() || self.arena.slots() == 0 {
             return Ok(None);
         }
         self.drain(family)?;
         while self.arena.free() == 0 {
-            let Some(id) = self.mark_victim() else {
+            let Some(id) = self.mark_victim_except(keep) else {
                 return Ok(None);
             };
             self.evict(family, id)?;
@@ -1797,6 +1800,24 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             snapshot_only_pages,
             sole_owner_pages,
         })
+    }
+
+    /// Returns [`EvictableSnapshot`] details for a specific retained entry `id` iff it still
+    /// exists and holds at least one `snapshot_only_pages` page (freeable without touching any
+    /// running request). Used by KV tiering to avoid selecting a different victim after running
+    /// `poll_cleanup` (Review #5437 #7).
+    pub fn evictable_snapshot_by_id(&self, id: EntryId) -> Option<EvictableSnapshot> {
+        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
+        let entry = self.entries.get(&id)?;
+        if !entry
+            .pages
+            .iter()
+            .chain(entry.mark_pages())
+            .any(|p| freeable.contains(p))
+        {
+            return None;
+        }
+        self.build_evictable_snapshot(id, &freeable)
     }
 
     /// Select the LRU inactive snapshot victim via v10's `freeing_victim` rule (prompt-first
@@ -2142,7 +2163,16 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     fn mark_victim(&self) -> Option<EntryId> {
-        victim(self.entries.iter().filter(|(_, e)| e.mark.is_some()).map(|(&id, e)| (id, e.kind, e.last_use)))
+        self.mark_victim_except(None)
+    }
+
+    fn mark_victim_except(&self, keep: Option<EntryId>) -> Option<EntryId> {
+        victim(
+            self.entries
+                .iter()
+                .filter(|(&id, e)| Some(id) != keep && e.mark.is_some())
+                .map(|(&id, e)| (id, e.kind, e.last_use)),
+        )
     }
 
     fn staging_full(&self) -> bool {

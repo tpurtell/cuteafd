@@ -323,13 +323,16 @@ impl<'a> NemoChonkPrefix<'a> {
                 && config.mark_slots == rule.slots(family.layout.mark_bytes),
             "NemoChonk prefix owners differ from the requested host tier or GDP mark count"
         );
-        let (host, reported_bytes) = if kv_tier_mode.uses_spark() {
+        let (host, host_bytes) = if kv_tier_mode.uses_spark() {
             let spark_spec = spark_spec.context(
                 "NemoChonk KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
             )?;
             let cluster_bytes = spark_spec
                 .per_rank_arena_bytes
                 .saturating_mul(spark_spec.peers.len()) as u64;
+            cuteafd_bench::context::ResolvedSettings::default()
+                .value("spark-kv-tier-bytes", cluster_bytes)
+                .publish();
             // SAFETY: `family.kv_owners()` holds strong `Rc<Allocation>` references to the 4 KiB
             // dma-buf exportable DSA KV + planar indexer backings retained through drop/quarantine.
             let engine = unsafe {
@@ -346,7 +349,7 @@ impl<'a> NemoChonkPrefix<'a> {
             host_cfg.bytes = 0;
             let prepared =
                 HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
-            (prepared, cluster_bytes)
+            (prepared, admitted_host_bytes)
         } else {
             let host = if admitted_host_bytes > 0 {
                 let cfg = args.host_config_for(family.layout, context, admitted_host_bytes)?;
@@ -365,7 +368,7 @@ impl<'a> NemoChonkPrefix<'a> {
             Some(tokens),
             family.layout.pages as u64,
             &family.identity.to_string(),
-            reported_bytes,
+            host_bytes,
         );
         Ok((family, cache))
     }

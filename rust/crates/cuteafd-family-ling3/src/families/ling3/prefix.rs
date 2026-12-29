@@ -264,7 +264,7 @@ impl PrefixFamily for LingPrefix<'_> {
             self.layout.mark_bytes > 0,
             self.layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
-            "ling3 carries positional KDA recurrent and conv-tail marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("ling3"),
         )
     }
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {

@@ -532,26 +532,35 @@ mod tests {
         }
     }
 
-    /// `#1521` PR 7: verifies GLM-5.4 `Prefix::kv_tier_spec()`, `Cache::new_with_dmabuf`, and
-    /// `PrefixFamilyPageMapper::component_specs()` 1:1 parity across 1-GPU (`Uniform`) and 2-GPU
-    /// (`Parity` ContextSplit), both non-BMS (`Fp8`) and BMS (`I4m`, `OpenPageRows::CarriedByMark`).
+    /// `#1521` PR 7: verifies GLM-5.4 `Prefix::kv_tier_spec()`, `Prefix::layout()`,
+    /// `Cache::new_with_dmabuf`, and `PrefixFamilyPageMapper::component_specs()` 1:1 parity with
+    /// `spark_kv_components_for_layout` across BOTH 1-GPU (`Uniform`) and 2-GPU (`Parity`
+    /// ContextSplit), and BOTH non-BMS (`Fp8`) and real BMS (`I4m`, `OpenPageRows::CarriedByMark`).
     #[test]
     fn glm54_kv_tier_spec_dmabuf_and_mapper_component_parity() -> Result<()> {
+        use crate::shared::bms_mla::open_pages::OpenPages;
         use crate::shared::kv_paging::PrefixFamilyPageMapper;
         use crate::shared::memory::device::{Device, Stream};
-        use cuteafd_core::remote_arena::{KvBankPage, DMABUF_AFFINE_OVERALLOC_BYTES};
+        use cuteafd_core::prefix::OpenPageRows;
+        use cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
         use cuteafd_core::MlaKvLayout;
         use cuteafd_engine::prefix::validate_family_kv_tier_spec;
+        use cuteafd_loader_glm54::families::glm54::placement::spark_kv_components_for_layout;
+        use cuteafd_loader_placement::placement::bms::BmsCharges;
         use cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
+        for gpu in 0..2 {
+            fixture.configure_memory(&library, gpu, 2 << 30)?;
+        }
         let base_cfg = GlmLoopConfig::from_hf(&testing::config())?;
 
         for (gpus, kv) in [
             (1usize, MlaKvLayout::Fp8),
             (1usize, MlaKvLayout::I4m),
             (2usize, MlaKvLayout::Fp8),
+            (2usize, MlaKvLayout::I4m),
         ] {
             let cfg = base_cfg.clone().with_kv_cache(kv);
             let cache_layout = CacheLayout::new(&cfg, gpus, 3, 2, 64)?;
@@ -559,7 +568,16 @@ mod tests {
             let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
             for gpu in 0..gpus {
                 let device = Device { library: &library, id: gpu as i32 };
-                let cache = Cache::new_with_dmabuf(device, cache_layout.clone(), true)?;
+                let mut cache = Cache::new_with_dmabuf(device, cache_layout.clone(), true)?;
+                if kv.is_bms() {
+                    let bms_layers = MarkLayout::new(&cfg, gpus)
+                        .open_rows
+                        .expect("BMS mark layout must include open_rows")
+                        .layers;
+                    let charges = BmsCharges::new(bms_layers as u64, 2, 64, 64)
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    cache.open = Some(OpenPages::allocate(device, "glm54", charges.staging)?);
+                }
                 // Verify exact dma-buf backing size matches Glm54Inputs::pool_owners!
                 let want_rec = (cache_layout.bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES)
                     .next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
@@ -575,32 +593,6 @@ mod tests {
                 let stream = Rc::new(Stream::new(device)?);
                 pairs.push((cache, stream));
             }
-            if kv.is_bms() {
-                // BMS `Prefix::new` requires `Cache.open` populated by `Bms::new` (live programs);
-                // verify `OpenPageRows::CarriedByMark` contract directly on the planned layout!
-                let bms_layout = FamilyLayout {
-                    page_rows: PAGE_ROWS,
-                    pages: cache_layout.history_pages * gpus,
-                    page_bytes: cache_layout.page_stride() + cache_layout.index_page_stride(),
-                    mark_bytes: MarkLayout::new(&cfg, gpus).bytes()? * gpus,
-                    draft_bytes: 0,
-                    draft_page_bytes: 0,
-                    rule: ReuseRule::EXACT,
-                    mark_store: MarkStore::Arena,
-                    page_owners: if gpus == 1 { PageOwners::Uniform } else { PageOwners::Parity },
-                    open_page: cuteafd_core::prefix::OpenPageRows::CarriedByMark,
-                };
-                let spec = cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
-                    "glm54",
-                    cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-                    PAGE_ROWS as u16,
-                    gpus == 2,
-                    false,
-                );
-                validate_family_kv_tier_spec(&spec, bms_layout)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                continue;
-            }
             let window = Rc::new(RefCell::new(WindowPool::new(
                 WindowPages::new(&cfg, gpus),
                 2,
@@ -610,6 +602,15 @@ mod tests {
             let prefix = Prefix::new(&cfg, pairs, window, 2)?;
             let spec = prefix.kv_tier_spec();
             let fam_layout = prefix.layout();
+            assert_eq!(
+                fam_layout.open_page,
+                if kv.is_bms() {
+                    OpenPageRows::CarriedByMark
+                } else {
+                    OpenPageRows::NoBmsPages
+                },
+                "gpus={gpus} kv={kv:?} live Prefix::layout().open_page"
+            );
             validate_family_kv_tier_spec(&spec, fam_layout)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             assert!(spec.has_positional_marks);
@@ -624,29 +625,12 @@ mod tests {
                     .map(|&(dev, _, _)| dev)
                     .ok_or_else(|| crate::shared::kv_paging::KvPagingError::Rejected("unmapped".into()))
             })?;
-            let expected = vec![
-                (
-                    cache_layout.banks as u32,
-                    KvBankPage {
-                        page_bytes: cache_layout.page_bytes as u64,
-                        records_per_page: PAGE_ROWS as u64,
-                        record_bytes: (cache_layout.page_bytes / PAGE_ROWS) as u64,
-                        format_version: 1,
-                        bms: None,
-                    },
-                ),
-                (
-                    cache_layout.index_banks as u32,
-                    KvBankPage {
-                        page_bytes: cache_layout.index_page_bytes as u64,
-                        records_per_page: PAGE_ROWS as u64,
-                        record_bytes: (cache_layout.index_page_bytes / PAGE_ROWS) as u64,
-                        format_version: 1,
-                        bms: None,
-                    },
-                ),
-            ];
-            assert_eq!(mapper.component_specs(), expected, "gpus={gpus} kv={kv:?}");
+            let planned = spark_kv_components_for_layout(&cache_layout)?;
+            assert_eq!(
+                mapper.component_specs(),
+                planned,
+                "gpus={gpus} kv={kv:?}: live mapper must match Glm54Inputs::spark_kv_components 1:1"
+            );
             assert_eq!(mapper.device_ids().len(), gpus);
         }
         Ok(())

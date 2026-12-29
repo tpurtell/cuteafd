@@ -485,6 +485,9 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
             let cluster_bytes = spark_spec
                 .per_rank_arena_bytes
                 .saturating_mul(spark_spec.peers.len()) as u64;
+            cuteafd_bench::context::ResolvedSettings::default()
+                .value("spark-kv-tier-bytes", cluster_bytes)
+                .publish();
             // SAFETY: `family.kv_page_owners()` holds strong `Rc<Allocation>` references to the
             // 4 KiB dma-buf exportable `layer.*` KV planes retained through drop/quarantine.
             let engine = unsafe {
@@ -501,7 +504,12 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
             host_cfg.bytes = 0;
             let prepared =
                 HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
-            (prepared, cluster_bytes)
+            let host_bytes = if kv_tier_mode == crate::shared::kv_paging::KvTierMode::SparkDdr5 {
+                self.host_quota_bytes
+            } else {
+                0
+            };
+            (prepared, host_bytes)
         } else {
             let host = self.host.clone().map(|config| HostCopyEngine::registered_owned(self.library(),
                 family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;

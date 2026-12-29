@@ -109,7 +109,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         if opts.minimax_kv.bms().is_some() {
             report.refuse_placement(
                 format!(
-                    "KV_TIER={} is not supported for MiniMax BMS open-page launches; vaulted mark payloads are not yet implemented (#1521)",
+                    "KV_TIER={} is not supported for MiniMax BMS open-page launches; family mark-vault KV-tier wiring is not yet implemented for minimax_m3 BMS (#1521)",
                     kv_tier.label()
                 ),
                 "Use non-BMS GQA_KV_CACHE (fp8/bf16/i8) or set KV_TIER=off.",

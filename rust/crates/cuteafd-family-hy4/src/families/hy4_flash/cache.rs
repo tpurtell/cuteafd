@@ -731,7 +731,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
             layout.mark_bytes > 0,
             self.parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "hy4_flash carries positional SWA-512 ring marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("hy4_flash"),
         )
     }
 

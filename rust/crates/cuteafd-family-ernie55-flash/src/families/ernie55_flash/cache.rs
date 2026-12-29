@@ -1443,7 +1443,7 @@ impl PrefixFamily for TargetPrefix<'_> {
             self.layout.mark_bytes > 0,
             self.layout.page_owners == PageOwners::Parity,
             self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
-            "ernie55_flash carries positional SWA marks (and optional fixed draft rings / BMS open-page marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("ernie55_flash"),
         )
     }
     /// BMS pages rewrite the open page when it seals (RFC #402 C6), so capture and fork copy it.

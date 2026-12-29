@@ -45,7 +45,7 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
     if canonical == "hy4" && args.kv.mla.is_bms() {
         anyhow::bail!(
             "KV_TIER={} is not supported for hy4 BMS open-page launches (MLA_KV_CACHE={}); \
-             vaulted mark payloads are not yet implemented (#1521)",
+             family mark-vault KV-tier wiring is not yet implemented for hy4 BMS (#1521)",
             mode.label(),
             args.kv.mla
         );
@@ -54,14 +54,15 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
         if args.kv.minimax.bms().is_some() {
             anyhow::bail!(
                 "KV_TIER={} is not supported for minimax_m3 BMS open-page launches; \
-                 vaulted mark payloads are not yet implemented (#1521)",
+                 family mark-vault KV-tier wiring is not yet implemented for minimax_m3 BMS (#1521)",
                 mode.label()
             );
         }
         if !args.no_speculator && args.speculator != "off" {
             anyhow::bail!(
                 "KV_TIER={} on minimax_m3 requires SPECULATOR=off (dSpark drafter carries \
-                 positional window marks; vaulted mark payloads are not yet implemented; #1521)",
+                 positional window marks; family mark-vault KV-tier wiring is not yet implemented \
+                 for minimax_m3 dSpark; #1521)",
                 mode.label()
             );
         }
@@ -1069,7 +1070,7 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     if !args.explicit_settings.contains("kv_tier") {
         if let Some(value) = get("KV_TIER") {
             args.kv_tier = clap::ValueEnum::from_str(value, false)
-                .map_err(|_| anyhow::anyhow!("KV_TIER must be off, spark, or host-ddr5"))?;
+                .map_err(|_| anyhow::anyhow!("KV_TIER must be off, spark, spark-ddr5, or host-ddr5"))?;
         }
     }
     if !args.explicit_settings.contains("engram_placement") {

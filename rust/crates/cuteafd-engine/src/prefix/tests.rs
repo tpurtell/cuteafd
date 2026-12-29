@@ -3680,23 +3680,36 @@ fn staging_mark_slot_lifecycle_and_mark_bearing_kv_tier_spec_contract() {
         pc.snapshot_entry_mark_slot(victim.id).is_some(),
         "retained mark-bearing snapshot must expose its live MarkSlot"
     );
+    assert_eq!(
+        pc.evictable_snapshot_by_id(victim.id).map(|s| s.id),
+        Some(victim.id),
+        "evictable_snapshot_by_id returns exact selected victim"
+    );
 
-    // Taking a staging slot on a full arena evicts the oldest retained mark snapshot cleanly.
+    // Protecting `keep = Some(victim.id)` prevents `take_staging_mark_slot` from clobbering an
+    // active eviction entry, evicting the other entry instead (Review #5437 #1).
     let slot = pc
-        .take_staging_mark_slot(&fake)
+        .take_staging_mark_slot(&fake, Some(victim.id))
         .unwrap()
-        .expect("staging slot acquired via LRU mark eviction");
+        .expect("staging slot acquired while protecting keep entry");
+    assert!(
+        pc.snapshot_entry_mark_slot(victim.id).is_some(),
+        "protected `keep` entry and its MarkSlot must stay intact"
+    );
     assert_eq!(pc.mark_arena_free(), 0);
     pc.release_staging_mark_slot(&fake, slot).unwrap();
     assert_eq!(pc.mark_arena_free(), 1, "released staging slot returns to MarkArena");
 
     // Quarantining a staging slot permanently removes it from MarkArena reuse.
-    let bad_slot = pc.take_staging_mark_slot(&fake).unwrap().expect("staging slot");
+    let bad_slot = pc.take_staging_mark_slot(&fake, Some(victim.id)).unwrap().expect("staging slot");
     assert_eq!(pc.mark_arena_free(), 0);
     let q_before = pc.stats().quarantined;
     pc.quarantine_staging_mark_slot(bad_slot);
     assert_eq!(pc.stats().quarantined, q_before + 1);
     assert_eq!(pc.mark_arena_free(), 0, "quarantined staging slot never returns to free list");
+    // With only `victim.id` left and protected by `keep`, `take_staging_mark_slot` refuses to drop it.
+    assert_eq!(pc.take_staging_mark_slot(&fake, Some(victim.id)).unwrap(), None);
+    assert!(pc.snapshot_entry_mark_slot(victim.id).is_some());
 
     // `validate_family_kv_tier_spec` contract for mark-bearing specs (`glm54` / `nemochonk`).
     let mut layout = fake.layout();

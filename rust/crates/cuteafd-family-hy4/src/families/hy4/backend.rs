@@ -358,6 +358,9 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             let cluster_bytes = spark_spec
                 .per_rank_arena_bytes
                 .saturating_mul(spark_spec.peers.len()) as u64;
+            cuteafd_bench::context::ResolvedSettings::default()
+                .value("spark-kv-tier-bytes", cluster_bytes)
+                .publish();
             // SAFETY: `self.family.snapshot_owners()` holds strong `Rc<dyn SnapshotOwner>`
             // references retained by `RemoteArenaCopyEngine` through drop/quarantine.
             let engine = unsafe {
@@ -374,7 +377,12 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             host_cfg.bytes = 0;
             let prepared =
                 HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
-            (prepared, cluster_bytes)
+            let host_bytes = if kv_tier_mode == crate::shared::kv_paging::KvTierMode::SparkDdr5 {
+                self.host_quota_bytes
+            } else {
+                0
+            };
+            (prepared, host_bytes)
         } else {
             let host = self
                 .host

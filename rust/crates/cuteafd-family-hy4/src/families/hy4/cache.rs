@@ -650,7 +650,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
                 layout.mark_bytes > 0,
                 self.parity,
                 layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-                "hy4 BMS open-page staging carries positional marks; vaulted mark payloads are not yet implemented (#1521)",
+                "hy4 BMS open-page staging carries positional marks; family mark-vault KV-tier wiring is not yet implemented for hy4 BMS (#1521)",
             )
         }
     }

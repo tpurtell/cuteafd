@@ -123,6 +123,29 @@ pub struct Sizes {
     pub marks: usize,
 }
 
+enum SparkKvTierSlot {
+    Unadmitted,
+    Ready(crate::shared::prefix::SparkKvTierSpec),
+    Consumed,
+}
+
+impl SparkKvTierSlot {
+    fn take_for_prefix_cache(&mut self) -> Result<crate::shared::prefix::SparkKvTierSpec> {
+        match std::mem::replace(self, Self::Consumed) {
+            Self::Ready(spec) => Ok(spec),
+            Self::Unadmitted => {
+                *self = Self::Unadmitted;
+                anyhow::bail!(
+                    "GLM-5.4 KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers (never admitted)"
+                )
+            }
+            Self::Consumed => anyhow::bail!(
+                "GLM-5.4 SparkKvTierSpec was already consumed by an earlier prefix_cache() call (one-shot serving mount)"
+            ),
+        }
+    }
+}
+
 /// The memory plan of a launch, and its cards.
 pub struct Memory {
     pub plan: ResolvedPlan,
@@ -141,7 +164,7 @@ pub struct Backend<'a, M> {
     packing: PackingMode,
     profile: RefCell<[f64; 2]>,
     failed: Cell<bool>,
-    spark_kv_tier: RefCell<Option<crate::shared::prefix::SparkKvTierSpec>>,
+    spark_kv_tier: RefCell<SparkKvTierSlot>,
     spark_kv_topology: String,
     host_quota_bytes: u64,
 }
@@ -179,7 +202,7 @@ fn reserve(window: &mut WindowPool, sequences: &[(usize, usize, usize)]) -> Resu
 impl<'a, M> Backend<'a, M> {
     pub fn new(engine: Engine<'a>, host: Host<'a>, window: WindowPool, media: M, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
         Self { host: RefCell::new(host), engine, window: Rc::new(RefCell::new(window)), media, sizes, memory, marks: RefCell::default(), packing,
-            profile: RefCell::default(), failed: Cell::new(false), spark_kv_tier: RefCell::new(None), spark_kv_topology: String::new(), host_quota_bytes: 0 }
+            profile: RefCell::default(), failed: Cell::new(false), spark_kv_tier: RefCell::new(SparkKvTierSlot::Unadmitted), spark_kv_topology: String::new(), host_quota_bytes: 0 }
     }
 
     /// Attaches the admitted `#1519` Spark KV-tiering spec and coordinator host prefix quota
@@ -191,7 +214,7 @@ impl<'a, M> Backend<'a, M> {
         topology: String,
         host_quota_bytes: u64,
     ) -> Self {
-        self.spark_kv_tier = RefCell::new(Some(spec));
+        self.spark_kv_tier = RefCell::new(SparkKvTierSlot::Ready(spec));
         self.spark_kv_topology = topology;
         self.host_quota_bytes = host_quota_bytes;
         self
@@ -423,9 +446,22 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
         self.marks.replace(family.planned_owners());
-        let spark_spec = self.spark_kv_tier.borrow_mut().take();
+        let kv_tier_mode = args.kv_tier.into_mode();
+        let spark_spec = if kv_tier_mode.uses_spark() {
+            Some(self.spark_kv_tier.borrow_mut().take_for_prefix_cache()?)
+        } else {
+            None
+        };
         let layout = family.layout();
-        let (cache, host_bytes) = family.cache_with_spark(args, self.sizes.context, lanes, spark_spec)?;
+        let (cache, reported_bytes) = family.cache_with_spark(args, self.sizes.context, lanes, spark_spec)?;
+        let host_bytes = if kv_tier_mode.uses_spark() {
+            cuteafd_bench::context::ResolvedSettings::default()
+                .value("spark-kv-tier-bytes", reported_bytes)
+                .publish();
+            self.host_quota_bytes
+        } else {
+            reported_bytes
+        };
         let capacity = (layout.pages * layout.page_rows) as u64;
         cuteafd_bench::context::set_kv(capacity, Some(capacity), layout.pages as u64, &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
@@ -746,5 +782,30 @@ mod tests {
         reserve(&mut pool, &[(0, 100, 1)]).unwrap();
         pool.commit(0, 100).unwrap();
         assert_eq!(pool.free(), before);
+    }
+
+    #[test]
+    fn spark_kv_tier_slot_distinguishes_never_admitted_from_already_consumed() -> Result<()> {
+        let mut unadmitted = SparkKvTierSlot::Unadmitted;
+        let err = unadmitted.take_for_prefix_cache().err().expect("unadmitted must error");
+        assert!(format!("{err:#}").contains("never admitted"), "{err:#}");
+        // Repeated attempts on an unadmitted slot stay unadmitted.
+        let err2 = unadmitted.take_for_prefix_cache().err().expect("unadmitted stays unadmitted");
+        assert!(format!("{err2:#}").contains("never admitted"), "{err2:#}");
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        let mut ready = SparkKvTierSlot::Ready(crate::shared::prefix::SparkKvTierSpec {
+            library,
+            peers: vec!["192.0.2.1:19441".parse()?],
+            per_rank_arena_bytes: 2 << 20,
+            gpu_ids: vec![0],
+            shared_ctx: None,
+            timeout: std::time::Duration::from_secs(5),
+        });
+        assert!(ready.take_for_prefix_cache().is_ok());
+        let consumed_err = ready.take_for_prefix_cache().err().expect("second take must error");
+        assert!(format!("{consumed_err:#}").contains("already consumed"), "{consumed_err:#}");
+        Ok(())
     }
 }

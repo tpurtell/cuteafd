@@ -657,7 +657,7 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "ergo carries positional SWA window marks (and optional pooled draft pages / BMS open-page marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("ergo"),
         )
     }
     fn admit_draft_pages(&self, p: &mut Placement, capacity: usize) -> Result<(), BoxError> {

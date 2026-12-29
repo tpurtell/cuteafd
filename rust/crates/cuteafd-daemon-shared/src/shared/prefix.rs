@@ -1157,11 +1157,24 @@ mod tests {
                 "{spark_fam} must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
             );
         }
-        for local_fam in ["glm54", "glm5", "glm5_flash", "ling33", "nemochonk", "qwen4", "unknown"] {
+        for marks_fam in ["glm54", "nemochonk"] {
             assert_eq!(
-                FamilyPrefixCapabilities::for_family(local_fam),
-                FamilyPrefixCapabilities::LOCAL_ONLY,
-                "{local_fam}"
+                FamilyPrefixCapabilities::for_family(marks_fam),
+                FamilyPrefixCapabilities::KV_TIER_SPARK_WITH_MARKS,
+                "{marks_fam}"
+            );
+            assert!(
+                !FamilyPrefixCapabilities::for_family(marks_fam).supports_spark_kv_vault,
+                "{marks_fam} must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
+            );
+        }
+        for local_fam in ["glm5", "glm5_flash", "ling33", "qwen4", "unknown"] {
+            let caps = FamilyPrefixCapabilities::for_family(local_fam);
+            assert!(
+                !caps.supports_spark_kv_vault
+                    && !caps.supports_kv_tier_serving
+                    && !caps.supports_kv_tier_spark,
+                "{local_fam}: {caps:?}"
             );
         }
     }

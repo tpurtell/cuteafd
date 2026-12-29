@@ -25,10 +25,10 @@ pub use admission::{AdmissionPoll, AdmissionStats, DeferredAdmission};
 pub use cache::{Admitted, Captured, EvictableSnapshot, Hit, HostPayload, PrefixCache, PrefixConfig, PrefixError, PrefixStats, SlabReclaimer, SnapshotEntryMeta, Source, UnmarkedTurn};
 pub use chain::{content_id, page_chain, CONTENT_CLASS};
 pub use cuteafd_core::prefix::{
-    canonical_kv_tier_family_id, family_kv_tier_descriptor, kv_tier_unqualified_warning,
-    FamilyKvTierDescriptor, FamilyKvTierSpec, KvTierBackingSupport, KvTierEligibility,
-    KvTierPageKind, OpenPageRows, ReuseRule, SnapshotKind, ALL_FAMILY_KV_TIER_DESCRIPTORS,
-    KV_TIER_UNQUALIFIED_AREA,
+    canonical_kv_tier_family_id, family_kv_tier_descriptor, family_kv_tier_summary_reason,
+    kv_tier_unqualified_warning, FamilyKvTierDescriptor, FamilyKvTierSpec, KvTierBackingSupport,
+    KvTierEligibility, KvTierPageKind, OpenPageRows, ReuseRule, SnapshotKind,
+    ALL_FAMILY_KV_TIER_DESCRIPTORS, KV_TIER_UNQUALIFIED_AREA,
 };
 pub use draft::{DraftBinding, DraftPageAttachment, DraftPageError, DraftPageId, DraftPagePool,
     DraftReservation, DraftSnapshot, DRAFT_PAGE_ROWS};

@@ -109,6 +109,7 @@ pub trait MarkSideVault<E: CopyEngine, M = ()> {
     fn budget_bytes(&self) -> u64;
     fn capacity_slots(&self) -> u32;
     fn free_slots(&self) -> u32;
+    fn health(&self) -> &TierHealth;
     fn stats(&self) -> MarkVaultStats;
 
     /// Captures all GPU device ranges in `segments` (totaling `self.mark_bytes()`) into a newly
@@ -495,6 +496,10 @@ impl<'a, M: Clone + Default> MarkSideVault<HostCopyEngine<'a>, M> for SharedCuda
         self.state.slots.free_len()
     }
 
+    fn health(&self) -> &TierHealth {
+        &self.state.health
+    }
+
     fn stats(&self) -> MarkVaultStats {
         self.state.stats()
     }
@@ -598,6 +603,10 @@ impl<E: CopyEngine, M> MarkSideVault<E, M> for OwnedCudaMarkSideVault<'_> {
         self.state.slots.free_len()
     }
 
+    fn health(&self) -> &TierHealth {
+        &self.state.health
+    }
+
     fn stats(&self) -> MarkVaultStats {
         self.state.stats()
     }
@@ -689,6 +698,10 @@ impl<E: CopyEngine, M> MarkSideVault<E, M> for RcCudaMarkSideVault<'_> {
 
     fn free_slots(&self) -> u32 {
         self.state.slots.free_len()
+    }
+
+    fn health(&self) -> &TierHealth {
+        &self.state.health
     }
 
     fn stats(&self) -> MarkVaultStats {
@@ -814,6 +827,10 @@ impl<E: CopyEngine, M> MarkSideVault<E, M> for InMemoryMarkSideVault {
 
     fn free_slots(&self) -> u32 {
         self.slots.free_len()
+    }
+
+    fn health(&self) -> &TierHealth {
+        &self.health
     }
 
     fn stats(&self) -> MarkVaultStats {

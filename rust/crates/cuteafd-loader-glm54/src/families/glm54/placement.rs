@@ -31,6 +31,52 @@ use cuteafd_loader_plan::{placement::{draft::remote_dflash_bridge_owners, still_
 /// GLM-5.4 decodes on one lane.
 pub const LANES: u64 = 1;
 
+/// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`) for a
+/// GLM-5.4 [`CacheLayout`], matching `PrefixFamilyPageMapper::from_family_with_devices` 1:1 on both
+/// 1-GPU (`Uniform`) and 2-GPU (`Parity` ContextSplit) layouts (`78` latent history banks + `21`
+/// indexer banks), both non-BMS and BMS (`I4m`, `I4mRopeI8`).
+pub fn spark_kv_components_for_layout(
+    layout: &CacheLayout,
+) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+    let rows = PAGE_ROWS as u64;
+    anyhow::ensure!(
+        layout.page_bytes > 0 && layout.page_bytes % PAGE_ROWS == 0,
+        "invalid GLM-5.4 KV bank page bytes ({}) for {PAGE_ROWS} rows",
+        layout.page_bytes
+    );
+    anyhow::ensure!(
+        layout.index_page_bytes > 0 && layout.index_page_bytes % PAGE_ROWS == 0,
+        "invalid GLM-5.4 indexer bank page bytes ({}) for {PAGE_ROWS} rows",
+        layout.index_page_bytes
+    );
+    let kv_page = cuteafd_core::remote_arena::KvBankPage {
+        page_bytes: layout.page_bytes as u64,
+        records_per_page: rows,
+        record_bytes: (layout.page_bytes / PAGE_ROWS) as u64,
+        format_version: 1,
+        bms: None,
+    };
+    let idx_page = cuteafd_core::remote_arena::KvBankPage {
+        page_bytes: layout.index_page_bytes as u64,
+        records_per_page: rows,
+        record_bytes: (layout.index_page_bytes / PAGE_ROWS) as u64,
+        format_version: 1,
+        bms: None,
+    };
+    let kv_banks = u32::try_from(layout.banks)?;
+    let idx_banks = u32::try_from(layout.index_banks)?;
+    if kv_page == idx_page {
+        Ok(vec![(
+            kv_banks
+                .checked_add(idx_banks)
+                .context("GLM-5.4 bank count overflow")?,
+            kv_page,
+        )])
+    } else {
+        Ok(vec![(kv_banks, kv_page), (idx_banks, idx_page)])
+    }
+}
+
 /// The drafter and what loading it takes.
 #[derive(Debug, Clone)]
 pub struct Draft {
@@ -266,39 +312,7 @@ impl Glm54Inputs {
     /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1:1 on both 1-GPU (`Uniform`)
     /// and 2-GPU (`Parity` ContextSplit) layouts (`78` latent history banks + `21` indexer banks).
     pub fn spark_kv_components(&self) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
-        let layout = self.cache(1)?;
-        let rows = PAGE_ROWS as u64;
-        anyhow::ensure!(
-            layout.page_bytes > 0 && layout.page_bytes % PAGE_ROWS == 0,
-            "invalid GLM-5.4 KV bank page bytes ({}) for {PAGE_ROWS} rows",
-            layout.page_bytes
-        );
-        anyhow::ensure!(
-            layout.index_page_bytes > 0 && layout.index_page_bytes % PAGE_ROWS == 0,
-            "invalid GLM-5.4 indexer bank page bytes ({}) for {PAGE_ROWS} rows",
-            layout.index_page_bytes
-        );
-        let kv_page = cuteafd_core::remote_arena::KvBankPage {
-            page_bytes: layout.page_bytes as u64,
-            records_per_page: rows,
-            record_bytes: (layout.page_bytes / PAGE_ROWS) as u64,
-            format_version: 1,
-            bms: None,
-        };
-        let idx_page = cuteafd_core::remote_arena::KvBankPage {
-            page_bytes: layout.index_page_bytes as u64,
-            records_per_page: rows,
-            record_bytes: (layout.index_page_bytes / PAGE_ROWS) as u64,
-            format_version: 1,
-            bms: None,
-        };
-        let kv_banks = u32::try_from(layout.banks)?;
-        let idx_banks = u32::try_from(layout.index_banks)?;
-        if kv_page == idx_page {
-            Ok(vec![(kv_banks.checked_add(idx_banks).context("GLM-5.4 bank count overflow")?, kv_page)])
-        } else {
-            Ok(vec![(kv_banks, kv_page), (idx_banks, idx_page)])
-        }
+        spark_kv_components_for_layout(&self.cache(1)?)
     }
 
     fn hop_spec(&self) -> HopSpec {
