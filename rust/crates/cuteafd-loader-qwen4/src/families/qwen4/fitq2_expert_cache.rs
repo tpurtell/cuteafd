@@ -48,7 +48,7 @@ use cuteafd_loader_placement::{
 use cuteafd_loader_plan::plan::{
     encoder::EncoderPlacement,
     family::Hint,
-    fitq_bank::{load_installed_manifests, package_root_beside, OfflineRecipe},
+    fitq_bank::{load_installed_manifests, package_root_beside},
     layout::LayoutOptions,
 };
 use std::{
@@ -414,7 +414,7 @@ pub fn rtx_partial_workspace_for_rows(
         caps.iter()
             .map(|&cap| {
                 offline_capacity_manifest(
-                    OfflineRecipe::Slots { spark: false },
+                    false,
                     part.width,
                     part.expert_count,
                     cap,

@@ -1118,7 +1118,7 @@ pub(super) fn solve_fitq2(
     };
     let rtx_ws_for_rows = |ws_rows: usize| -> Result<workspace::RtxExpertWorkspace> {
         let rows_u64 = u64::try_from(ws_rows)?;
-        if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+        if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_if_installed(
             cfg,
             *routed_codebook,
             routed_tiers,
@@ -1134,12 +1134,22 @@ pub(super) fn solve_fitq2(
         {
             return Ok(ws);
         }
-        workspace::rtx_exl3_workspace_parts_for_backend_with_decode(
+        let prefill_policy = crate::placement::families::nemochonk::check_fitq2_prefill(
+            effective_prefill,
+            &inv.routed_backend,
+            inv.a8_block,
+        )?;
+        let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+            prefill: prefill_policy,
+            decode: effective_decode.routed,
+            c6_decode: false,
+        };
+        workspace::rtx_exl3_workspace_parts_for_backend(
             cfg,
             (cfg.moe.expert_hidden_dim / gpus) as u64,
             rows_u64,
             &inv.routed_backend,
-            effective_decode.routed,
+            programs,
         )
     };
     let admitted = recipe::admit_with_boundary(

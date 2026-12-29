@@ -5906,30 +5906,6 @@ mod tests {
         let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
         assert_eq!(startup.matches("_with_prefill(").count(), 2);
         assert_eq!(startup.matches("                        trunk_prefill,\n").count(), 2);
-||||||| c2462811b2
-        // 6. Disguising 16-bit m16/v41_exl3.json under m16-a8-decode fails BOTH startup planning and bank gate.
-        std::fs::copy(
-            trunk_pkg.join("m16/v41_exl3.json"),
-            trunk_m16_a8.join("v41_exl3.json"),
-        )?;
-        assert!(
-            plan_fitq2_routed_startup(
-                &resolved_int8,
-                geom,
-                1,
-                Some(&trunk_pkg),
-                4096,
-                Some(&mtp_pkg),
-            )
-            .is_err(),
-            "startup routed planning under rtx:int8 must reject 16-bit manifest under m16-a8-decode"
-        );
-        let gate_err = gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)
-            .expect_err("bank gate under rtx:int8 must reject disguised 16-bit m16-a8-decode");
-        assert!(
-            format!("{gate_err:#}").contains("is not an int8 decode program"),
-            "unexpected gate error: {gate_err:#}"
-        );
         Ok(())
     }
 

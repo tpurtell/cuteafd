@@ -279,7 +279,7 @@ fn fill(
             None => "Ling-3.3-flash: official FP8 weights as stored, with 16-bit inputs".into(),
         },
     ];
-    if let Some(note) = untested(launch.catalog.format, inputs, held, report.encoder.as_ref(), options.decode_graphs) {
+    if let Some(note) = untested(launch.catalog.format, &inputs, held, report.encoder.as_ref(), options.decode_graphs) {
         notes.push(note);
     }
     if let Some(cache) = &admitted.partial_expert_cache {

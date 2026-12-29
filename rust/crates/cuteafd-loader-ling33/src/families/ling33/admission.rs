@@ -380,6 +380,7 @@ pub fn admit_with_boundary(
     }
 
     let online_mode = boundary.is_online();
+    let bank = launch.bank.fitq().context("Ling-3.3-flash EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 checkpoint")?;
     ensure!(
         inputs.shape.gpus == 1,
         "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires 1 coordinator GPU (TP2 is not supported in v1)"
@@ -390,9 +391,9 @@ pub fn admit_with_boundary(
     );
     // Ling-3.3-flash `bank.routed` is unconditionally `SlotPrograms` (slot-ABI).
     ensure!(
-        launch.bank.tile_order == ExpertTileOrder::InputMajor,
+        bank.tile_order == ExpertTileOrder::InputMajor,
         "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires InputMajor tile order, got {:?}",
-        launch.bank.tile_order
+        bank.tile_order
     );
     if online_mode {
         ensure!(
@@ -532,9 +533,9 @@ pub fn admit_with_boundary(
                 launch.shape.most_rows()
             };
             let [ws_scratch, ws_output] =
-                launch.bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
+                bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
-            let card_scratch = launch.bank.card_scratch_for_rows(&dry_classes, workspace_rows)?;
+            let card_scratch = bank.card_scratch_for_rows(&dry_classes, workspace_rows)?;
             let remote_count = inputs.routed.len() - pinned_p;
             let split = Fitq2SplitWorkSizing::compute(
                 launch.shape.decode_rows,
@@ -560,7 +561,7 @@ pub fn admit_with_boundary(
             let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
                 let mut whole_ids = inputs.routed[..pinned_p].to_vec();
                 whole_ids.sort_unstable();
-                launch.bank.card_layers(&launch.view, 0, &whole_ids)?
+                bank.card_layers(&launch.view, 0, &whole_ids)?
             } else {
                 Vec::new()
             };
@@ -689,7 +690,7 @@ pub fn admit_with_boundary(
             decode_lanes: 1,
             split_work_bytes: 0,
         };
-        let (plan, partial_staged, layer_specs) = launch.bank.plan_balanced_partial_fill(
+        let (plan, partial_staged, layer_specs) = bank.plan_balanced_partial_fill(
             &launch.view,
             &launch.catalog,
             &pinned_set,
@@ -725,9 +726,9 @@ pub fn admit_with_boundary(
         let all_rtx_ids: Vec<usize> = all_rtx_layers.iter().map(|(id, _)| *id).collect();
         let actual_classes = routed::classes_for_layers(cfg, &all_rtx_ids);
         let [ws_scratch, ws_output] =
-            launch.bank.card_workspace_for_rows(&actual_classes, workspace_rows)?;
+            bank.card_workspace_for_rows(&actual_classes, workspace_rows)?;
         let card_workspace = [ws_scratch as u64, ws_output as u64];
-        let card_scratch = launch.bank.card_scratch_for_rows(&actual_classes, workspace_rows)?;
+        let card_scratch = bank.card_scratch_for_rows(&actual_classes, workspace_rows)?;
         let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
 
         let mut pass2_inputs = inputs.clone();
@@ -829,6 +830,24 @@ fn draft_push(drafter: &Ling33Drafter, cards: usize) -> Result<Option<u64>> {
     if required_namespace(&drafter.snapshot, namespace(&drafter.snapshot))?.is_none() { return Ok(None); }
     let price = DRAFT_PUSH.get().context("a pushed drafter of Ling-3.3-flash is priced by the daemon")?;
     price(drafter, cards).map(Some)
+}
+
+/// Re-solve `prior` through the daemon push planner when the snapshot requires SparkNest push.
+pub fn plan_transfer(launch: &Launch, inputs: &Ling33Inputs, prior: Admitted) -> Result<Admitted> {
+    use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+    let snapshot = launch.view.snapshot();
+    if required_namespace(snapshot, namespace(snapshot))?.is_none() {
+        return Ok(prior);
+    }
+    ensure!(
+        matches!(launch.shape.gpus, 1 | 2)
+            && (inputs.sparks == 0 || prior.placement.onboard_layers < inputs.routed.len()),
+        "Ling-3.3-flash SparkNest push requires 1 or 2 RTX devices (and offboarded layers when Sparks are present)"
+    );
+    let planner = PUSH_PLANNER
+        .get()
+        .context("Ling-3.3-flash SparkNest push requires the daemon FITQ planner")?;
+    planner(launch, inputs, &prior)
 }
 
 /// [`admit`] by the route of the snapshot's weights. One that SparkNest pushes never has to fit as a mounted one.
