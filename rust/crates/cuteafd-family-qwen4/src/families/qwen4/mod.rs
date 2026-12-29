@@ -637,7 +637,7 @@ fn validate_moe_startup_args_for(
         cfg, cfg.layers, mtp, args.kv_format, decode_rows, rtx, sparks,
     )?;
     let mark_bytes = geometry.ranks[0].retained_mark_bytes;
-    let retained_marks = u32::try_from(args.planned_mark_slots(mark_bytes + args.mark_ring_bytes)?)?;
+    let retained_marks = u32::try_from(args.planned_mark_slots(mark_bytes.checked_add(args.mark_ring_bytes).context("Qwen4 MoE prefix mark overflow")?)?)?;
     let host_cache_bytes = match &args.planner_host_prefix {
         Some((prefix, _)) if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() => Some(0),
         Some((prefix, _)) => match prefix.host_cache_bytes {

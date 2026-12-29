@@ -1254,7 +1254,7 @@ fn host_owners_inner(
         (0, 0)
     } else {
         let mut geometry = prefix_geometry_for_moe_rht128(cfg, cfg.layers, s.mtp, s.kv_format, allow_rotated_i4mr)?;
-        geometry.mark_bytes += s.mark_ring_bytes;
+        geometry.mark_bytes = geometry.mark_bytes.checked_add(s.mark_ring_bytes).context("Qwen4 MoE host prefix mark overflow")?;
         prefix_quota(
             geometry,
             s.host_cache_bytes,

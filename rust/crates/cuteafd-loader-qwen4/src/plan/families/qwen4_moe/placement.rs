@@ -9,6 +9,7 @@ use cuteafd_loader_placement::{placement::AttentionPlacement, placement::Onboard
 use crate::plan::layout::qwen as qwen_layout;
 use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanReport};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
+use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 
 const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
@@ -339,7 +340,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         )?;
         shape.mark_ring_bytes = drafter_config.as_ref().filter(|_| opts.keeps_draft(cfg.family_id()))
             .map_or(0, |drafter| drafter.config().ring_bytes(opts.draft_kv_cache));
-        let mark = cache_geom.ranks[0].retained_mark_bytes + shape.mark_ring_bytes;
+        let mark = cache_geom.ranks[0].retained_mark_bytes.checked_add(shape.mark_ring_bytes)
+            .context("Qwen4 MoE prefix mark overflow")?;
         let host_geom = cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: cache_geom.logical_unit_rows,
             page_bytes: cache_geom.ranks[0].persistent_unit_bytes,

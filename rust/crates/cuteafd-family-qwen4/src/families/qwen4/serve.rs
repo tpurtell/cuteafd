@@ -316,9 +316,9 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     let qwen_host_geom = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry(
         &opened.cfg, opened.cfg.layers, args.mtp > 0, args.kv_format,
     ).ok();
-    let effective_rule = match qwen_host_geom.map(|geom| cuteafd_core::prefix::HostCacheGeometry {
-        mark_bytes: geom.mark_bytes + args.mark_ring_bytes, ..geom }) {
-        Some(geom) => prefix.mark_rule_for_host(max_sequences, geom, host_total),
+    let effective_rule = match qwen_host_geom {
+        Some(geom) => prefix.mark_rule_for_host(max_sequences, cuteafd_core::prefix::HostCacheGeometry {
+            mark_bytes: geom.mark_bytes.checked_add(args.mark_ring_bytes).context("Qwen4 host prefix mark overflow")?, ..geom }, host_total),
         None => prefix.mark_rule(max_sequences),
     };
     if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {

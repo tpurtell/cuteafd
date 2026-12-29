@@ -2442,7 +2442,8 @@ pub fn build_fitq2_qwen_host(
                 allow_rotated_i4mr,
             )
             .map_err(|e| anyhow::anyhow!("FITQ 2.0 host prefix geometry: {e}"))?;
-            geometry.mark_bytes += mark_ring_bytes;
+            geometry.mark_bytes = geometry.mark_bytes.checked_add(mark_ring_bytes)
+                .context("FITQ 2.0 host prefix mark overflow")?;
             prefix_quota(
                 geometry,
                 host_cache_bytes,
@@ -3256,7 +3257,8 @@ pub fn solve_fitq2_memory_layout_with_draft(
             push_req(&mut device_requests, bytes);
         }
 
-        let rank_mark = rank_geom.retained_mark_bytes + if rank == 0 { mark_ring_bytes } else { 0 };
+        let rank_mark = rank_geom.retained_mark_bytes.checked_add(if rank == 0 { mark_ring_bytes } else { 0 })
+            .context("FITQ 2.0 prefix mark overflow")?;
         if retained_marks > 0 && rank_mark > 0 {
             let mark_bytes = retained_marks
                 .checked_mul(rank_mark)
