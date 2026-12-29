@@ -593,7 +593,7 @@ pub(crate) struct PlanArgs {
     /// Fixed draft length cap (`DRAFT_LENGTH`) for validating `DECODE_ROWS` demand in --layout.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub(crate) draft_length: Option<u32>,
-    /// GLM 5.3 Flash's DSA index storage for --layout (compact is single-GPU only).
+    /// GLM 5.3 Flash's DSA index storage for --layout (`keys` or `compact`).
     #[arg(long, value_enum)]
     pub(crate) index_cache: Option<crate::families::glm5_flash::engine::IndexCache>,
     /// GLM 5.3 Flash's replay records for --layout (`shared`: in the prefill scratch, one GPU;

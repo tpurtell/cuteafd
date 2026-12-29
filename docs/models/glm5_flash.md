@@ -331,8 +331,9 @@ Each automatic decision logs its resolved value and reason. Encoder placement
 uses the same index storage, replay storage, decode rows and mark store as
 serving. `cuteafd plan --layout --index-cache compact` uses the engine's exact
 compact geometry: 6,172 bytes per token (including the pool-page entry) plus
-per-sequence open-pool state; keys use 11,804 bytes per token. A head split
-plans keys even when compact is explicitly requested, matching serving.
+per-sequence open-pool state; keys use 11,804 bytes per token. Under a two-GPU
+head split (`ATTENTION_PLACEMENT=heads`), `auto` keeps `keys` and explicit
+`compact` uses the replicated compact index cache in both planning and serving.
 128-row own replay records double the 64-row allocation (321,421,312 to
 642,842,624 bytes); shared records occupy prefill scratch instead. Pool marks
 reserve unit 0 outside the admitted token count and enable

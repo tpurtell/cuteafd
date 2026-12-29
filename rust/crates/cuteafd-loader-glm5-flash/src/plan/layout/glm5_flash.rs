@@ -185,9 +185,23 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         report.attention_placement = attention.mode;
         let index = match attention.mode {
             placement::AttentionPlacement::Context => cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact,
-            placement::AttentionPlacement::Heads if ranks == 2 => cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys,
-            _ => options.glmf_index,
+            placement::AttentionPlacement::Heads | placement::AttentionPlacement::Layers => options.glmf_index,
         };
+        if ranks == 2 && index == cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact {
+            if let Some(m) = manifest {
+                let lookup = crate::serving_capacity::glmf_manifest_scratch(m);
+                anyhow::ensure!(
+                    lookup("glmf2_kda_commit_c").is_some(),
+                    "2-GPU GLM Flash with compact index cache needs glmf2_kda_commit_c"
+                );
+                if decode_rows > 64 {
+                    anyhow::ensure!(
+                        lookup("glmf2_kda_commit_c_m128").is_some(),
+                        "2-GPU GLM Flash wide decode with compact index cache needs glmf2_kda_commit_c_m128"
+                    );
+                }
+            }
+        }
         if decode_rows > 64 {
             if let Some(m) = manifest {
                 let lookup = crate::serving_capacity::glmf_manifest_scratch(m);

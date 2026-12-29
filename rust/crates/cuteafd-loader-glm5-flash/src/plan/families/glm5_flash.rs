@@ -147,8 +147,7 @@ impl Family for GlmFlash {
             let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
             let index = match attention {
                 AttentionPlacement::Context => cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact,
-                AttentionPlacement::Heads if ranks == 2 => cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys,
-                _ => options.glmf_index,
+                AttentionPlacement::Heads | AttentionPlacement::Layers => options.glmf_index,
             };
             let glmf_program_rows = if options.decode_rows > 64 { 128 } else { 64 };
             Ok(crate::serving_capacity::glm_flash_placed_cache_geometry_rows(
