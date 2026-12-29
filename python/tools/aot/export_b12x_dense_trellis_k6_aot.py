@@ -1132,6 +1132,9 @@ def fitq_extra_families(families, codes):
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
+    unowned = sorted(set(codes).difference(*(fitq_extra_codes(family) for family in active)))
+    if unowned:
+        raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the dense families {', '.join(active)}")
     return active
 
 

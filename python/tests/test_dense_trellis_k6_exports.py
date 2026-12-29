@@ -625,6 +625,7 @@ def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
         (("hy4f",), ("fq5p5", "fq6"),
          "no extra dense FITQ code fq6; takes fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
         (("muse",), ("fq5",), "need one of the dense families"),
+        (("v41_fitq",), ("fq3", "fq1"), "extra dense FITQ codes fq1 have no program in the dense families v41_fitq"),
     ):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
@@ -632,7 +633,7 @@ def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
         assert not work and not manifest["row_policies"]
 
 
-@pytest.mark.parametrize("families", [("qwen4moe", "glmf"), ("glmf", "qwen4moe")])
+@pytest.mark.parametrize("families", [("qwen4moe", "glmf"), ("glmf", "qwen4moe"), ("v41_fitq", "qwen4moe", "glmf")])
 def test_extra_fitq_union_respects_family_code_ownership(monkeypatch, families):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     work, manifest = [], {"row_policies": []}
@@ -640,6 +641,7 @@ def test_extra_fitq_union_respects_family_code_ownership(monkeypatch, families):
     rows = manifest["row_policies"]
     assert {row["codebook"] for row in rows if row["shape"] == "qwen4moe_lm_head"} == {"fitq_fq1", "fitq_q3k4p5"}
     assert {row["codebook"] for row in rows if row["shape"] == "glmf_lm_head"} == {"fitq_fq1", "fitq_q3k4p5"}
+    assert not any(row["shape"].startswith("v41_fitq_") for row in rows)
     assert len({(r["input_features"], r["output_features"], r["sharded_side"], r["codebook"]) for r in rows}) == len(rows)
 
 
