@@ -94,14 +94,12 @@ impl DflashConfig {
         })
     }
 
-    /// Aggregate opaque rank-local ring records, with one shared valid floor.
-    /// FP8 records align per rank, so this is not always a whole-record split.
-    pub fn mark_bytes(&self, ranks: usize, kv: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64> {
+    /// Bytes of one request's rings on each of the `ranks` cards. FP8 records are padded per card, so two halves can be
+    /// more than the whole.
+    pub fn ring_bytes(&self, ranks: usize, kv: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64> {
         let local = self.for_tp(ranks)?;
-        let mark = super::draft_representation::mimo_draft_mark_bytes(
-            local.layers as u64, local.kv_heads as u64, local.head_dim as u64, kv)?;
-        (mark - 8).checked_mul(ranks as u64).and_then(|bytes| bytes.checked_add(8))
-            .context("DFlash aggregate mark overflow")
+        cuteafd_loader_plan::draft_representation::mimo_ring_bytes(local.layers as u64, local.kv_heads as u64, local.head_dim as u64, kv)
+            .map_err(anyhow::Error::msg)
     }
 
     pub fn drafts(&self) -> usize {

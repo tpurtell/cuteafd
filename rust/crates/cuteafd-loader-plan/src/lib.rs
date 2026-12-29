@@ -7,7 +7,6 @@ pub mod formats;
 pub mod placement;
 pub mod plan;
 pub mod serving_capacity;
-pub mod warm_admission;
 
 #[cfg(test)]
 mod media {

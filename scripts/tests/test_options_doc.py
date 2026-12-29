@@ -416,16 +416,6 @@ def test_optional_levers_are_default_off_and_documented():
             for family in lever["families"]:
                 assert (key, family) not in seen, f"duplicate lever row for {key} on {family}"
                 seen.add((key, family))
-            # Qwen4 MoE has a separate launcher from the Flash Next column;
-            # the scoped option must be accepted only by that variant.
-            if key == "QWEN4_MOE_PREFIX_DRAFT":
-                assert lever["families"] == ["Qwen4 MoE"]
-                assert DEFAULTS[key] == "off"
-                assert "`QWEN4_MOE_PREFIX_DRAFT=on`" in lever["enable"]
-                assert key in family_keys("qwen4_moe")
-                assert all(key not in family_keys(family) for family in FAMILIES.values())
-                assert run_bash(f"release_known_key {key}").returncode == 0
-                continue
             assert key in MATRIX, f"lever {key} is absent from the family support table"
             assert key in DEFAULTS, f"lever {key} has no documented default"
             default = DEFAULTS[key]

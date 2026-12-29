@@ -4095,20 +4095,6 @@ case "$speculator" in
   mtp)
     [[ "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == nemochonk ]] || family_args+=(--mtp "$(get SPECULATOR_DEPTH "$mtp_depth")") ;;
 esac
-qwen4_warm_prefix=off
-if [[ "$family" == qwen4_moe ]]; then
-  qwen4_warm_prefix="$(get QWEN4_MOE_PREFIX_DRAFT off)"
-  case "$qwen4_warm_prefix" in
-    on)
-      [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
-      [[ "$plan_rtx" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
-      [[ "$kv_cache" != *i4m* ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE"
-      family_args+=(--qwen4-moe-prefix-draft)
-      ;;
-    off) ;;
-    *) release_die "QWEN4_MOE_PREFIX_DRAFT must be on or off" ;;
-  esac
-fi
 draft_model_args=${#draft_args[@]}
 draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"
 [[ "$draft_context_window" =~ ^[0-9]+$ ]] || release_die "DRAFT_CONTEXT_WINDOW must be a nonnegative integer"
@@ -4177,6 +4163,14 @@ case $family in
     fi
     [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac
+# PREFIX_DRAFT: whether prefix marks hold the DFlash2 drafter's context (auto: with a host tier).
+prefix_draft_args=()
+case "$(get PREFIX_DRAFT auto)" in
+  auto) ;;
+  on|off) prefix_draft_args=(--prefix-draft "$(get PREFIX_DRAFT)") ;;
+  *) release_die "PREFIX_DRAFT must be auto, on or off" ;;
+esac
+family_args+=("${prefix_draft_args[@]}")
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
   minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk|qwen4_moe|glm54)
@@ -4233,7 +4227,6 @@ if [[ ( $family == mimo_v2 || $family == qwen4 || $family == qwen4_moe || $famil
   [[ -z "$(get MEDIA_CACHE_BYTES)" ]] || family_args+=(--media-cache-bytes "$(get MEDIA_CACHE_BYTES)")
 fi
 if [[ $family == mimo_v2 ]]; then
-  [[ "$(get MIMO_PREFIX_DRAFT off)" != on ]] || family_args+=(--mimo-prefix-draft)
   [[ "$(get MIMO_SNAPSHOT_WAIT off)" != on ]] || family_args+=(--mimo-snapshot-wait)
   [[ -z "$(get MIMO_PREFILL_CHUNK_S)" ]] || family_args+=(--prefill-chunk-s "$(get MIMO_PREFILL_CHUNK_S)")
   # POOL_TOKENS=auto: the largest pool every GPU admits after all fixed costs (up to 2M tokens).
@@ -4968,7 +4961,6 @@ audio_encoder_hash=""
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
-    [[ "$qwen4_warm_prefix" != on ]] || plan_draft_args+=(--qwen4-moe-prefix-draft)
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 || "$family:$speculator" == qwen4_moe:auto ]]; then
     plan_draft_args+=(--draft-kv-cache "$qwen4_draft_kv")
@@ -4984,7 +4976,7 @@ audio_encoder_hash=""
       plan_draft_args+=("${family_args[i]}" "${family_args[i+1]}")
     fi
   done
-  plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
+  plan_draft_args+=(--host-cache-bytes "$plan_host_cache" "${prefix_draft_args[@]}")
   if [[ "$family" != ernie55_flash ]]; then
     case "$(get EXPERT_USAGE on)" in
       on) plan_draft_args+=(--expert-usage) ;;
@@ -5008,9 +5000,6 @@ audio_encoder_hash=""
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get DRAFT_CONTEXT_SLOTS)" ]] || plan_draft_args+=(--draft-context-slots "$(get DRAFT_CONTEXT_SLOTS)")
     [[ -z "$(get DRAFT_SEQUENCES)" ]] || plan_draft_args+=(--draft-sequences "$(get DRAFT_SEQUENCES)")
-    if [[ "$(get MIMO_PREFIX_DRAFT off)" == on ]]; then
-      plan_draft_args+=(--mimo-prefix-draft)
-    fi
   fi
   # Rust resolves recurrent storage and prefix defaults from the same concurrency.
   if [[ "$family" == glm5_flash ]]; then

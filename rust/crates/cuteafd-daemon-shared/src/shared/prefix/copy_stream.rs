@@ -276,6 +276,34 @@ impl<'a> PrefixCopies<'a> {
         Ok(())
     }
 
+    /// The bytes of `parts`, each on the GPU of one of the ranks, behind everything queued before.
+    pub fn read(&self, parts: &[CuteafdDeviceBuffer]) -> Result<Vec<u8>> {
+        self.drain()?;
+        let mut bytes = Vec::new();
+        for &part in parts {
+            let start = bytes.len();
+            bytes.resize(start + part.bytes, 0);
+            self.copy_d2h(self.rank_on(part)?, &mut bytes[start..], part)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Queues zeros for all of `parts`, each on the GPU of one of the ranks.
+    ///
+    /// # Safety
+    /// As for [`Self::copy_d2d`].
+    pub unsafe fn zero(&self, parts: &[CuteafdDeviceBuffer]) -> Result<()> {
+        for &part in parts {
+            // SAFETY: forwarded from this function's contract; the fence orders the fill against every reader stream.
+            self.ordered(self.rank_on(part)?, |stream| unsafe { self.library.cuda_zero_bytes_async(part, part.bytes, stream) })?;
+        }
+        Ok(())
+    }
+
+    fn rank_on(&self, part: CuteafdDeviceBuffer) -> Result<usize> {
+        self.ranks.iter().position(|rank| rank.borrow().device == part.device_id).context("a buffer on no rank's GPU")
+    }
+
     /// Waits for every copy queued so far and for every reader's work queued
     /// before this call (see the module docs); never synchronizes a reader.
     pub fn drain(&self) -> Result<()> {

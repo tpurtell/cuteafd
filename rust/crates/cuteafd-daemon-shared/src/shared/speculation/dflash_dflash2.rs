@@ -837,6 +837,7 @@ impl<'a> DflashDrafter<'a> {
                 kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 kv_cache,
+                spans: RingSpans::new(slots, RING),
             }),
             mask_row,
             target_projection, workspace: RefCell::new(None),

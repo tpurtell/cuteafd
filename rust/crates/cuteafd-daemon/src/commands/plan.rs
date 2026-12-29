@@ -245,7 +245,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_prefix_entries: args.prefix_cache_entries.unwrap_or(u64::MAX),
                 mimo_prefix_mark_bytes: args.prefix_cache_mark_mib.checked_mul(1 << 20)
                     .ok_or_else(|| PlanError::InvalidOption { option: "--prefix-cache-mark-mib", reason: "byte budget overflows".into() })?,
-                mimo_prefix_draft: args.mimo_prefix_draft,
+                prefix_draft: args.prefix_draft,
                 mimo_rings: args.mimo_rings,
                 mimo_swa_kv: args.kv.mimo.sliding,
                 mimo_full_kv: args.kv.mimo.full,
@@ -280,8 +280,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 muse_drafter_snapshot: None,
                 glimmer_drafter_snapshot: None,
                 qwen4_moe_drafter_snapshot: None,
-                qwen4_moe_warm_hf_home: args.qwen4_moe_prefix_draft
-                    .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 lfm3_drafter_snapshot: args.drafter_snapshot.clone()
@@ -994,12 +992,6 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     configured!(draft_context_window, "DRAFT_CONTEXT_WINDOW");
     configured!(prefill_waves, "PREFILL_WAVES");
-    if !args.explicit_settings.contains("qwen4_moe_prefix_draft") {
-        if let Some(value) = get("QWEN4_MOE_PREFIX_DRAFT") {
-            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "QWEN4_MOE_PREFIX_DRAFT must be on or off");
-            args.qwen4_moe_prefix_draft = value == "on";
-        }
-    }
     if args.decode_lanes.is_none() {
         args.decode_lanes = get("DECODE_LANES").map(|v| v.parse().context("DECODE_LANES")).transpose()?;
     }
@@ -1068,6 +1060,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("vision") { if let Some(value) = get("VISION") { args.vision = value.parse().map_err(anyhow::Error::msg)?; } }
     resolve_plan_audio_config(args, cfg)?;
+    if !args.explicit_settings.contains("prefix_draft") {
+        if let Some(value) = get("PREFIX_DRAFT") { args.prefix_draft = value.parse().map_err(|error| anyhow::anyhow!("PREFIX_DRAFT: {error}"))?; }
+    }
     if !args.explicit_settings.contains("host_cache_bytes") {
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
     }
@@ -1905,10 +1900,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     validate_plan_kv_tier(&args, family)?;
-    if args.qwen4_moe_prefix_draft {
-        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2" && args.kv.qwen.bms_layout().is_none(),
-            "QWEN4_MOE_PREFIX_DRAFT requires the Qwen4 MoE external DFlash2 non-BMS route");
-    }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
     if let Some(selection) = paging_override {
@@ -6791,8 +6782,7 @@ mod tests {
             media_cache_bytes: None,
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
-            mimo_prefix_draft: false,
-            qwen4_moe_prefix_draft: false,
+            prefix_draft: Default::default(),
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
@@ -8083,11 +8073,11 @@ mod tests {
     fn planner_threads_warm_draft_context_override() {
         use clap::Parser;
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--layout",
-            "--mimo-prefix-draft", "--rings", "20", "--draft-sequences", "8",
+            "--prefix-draft", "on", "--rings", "20", "--draft-sequences", "8",
             "--draft-context-slots", "25", "--attention-plan-rows", "8"]).unwrap();
         let crate::cli::Commands::Plan(args) = cli.command else { unreachable!() };
         let layout = options(&args).unwrap().layout.unwrap();
-        assert!(layout.mimo_prefix_draft);
+        assert!(layout.keeps_draft("mimo_v2"));
         assert_eq!(layout.mimo_rings, 20);
         assert_eq!(layout.draft_sequences, Some(8));
         assert_eq!(layout.draft_context_slots, Some(25));
@@ -9196,10 +9186,9 @@ mod tests {
 
         // The external DFlash2 drafter is an explicit choice that replaces native MTP.
         let mut draft_req = args(dir.path(), 0, false);
-        assert!(!draft_req.qwen4_moe_prefix_draft);
-        let warm_cfg = [("QWEN4_MOE_PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
-        resolve_config(&mut draft_req, &warm_cfg).unwrap();
-        assert!(draft_req.qwen4_moe_prefix_draft);
+        let kept = [("PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
+        resolve_config(&mut draft_req, &kept).unwrap();
+        assert_eq!(draft_req.prefix_draft, cuteafd_core::prefix::PrefixDraft::On);
         draft_req.speculator = "dflash2".into();
         draft_req.native_mtp_layers = 3;
         resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
@@ -9640,7 +9629,7 @@ mod tests {
             assert_needs_bms_rollout(run_settings_only(extra, cfg).unwrap_err(), label);
         }
 
-        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, native MTP, and warm prefix stay refused on all BMS layouts.
+        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, and native MTP stay refused on all BMS layouts.
         for kv in ["i4m", "i8:i4m", "i4mr"] {
             let wide = run_settings_only(&["--speculator", "off"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
             assert!(format!("{wide:#}").contains("supported up to 64"), "{kv}: {wide:#}");
@@ -9648,8 +9637,6 @@ mod tests {
             assert!(format!("{buckets:#}").contains("Qwen4 BMS live decode is unqualified"), "{kv}: {buckets:#}");
             let mtp = run_settings_only(&["--speculator", "mtp"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
             assert!(format!("{mtp:#}").contains("refuses native MTP"), "{kv}: {mtp:#}");
-            let warm = run_settings_only(&["--speculator", "dflash2", "--qwen4-moe-prefix-draft"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
-            assert!(format!("{warm:#}").contains("non-BMS"), "{kv}: {warm:#}");
         }
     }
 

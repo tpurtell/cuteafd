@@ -131,10 +131,6 @@ pub(super) fn validate_execution(
         !(args.draft.is_some() && native_mtp),
         "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
     );
-    ensure!(
-        args.warm_prefix.is_none(),
-        "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
-    );
     if native_mtp {
         ensure!((1..engine::DECODE_ROWS).contains(&args.mtp) && args.kv_format.bms_layout().is_none(),
             "Qwen4 FITQ MTP requires a positive draft depth below decode capacity and non-BMS KV");
@@ -908,10 +904,6 @@ pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
     Option<Fitq2PartialCacheAdmission>,
 )> {
     ensure!(
-        args.warm_prefix.is_none(),
-        "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
-    );
-    ensure!(
         !(args.draft.is_some() && args.mtp > 0),
         "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
     );
@@ -962,6 +954,7 @@ pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
         qwen_kv: args.kv_format,
         draft_kv_cache: args.draft_kv_cache,
         qwen4_moe_drafter_snapshot: args.draft.clone(),
+        prefix_draft: if args.mark_ring_bytes > 0 { cuteafd_core::prefix::PrefixDraft::On } else { cuteafd_core::prefix::PrefixDraft::Off },
         host_cache_bytes,
         host_memory: Some((host_memory.total, host_memory.available)),
         workspace_manifest: Some(args.manifest.clone()),
@@ -1269,10 +1262,6 @@ fn assess_fitq2_host(
         "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
     );
     ensure!(
-        args.warm_prefix.is_none(),
-        "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
-    );
-    ensure!(
         (args.mtp > 0) == native_mtp.is_some(),
         "Qwen4 MoE native FITQ 2.0 requires a draft for MTP host admission"
     );
@@ -1333,6 +1322,7 @@ fn assess_fitq2_host(
         u64::try_from(max_context)?,
         concurrency,
         native_mtp.is_some(),
+        args.mark_ring_bytes,
     )?;
     host.loaded_media_cache = args.planner_media_cache_bytes;
 
@@ -4686,10 +4676,7 @@ pub(super) mod tests {
             planner::{independent_backing_slack, PrefillShape},
             RuntimeSample,
         };
-        use cuteafd_loader_qwen4::families::qwen4::draft_prefix::{
-            warm_target_records, ParsedDrafter, WarmAdmission, WarmRingIdentity, WarmRingLayout,
-            WarmTargetIdentity,
-        };
+        use cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter;
 
         let snap_dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(
@@ -4787,38 +4774,7 @@ pub(super) mod tests {
             );
         }
 
-        //    (b) `--draft` + `warm_prefix` refused cleanly.
-        {
-            let mut args_warm = make_args(
-                snap_dir.path(),
-                &manifest,
-                &["--local-experts", "--slots", "8", "--draft", draft_str],
-            )?;
-            let layout_warm = WarmRingLayout::new(parsed.config(), args_warm.draft_kv_cache)?;
-            let dummy_id = WarmRingIdentity {
-                checkpoint: [0u8; 32],
-                layout: layout_warm,
-                target: WarmTargetIdentity {
-                    checkpoint: [1u8; 32],
-                    core_view: CoreView::Original,
-                    records: warm_target_records(args_warm.kv_format, cfg.kv_heads, cfg.head_dim),
-                },
-            };
-            let dummy_marks = layout_warm.combined_marks(64 << 20, 8, 16, 0, false, Some(8))?;
-            args_warm.warm_prefix = Some(WarmAdmission {
-                identity: dummy_id,
-                marks: dummy_marks,
-            });
-            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
-            let err = validate_qwen4_fitq2_cli_and_catalog(&args_warm, &cfg, &view, MountMode::DirectMount)
-                .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("prefix-draft"),
-                "warm DFlash2 must fail closed on FITQ 2.0, got: {err:#}"
-            );
-        }
-
-        //    (c) Missing `draft_bf16_*` program refuses `prepare_fitq2_execution_gate` before CUDA.
+        //    (b) Missing `draft_bf16_*` program refuses `prepare_fitq2_execution_gate` before CUDA.
         {
             let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
             let missing_prog = "draft_bf16_k10240_n2048";

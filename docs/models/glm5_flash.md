@@ -294,6 +294,13 @@ no drafter, 2026-12-16. FITQ 1.0 ran on the same build. The last row is from a l
   candidates, and a mark's bytes there would turn decode rows into NaN. Pool
   marks turn the pinned host tier on (`HOST_CACHE_BYTES=auto` unless set; 0
   keeps it off), so the snapshots the pool evicts move to RAM.
+- Drafter after a prefix hit: a mark also holds the DFlash2 drafter's
+  context rings of its sequence (`PREFIX_DRAFT=auto`, on with the host
+  tier; 21.6 MB with FP8 rings, 41.9 MB with BF16; half of it on each GPU
+  for `TP2_DFLASH=on`), so a further turn drafts with what the drafter had
+  seen. A snapshot of a request that did not draft has none, and the drafter
+  then starts empty at the restored row, as it does with `PREFIX_DRAFT=off`
+  or the dSpark drafter. The text is the same either way.
 - Packed admission prefill on one RTX uses the shared `PREFILL_PACKING` option
   (`--prefill-packing exact|unrestricted`, default `unrestricted`); TP2 remains
   disabled pending sequence-aware peer hooks (#1865). Prompts that wait together

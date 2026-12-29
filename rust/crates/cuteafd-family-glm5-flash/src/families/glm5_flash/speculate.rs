@@ -601,7 +601,7 @@ fn replay_rounds(args: &GoldenArgs, engine: &GlmfEngine<'_>, sequence: &[u32], p
     ensure!(exact_logits(&prompt_logits, &serial_prompt)
         && argmax(&prompt_logits) == rounds[0].verify_tokens[0][0],
         "trace replay prompt logits or initial anchor diverged");
-    let family = super::prefix::GlmfPrefix::new(engine, super::prefix::PrefixMarks::Arena, |_| 0)?;
+    let family = super::prefix::GlmfPrefix::new(engine, super::prefix::PrefixMarks::Arena, false, |_| 0)?;
     let mut selector = TokenSelector::new(engine.library, SelectPlacement::Device, engine.cfg.vocab_size,
         engine.decode_rows)?;
     let vocab = engine.cfg.vocab_size;
@@ -739,7 +739,7 @@ pub(super) fn replay_check(args: &GoldenArgs, engine: &GlmfEngine<'_>, rows: usi
         println!("production replay: exact live rows {rows}; copy-extension rows use the same keep boundary");
     }
     let embed = &sequence[prefill..prefill + rows];
-    let family = super::prefix::GlmfPrefix::new(engine, super::prefix::PrefixMarks::Arena, |_| 0)?;
+    let family = super::prefix::GlmfPrefix::new(engine, super::prefix::PrefixMarks::Arena, false, |_| 0)?;
     let kda_layers = engine.weights.layers.iter()
         .filter(|l| l.attention == cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention::Kda).count();
     // The recurrent part of a slot's state (FP32 or BF16, `--kda-state`), then its conv windows.

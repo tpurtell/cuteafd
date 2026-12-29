@@ -196,7 +196,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 "Supply matching generated BF16-input expert and workspace manifests, or select a fitting Spark layout/pool.");
         }
     }
-    if options.mimo_prefix_draft && mimo_dflash_dir(checkpoint, options).is_some_and(|dir| dir.join("config.json").is_file()) {
+    if options.keeps_draft("mimo_v2") && mimo_dflash_dir(checkpoint, options).is_some_and(|dir| dir.join("config.json").is_file()) {
         let slots = draft_representation::mimo_draft_context_slots(options.mimo_draft_sequences().max(concurrency),
             options.mimo_rings(), options.draft_context_slots);
         notes.push(format!("MiMo DFlash context slots {slots}"));
@@ -341,6 +341,15 @@ pub fn mimo_dflash_dir(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, optio
     (!options.mimo_drafter_disabled && dir.is_dir()).then_some(dir)
 }
 
+/// What a prefix mark holds of the drafter's rings on each card that the drafter is on.
+pub(crate) fn mark_ring_bytes(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, options: &LayoutOptions) -> Result<u64> {
+    let Some(dir) = mimo_dflash_dir(checkpoint, options).filter(|_| options.keeps_draft("mimo_v2")) else { return Ok(0) };
+    if !dir.join("config.json").is_file() { return Ok(0); }
+    let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    cuteafd_loader_plan::plan::layout::mimo_ring_bytes(&config, options.mimo_draft_format(), if options.tp2_dflash { 2 } else { 1 })
+        .map_err(anyhow::Error::msg)
+}
+
 fn use_host_embedding(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, options: &LayoutOptions) -> bool {
     (options.host_embedding || (!options.force_gpu_embedding && options.rtx_bytes[0] <= 32 * GIB))
         && checkpoint.require_untied_embedding("model.embed_tokens.weight").is_ok()
@@ -366,14 +375,9 @@ pub(super) fn profile(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, option
     let draft = if mimo_dflash_dir(checkpoint, options).is_some() && dir.join("dflash_draft_model.safetensors").is_file() {
         Some(draft_config::DflashConfig::read(&dir)?)
     } else { None };
-    let draft_mark = if options.mimo_prefix_draft && mimo_dflash_dir(checkpoint, options).is_some() {
-        if let Some(draft) = &draft { draft.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.mimo_draft_format())? }
-        else if dir.join("config.json").is_file() {
-            let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            cuteafd_loader_plan::plan::layout::mimo_draft_prefix_bytes_tp(&config, 1, rings, options.mimo_draft_format(), if options.tp2_dflash { 2 } else { 1 }).map_err(anyhow::Error::msg)?.0
-        } else { 0 }
-    } else { 0 };
-    let mark = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>() + draft_mark;
+    let draft_ranks = if options.tp2_dflash { 2 } else { 1 };
+    let mark_rings = mark_ring_bytes(checkpoint, options)?;
+    let mark = mark_bytes(cache.ranks.iter().map(|r| r.retained_mark_bytes), mark_rings, draft_ranks)?;
     let host_geom = cuteafd_core::prefix::HostCacheGeometry {
         unit_rows: cache.logical_unit_rows,
         page_bytes: cache.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
@@ -413,16 +417,7 @@ pub(super) fn profile(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, option
                 weight_arenas.push(costs.arena);
 
             }
-            let local_mark = if options.tp2_dflash && draft_mark > 0 {
-                (draft_mark - 8) / 2 + if rank == 0 { 8 } else { 0 }
-            } else { draft_mark };
-            additional.extend(draft_prefix_reservations(
-                options.mimo_prefix_draft,
-                cache.ranks[rank].retained_mark_bytes,
-                local_mark,
-                marks,
-                if rank == 0 { rings } else { 0 },
-            )?);
+            additional.extend(ring_mark_reservation(cache.ranks[rank].retained_mark_bytes, mark_rings, marks)?);
         }
         let workspaces = workspace_options(&cfg, ranks, rank, rows as usize, context as usize,
             lanes, spark_ranks > 0, options.mimo_expert_input, MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv }, mtp,
@@ -480,14 +475,8 @@ fn offline_host(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, options: &La
     -> Result<crate::placement::families::mimo_v2::admission::HostOwners> {
     let cache = crate::serving_capacity::mimo_cache_geometry(cfg, cfg.layers, ranks,
         MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv }, selected_mtp(checkpoint, options))?;
-    let mut mark_bytes = cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
-    if let Some(dir) = mimo_dflash_dir(checkpoint, options).filter(|_| options.mimo_prefix_draft) {
-        if dir.join("config.json").is_file() {
-            let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            mark_bytes += cuteafd_loader_plan::plan::layout::mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.mimo_draft_format(), if options.tp2_dflash { 2 } else { 1 })
-                .map_err(anyhow::Error::msg)?.0;
-        }
-    }
+    let mark_bytes = mark_bytes(cache.ranks.iter().map(|rank| rank.retained_mark_bytes), mark_ring_bytes(checkpoint, options)?,
+        if options.tp2_dflash { 2 } else { 1 })?;
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
         page_bytes: cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum(), mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
