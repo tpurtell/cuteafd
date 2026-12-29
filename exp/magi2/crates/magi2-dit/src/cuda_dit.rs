@@ -14,11 +14,15 @@
 //!   bitwise unmasked token preservation (`r == 0.0`).
 //! - Live SM121a Spark worker GPU MoE wave executor (`CudaSparkWorkerSession`) for `magi2-sparkd`.
 
-use crate::cuda_runtime::Magi2WorkspacePlan;
+use crate::cuda_runtime::{required_moe_scratch_bytes, Magi2WorkspacePlan};
 use crate::weight_arena::DeviceWeightArenaPlan;
 use crate::DitError;
-use magi2_core::abi::{MagiMoeV1HeadRecord, MAGI_MOE_WEIGHT_ALIGN};
-use magi2_core::config::{is_mm_layer, NUM_LAYERS, NUM_MODALITIES, WIDE_HIDDEN_SIZE};
+use magi2_core::abi::{
+    MagiMoeV1Descriptor, MagiMoeV1DeviceStatus, MagiMoeV1HeadRecord, MagiMoeV1RowSpan,
+    MAGI_MOE_WEIGHT_ALIGN,
+};
+use magi2_core::config::{is_mm_layer, MOE_HEAD_DIM, NUM_LAYERS, NUM_MODALITIES, WIDE_HIDDEN_SIZE};
+use magi2_core::extent_plan::align_up_u64;
 use magi2_core::quant_attn::AttentionPrecision;
 use std::collections::BTreeMap;
 
@@ -28,9 +32,11 @@ use crate::engine::{
     MultiChunkDenoiseResult,
 };
 #[cfg(feature = "cuda-ops")]
+use magi2_core::abi::MAGI_MOE_STATUS_OK;
+#[cfg(feature = "cuda-ops")]
 use magi2_core::config::{
     AUDIO_IN_CHANNELS, HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE,
-    MODALITY_EXPERT_INTERMEDIATE_SIZE, MOE_HEAD_DIM, NUM_HEADS_KV, NUM_HEADS_Q, NUM_MOE_HEADS,
+    MODALITY_EXPERT_INTERMEDIATE_SIZE, NUM_HEADS_KV, NUM_HEADS_Q, NUM_MOE_HEADS,
     SHARED_EXPERT_INTERMEDIATE_SIZE, SPLIT_MERGE_INTERMEDIATE_SIZE, TEXT_IN_CHANNELS,
     VIDEO_IN_CHANNELS,
 };
@@ -47,8 +53,8 @@ use crate::cuda_runtime::{
     magi2_grouped_gemm_bf16, magi2_moe_combine_3way_bf16, magi2_pack_moe_heads_bf16,
     magi2_permute_rows_bf16, magi2_permute_rows_f32, magi2_runtime_dispatch_attention,
     magi2_runtime_download_slice, magi2_runtime_upload_arena_slice, magi2_split_qkv_bf16,
-    magi2_unpack_moe_heads_bf16, magi2_unscaled_rmsnorm_bf16_to_f32, CudaMagi2Backend,
-    CudaMoeCubin, CudaRuntimeHandle, CudaWeightArena,
+    magi2_unpack_moe_heads_bf16, magi2_unscaled_rmsnorm_bf16_to_f32, validate_non_null_stream,
+    CudaMagi2Backend, CudaMoeCubin, CudaRuntimeHandle, CudaStreamHandle, CudaWeightArena,
 };
 #[cfg(feature = "cuda-ops")]
 use crate::grouped::RMS_NORM_EPS;
@@ -64,8 +70,6 @@ use crate::sequence::{
 };
 #[cfg(feature = "cuda-ops")]
 use libc::c_void;
-#[cfg(feature = "cuda-ops")]
-use magi2_core::abi::{MagiMoeV1Descriptor, MagiMoeV1RowSpan};
 #[cfg(feature = "cuda-ops")]
 use magi2_core::memory_ledger::{plan_waves, WorkloadSpec};
 #[cfg(feature = "cuda-ops")]
@@ -264,6 +268,202 @@ pub trait CudaClusterFabricCallbacks: Send + Sync {
     fn cancel_session(&self, _reason: &str) {}
 }
 
+/// Exact preplanned single-arena IO + authoritative ABI MoE scratch + device status layout
+/// for `CudaSparkWorkerSession`. Pure-CPU deterministic 64-bit math (zero GPU calls!) shared
+/// directly by `CudaSparkWorkerSession::open`, `execute_wave`, and ledger parity tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparkWorkerWorkspacePlan {
+    pub admitted_rows: u32,
+    pub owned_heads_count: u8,
+    pub io_in_offset: u64,
+    pub io_out_offset: u64,
+    pub io_buf_bytes: u64,
+    pub scratch_offset: u64,
+    pub scratch_bytes: u64,
+    pub status_offset: u64,
+    pub status_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl SparkWorkerWorkspacePlan {
+    /// Plans a single 256B-aligned Spark wave IO + MoE scratch + status buffer whose scratch
+    /// derives directly from `magi2_core::abi::required_scratch_bytes(admitted_rows, owned_heads_count)`.
+    pub fn plan(admitted_rows: u32, owned_heads_count: u8) -> Result<Self, DitError> {
+        let scratch_bytes = required_moe_scratch_bytes(admitted_rows, owned_heads_count)?;
+        let io_raw = u64::from(admitted_rows)
+            .checked_mul(u64::from(owned_heads_count))
+            .and_then(|v| v.checked_mul(MOE_HEAD_DIM as u64))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| DitError::InvalidArgument("Spark io_buf_bytes overflow".into()))?;
+        let io_buf_bytes = align_up_u64(io_raw, MAGI_MOE_WEIGHT_ALIGN)
+            .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+        let io_in_offset = 0u64;
+        let io_out_offset = io_buf_bytes;
+        let scratch_offset = io_out_offset
+            .checked_add(io_buf_bytes)
+            .ok_or_else(|| DitError::InvalidArgument("Spark scratch_offset overflow".into()))?;
+        let status_offset = scratch_offset
+            .checked_add(scratch_bytes)
+            .ok_or_else(|| DitError::InvalidArgument("Spark status_offset overflow".into()))?;
+        let status_bytes = align_up_u64(
+            std::mem::size_of::<MagiMoeV1DeviceStatus>() as u64,
+            MAGI_MOE_WEIGHT_ALIGN,
+        )
+        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+        let total_bytes = status_offset
+            .checked_add(status_bytes)
+            .ok_or_else(|| DitError::InvalidArgument("Spark total_bytes overflow".into()))?;
+        Ok(Self {
+            admitted_rows,
+            owned_heads_count,
+            io_in_offset,
+            io_out_offset,
+            io_buf_bytes,
+            scratch_offset,
+            scratch_bytes,
+            status_offset,
+            status_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Builds and strictly validates a `MagiMoeV1Descriptor` anchored to `io_scratch_ptr` using
+    /// checked 64-bit address arithmetic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_descriptor(
+        &self,
+        io_scratch_ptr: u64,
+        layer_idx: u16,
+        head_mask: u16,
+        live_rows: u32,
+        row_start: u32,
+        origin_rank: u8,
+        head_records: &[MagiMoeV1HeadRecord],
+    ) -> Result<MagiMoeV1Descriptor, DitError> {
+        if io_scratch_ptr == 0 || (io_scratch_ptr % MAGI_MOE_WEIGHT_ALIGN) != 0 {
+            return Err(DitError::InvalidArgument(format!(
+                "Spark io_scratch_ptr 0x{io_scratch_ptr:x} must be non-null and 256B aligned"
+            )));
+        }
+        if head_records.len() != usize::from(self.owned_heads_count) {
+            return Err(DitError::InvalidArgument(format!(
+                "Spark head_records len {} != owned_heads_count {}",
+                head_records.len(),
+                self.owned_heads_count
+            )));
+        }
+        let in_ptr = io_scratch_ptr
+            .checked_add(self.io_in_offset)
+            .ok_or_else(|| DitError::InvalidArgument("Spark in_ptr overflow".into()))?;
+        let out_ptr = io_scratch_ptr
+            .checked_add(self.io_out_offset)
+            .ok_or_else(|| DitError::InvalidArgument("Spark out_ptr overflow".into()))?;
+        let scratch_ptr = io_scratch_ptr
+            .checked_add(self.scratch_offset)
+            .ok_or_else(|| DitError::InvalidArgument("Spark scratch_ptr overflow".into()))?;
+        let status_ptr = io_scratch_ptr
+            .checked_add(self.status_offset)
+            .ok_or_else(|| DitError::InvalidArgument("Spark status_ptr overflow".into()))?;
+
+        let mut desc = MagiMoeV1Descriptor::default();
+        desc.layer_idx = layer_idx;
+        desc.active_head_count = self.owned_heads_count;
+        desc.span_count = 1;
+        desc.head_mask = head_mask;
+        desc.admitted_row_capacity = self.admitted_rows;
+        desc.scratch_ptr = scratch_ptr;
+        desc.scratch_bytes = self.scratch_bytes;
+        desc.status_ptr = status_ptr;
+        desc.spans[0] = MagiMoeV1RowSpan {
+            input_ptr: in_ptr,
+            output_ptr: out_ptr,
+            live_rows,
+            row_start,
+            origin_rank,
+            _pad: [0; 7],
+        };
+        for (i, rec) in head_records.iter().enumerate() {
+            desc.heads[i] = *rec;
+        }
+        desc.validate(Some(head_mask))?;
+        Ok(desc)
+    }
+}
+
+/// Builds and strictly validates a local RTX `MagiMoeV1Descriptor` anchored to `workspace_ptr`
+/// using `Magi2WorkspacePlan`'s dedicated `moe_local_in_offset`, `moe_local_out_offset`,
+/// authoritative `moe_scratch_bytes`, and `moe_status_offset` with checked 64-bit arithmetic.
+#[allow(clippy::too_many_arguments)]
+pub fn build_local_moe_descriptor(
+    plan: &Magi2WorkspacePlan,
+    workspace_ptr: u64,
+    layer_idx: u16,
+    head_mask: u16,
+    admitted_rows: u32,
+    live_rows: u32,
+    row_start: u32,
+    origin_rank: u8,
+    local_head_records: &[MagiMoeV1HeadRecord],
+) -> Result<MagiMoeV1Descriptor, DitError> {
+    if workspace_ptr == 0 || (workspace_ptr % MAGI_MOE_WEIGHT_ALIGN) != 0 {
+        return Err(DitError::InvalidArgument(format!(
+            "workspace_ptr 0x{workspace_ptr:x} must be non-null and 256B aligned"
+        )));
+    }
+    if local_head_records.is_empty() || local_head_records.len() > 16 {
+        return Err(DitError::InvalidArgument(format!(
+            "invalid local_head_records count {}",
+            local_head_records.len()
+        )));
+    }
+    let need_io = u64::from(live_rows)
+        .checked_mul(local_head_records.len() as u64)
+        .and_then(|v| v.checked_mul(MOE_HEAD_DIM as u64))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| DitError::InvalidArgument("local MoE IO byte length overflow".into()))?;
+    if need_io > plan.moe_local_io_bytes {
+        return Err(DitError::InvalidArgument(format!(
+            "local MoE IO {need_io} B exceeds preplanned moe_local_io_bytes {}",
+            plan.moe_local_io_bytes
+        )));
+    }
+    let in_ptr = workspace_ptr
+        .checked_add(plan.moe_local_in_offset)
+        .ok_or_else(|| DitError::InvalidArgument("local MoE in_ptr overflow".into()))?;
+    let out_ptr = workspace_ptr
+        .checked_add(plan.moe_local_out_offset)
+        .ok_or_else(|| DitError::InvalidArgument("local MoE out_ptr overflow".into()))?;
+    let scratch_ptr = workspace_ptr
+        .checked_add(plan.moe_scratch_offset)
+        .ok_or_else(|| DitError::InvalidArgument("local MoE scratch_ptr overflow".into()))?;
+    let status_ptr = workspace_ptr
+        .checked_add(plan.moe_status_offset)
+        .ok_or_else(|| DitError::InvalidArgument("local MoE status_ptr overflow".into()))?;
+
+    let mut desc = MagiMoeV1Descriptor::default();
+    desc.layer_idx = layer_idx;
+    desc.active_head_count = local_head_records.len() as u8;
+    desc.span_count = 1;
+    desc.head_mask = head_mask;
+    desc.admitted_row_capacity = admitted_rows;
+    desc.scratch_ptr = scratch_ptr;
+    desc.scratch_bytes = plan.moe_scratch_bytes;
+    desc.status_ptr = status_ptr;
+    desc.spans[0] = MagiMoeV1RowSpan {
+        input_ptr: in_ptr,
+        output_ptr: out_ptr,
+        live_rows,
+        row_start,
+        origin_rank,
+        _pad: [0; 7],
+    };
+    for (idx, rec) in local_head_records.iter().enumerate() {
+        desc.heads[idx] = *rec;
+    }
+    desc.validate(Some(head_mask))?;
+    Ok(desc)
+}
+
 /// Pure-CPU geometry validator proving a `DenoiseRequest` fits inside a preplanned `Magi2WorkspacePlan`
 /// with zero steady-state allocations (never bakes live request counts into compile/cache keys!).
 pub fn validate_denoise_fits_workspace(
@@ -338,6 +538,11 @@ impl CudaDitSession {
     ) -> Result<Self, DitError> {
         let (runtime, arena, cubin) = backend.initialize_rank_runtime(rtx_rank, workload)?;
         let weights = ResolvedArenaWeights::resolve(&arena.plan, arena.device_ptr)?;
+        let plan = runtime.workspace_plan;
+        let cast_bytes = plan
+            .moe_split_bf16_offset
+            .saturating_sub(plan.f32_gemm_cast_offset);
+        let mm_chunk_rows = (cast_bytes / ((WIDE_HIDDEN_SIZE as u64) * 4)).max(1) as usize;
         Ok(Self {
             rtx_rank,
             runtime,
@@ -345,7 +550,7 @@ impl CudaDitSession {
             cubin,
             weights,
             wave_cap: backend.config.wave_cap.max(1),
-            mm_chunk_rows: 8192,
+            mm_chunk_rows,
             rtx_count: backend.config.rtx_count,
             spark_attn_heads: backend.config.spark_attn_heads,
             default_precision: backend.config.attention_precision,
@@ -353,8 +558,11 @@ impl CudaDitSession {
         })
     }
 
-    fn ws_ptr(&self, offset: u64) -> u64 {
-        self.runtime.workspace_ptr().wrapping_add(offset)
+    fn ws_ptr(&self, offset: u64) -> Result<u64, DitError> {
+        self.runtime
+            .workspace_ptr()
+            .checked_add(offset)
+            .ok_or_else(|| DitError::InvalidArgument("64-bit workspace pointer overflow".into()))
     }
 
     /// Executes one complete 40-layer (`4 mm_layers + 36 MoE layers`) 482B DiT velocity pass on GPU
@@ -379,6 +587,7 @@ impl CudaDitSession {
 
         let dev = self.runtime.device_id;
         let stream = self.runtime.stream();
+        validate_non_null_stream("CudaDitSession::forward_velocity_gpu", stream)?;
         let ctx = self.runtime.raw_ctx();
 
         // 1. Upload compact per-step sequence metadata (perm, inv_perm, rope_96, raw_t)
@@ -435,10 +644,10 @@ impl CudaDitSession {
 
         // 2. PreAdapter: project video / audio / text into `residual_b` (sequence order), overwrite
         //    channels 0..64 with sinusoidal time features, then permute into `residual_a` (modality order)!
-        let res_seq_ptr = self.ws_ptr(plan.residual_b_offset) as *mut u16;
-        let res_mod_a = self.ws_ptr(plan.residual_a_offset) as *mut u16;
-        let f32_in_ptr = self.ws_ptr(plan.q_norm_f32_offset);
-        let f32_out_ptr = self.ws_ptr(plan.f32_gemm_cast_offset) as *mut f32;
+        let res_seq_ptr = self.ws_ptr(plan.residual_b_offset)? as *mut u16;
+        let res_mod_a = self.ws_ptr(plan.residual_a_offset)? as *mut u16;
+        let f32_in_ptr = self.ws_ptr(plan.q_norm_f32_offset)?;
+        let f32_out_ptr = self.ws_ptr(plan.f32_gemm_cast_offset)? as *mut f32;
         let wide = WIDE_HIDDEN_SIZE as i64;
         let pre_tile = self.mm_chunk_rows.max(1);
 
@@ -515,12 +724,14 @@ impl CudaDitSession {
         )?;
 
         // SAFETY: `res_seq_ptr`, `raw_t`, `perm`, `res_mod_a` are valid preallocated workspace buffers.
+        let raw_t_ptr = self.ws_ptr(plan.raw_t_f32_offset)? as *const f32;
+        let perm_ptr = self.ws_ptr(plan.perm_i32_offset)? as *const i32;
         unsafe {
             check_rc(
                 "preadapter_time_overwrite",
                 magi2_preadapter_time_overwrite_bf16(
                     res_seq_ptr,
-                    self.ws_ptr(plan.raw_t_f32_offset) as *const f32,
+                    raw_t_ptr,
                     rows as i64,
                     valid_rows as i64,
                     WIDE_HIDDEN_SIZE as i32,
@@ -532,7 +743,7 @@ impl CudaDitSession {
                 magi2_permute_rows_bf16(
                     res_seq_ptr,
                     res_mod_a,
-                    self.ws_ptr(plan.perm_i32_offset) as *const i32,
+                    perm_ptr,
                     rows as i64,
                     WIDE_HIDDEN_SIZE as i32,
                     stream,
@@ -547,9 +758,8 @@ impl CudaDitSession {
         let kv_dim = (NUM_HEADS_KV * HEAD_DIM) as i32;
         let qkv_dim = q_dim + 2 * kv_dim;
         let hdim = HIDDEN_SIZE as i32;
-        let perm_ptr = self.ws_ptr(plan.perm_i32_offset) as *const i32;
-        let inv_perm_ptr = self.ws_ptr(plan.inv_perm_i32_offset) as *const i32;
-        let rope_ptr = self.ws_ptr(plan.rope_96_f32_offset) as *const f32;
+        let inv_perm_ptr = self.ws_ptr(plan.inv_perm_i32_offset)? as *const i32;
+        let rope_ptr = self.ws_ptr(plan.rope_96_f32_offset)? as *const f32;
 
         let mut streams_cur = res_mod_a;
         let mut streams_nxt = res_seq_ptr;
@@ -564,13 +774,29 @@ impl CudaDitSession {
         let layers_snapshot = self.weights.layers.clone();
         for layer in &layers_snapshot {
             // --- 3a. mHC Attention Pre ---
-            let branch_inp = self.ws_ptr(plan.branch_inp_offset) as *mut u16;
-            let branch_norm = self.ws_ptr(plan.branch_norm_offset) as *mut u16;
-            let branch_out = self.ws_ptr(plan.branch_out_offset) as *mut u16;
-            let rms_inv = self.ws_ptr(plan.mhc_rms_inv_f32_offset) as *mut f32;
-            let logits = self.ws_ptr(plan.mhc_logits_f32_offset) as *mut f32;
-            let h_post = self.ws_ptr(plan.mhc_h_post_bf16_offset) as *mut u16;
-            let h_res = self.ws_ptr(plan.mhc_h_res_bf16_offset) as *mut u16;
+            let branch_inp = self.ws_ptr(plan.branch_inp_offset)? as *mut u16;
+            let branch_norm = self.ws_ptr(plan.branch_norm_offset)? as *mut u16;
+            let branch_out = self.ws_ptr(plan.branch_out_offset)? as *mut u16;
+            let rms_inv = self.ws_ptr(plan.mhc_rms_inv_f32_offset)? as *mut f32;
+            let logits = self.ws_ptr(plan.mhc_logits_f32_offset)? as *mut f32;
+            let h_post = self.ws_ptr(plan.mhc_h_post_bf16_offset)? as *mut u16;
+            let h_res = self.ws_ptr(plan.mhc_h_res_bf16_offset)? as *mut u16;
+            let qkv_ptr = self.ws_ptr(plan.qkv_bf16_offset)? as *mut u16;
+            let q_mod_bf16 = self.ws_ptr(plan.attn_out_bf16_offset)? as *mut u16;
+            let k_mod_bf16 = self.ws_ptr(plan.k_rope_bf16_offset)? as *mut u16;
+            // Reuse `q_rope_bf16` (`s_tot * q_dim * 2`, >= `rows * kv_dim * 2`) as temporary V_mod
+            // BEFORE `partial_rope_q` writes `q_rope_bf16` (strictly disjoint lifetimes, zero overflow!).
+            let v_mod_bf16 = self.ws_ptr(plan.q_rope_bf16_offset)? as *mut u16;
+            let q_norm_mod = self.ws_ptr(plan.q_norm_f32_offset)? as *mut f32;
+            let k_norm_mod = self.ws_ptr(plan.k_norm_f32_offset)? as *mut f32;
+            let qk_seq_tile_f32 = self.ws_ptr(plan.f32_gemm_cast_offset)? as *mut f32;
+            let v_seq_bf16 = self.ws_ptr(plan.v_seq_bf16_offset)? as *mut u16;
+            let q_rope_bf16 = self.ws_ptr(plan.q_rope_bf16_offset)? as *mut u16;
+            let k_rope_bf16 = self.ws_ptr(plan.k_rope_bf16_offset)? as *mut u16;
+            let attn_out_seq = self.ws_ptr(plan.attn_out_bf16_offset)? as *mut u16;
+            let lse_seq = self.ws_ptr(plan.lse_f32_offset)? as *mut f32;
+            let gate_f32 = self.ws_ptr(plan.gate_f32_offset)? as *mut f32;
+            let attn_mod_bf16 = self.ws_ptr(plan.q_rope_bf16_offset)? as *mut u16;
 
             // SAFETY: all pointers reside inside single static weight arena & workspace arena.
             unsafe {
@@ -628,7 +854,6 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
-                let qkv_ptr = self.ws_ptr(plan.qkv_bf16_offset) as *mut u16;
                 check_rc(
                     "attn_linear_qkv",
                     magi2_grouped_gemm_bf16(
@@ -646,10 +871,7 @@ impl CudaDitSession {
                     ),
                 )?;
 
-                // Split Q, K, V into staging views (`attn_out_bf16` for Q_mod, `k_rope_bf16` for K_mod, `v_seq_bf16` tmp)
-                let q_mod_bf16 = self.ws_ptr(plan.attn_out_bf16_offset) as *mut u16;
-                let k_mod_bf16 = self.ws_ptr(plan.k_rope_bf16_offset) as *mut u16;
-                let v_mod_bf16 = self.ws_ptr(plan.moe_split_bf16_offset) as *mut u16;
+                // Split Q, K, V into preallocated full-sequence-sized staging views
                 check_rc(
                     "split_qkv",
                     magi2_split_qkv_bf16(
@@ -664,8 +886,6 @@ impl CudaDitSession {
                     ),
                 )?;
 
-                let q_norm_mod = self.ws_ptr(plan.q_norm_f32_offset) as *mut f32;
-                let k_norm_mod = self.ws_ptr(plan.k_norm_f32_offset) as *mut f32;
                 check_rc(
                     "q_rms_norm",
                     magi2_grouped_rms_norm_f32(
@@ -699,32 +919,7 @@ impl CudaDitSession {
                     ),
                 )?;
 
-                // Permute Q, K, V from modality order to sequence order (`inv_perm`)
-                let q_seq_f32 = self.ws_ptr(plan.f32_gemm_cast_offset) as *mut f32;
-                let k_seq_f32 = self.ws_ptr(plan.mm_gate_up_bf16_offset) as *mut f32;
-                let v_seq_bf16 = self.ws_ptr(plan.v_seq_bf16_offset) as *mut u16;
-                check_rc(
-                    "permute_q_to_seq",
-                    magi2_permute_rows_f32(
-                        q_norm_mod,
-                        q_seq_f32,
-                        inv_perm_ptr,
-                        rows as i64,
-                        q_dim,
-                        stream,
-                    ),
-                )?;
-                check_rc(
-                    "permute_k_to_seq",
-                    magi2_permute_rows_f32(
-                        k_norm_mod,
-                        k_seq_f32,
-                        inv_perm_ptr,
-                        rows as i64,
-                        kv_dim,
-                        stream,
-                    ),
-                )?;
+                // Permute V_mod (`q_rope_bf16`) -> `v_seq_bf16` FIRST before writing `q_rope_bf16`!
                 check_rc(
                     "permute_v_to_seq",
                     magi2_permute_rows_bf16(
@@ -737,35 +932,60 @@ impl CudaDitSession {
                     ),
                 )?;
 
-                // Apply partial 96/128 4-axis Fourier RoPE on Q & K -> BF16
-                let q_rope_bf16 = self.ws_ptr(plan.q_rope_bf16_offset) as *mut u16;
-                let k_rope_bf16 = self.ws_ptr(plan.k_rope_bf16_offset) as *mut u16;
-                check_rc(
-                    "partial_rope_q",
-                    magi2_partial_rope_96_128_bf16(
-                        q_seq_f32,
-                        rope_ptr,
-                        q_rope_bf16,
-                        rows as i64,
-                        NUM_HEADS_Q as i32,
-                        stream,
-                    ),
-                )?;
-                check_rc(
-                    "partial_rope_k",
-                    magi2_partial_rope_96_128_bf16(
-                        k_seq_f32,
-                        rope_ptr,
-                        k_rope_bf16,
-                        rows as i64,
-                        NUM_HEADS_KV as i32,
-                        stream,
-                    ),
-                )?;
+                // Row-tiled gather permute (`inv_perm`) + Partial 96/128 4-axis Fourier RoPE for Q & K
+                // using bounded `f32_gemm_cast` tile (`mm_chunk_rows * 24576 * 4 B`), eliminating any
+                // overflow at full 720p 25fps 10s sequence lengths (113K..227K rows)!
+                for r0 in (0..rows).step_by(pre_tile) {
+                    let m = (rows - r0).min(pre_tile);
+                    let inv_sub = inv_perm_ptr.add(r0);
+                    let rope_sub = rope_ptr.add(r0 * 96);
+                    check_rc(
+                        "permute_q_to_seq",
+                        magi2_permute_rows_f32(
+                            q_norm_mod,
+                            qk_seq_tile_f32,
+                            inv_sub,
+                            m as i64,
+                            q_dim,
+                            stream,
+                        ),
+                    )?;
+                    check_rc(
+                        "partial_rope_q",
+                        magi2_partial_rope_96_128_bf16(
+                            qk_seq_tile_f32,
+                            rope_sub,
+                            q_rope_bf16.add(r0 * (q_dim as usize)),
+                            m as i64,
+                            NUM_HEADS_Q as i32,
+                            stream,
+                        ),
+                    )?;
+                    check_rc(
+                        "permute_k_to_seq",
+                        magi2_permute_rows_f32(
+                            k_norm_mod,
+                            qk_seq_tile_f32,
+                            inv_sub,
+                            m as i64,
+                            kv_dim,
+                            stream,
+                        ),
+                    )?;
+                    check_rc(
+                        "partial_rope_k",
+                        magi2_partial_rope_96_128_bf16(
+                            qk_seq_tile_f32,
+                            rope_sub,
+                            k_rope_bf16.add(r0 * (kv_dim as usize)),
+                            m as i64,
+                            NUM_HEADS_KV as i32,
+                            stream,
+                        ),
+                    )?;
+                }
 
                 // Dispatch Attention: either distributed Spark `M2AT` / SP2 callback or native SM120 FlashAttn!
-                let attn_out_seq = self.ws_ptr(plan.attn_out_bf16_offset) as *mut u16;
-                let lse_seq = self.ws_ptr(plan.lse_f32_offset) as *mut f32;
                 let mut handled_by_fabric = false;
                 if self.spark_attn_heads > 0 {
                     self.runtime.sync()?;
@@ -867,7 +1087,6 @@ impl CudaDitSession {
                 }
 
                 // Output gate `linear_g`, permute seq->mod + gate apply, `linear_proj`, mHC post!
-                let gate_f32 = self.ws_ptr(plan.gate_f32_offset) as *mut f32;
                 self.launch_grouped_bf16_x_f32(
                     branch_inp,
                     layer.attn_linear_g_w as *const f32,
@@ -879,7 +1098,6 @@ impl CudaDitSession {
                     mod0_end,
                     mod1_end,
                 )?;
-                let attn_mod_bf16 = self.ws_ptr(plan.q_rope_bf16_offset) as *mut u16;
                 check_rc(
                     "attn_gate_and_perm",
                     magi2_attn_sink_rescale_and_gate_bf16(
@@ -987,8 +1205,8 @@ impl CudaDitSession {
             // --- 3d. Dense mm_layer MLP (row-chunked) OR 3-Way MoE (local NVFP4 cubin + remote 6xSpark M2AF) ---
             match &layer.mlp_branch {
                 ResolvedMlpPointers::DenseMm { gate_up_w, down_w } => {
-                    let gu_buf = self.ws_ptr(plan.mm_gate_up_bf16_offset) as *mut u16;
-                    let act_buf = self.ws_ptr(plan.mm_act_bf16_offset) as *mut u16;
+                    let gu_buf = self.ws_ptr(plan.mm_gate_up_bf16_offset)? as *mut u16;
+                    let act_buf = self.ws_ptr(plan.mm_act_bf16_offset)? as *mut u16;
                     let inter = INTERMEDIATE_SIZE as i64;
                     let starts = [0i64, mod0_end, mod1_end];
                     let ends = [mod0_end, mod1_end, rows as i64];
@@ -1054,12 +1272,14 @@ impl CudaDitSession {
                     modality_down_w,
                     local_head_records,
                 } => {
-                    let split_buf = self.ws_ptr(plan.moe_split_bf16_offset) as *mut u16;
-                    let merged_buf = self.ws_ptr(plan.moe_merged_bf16_offset) as *mut u16;
-                    let gu_buf = self.ws_ptr(plan.mm_gate_up_bf16_offset) as *mut u16;
-                    let act_buf = self.ws_ptr(plan.mm_act_bf16_offset) as *mut u16;
-                    let shared_out = self.ws_ptr(plan.moe_shared_out_offset) as *mut u16;
-                    let specific_out = self.ws_ptr(plan.moe_specific_out_offset) as *mut u16;
+                    let split_buf = self.ws_ptr(plan.moe_split_bf16_offset)? as *mut u16;
+                    let merged_buf = self.ws_ptr(plan.moe_merged_bf16_offset)? as *mut u16;
+                    let gu_buf = self.ws_ptr(plan.mm_gate_up_bf16_offset)? as *mut u16;
+                    let act_buf = self.ws_ptr(plan.mm_act_bf16_offset)? as *mut u16;
+                    let shared_out = self.ws_ptr(plan.moe_shared_out_offset)? as *mut u16;
+                    let specific_out = self.ws_ptr(plan.moe_specific_out_offset)? as *mut u16;
+                    let pack_in = self.ws_ptr(plan.moe_local_in_offset)? as *mut u16;
+                    let pack_out = self.ws_ptr(plan.moe_local_out_offset)? as *mut u16;
 
                     // Balanced waves (`B = self.wave_cap`) -> split_linear -> local SM120 NVFP4 cubin + remote 6xSpark M2AF -> merge_linear!
                     let waves = plan_waves(rows as u64, 1, self.wave_cap)
@@ -1129,8 +1349,6 @@ impl CudaDitSession {
                             if let (Some(cubin), false) =
                                 (&self.cubin, local_head_records.is_empty())
                             {
-                                let pack_in = self.ws_ptr(plan.p2p_staging_tx_offset) as *mut u16;
-                                let pack_out = self.ws_ptr(plan.p2p_staging_rx_offset) as *mut u16;
                                 check_rc(
                                     "pack_local_moe_heads",
                                     magi2_pack_moe_heads_bf16(
@@ -1144,26 +1362,17 @@ impl CudaDitSession {
                                         stream,
                                     ),
                                 )?;
-                                let mut desc = MagiMoeV1Descriptor::default();
-                                desc.layer_idx = layer.layer_idx as u16;
-                                desc.active_head_count = self.weights.local_moe_head_count;
-                                desc.span_count = 1;
-                                desc.head_mask = self.weights.local_moe_head_mask;
-                                desc.admitted_row_capacity = self.wave_cap;
-                                desc.scratch_ptr = self.ws_ptr(plan.moe_scratch_offset);
-                                desc.scratch_bytes = plan.moe_scratch_bytes;
-                                desc.status_ptr = self.ws_ptr(plan.moe_status_offset);
-                                desc.spans[0] = MagiMoeV1RowSpan {
-                                    input_ptr: pack_in as u64,
-                                    output_ptr: pack_out as u64,
-                                    live_rows: w_rows as u32,
-                                    row_start: w_start as u32,
-                                    origin_rank: self.rtx_rank,
-                                    _pad: [0; 7],
-                                };
-                                for (idx, rec) in local_head_records.iter().enumerate() {
-                                    desc.heads[idx] = *rec;
-                                }
+                                let desc = build_local_moe_descriptor(
+                                    &plan,
+                                    ws_base,
+                                    layer.layer_idx as u16,
+                                    self.weights.local_moe_head_mask,
+                                    self.wave_cap,
+                                    w_rows as u32,
+                                    w_start as u32,
+                                    self.rtx_rank,
+                                    local_head_records,
+                                )?;
                                 let seq_id = self.moe_seq;
                                 self.moe_seq += 1;
                                 cubin.launch(
@@ -1732,20 +1941,18 @@ impl CudaDitSession {
 
 /// Live SM121a GB10 Spark worker GPU MoE wave session (`magi2-sparkd --live-gpu`).
 /// Holds ONE single preplanned packed NVFP4 `CudaWeightArena` + ONE fixed wave IO/scratch arena
-/// + verified SM121a `CudaMoeCubin` — zero dequantized weight caches, zero steady-state allocs!
+/// (sized directly from authoritative `magi2_core::abi::required_scratch_bytes`) + ONE owned
+/// non-blocking `CudaStreamHandle` + verified SM121a `CudaMoeCubin` — zero dequantized weight
+/// caches, zero null streams, zero steady-state allocs!
 #[cfg(feature = "cuda-ops")]
 pub struct CudaSparkWorkerSession {
     pub device_id: i32,
+    pub stream: CudaStreamHandle,
     pub arena: CudaWeightArena,
     pub cubin: CudaMoeCubin,
     pub io_scratch_ptr: u64,
-    pub io_buf_bytes: u64,
-    pub scratch_offset: u64,
-    pub scratch_bytes: u64,
-    pub status_offset: u64,
-    pub admitted_rows: u32,
+    pub workspace_plan: SparkWorkerWorkspacePlan,
     pub head_mask: u16,
-    pub owned_heads_count: u8,
     pub layer_records: BTreeMap<u16, Vec<MagiMoeV1HeadRecord>>,
 }
 
@@ -1761,14 +1968,19 @@ impl CudaSparkWorkerSession {
     ) -> Result<Self, DitError> {
         let owned_heads_count = dev_plan.owned_moe_heads.len() as u8;
         let head_mask = dev_plan.head_mask;
+        let workspace_plan = SparkWorkerWorkspacePlan::plan(admitted_rows, owned_heads_count)?;
         let manifest =
             crate::cuda_runtime::Magi2ProgramsManifest::load_and_verify(programs_dir, &[target_sm])?;
+
+        // Create real non-blocking CUDA compute stream FIRST (also sets active CUDA device context!).
+        let stream = CudaStreamHandle::create(device_id)?;
         let arena = CudaWeightArena::allocate_and_load(
             device_id,
             dev_plan,
             checkpoint_dir,
-            std::ptr::null_mut(),
+            stream.raw(),
         )?;
+        stream.sync()?;
         let cubin = CudaMoeCubin::load_from_manifest(&manifest, target_sm)?;
 
         let mut layer_records = BTreeMap::new();
@@ -1779,27 +1991,14 @@ impl CudaSparkWorkerSession {
             );
         }
 
-        let io_buf_bytes = magi2_core::extent_plan::align_up_u64(
-            u64::from(admitted_rows) * u64::from(owned_heads_count) * (MOE_HEAD_DIM as u64) * 2,
-            MAGI_MOE_WEIGHT_ALIGN,
-        )
-        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
-        let scratch_bytes = crate::cuda_runtime::compute_moe_cubin_scratch_bytes(
-            u32::from(owned_heads_count),
-            admitted_rows,
-        );
-        let scratch_offset = io_buf_bytes * 2;
-        let status_offset = scratch_offset + scratch_bytes;
-        let total_ws = status_offset + 256;
-
         let mut io_scratch_ptr = 0u64;
-        // SAFETY: allocates single preplanned IO + cubin scratch buffer on Spark GPU.
+        // SAFETY: allocates single preplanned IO + ABI-sized scratch + status buffer on Spark GPU.
         unsafe {
             check_rc(
                 "spark_alloc_io_scratch",
                 crate::cuda_runtime::magi2_runtime_alloc_arena(
                     device_id,
-                    total_ws,
+                    workspace_plan.total_bytes,
                     &mut io_scratch_ptr,
                 ),
             )?;
@@ -1807,16 +2006,12 @@ impl CudaSparkWorkerSession {
 
         Ok(Self {
             device_id,
+            stream,
             arena,
             cubin,
             io_scratch_ptr,
-            io_buf_bytes,
-            scratch_offset,
-            scratch_bytes,
-            status_offset,
-            admitted_rows,
+            workspace_plan,
             head_mask,
-            owned_heads_count,
             layer_records,
         })
     }
@@ -1830,28 +2025,50 @@ impl CudaSparkWorkerSession {
         seq: u64,
         input_bf16: &[u16],
     ) -> Result<Vec<u16>, DitError> {
-        if live_rows == 0 || live_rows > self.admitted_rows {
+        if live_rows == 0 || live_rows > self.workspace_plan.admitted_rows {
             return Err(DitError::InvalidArgument(format!(
                 "Spark live_rows={live_rows} outside 1..={}",
-                self.admitted_rows
+                self.workspace_plan.admitted_rows
             )));
         }
-        let expected_elems = (live_rows as usize) * usize::from(self.owned_heads_count) * MOE_HEAD_DIM;
+        let expected_elems_u64 = u64::from(live_rows)
+            .checked_mul(u64::from(self.workspace_plan.owned_heads_count))
+            .and_then(|v| v.checked_mul(MOE_HEAD_DIM as u64))
+            .ok_or_else(|| DitError::InvalidArgument("Spark wave element count overflow".into()))?;
+        let expected_elems = usize::try_from(expected_elems_u64)
+            .map_err(|_| DitError::InvalidArgument("Spark wave element count exceeds usize".into()))?;
         if input_bf16.len() != expected_elems {
             return Err(DitError::ShapeMismatch(format!(
                 "Spark wave input len {} != {expected_elems}",
                 input_bf16.len()
             )));
         }
+        let byte_len = expected_elems_u64
+            .checked_mul(2)
+            .ok_or_else(|| DitError::InvalidArgument("Spark wave byte length overflow".into()))?;
         let recs = self.layer_records.get(&layer_idx).ok_or_else(|| {
             DitError::InvalidArgument(format!("missing Spark layer {layer_idx} records"))
         })?;
-        let in_ptr = self.io_scratch_ptr;
-        let out_ptr = self.io_scratch_ptr + self.io_buf_bytes;
-        let byte_len = (expected_elems * 2) as u64;
-        let mut output_bf16 = vec![0u16; expected_elems];
 
-        // SAFETY: pointers stay strictly within preplanned `io_scratch_ptr` & `arena`.
+        let stream = self.stream.raw();
+        validate_non_null_stream("CudaSparkWorkerSession::execute_wave", stream)?;
+        let desc = self.workspace_plan.build_descriptor(
+            self.io_scratch_ptr,
+            layer_idx,
+            self.head_mask,
+            live_rows,
+            row_start,
+            origin_rank,
+            recs,
+        )?;
+        let in_ptr = desc.spans[0].input_ptr;
+        let out_ptr = desc.spans[0].output_ptr;
+        let status_ptr = desc.status_ptr;
+        let mut output_bf16 = vec![0u16; expected_elems];
+        let mut status_raw = [0u8; std::mem::size_of::<MagiMoeV1DeviceStatus>()];
+
+        // SAFETY: all device pointers are validated and strictly bounded inside `io_scratch_ptr` & `arena`,
+        // and all transfers + cubin launches are serialized on `self.stream` followed by `self.stream.sync()`.
         unsafe {
             check_rc(
                 "spark_upload_wave",
@@ -1861,30 +2078,13 @@ impl CudaSparkWorkerSession {
                     0,
                     input_bf16.as_ptr().cast::<c_void>(),
                     byte_len,
-                    std::ptr::null_mut(),
+                    stream,
                 ),
             )?;
-            let mut desc = MagiMoeV1Descriptor::default();
-            desc.layer_idx = layer_idx;
-            desc.active_head_count = self.owned_heads_count;
-            desc.span_count = 1;
-            desc.head_mask = self.head_mask;
-            desc.admitted_row_capacity = self.admitted_rows;
-            desc.scratch_ptr = self.io_scratch_ptr + self.scratch_offset;
-            desc.scratch_bytes = self.scratch_bytes;
-            desc.status_ptr = self.io_scratch_ptr + self.status_offset;
-            desc.spans[0] = MagiMoeV1RowSpan {
-                input_ptr: in_ptr,
-                output_ptr: out_ptr,
-                live_rows,
-                row_start,
-                origin_rank,
-                _pad: [0; 7],
-            };
-            for (i, rec) in recs.iter().enumerate() {
-                desc.heads[i] = *rec;
+            if let Err(err) = self.cubin.launch(stream, &desc, self.head_mask, seq) {
+                let _ = self.stream.sync();
+                return Err(err);
             }
-            self.cubin.launch(std::ptr::null_mut(), &desc, self.head_mask, seq)?;
             check_rc(
                 "spark_download_wave",
                 magi2_runtime_download_slice(
@@ -1892,9 +2092,28 @@ impl CudaSparkWorkerSession {
                     output_bf16.as_mut_ptr().cast::<c_void>(),
                     out_ptr,
                     byte_len,
-                    std::ptr::null_mut(),
+                    stream,
                 ),
             )?;
+            check_rc(
+                "spark_download_status",
+                magi2_runtime_download_slice(
+                    self.device_id,
+                    status_raw.as_mut_ptr().cast::<c_void>(),
+                    status_ptr,
+                    status_raw.len() as u64,
+                    stream,
+                ),
+            )?;
+        }
+        self.stream.sync()?;
+
+        let status_code = u32::from_le_bytes(status_raw[0..4].try_into().unwrap());
+        let completed_seq = u64::from_le_bytes(status_raw[16..24].try_into().unwrap());
+        if status_code != MAGI_MOE_STATUS_OK || completed_seq != seq {
+            return Err(DitError::InvalidArgument(format!(
+                "Spark MagiMoeV1 device fault: status_code={status_code}, completed_seq={completed_seq}, expected_seq={seq}"
+            )));
         }
         Ok(output_bf16)
     }
@@ -1903,8 +2122,10 @@ impl CudaSparkWorkerSession {
 #[cfg(feature = "cuda-ops")]
 impl Drop for CudaSparkWorkerSession {
     fn drop(&mut self) {
+        // Always drain stream BEFORE freeing IO/scratch memory!
+        let _ = self.stream.sync();
         if self.io_scratch_ptr != 0 {
-            // SAFETY: frees single preplanned Spark IO/scratch buffer.
+            // SAFETY: stream drained; frees single preplanned Spark IO/scratch buffer.
             unsafe {
                 let _ = crate::cuda_runtime::magi2_runtime_free_arena(
                     self.device_id,
@@ -1919,11 +2140,17 @@ impl Drop for CudaSparkWorkerSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuda_runtime::{plan_runtime_workspace, Magi2WorkspaceSpec};
+    use crate::cuda_runtime::{
+        compute_moe_cubin_scratch_bytes, plan_runtime_workspace, validate_non_null_stream,
+        Magi2WorkspaceSpec,
+    };
     use crate::weight_arena::{
         CheckpointHeaderBundle, ClusterArenaRequest, ClusterWeightArenaPlan,
     };
     use magi2_core::extent_plan::DeviceRank;
+    use magi2_core::memory_ledger::{
+        plan_static_placement, AspectRatio, PlacementRequest, ResolutionPreset, WorkloadSpec,
+    };
 
     #[test]
     fn resolved_arena_weights_covers_all_40_layers_and_local_nvfp4_heads_with_zero_gpu_calls() {
@@ -1976,5 +2203,210 @@ mod tests {
         assert!(validate_denoise_fits_workspace(&ws, 29_144, 58_288).is_ok());
         assert!(validate_denoise_fits_workspace(&ws, 113_872, 227_744).is_ok());
         assert!(validate_denoise_fits_workspace(&ws, 200_000, 227_744).is_err());
+    }
+
+    #[test]
+    fn spark_worker_and_dit_session_moe_scratch_satisfies_abi_across_b_and_h() {
+        let make_head_records = |h_count: u8| -> (u16, Vec<MagiMoeV1HeadRecord>) {
+            let mut addr = 0x0000_2000_0000_0000u64; // strictly disjoint from workspace at 0x0000_1000_0000_0000
+            let mut mask = 0u16;
+            let mut recs = Vec::with_capacity(usize::from(h_count));
+            for h in 0..u16::from(h_count) {
+                mask |= 1u16 << h;
+                let gu_q = addr;
+                addr += magi2_core::config::GATE_UP_QWEIGHT_HEAD_BYTES;
+                let gu_s = addr;
+                addr += magi2_core::config::GATE_UP_SCALES_HEAD_BYTES;
+                let dn_q = addr;
+                addr += magi2_core::config::DOWN_QWEIGHT_HEAD_BYTES;
+                let dn_s = addr;
+                addr += magi2_core::config::DOWN_SCALES_HEAD_BYTES;
+                let rw = addr;
+                addr += magi2_core::config::ROUTER_WEIGHT_HEAD_LAYER_BYTES;
+                let rb = addr;
+                addr += magi2_core::config::ROUTER_BIAS_HEAD_LAYER_BYTES;
+                recs.push(MagiMoeV1HeadRecord::with_fixed_strides(
+                    h, gu_q, gu_s, dn_q, dn_s, rw, rb,
+                ));
+            }
+            (mask, recs)
+        };
+
+        let ws_base = 0x0000_1000_0000_0000u64;
+
+        for b in [1u32, 2, 4, 17, 64, 512, 4096, 8192] {
+            for h in [2u8, 4, 12, 16] {
+                let abi_min = magi2_core::required_scratch_bytes(b, h).unwrap();
+                let cubin_min = compute_moe_cubin_scratch_bytes(u32::from(h), b);
+                assert!(cubin_min > 0 && cubin_min <= abi_min);
+
+                let (mask, recs) = make_head_records(h);
+
+                // 1. CudaSparkWorkerSession workspace plan & validated MagiMoeV1Descriptor
+                let spark_ws = SparkWorkerWorkspacePlan::plan(b, h).unwrap();
+                assert_eq!(spark_ws.scratch_bytes, abi_min);
+                assert!(spark_ws.scratch_bytes >= abi_min);
+                assert_eq!(spark_ws.io_in_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+                assert_eq!(spark_ws.io_out_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+                assert_eq!(spark_ws.scratch_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+                assert_eq!(spark_ws.status_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+                assert_eq!(spark_ws.total_bytes % MAGI_MOE_WEIGHT_ALIGN, 0);
+
+                let live = b.min(4).max(1);
+                let spark_desc = spark_ws
+                    .build_descriptor(ws_base, 2, mask, live, 0, 0, &recs)
+                    .expect("Spark MagiMoeV1Descriptor must pass abi.rs validation");
+                assert_eq!(spark_desc.scratch_bytes, abi_min);
+                if b == 8192 && h == 2 {
+                    assert_eq!(spark_desc.scratch_bytes, 371_924_736);
+                }
+
+                // 2. CudaDitSession workspace plan & validated local MagiMoeV1Descriptor (both 1xRTX and 2xRTX!)
+                for rtx_count in [1u32, 2u32] {
+                    let dit_spec = Magi2WorkspaceSpec::canonical_magi2(
+                        u64::from(b),
+                        u64::from(b) * u64::from(rtx_count),
+                        u64::from(b) * u64::from(rtx_count),
+                        b,
+                        u32::from(h),
+                        rtx_count,
+                    );
+                    let dit_ws = plan_runtime_workspace(&dit_spec).unwrap();
+                    assert_eq!(dit_ws.moe_scratch_bytes, abi_min);
+                    assert!(dit_ws.moe_scratch_bytes >= abi_min);
+                    let dit_desc = build_local_moe_descriptor(
+                        &dit_ws, ws_base, 2, mask, b, live, 0, 0, &recs,
+                    )
+                    .expect("DiT local MagiMoeV1Descriptor must pass abi.rs validation");
+                    assert_eq!(dit_desc.scratch_bytes, abi_min);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_other_bytes_zero_ledger_parity_across_all_8_nodes() {
+        let bundle = CheckpointHeaderBundle::from_synthetic_canonical().unwrap();
+        let workloads = [
+            WorkloadSpec {
+                resolution: ResolutionPreset::P540,
+                aspect_ratio: AspectRatio::R16x9,
+                fps: 12.5,
+                seconds: 4.0,
+                text_tokens: 512,
+                ref_tokens: 0,
+                steps: 16,
+            },
+            WorkloadSpec {
+                resolution: ResolutionPreset::P720,
+                aspect_ratio: AspectRatio::R16x9,
+                fps: 25.0,
+                seconds: 10.0,
+                text_tokens: 512,
+                ref_tokens: 0,
+                steps: 16,
+            },
+        ];
+
+        for workload in workloads {
+            let mut arena_req = ClusterArenaRequest::default();
+            arena_req.workload = workload;
+            let cluster = ClusterWeightArenaPlan::plan(&bundle, &arena_req).unwrap();
+            assert!(cluster.audit.all_ledgers_zero_other_bytes);
+
+            let mut place_req = PlacementRequest::default();
+            place_req.workload = workload;
+            let placement = plan_static_placement(&place_req).unwrap();
+
+            let expected_h2_scratch = magi2_core::required_scratch_bytes(arena_req.wave_cap, 2).unwrap();
+            assert_eq!(expected_h2_scratch, 371_924_736);
+
+            let geom = workload.compute_geometry(arena_req.rtx_count).unwrap();
+            let dit_ws = plan_runtime_workspace(&Magi2WorkspaceSpec::canonical_magi2(
+                geom.local_tokens_per_rtx,
+                geom.padded_tokens,
+                geom.padded_tokens,
+                arena_req.wave_cap,
+                2,
+                2,
+            ))
+            .unwrap();
+            let spark_ws = SparkWorkerWorkspacePlan::plan(arena_req.wave_cap, 2).unwrap();
+
+            // Check both RTX nodes (`rtx0..1`)
+            for r in 0..2u8 {
+                let rank = DeviceRank::Rtx(r);
+                let l_arena = &cluster.ledgers[&rank];
+                let l_place = &placement.rtx_ledgers[usize::from(r)];
+                for ledger in [l_arena, l_place] {
+                    let used = ledger.total_bytes().unwrap();
+                    let rec = ledger.reconcile(used).unwrap();
+                    assert_eq!(rec.other_bytes, 0, "non-zero other_bytes on {rank}");
+                    assert!(rec.ok);
+                    let scratch_owner = ledger
+                        .owners
+                        .iter()
+                        .find(|o| o.name == "magi2/moe/rtx_local_scratch")
+                        .expect("rtx ledger missing magi2/moe/rtx_local_scratch");
+                    assert_eq!(scratch_owner.bytes, expected_h2_scratch);
+                    assert_eq!(scratch_owner.bytes, dit_ws.moe_scratch_bytes);
+                    let status_owner = ledger
+                        .owners
+                        .iter()
+                        .find(|o| o.name == "magi2/moe/device_status")
+                        .expect("rtx ledger missing magi2/moe/device_status");
+                    assert_eq!(status_owner.bytes, MAGI_MOE_WEIGHT_ALIGN);
+                }
+            }
+
+            // Check all 6 Spark nodes (`spark0..5`)
+            for s in 0..6u8 {
+                let rank = DeviceRank::Spark(s);
+                let l_arena = &cluster.ledgers[&rank];
+                let l_place = &placement.spark_ledgers[usize::from(s)];
+                for ledger in [l_arena, l_place] {
+                    let used = ledger.total_bytes().unwrap();
+                    let rec = ledger.reconcile(used).unwrap();
+                    assert_eq!(rec.other_bytes, 0, "non-zero other_bytes on {rank}");
+                    assert!(rec.ok);
+                    let scratch_owner = ledger
+                        .owners
+                        .iter()
+                        .find(|o| o.name == "magi2/moe/wave_scratch")
+                        .expect("spark ledger missing magi2/moe/wave_scratch");
+                    assert_eq!(scratch_owner.bytes, expected_h2_scratch);
+                    assert_eq!(scratch_owner.bytes, spark_ws.scratch_bytes);
+                    let status_owner = ledger
+                        .owners
+                        .iter()
+                        .find(|o| o.name == "magi2/moe/device_status")
+                        .expect("spark ledger missing magi2/moe/device_status");
+                    assert_eq!(status_owner.bytes, spark_ws.status_bytes);
+                    let io_owner = ledger
+                        .owners
+                        .iter()
+                        .find(|o| o.name == "magi2/rdma/io_slots")
+                        .expect("spark ledger missing magi2/rdma/io_slots");
+                    assert!(
+                        io_owner.bytes >= spark_ws.io_buf_bytes * 2,
+                        "spark io_slots {} < runtime IO {}",
+                        io_owner.bytes,
+                        spark_ws.io_buf_bytes * 2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_null_stream_contract_rejects_null_stream() {
+        let err = validate_non_null_stream("CudaSparkWorkerSession::execute_wave", std::ptr::null_mut())
+            .unwrap_err();
+        assert!(err.to_string().contains("null CUDA stream"));
+        assert!(validate_non_null_stream(
+            "CudaSparkWorkerSession::execute_wave",
+            0x2000usize as *mut libc::c_void
+        )
+        .is_ok());
     }
 }

@@ -18,7 +18,6 @@ use crate::weight_arena::{
 #[cfg(feature = "cuda-ops")]
 use crate::weight_arena::{stream_device_arena, DeviceWeightArenaPlan};
 use crate::DitError;
-#[cfg(feature = "cuda-ops")]
 use libc::c_void;
 use magi2_core::abi::MAGI_MOE_WEIGHT_ALIGN;
 #[cfg(feature = "cuda-ops")]
@@ -125,6 +124,9 @@ pub struct Magi2WorkspacePlan {
     pub moe_merged_bf16_offset: u64,
     pub moe_scratch_offset: u64,
     pub moe_scratch_bytes: u64,
+    pub moe_local_in_offset: u64,
+    pub moe_local_out_offset: u64,
+    pub moe_local_io_bytes: u64,
     pub moe_status_offset: u64,
     pub p2p_staging_tx_offset: u64,
     pub p2p_staging_rx_offset: u64,
@@ -152,6 +154,12 @@ extern "C" {
     ) -> i32;
 
     pub fn magi2_moe_cubin_scratch_bytes(heads: u32, admitted_rows: u32) -> u64;
+
+    pub fn magi2_moe_required_scratch_bytes(admitted_rows: u32, active_heads: u32) -> u64;
+
+    pub fn magi2_runtime_stream_create(device_id: i32, out_stream: *mut *mut c_void) -> i32;
+    pub fn magi2_runtime_stream_destroy(device_id: i32, stream: *mut c_void) -> i32;
+    pub fn magi2_runtime_stream_synchronize(device_id: i32, stream: *mut c_void) -> i32;
 
     pub fn magi2_runtime_create(
         device_id: i32,
@@ -454,6 +462,30 @@ impl RuntimeAbiInfo {
     }
 }
 
+/// Validates that a CUDA stream handle is strictly non-null before any FFI launch or transfer.
+pub fn validate_non_null_stream(op: &'static str, stream: *mut c_void) -> Result<(), DitError> {
+    if stream.is_null() {
+        return Err(DitError::InvalidArgument(format!(
+            "{op}: null CUDA stream rejected (non-blocking stream required)"
+        )));
+    }
+    Ok(())
+}
+
+/// Single authoritative MoE device scratch requirement derived directly from
+/// `magi2_core::abi::required_scratch_bytes(admitted_rows, active_heads)` and cross-checked
+/// against the cubin internal scratch layout (`compute_moe_cubin_scratch_bytes`).
+pub fn required_moe_scratch_bytes(admitted_rows: u32, active_heads: u8) -> Result<u64, DitError> {
+    let required = magi2_core::abi::required_scratch_bytes(admitted_rows, active_heads)?;
+    let cubin_min = compute_moe_cubin_scratch_bytes(u32::from(active_heads), admitted_rows);
+    if cubin_min == 0 || cubin_min > required {
+        return Err(DitError::InvalidArgument(format!(
+            "invalid MoE cubin scratch geometry for B={admitted_rows}, H={active_heads}: cubin={cubin_min} B vs ABI required={required} B"
+        )));
+    }
+    Ok(required)
+}
+
 /// Pure-CPU deterministic MoE cubin scratch calculation matching `native/moe/driver.cc::layout`
 /// and `magi2_runtime.cu::compute_cubin_scratch_layout` byte-for-byte.
 pub fn compute_moe_cubin_scratch_bytes(heads: u32, admitted_rows: u32) -> u64 {
@@ -524,49 +556,65 @@ pub fn plan_runtime_workspace(spec: &Magi2WorkspaceSpec) -> Result<Magi2Workspac
     p.cublas_ws_bytes = cublas_ws;
     p.cublas_ws_offset = push(cublas_ws)?;
 
+    let checked_mul = |a: u64, b: u64| -> Result<u64, DitError> {
+        a.checked_mul(b)
+            .ok_or_else(|| DitError::InvalidArgument("workspace size overflow".into()))
+    };
+
     let s_loc = spec.max_local_rows;
     let s_tot = spec.max_total_rows;
     let s_kv = spec.max_kv_rows.max(s_tot);
     let hdim = u64::from(spec.hidden_dim);
-    let wide = 4 * hdim;
-    let q_dim = u64::from(spec.num_heads_q) * u64::from(spec.head_dim);
-    let kv_dim = u64::from(spec.num_heads_kv) * u64::from(spec.head_dim);
-    let qkv_dim = q_dim + 2 * kv_dim;
+    let wide = checked_mul(4, hdim)?;
+    let q_dim = checked_mul(u64::from(spec.num_heads_q), u64::from(spec.head_dim))?;
+    let kv_dim = checked_mul(u64::from(spec.num_heads_kv), u64::from(spec.head_dim))?;
+    let qkv_dim = q_dim
+        .checked_add(checked_mul(2, kv_dim)?)
+        .ok_or_else(|| DitError::InvalidArgument("workspace qkv_dim overflow".into()))?;
 
-    p.residual_a_offset = push(s_loc * wide * 2)?;
-    p.residual_b_offset = push(s_loc * wide * 2)?;
-    p.branch_inp_offset = push(s_loc * hdim * 2)?;
-    p.branch_out_offset = push(s_loc * hdim * 2)?;
-    p.branch_norm_offset = push(s_loc * hdim * 2)?;
+    p.residual_a_offset = push(checked_mul(s_loc, checked_mul(wide, 2)?)?)?;
+    p.residual_b_offset = push(checked_mul(s_loc, checked_mul(wide, 2)?)?)?;
+    p.branch_inp_offset = push(checked_mul(s_loc, checked_mul(hdim, 2)?)?)?;
+    p.branch_out_offset = push(checked_mul(s_loc, checked_mul(hdim, 2)?)?)?;
+    p.branch_norm_offset = push(checked_mul(s_loc, checked_mul(hdim, 2)?)?)?;
 
-    p.qkv_bf16_offset = push(s_loc * qkv_dim * 2)?;
-    p.q_norm_f32_offset = push(s_loc * q_dim * 4)?;
-    p.k_norm_f32_offset = push(s_loc * kv_dim * 4)?;
-    p.q_rope_bf16_offset = push(s_tot * q_dim * 2)?;
-    p.k_rope_bf16_offset = push(s_kv * kv_dim * 2)?;
-    p.v_seq_bf16_offset = push(s_kv * kv_dim * 2)?;
-    p.attn_out_bf16_offset = push(s_tot * q_dim * 2)?;
-    p.lse_f32_offset = push(s_tot * u64::from(spec.num_heads_q) * 4)?;
-    p.gate_f32_offset = push(s_loc * u64::from(spec.num_heads_q) * 4)?;
+    p.qkv_bf16_offset = push(checked_mul(s_loc, checked_mul(qkv_dim, 2)?)?)?;
+    p.q_norm_f32_offset = push(checked_mul(s_loc, checked_mul(q_dim, 4)?)?)?;
+    p.k_norm_f32_offset = push(checked_mul(s_loc, checked_mul(kv_dim, 4)?)?)?;
+    p.q_rope_bf16_offset = push(checked_mul(s_tot, checked_mul(q_dim, 2)?)?)?;
+    p.k_rope_bf16_offset = push(checked_mul(s_kv, checked_mul(kv_dim, 2)?)?)?;
+    p.v_seq_bf16_offset = push(checked_mul(s_kv, checked_mul(kv_dim, 2)?)?)?;
+    p.attn_out_bf16_offset = push(checked_mul(s_tot, checked_mul(q_dim, 2)?)?)?;
+    p.lse_f32_offset = push(checked_mul(s_tot, checked_mul(u64::from(spec.num_heads_q), 4)?)?)?;
+    p.gate_f32_offset = push(checked_mul(s_loc, checked_mul(u64::from(spec.num_heads_q), 4)?)?)?;
 
     let fp8_blocks_per_head = if spec.head_dim >= 128 {
         u64::from(spec.head_dim / 128)
     } else {
         1
     };
-    p.smooth_k_mean_f32_offset = push(kv_dim * 4)?;
-    p.sinks_eff_f32_offset = push(s_tot * u64::from(spec.num_heads_q) * 4)?;
-    p.fp8_q_offset = push(s_tot * q_dim)?;
-    p.fp8_k_offset = push(s_kv * kv_dim)?;
-    p.fp8_v_offset = push(s_kv * kv_dim)?;
-    p.fp8_q_scales_offset = push(s_tot * u64::from(spec.num_heads_q) * fp8_blocks_per_head * 4)?;
-    p.fp8_k_scales_offset = push(s_kv * u64::from(spec.num_heads_kv) * fp8_blocks_per_head * 4)?;
-    p.fp8_v_scales_offset = push(s_kv * u64::from(spec.num_heads_kv) * fp8_blocks_per_head * 4)?;
+    p.smooth_k_mean_f32_offset = push(checked_mul(kv_dim, 4)?)?;
+    p.sinks_eff_f32_offset = push(checked_mul(s_tot, checked_mul(u64::from(spec.num_heads_q), 4)?)?)?;
+    p.fp8_q_offset = push(checked_mul(s_tot, q_dim)?)?;
+    p.fp8_k_offset = push(checked_mul(s_kv, kv_dim)?)?;
+    p.fp8_v_offset = push(checked_mul(s_kv, kv_dim)?)?;
+    p.fp8_q_scales_offset = push(checked_mul(
+        s_tot,
+        checked_mul(u64::from(spec.num_heads_q), checked_mul(fp8_blocks_per_head, 4)?)?,
+    )?)?;
+    p.fp8_k_scales_offset = push(checked_mul(
+        s_kv,
+        checked_mul(u64::from(spec.num_heads_kv), checked_mul(fp8_blocks_per_head, 4)?)?,
+    )?)?;
+    p.fp8_v_scales_offset = push(checked_mul(
+        s_kv,
+        checked_mul(u64::from(spec.num_heads_kv), checked_mul(fp8_blocks_per_head, 4)?)?,
+    )?)?;
 
-    p.mhc_rms_inv_f32_offset = push(s_loc * 4)?;
-    p.mhc_logits_f32_offset = push(s_loc * 24 * 4)?;
-    p.mhc_h_post_bf16_offset = push(s_loc * 4 * 2)?;
-    p.mhc_h_res_bf16_offset = push(s_loc * 16 * 2)?;
+    p.mhc_rms_inv_f32_offset = push(checked_mul(s_loc, 4)?)?;
+    p.mhc_logits_f32_offset = push(checked_mul(s_loc, 24 * 4)?)?;
+    p.mhc_h_post_bf16_offset = push(checked_mul(s_loc, 4 * 2)?)?;
+    p.mhc_h_res_bf16_offset = push(checked_mul(s_loc, 16 * 2)?)?;
 
     let mm_chunk = if spec.mm_chunk_rows > 0 {
         u64::from(spec.mm_chunk_rows)
@@ -574,36 +622,53 @@ pub fn plan_runtime_workspace(spec: &Magi2WorkspaceSpec) -> Result<Magi2Workspac
         8192
     };
     let inter = u64::from(spec.inter_dim);
-    p.mm_gate_up_bf16_offset = push(mm_chunk * 2 * inter * 2)?;
-    p.mm_act_bf16_offset = push(mm_chunk * inter * 2)?;
-    p.f32_gemm_cast_offset = push(mm_chunk * wide * 4)?;
+    p.mm_gate_up_bf16_offset = push(checked_mul(mm_chunk, checked_mul(2 * inter, 2)?)?)?;
+    p.mm_act_bf16_offset = push(checked_mul(mm_chunk, checked_mul(inter, 2)?)?)?;
+    p.f32_gemm_cast_offset = push(checked_mul(mm_chunk, checked_mul(wide, 4)?)?)?;
 
     let wave_cap = if spec.moe_wave_cap > 0 {
         u64::from(spec.moe_wave_cap)
     } else {
         8192
     };
-    let split_bytes = wave_cap * 16 * 512 * 2;
+    let split_bytes = checked_mul(wave_cap, 16 * 512 * 2)?;
     p.moe_split_bf16_offset = push(split_bytes)?;
     p.moe_merged_bf16_offset = push(split_bytes)?;
 
     if spec.local_moe_heads > 0 {
-        let moe_s = compute_moe_cubin_scratch_bytes(spec.local_moe_heads, wave_cap as u32);
-        if moe_s == 0 {
-            return Err(DitError::InvalidArgument(
-                "invalid local_moe_heads / moe_wave_cap for cubin scratch".into(),
-            ));
-        }
+        let wave_cap_u32 = u32::try_from(wave_cap)
+            .map_err(|_| DitError::InvalidArgument("moe_wave_cap exceeds u32".into()))?;
+        let local_heads_u8 = u8::try_from(spec.local_moe_heads)
+            .map_err(|_| DitError::InvalidArgument("local_moe_heads exceeds u8".into()))?;
+        let moe_s = required_moe_scratch_bytes(wave_cap_u32, local_heads_u8)?;
         p.moe_scratch_bytes = moe_s;
         p.moe_scratch_offset = push(moe_s)?;
+
+        let local_io_raw = checked_mul(wave_cap, checked_mul(u64::from(local_heads_u8), 512 * 2)?)?;
+        let local_io = align_up_u64(local_io_raw, MAGI_MOE_WEIGHT_ALIGN)
+            .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+        p.moe_local_io_bytes = local_io;
+        p.moe_local_in_offset = push(local_io)?;
+        p.moe_local_out_offset = push(local_io)?;
     } else {
         p.moe_scratch_bytes = 0;
         p.moe_scratch_offset = push(0)?;
+        p.moe_local_io_bytes = 0;
+        p.moe_local_in_offset = push(0)?;
+        p.moe_local_out_offset = push(0)?;
     }
     p.moe_status_offset = push(std::mem::size_of::<magi2_core::MagiMoeV1DeviceStatus>() as u64)?;
 
     if spec.rtx_count >= 2 {
-        let staging = s_loc * (qkv_dim + q_dim) * 2;
+        let staging = checked_mul(
+            s_loc,
+            checked_mul(
+                qkv_dim
+                    .checked_add(q_dim)
+                    .ok_or_else(|| DitError::InvalidArgument("staging dim overflow".into()))?,
+                2,
+            )?,
+        )?;
         p.p2p_staging_bytes = staging;
         p.p2p_staging_tx_offset = push(staging)?;
         p.p2p_staging_rx_offset = push(staging)?;
@@ -614,12 +679,12 @@ pub fn plan_runtime_workspace(spec: &Magi2WorkspaceSpec) -> Result<Magi2Workspac
         p.p2p_staging_rx_offset = off;
     }
 
-    p.perm_i32_offset = push(s_tot * 4)?;
-    p.inv_perm_i32_offset = push(s_tot * 4)?;
-    p.rope_96_f32_offset = push(s_tot * 96 * 4)?;
-    p.raw_t_f32_offset = push(s_tot * 4)?;
-    p.moe_shared_out_offset = push(s_loc * hdim * 2)?;
-    p.moe_specific_out_offset = push(s_loc * hdim * 2)?;
+    p.perm_i32_offset = push(checked_mul(s_tot, 4)?)?;
+    p.inv_perm_i32_offset = push(checked_mul(s_tot, 4)?)?;
+    p.rope_96_f32_offset = push(checked_mul(s_tot, 96 * 4)?)?;
+    p.raw_t_f32_offset = push(checked_mul(s_tot, 4)?)?;
+    p.moe_shared_out_offset = push(checked_mul(s_loc, checked_mul(hdim, 2)?)?)?;
+    p.moe_specific_out_offset = push(checked_mul(s_loc, checked_mul(hdim, 2)?)?)?;
 
     p.total_bytes = push(0)?;
     Ok(p)
@@ -741,6 +806,7 @@ pub unsafe fn cuda_p2p_copy_async(
     byte_len: u64,
     stream: *mut c_void,
 ) -> Result<(), DitError> {
+    validate_non_null_stream("magi2_p2p_copy_async", stream)?;
     let rc = magi2_p2p_copy_async(dst_ptr, dst_device, src_ptr, src_device, byte_len, stream);
     if rc != 0 {
         return Err(DitError::CudaOpFailed {
@@ -749,6 +815,65 @@ pub unsafe fn cuda_p2p_copy_async(
         });
     }
     Ok(())
+}
+
+/// Owned non-blocking CUDA compute stream (`cudaStreamNonBlocking`) with RAII sync+destroy.
+#[cfg(feature = "cuda-ops")]
+pub struct CudaStreamHandle {
+    device_id: i32,
+    raw: *mut c_void,
+}
+
+#[cfg(feature = "cuda-ops")]
+unsafe impl Send for CudaStreamHandle {}
+#[cfg(feature = "cuda-ops")]
+unsafe impl Sync for CudaStreamHandle {}
+
+#[cfg(feature = "cuda-ops")]
+impl CudaStreamHandle {
+    pub fn create(device_id: i32) -> Result<Self, DitError> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: initializes non-blocking CUDA stream on `device_id`.
+        let rc = unsafe { magi2_runtime_stream_create(device_id, &mut raw) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_stream_create",
+                code: rc,
+            });
+        }
+        validate_non_null_stream("magi2_runtime_stream_create", raw)?;
+        Ok(Self { device_id, raw })
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.raw
+    }
+
+    pub fn sync(&self) -> Result<(), DitError> {
+        validate_non_null_stream("magi2_runtime_stream_synchronize", self.raw)?;
+        // SAFETY: `self.raw` is a live owned stream until Drop.
+        let rc = unsafe { magi2_runtime_stream_synchronize(self.device_id, self.raw) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_stream_synchronize",
+                code: rc,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda-ops")]
+impl Drop for CudaStreamHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: exclusively owned stream; syncs and destroys on `device_id`.
+            unsafe {
+                let _ = magi2_runtime_stream_destroy(self.device_id, self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Owned single preplanned device static weight arena (strictly quantized NVFP4 for Shards 2..37!).
@@ -769,6 +894,7 @@ impl CudaWeightArena {
         checkpoint_dir: &Path,
         stream: *mut c_void,
     ) -> Result<Self, DitError> {
+        validate_non_null_stream("CudaWeightArena::allocate_and_load", stream)?;
         plan.verify_disjoint_and_aligned()?;
         let mut device_ptr = 0u64;
         // SAFETY: allocates single contiguous device buffer of verified size.
@@ -858,6 +984,15 @@ impl CudaRuntimeHandle {
                 code: prc,
             });
         }
+        let raw_stream = unsafe { magi2_runtime_stream(ctx) };
+        if raw_stream.is_null() {
+            unsafe {
+                let _ = magi2_runtime_destroy(ctx);
+            }
+            return Err(DitError::InvalidArgument(
+                "magi2_runtime_create returned null CUDA stream".into(),
+            ));
+        }
         Ok(Self {
             ctx,
             device_id,
@@ -946,6 +1081,7 @@ impl CudaMoeCubin {
         expected_head_mask: u16,
         seq: u64,
     ) -> Result<(), DitError> {
+        validate_non_null_stream("CudaMoeCubin::launch", stream)?;
         desc.validate(Some(expected_head_mask))?;
         let rc = magi2_moe_cubin_launch(self.handle, stream, desc, seq);
         if rc != 0 {
@@ -1203,13 +1339,51 @@ mod tests {
         assert!(plan_rs.p2p_staging_bytes > 0);
 
         let cubin_scratch = compute_moe_cubin_scratch_bytes(2, 8192);
-        assert_eq!(cubin_scratch, plan_rs.moe_scratch_bytes);
-        // Must fit cleanly inside magi2_core::required_scratch_bytes(8192, 2)!
         let core_req = magi2_core::required_scratch_bytes(8192, 2).unwrap();
+        assert_eq!(core_req, 371_924_736);
+        assert_eq!(
+            plan_rs.moe_scratch_bytes, core_req,
+            "workspace moe_scratch_bytes MUST match authoritative abi::required_scratch_bytes"
+        );
         assert!(
-            cubin_scratch <= core_req,
+            cubin_scratch > 0 && cubin_scratch <= core_req,
             "cubin scratch {cubin_scratch} exceeds magi2_core required {core_req}"
         );
+        assert_eq!(plan_rs.moe_local_io_bytes, 8192 * 2 * 512 * 2);
+        assert!(plan_rs.moe_local_out_offset >= plan_rs.moe_local_in_offset + plan_rs.moe_local_io_bytes);
+
+        // Single-RTX with local MoE heads MUST still allocate non-overlapping local IO buffers!
+        let spec_1rtx = Magi2WorkspaceSpec::canonical_magi2(58_288, 58_288, 58_288, 8192, 4, 1);
+        let plan_1rtx = plan_runtime_workspace(&spec_1rtx).expect("1xRTX workspace plan");
+        assert_eq!(
+            plan_1rtx.moe_scratch_bytes,
+            magi2_core::required_scratch_bytes(8192, 4).unwrap()
+        );
+        assert_eq!(plan_1rtx.p2p_staging_bytes, 0);
+        assert_eq!(plan_1rtx.moe_local_io_bytes, 8192 * 4 * 512 * 2);
+        assert_ne!(plan_1rtx.moe_local_in_offset, plan_1rtx.moe_local_out_offset);
+
+        // Validate scratch monotonicity & C/Rust parity across B=1..8192, H=2,4,12,16
+        for b in [1u32, 4, 64, 512, 4096, 8192] {
+            for h in [2u8, 4, 12, 16] {
+                let req = required_moe_scratch_bytes(b, h).unwrap();
+                let abi_req = magi2_core::required_scratch_bytes(b, h).unwrap();
+                let cubin_req = compute_moe_cubin_scratch_bytes(u32::from(h), b);
+                assert_eq!(req, abi_req);
+                assert!(cubin_req > 0 && cubin_req <= req);
+                #[cfg(feature = "cuda-ops")]
+                {
+                    let c_abi_req = unsafe { magi2_moe_required_scratch_bytes(b, u32::from(h)) };
+                    assert_eq!(c_abi_req, abi_req, "C/Rust ABI scratch mismatch for B={b}, H={h}");
+                    let c_cubin_req = unsafe { magi2_moe_cubin_scratch_bytes(u32::from(h), b) };
+                    assert_eq!(c_cubin_req, cubin_req);
+                }
+            }
+        }
+
+        // Null stream rejection contract (zero GPU calls!)
+        assert!(validate_non_null_stream("test_op", std::ptr::null_mut()).is_err());
+        assert!(validate_non_null_stream("test_op", 0x1000usize as *mut c_void).is_ok());
 
         #[cfg(feature = "cuda-ops")]
         {
@@ -1222,8 +1396,71 @@ mod tests {
             assert_eq!(rc, 0);
             assert_eq!(plan_c, plan_rs, "Rust & C workspace plans must match byte-for-byte!");
 
+            let mut plan_1rtx_c = Magi2WorkspacePlan::default();
+            let rc1 = unsafe { magi2_runtime_plan_workspace(&spec_1rtx, &mut plan_1rtx_c) };
+            assert_eq!(rc1, 0);
+            assert_eq!(plan_1rtx_c, plan_1rtx);
+
             let c_scratch = unsafe { magi2_moe_cubin_scratch_bytes(2, 8192) };
             assert_eq!(c_scratch, cubin_scratch);
+
+            // Direct native FFI null-stream rejection checks (return -1 BEFORE any CUDA call -> zero GPU touch!)
+            let fake_handle = 0x1000usize as *mut c_void;
+            let fake_desc = MagiMoeV1Descriptor::default();
+            let mut host_byte = [0u8; 16];
+            unsafe {
+                assert_eq!(
+                    magi2_moe_cubin_launch(fake_handle, std::ptr::null_mut(), &fake_desc, 0),
+                    -1
+                );
+                assert_eq!(
+                    magi2_moe_cubin_mark_trailer(
+                        fake_handle,
+                        std::ptr::null_mut(),
+                        0x1000,
+                        0,
+                        0,
+                        0x2000
+                    ),
+                    -1
+                );
+                assert_eq!(
+                    magi2_runtime_upload_arena_slice(
+                        0,
+                        0x1000,
+                        0,
+                        host_byte.as_ptr().cast::<c_void>(),
+                        16,
+                        std::ptr::null_mut()
+                    ),
+                    -1
+                );
+                assert_eq!(
+                    magi2_runtime_download_slice(
+                        0,
+                        host_byte.as_mut_ptr().cast::<c_void>(),
+                        0x1000,
+                        16,
+                        std::ptr::null_mut()
+                    ),
+                    -1
+                );
+                assert_eq!(
+                    magi2_runtime_stream_synchronize(0, std::ptr::null_mut()),
+                    -1
+                );
+                assert_eq!(
+                    magi2_p2p_copy_async(
+                        0x1000usize as *mut c_void,
+                        1,
+                        0x2000usize as *const c_void,
+                        0,
+                        16,
+                        std::ptr::null_mut()
+                    ),
+                    -1
+                );
+            }
         }
     }
 

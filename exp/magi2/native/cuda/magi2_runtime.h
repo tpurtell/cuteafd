@@ -86,6 +86,9 @@ typedef struct Magi2WorkspacePlan {
     uint64_t moe_merged_bf16_offset;
     uint64_t moe_scratch_offset;
     uint64_t moe_scratch_bytes;
+    uint64_t moe_local_in_offset;
+    uint64_t moe_local_out_offset;
+    uint64_t moe_local_io_bytes;
     uint64_t moe_status_offset;
     uint64_t p2p_staging_tx_offset;
     uint64_t p2p_staging_rx_offset;
@@ -115,6 +118,17 @@ int magi2_runtime_plan_workspace(
 uint64_t magi2_moe_cubin_scratch_bytes(
     uint32_t heads,
     uint32_t admitted_rows);
+
+/* Authoritative frozen MagiMoeV1 minimum scratch bytes matching
+ * `magi2_core::abi::required_scratch_bytes(admitted_rows, active_heads)` byte-for-byte. */
+uint64_t magi2_moe_required_scratch_bytes(
+    uint32_t admitted_rows,
+    uint32_t active_heads);
+
+/* Non-blocking CUDA stream lifecycle helpers (for standalone Spark worker sessions & P2P sync). */
+int magi2_runtime_stream_create(int32_t device_id, void** out_stream);
+int magi2_runtime_stream_destroy(int32_t device_id, void* stream);
+int magi2_runtime_stream_synchronize(int32_t device_id, void* stream);
 
 /* Runtime context & single preplanned static weight arena lifecycle. */
 int magi2_runtime_create(

@@ -2,7 +2,7 @@
 //! across `0+16`, `4+12`, `6+10` head splits, balanced wave scheduling (`B = 8192` default),
 //! Spark 0/1 companion residency, fail-closed capacity refusal, and `[UNQUALIFIED_WORK]` warnings.
 
-use crate::abi::required_scratch_bytes;
+use crate::abi::{required_scratch_bytes, MAGI_MOE_WEIGHT_ALIGN};
 use crate::config::{
     NUM_LAYERS, NUM_MOE_HEADS, NUM_MOE_LAYERS, ROUTED_HEAD_ALL_LAYERS_BYTES,
     ROUTER_ALL_HEADS_ALL_LAYERS_BYTES, ROUTER_HEAD_ALL_LAYERS_BYTES, SHARD1_BF16_BYTES,
@@ -577,7 +577,8 @@ fn build_plan_for_heads(
             edit_state_bytes,
         )?;
 
-        // Local RTX NVFP4 MoE heads + local scratch when local_heads > 0
+        // Local RTX NVFP4 MoE heads + local scratch & status when local_heads > 0
+        // (sized directly from authoritative `abi::required_scratch_bytes(wave_cap, local_heads)`!)
         if local_heads > 0 {
             let local_expert_bytes = (local_heads as u64) * ROUTED_HEAD_ALL_LAYERS_BYTES;
             ledger.charge(
@@ -585,12 +586,17 @@ fn build_plan_for_heads(
                 MemoryCategory::Experts,
                 local_expert_bytes,
             )?;
-            let local_scratch = required_scratch_bytes(waves.max_rows_per_wave, local_heads)
+            let local_scratch = required_scratch_bytes(req.wave_cap, local_heads)
                 .map_err(|e| PlanError::InvalidRequest(e.to_string()))?;
             ledger.charge(
                 "magi2/moe/rtx_local_scratch",
                 MemoryCategory::Workspace,
                 local_scratch,
+            )?;
+            ledger.charge(
+                "magi2/moe/device_status",
+                MemoryCategory::Workspace,
+                MAGI_MOE_WEIGHT_ALIGN,
             )?;
         }
 
@@ -629,16 +635,26 @@ fn build_plan_for_heads(
         )?;
 
         if h_owned > 0 {
-            let scratch = required_scratch_bytes(waves.max_rows_per_wave, h_owned)
+            let scratch = required_scratch_bytes(req.wave_cap, h_owned)
                 .map_err(|e| PlanError::InvalidRequest(e.to_string()))?;
-            let io_slots = 2
-                * (M2AF_RING_DEPTH as u64)
-                * ((waves.max_rows_per_wave as u64) * (h_owned as u64) * M2AF_BF16_HEAD_ROW_BYTES
-                    + (req.rtx_count as u64) * M2AF_FRAMING_BYTES);
+            let per_slot = (u64::from(req.wave_cap))
+                .checked_mul(u64::from(h_owned))
+                .and_then(|v| v.checked_mul(M2AF_BF16_HEAD_ROW_BYTES))
+                .and_then(|v| v.checked_add(u64::from(req.rtx_count) * M2AF_FRAMING_BYTES))
+                .ok_or(PlanError::Overflow("spark io_slots"))?;
+            let io_slots = 2u64
+                .checked_mul(u64::from(M2AF_RING_DEPTH))
+                .and_then(|v| v.checked_mul(per_slot))
+                .ok_or(PlanError::Overflow("spark io_slots total"))?;
             ledger.charge(
                 "magi2/moe/wave_scratch",
                 MemoryCategory::Workspace,
                 scratch,
+            )?;
+            ledger.charge(
+                "magi2/moe/device_status",
+                MemoryCategory::Workspace,
+                MAGI_MOE_WEIGHT_ALIGN,
             )?;
             ledger.charge(
                 "magi2/rdma/io_slots",

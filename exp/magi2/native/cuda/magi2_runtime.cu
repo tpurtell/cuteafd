@@ -756,6 +756,7 @@ struct Magi2MoeCubinHandle {
     CUfunction fn_combine;
     CUfunction fn_trailer;
     CUfunction fn_finish;
+    int32_t device_id;
     int32_t sm;
 };
 
@@ -775,6 +776,72 @@ void magi2_runtime_abi_info(
 uint64_t magi2_moe_cubin_scratch_bytes(uint32_t heads, uint32_t admitted_rows) {
     CubinScratch s{};
     return compute_cubin_scratch_layout(heads, admitted_rows, 0u, s);
+}
+
+uint64_t magi2_moe_required_scratch_bytes(uint32_t admitted_rows, uint32_t active_heads) {
+    if (admitted_rows == 0u || active_heads == 0u || active_heads > MAGI_MOE_MAX_HEADS) {
+        return 0ull;
+    }
+    const uint64_t b = static_cast<uint64_t>(admitted_rows);
+    const uint64_t h = static_cast<uint64_t>(active_heads);
+    uint64_t u = 0ull, p_route = 0ull, tail_pad = 0ull, d_raw = 0ull, d_plus = 0ull;
+    if (!checked_mul_u64(b, h, &u)) return 0ull;
+    if (!checked_mul_u64(u, 8ull, &p_route)) return 0ull;
+    if (!checked_mul_u64(63ull * 256ull, h, &tail_pad)) return 0ull;
+    if (!checked_add_u64(p_route, tail_pad, &d_raw)) return 0ull;
+    if (!checked_add_u64(d_raw, 127ull, &d_plus)) return 0ull;
+    const uint64_t d = d_plus & ~127ull;
+
+    uint64_t packed_a_hidden = 0ull, routed_out = 0ull, outer_d = 0ull;
+    uint64_t route_recs = 0ull, hist_scan = 0ull, task_table = 0ull;
+    if (!checked_mul_u64(1440ull, d, &packed_a_hidden)) return 0ull;
+    if (!checked_mul_u64(1024ull, p_route, &routed_out)) return 0ull;
+    if (!checked_mul_u64(4ull, u, &outer_d)) return 0ull;
+    if (!checked_mul_u64(18ull, p_route, &route_recs)) return 0ull;
+    if (!checked_mul_u64(256ull * 16ull, h, &hist_scan)) return 0ull;
+    if (!checked_mul_u64(d / 64ull, 32ull, &task_table)) return 0ull;
+
+    uint64_t sum = 0ull;
+    if (!checked_add_u64(packed_a_hidden, routed_out, &sum)) return 0ull;
+    if (!checked_add_u64(sum, outer_d, &sum)) return 0ull;
+    if (!checked_add_u64(sum, route_recs, &sum)) return 0ull;
+    if (!checked_add_u64(sum, hist_scan, &sum)) return 0ull;
+    if (!checked_add_u64(sum, task_table, &sum)) return 0ull;
+
+    uint64_t align_plus = 0ull;
+    if (!checked_add_u64(sum, static_cast<uint64_t>(MAGI_MOE_WEIGHT_ALIGN) - 1ull, &align_plus)) {
+        return 0ull;
+    }
+    return align_plus & ~(static_cast<uint64_t>(MAGI_MOE_WEIGHT_ALIGN) - 1ull);
+}
+
+int magi2_runtime_stream_create(int32_t device_id, void** out_stream) {
+    if (out_stream == nullptr) return -1;
+    *out_stream = nullptr;
+    int rc = check_cuda(cudaSetDevice(device_id));
+    if (rc != 0) return rc;
+    cudaStream_t s = nullptr;
+    rc = check_cuda(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    if (rc != 0) return rc;
+    *out_stream = static_cast<void*>(s);
+    return 0;
+}
+
+int magi2_runtime_stream_destroy(int32_t device_id, void* stream) {
+    if (stream == nullptr) return 0;
+    int first_err = check_cuda(cudaSetDevice(device_id));
+    int rc = check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    if (rc != 0 && first_err == 0) first_err = rc;
+    rc = check_cuda(cudaStreamDestroy(static_cast<cudaStream_t>(stream)));
+    if (rc != 0 && first_err == 0) first_err = rc;
+    return first_err;
+}
+
+int magi2_runtime_stream_synchronize(int32_t device_id, void* stream) {
+    if (stream == nullptr) return -1;
+    int rc = check_cuda(cudaSetDevice(device_id));
+    if (rc != 0) return rc;
+    return check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 }
 
 int magi2_runtime_plan_workspace(
@@ -863,10 +930,10 @@ int magi2_runtime_plan_workspace(
     if (!push(tmp, &p.fp8_v_scales_offset)) return -3;
 
     // mHC buffers
-    if (!push(s_loc * 4ull, &p.mhc_rms_inv_f32_offset)) return -3;
-    if (!push(s_loc * 24ull * 4ull, &p.mhc_logits_f32_offset)) return -3;
-    if (!push(s_loc * 4ull * 2ull, &p.mhc_h_post_bf16_offset)) return -3;
-    if (!push(s_loc * 16ull * 2ull, &p.mhc_h_res_bf16_offset)) return -3;
+    if (!checked_mul_u64(s_loc, 4ull, &tmp) || !push(tmp, &p.mhc_rms_inv_f32_offset)) return -3;
+    if (!checked_mul_u64(s_loc, 24ull * 4ull, &tmp) || !push(tmp, &p.mhc_logits_f32_offset)) return -3;
+    if (!checked_mul_u64(s_loc, 4ull * 2ull, &tmp) || !push(tmp, &p.mhc_h_post_bf16_offset)) return -3;
+    if (!checked_mul_u64(s_loc, 16ull * 2ull, &tmp) || !push(tmp, &p.mhc_h_res_bf16_offset)) return -3;
 
     // Row-chunked mm_layer MLP buffers + BF16->F32 GEMM cast staging (bounded by mm_chunk_rows!)
     const uint64_t mm_chunk = (spec->mm_chunk_rows > 0u) ? static_cast<uint64_t>(spec->mm_chunk_rows) : 8192ull;
@@ -879,21 +946,38 @@ int magi2_runtime_plan_workspace(
     if (!checked_mul_u64(mm_chunk, wide * 4ull, &tmp)) return -3;
     if (!push(tmp, &p.f32_gemm_cast_offset)) return -3;
 
-    // MoE split/merged wave buffers & MagiMoeV1 cubin scratch
+    // MoE split/merged wave buffers, authoritative ABI scratch, and dedicated local-head packed IO
     const uint64_t wave_cap = (spec->moe_wave_cap > 0u) ? static_cast<uint64_t>(spec->moe_wave_cap) : 8192ull;
-    const uint64_t split_bytes = wave_cap * 16ull * 512ull * 2ull;
+    uint64_t split_bytes = 0ull;
+    if (!checked_mul_u64(wave_cap, 16ull * 512ull * 2ull, &split_bytes)) return -3;
     if (!push(split_bytes, &p.moe_split_bf16_offset)) return -3;
     if (!push(split_bytes, &p.moe_merged_bf16_offset)) return -3;
 
     if (spec->local_moe_heads > 0u) {
-        const uint64_t moe_s = magi2_moe_cubin_scratch_bytes(
+        if (wave_cap > 16384ull || spec->local_moe_heads > MAGI_MOE_MAX_HEADS) return -4;
+        const uint64_t req_s = magi2_moe_required_scratch_bytes(
+            static_cast<uint32_t>(wave_cap), spec->local_moe_heads);
+        const uint64_t cubin_s = magi2_moe_cubin_scratch_bytes(
             spec->local_moe_heads, static_cast<uint32_t>(wave_cap));
-        if (moe_s == 0ull) return -4;
-        p.moe_scratch_bytes = moe_s;
-        if (!push(moe_s, &p.moe_scratch_offset)) return -3;
+        if (req_s == 0ull || cubin_s == 0ull || cubin_s > req_s) return -4;
+        p.moe_scratch_bytes = req_s;
+        if (!push(req_s, &p.moe_scratch_offset)) return -3;
+
+        uint64_t local_io_raw = 0ull;
+        if (!checked_mul_u64(wave_cap, static_cast<uint64_t>(spec->local_moe_heads) * 512ull * 2ull, &local_io_raw)) {
+            return -3;
+        }
+        const uint64_t local_io = align_up_256(local_io_raw);
+        if (local_io < local_io_raw) return -3;
+        p.moe_local_io_bytes = local_io;
+        if (!push(local_io, &p.moe_local_in_offset)) return -3;
+        if (!push(local_io, &p.moe_local_out_offset)) return -3;
     } else {
         p.moe_scratch_bytes = 0ull;
         p.moe_scratch_offset = align_up_256(cursor);
+        p.moe_local_io_bytes = 0ull;
+        p.moe_local_in_offset = align_up_256(cursor);
+        p.moe_local_out_offset = align_up_256(cursor);
     }
     if (!push(static_cast<uint64_t>(sizeof(MagiMoeV1DeviceStatus)), &p.moe_status_offset)) return -3;
 
@@ -909,13 +993,19 @@ int magi2_runtime_plan_workspace(
         p.p2p_staging_rx_offset = align_up_256(cursor);
     }
 
-    if (!push(s_tot * 4ull, &p.perm_i32_offset) ||
-        !push(s_tot * 4ull, &p.inv_perm_i32_offset) ||
-        !push(s_tot * 96ull * 4ull, &p.rope_96_f32_offset) ||
-        !push(s_tot * 4ull, &p.raw_t_f32_offset) ||
-        !push(s_loc * hdim * 2ull, &p.moe_shared_out_offset) ||
-        !push(s_loc * hdim * 2ull, &p.moe_specific_out_offset)) {
-        return -2;
+    uint64_t perm_bytes = 0ull, rope_bytes = 0ull, moe_aux_bytes = 0ull;
+    if (!checked_mul_u64(s_tot, 4ull, &perm_bytes) ||
+        !checked_mul_u64(s_tot, 96ull * 4ull, &rope_bytes) ||
+        !checked_mul_u64(s_loc, hdim * 2ull, &moe_aux_bytes)) {
+        return -3;
+    }
+    if (!push(perm_bytes, &p.perm_i32_offset) ||
+        !push(perm_bytes, &p.inv_perm_i32_offset) ||
+        !push(rope_bytes, &p.rope_96_f32_offset) ||
+        !push(perm_bytes, &p.raw_t_f32_offset) ||
+        !push(moe_aux_bytes, &p.moe_shared_out_offset) ||
+        !push(moe_aux_bytes, &p.moe_specific_out_offset)) {
+        return -3;
     }
 
     p.total_bytes = align_up_256(cursor);
@@ -1047,20 +1137,19 @@ int magi2_runtime_upload_arena_slice(
     const void* host_src,
     uint64_t byte_len,
     void* stream) {
+    if (stream == nullptr) return -1;
     if (byte_len == 0ull) return 0;
     if (dst_device_ptr == 0ull || host_src == nullptr) return -1;
-    int rc = check_cuda(cudaSetDevice(device_id));
-    if (rc != 0) return rc;
     uint64_t dst_addr = 0ull;
     if (!checked_add_u64(dst_device_ptr, arena_offset, &dst_addr)) return -2;
+    uint64_t dst_end = 0ull;
+    if (!checked_add_u64(dst_addr, byte_len, &dst_end)) return -2;
+    int rc = check_cuda(cudaSetDevice(device_id));
+    if (rc != 0) return rc;
     void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dst_addr));
-    if (stream != nullptr) {
-        return check_cuda(cudaMemcpyAsync(
-            dst, host_src, static_cast<size_t>(byte_len), cudaMemcpyHostToDevice,
-            static_cast<cudaStream_t>(stream)));
-    }
-    return check_cuda(
-        cudaMemcpy(dst, host_src, static_cast<size_t>(byte_len), cudaMemcpyHostToDevice));
+    return check_cuda(cudaMemcpyAsync(
+        dst, host_src, static_cast<size_t>(byte_len), cudaMemcpyHostToDevice,
+        static_cast<cudaStream_t>(stream)));
 }
 
 int magi2_runtime_download_slice(
@@ -1069,18 +1158,17 @@ int magi2_runtime_download_slice(
     uint64_t src_device_ptr,
     uint64_t byte_len,
     void* stream) {
+    if (stream == nullptr) return -1;
     if (byte_len == 0ull) return 0;
     if (host_dst == nullptr || src_device_ptr == 0ull) return -1;
+    uint64_t src_end = 0ull;
+    if (!checked_add_u64(src_device_ptr, byte_len, &src_end)) return -2;
     int rc = check_cuda(cudaSetDevice(device_id));
     if (rc != 0) return rc;
     const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(src_device_ptr));
-    if (stream != nullptr) {
-        return check_cuda(cudaMemcpyAsync(
-            host_dst, src, static_cast<size_t>(byte_len), cudaMemcpyDeviceToHost,
-            static_cast<cudaStream_t>(stream)));
-    }
-    return check_cuda(
-        cudaMemcpy(host_dst, src, static_cast<size_t>(byte_len), cudaMemcpyDeviceToHost));
+    return check_cuda(cudaMemcpyAsync(
+        host_dst, src, static_cast<size_t>(byte_len), cudaMemcpyDeviceToHost,
+        static_cast<cudaStream_t>(stream)));
 }
 
 // -----------------------------------------------------------------------------
@@ -1692,12 +1780,20 @@ int magi2_moe_cubin_load_data(
         return (cu_rc != CUDA_SUCCESS) ? static_cast<int>(cu_rc) : -3;
     }
 
+    int dev_id = 0;
+    rc = check_cuda(cudaGetDevice(&dev_id));
+    if (rc != 0) {
+        dlclose(api.lib_handle);
+        return rc;
+    }
+
     Magi2MoeCubinHandle* h = new (std::nothrow) Magi2MoeCubinHandle{};
     if (h == nullptr) {
         dlclose(api.lib_handle);
         return -12;
     }
     h->api = api;
+    h->device_id = dev_id;
     h->sm = expected_sm;
 
     cu_rc = h->api.cuModuleLoadData(&h->module, cubin_bytes);
@@ -1730,6 +1826,7 @@ int magi2_moe_cubin_load_data(
 
 int magi2_moe_cubin_unload(Magi2MoeCubinHandle* handle) {
     if (handle == nullptr) return 0;
+    (void)cudaSetDevice(handle->device_id);
     CUresult cu_rc = handle->api.cuModuleUnload(handle->module);
     if (handle->api.lib_handle != nullptr) {
         dlclose(handle->api.lib_handle);
@@ -1789,11 +1886,23 @@ int magi2_moe_cubin_launch(
             reinterpret_cast<const float*>(static_cast<uintptr_t>(hr.router_bias_ptr));
     }
 
+    uint64_t scratch_end = 0ull;
+    if (!checked_add_u64(desc->scratch_ptr, desc->scratch_bytes, &scratch_end)) {
+        return -5;
+    }
+    const uint64_t abi_min = magi2_moe_required_scratch_bytes(
+        desc->admitted_row_capacity, static_cast<uint32_t>(desc->active_head_count));
+    if (abi_min == 0ull || desc->scratch_bytes < abi_min) {
+        return -5;
+    }
     const uint64_t needed = compute_cubin_scratch_layout(
         args.wave.heads, args.wave.rows, static_cast<uintptr_t>(desc->scratch_ptr), args.tmp);
     if (needed == 0ull || desc->scratch_bytes < needed) {
         return -5;
     }
+
+    const int dev_rc = check_cuda(cudaSetDevice(handle->device_id));
+    if (dev_rc != 0) return dev_rc;
 
     CUstream cu_stream = static_cast<CUstream>(stream);
     const size_t zero_bytes =
@@ -1837,6 +1946,8 @@ int magi2_moe_cubin_mark_trailer(
         mode > 2u || status_ptr == 0ull || (status_ptr % 4ull) != 0ull) {
         return -1;
     }
+    const int dev_rc = check_cuda(cudaSetDevice(handle->device_id));
+    if (dev_rc != 0) return dev_rc;
     uintptr_t p = static_cast<uintptr_t>(trailer_ptr);
     uintptr_t bad = static_cast<uintptr_t>(status_ptr);
     void* params[] = {&p, &seq, &mode, &bad};
@@ -1872,6 +1983,7 @@ int magi2_p2p_copy_async(
     int32_t src_device,
     uint64_t byte_len,
     void* stream) {
+    if (stream == nullptr) return -1;
     if (byte_len == 0ull) return 0;
     if (dst_ptr == nullptr || src_ptr == nullptr) return -1;
     return check_cuda(cudaMemcpyPeerAsync(

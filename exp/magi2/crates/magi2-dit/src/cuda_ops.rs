@@ -309,6 +309,7 @@ pub unsafe fn launch_swiglu7_bf16(
     inter_dim: i32,
     stream: *mut c_void,
 ) -> Result<(), DitError> {
+    crate::cuda_runtime::validate_non_null_stream("magi2_swiglu7_bf16", stream)?;
     validate_device_launch_args(
         "magi2_swiglu7_bf16",
         rows,
@@ -390,6 +391,7 @@ pub unsafe fn launch_quant_qkv_fp8_e4m3_bf16(
     block_size: i32,
     stream: *mut c_void,
 ) -> Result<(), DitError> {
+    crate::cuda_runtime::validate_non_null_stream("magi2_quant_qkv_fp8_e4m3_bf16", stream)?;
     validate_device_launch_args(
         "magi2_quant_qkv_fp8_e4m3_bf16",
         rows,
@@ -435,6 +437,7 @@ pub unsafe fn launch_dequant_qkv_fp8_e4m3_bf16(
     block_size: i32,
     stream: *mut c_void,
 ) -> Result<(), DitError> {
+    crate::cuda_runtime::validate_non_null_stream("magi2_dequant_qkv_fp8_e4m3_bf16", stream)?;
     validate_device_launch_args(
         "magi2_dequant_qkv_fp8_e4m3_bf16",
         rows,
@@ -480,6 +483,7 @@ pub unsafe fn launch_quant_qkv_nvfp4_bf16(
     head_dim: i32,
     stream: *mut c_void,
 ) -> Result<(), DitError> {
+    crate::cuda_runtime::validate_non_null_stream("magi2_quant_qkv_nvfp4_bf16", stream)?;
     validate_device_launch_args(
         "magi2_quant_qkv_nvfp4_bf16",
         rows,
@@ -530,6 +534,7 @@ pub unsafe fn launch_dequant_qkv_nvfp4_bf16(
     head_dim: i32,
     stream: *mut c_void,
 ) -> Result<(), DitError> {
+    crate::cuda_runtime::validate_non_null_stream("magi2_dequant_qkv_nvfp4_bf16", stream)?;
     validate_device_launch_args(
         "magi2_dequant_qkv_nvfp4_bf16",
         rows,

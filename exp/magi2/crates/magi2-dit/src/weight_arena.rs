@@ -1220,11 +1220,17 @@ impl ClusterWeightArenaPlan {
 
                     if !owned_heads.is_empty() {
                         let local_scratch =
-                            required_scratch_bytes(waves.max_rows_per_wave, owned_heads.len() as u8)?;
+                            required_scratch_bytes(req.wave_cap, owned_heads.len() as u8)?;
                         l.charge(
                             "magi2/moe/rtx_local_scratch",
                             MemoryCategory::Workspace,
                             local_scratch,
+                        )
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                        l.charge(
+                            "magi2/moe/device_status",
+                            MemoryCategory::Workspace,
+                            MAGI_MOE_WEIGHT_ALIGN,
                         )
                         .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
                     }
@@ -1250,15 +1256,26 @@ impl ClusterWeightArenaPlan {
                     .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
                     if !owned_heads.is_empty() {
                         let h_owned = owned_heads.len() as u8;
-                        let scratch = required_scratch_bytes(waves.max_rows_per_wave, h_owned)?;
-                        let io_slots = 2
-                            * u64::from(M2AF_RING_DEPTH)
-                            * (u64::from(waves.max_rows_per_wave)
-                                * u64::from(h_owned)
-                                * M2AF_BF16_HEAD_ROW_BYTES
-                                + u64::from(req.rtx_count) * M2AF_FRAMING_BYTES);
+                        let scratch = required_scratch_bytes(req.wave_cap, h_owned)?;
+                        let per_slot = u64::from(req.wave_cap)
+                            .checked_mul(u64::from(h_owned))
+                            .and_then(|v| v.checked_mul(M2AF_BF16_HEAD_ROW_BYTES))
+                            .and_then(|v| {
+                                v.checked_add(u64::from(req.rtx_count) * M2AF_FRAMING_BYTES)
+                            })
+                            .ok_or_else(|| DitError::InvalidArgument("spark io_slots overflow".into()))?;
+                        let io_slots = 2u64
+                            .checked_mul(u64::from(M2AF_RING_DEPTH))
+                            .and_then(|v| v.checked_mul(per_slot))
+                            .ok_or_else(|| DitError::InvalidArgument("spark io_slots overflow".into()))?;
                         l.charge("magi2/moe/wave_scratch", MemoryCategory::Workspace, scratch)
                             .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                        l.charge(
+                            "magi2/moe/device_status",
+                            MemoryCategory::Workspace,
+                            MAGI_MOE_WEIGHT_ALIGN,
+                        )
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
                         l.charge("magi2/rdma/io_slots", MemoryCategory::Transport, io_slots)
                             .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
                     }

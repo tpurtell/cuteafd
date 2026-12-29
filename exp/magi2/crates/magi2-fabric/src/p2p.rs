@@ -84,7 +84,13 @@ impl CudaP2pPeerPair {
         let dst_ptr = self.staging_rx_ptrs[usize::from(dst_rtx)]
             .checked_add(dst_offset)
             .ok_or_else(|| FabricError::Transport("P2P dst ptr overflow".into()))?;
-        let stream = self.streams[usize::from(src_rtx)] as *mut libc::c_void;
+        let stream_u64 = self.streams[usize::from(src_rtx)];
+        if stream_u64 == 0 {
+            return Err(FabricError::Transport(format!(
+                "P2P src_rtx={src_rtx} has null CUDA stream (non-blocking stream required)"
+            )));
+        }
+        let stream = stream_u64 as *mut libc::c_void;
         magi2_dit::cuda_runtime::cuda_p2p_copy_async(
             dst_ptr as *mut libc::c_void,
             self.devices[usize::from(dst_rtx)],
@@ -203,8 +209,16 @@ impl CudaP2pUlyssesTransport {
                     }
                     let src_dev = pair.devices[usize::from(src_rtx)];
                     let dst_dev = pair.devices[usize::from(dst_rtx)];
-                    let src_stream = pair.streams[usize::from(src_rtx)] as *mut libc::c_void;
-                    let dst_stream = pair.streams[usize::from(dst_rtx)] as *mut libc::c_void;
+                    let src_stream_u64 = pair.streams[usize::from(src_rtx)];
+                    let dst_stream_u64 = pair.streams[usize::from(dst_rtx)];
+                    if src_stream_u64 == 0 || dst_stream_u64 == 0 {
+                        return Err(FabricError::Transport(
+                            "P2P staging requires non-null CUDA streams on both peer RTX ranks"
+                                .into(),
+                        ));
+                    }
+                    let src_stream = src_stream_u64 as *mut libc::c_void;
+                    let dst_stream = dst_stream_u64 as *mut libc::c_void;
                     // 1. Upload wire payload to src RTX TX staging
                     let rc1 = unsafe {
                         magi2_dit::cuda_runtime::magi2_runtime_upload_arena_slice(
@@ -221,9 +235,20 @@ impl CudaP2pUlyssesTransport {
                             "P2P upload staging failed with rc={rc1}"
                         )));
                     }
-                    // 2. Real `cudaMemcpyPeerAsync` across PCIe P2P into dst RTX RX staging!
+                    // 2. Real `cudaMemcpyPeerAsync` across PCIe P2P into dst RTX RX staging,
+                    //    then synchronize `src_stream` so RX staging is visible to `dst_stream`!
                     unsafe { pair.copy_device_peer_async(src_rtx, dst_rtx, 0, 0, len)? };
-                    // 3. Download landed wire payload from dst RTX RX staging
+                    let rc_sync_src = unsafe {
+                        magi2_dit::cuda_runtime::magi2_runtime_stream_synchronize(
+                            src_dev, src_stream,
+                        )
+                    };
+                    if rc_sync_src != 0 {
+                        return Err(FabricError::Transport(format!(
+                            "P2P src stream sync failed with rc={rc_sync_src}"
+                        )));
+                    }
+                    // 3. Stream-ordered download from dst RTX RX staging + sync before host read!
                     let mut out = vec![0u8; wire_bytes.len()];
                     let rc2 = unsafe {
                         magi2_dit::cuda_runtime::magi2_runtime_download_slice(
@@ -237,6 +262,16 @@ impl CudaP2pUlyssesTransport {
                     if rc2 != 0 {
                         return Err(FabricError::Transport(format!(
                             "P2P download staging failed with rc={rc2}"
+                        )));
+                    }
+                    let rc_sync_dst = unsafe {
+                        magi2_dit::cuda_runtime::magi2_runtime_stream_synchronize(
+                            dst_dev, dst_stream,
+                        )
+                    };
+                    if rc_sync_dst != 0 {
+                        return Err(FabricError::Transport(format!(
+                            "P2P dst stream sync failed with rc={rc_sync_dst}"
                         )));
                     }
                     Ok(out)
@@ -392,5 +427,16 @@ mod tests {
     fn fail_closed_p2p_refuses_without_gpu_handles() {
         let p2p = CudaP2pUlyssesTransport::new(P2pTransportMode::FailClosed("no peer GPUs".into()));
         assert!(p2p.transfer_p2p_moe(0, 1, vec![0u16; 16]).is_err());
+
+        // Null stream in CudaP2pPeerPair MUST be rejected before any CUDA call!
+        let bad_pair = CudaP2pPeerPair {
+            devices: [0, 1],
+            staging_tx_ptrs: [0x1000, 0x2000],
+            staging_rx_ptrs: [0x3000, 0x4000],
+            staging_capacity_bytes: 4096,
+            streams: [0, 0x5000],
+        };
+        let p2p_null = CudaP2pUlyssesTransport::new(P2pTransportMode::CudaPeerAsync(bad_pair));
+        assert!(p2p_null.transfer_p2p_moe(0, 1, vec![0u16; 8]).is_err());
     }
 }
