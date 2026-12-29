@@ -111,7 +111,6 @@ mod first_request_tests {
         }
         for (name, source) in [
             ("glm5", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
-            ("glm5_flash", crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs")),
             ("qwen", include_str!("qwen/scheduler.rs").to_owned()),
         ] {
             let publish = source.split_once("\nfn publish").unwrap().1.split_once("\n}\n").unwrap().0;

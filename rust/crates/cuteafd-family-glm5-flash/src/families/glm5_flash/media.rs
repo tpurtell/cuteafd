@@ -128,11 +128,7 @@ impl ReadyVision {
 
 
 
-pub(super) struct Prompt {
-    pub job: NativeRequest,
-    pub tokens: Vec<u32>,
-    pub keys: MediaKeys,
-}
+pub(super) use crate::shared::qwen::scheduler::Prompt;
 pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json::Value,
     vocabulary: usize, hidden: usize, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
     let (tokens, spans) = if config.get("vision_config").is_some() {
@@ -175,7 +171,6 @@ fn snapshot_identity(view: &CheckpointView) -> Result<serde_json::Value> {
     Ok(identity)
 }
 
-pub(super) use crate::shared::probe::features::reference_probe;
 #[cfg(test)]
 use crate::shared::probe::features::feature_payload;
 

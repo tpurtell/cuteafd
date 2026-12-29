@@ -235,6 +235,16 @@ impl cuteafd_engine::media::EncoderClient for Encoder {
     }
 }
 
+impl crate::shared::qwen::scheduler::Encoder for Encoder {
+    fn available(&self) -> bool {
+        self.available()
+    }
+
+    fn gpu_turn(&self) -> Option<Arc<crate::shared::gpu_turn::GpuTurn>> {
+        self.gpu_turn()
+    }
+}
+
 pub fn failure(error: cuteafd_engine::media::MediaError) -> cuteafd_api::openai::NativeFailure {
     match error {
         cuteafd_engine::media::MediaError::Encoder(_) => {

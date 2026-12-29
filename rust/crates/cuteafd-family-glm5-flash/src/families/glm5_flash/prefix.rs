@@ -451,11 +451,11 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
             "glm5_flash",
             cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-            false,
+            true,
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "glm5_flash uses a custom serving loop outside shared::qwen::scheduler with KDA positional marks (Arena/Pool) and replicated KV pages (#1521)",
+            "glm5_flash carries KDA positional marks (Arena/Pool) and replicated KV pages; vaulted mark payloads and replicated-page tiering are not yet implemented (#1521)",
         )
     }
 

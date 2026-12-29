@@ -1039,6 +1039,8 @@ pub struct GlmfPlacement {
     /// Rows the KDA recurrent and conv state has consumed: `len` after a prefill or a plain
     /// verify; a speculative verify leaves it until the caller commits the kept rows.
     pub kda_len: usize,
+    /// Per-request media spans and features bound on admission (not stored in prefix snapshots).
+    pub media: Option<cuteafd_engine::media::RequestMedia>,
 }
 
 impl GlmfPlacement {
@@ -1047,7 +1049,7 @@ impl GlmfPlacement {
         let pages = units.iter().flat_map(|&u| (0..UNIT_PAGES as i32).map(move |i| u as i32 * UNIT_PAGES as i32 + i))
             .collect();
         let pool_pages = units.iter().map(|&u| u as i32).collect();
-        Self { units, pages, pool_pages, slot, len: 0, kda_len: 0 }
+        Self { units, pages, pool_pages, slot, len: 0, kda_len: 0, media: None }
     }
 
     /// Appends freshly reserved units (a decode top-up) with their MLA and pool pages.
