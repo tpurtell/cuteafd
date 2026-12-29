@@ -7287,6 +7287,22 @@ def _nemochonk_config(*, with_mtp: bool = True) -> dict:
     return cfg
 
 
+def test_nemochonk_hugging_face_config_takes_native_fields_from_params_json(tmp_path):
+    """A NemoChonk config.json in Hugging Face form lacks the native fields; the family table reads them from params.json."""
+    table = ROOT / "scripts" / "lib" / "checkpoint-family.py"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model_type": "nemochonk", "architectures": ["NemoChonkForCausalLM"], "hidden_size": 3072}))
+    run = lambda *args: subprocess.run(["python3", str(table), *args, str(config)], capture_output=True, text=True, timeout=30)
+    refused = run()
+    assert refused.returncode != 0 and refused.stdout == ""
+    assert "unsupported model_type 'nemochonk'" in refused.stderr
+    (tmp_path / "params.json").write_text(json.dumps(_nemochonk_config()))
+    # M-M*EMEM-M: seven blocks, routed experts in blocks 2 and 3.
+    assert run().stdout.split() == ["nemochonk", "nemochonk", "2", "3"]
+    assert run("--onboard", "2").stdout == "2\n"
+    assert "checkpoint has 2 routed layers" in run("--onboard", "3").stderr
+
+
 def _nemochonk_launch(tmp_path: Path, extra: str = "", *, with_mtp: bool = True, mtp_weights: str = "index"):
     cfg = _nemochonk_config(with_mtp=with_mtp)
     ckpt = tmp_path / "nemochonk_ckpt"
