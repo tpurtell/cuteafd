@@ -384,13 +384,38 @@ mod tests {
             .to_string();
         assert_eq!(err_drafter, LING33_DRAFTER);
 
-        // Non-bailing `text_config` still reaches the DeepSeek V4.1 fallback path (fails on missing snapshot, not a Ling message).
-        let err_v41 = format!("{:#}", read_expert_catalog_with_families(missing, &v41, None, &[]).unwrap_err());
+        // Non-bailing `text_config` still reaches both DeepSeek V4.1 fallback paths:
+        // 1) Official reader (`checkpoint == None`) returns a real V4.1 catalog.
+        let v41_dir = tempfile::tempdir().unwrap();
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(v41_dir.path());
+        let catalog = read_expert_catalog_with_families(v41_dir.path(), &v41, None, &[])
+            .expect("official V4.1 fallback must open a valid V4.1 snapshot");
+        assert_eq!(catalog.engram_row_bytes().unwrap(), 264);
+
+        // 2) EXL3 reader (`is_v41_exl3 && checkpoint.is_some()`) reaches `read_v41_exl3_catalog`.
+        let v41_exl3 = json!({
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "model_type": "deepseek_v41",
+            "text_config": {},
+            "quantization_config": {"quant_method": "exl3"}
+        });
+        let cp = Checkpoint {
+            view: None,
+            snapshot: missing.to_path_buf(),
+            config: v41_exl3.clone(),
+            quantize_config: None,
+            weight_map: std::collections::BTreeMap::new(),
+            tensors: Vec::new(),
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let err_v41_exl3 = format!(
+            "{:#}",
+            read_expert_catalog_with_families(missing, &v41_exl3, Some(&cp), &[]).unwrap_err()
+        );
         assert!(
-            !err_v41.contains("Ling-3.2-flash")
-                && !err_v41.contains("Ling-3.3-flash")
-                && !err_v41.contains("does not know model_type"),
-            "V4.1 fallback guard broken: {err_v41}"
+            err_v41_exl3.contains("a V4.1 EXL3 catalog needs a selected checkpoint view"),
+            "V4.1 EXL3 fallback did not reach read_v41_exl3_catalog: {err_v41_exl3}"
         );
     }
 }
