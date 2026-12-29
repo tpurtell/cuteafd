@@ -32,12 +32,22 @@ struct NativeFq6Entry {
     tile_chunks: Vec<(Rect, usize)>,
 }
 
+/// One row of an `int8row` matrix that the tower keeps as BF16.
+#[derive(Clone, Debug)]
+struct Int8Row {
+    row: usize,
+    cols: usize,
+    /// The row's F16 scale, then its 8-bit values.
+    rects: [Rect; 2],
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Sources {
     root: PathBuf,
     manifest: Manifest,
     windows: BTreeMap<String, Vec<Window>>,
     native_fq6: BTreeMap<String, NativeFq6Entry>,
+    int8_rows: BTreeMap<String, Int8Row>,
     pub(super) mount_bytes: usize,
     pub(super) push_bytes: usize,
 }
@@ -97,11 +107,53 @@ impl Sources {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.native_fq6.is_empty()
+        self.windows.is_empty() && self.native_fq6.is_empty() && self.int8_rows.is_empty()
     }
 
     pub(super) fn native_fq6_names(&self) -> BTreeSet<String> {
         self.native_fq6.keys().cloned().collect()
+    }
+
+    /// Row `row` of the `int8row` matrix `name` as one BF16 tensor, called `name[row]`. Its metadata
+    /// states the resident BF16 extent, like every other decoded tensor here.
+    pub(super) fn add_int8_row(
+        &mut self,
+        m: &Manifest,
+        name: &str,
+        row: usize,
+    ) -> Result<(PathBuf, SafetensorsTensorMetadata)> {
+        let record = m.records.get(name).with_context(|| format!("missing {name}"))?;
+        let &[rows, cols] = record.shape.as_slice() else { anyhow::bail!("{name}: expected a matrix") };
+        ensure!(record.kind == Kind::Int8Row && row < rows, "{name}: no int8row row {row}");
+        let row_of = |field: &str, bytes: usize| -> Result<Rect> {
+            let whole = part(&self.root, record, field, rows * bytes)?;
+            Ok(Rect { base: whole.base + (row * bytes) as u64, row_bytes: bytes, cols: 0..bytes, ..whole })
+        };
+        let (scale, values) = (row_of("scale", 2)?, row_of("u8", cols)?);
+        let path = values.path.clone();
+        let metadata = SafetensorsTensorMetadata {
+            name: format!("{name}[{row}]"),
+            dtype: DType::Bf16,
+            shape: vec![cols],
+            byte_offset: values.base,
+            byte_length: (cols * 2) as u64,
+        };
+        self.mount_bytes = self.mount_bytes.max(Bf16Rows::host_bytes(&Kind::Int8Row, [1, cols])?);
+        self.push_bytes = self.push_bytes.max(cols * 2);
+        self.int8_rows.insert(metadata.name.clone(), Int8Row { row, cols, rects: [scale, values] });
+        Ok((path, metadata))
+    }
+
+    /// The BF16 bytes of the row that [`Self::add_int8_row`] calls `name`.
+    pub(super) fn int8_row(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(Int8Row { row, cols, rects: [scale, values] }) = self.int8_rows.get(name) else {
+            return Ok(None);
+        };
+        let (mut scales, mut packed, mut out) = ([0u8; 2], vec![0u8; *cols], vec![0u8; cols * 2]);
+        scale.read(&mut scales)?;
+        values.read(&mut packed)?;
+        Bf16Rows::decode_int8_block(name, *row..row + 1, *cols, &scales, &packed, &mut out)?;
+        Ok(Some(out))
     }
 
     pub(super) fn is_native_fq6(&self, name: &str) -> bool {
@@ -335,6 +387,7 @@ impl Sources {
                 manifest,
                 windows,
                 native_fq6,
+                int8_rows: BTreeMap::new(),
                 mount_bytes,
                 push_bytes,
             },
@@ -430,6 +483,7 @@ impl Sources {
             .chain(native_tiles)
             .chain(native_scales)
             .chain(native_signs)
+            .chain(self.int8_rows.values().map(|row| row.rects.as_slice()))
     }
     pub(super) fn rects(&self) -> impl Iterator<Item = Rect> + '_ {
         let decoded = self
@@ -447,6 +501,7 @@ impl Sources {
             .chain(native_tiles)
             .chain(native_scales)
             .chain(native_signs)
+            .chain(self.int8_rows.values().flat_map(|row| row.rects.iter().cloned()))
     }
     pub(super) fn append(
         &self,
@@ -512,6 +567,26 @@ impl Sources {
                 device,
                 rects: vec![entry.signs_rect.clone()],
                 jobs: sign_jobs,
+            });
+            return Ok(true);
+        }
+        if let Some(Int8Row { row, cols, rects }) = self.int8_rows.get(&read.metadata.name) {
+            ensure!(
+                address != 0
+                    && address.checked_add(arena).is_some()
+                    && read.destination.checked_add(cols * 2).is_some_and(|end| end <= arena),
+                "int8row vision row outside arena"
+            );
+            let dst = CuteafdDeviceBuffer {
+                ptr: (address as *mut u8).wrapping_add(read.destination).cast(),
+                bytes: cols * 2,
+                device_id: device,
+                flags: 0,
+            };
+            records.steps.push(Step {
+                device,
+                rects: rects.to_vec(),
+                jobs: vec![Job::Fitq2Int8Rows { rows: *row..row + 1, cols: *cols, dst }],
             });
             return Ok(true);
         }

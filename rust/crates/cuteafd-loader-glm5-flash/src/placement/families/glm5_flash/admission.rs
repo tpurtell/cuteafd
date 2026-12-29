@@ -1194,7 +1194,7 @@ impl PreparedGlmf<'_> {
                 .map(|owner| cuteafd_core::memory_layout::Item::new(owner.category, &owner.group, "",
                     owner.bytes, Basis::Exact).with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve)));
         }
-        let encoder = solved.decisions.encoder.map(|index| self.encoders[index].clone());
+        let encoder = cuteafd_loader_plan::plan::encoder::admitted(&self.encoders, &solved);
         tracing::debug!(target: "cuteafd::planner", complete_solve_us = self.started.elapsed().as_micros() as u64,
             graph_reserve = ?graphs.charges(),
             "Flash recipe preparation, search and exact reconciliation completed");

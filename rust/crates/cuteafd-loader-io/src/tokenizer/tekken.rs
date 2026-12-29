@@ -52,8 +52,17 @@ struct Schema {
     r#type: String,
 }
 
+/// Whether the snapshot is read through its `tekken.json`. A `tokenizer.json` beside it wins, except for NemoChonk:
+/// its quantized packages ship both, and only Tekken knows the image tokens and the model settings (#1616).
 pub fn present(snapshot: &Path) -> bool {
-    !snapshot.join("tokenizer.json").is_file() && snapshot.join("tekken.json").is_file()
+    snapshot.join("tekken.json").is_file() && (!snapshot.join("tokenizer.json").is_file() || is_nemochonk(snapshot))
+}
+
+fn is_nemochonk(snapshot: &Path) -> bool {
+    std::fs::read(snapshot.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|config| config["model_type"] == "nemochonk")
 }
 
 fn read(snapshot: &Path) -> Result<Document> {
@@ -154,6 +163,23 @@ mod tests {
     use super::super::{tiktoken, LoadedTokenizer};
     use serde_json::{json, Value};
     use std::fs;
+
+    #[test]
+    fn a_tokenizer_json_beside_tekken_wins_except_for_nemochonk() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+        assert!(!super::present(dir.path()));
+        write("tekken.json", "{}");
+        assert!(super::present(dir.path()));
+        write("tokenizer.json", "{}");
+        assert!(!super::present(dir.path()), "no config.json");
+        for (config, tekken) in [(r#"{"model_type":"mistral_large4"}"#, false), ("not json", false), (r#"{"model_type":"nemochonk"}"#, true)] {
+            write("config.json", config);
+            assert_eq!(super::present(dir.path()), tekken, "{config}");
+        }
+        fs::remove_file(dir.path().join("tekken.json")).unwrap();
+        assert!(!super::present(dir.path()));
+    }
 
     #[test]
     fn tekken_v15_prefix() -> anyhow::Result<()> {

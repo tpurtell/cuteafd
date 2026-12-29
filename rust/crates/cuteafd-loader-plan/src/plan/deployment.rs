@@ -431,7 +431,7 @@ impl<'a> DeploymentSpec<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::plan::{ExpertPlacement, MediaMode, PlanReport, PlannedEngramPlacement};
     use cuteafd_core::memory_layout::MemoryLayout;
@@ -442,7 +442,7 @@ mod tests {
     use cuteafd_loader_io::formats::mapped_preload::MappedPlacement;
     use std::collections::BTreeMap;
 
-    fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
+    pub(in crate::plan) fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
         PlanReport {
             fitq2: None,
             companion: None,

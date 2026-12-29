@@ -168,7 +168,7 @@ pub fn header_inventory_for(
         } else {
             (None, catalog.mtp_expert_backend())
         };
-        let vision = catalog.vision_inventory(cfg, &checkpoint.config)?;
+        let vision = catalog.vision_inventory(cfg, view)?;
         return Ok(recipe::Inventory {
             gpus,
             sparks,
@@ -1009,12 +1009,6 @@ pub(super) fn solve_fitq2(
             "NemoChonk EXPERT_SWAP_BOUNDARY={} does not yet support ragged FITQ 2.0 checkpoints; \
              use EXPERT_SWAP_BOUNDARY=off",
             opts.expert_swap_boundary
-        );
-    }
-    if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
-        anyhow::bail!(
-            "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616); \
-             pass --vision off or --vision auto"
         );
     }
     if opts.kv_tier.is_enabled() {

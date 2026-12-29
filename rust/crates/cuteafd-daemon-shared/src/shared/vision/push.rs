@@ -246,6 +246,7 @@ fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -
                 | Job::Fitq2VisionFq6Tiles { dst }
                 | Job::Fitq2FiniteF32Scales { dst }
                 | Job::Fitq2SignsF16 { dst, .. }
+                | Job::Fitq2Int8Rows { dst, .. }
                 | Job::Zero { dst } => add(dst, dst.bytes)?,
                 _ => anyhow::bail!("unexpected media transform"),
             }

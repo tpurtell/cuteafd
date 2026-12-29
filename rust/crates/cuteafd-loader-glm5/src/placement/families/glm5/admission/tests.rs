@@ -2464,7 +2464,7 @@ fn optional_encoder_is_selected_jointly_and_allows_tower_only_spark() {
     let solved = planner::solve(request(), budgets(), &recipe).unwrap();
     assert_eq!(solved.decisions.encoder, Some(1));
     assert_eq!(solved.encoder_diagnostics.len(), 1);
-    assert!(solved.encoder_diagnostics[0].0.contains(&format!("during {}", Phase::Load)), "{:?}", solved.encoder_diagnostics);
+    assert!(solved.encoder_diagnostics[0].0.contains("bytes missing on"), "{:?}", solved.encoder_diagnostics);
     assert!(solved.encoder_diagnostics[0].1 > 0);
     assert!(!solved.facts.allocations.iter().any(|owner| owner.id.starts_with("glm.encoder")));
     recipe.encoders.pop();
