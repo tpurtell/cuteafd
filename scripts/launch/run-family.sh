@@ -5374,6 +5374,7 @@ audio_encoder_hash=""
     rm -f "$preflight_err"
     [[ -z "$preflight_stderr" ]] || printf '%s\n' "$preflight_stderr" >&2
     if refusal="$(grep -F -e 'EXL3_PREFILL=int8 needs int8 prefill programs' \
+        -e 'needs an int8 dense core' \
         -e 'MUL1 dense INT8 prefill requires CORE_VIEW=' -e 'the dense trellis package has no MUL1 A8 prefill programs' \
         -e 'int8 prefill needs this export' -e 'only some of the INT8 prefill programs' \
         -e 'MUL1 int8 prefill runs programs of the form' -e 'export activations differ from routed prefill int8' \

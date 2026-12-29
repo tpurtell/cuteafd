@@ -3601,6 +3601,16 @@ def test_parts_the_plan_refuses_are_refused_before_a_restart_stops_anything(tmp_
     assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
 
 
+def test_restart_preserves_workers_when_checkpoint_lacks_int8_dense_core(tmp_path):
+    config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4}}
+    refusal = "test/glmf: EXL3_PREFILL=core:int8 needs an int8 dense core"
+    result = _family_launch_result(tmp_path, config, "test/glmf", EXL3_PREFILL_KEYS + "EXL3_PREFILL=core:int8\n",
+                                   restart=True, extra_env={"STUB_COLD_PLAN": json.dumps({"error": refusal})})
+    assert result.returncode != 0 and refusal in result.stderr, result.stderr
+    _nothing_stopped(result)
+    assert len(_deployment_plans(result)) == 1
+
+
 @pytest.mark.parametrize("value,view,why", [
     ("int8", "original", "EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"),
     ("rtx:int8", "original", "EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"),
