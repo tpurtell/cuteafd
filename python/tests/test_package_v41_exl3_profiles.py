@@ -322,28 +322,28 @@ class PackageProfileTests(unittest.TestCase):
             raw.mkdir(parents=True)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
                 (raw / f'{label}.o').write_bytes(image)
-            if slot_class == 'mul1':
-                menu, mask = [2, 25, 3, 4, 5, 6], 0
+            if slot_class in package.EXL3_SLOT_MENUS:
+                menu, mask = list(package.EXL3_SLOT_MENUS[slot_class]), 0
             else:
                 menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
             reduce = path == 'a8_prefill'
             objects = [dict(label=label, pointer_slots=pointers, scalar_slots=scalars) for label, (pointers, scalars) in zip(
                 ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce))]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
-                        bits=menu if slot_class == 'mul1' else list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
+                        bits=menu if slot_class in package.EXL3_SLOT_MENUS else list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
                         swiglu_limit=swiglu_limit, codebook='fitq', fitq_abi=1, native_info_version=4, direct=False,
                         requires_route_preparation=True, tile=list(tile or NEUTRAL_POLICY_TILE),
                         fitq2_routed_layout='option_c_input_major',
                         fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
                                          tile_order='input_major', path=path))
-            if slot_class == 'mul1':
+            if slot_kernel:
+                meta['fitq2_slots']['kernel'] = slot_kernel
+            if slot_class in package.EXL3_SLOT_MENUS:
                 meta['codebook'] = slot_class
                 del meta['fitq_abi'], meta['fitq2_routed_layout']
                 meta['exl3_slots'] = meta.pop('fitq2_slots')
                 del meta['exl3_slots']['fitq_code_menu']
-            if slot_kernel:
-                meta['fitq2_slots']['kernel'] = slot_kernel
             if activation != 'silu':
                 meta['activation'] = activation
             if experts > 512:
@@ -2048,6 +2048,23 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertNotIn('slot_kernel', prefill)
                 self.assertEqual(prefill['ws_dynamic_tiles'], role == 'coordinator')
                 self.assertTrue(all(opts['slot_class'] == codebook for _, _, opts in exports))
+
+    def test_verify_native_slot_packages_require_marker_and_all_variants(self):
+        for codebook, geometry, role in (('mul1', 'v41', 'coordinator'), ('mcg', 'glmf', 'spark')):
+            with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
+                menu = package.EXL3_SLOT_MENUS[codebook]
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), role, menu, geometry=geometry, codebook=codebook, capacities=(1, 256))
+                self.assertEqual(package.verify(out)['native_slot_menu'], list(menu))
+                path = out / 'manifest.json'
+                unmarked = manifest.copy()
+                del unmarked['native_slot_menu']
+                path.write_text(json.dumps(unmarked))
+                with self.assertRaisesRegex(ValueError, 'unexpected native slot program'):
+                    package.verify(out)
+                path.write_text(json.dumps(dict(manifest, variants=manifest['variants'][:-1])))
+                with self.assertRaisesRegex(ValueError, 'does not hold the programs of its capacities'):
+                    package.verify(out)
 
     def test_fitq_packages_are_slot_packages_of_their_geometries_only(self):
         slot_m = package.FITQ_SLOT_CLASSES['M']

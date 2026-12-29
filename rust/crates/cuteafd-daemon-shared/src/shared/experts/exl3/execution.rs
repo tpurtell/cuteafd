@@ -666,7 +666,7 @@ impl Manifest {
         if self.exl3_slots.is_some() {
             ensure!(self.a8_decode && self.is_gated() && self.a8_form.is_none()
                 && matches!(self.compute, Some([12, 0 | 1])) && self.swiglu_limit == Some(10.0),
-                "native MUL1 slots require V4.1 INT8 decode");
+                "native EXL3 slots support only V4.1 MUL1 INT8 decode");
         }
         if !self.a8_decode { return Ok(()); }
         ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
