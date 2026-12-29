@@ -86,14 +86,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_hit_can_draft_and_rejection_keeps_the_correction_without_advancing_again() {
-        let mut placement = Placement::new(0, vec![0]);
-        placement.len = 128;
+    fn close_sets_the_anchor_and_rejection_replaces_it_without_advancing_again() {
         let mut seq = Anchor::default();
-        seq.restored(128);
         seq.close(11);
         assert_eq!(seq.pending_rows(), 1);
         assert_eq!(seq.0, Some(11));
+        let mut placement = Placement::new(0, vec![0]);
         placement.len = 129;
         accept(&mut [Verified {
             placement: &mut placement, seq: &mut seq, start: 128, history: (),

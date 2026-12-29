@@ -230,9 +230,8 @@ pub trait Backend<'a> {
         pool: &cuteafd_engine::prefix::RefPagePool)
         -> Result<Option<DeviceLogits>>;
     /// Teacher-forced probe scoring and decode-shaped cold prompt replay: a
-    /// non-speculative append that commits every row before returning. Some
-    /// backends reuse verify graphs, including GLM Flash for text and V4 for
-    /// a nonempty prefix. A V4 probe outside prewarm may capture on first use.
+    /// non-speculative append that commits every row before returning.
+    /// Graph replay and first-use capture depend on the backend.
     /// Live decode always goes through [`Self::verify_device`].
     fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])],
         pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>>;
@@ -1101,8 +1100,9 @@ mod readiness_tests {
         let schedule = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1
             .split_once("\n#[cfg(test)]").unwrap().0;
         assert_eq!(schedule.matches("engine.poll_idle()").count(), 1);
-        let idle = schedule.split_once("let job = if !busy && media.is_empty() {").unwrap().1
-            .split_once("} else {").unwrap().0;
+        let (before_wait, idle) = schedule.split_once("let job = if !busy && media.is_empty() {").unwrap();
+        assert!(before_wait.contains("publish(stats, requests, generated_total,"));
+        let idle = idle.split_once("} else {").unwrap().0;
         assert!(idle.split_once("engine.poll_idle()?;").unwrap().1.contains("turn.receive("));
     }
 
@@ -1188,7 +1188,7 @@ mod readiness_tests {
     }
 
     #[test]
-    fn only_scoring_and_cold_replay_take_the_eager_path() {
+    fn only_scoring_and_cold_replay_use_score_appended() {
         let source = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1
             .split_once("\n#[cfg(test)]").unwrap().0;
         let calls = source.split("score_appended(engine,").skip(1)
@@ -1198,12 +1198,12 @@ mod readiness_tests {
         // Teacher-forced rows, then decode-shaped cold prompt replay, both in page pieces.
         assert_eq!(calls, ["placement,chunk,", "&mutp.placement,chunk,"]);
         assert!(source.contains("streamed_scoring, engine.bms_pages(), &mut placement"));
-        let eager = source.split_once("\npub fn score_appended").unwrap().1.split_once("\n}").unwrap().0;
+        let scoring = source.split_once("\npub fn score_appended").unwrap().1.split_once("\n}").unwrap().0;
         assert_eq!(source.matches("engine.score_device(").count(), 1);
-        assert!(eager.contains("append_pieces(start..start + chunk.len(), engine.bms_pages())"));
-        assert!(eager.find("engine.score_device(").unwrap() < eager.find("seal_appends(").unwrap());
+        assert!(scoring.contains("append_pieces(start..start + chunk.len(), engine.bms_pages())"));
+        assert!(scoring.find("engine.score_device(").unwrap() < scoring.find("seal_appends(").unwrap());
         let round = source.split_once("\nasync fn decode_round").unwrap().1;
-        assert!(!round.contains("score_device("), "live decode never runs eagerly");
+        assert!(!round.contains("score_device("), "live decode must use the verify path");
         assert_eq!(round.matches("engine.verify_device(").count(), 1);
         // No probe-dependent routing or geometry anywhere in the round.
         assert!(!round.contains("probe.is_some()"));
@@ -3911,7 +3911,7 @@ pub fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placeme
     Ok(logits)
 }
 
-/// Seal all pages completed by one committed batch, including eager and golden appends.
+/// Seal all pages completed by one committed batch, including scoring and golden appends.
 /// Pass only kept rows. Rejected verify rows must never complete a page.
 pub fn seal_appends<'a, 'p, B: Backend<'a>>(engine: &B, page_rows: usize,
     commits: impl IntoIterator<Item = (&'p B::Placement, std::ops::Range<usize>)>) -> Result<()>
@@ -5160,7 +5160,7 @@ mod probed_decode_tests {
         stream: *mut std::ffi::c_void,
         profile: RefCell<[f64; 2]>,
         served: Cell<usize>,
-        eager: Cell<usize>,
+        scored: Cell<usize>,
         packed: RefCell<Option<Result<Vec<Result<()>>>>>,
         /// BMS pages: the recording seal launch.
         sealer: Option<crate::shared::bms_seal::RecordingSealer>,
@@ -5241,10 +5241,10 @@ mod probed_decode_tests {
             self.rounds.borrow_mut().extend(sequences.iter().map(|(p, rows)| (p.len, rows.len(), sealed)));
             self.step(sequences)
         }
-        /// Appends every row, as the families' eager appends do.
+        /// Scoring appends commit every row.
         fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: &cuteafd_engine::prefix::RefPagePool)
             -> Result<Option<DeviceLogits>> {
-            self.eager.set(self.eager.get() + 1);
+            self.scored.set(self.scored.get() + 1);
             let sealed = self.sealer.as_ref().map_or(0, |sealer| sealer.launches.borrow().iter().map(|(_, s)| s.len()).sum());
             self.rounds.borrow_mut().extend(sequences.iter().map(|(p, rows)| (p.len, rows.len(), sealed)));
             let logits = self.step(sequences)?;
@@ -5319,7 +5319,7 @@ mod probed_decode_tests {
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library,
             head: head.buffer, stream: stream.raw, profile: RefCell::new([0.0; 2]), served: Cell::new(0),
-            eager: Cell::new(0), packed: RefCell::default(), sealer: None, rounds: RefCell::default(),
+            scored: Cell::new(0), packed: RefCell::default(), sealer: None, rounds: RefCell::default(),
             poison: Cell::new(None) };
         let geometry = engine.geometry();
         let family = Family::default();
@@ -5443,7 +5443,7 @@ mod probed_decode_tests {
         let library = fixture.load()?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: Default::default(), stream: std::ptr::null_mut(),
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
         engine.packed.replace(Some(Ok(vec![Ok(()), Ok(())])));
@@ -5484,7 +5484,7 @@ mod probed_decode_tests {
         let library = fixture.load()?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: Default::default(), stream: std::ptr::null_mut(),
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
         for (pass, failed) in [
@@ -5600,7 +5600,7 @@ mod probed_decode_tests {
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let geometry = engine.geometry();
         let family = Family::default();
@@ -5652,7 +5652,7 @@ mod probed_decode_tests {
         let head = Allocation::new(device, 64 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: true, library: &library,
             head: head.buffer, stream: stream.raw, profile: RefCell::new([0.0; 2]), served: Cell::new(0),
-            eager: Cell::new(0), packed: RefCell::default(), sealer: None, rounds: RefCell::default(),
+            scored: Cell::new(0), packed: RefCell::default(), sealer: None, rounds: RefCell::default(),
             poison: Cell::new(None) };
         let geometry = engine.geometry();
         let family = Family::default();
@@ -5743,7 +5743,7 @@ mod probed_decode_tests {
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
         let geometry = engine.geometry();
@@ -5763,7 +5763,7 @@ mod probed_decode_tests {
                 receivers.push(receive);
                 active
             }).collect::<Vec<_>>();
-            let (served, eager) = (engine.served.get(), engine.eager.get());
+            let (served, scored) = (engine.served.get(), engine.scored.get());
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
@@ -5777,7 +5777,7 @@ mod probed_decode_tests {
                 assert!(finished.iter().all(|&done| !done));
             }
             assert_eq!(engine.served.get() - served, steps, "every round is one served step");
-            assert_eq!(engine.eager.get(), eager, "a probe never routes decode to the eager path");
+            assert_eq!(engine.scored.get(), scored, "a probe never routes decode to the scoring path");
             generated.push(active.iter().map(|a| (a.placement.slot, a.history[4..].to_vec())).collect::<Vec<_>>());
             if probed.is_some() { records.push((slots[probed.unwrap()], probe.record())); }
         }
@@ -5787,9 +5787,8 @@ mod probed_decode_tests {
         for (slot, record) in records {
             assert_eq!(record.rows.len(), steps);
             for (k, recorded) in record.rows.iter().enumerate() {
-                // The recorded row is the one the served step wrote for this request
-                // (positions 5.. after a 4-token prompt), hashed exactly as the
-                // probe hashes host rows: what the eager path would have recorded.
+                // The probe hashes the row the served step wrote for this request
+                // (positions 5.. after a 4-token prompt), just as in scoring.
                 let expected = cuteafd_api::openai::probe::summarize(4 + k, &row(slot, 4 + k + 1), 2, &[]);
                 assert_eq!((recorded.position, &recorded.hash, recorded.argmax),
                     (expected.position, &expected.hash, expected.argmax));
@@ -5809,7 +5808,7 @@ mod probed_decode_tests {
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let dir = super::loop_abort_tests::byte_tokenizer();
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let geometry = engine.geometry();
         let family = Family::default();
@@ -5854,7 +5853,7 @@ mod probed_decode_tests {
         let mut generated = Vec::new();
         for poison in [None, Some((0, 1))] {
             let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
                 sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
             let geometry = engine.geometry();
             let family = Family::default();
@@ -5909,7 +5908,7 @@ mod probed_decode_tests {
         let mut outputs = Vec::new();
         for poison in [None, Some((0, 0))] {
             let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
                 sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
             let geometry = engine.geometry();
             let family = Family::default();
@@ -5983,7 +5982,7 @@ mod probed_decode_tests {
         let mut generated = Vec::new();
         for bms in [false, true] {
             let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             let geometry = engine.geometry();
             let family = Family::default();
@@ -6035,7 +6034,7 @@ mod probed_decode_tests {
     /// then appends row 64. Without BMS pages the chunk is one append and seals nothing; the
     /// replay keeps the chunk's last logit row either way.
     #[test]
-    fn bms_eager_appends_seal_at_each_page_end() -> Result<()> {
+    fn bms_scoring_appends_seal_at_each_page_end() -> Result<()> {
         use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -6049,7 +6048,7 @@ mod probed_decode_tests {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         for bms in [false, true] {
             let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
-                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
                 (10, 4, vec![(10, 4, 0)])] {
@@ -6083,7 +6082,7 @@ mod probed_decode_tests {
         let library = fixture.load()?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library,
             head: Default::default(), stream: std::ptr::null_mut(), profile: RefCell::new([0.0; 2]),
-            served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(), sealer: None,
+            served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(), sealer: None,
             rounds: RefCell::default(), poison: Cell::new(None) };
         let slots = [-2, 1, -1, 0];
         let mut members = slots.map(|slot| (Placed { slot, ..Default::default() }, Draft));
@@ -6105,7 +6104,7 @@ mod probed_decode_tests {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: Default::default(), stream: std::ptr::null_mut(),
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), scored: Cell::new(0), packed: RefCell::default(),
             sealer: Some(RecordingSealer::default()), rounds: RefCell::default(), poison: Cell::new(None) };
         let rows = [1u32; 8];
         // (start, length the placement was left at, kept): a verify of 60..68 rejected after
@@ -6151,7 +6150,7 @@ mod probed_decode_tests {
                 stream: stream.raw,
                 profile: RefCell::new([0.0; 2]),
                 served: Cell::new(0),
-                eager: Cell::new(0),
+                scored: Cell::new(0),
                 packed: RefCell::default(),
                 sealer: None,
                 rounds: RefCell::default(),
@@ -6344,7 +6343,7 @@ mod probed_decode_tests {
                 stream: stream.raw,
                 profile: RefCell::new([0.0; 2]),
                 served: Cell::new(0),
-                eager: Cell::new(0),
+                scored: Cell::new(0),
                 packed: RefCell::default(),
                 sealer: None,
                 rounds: RefCell::default(),

@@ -433,8 +433,9 @@ impl<'e, 'a> scheduler::Backend<'a> for V4Backend<'e, 'a, '_> {
             Ok(Some(self.engine.prefill_streamed_scoring(placement, chunk, &mut self.links.borrow_mut(),
                 probe::ScoringRows { consumer: probe, position })?))
         } else {
-            Ok(self.engine.prefill_device(placement, chunk, &mut self.links.borrow_mut(), self.runtime, rows)?
-                .map(probe::ScoreLogits::Device))
+            // A position filter can skip even the last prefix row's download.
+            // Complete the chunk before the next scoring step can reuse its state.
+            Ok(self.prefill_device(placement, chunk, rows, pool)?.map(probe::ScoreLogits::Device))
         }
     }
 
@@ -576,6 +577,51 @@ mod tests {
         assert!(jobs.is_empty());
         assert!(table_budget().fits([[1, 0]; 16]));
         assert!(!table_budget().fits([[1, 0]; 17]));
+    }
+
+    #[test]
+    fn checkpoint_eos_and_request_stops_match_in_constrained_verify_and_decode() -> Result<()> {
+        use crate::shared::constraints::{State, TruncationReason};
+        use crate::shared::token_io::TracedSelectBatch;
+
+        const VOCAB: usize = 16;
+        let snapshot = tempfile::tempdir()?;
+        std::fs::write(snapshot.path().join("generation_config.json"), r#"{"eos_token_id":15}"#)?;
+        let eos = eos_token(snapshot.path())?;
+        let (mut job, _rx) = scheduler::testing::native_request("text", 4);
+        job.stop_token_ids = vec![14];
+        job.min_tokens = 2;
+        let (prompt, _, _) = prepare_text(job, vec![3], eos, VOCAB, 64)?;
+        let job = prompt.job;
+        assert_eq!(job.stop_token_ids, [15, 14]);
+
+        // Token 1 is ordinary text. Exclude a proposed EOS before verifying
+        // the draft, then force it as the next grammar token.
+        let mut grammar = State::scripted_for_test(VOCAB, vec![eos], vec![1]);
+        let mut proposal = vec![3, 1, eos, 7];
+        let report = grammar.truncate_proposal_report(&mut proposal);
+        assert_eq!((report.raw_drafts, report.kept_drafts, report.reason), (3, 1, TruncationReason::StopToken));
+        let push = |batch: &mut TracedSelectBatch, state: Option<&State<'_>>, input: &[u32], generated: usize| {
+            assert_eq!(batch.push_sequence_isolated_with_stop(job.sampling, state, input,
+                1 + generated as u64, VOCAB, &job.stop_token_ids, generated, job.stop_policy()), None);
+        };
+        let mut verify = TracedSelectBatch::new(true);
+        push(&mut verify, Some(&grammar), &proposal, 1);
+        push(&mut verify, None, &[3], 1);
+        assert_eq!(verify.raw_forced_tokens(0), &[Some(1), Some(15)]);
+        // The unconstrained sibling masks both stops below min_tokens.
+        assert_eq!(verify.batch.rows[2].mask, Some(vec![(1 << 14) - 1]));
+
+        let mut decode = TracedSelectBatch::new(true);
+        push(&mut decode, Some(&grammar), &[3], 1);
+        grammar.accept(1)?;
+        push(&mut decode, Some(&grammar), &[1], 2);
+        push(&mut decode, None, &[3], 1);
+        assert_eq!(verify.batch.rows.len(), decode.batch.rows.len());
+        for (verified, decoded) in verify.batch.rows.iter().zip(&decode.batch.rows) {
+            assert_eq!((verified.position, &verified.mask), (decoded.position, &decoded.mask));
+        }
+        Ok(())
     }
 
     #[test]

@@ -10,17 +10,32 @@ pub(super) enum PrefillOutput {
 }
 
 impl PrefillOutput {
-    fn finish_device(self, logits: DeviceLogits, routes_synced: bool, sync: impl FnOnce() -> Result<()>) -> Result<DeviceLogits> {
-        // Zero-row and host paths have already waited. TP2 route diagnostics
-        // also drain both streams after the last unit, including its head.
-        if self == Self::CompletedDevice && !routes_synced {
-            sync()?;
+    fn finish(self, logit_rows: usize, routes_synced: bool, sync: impl FnOnce() -> Result<()>,
+        require_live: impl FnOnce() -> Result<()>, healthy: impl FnOnce() -> Result<()>) -> Result<()> {
+        // Without a head there is no consumer to wait for the writes. TP2
+        // route diagnostics already drain both streams after the last unit.
+        if logit_rows == 0 || self == Self::CompletedDevice {
+            if !routes_synced { sync()?; }
+            // A timed-out abortable wait can leave a successful CUDA sync.
+            require_live()?;
+            healthy()?;
         }
-        Ok(logits)
+        Ok(())
     }
 }
 
 impl<'a> Engine<'a> {
+    /// Called inside the submission guard before advancing any placement.
+    pub(super) fn finish_prefill(&self, output: PrefillOutput, logit_rows: usize) -> Result<()> {
+        let routes_synced = self.tp2.as_ref().is_some_and(|tp2| tp2.checking.get());
+        self.finish_route_step()?;
+        output.finish(logit_rows, routes_synced, || self.sync(), || self.require_live(),
+            crate::shared::spark_waves::healthy)?;
+        // No unit cursor survives into decode/verify.
+        self.context_units.borrow_mut().clear();
+        Ok(())
+    }
+
     pub(super) fn prefill_units_with(
         &self, placement: &Placement, tokens: &[u32], transports: &mut [SparkLink<'_>], logit_rows: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>, output: PrefillOutput,
@@ -67,25 +82,11 @@ impl<'a> Engine<'a> {
                 let download = output == PrefillOutput::Host;
                 let (logits, landed) = self.run_units(placement, tokens, &tables, w, w1, transport, logit_rows,
                     download, on_layer, &units, waves, scoring)?;
-                let routes_synced = self.tp2.as_ref().is_some_and(|tp2| tp2.checking.get());
-                self.finish_route_step()?;
-                // No unit cursor survives into decode/verify: all geometry is selected by hook.
-                self.context_units.borrow_mut().clear();
-                if logit_rows == 0 {
-                    if !routes_synced { self.sync()?; }
-                    self.require_live()?;
-                    crate::shared::spark_waves::healthy()?;
-                    Ok(if download { Logits::Host(Vec::new()) } else { Logits::Device(None) })
-                } else if download {
+                self.finish_prefill(output, logit_rows)?;
+                if download {
                     Ok(Logits::Host(logits))
                 } else {
-                    let logits = output.finish_device(self.device_logits(w, landed), routes_synced, || self.sync())?;
-                    if output == PrefillOutput::CompletedDevice {
-                        // A timed-out abortable wait can leave a successful CUDA sync.
-                        self.require_live()?;
-                        crate::shared::spark_waves::healthy()?;
-                    }
-                    Ok(Logits::Device(Some(logits)))
+                    Ok(Logits::Device((logit_rows > 0).then(|| self.device_logits(w, landed))))
                 }
             })
     }
@@ -326,43 +327,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completed_prefill_fails_before_commit_and_preserves_final_logits() -> Result<()> {
-        let row = || DeviceLogits {
-            ptr: std::ptr::null(), rows: 1, vocab: 128, stride: 128, stream: std::ptr::null_mut(), greedy: None,
-        };
-        let output = PrefillOutput::CompletedDevice;
-        let mut committed = false;
-        let result = output.finish_device(row(), false, || anyhow::bail!("intermediate stream fault"))
-            .map(|_| committed = true);
-        assert_eq!(result.unwrap_err().to_string(), "intermediate stream fault");
-        assert!(!committed);
-
-        let mut waits = 0;
-        let logits = output.finish_device(row(), false, || { waits += 1; Ok(()) })?;
-        assert_eq!(waits, 1);
-        assert_eq!((logits.rows, logits.vocab, logits.stride), (1, 128, 128));
-        output.finish_device(row(), true, || panic!("route checks already drained"))?;
-        PrefillOutput::Device.finish_device(row(), false, || panic!("ordinary device prefill stays async"))?;
+    fn prefill_completes_once_before_checking_peers_and_sparks() -> Result<()> {
+        for (output, rows) in [
+            (PrefillOutput::CompletedDevice, 1), (PrefillOutput::CompletedDevice, 0),
+            (PrefillOutput::Device, 0), (PrefillOutput::Host, 0),
+        ] {
+            let events = RefCell::new(Vec::new());
+            output.finish(rows, false, || { events.borrow_mut().push("sync"); Ok(()) },
+                || { events.borrow_mut().push("peer"); Ok(()) },
+                || { events.borrow_mut().push("spark"); Ok(()) })?;
+            assert_eq!(events.into_inner(), ["sync", "peer", "spark"]);
+            let result = output.finish(rows, true, || panic!("route checks already drained"),
+                || anyhow::bail!("peer wait timeout"), || panic!("peer failed"));
+            assert_eq!(result.unwrap_err().to_string(), "peer wait timeout");
+        }
+        for output in [PrefillOutput::Device, PrefillOutput::Host] {
+            output.finish(1, false, || panic!("consumer handles completion"), || Ok(()), || Ok(()))?;
+        }
         Ok(())
     }
 
     #[test]
-    fn serving_completion_checks_peer_timeouts_inside_submission_before_commit() {
-        // A successful CUDA sync does not prove that an abortable peer wait ran.
-        let source = include_str!("prefill.rs");
-        let single = source.split_once("    pub(super) fn prefill_units_with(").unwrap().1
-            .split_once("\n    }").unwrap().0;
-        let packed = include_str!("packing.rs").split_once("    fn prefill_packed_inner(").unwrap().1
-            .split_once("\n    }").unwrap().0;
-        for (body, completion, commit) in [
-            (single, "let logits = output.finish_device(", "Ok(Logits::Device(Some(logits)))"),
-            (packed, "if !routes_synced { self.sync()?; }", "placement.len += s.rows"),
-        ] {
-            let guarded = body.split_once("pair::submit(").unwrap().1;
-            let completed = guarded.split_once(completion).unwrap().1.split_once(commit).unwrap().0;
-            assert!(completed.contains("self.require_live()?;"));
-            assert!(completed.contains("spark_waves::healthy()?;"));
-        }
+    fn completed_prefill_propagates_stream_and_transport_failures() {
+        let output = PrefillOutput::CompletedDevice;
+        let result = output.finish(1, false, || anyhow::bail!("intermediate stream fault"),
+            || panic!("drain failed"), || panic!("drain failed"));
+        assert_eq!(result.unwrap_err().to_string(), "intermediate stream fault");
+        let result = output.finish(0, true, || panic!("route checks already drained"),
+            || Ok(()), || anyhow::bail!("Spark failure"));
+        assert_eq!(result.unwrap_err().to_string(), "Spark failure");
     }
 
     #[test]

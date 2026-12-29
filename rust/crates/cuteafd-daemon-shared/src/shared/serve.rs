@@ -212,6 +212,8 @@ mod retirement_tests {
         assert_eq!(prod.matches("scheduler::schedule(").count(), 1);
         assert!(prod.contains("primary_process_gpu_turn(true)"));
         assert!(!prod.contains("fn decode_round(") && !prod.contains("TokenSelector::new("));
+        assert!(!prod.contains("push_next(") && !prod.contains("push_sequence_isolated("));
+        assert!(prod.split_once("scheduler::schedule(").unwrap().1.contains("vec![eos]"));
     }
 
     #[test]
@@ -245,10 +247,10 @@ mod retirement_tests {
             assert!(source.contains("push_next_with_stop("), "{name} missing push_next_with_stop");
             assert!(source.contains("push_sequence_isolated_with_stop("), "{name} missing push_sequence_isolated_with_stop");
             assert!(source.contains("select_host_with_stop("), "{name} missing select_host_with_stop");
-            let code = source.split("#[cfg(test)]").next().unwrap();
-            assert!(!code.contains("batch.push_next("), "{name} still has bare batch.push_next(");
-            assert!(!code.contains("batch.push_sequence_isolated("), "{name} still has bare batch.push_sequence_isolated(");
-            assert!(!code.contains("loop_abort.push("), "{name} still has bare loop_abort.push(");
+            // The shared scheduler interleaves test modules with production code.
+            assert!(!source.contains("batch.push_next("), "{name} still has bare batch.push_next(");
+            assert!(!source.contains("batch.push_sequence_isolated("), "{name} still has bare batch.push_sequence_isolated(");
+            assert!(!source.contains("loop_abort.push("), "{name} still has bare loop_abort.push(");
         }
         // DeepSeek V4.1 scheduler covers both single-lane and independent dual-lane execution.
         let v41 = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
