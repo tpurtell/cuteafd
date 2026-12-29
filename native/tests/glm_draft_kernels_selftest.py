@@ -32,15 +32,18 @@ Run with Python containing CUDA PyTorch, on one GPU.
    whose every partial sum is exact in any accumulator (a fragment-layout slip misses by O(1)
    either way). The drafters take BF16 outputs: in every mode and at every row count the BF16
    output must be the FP32 output rounded to nearest even, bit for bit (the plain W8A16 entry
-   point too). `--fp8-baseline` compares against a sealed baseline library under a sound per-row
-   numerical tolerance (exact zeros, bounded FP32/BF16 relative error) because K-split order and
-   activation format can differ across library revisions, and times each mode on the drafter's
-   GEMM shapes (including hidden dims 2304, 6144, 7168, and 8192).
+   point too). `--fp8-baseline` keeps exact bit equality for unchanged mode 2 at 9..64 rows and
+   compares changed regimes against a sealed baseline library under a tight per-row numerical
+   tolerance (exact zeros, bounded FP32/BF16 relative error) because K-split order and activation
+   format can differ across library revisions, and times each mode on the drafter's GEMM shapes
+   (including hidden dims 2304, 6144, 7168, and 8192).
 3. DFlash2 body kernels (`--body-only`, also run by default) and attention (`--attention-only`,
    also run by default unless profiling/filtering): verify `rmsnorm`, `conv`, `conv_residual_norm`
-   (separate and in-place aliased), `silu_mul`, and `qk_rope` across hidden dims
-   {2304, 4096, 6144, 7168, 8192} and rows up to 2048, plus `head_dim = 128` and `head_dim = 64`
-   attention over BF16, FP8, and I8 rings, checking FP64/dequantized-BF16 oracles, workspace
+   (separate and in-place aliased), `silu_mul`, and `qk_rope` (against an independent pure-PyTorch
+   RMSNorm + rotate-half RoPE oracle and exact V source for both `d128` and `d64`, plus BF16/FP8/I8
+   row invariance) across hidden dims {2304, 4096, 6144, 7168, 8192} and rows up to 2048, plus
+   `head_dim = 128` and `head_dim = 64` attention over BF16, FP8, and I8 rings with ring-wrap and
+   `248`/`249` partition-boundary coverage, per-sequence/per-block-row FP64 oracles, workspace
    guards, and `first m of large batch == batch of m` bitwise row/batch invariance.
 """
 import argparse
@@ -201,9 +204,25 @@ def topk_check(lib, args):
     print("topk-summary:", json.dumps(results, sort_keys=True), flush=True)
 
 
+def poison_(tensor):
+    """Fill an output buffer in-place with NaN (floats) or 0xA5 bytes (ints)."""
+    if tensor.dtype.is_floating_point:
+        return tensor.fill_(float("nan"))
+    tensor.reshape(-1).view(torch.uint8).fill_(0xA5)
+    return tensor
+
+
+def poisoned_empty(shape, *, dtype=torch.float32, device="cuda"):
+    return poison_(torch.empty(shape, device=device, dtype=dtype))
+
+
+def poisoned_like(tensor, *, dtype=None):
+    return poison_(torch.empty_like(tensor, dtype=tensor.dtype if dtype is None else dtype))
+
+
 def launch_topk(lib, logits, rows, vocab, stream):
-    values = torch.empty((rows, 16), device="cuda", dtype=torch.float32)
-    ids = torch.empty((rows, 16), device="cuda", dtype=torch.int32)
+    values = poisoned_empty((rows, 16), dtype=torch.float32)
+    ids = poisoned_empty((rows, 16), dtype=torch.int32)
     workspace = torch.empty(lib.cuteafd_glm_dflash_topk_workspace(rows), device="cuda", dtype=torch.uint8)
 
     def launch():
@@ -237,8 +256,8 @@ def topk_width_check(lib, stream):
             logits[..., -1] = 32
             logits[..., torch.arange(33, device="cuda") * 256 % vocab] = 40
             wanted = torch.argsort(logits[:, 1:].bfloat16().float(), dim=-1, descending=True, stable=True)[..., :top_k]
-            values = torch.empty(sequences, drafts, top_k, device="cuda")
-            ids = torch.empty_like(values, dtype=torch.int32)
+            values = poisoned_empty((sequences, drafts, top_k))
+            ids = poisoned_like(values, dtype=torch.int32)
             bytes_ = workspace_fn(sequences * drafts, top_k)
             assert bytes_ == sequences * drafts * 64 * top_k * 8
             storage = torch.full((bytes_ + 256,), 173, device="cuda", dtype=torch.uint8)
@@ -248,7 +267,7 @@ def topk_width_check(lib, stream):
             assert torch.equal(values, logits[:, 1:].gather(-1, ids.long()).bfloat16().float())
             assert (storage[bytes_:] == 173).all()
             if top_k == 16:
-                old_values, old_ids = torch.empty_like(values), torch.empty_like(ids)
+                old_values, old_ids = poisoned_like(values), poisoned_like(ids)
                 assert lib.cuteafd_glm_dflash_topk(logits.data_ptr(), old_values.data_ptr(), old_ids.data_ptr(),
                     storage.data_ptr(), sequences, block, drafts, vocab, stream) == 0
                 assert torch.equal(ids, old_ids) and torch.equal(values.view(torch.int32), old_values.view(torch.int32))
@@ -256,8 +275,8 @@ def topk_width_check(lib, stream):
             ragged_depths = [3, 1]
             packed_logits = torch.cat([logits[s, 1:1 + d] for s, d in enumerate(ragged_depths)], dim=0).contiguous()
             packed_rows = packed_logits.shape[0]
-            p_values = torch.empty(packed_rows, top_k, device="cuda")
-            p_ids = torch.empty(packed_rows, top_k, device="cuda", dtype=torch.int32)
+            p_values = poisoned_empty((packed_rows, top_k))
+            p_ids = poisoned_empty((packed_rows, top_k), dtype=torch.int32)
             assert topk_packed_fn(packed_logits.data_ptr(), p_values.data_ptr(), p_ids.data_ptr(),
                                   storage.data_ptr(), packed_rows, vocab, vocab, top_k, stream) == 0
             expected_p_ids = torch.cat([ids[s, :d] for s, d in enumerate(ragged_depths)], dim=0)
@@ -268,8 +287,8 @@ def topk_width_check(lib, stream):
         succ = torch.randint(-1, 2, (vocab, 256), device="cuda").bfloat16()
         projected = torch.randint(-1, 2, (sequences, block, 256), device="cuda").bfloat16()
         anchors = torch.tensor([0, 3], device="cuda", dtype=torch.uint32)
-        tokens = torch.empty(sequences, drafts, device="cuda", dtype=torch.uint32)
-        features = torch.empty(sequences, drafts, 4, device="cuda")
+        tokens = poisoned_empty((sequences, drafts), dtype=torch.uint32)
+        features = poisoned_empty((sequences, drafts, 4))
         assert select_fn(pred.data_ptr(), succ.data_ptr(), projected.data_ptr(), ids.data_ptr(), values.data_ptr(),
             anchors.data_ptr(), tokens.data_ptr(), features.data_ptr(), sequences, block, drafts, 256, top_k, stream) == 0
         previous = anchors.long()
@@ -282,15 +301,15 @@ def topk_width_check(lib, stream):
             wanted_tokens.append(previous)
         assert torch.equal(tokens.long(), torch.stack(wanted_tokens, dim=1))
         if top_k == 16:
-            old_tokens, old_features = torch.empty_like(tokens), torch.empty_like(features)
+            old_tokens, old_features = poisoned_like(tokens), poisoned_like(features)
             assert legacy_select(pred.data_ptr(), succ.data_ptr(), projected.data_ptr(), ids.data_ptr(), values.data_ptr(),
                 anchors.data_ptr(), old_tokens.data_ptr(), old_features.data_ptr(), sequences, block, drafts, 256, stream) == 0
             assert torch.equal(tokens, old_tokens) and torch.equal(features.view(torch.int32), old_features.view(torch.int32))
         # Packed ragged select oracle (depths [3, 1]) matches full strided prefixes bit-for-bit.
         packed_proj = torch.cat([projected[s, 1:1 + d] for s, d in enumerate(ragged_depths)], dim=0).contiguous()
         seq_offsets = torch.tensor([0, 3, 4], device="cuda", dtype=torch.uint32)
-        p_tokens = torch.empty(packed_rows, device="cuda", dtype=torch.uint32)
-        p_features = torch.empty(packed_rows, 4, device="cuda")
+        p_tokens = poisoned_empty((packed_rows,), dtype=torch.uint32)
+        p_features = poisoned_empty((packed_rows, 4))
         assert select_packed_fn(pred.data_ptr(), succ.data_ptr(), packed_proj.data_ptr(), p_ids.data_ptr(),
             p_values.data_ptr(), anchors.data_ptr(), seq_offsets.data_ptr(), p_tokens.data_ptr(), p_features.data_ptr(),
             sequences, 256, top_k, 0.0, stream) == 0
@@ -315,8 +334,8 @@ def topk_width_check(lib, stream):
             tied[1, 3, 32 * per + 128:32 * per + 640].fill_(3.0)
             tied[1, 4].fill_(64.0)
             t_wanted = torch.argsort(tied[:, 1:].bfloat16().float(), dim=-1, descending=True, stable=True)[..., :top_k]
-            t_vals = torch.empty(t_seq, t_drafts, top_k, device="cuda")
-            t_ids = torch.empty_like(t_vals, dtype=torch.int32)
+            t_vals = poisoned_empty((t_seq, t_drafts, top_k))
+            t_ids = poisoned_like(t_vals, dtype=torch.int32)
             t_bytes = workspace_fn(t_seq * t_drafts, top_k)
             t_storage = torch.full((t_bytes + 256,), 173, device="cuda", dtype=torch.uint8)
             assert topk_fn(tied.data_ptr(), t_vals.data_ptr(), t_ids.data_ptr(), t_storage.data_ptr(),
@@ -329,14 +348,14 @@ def topk_width_check(lib, stream):
             assert torch.equal(t_vals, tied[:, 1:].gather(-1, t_ids.long()).bfloat16().float())
             assert (t_storage[t_bytes:] == 173).all()
             if top_k == 16:
-                t_old_vals, t_old_ids = torch.empty_like(t_vals), torch.empty_like(t_ids)
+                t_old_vals, t_old_ids = poisoned_like(t_vals), poisoned_like(t_ids)
                 assert lib.cuteafd_glm_dflash_topk(tied.data_ptr(), t_old_vals.data_ptr(), t_old_ids.data_ptr(),
                     t_storage.data_ptr(), t_seq, t_block, t_drafts, tied_vocab, stream) == 0
                 assert torch.equal(t_ids, t_old_ids) and torch.equal(
                     t_vals.view(torch.int32), t_old_vals.view(torch.int32))
             t_packed = torch.cat([tied[s, 1:1 + d] for s, d in enumerate(ragged_depths)], dim=0).contiguous()
-            tp_vals = torch.empty(t_packed.shape[0], top_k, device="cuda")
-            tp_ids = torch.empty(t_packed.shape[0], top_k, device="cuda", dtype=torch.int32)
+            tp_vals = poisoned_empty((t_packed.shape[0], top_k))
+            tp_ids = poisoned_empty((t_packed.shape[0], top_k), dtype=torch.int32)
             assert topk_packed_fn(t_packed.data_ptr(), tp_vals.data_ptr(), tp_ids.data_ptr(),
                                   t_storage.data_ptr(), t_packed.shape[0], tied_vocab, tied_vocab, top_k, stream) == 0
             assert torch.equal(tp_ids, torch.cat([t_ids[s, :d] for s, d in enumerate(ragged_depths)], dim=0))
@@ -362,11 +381,11 @@ def row_quant_repeat_check(lib, snapshot, baseline_path=None):
     for name, weight in matrices.items():
         rows, cols = weight.shape
         for rule in range(3):
-            q = torch.empty_like(weight, dtype=torch.uint8)
-            q_once, q_legacy = torch.empty_like(q), torch.empty_like(q)
-            compact = torch.empty(rows, cols // 128, device="cuda")
-            once = torch.empty_like(compact)
-            expanded = torch.empty(rows, cols // 64, device="cuda")
+            q = poisoned_like(weight, dtype=torch.uint8)
+            q_once, q_legacy = poisoned_like(q), poisoned_like(q)
+            compact = poisoned_empty((rows, cols // 128))
+            once = poisoned_like(compact)
+            expanded = poisoned_empty((rows, cols // 64))
             assert old(weight.data_ptr(), q_legacy.data_ptr(), compact.data_ptr(), rows, cols, rule, stream) == 0
             assert repeat(weight.data_ptr(), q_once.data_ptr(), once.data_ptr(), rows, cols, rule, 1, stream) == 0
             assert repeat(weight.data_ptr(), q.data_ptr(), expanded.data_ptr(), rows, cols, rule, 2, stream) == 0
@@ -493,7 +512,7 @@ def head_check(lib, args):
     handle = P()
     assert lib.cuteafd_vocabulary_head_create_vocab(workspace.data_ptr(), workspace.numel(), width, rows_all, vocab,
                                                     0, C.byref(handle)) == 0
-    out = {name: torch.empty(rows_all, vocab, device="cuda") for name in ("pedantic", "tensor", "few")}
+    out = {name: poisoned_empty((rows_all, vocab)) for name in ("pedantic", "tensor", "few")}
 
     def launch(name, rows, offset=0):
         input_ptr = x[offset:].data_ptr()
@@ -592,8 +611,8 @@ def head_check(lib, args):
 
         # Exercise the serving selector on 8-row blocks, excluding each anchor.
         drafted = rows_all // 8 * 7
-        unary = torch.empty(drafted, 16, device="cuda")
-        candidates = torch.empty(drafted, 16, device="cuda", dtype=torch.int32)
+        unary = poisoned_empty((drafted, 16))
+        candidates = poisoned_empty((drafted, 16), dtype=torch.int32)
         top_workspace = torch.empty(lib.cuteafd_glm_dflash_topk_workspace(drafted), device="cuda", dtype=torch.uint8)
 
         def select(name, rows):
@@ -601,6 +620,8 @@ def head_check(lib, args):
                 top_workspace.data_ptr(), rows // 8, 8, 7, vocab, stream) == 0
 
         for name in out:
+            poison_(unary)
+            poison_(candidates)
             select(name, rows_all // 8 * 8)
             torch.cuda.synchronize()
             expected = top16(out[name][:rows_all // 8 * 8].view(-1, 8, vocab)[:, 1:].reshape(-1, vocab))
@@ -768,7 +789,7 @@ def assert_fp8_baseline_close(candidate, reference, label, k, n, rows, mode, dty
     max_rel_rms = (diff_rms / row_rms).max().item()
     max_rel_abs = (diff[nz].amax(dim=1) / row_max[nz]).max().item()
     if dtype == torch.float32:
-        assert max_rel_rms <= 1e-4 and max_rel_abs <= 5e-4, (
+        assert max_rel_rms <= 1e-6 and max_rel_abs <= 5e-6, (
             "baseline fp32 tolerance", label, k, n, rows, mode, max_rel_rms, max_rel_abs)
     else:
         # BF16 ULP is 2^-7; FP32 reassociation can move a boundary element by at most 1-2 ULPs.
@@ -777,6 +798,20 @@ def assert_fp8_baseline_close(candidate, reference, label, k, n, rows, mode, dty
         assert max_rel_rms <= 2e-3 and not exceeded, (
             "baseline bf16 tolerance", label, k, n, rows, mode, max_rel_rms, max_rel_abs)
     return max_rel_rms, max_rel_abs
+
+
+def assert_attention_close(actual, ref, tag, max_abs_limit=0.025, rel_rms_limit=0.01):
+    """Bound attention error per sequence and per block row (over heads x dim)."""
+    assert torch.isfinite(actual).all() and torch.isfinite(ref).all(), (tag, "non-finite")
+    af, rf = actual.double(), ref.double()
+    delta = (af - rf).abs()
+    maximum = delta.amax().item()
+    row_err_sq = delta.square().mean(dim=(-2, -1))
+    row_ref_sq = rf.square().mean(dim=(-2, -1)).clamp_min(1e-20)
+    max_row_rel_rms = (row_err_sq / row_ref_sq).sqrt().max().item()
+    assert maximum < max_abs_limit and max_row_rel_rms < rel_rms_limit, (
+        tag, "per-seq/row attention tolerance", maximum, max_row_rel_rms)
+    return maximum, max_row_rel_rms
 
 
 def fp8_check(lib, args):
@@ -793,8 +828,8 @@ def fp8_check(lib, args):
     )) | set(args.fp8_rows))
     for k, n in shapes:
         weight = (torch.randn(n, k, generator=generator) * 0.02).bfloat16().cuda()
-        packed = torch.empty(n * k, device="cuda", dtype=torch.uint8)
-        scale = torch.empty(n * k // 128, device="cuda", dtype=torch.float32)
+        packed = poisoned_empty((n * k,), dtype=torch.uint8)
+        scale = poisoned_empty((n * k // 128,), dtype=torch.float32)
         assert lib.cuteafd_fp8_w8a16_pack(weight.data_ptr(), packed.data_ptr(), scale.data_ptr(), n, k, 1, stream) == 0
         rows_max = max(row_counts)
         sizes = [lib.cuteafd_fp8_linear_workspace(rows_max, k, n, mode) for mode in (0, 1, 2)]
@@ -838,16 +873,21 @@ def fp8_check(lib, args):
                 for rows in row_counts:
                     for mode in (0, 1, 2):
                         for dtype in (torch.float32, torch.bfloat16):
-                            candidate = torch.empty(rows, n, device="cuda", dtype=dtype)
-                            reference = torch.empty_like(candidate)
+                            candidate = poisoned_empty((rows, n), dtype=dtype)
+                            reference = poisoned_like(candidate)
                             run(mode, source, rows, candidate)
                             run_baseline(mode, source, rows, reference)
                             torch.cuda.synchronize()
-                            rel_rms, rel_abs = assert_fp8_baseline_close(
-                                candidate, reference, label, k, n, rows, mode, dtype)
-                            worst[dtype] = (max(worst[dtype][0], rel_rms), max(worst[dtype][1], rel_abs))
-            print(f"fp8 [{k}, {n}]: baseline tolerance passed at {row_counts} "
-                  f"(fp32 max rel_rms={worst[torch.float32][0]:.2e} rel_abs={worst[torch.float32][1]:.2e}; "
+                            if mode == 2 and 9 <= rows <= 64:
+                                # Mode 2 at 9..64 rows keeps the pre-Wave-163 kernel and K-split unchanged.
+                                assert torch.equal(raw_bits(candidate), raw_bits(reference)), (
+                                    "baseline mode 2 (9..64 rows) bit drift", label, k, n, rows, dtype)
+                            else:
+                                rel_rms, rel_abs = assert_fp8_baseline_close(
+                                    candidate, reference, label, k, n, rows, mode, dtype)
+                                worst[dtype] = (max(worst[dtype][0], rel_rms), max(worst[dtype][1], rel_abs))
+            print(f"fp8 [{k}, {n}]: baseline passed at {row_counts} (mode2 9..64 exact bit-identical; "
+                  f"fp32 max rel_rms={worst[torch.float32][0]:.2e} rel_abs={worst[torch.float32][1]:.2e}; "
                   f"bf16 max rel_rms={worst[torch.bfloat16][0]:.2e} rel_abs={worst[torch.bfloat16][1]:.2e})")
 
         x = (torch.randn(rows_max, k, generator=generator) * torch.linspace(0.1, 3.0, rows_max)[:, None]).bfloat16()
@@ -856,8 +896,8 @@ def fp8_check(lib, args):
         # Ternary operands: weights {-1, 0, 1} / 64 (E4M3 256 at the pow2 scale 2^-14), activations
         # {-1, 0, 1} * 448 * 2^j per block; every product and partial sum is exact.
         weight3 = ternary(n, k, 2.0 ** -6, generator)
-        packed3 = torch.empty(n * k, device="cuda", dtype=torch.uint8)
-        scale3 = torch.empty(n * k // 128, device="cuda", dtype=torch.float32)
+        packed3 = poisoned_empty((n * k,), dtype=torch.uint8)
+        scale3 = poisoned_empty((n * k // 128,), dtype=torch.float32)
         assert lib.cuteafd_fp8_w8a16_pack(weight3.data_ptr(), packed3.data_ptr(), scale3.data_ptr(), n, k, 1,
                                           stream) == 0
         x3 = ternary(rows_max, k, torch.repeat_interleave(
@@ -900,7 +940,7 @@ def fp8_check(lib, args):
                 outs[mode] = torch.full((rows, n), float("nan"), device="cuda")
                 run(mode, x, rows, outs[mode])
             # The plain entry point is mode 0.
-            legacy = torch.empty(rows, n, device="cuda")
+            legacy = poisoned_empty((rows, n))
             assert lib.cuteafd_fp8_w8a16_linear(x.data_ptr(), packed.data_ptr(), scale.data_ptr(), legacy.data_ptr(), 1,
                                                 rows, k, n, workspace.data_ptr(), workspace.numel(), stream) == 0
             # BF16 outputs (the drafters' dtype): the FP32 ones rounded, in every mode.
@@ -945,7 +985,7 @@ def fp8_check(lib, args):
                     "w8a8 row invariance bf16", k, n, rows, 64 if rows <= 64 else rows_max)
                 rms = outs[0].pow(2).mean().sqrt().item()
                 drift = (outs[2] - outs[0]).pow(2).mean().sqrt().item() / rms
-                exact0, exact2 = torch.empty(rows, n, device="cuda"), torch.empty(rows, n, device="cuda")
+                exact0, exact2 = poisoned_empty((rows, n)), poisoned_empty((rows, n))
                 run(0, exact, rows, exact0)
                 run(2, exact, rows, exact2)
                 torch.cuda.synchronize()
@@ -954,7 +994,7 @@ def fp8_check(lib, args):
                 bound = exact0.abs().amax().item() * 2e-3
                 gap = (exact2 - exact0).abs().amax().item()
                 assert gap <= bound, ("w8a8 differs on exact activations", k, n, rows, gap, bound)
-                tern = [torch.empty(rows, n, device="cuda") for _ in range(2)]
+                tern = [poisoned_empty((rows, n)) for _ in range(2)]
                 for mode, out in zip((0, 2), tern):
                     assert lib.cuteafd_fp8_linear(x3.data_ptr(), packed3.data_ptr(), scale3.data_ptr(), out.data_ptr(),
                                                   1, rows, k, n, mode, workspace.data_ptr(), workspace.numel(),
@@ -1049,26 +1089,44 @@ def dflash_body_check(lib, args):
     stream = torch.cuda.current_stream().cuda_stream
     torch.manual_seed(1547)
     rows_max = 2048
-    row_counts = (1, 8, 64, 320, 512, 2048) if args.quick else (1, 8, 9, 16, 64, 128, 256, 320, 512, 2048)
+    hidden_dims = (2304, 4096, 8192) if args.quick else BODY_HIDDEN_DIMS
+    row_counts = (1, 8, 64, 320, 2048) if args.quick else (1, 8, 9, 16, 64, 128, 256, 320, 512, 2048)
     block_rows, eps = 8, 1e-5
 
     def bf16_r(t):
         return t.bfloat16().float()
 
-    def assert_bf16_oracle(actual, expected, tag, exact_ratio_min=0.99):
+    def qk_rope_ref(t, weight, pos, theta, eps_val):
+        """Independent pure-PyTorch per-head Qwen3 RMSNorm + rotate-half RoPE reference."""
+        tf = t.float()
+        inv = torch.rsqrt(tf.double().pow(2).mean(dim=-1, keepdim=True) + eps_val).float()
+        normed = bf16_r(bf16_r(tf * inv) * weight.float())
+        d = t.shape[-1]
+        half = d // 2
+        inv_freq = 1.0 / (theta ** (torch.arange(0, d, 2, device=t.device, dtype=torch.int64).float() / d))
+        angle = pos.float()[:, None] * inv_freq[None, :]
+        cos = bf16_r(angle.cos())[:, None, :]
+        sin = bf16_r(angle.sin())[:, None, :]
+        x0, x1 = normed[..., :half], normed[..., half:]
+        y0 = bf16_r(bf16_r(x0 * cos) - bf16_r(x1 * sin))
+        y1 = bf16_r(bf16_r(x1 * cos) + bf16_r(x0 * sin))
+        return torch.cat([y0, y1], dim=-1).bfloat16()
+
+    def assert_bf16_oracle(actual, expected, tag, exact_ratio_min=0.99, atol_abs=0.0):
         assert torch.isfinite(actual).all(), (tag, "non-finite")
         af, ef = actual.double(), expected.double()
         diff = (af - ef).abs()
         scale = ef.abs().amax().clamp_min(1e-12).item()
         rel_rms = (diff.square().mean() / ef.square().mean().clamp_min(1e-20)).sqrt().item()
         # Allow at most 1-2 BF16 ULPs from FMA / reduction-order midpoint flips.
-        bound = torch.maximum(ef.abs() * (2.0 ** -6), torch.full_like(ef, 1e-3 * scale))
+        bound = torch.maximum(ef.abs() * (2.0 ** -6), torch.full_like(ef, max(1e-3 * scale, atol_abs)))
         assert not (diff > bound).any().item() and rel_rms <= 2e-3, (
             tag, "oracle mismatch", diff.max().item(), rel_rms)
         same = (raw_bits(actual) == raw_bits(expected)).float().mean().item()
         assert same >= exact_ratio_min, (tag, "too many BF16 ULP flips", same)
+        return rel_rms, same
 
-    for hidden in BODY_HIDDEN_DIMS:
+    for hidden in hidden_dims:
         group = 128
         groups = hidden // group
         x = (torch.randn(rows_max, hidden, device="cuda") * torch.linspace(
@@ -1173,11 +1231,11 @@ def dflash_body_check(lib, args):
             assert torch.equal(raw_bits(out_silu), raw_bits(silu_large[:rows])), ("silu_mul row invariance", hidden, rows)
 
         if baseline is not None:
-            b_rms = torch.empty_like(rms_large)
-            b_conv = torch.empty_like(conv_large)
-            b_res = torch.empty_like(res_large)
-            b_norm = torch.empty_like(norm_large)
-            b_silu = torch.empty_like(silu_large)
+            b_rms = poisoned_like(rms_large)
+            b_conv = poisoned_like(conv_large)
+            b_res = poisoned_like(res_large)
+            b_norm = poisoned_like(norm_large)
+            b_silu = poisoned_like(silu_large)
             assert baseline.cuteafd_glm_dflash_rmsnorm(
                 x.data_ptr(), w.data_ptr(), b_rms.data_ptr(), rows_max, hidden, eps, stream) == 0
             assert baseline.cuteafd_glm_dflash_conv(
@@ -1204,54 +1262,111 @@ def dflash_body_check(lib, args):
         print(f"body hidden={hidden} ({path_note}) rows=1..{rows_max}: "
               "rmsnorm/conv/conv_residual_norm(alias)/silu_mul oracle & row invariance PASS")
 
-    # 5) qk_rope for head_dim=64 and head_dim=128 across BF16, FP8, and I8 rings, up to 512/2048 rows.
-    for dim, heads, kvh, qk_rows_max in ((64, 128, 16, 2048), (64, 16, 4, 512), (128, 32, 8, 512)):
+    # 5) qk_rope for head_dim=64 and head_dim=128 across BF16, FP8, and I8 rings, up to 512/2048 rows,
+    # verified against an independent pure-PyTorch RMSNorm + rotate-half RoPE oracle and exact V copy.
+    qk_configs = (((64, 128, 16, 512), (128, 32, 8, 512)) if args.quick
+                  else ((64, 128, 16, 2048), (64, 16, 4, 512), (128, 32, 8, 512)))
+    for dim, heads, kvh, qk_rows_max in qk_configs:
         suffix = "_d64" if dim == 64 else ""
         qkv = (torch.randn(qk_rows_max, heads + 2 * kvh, dim, device="cuda") * 0.5).bfloat16()
         qkv[0].zero_()
         q_norm = (torch.randn(dim, device="cuda") * 0.1 + 1.0).bfloat16()
         k_norm = (torch.randn(dim, device="cuda") * 0.1 + 1.0).bfloat16()
         positions = torch.arange(qk_rows_max, device="cuda", dtype=torch.int64) * 3
+        positions[2] = 0
         slots = torch.arange(qk_rows_max, device="cuda", dtype=torch.int32).flip(0).contiguous()
         slots[1] = -1
-        q_bf16 = torch.empty(qk_rows_max, heads, dim, device="cuda", dtype=torch.bfloat16)
-        k_bf16 = torch.zeros(qk_rows_max, kvh, dim, device="cuda", dtype=torch.bfloat16)
-        v_bf16 = torch.zeros_like(k_bf16)
-        assert getattr(lib, "cuteafd_glm_dflash_qk_rope" + suffix)(
+        q_bf16 = poisoned_empty((qk_rows_max, heads, dim), dtype=torch.bfloat16)
+        k_bf16 = poisoned_empty((qk_rows_max, kvh, dim), dtype=torch.bfloat16)
+        v_bf16 = poisoned_like(k_bf16)
+        fn_bf16 = getattr(lib, "cuteafd_glm_dflash_qk_rope" + suffix)
+        assert fn_bf16(
             qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), slots.data_ptr(),
             q_bf16.data_ptr(), k_bf16.data_ptr(), v_bf16.data_ptr(), qk_rows_max, heads, kvh,
             10000.0, eps, stream) == 0
+        torch.cuda.synchronize()
 
-        written = slots[slots >= 0].long()
+        valid_rows = (slots >= 0).nonzero(as_tuple=True)[0]
+        written = slots[valid_rows].long()
         untouched_slot = qk_rows_max - 2
+        # Independent PyTorch RMSNorm + RoPE oracle for Q and K, exact V copy, zero row, and negative-slot guard.
+        assert torch.isnan(k_bf16[untouched_slot]).all() and torch.isnan(v_bf16[untouched_slot]).all(), (
+            "qk_rope bf16 negative slot overwritten", dim)
+        assert (q_bf16[0] == 0).all() and (k_bf16[slots[0]] == 0).all() and (v_bf16[slots[0]] == 0).all(), (
+            "qk_rope zero row non-zero", dim)
+        assert torch.equal(raw_bits(v_bf16[written]), raw_bits(qkv[valid_rows, heads + kvh:])), (
+            "qk_rope bf16 V != source", dim)
+        q_ref = qk_rope_ref(qkv[:, :heads], q_norm, positions, 10000.0, eps)
+        k_ref = qk_rope_ref(qkv[valid_rows, heads:heads + kvh], k_norm, positions[valid_rows], 10000.0, eps)
+        q_rel, q_same = assert_bf16_oracle(
+            q_bf16, q_ref, ("qk_rope q oracle", dim, heads, kvh), exact_ratio_min=0.95, atol_abs=0.03125)
+        k_rel, k_same = assert_bf16_oracle(
+            k_bf16[written], k_ref, ("qk_rope k oracle", dim, heads, kvh), exact_ratio_min=0.95, atol_abs=0.03125)
+
+        # BF16 first-m-of-large-batch == batch-of-m with identity slots (slots=None) + baseline exact bits.
+        q_bf16_id = poisoned_like(q_bf16)
+        k_bf16_id = poisoned_like(k_bf16)
+        v_bf16_id = poisoned_like(v_bf16)
+        assert fn_bf16(
+            qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), None,
+            q_bf16_id.data_ptr(), k_bf16_id.data_ptr(), v_bf16_id.data_ptr(), qk_rows_max, heads, kvh,
+            10000.0, eps, stream) == 0
+        for m in (1, 8, 64, 320):
+            q_m = poisoned_empty((m, heads, dim), dtype=torch.bfloat16)
+            k_m = poisoned_empty((m, kvh, dim), dtype=torch.bfloat16)
+            v_m = poisoned_like(k_m)
+            assert fn_bf16(
+                qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), None,
+                q_m.data_ptr(), k_m.data_ptr(), v_m.data_ptr(), m, heads, kvh,
+                10000.0, eps, stream) == 0
+            torch.cuda.synchronize()
+            assert torch.equal(raw_bits(q_m), raw_bits(q_bf16_id[:m])), ("qk_rope bf16 q invariance", dim, m)
+            assert torch.equal(raw_bits(k_m), raw_bits(k_bf16_id[:m])) and torch.equal(
+                raw_bits(v_m), raw_bits(v_bf16_id[:m])), ("qk_rope bf16 kv invariance", dim, m)
+        if baseline is not None:
+            b_q = poisoned_like(q_bf16)
+            b_k = poisoned_like(k_bf16)
+            b_v = poisoned_like(v_bf16)
+            bfn_bf16 = getattr(baseline, "cuteafd_glm_dflash_qk_rope" + suffix)
+            assert bfn_bf16(
+                qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), slots.data_ptr(),
+                b_q.data_ptr(), b_k.data_ptr(), b_v.data_ptr(), qk_rows_max, heads, kvh,
+                10000.0, eps, stream) == 0
+            torch.cuda.synchronize()
+            assert torch.equal(raw_bits(q_bf16), raw_bits(b_q)), ("qk_rope baseline bf16 q", dim)
+            assert torch.equal(raw_bits(k_bf16), raw_bits(b_k)) and torch.equal(
+                raw_bits(v_bf16), raw_bits(b_v)), ("qk_rope baseline bf16 kv", dim)
+
+        k_bf16_written = k_bf16[written]
+        v_bf16_written = v_bf16[written]
         for fmt, pbytes, packer in (
             ("fp8", fp8_plane_bytes(kvh, dim), pack_fp8_ring),
             ("i8", i8_plane_bytes(kvh, dim), pack_i8_ring),
         ):
-            q_c = torch.empty_like(q_bf16)
-            k_c = torch.full((qk_rows_max, pbytes), 0xA5, device="cuda", dtype=torch.uint8)
-            v_c = torch.full_like(k_c, 0xA5)
+            q_c = poisoned_like(q_bf16)
+            k_c = poisoned_empty((qk_rows_max, pbytes), dtype=torch.uint8)
+            v_c = poisoned_like(k_c)
             fn = getattr(lib, f"cuteafd_glm_dflash_qk_rope{suffix}_{fmt}")
             assert fn(qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), slots.data_ptr(),
                       q_c.data_ptr(), k_c.data_ptr(), v_c.data_ptr(), qk_rows_max, heads, kvh,
                       10000.0, eps, stream) == 0
             torch.cuda.synchronize()
             assert torch.equal(raw_bits(q_c), raw_bits(q_bf16)), ("qk_rope q bits", dim, fmt)
-            assert torch.equal(k_c[written], packer(k_bf16)[written]), ("qk_rope k bytes", dim, fmt)
-            assert torch.equal(v_c[written], packer(v_bf16)[written]), ("qk_rope v bytes", dim, fmt)
+            assert torch.equal(k_c[written], packer(k_bf16_written)), ("qk_rope k bytes", dim, fmt)
+            assert torch.equal(v_c[written], packer(v_bf16_written)), ("qk_rope v bytes", dim, fmt)
             assert torch.all(k_c[untouched_slot] == 0xA5) and torch.all(v_c[untouched_slot] == 0xA5), (
                 "qk_rope negative slot overwritten", dim, fmt)
             # First-m-of-large-batch == batch-of-m with identity slots (slots=None).
-            q_id_full = torch.empty_like(q_bf16)
-            k_id_full = torch.empty((qk_rows_max, pbytes), device="cuda", dtype=torch.uint8)
-            v_id_full = torch.empty_like(k_id_full)
+            q_id_full = poisoned_like(q_bf16)
+            k_id_full = poisoned_empty((qk_rows_max, pbytes), dtype=torch.uint8)
+            v_id_full = poisoned_like(k_id_full)
             assert fn(qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), None,
                       q_id_full.data_ptr(), k_id_full.data_ptr(), v_id_full.data_ptr(), qk_rows_max, heads, kvh,
                       10000.0, eps, stream) == 0
             for m in (1, 8, 64, 320):
-                q_m = torch.empty(m, heads, dim, device="cuda", dtype=torch.bfloat16)
-                k_m = torch.empty((m, pbytes), device="cuda", dtype=torch.uint8)
-                v_m = torch.empty_like(k_m)
+                q_m = poisoned_empty((m, heads, dim), dtype=torch.bfloat16)
+                k_m = poisoned_empty((m, pbytes), dtype=torch.uint8)
+                v_m = poisoned_like(k_m)
                 assert fn(qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), None,
                           q_m.data_ptr(), k_m.data_ptr(), v_m.data_ptr(), m, heads, kvh,
                           10000.0, eps, stream) == 0
@@ -1260,9 +1375,9 @@ def dflash_body_check(lib, args):
                 assert torch.equal(k_m, k_id_full[:m]) and torch.equal(v_m, v_id_full[:m]), (
                     "qk_rope kv invariance", dim, fmt, m)
             if baseline is not None:
-                b_q = torch.empty_like(q_bf16)
-                b_k = torch.full_like(k_c, 0xA5)
-                b_v = torch.full_like(v_c, 0xA5)
+                b_q = poisoned_like(q_bf16)
+                b_k = poisoned_like(k_c)
+                b_v = poisoned_like(v_c)
                 bfn = getattr(baseline, f"cuteafd_glm_dflash_qk_rope{suffix}_{fmt}")
                 assert bfn(qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), slots.data_ptr(),
                            b_q.data_ptr(), b_k.data_ptr(), b_v.data_ptr(), qk_rows_max, heads, kvh,
@@ -1271,7 +1386,9 @@ def dflash_body_check(lib, args):
                 assert torch.equal(raw_bits(q_c), raw_bits(b_q)), ("qk_rope baseline q", dim, fmt)
                 assert torch.equal(k_c, b_k) and torch.equal(v_c, b_v), ("qk_rope baseline kv", dim, fmt)
         print(f"body qk_rope dim={dim} heads={heads}/{kvh} rows=1..{qk_rows_max}: "
-              "BF16/FP8/I8 exact writer, negative-slot guard & row invariance PASS")
+              f"PyTorch RMSNorm+RoPE oracle (q_rel={q_rel:.2e} q_exact={100 * q_same:.2f}% "
+              f"k_rel={k_rel:.2e} k_exact={100 * k_same:.2f}%) & exact-V, BF16/FP8/I8 writer, "
+              "negative-slot guard & row invariance PASS")
 
 
 def mimo_forward_check(lib, args):
@@ -1309,8 +1426,8 @@ def mimo_forward_check(lib, args):
 
     def pack(weight, k, n):
         assert weight.dtype == torch.bfloat16 and list(weight.shape) == [n, k], weight.shape
-        packed = torch.empty(n * k, device="cuda", dtype=torch.uint8)
-        scale = torch.empty(n * k // 128, device="cuda")
+        packed = poisoned_empty((n * k,), dtype=torch.uint8)
+        scale = poisoned_empty((n * k // 128,))
         assert lib.cuteafd_fp8_w8a16_pack(weight.data_ptr(), packed.data_ptr(), scale.data_ptr(),
                                         n, k, args.mimo_scale_rule, stream) == 0
         torch.cuda.synchronize()
@@ -1342,7 +1459,7 @@ def mimo_forward_check(lib, args):
     seed = (torch.randn(max_rows, h, device="cuda") * 0.2).bfloat16()
 
     def bank(native):
-        buffers = {name: torch.empty(max_rows, width, device="cuda", dtype=torch.bfloat16)
+        buffers = {name: poisoned_empty((max_rows, width), dtype=torch.bfloat16)
                    for name, width in (("h", h), ("n", h), ("qkv", shapes[0][1]), ("q", heads * dim),
                                        ("k", kv_heads * dim), ("v", kv_heads * dim), ("attn", heads * dim),
                                        ("delta", h), ("gate_up", 2 * inter), ("act", inter))}
@@ -1351,6 +1468,10 @@ def mimo_forward_check(lib, args):
         buffers["attention"] = torch.empty(native.cuteafd_mimo_dflash_attention_workspace(
             max_rows // block, heads, kv_heads, block, ring + block), device="cuda", dtype=torch.uint8)
         return buffers
+
+    def poison_bank(buffers):
+        for name in ("h", "n", "qkv", "q", "k", "v", "attn", "delta", "gate_up", "act"):
+            poison_(buffers[name])
 
     candidate = bank(lib)
     reference = bank(baseline) if baseline else None
@@ -1402,13 +1523,16 @@ def mimo_forward_check(lib, args):
         head_handle = P()
         assert lib.cuteafd_vocabulary_head_create_vocab(head_workspace.data_ptr(), head_workspace.numel(),
             h, max_rows, cfg["vocab_size"], 0, C.byref(head_handle)) == 0
-        head_logits = torch.empty(max_rows, cfg["vocab_size"], device="cuda")
-        head_unary = torch.empty(max_rows // block * (block - 1), 16, device="cuda")
-        head_candidates = torch.empty_like(head_unary, dtype=torch.int32)
+        head_logits = poisoned_empty((max_rows, cfg["vocab_size"]))
+        head_unary = poisoned_empty((max_rows // block * (block - 1), 16))
+        head_candidates = poisoned_like(head_unary, dtype=torch.int32)
         top_workspace = torch.empty(lib.cuteafd_glm_dflash_topk_workspace(head_unary.shape[0]),
                                     device="cuda", dtype=torch.uint8)
 
         def tokens(buffers, rows):
+            poison_(head_logits)
+            poison_(head_unary)
+            poison_(head_candidates)
             assert lib.cuteafd_vocabulary_head_launch_width(head_handle, buffers["n"].data_ptr(),
                 head_weight.data_ptr(), head_logits.data_ptr(), rows, stream) == 0
             assert lib.cuteafd_glm_dflash_topk(head_logits.data_ptr(), head_unary.data_ptr(),
@@ -1418,25 +1542,43 @@ def mimo_forward_check(lib, args):
 
     try:
         for rows in args.fp8_rows:
+            poison_bank(candidate)
             run(lib, candidate, rows)
             if baseline:
+                poison_bank(reference)
                 run(baseline, reference, rows)
                 torch.cuda.synchronize()
-                rel_summary = {}
+                row_rms_summary = {}
+                row_abs_summary = {}
                 for name in ("h", "n", "qkv", "attn", "gate_up", "act"):
                     cand_t, ref_t = candidate[name][:rows].double(), reference[name][:rows].double()
                     assert torch.isfinite(cand_t).all() and torch.isfinite(ref_t).all(), ("forward non-finite", rows, name)
-                    rel = ((cand_t - ref_t).square().mean() / ref_t.square().mean().clamp_min(1e-20)).sqrt().item()
-                    assert rel <= 2e-2, ("forward baseline tolerance", rows, name, rel)
-                    rel_summary[name] = round(rel, 6)
-                print(f"mimo forward rows={rows}: checkpoint-weight fixed synthetic-input baseline tolerance passed "
-                      f"(rel_rms={rel_summary})")
+                    diff = (cand_t - ref_t).abs()
+                    row_max = ref_t.abs().amax(dim=1)
+                    zero_rows = row_max == 0.0
+                    if zero_rows.any():
+                        assert diff[zero_rows].max().item() == 0.0, ("forward zero-row drift", rows, name)
+                    nz = ~zero_rows
+                    if nz.any():
+                        row_rms = ref_t[nz].square().mean(dim=1).sqrt()
+                        diff_rms = diff[nz].square().mean(dim=1).sqrt()
+                        max_row_rel_rms = (diff_rms / row_rms).max().item()
+                        max_row_rel_abs = (diff[nz].amax(dim=1) / row_max[nz]).max().item()
+                    else:
+                        max_row_rel_rms, max_row_rel_abs = 0.0, 0.0
+                    assert max_row_rel_rms <= 2e-2 and max_row_rel_abs <= 5e-2, (
+                        "forward per-row baseline tolerance", rows, name, max_row_rel_rms, max_row_rel_abs)
+                    row_rms_summary[name] = round(max_row_rel_rms, 6)
+                    row_abs_summary[name] = round(max_row_rel_abs, 6)
+                print(f"mimo forward rows={rows}: checkpoint-weight fixed synthetic-input per-row baseline tolerance passed "
+                      f"(max_row_rel_rms={row_rms_summary} max_row_rel_abs={row_abs_summary})")
                 if head_weight is not None:
                     actual, expected = tokens(candidate, rows), tokens(reference, rows)
                     torch.cuda.synchronize()
                     same_top1 = (actual[:, 0] == expected[:, 0]).float().mean().item()
                     print(f"mimo forward rows={rows}: fixed synthetic-input draft top-1 agreement "
                           f"{100 * same_top1:.2f}%")
+                    assert same_top1 >= 0.95, ("forward draft top-1 agreement", rows, same_top1)
             elapsed = timed(lambda: run(lib, candidate, rows), 5 if args.quick else 20)
             print(f"mimo forward rows={rows} context={args.mimo_context} median_ms={elapsed:.6f}")
             if baseline:
@@ -1520,7 +1662,7 @@ def attention_check(lib, args):
         # Causal DFlash2 block (RadixArk/Qwen4-35B-A3B-Dflash2: 16 heads over 2, block 8).
         ("glm", 128, 16, 2, 8, 0, 0, True, False, ("bf16",)),
         ("glm", 128, 16, 2, 8, 33, 0, True, False, ("bf16",)),
-        ("glm", 128, 8, 4, 8, 31, 5, True, False, ("bf16",)),
+        ("glm", 128, 8, 4, 8, 31, 5, True, False, ("bf16", "fp8", "i8")),
         ("glmf", 64, 8, 4, 8, 1, 0, True, False, ("bf16",)),
         ("glmf", 64, 64, 64, 8, 1, 0, True, False, ("bf16",)),
         ("glmf", 64, 64, 64, 8, 24, 0, True, False, ("bf16",)),
@@ -1530,18 +1672,33 @@ def attention_check(lib, args):
         ("glm", 128, 32, 8, 8, 1024, 1024, False, False, ("bf16", "fp8", "i8")),
         ("glm", 128, 16, 2, 8, 1024, 0, True, False, ("bf16",)),
         ("glmf", 64, 64, 64, 8, 1024, 0, True, False, ("bf16",)),
-        # head_dim = 64 DFlash2 across scalar, direct-out (ctx<=240), multi-partition,
-        # windowed/causal, and all three ring formats (BF16, FP8, I8).
+        # head_dim = 64 DFlash2 across scalar, direct-out (ctx<=248, 8 tiles) vs multi-partition
+        # (ctx>=249, 9+ tiles), windowed/causal, and all three ring formats (BF16, FP8, I8).
         ("glm_d64", 64, 8, 4, 8, 0, 0, False, False, ("bf16", "fp8", "i8")),
         ("glm_d64", 64, 8, 4, 8, 33, 17, True, False, ("bf16", "fp8", "i8")),
         ("glm_d64", 64, 8, 4, 8, 1024, 0, False, False, ("bf16", "fp8", "i8")),
         ("glm_d64", 64, 8, 4, 8, 1025, 0, False, False, ("bf16", "fp8", "i8")),
         ("glm_d64", 64, 32, 4, 8, 33, 0, False, False, ("bf16", "fp8", "i8")),
-        ("glm_d64", 64, 128, 16, 8, 240, 2048, False, False, ("bf16", "fp8", "i8")),
-        ("glm_d64", 64, 128, 16, 8, 241, 2048, False, False, ("bf16", "fp8", "i8")),
+        ("glm_d64", 64, 128, 16, 8, 248, 2048, False, False, ("bf16", "fp8", "i8")),
+        ("glm_d64", 64, 128, 16, 8, 249, 2048, False, False, ("bf16", "fp8", "i8")),
         ("glm_d64", 64, 128, 16, 8, 1024, 2048, False, False, ("bf16", "fp8", "i8")),
         ("glm_d64", 64, 128, 16, 8, 2048, 2048, True, False, ("bf16", "fp8", "i8")),
     ]
+    if args.quick:
+        cases = [
+            ("mimo", 128, 16, 4, 8, 33, 17, False, True, ("bf16",)),
+            ("glm", 128, 8, 4, 8, 24, 0, False, False, ("bf16", "fp8", "i8")),
+            ("glm", 128, 8, 4, 8, 31, 5, True, False, ("bf16", "fp8", "i8")),
+            ("glm", 128, 32, 8, 8, 1024, 1024, False, False, ("bf16", "fp8", "i8")),
+            ("glmf", 64, 64, 64, 8, 25, 0, True, False, ("bf16",)),
+            ("glm_d64", 64, 8, 4, 8, 33, 17, True, False, ("bf16", "fp8", "i8")),
+            ("glm_d64", 64, 128, 16, 8, 248, 2048, False, False, ("bf16", "fp8", "i8")),
+            ("glm_d64", 64, 128, 16, 8, 249, 2048, False, False, ("bf16", "fp8", "i8")),
+            ("glm_d64", 64, 128, 16, 8, 2048, 2048, True, False, ("bf16", "fp8", "i8")),
+        ]
+    # Verify the real direct-out vs multi-partition boundary (block=8, tile_keys=32, min_tiles=8).
+    assert (248 + 8 + 31) // 32 == 8 and (249 + 8 + 31) // 32 == 9
+    timing_runs = 3 if args.quick else 5
     for family, dim, heads, kvh, block, context, window, causal, sink, formats in cases:
         ws_symbol = {
             "mimo": "cuteafd_mimo_dflash_attention_workspace",
@@ -1560,7 +1717,7 @@ def attention_check(lib, args):
         ring = max(257, context + 17)
         max_keys = context + block
         partitions = min((max_keys + 31) // 32, (2 * sms + kvh * slices - 1) // (kvh * slices))
-        sequences_max = 16 if (family in ("glm", "glm_d64") and context in (240, 1024)) else 8
+        sequences_max = 16 if (family in ("glm", "glm_d64") and context in (248, 1024)) else 8
         q = torch.randn(sequences_max, block, heads, dim, device="cuda").bfloat16()
         k = torch.randn(sequences_max, block, kvh, dim, device="cuda").bfloat16()
         v = torch.randn_like(k)
@@ -1569,8 +1726,18 @@ def attention_check(lib, args):
         slots = torch.arange(sequences_max, device="cuda", dtype=torch.int32).flip(0).contiguous()
         lengths = torch.tensor([max(0, context - i % 3) for i in range(sequences_max)],
                                device="cuda", dtype=torch.int32)
-        ends = torch.tensor([ring + context + 13 + i for i in range(sequences_max)],
-                            device="cuda", dtype=torch.int32)
+        # Even sequences wrap across ring boundary 0 (including d128 scalar FP8/I8); odd stay contiguous.
+        end_list = [
+            (2 * ring + 1 + ((i * 7 + 5) % (l - 1))) if (l >= 2 and i % 2 == 0)
+            else (2 * ring + l + 13 + i)
+            for i, l in enumerate(lengths.tolist())
+        ]
+        ends = torch.tensor(end_list, device="cuda", dtype=torch.int32)
+        if lengths.max().item() >= 2:
+            assert any(
+                ((e - l) % ring) > ((e - 1) % ring)
+                for l, e in zip(lengths.tolist(), end_list) if l >= 2
+            ), ("expected ring wrap", family, context, ring)
         sinks = torch.linspace(-3., 2., heads, device="cuda").bfloat16() if sink else None
         workspace_fn = getattr(lib, ws_symbol)
         arena = (workspace_fn(16, heads, kvh, block, max_keys) if family == "mimo"
@@ -1658,53 +1825,58 @@ def attention_check(lib, args):
 
             ref = fp64_attention_ref(q, k, v, kr_deq, vr_deq, slots, lengths, ends, sinks,
                                      block, heads, kvh, dim, ring, window, causal)
-            delta = out_large.double() - ref
-            maximum = delta.abs().amax().item()
-            relative_rms = (delta.square().mean() / ref.square().mean().clamp_min(1e-20)).sqrt().item()
-            assert torch.isfinite(out_large).all() and maximum < 0.025 and relative_rms < 0.01, (
-                family, fmt, sequences_max, context, maximum, relative_rms)
+            maximum, max_row_rel_rms = assert_attention_close(
+                out_large, ref, (family, fmt, sequences_max, context))
 
             def checked_launch(native, sym, output, workspace):
                 status = launch_seq(native, sym, kr_in, vr_in, sequences_max, output, workspace)
                 assert status == 0, (family, fmt, sequences_max, context, status)
 
-            median = timed(lambda: checked_launch(lib, attn_sym, out_large, scratch), 5)
             old_median = None
             if baseline is not None:
                 old_fn = getattr(baseline, ws_symbol)
                 old_bytes = (old_fn(sequences_max, heads, kvh, block, max_keys) if family == "mimo"
                              else old_fn(sequences_max, kvh, max_keys))
                 old_workspace = torch.empty(old_bytes, device="cuda", dtype=torch.uint8)
-                old_out = torch.empty_like(q)
-                old_median = timed(lambda: checked_launch(baseline, attn_sym, old_out, old_workspace), 5)
+                old_out = poisoned_like(q)
+                checked_launch(baseline, attn_sym, old_out, old_workspace)
+                torch.cuda.synchronize()
                 if family == "glmf" and heads // kvh * block <= 16 and context <= 1024:
                     assert torch.equal(raw_bits(out_large), raw_bits(old_out)), (
                         family, sequences_max, context, "scalar arithmetic changed")
                 else:
-                    old_delta = (out_large.double() - old_out.double()).abs()
-                    old_rel = (old_delta.square().mean() / old_out.double().square().mean().clamp_min(1e-20)).sqrt().item()
-                    assert old_delta.amax().item() < 0.025 and old_rel < 0.01, (
-                        "attention baseline tolerance", family, fmt, dim, context, old_delta.amax().item(), old_rel)
+                    assert_attention_close(
+                        out_large, old_out, ("attention baseline", family, fmt, dim, context))
+                old_median = timed(lambda: checked_launch(baseline, attn_sym, old_out, old_workspace), timing_runs)
+            median = timed(lambda: checked_launch(lib, attn_sym, out_large, scratch), timing_runs)
             route = "scalar" if heads // kvh * block <= 16 and context <= 1024 else "wmma"
             print(f"attention {family} fmt={fmt} route={route} dim={dim} heads={heads}/{kvh} "
                   f"sequences={sequences_max} context={context} window={window} causal={causal} sink={sink} "
-                  f"max_abs={maximum:.3e} rel_rms={relative_rms:.3e} "
+                  f"max_abs={maximum:.3e} max_row_rel_rms={max_row_rel_rms:.3e} "
                   f"median_ms={median:.6f} baseline_ms={old_median} arena_bytes={arena}")
 
-    # Cross-max_keys & mixed-length invariance: verify direct_out (partitions=1, ctx<=240) matches
-    # multi-partition merge_kernel (ctx>240), and mixed-length I8 crossing scalar_context=1024
-    # matches per-sequence singletons bit-for-bit on both d64 and d128.
-    mixed_lengths = [33, 1025, 0, 240, 241, 1024, 512, 1500]
+    # Cross-max_keys & mixed-length invariance with ring wrap:
+    # - Contexts 248 (8 tiles -> partitions=1 direct_out) and 249 (9 tiles -> partitions=2 merge_kernel)
+    #   straddle the real split-K partition boundary for block=8.
+    # - For queries<=16 (8/4 heads), I8 routes per-sequence across scalar_context=1024 and stays
+    #   bit-invariant across max_keys. BF16 and FP8 pick scalar vs WMMA from batch-wide max_keys
+    #   (`draft_attention.cu:580-581`), so cross-max_keys bit-invariance across 1024 is excluded for
+    #   BF16/FP8 (draft-only arithmetic choice); those formats are still checked against the FP64
+    #   per-seq/per-row oracle, compact-vs-dequantized bit identity, and same-route bit invariance.
+    mixed_lengths = [33, 1025, 0, 248, 249, 1024, 512, 1500]
     mixed_ring = 1600
     mixed_block = 8
     mixed_max_keys = max(mixed_lengths) + mixed_block
-    for family, dim, heads, kvh, formats, sink in (
+    mixed_families = (
         ("glm_d64", 64, 32, 4, ("bf16", "fp8", "i8"), False),
-        ("glm_d64", 64, 8, 4, ("i8",), False),
+        ("glm_d64", 64, 8, 4, ("bf16", "fp8", "i8"), False),
         ("glm", 128, 32, 4, ("bf16", "fp8", "i8"), False),
-        ("glm", 128, 8, 4, ("i8",), False),
+        ("glm", 128, 8, 4, ("bf16", "fp8", "i8"), False),
         ("mimo", 128, 32, 4, ("bf16",), True),
-    ):
+    )
+    if args.quick:
+        mixed_families = mixed_families[:4]
+    for family, dim, heads, kvh, formats, sink in mixed_families:
         ws_symbol = {
             "mimo": "cuteafd_mimo_dflash_attention_workspace",
             "glm": "cuteafd_glm_dflash_attention_workspace",
@@ -1723,8 +1895,17 @@ def attention_check(lib, args):
         vr_raw = torch.randn_like(kr_raw)
         slots = torch.arange(seqs, device="cuda", dtype=torch.int32).flip(0).contiguous()
         lengths = torch.tensor(mixed_lengths, device="cuda", dtype=torch.int32)
-        ends = torch.tensor([mixed_ring + l + 19 + i for i, l in enumerate(mixed_lengths)],
-                            device="cuda", dtype=torch.int32)
+        # Wrap most mixed sequences (33, 1025, 248, 249, 1024, 1500) across ring boundary 0; keep 512 contiguous.
+        mixed_end_list = [
+            (2 * mixed_ring + 1 + ((i * 37 + 11) % (l - 1))) if (l >= 2 and i != 6)
+            else (2 * mixed_ring + l + 19 + i)
+            for i, l in enumerate(mixed_lengths)
+        ]
+        ends = torch.tensor(mixed_end_list, device="cuda", dtype=torch.int32)
+        assert any(
+            ((e - l) % mixed_ring) > ((e - 1) % mixed_ring)
+            for l, e in zip(mixed_lengths, mixed_end_list) if l >= 2
+        ), ("expected mixed ring wrap", mixed_lengths, mixed_ring)
         sinks = torch.linspace(-3., 2., heads, device="cuda").bfloat16() if sink else None
         ws_fn = getattr(lib, ws_symbol)
         arena = (ws_fn(seqs, heads, kvh, mixed_block, mixed_max_keys) if family == "mimo"
@@ -1757,30 +1938,74 @@ def attention_check(lib, args):
                     end_idx - begin, mixed_block, heads, kvh, mixed_ring, mk,
                     *([0, 0] if family != "mimo" else [0]), dim ** -0.5, stream)
 
-            out_all = torch.full_like(q, float("nan"))
+            out_all = poisoned_like(q)
             assert call_slice(attn_sym, kr_in, vr_in, 0, seqs, mixed_max_keys, out_all) == 0
             torch.cuda.synchronize()
             assert torch.all(scratch[arena:] == 173), ("mixed workspace overrun", family, fmt)
+            ref = fp64_attention_ref(q, k, v, kr_deq, vr_deq, slots, lengths, ends, sinks,
+                                     mixed_block, heads, kvh, dim, mixed_ring, 0, False)
+            m_abs, m_rel = assert_attention_close(
+                out_all, ref, ("mixed fp64", family, fmt, dim, heads, kvh))
+
+            batch_route_switch = (heads // kvh * mixed_block <= 16 and fmt in ("bf16", "fp8"))
+            if batch_route_switch and fmt != "bf16":
+                out_all_bf16 = poisoned_like(q)
+                assert call_slice(attn_base, kr_deq, vr_deq, 0, seqs, mixed_max_keys, out_all_bf16) == 0
+                torch.cuda.synchronize()
+                assert torch.equal(raw_bits(out_all), raw_bits(out_all_bf16)), (
+                    "mixed batch compact != dequantized BF16", family, fmt, dim, heads, kvh)
+
+            singletons = []
             for s in range(seqs):
                 own_mk = mixed_lengths[s] + mixed_block
-                out_one = torch.full((1, mixed_block, heads, dim), float("nan"), device="cuda", dtype=torch.bfloat16)
+                out_one = poisoned_empty((1, mixed_block, heads, dim), dtype=torch.bfloat16)
                 assert call_slice(attn_sym, kr_in, vr_in, s, s + 1, own_mk, out_one) == 0
-                out_one_bf16 = torch.full_like(out_one, float("nan"))
+                out_one_bf16 = poisoned_like(out_one)
                 assert call_slice(attn_base, kr_deq, vr_deq, s, s + 1, own_mk, out_one_bf16) == 0
                 torch.cuda.synchronize()
-                assert torch.equal(raw_bits(out_one[0]), raw_bits(out_all[s])), (
-                    "cross-max_keys invariance", family, fmt, dim, heads, kvh, s, mixed_lengths[s])
+                singletons.append(out_one)
                 assert torch.equal(raw_bits(out_one[0]), raw_bits(out_one_bf16[0])), (
                     "mixed singleton dequantized oracle", family, fmt, dim, heads, kvh, s, mixed_lengths[s])
+                if batch_route_switch:
+                    assert_attention_close(
+                        out_one, ref[s:s + 1],
+                        ("mixed singleton fp64", family, fmt, dim, heads, kvh, s, mixed_lengths[s]))
+                    if mixed_lengths[s] > 1024:
+                        assert torch.equal(raw_bits(out_one[0]), raw_bits(out_all[s])), (
+                            "mixed wmma singleton invariance", family, fmt, dim, heads, kvh, s, mixed_lengths[s])
+                    else:
+                        # Same-route check: singleton forced to batch max_keys (WMMA) matches out_all[s] bit-for-bit.
+                        out_wmma = poisoned_like(out_one)
+                        assert call_slice(attn_sym, kr_in, vr_in, s, s + 1, mixed_max_keys, out_wmma) == 0
+                        torch.cuda.synchronize()
+                        assert torch.equal(raw_bits(out_wmma[0]), raw_bits(out_all[s])), (
+                            "mixed same-route wmma invariance", family, fmt, dim, heads, kvh, s, mixed_lengths[s])
+                else:
+                    assert torch.equal(raw_bits(out_one[0]), raw_bits(out_all[s])), (
+                        "cross-max_keys invariance", family, fmt, dim, heads, kvh, s, mixed_lengths[s])
             for m in (1, 3, 5):
                 sub_mk = max(mixed_lengths[:m]) + mixed_block
-                out_m = torch.full((m, mixed_block, heads, dim), float("nan"), device="cuda", dtype=torch.bfloat16)
+                out_m = poisoned_empty((m, mixed_block, heads, dim), dtype=torch.bfloat16)
                 assert call_slice(attn_sym, kr_in, vr_in, 0, m, sub_mk, out_m) == 0
                 torch.cuda.synchronize()
-                assert torch.equal(raw_bits(out_m), raw_bits(out_all[:m])), (
-                    "mixed first-m invariance", family, fmt, dim, heads, kvh, m)
-            print(f"attention-mixed {family} fmt={fmt} dim={dim} heads={heads}/{kvh} "
-                  f"lengths={mixed_lengths}: cross-max_keys & first-m bitwise invariance PASS")
+                if batch_route_switch and max(mixed_lengths[:m]) <= 1024:
+                    assert_attention_close(out_m, ref[:m], ("mixed scalar sub-batch fp64", family, fmt, dim, m))
+                    assert torch.equal(raw_bits(out_m), raw_bits(torch.cat(singletons[:m], dim=0))), (
+                        "mixed same-route scalar first-m invariance", family, fmt, dim, heads, kvh, m)
+                else:
+                    assert torch.equal(raw_bits(out_m), raw_bits(out_all[:m])), (
+                        "mixed first-m invariance", family, fmt, dim, heads, kvh, m)
+            if batch_route_switch:
+                print(f"attention-mixed {family} fmt={fmt} dim={dim} heads={heads}/{kvh} "
+                      f"lengths={mixed_lengths} (ring-wrapped): FP64 per-seq/row oracle "
+                      f"(max_abs={m_abs:.3e} max_row_rel_rms={m_rel:.3e}) & same-route invariance PASS "
+                      "[cross-max_keys bit-invariance across 1024 excluded: BF16/FP8 queries<=16 "
+                      "selects scalar vs WMMA from batch max_keys]")
+            else:
+                print(f"attention-mixed {family} fmt={fmt} dim={dim} heads={heads}/{kvh} "
+                      f"lengths={mixed_lengths} (ring-wrapped): FP64 per-seq/row oracle "
+                      f"(max_abs={m_abs:.3e} max_row_rel_rms={m_rel:.3e}), cross-max_keys & "
+                      "first-m bitwise invariance PASS")
 
 
 def partition_profile(args):
@@ -1818,7 +2043,7 @@ def partition_profile(args):
                     fn = getattr(lib, "cuteafd_glm_dflash_attention" + suffix + "_fp8")
                     size = getattr(lib, "cuteafd_glm_dflash_attention_workspace" + suffix)(sequences, kvh, context + block)
                     scratch = torch.empty(size, device="cuda", dtype=torch.uint8)
-                    out = torch.empty_like(q)
+                    out = poisoned_like(q)
                     def launch(fn=fn, out=out, scratch=scratch, label=label):
                         status = fn(q.data_ptr(), k.data_ptr(), v.data_ptr(), kr.data_ptr(), vr.data_ptr(),
                             slots.data_ptr(), lengths.data_ptr(), ends.data_ptr(), out.data_ptr(), scratch.data_ptr(),
@@ -1870,7 +2095,8 @@ def main():
     parser.add_argument("--mimo-scale-rule", type=int, choices=(0, 1, 2), default=0,
                         help="FP8 weight scale rule: 0 amax (MiMo default), 1 pow2, 2 best")
     parser.add_argument("--profile-mimo", action="store_true", help="NVTX-labelled native forward after checks")
-    parser.add_argument("--quick", action="store_true", help="compact GEMM/body shape subset, fewer timing runs")
+    parser.add_argument("--quick", action="store_true",
+                        help="compact head/GEMM/body/attention subset, fewer timing runs")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--topk-only", action="store_true", help="shared selector oracle, old-library bytes and timing")
     group.add_argument("--skip-head", action="store_true")
@@ -1924,26 +2150,44 @@ def main():
         parser.error("--mimo-forward has its own profile range and cannot run separate head/FP8 checks")
     lib = bind(args.library)
     print(torch.cuda.get_device_name(), torch.cuda.get_device_properties(0).multi_processor_count, "SMs")
+    ran = []
     if args.row_quant_snapshot:
         row_quant_repeat_check(lib, args.row_quant_snapshot, args.fp8_baseline)
+        ran.append("row-quant-repeat")
     elif args.topk_only:
         topk_check(lib, args)
+        ran.append("topk")
     elif args.body_only:
         dflash_body_check(lib, args)
+        ran.append("body(quick)" if args.quick else "body")
     elif args.attention_only:
         attention_check(lib, args)
+        ran.append("attention(quick)" if args.quick else "attention")
     elif args.mimo_forward:
         mimo_forward_check(lib, args)
+        ran.append("mimo-forward")
     else:
         if not args.skip_head:
             head_check(lib, args)
+            ran.append("head(quick)" if args.quick else "head")
         if not args.head_only:
             fp8_check(lib, args)
+            if args.fp8_shapes:
+                ran.append("fp8(custom-shapes)")
+            elif args.quick:
+                ran.append("fp8(quick)")
+            else:
+                ran.append("fp8")
             if not args.profile_fp8 and not args.fp8_shapes:
                 dflash_body_check(lib, args)
+                ran.append("body(quick)" if args.quick else "body")
                 if not args.profile_head:
                     attention_check(lib, args)
-    print("glm draft kernels: all checks passed")
+                    ran.append("attention(quick)" if args.quick else "attention")
+    if ran == ["head", "fp8", "body", "attention"]:
+        print("glm draft kernels: all checks passed (head, fp8, body, attention)")
+    else:
+        print(f"glm draft kernels: passed subset [{', '.join(ran)}]")
 
 
 if __name__ == "__main__":
