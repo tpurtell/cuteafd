@@ -375,6 +375,8 @@ pub fn residency_for_fitq2_layer(
         layer,
         world: plan.world,
         rank: plan.rank,
+        ep_groups: plan.ep_groups.max(1),
+        ep_rank: plan.ep_rank,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
         ling_slice: None,

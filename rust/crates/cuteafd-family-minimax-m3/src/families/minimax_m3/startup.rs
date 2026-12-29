@@ -54,6 +54,8 @@ pub struct Loaded<'a> {
     pub admitted: AdmittedMiniMax,
     pub admission_free: Vec<u64>,
     pub host_prefix: Option<cuteafd_hostcache::config::Config>,
+    pub host_quota_bytes: u64,
+    pub spark_kv_tier: Option<crate::shared::prefix::SparkKvTierSpec>,
 }
 
 fn fix_geometry() -> Result<()> {
@@ -76,6 +78,33 @@ fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
     validate_spark_world(options.peers.len(), cfg.moe_intermediate)?;
     ensure!(options.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
         "MiniMax serving requires exact prefix restores");
+    let kv_tier = options.prefix.kv_tier.into_mode();
+    if kv_tier.is_enabled() {
+        ensure!(
+            options.kv_layout.bms().is_none(),
+            "KV_TIER={} is not supported for MiniMax BMS open-page launches; vaulted mark payloads are not yet implemented (#1521)",
+            kv_tier.label()
+        );
+        ensure!(
+            !options.draft,
+            "KV_TIER={} on MiniMax requires SPECULATOR=off (dSpark drafter carries positional window marks; #1521)",
+            kv_tier.label()
+        );
+        if kv_tier.uses_spark() {
+            ensure!(
+                !options.peers.is_empty(),
+                "KV_TIER={} on MiniMax requires at least one Spark peer for #1519 Spark KV vaults (got 0 peers; #1521)",
+                kv_tier.label()
+            );
+        }
+        if kv_tier.uses_host_ddr5() {
+            ensure!(
+                options.prefix.host_cache_bytes.enabled(),
+                "KV_TIER={} on MiniMax requires a positive HOST_CACHE_BYTES allowance (got 0; #1521)",
+                kv_tier.label()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -190,9 +219,14 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
     let samples = runtime.gpus.iter().map(|sample| Sample { total: sample.total_bytes,
         cap: policy.gpu_cap_bytes(sample.total_bytes), free: sample.free_bytes, pending_code: 0 }).collect::<Vec<_>>();
     let usage_enabled = options.usage_reader.configure(options.expert_usage, false).map_err(anyhow::Error::msg)?;
+    let kv_tier_mode = options.prefix.kv_tier.into_mode();
     let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
-    let host_cache_bytes = match options.prefix.host_cache_bytes {
-        HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes),
+    let host_cache_bytes = if kv_tier_mode == crate::shared::kv_paging::KvTierMode::Spark {
+        Some(0)
+    } else {
+        match options.prefix.host_cache_bytes {
+            HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes),
+        }
     };
     let gathered_checkpoint = if options.media.vision != cuteafd_loader_plan::plan::MediaMode::Off {
         Some(Checkpoint::open_view_for_role(view, "MiniMax target and still tower", |name|
@@ -200,7 +234,7 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
     }else{None};
     let replies = cuteafd_core::spark_reply::requested();
     fp8::validate_reply_formats(catalog.fp8().context("MiniMax expert catalog")?.format(), replies)?;
-    let (inputs, admitted) = serve_admission::prepare(FactsRequest { kv_layout: options.kv_layout, target_pool_tokens: None,
+    let (inputs, admitted) = serve_admission::prepare_with_dmabuf_kv(FactsRequest { kv_layout: options.kv_layout, target_pool_tokens: None,
         vision: options.media.vision, vision_replicas: options.media.vision_replicas,
         media_cache_bytes: options.media.media_cache_bytes,
         spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?,
@@ -224,7 +258,36 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
             ),
             decode_cap as usize, options.draft_kv_cache)?) } else { None }, replies,
         head: crate::shared::target_head::TargetHead::configured().blas_head(true),
-        decode_graphs: options.decode_graphs, expert_usage: usage_enabled, resident_weight_limit: options.resident_weights }, &samples, options.onboard)?;
+        decode_graphs: options.decode_graphs, expert_usage: usage_enabled, resident_weight_limit: options.resident_weights }, &samples, options.onboard, kv_tier_mode.uses_spark())?;
+    if kv_tier_mode.uses_host_ddr5() {
+        ensure!(
+            inputs.host_prefix.quota_bytes > 0,
+            "MiniMax KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota (resolved to 0 B)",
+            kv_tier_mode.label()
+        );
+    }
+    let spark_kv_tier = if kv_tier_mode.uses_spark() {
+        let components = inputs
+            .spark_kv_components()
+            .map_err(|e| anyhow::anyhow!("MiniMax Spark KV-tier component layout failed: {e}"))?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            options.peers.len(),
+            cuteafd_loader_minimax_m3::placement::families::minimax_m3::PAGE_ROWS as u16,
+            &components,
+            None,
+        )?;
+        Some(crate::shared::prefix::SparkKvTierSpec {
+            library: Arc::clone(library),
+            peers: options.peers.to_vec(),
+            per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+            gpu_ids: physical.clone(),
+            shared_ctx: None,
+            timeout: std::time::Duration::from_secs(30),
+        })
+    } else {
+        None
+    };
     cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
     cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
     publish_deployment(options.device, options.split_device, options.peers);
@@ -337,7 +400,8 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
     publish_provenance(options.native_lib, options.manifest_path, &runtime, &admitted,
         options.peers.len(), options.sequences, options.decode_graphs)?;
     Ok(Loaded { media, execution, owners, inputs, admitted,
-        admission_free: samples.iter().map(|sample| sample.free).collect(), host_prefix })
+        admission_free: samples.iter().map(|sample| sample.free).collect(), host_prefix,
+        host_quota_bytes: quota, spark_kv_tier })
 }
 
 fn publish_deployment(device: i32, peer: Option<i32>, peers: &[SocketAddr]) {
@@ -458,7 +522,7 @@ mod tests {
     fn constructor_orders_admission_before_push_and_releases_staging() {
         let source = include_str!("startup.rs");
         let constructor = source.split("pub fn load<'a>").nth(1).unwrap().split("#[cfg(test)]").next().unwrap();
-        let admission = constructor.find("serve_admission::prepare(").unwrap();
+        let admission = constructor.find("serve_admission::prepare_with_dmabuf_kv(").unwrap();
         let push = constructor.find("push::prepare_serving(").unwrap();
         let owners = constructor.find("Owners::with_usage_reader(").unwrap();
         let release = constructor.find("release_load_staging(library)?").unwrap();

@@ -119,13 +119,13 @@ mod tests {
             };
             let (x, y) = runtime.block_on(async {
                 if std::env::var_os("CUTEAFD_TP2_TEST_SERIAL").is_some() {
-                    let x = unsafe { first.execute(0, rows, 0, make_inputs()).await };
-                    let y = unsafe { second.execute(0, rows, 1, make_inputs()).await };
+                    let x = unsafe { first.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows, 0, make_inputs()).await };
+                    let y = unsafe { second.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows, 1, make_inputs()).await };
                     (x, y)
                 } else {
                     tokio::join!(
-                        unsafe { first.execute(0, rows, 0, make_inputs()) },
-                        unsafe { second.execute(0, rows, 1, make_inputs()) }
+                        unsafe { first.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows, 0, make_inputs()) },
+                        unsafe { second.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows, 1, make_inputs()) }
                     )
                 }
             });
@@ -200,7 +200,7 @@ mod tests {
                 producer: &inputs[rank].3,
             })
         };
-        let output = runtime.block_on(unsafe { first.execute(0, capacity, 0, make_inputs()) })?;
+        let output = runtime.block_on(unsafe { first.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, capacity, 0, make_inputs()) })?;
         let mut host = vec![0; output.bytes];
         devices[0].run(|| lib.copy_d2h_quiescent(&mut host, output))?;
         ensure!(
@@ -264,10 +264,10 @@ mod tests {
             let local = views(0);
             // SAFETY: every input stays unmodified until both results are copied back.
             let (expected, actual) = unsafe {
-                let expected = whole.execute_buffers(0, rows as u32, [local[0], local[1], local[2]],
+                let expected = whole.execute_buffers(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows as u32, [local[0], local[1], local[2]],
                     CuteafdDeviceBuffer { bytes: rows * 10240, ..shared.buffer })?;
                 let sides = [views(0), views(1)];
-                let actual = runtime.block_on(halves.execute(0, rows as u32, 0, std::array::from_fn(|rank| OwnerInputs {
+                let actual = runtime.block_on(halves.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows as u32, 0, std::array::from_fn(|rank| OwnerInputs {
                     input: sides[rank][0], ids: sides[rank][1], weights: sides[rank][2], producer: &inputs[rank].1 })))?;
                 (expected, actual)
             };

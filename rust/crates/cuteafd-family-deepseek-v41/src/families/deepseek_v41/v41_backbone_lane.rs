@@ -479,10 +479,10 @@ impl LaneFfn<'_, '_, '_> {
         if let Some(local) = local.as_deref_mut() {
             let routed = self.router.output()?;
             let shared = shared_wave.output()?;
-            let reference = read(&[unsafe { local.execute(&routed, &shared)? }])?;
-            cancelled += cancel_once(unsafe { local.execute_cooperative(&routed, &shared) }).await as usize;
+            let reference = read(&[unsafe { local.execute(self.usage_phase, &routed, &shared)? }])?;
+            cancelled += cancel_once(unsafe { local.execute_cooperative(self.usage_phase, &routed, &shared) }).await as usize;
             for _ in 0..2 {
-                assert_eq!(read(&[unsafe { local.execute_cooperative(&routed, &shared).await? }])?, reference);
+                assert_eq!(read(&[unsafe { local.execute_cooperative(self.usage_phase, &routed, &shared).await? }])?, reference);
             }
         }
         eprintln!("PASS queued FFN components layer {}: direct parity, cold/warm, {cancelled} pending cancellations/reuse", self.input.layer);
@@ -534,13 +534,13 @@ impl LaneFfn<'_, '_, '_> {
                 }
                 let routed_us = timing.elapsed().as_micros() as u64;
                 let result = if transport.has_tp2_layer(input.layer) {
-                    unsafe { transport.execute_tp2_ffn(input, &routed).await }
+                    unsafe { transport.execute_tp2_ffn(usage_phase, input, &routed).await }
                 } else {
                     let shared = shared.as_mut().context("local shared workspace absent; TP2 required")?;
                     let contribution = unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
                         else { shared.execute_ffn(input)? } };
-                    unsafe { if cooperative { transport.execute_local_ffn_cooperative(&routed, &contribution).await }
-                        else { transport.execute_local_ffn(&routed, &contribution) } }
+                    unsafe { if cooperative { transport.execute_local_ffn_cooperative(usage_phase, &routed, &contribution).await }
+                        else { transport.execute_local_ffn(usage_phase, &routed, &contribution) } }
                 };
                 let ffn_us = timing.elapsed().as_micros() as u64;
                 if let Some(split) = ffn_split.as_deref_mut() {

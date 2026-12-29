@@ -143,6 +143,10 @@ pub struct Hy4Backend<'a> {
     config: serde_json::Value,
     /// A BMS launch's seal launch, shared with the engine's prefill (RFC #402).
     bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRanks<'a>>>,
+    /// Optional live `#1519` Spark KV-tier attachment spec when `KV_TIER=spark|spark-ddr5`.
+    spark_kv_tier: RefCell<Option<crate::shared::prefix::SparkKvTierSpec>>,
+    spark_kv_topology: String,
+    host_quota_bytes: u64,
 }
 
 impl<'a> Hy4Backend<'a> {
@@ -173,6 +177,7 @@ impl<'a> Hy4Backend<'a> {
             "Hy4 unit_rows {unit_rows} outside 1..={}",
             engine.max_rows
         );
+        let host_quota_bytes = host.as_ref().map_or(0, |c| c.bytes);
         Ok(Self {
             engine: RefCell::new(engine),
             family,
@@ -190,7 +195,22 @@ impl<'a> Hy4Backend<'a> {
             bms,
             vision,
             config,
+            spark_kv_tier: RefCell::new(None),
+            spark_kv_topology: String::new(),
+            host_quota_bytes,
         })
+    }
+
+    pub fn with_spark_kv_tier(
+        mut self,
+        spec: crate::shared::prefix::SparkKvTierSpec,
+        topology: String,
+        host_quota_bytes: u64,
+    ) -> Self {
+        *self.spark_kv_tier.borrow_mut() = Some(spec);
+        self.spark_kv_topology = topology;
+        self.host_quota_bytes = host_quota_bytes;
+        self
     }
 
     fn check(&self, placement: &Hy4Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
@@ -330,15 +350,48 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             concurrency == self.concurrency && args.prefix_partial == crate::shared::prefix::Toggle::Off,
             "Hy4 prefix geometry requires exact admitted frontiers"
         );
-        let host = self
-            .host
-            .clone()
-            .map(|config| {
-                HostCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners())
+        let kv_tier_mode = args.kv_tier.into_mode();
+        let (host, host_bytes) = if kv_tier_mode.uses_spark() {
+            let spark_spec = self.spark_kv_tier.borrow_mut().take().context(
+                "Hy4 KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
+            )?;
+            let cluster_bytes = spark_spec
+                .per_rank_arena_bytes
+                .saturating_mul(spark_spec.peers.len()) as u64;
+            // SAFETY: `self.family.snapshot_owners()` holds strong `Rc<dyn SnapshotOwner>`
+            // references retained by `RemoteArenaCopyEngine` through drop/quarantine.
+            let engine = unsafe {
+                crate::shared::prefix::HostTier::build(
+                    cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                    self.library,
+                    &[],
+                    vec![],
+                    self.family.snapshot_owners(),
+                    Some(spark_spec),
+                )?
+            };
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 0;
+            let prepared =
+                HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+            (prepared, cluster_bytes)
+        } else {
+            let host = self
+                .host
+                .clone()
+                .map(|config| {
+                    HostCopyEngine::registered_retained(
+                        self.library,
+                        vec![],
+                        self.family.snapshot_owners(),
+                    )
                     .map(|engine| (config, engine))
-            })
-            .transpose()?;
-        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+                })
+                .transpose()?;
+            let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+            let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+            (host, host_bytes)
+        };
         let layout = self.family.layout();
         let cache = PrefixCache::new(
             layout,
@@ -359,6 +412,47 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             host_bytes,
         );
         Ok((self.family.clone(), cache))
+    }
+
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>>
+    {
+        let mode = args.kv_tier.into_mode();
+        if !mode.uses_spark() {
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+        }
+        let fallback_ddr5 = if mode == crate::shared::kv_paging::KvTierMode::SparkDdr5 {
+            ensure!(
+                self.host_quota_bytes > 0,
+                "Hy4 KV_TIER=spark-ddr5 requires a positive admitted HOST_CACHE_BYTES quota"
+            );
+            let fb_cuda = crate::shared::prefix::CudaCopyEngine::registered_retained(
+                self.library,
+                vec![],
+                family.snapshot_owners(),
+            )?;
+            Some((fb_cuda, self.host_quota_bytes))
+        } else {
+            None
+        };
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_spark(
+            args,
+            family,
+            cache,
+            crate::shared::kv_paging::SparkKvTierFactoryConfig {
+                library: self.library,
+                fallback_ddr5,
+                reserved_vault_slots: 0,
+                kv_min_tokens: 0,
+                vault_limits: None,
+                topology: self.spark_kv_topology.clone(),
+                kv_format: family.kv_format().label(),
+            },
+        )
     }
 
     fn prepare(

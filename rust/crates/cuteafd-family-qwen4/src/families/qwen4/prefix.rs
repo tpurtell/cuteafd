@@ -317,6 +317,19 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         self.record
     }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "qwen4",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "qwen4 carries positional GDN recurrent marks and Frontier metadata (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
+
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.engine.kv_format.bms_layout().is_some(), true),
             page_rows: UNIT_ROWS,

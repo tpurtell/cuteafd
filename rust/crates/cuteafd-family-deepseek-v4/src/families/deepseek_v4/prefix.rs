@@ -304,6 +304,19 @@ impl PrefixFamily for Dsv4Prefix<'_, '_> {
         snapshot_layout(self.engine.shape.units, self.page_bytes(), &self.rank_mark_bytes, self.parity())
     }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "deepseek_v4",
+            cuteafd_engine::prefix::KvTierPageKind::CompressedMlaHybrid,
+            false,
+            layout.mark_bytes > 0,
+            layout.page_owners == PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "deepseek_v4 uses a custom serving loop outside shared::qwen::scheduler with positional window marks and replicated C128 pages (#1521)",
+        )
+    }
+
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] {
         &placement.units
     }

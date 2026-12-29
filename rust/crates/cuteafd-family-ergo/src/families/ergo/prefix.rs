@@ -648,6 +648,18 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         self.identity
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "ergo",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "ergo carries positional SWA window marks (and optional pooled draft pages / BMS open-page marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+        )
+    }
     fn admit_draft_pages(&self, p: &mut Placement, capacity: usize) -> Result<(), BoxError> {
         self.draft.admit(p, capacity)
     }
@@ -1365,6 +1377,16 @@ mod tests {
     }
     impl PrefixFamily for ErgoHooks {
         type Placement = Placement;
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            let layout = self.layout();
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only(
+                "ergo_hooks_test",
+                layout.page_rows,
+                layout.mark_bytes > 0,
+                layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+                layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            )
+        }
         fn admit_draft_pages(&self, p: &mut Placement, capacity: usize) -> Result<(), BoxError> {
             self.draft.admit(p, capacity)
         }

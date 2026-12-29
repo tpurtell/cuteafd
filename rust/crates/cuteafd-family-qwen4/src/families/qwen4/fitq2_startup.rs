@@ -39,6 +39,7 @@ use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging,
     placement::{
         attention,
+        expert_cache::Fitq2PartialCacheAdmission,
         planner::{
             assess, Allocation, ComponentKind, Facts, Lifetime, Location, Phase, PhaseOrder,
         },
@@ -51,12 +52,13 @@ use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint, place_tower, tower_homes,
-            solve_fitq2_memory_layout_with_draft, spark_census_workspace_bound,
-            resolve_decode, resolve_decode_and, bind_mtp_programs, MtpNative, MtpNativeFormat, Fitq2DraftAdmission,
-            Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample,
-            ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
-            Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
+            build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint,
+            masked_spark_route_staging_delta, place_tower, resolve_decode, resolve_decode_and_swap,
+            solve_fitq2_memory_layout_with_swap, spark_census_workspace_bound, tower_homes,
+            validate_qwen4_expert_swap, bind_mtp_programs, MtpNative, MtpNativeFormat,
+            Fitq2DraftAdmission, Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples,
+            Fitq2LiveSparkSample, ProgramBankVerification, Qwen4Fitq2Catalog,
+            Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
         Qwen4Config,
     },
@@ -217,6 +219,14 @@ pub(super) fn validate_execution(
         usize::try_from(prefill.waves)?,
         decode_rows,
         mount_mode,
+    )?;
+    let swap = args.expert_swap_options()?;
+    validate_qwen4_expert_swap(
+        &catalog,
+        &topology,
+        None,
+        args.draft.is_some() || native_mtp || args.mtp > 0,
+        &swap,
     )?;
     Ok((catalog, topology))
 }
@@ -646,9 +656,9 @@ fn resolve_launch_decode(
     external_bank: Option<Fitq2ExternalDraftBank<'_>>,
     native: Option<(&CheckpointView, MtpNativeFormat)>,
 ) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<MtpNative>)> {
-    let ((topology, bank, draft), why_exact) = resolve_decode_and(
+    let ((topology, bank, draft), why_exact) = resolve_decode_and_swap(
         catalog, topology, &args.manifest, args.fitq_decode, args.fitq_prefill,
-        spark_reply, rank_sms, external_bank,
+        spark_reply, rank_sms, external_bank, args.expert_swap_boundary.is_enabled(),
         |topology, bank, sms| native.map(|(view, format)| {
             let (plan, workspace) = bind_mtp_programs(
                 view, format, args.device, &args.manifest, topology, bank, sms,
@@ -695,6 +705,16 @@ pub(super) fn prepare_execution(
     });
     let (topology, bank, draft) = resolve_launch_decode(
         args, &catalog, &topology, spark_reply, rank_sms, external_bank, native.map(|format| (&view, format)))?;
+    if args.expert_swap_boundary.is_enabled() {
+        let swap = args.expert_swap_options()?;
+        validate_qwen4_expert_swap(
+            &catalog,
+            &topology,
+            Some(bank.tile_order),
+            args.draft.is_some() || native.is_some() || args.mtp > 0,
+            &swap,
+        )?;
+    }
     let staging = Qwen4Fitq2StagingPlan::build(
         &view,
         &catalog,
@@ -808,8 +828,33 @@ pub fn admit_fitq2_live_memory(
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
     draft: Option<Fitq2DraftAdmission<'_>>,
 ) -> Result<(cuteafd_core::memory_layout::MemoryLayout, Option<EncoderPlacement>)> {
+    let (layout, encoder, _) = admit_fitq2_live_memory_with_swap(
+        args,
+        live_fitq2,
+        table,
+        rtx_samples,
+        spark_samples,
+        draft,
+    )?;
+    Ok((layout, encoder))
+}
+
+/// Variant of [`admit_fitq2_live_memory`] that also returns the admitted `#1576` partial/online
+/// expert cache contract when `EXPERT_SWAP_BOUNDARY=static|on` fits partial experts on GPU 0.
+pub fn admit_fitq2_live_memory_with_swap(
+    args: &EngineArgs,
+    live_fitq2: &OpenedFitq2,
+    table: &Qwen4Fitq2MemoryTable,
+    rtx_samples: &[Fitq2LiveRtxSample],
+    spark_samples: Option<&[Fitq2LiveSparkSample]>,
+    draft: Option<Fitq2DraftAdmission<'_>>,
+) -> Result<(
+    cuteafd_core::memory_layout::MemoryLayout,
+    Option<EncoderPlacement>,
+    Option<Fitq2PartialCacheAdmission>,
+)> {
     let (total, available) = host_memory_before_process()?;
-    admit_fitq2_live_memory_with_host_memory(
+    admit_fitq2_live_memory_with_host_memory_and_swap(
         args,
         live_fitq2,
         table,
@@ -831,6 +876,33 @@ pub fn admit_fitq2_live_memory_with_host_memory(
     host_memory: HostMemory,
     draft: Option<Fitq2DraftAdmission<'_>>,
 ) -> Result<(cuteafd_core::memory_layout::MemoryLayout, Option<EncoderPlacement>)> {
+    let (layout, encoder, _) = admit_fitq2_live_memory_with_host_memory_and_swap(
+        args,
+        live_fitq2,
+        table,
+        rtx_samples,
+        spark_samples,
+        host_memory,
+        draft,
+    )?;
+    Ok((layout, encoder))
+}
+
+/// Deterministic variant of [`admit_fitq2_live_memory_with_swap`] taking an explicit
+/// pre-allocation coordinator [`HostMemory`] sample instead of querying live `/proc/meminfo`.
+pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
+    args: &EngineArgs,
+    live_fitq2: &OpenedFitq2,
+    table: &Qwen4Fitq2MemoryTable,
+    rtx_samples: &[Fitq2LiveRtxSample],
+    spark_samples: Option<&[Fitq2LiveSparkSample]>,
+    host_memory: HostMemory,
+    draft: Option<Fitq2DraftAdmission<'_>>,
+) -> Result<(
+    cuteafd_core::memory_layout::MemoryLayout,
+    Option<EncoderPlacement>,
+    Option<Fitq2PartialCacheAdmission>,
+)> {
     ensure!(
         !(args.draft.is_some() && args.mtp > 0),
         "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
@@ -845,6 +917,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         rtx_samples.len(),
         live_fitq2.topology.rtx_ranks
     );
+    let swap = args.expert_swap_options()?;
     let rtx_bytes: Vec<u64> = rtx_samples.iter().map(|s| s.total_bytes).collect();
     let spark_rank_bytes: Vec<u64> = spark_samples
         .map(|samples| samples.iter().map(|s| s.total_bytes).collect())
@@ -885,6 +958,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         host_cache_bytes,
         host_memory: Some((host_memory.total, host_memory.available)),
         workspace_manifest: Some(args.manifest.clone()),
+        expert_swap_boundary: args.expert_swap_boundary,
         ..Default::default()
     };
     if let Some(rule) = args.planner_mark_rule {
@@ -897,7 +971,8 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         // LayoutOptions defaults would reserve an unallocated device mark arena.
         layout_opts.mimo_prefix_entries = 0;
     }
-    let solve = |encoder: Option<&EncoderPlacement>| solve_fitq2_memory_layout_with_draft(
+    let solve = |encoder: Option<&EncoderPlacement>| solve_fitq2_memory_layout_with_swap(
+        &live_fitq2.view,
         &live_fitq2.catalog,
         &live_fitq2.topology,
         &live_fitq2.bank,
@@ -912,19 +987,48 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         },
         draft,
         encoder,
+        &swap,
     );
-    let (encoder, (memory_layout, fits, hints)) = if let Some((mode, _)) = args.fitq2_vision {
-        let (mut homes, text) = tower_homes(&live_fitq2.view, live_fitq2.catalog.geometry.hidden, mode, &layout_opts, table)
+    let (encoder, (memory_layout, fits, hints), partial_expert_cache) =
+        if let Some((mode, _)) = args.fitq2_vision {
+            let (mut homes, text) = tower_homes(
+                &live_fitq2.view,
+                live_fitq2.catalog.geometry.hidden,
+                mode,
+                &layout_opts,
+                table,
+            )
             .with_context(|| format!("VISION={mode}"))?;
-        // Direct starts have no remote encoder handshake. A launcher-selected
-        // Spark tower already has a fixed placement in serving_encoder.
-        homes.retain(|home| matches!(home.kind, EncoderKind::Rtx { .. }));
-        let (home, solved) = place_tower(homes, text, mode, |home| solve(Some(home)))?;
-        tracing::info!(?mode, home = ?home.kind, reason = %home.reason, "Qwen4 FITQ vision placement");
-        (home.vision_on().then_some(home), solved)
-    } else {
-        (args.serving_encoder.clone(), solve(args.serving_encoder.as_ref())?)
-    };
+            // Direct starts have no remote encoder handshake. A launcher-selected
+            // Spark tower already has a fixed placement in serving_encoder.
+            homes.retain(|home| matches!(home.kind, EncoderKind::Rtx { .. }));
+            let caches = std::cell::RefCell::new(Vec::<(
+                EncoderKind,
+                Option<Fitq2PartialCacheAdmission>,
+            )>::new());
+            let (home, solved) = place_tower(homes, text, mode, |home| {
+                let admitted = solve(Some(home))?;
+                caches
+                    .borrow_mut()
+                    .push((home.kind.clone(), admitted.partial_expert_cache));
+                Ok((admitted.memory_layout, admitted.fits, admitted.hints))
+            })?;
+            let chosen_cache = caches
+                .into_inner()
+                .into_iter()
+                .rev()
+                .find(|(kind, _)| *kind == home.kind)
+                .and_then(|(_, cache)| cache);
+            tracing::info!(?mode, home = ?home.kind, reason = %home.reason, "Qwen4 FITQ vision placement");
+            (home.vision_on().then_some(home), solved, chosen_cache)
+        } else {
+            let admitted = solve(args.serving_encoder.as_ref())?;
+            (
+                args.serving_encoder.clone(),
+                (admitted.memory_layout, admitted.fits, admitted.hints),
+                admitted.partial_expert_cache,
+            )
+        };
     if !fits {
         let mut reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
         // Only the plan falls back to 16 bits for memory; this start has bound its programs.
@@ -936,7 +1040,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
             reasons.join("; ")
         );
     }
-    Ok((memory_layout, encoder))
+    Ok((memory_layout, encoder, partial_expert_cache))
 }
 
 /// Build a logical [`Checkpoint`] indexing every active `Kind::Exact` record of a native
@@ -1006,6 +1110,7 @@ pub(super) fn draft_load_staging(
 }
 
 /// Mutually exclusive drafter input for Qwen4 MoE native FITQ 2.0 coordinator host admission.
+#[derive(Clone, Copy)]
 pub enum Fitq2HostDraft<'a> {
     ExternalDflash(&'a MoeDrafter),
     NativeMtp(&'a DraftExecution<'a>),
@@ -1024,6 +1129,34 @@ pub fn admit_fitq2_host_memory(
     draft: Option<Fitq2HostDraft<'_>>,
     push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
+    admit_fitq2_host_memory_with_swap(
+        args,
+        cfg,
+        checkpoint,
+        live_fitq2,
+        pool_tokens,
+        max_context,
+        draft,
+        push,
+        None,
+    )
+}
+
+/// Variant of [`admit_fitq2_host_memory`] that also charges `#1576` partial/online expert cache
+/// pinned host owners (`spark/masked-route-staging`, `experts/lane-meta-stage`, `experts/pull-words`)
+/// and partial-layer transient load staging when `partial_cache` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_fitq2_host_memory_with_swap(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+    draft: Option<Fitq2HostDraft<'_>>,
+    push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
+    partial_cache: Option<&Fitq2PartialCacheAdmission>,
+) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
     assess_fitq2_host(
         args,
@@ -1035,6 +1168,7 @@ pub fn admit_fitq2_host_memory(
         HostMemory { total, available },
         draft,
         push,
+        partial_cache,
     )
 }
 
@@ -1056,7 +1190,46 @@ pub fn admit_fitq2_host_memory_with_sample(
     memory: HostMemory,
     draft: Option<Fitq2HostDraft<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
-    assess_fitq2_host(args, cfg, checkpoint, live_fitq2, pool_tokens, max_context, memory, draft, None)
+    assess_fitq2_host(
+        args,
+        cfg,
+        checkpoint,
+        live_fitq2,
+        pool_tokens,
+        max_context,
+        memory,
+        draft,
+        None,
+        None,
+    )
+}
+
+/// Deterministic variant of [`admit_fitq2_host_memory_with_swap`] over a supplied pre-allocation
+/// [`HostMemory`] sample.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_fitq2_host_memory_with_sample_and_swap(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+    memory: HostMemory,
+    draft: Option<Fitq2HostDraft<'_>>,
+    partial_cache: Option<&Fitq2PartialCacheAdmission>,
+) -> Result<Fitq2AdmittedHost> {
+    assess_fitq2_host(
+        args,
+        cfg,
+        checkpoint,
+        live_fitq2,
+        pool_tokens,
+        max_context,
+        memory,
+        draft,
+        None,
+        partial_cache,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1070,6 +1243,7 @@ fn assess_fitq2_host(
     memory: HostMemory,
     draft: Option<Fitq2HostDraft<'_>>,
     push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
+    partial_cache: Option<&Fitq2PartialCacheAdmission>,
 ) -> Result<Fitq2AdmittedHost> {
     let native_mtp = match draft {
         Some(Fitq2HostDraft::NativeMtp(mtp)) => Some(mtp),
@@ -1212,11 +1386,23 @@ fn assess_fitq2_host(
     // Charge #1061 transient coordinator weight-staging peak during Phase::Load (released
     // before target KV / warmup / ready).
     // Mounted uploads are serial. Both push ranks receive concurrently. The tower's push ends before either.
+    let partial_transient_peak = partial_cache
+        .map(|cache| {
+            cache
+                .rtx_layers
+                .iter()
+                .map(|(_, layer)| layer.transient_expert_staging_bytes)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
     let load_staging_peak_bytes = match push {
         Some(group) => group.staging_bytes()?,
         None => live_fitq2.staging.rtx_accounting.iter()
             .map(|a| a.peak_transient_staging_bytes).max().unwrap_or(0),
-    }.max(tower_push_bytes(args, cfg)?);
+    }
+    .max(partial_transient_peak)
+    .max(tower_push_bytes(args, cfg)?);
     if load_staging_peak_bytes > 0 {
         facts.allocations.push(Allocation::buffer(
             "qwen.host.fitq2.load_staging",
@@ -1229,6 +1415,56 @@ fn assess_fitq2_host(
             Category::Staging,
             "staging/fitq2-load",
         ));
+    }
+
+    if let Some(cache) = partial_cache {
+        let masked_delta = masked_spark_route_staging_delta(
+            topology.bound_rows(),
+            cfg.topk,
+            cfg.hidden,
+            topology.prefill_waves.max(1),
+        )?;
+        if masked_delta > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.spark_masked_staging",
+                Location::PINNED,
+                masked_delta,
+                Lifetime {
+                    first: Phase::Load,
+                    last: Phase::Growth,
+                },
+                Category::Transport,
+                "spark/masked-route-staging",
+            ));
+        }
+        if let Some(online) = &cache.online {
+            if online.sizing.lane_meta_stage_bytes > 0 {
+                facts.allocations.push(Allocation::buffer(
+                    "qwen.host.fitq2.expert_cache.lane_meta_stage",
+                    Location::PINNED,
+                    online.sizing.lane_meta_stage_bytes,
+                    Lifetime {
+                        first: Phase::Load,
+                        last: Phase::Growth,
+                    },
+                    Category::Staging,
+                    cuteafd_core::expert_cache::OWNER_LANE_META_STAGE,
+                ));
+            }
+            if online.sizing.pull_words_bytes > 0 {
+                facts.allocations.push(Allocation::buffer(
+                    "qwen.host.fitq2.expert_cache.pull_words",
+                    Location::PINNED,
+                    online.sizing.pull_words_bytes,
+                    Lifetime {
+                        first: Phase::Load,
+                        last: Phase::Growth,
+                    },
+                    Category::Transport,
+                    cuteafd_core::expert_cache::OWNER_PULL_WORDS,
+                ));
+            }
+        }
     }
 
     if let Some(draft) = native_mtp {
@@ -1286,10 +1522,15 @@ fn assess_fitq2_host(
             .iter()
             .map(ToString::to_string)
             .collect();
-        anyhow::bail!(
+        let first = assessment
+            .over_budget
+            .into_iter()
+            .next()
+            .expect("non-empty over_budget");
+        return Err(anyhow::Error::new(first).context(format!(
             "Qwen4 MoE native FITQ 2.0 coordinator host admission refused launch: {}",
             details.join("; ")
-        );
+        )));
     }
     let peak_required_bytes = assessment
         .rows
@@ -3727,7 +3968,7 @@ pub(super) mod tests {
                 let push = StartupPush::plan(&pushed)?;
                 let assess = |available| assess_fitq2_host(
                     &args, &cfg, &checkpoint, &pushed, pool_tokens, max_context,
-                    HostMemory { total: ample_host.total, available }, None, Some(&push),
+                    HostMemory { total: ample_host.total, available }, None, Some(&push), None,
                 );
                 let host = assess(ample_host.available)?;
                 assert_eq!(host.load_staging_peak_bytes, push.staging_bytes()?);

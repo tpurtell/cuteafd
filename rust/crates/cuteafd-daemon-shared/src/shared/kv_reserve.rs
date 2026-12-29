@@ -307,6 +307,9 @@ mod tests {
             FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: ROWS, pages: self.pages, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
                 rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_kv_reserve_paged", ROWS, false, false, false)
+        }
         fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
         fn extend_pages(&self, placement: &mut Placed, pages: &[u32]) -> Result<(), BoxError> {
             placement.pages.extend_from_slice(pages);

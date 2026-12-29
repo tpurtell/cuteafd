@@ -8,6 +8,46 @@ use std::sync::Arc;
 
 const RGB_PAIR_BYTES_PER_CELL: usize = 14 * 14 * 3 * 2;
 
+pub(crate) fn validate_processor(snapshot: &std::path::Path) -> Result<()> {
+    use anyhow::ensure;
+    let doc: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(snapshot.join("processor_config.json"))?)?;
+    let video = &doc["video_processor"];
+    ensure!(
+        doc["processor_class"] == "Glm5NextProcessor"
+            && video["video_processor_type"] == "Glm5NextVideoProcessor"
+            && video["fps"].as_f64() == Some(2.0)
+            && video["min_image_tokens"] == 16
+            && video["max_image_tokens"] == 240000
+            && video["patch_size"] == 14
+            && video["temporal_patch_size"] == 2
+            && video["merge_size"] == 2
+            && video["patch_expand_factor"] == 1
+            && video["do_rescale"] == true,
+        "unsupported GLM-5.4 video processor"
+    );
+    for key in [
+        "image_mean",
+        "image_std",
+        "rescale_factor",
+        "resample",
+        "do_normalize",
+        "do_resize",
+    ] {
+        ensure!(
+            video[key] == doc["image_processor"][key],
+            "GLM-5.4 image and video processors disagree on {key}"
+        );
+    }
+    for (key, value) in [("max_frames", 2048), ("max_duration", 0)] {
+        ensure!(
+            video.get(key).is_none_or(|v| v == value),
+            "unsupported GLM-5.4 video {key}"
+        );
+    }
+    Ok(())
+}
+
 /// Streams pairs to the caller without keeping the whole movie in memory.
 /// Publish the collected jobs only after the decoder has checked the tail.
 pub fn decode_pairs(
@@ -69,7 +109,14 @@ impl MediaPreparer {
                 .checked_add(first.data.len() * 2)
                 .filter(|&n| n <= self.limits.decoded_bytes)
                 .context("GLM video pairs exceed request budget")?;
-            let rgb8 = [first.data, second.data].concat().into();
+            let rgb8 = self
+                .video_rgb
+                .lock()
+                .map_err(|_| anyhow::anyhow!("video RGB ledger unavailable"))?
+                .retain_pair(
+                    [first.data, second.data].concat(),
+                    self.limits.decoded_bytes,
+                )?;
             pairs.push(Arc::new(cfg.glm54_pair(self.encoder(), grid, rgb8)?));
             prompt.push_str("<|begin_of_image|><|image|><|end_of_image|>");
             prompt.push_str(&stamp);
@@ -85,6 +132,73 @@ mod tests {
     use super::*;
     use crate::openai::media::MediaLimits;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "GLM54_SNAPSHOT, CUTEAFD_GLM54_VIDEO and pinned Glm5NextProcessor + GlmLoopModel chat oracle"]
+    fn glm_video_checkpoint_chat() -> Result<()> {
+        use crate::openai::{
+            ModelEncoding, ModelProfile, Rejection, build, chat::glm5::GlmEncoding,
+            media::ImageUrlFetch,
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use cuteafd_loader_io::media::{EncoderId, ProcessorConfig};
+        use serde_json::{Value, json};
+        let snapshot = std::path::PathBuf::from(std::env::var("GLM54_SNAPSHOT")?);
+        let oracle: Value =
+            serde_json::from_reader(std::fs::File::open(std::env::var("CUTEAFD_GLM54_CHAT")?)?)?;
+        let config = ProcessorConfig::from_snapshot(&snapshot, ImageFamily::Glm54)?;
+        let mut preparer = MediaPreparer::new(config, EncoderId([1; 32]), ImageUrlFetch::Off, 1)?;
+        preparer.limits.decoded_bytes = 17 * 224 * 168 * 6;
+        let preparer = Arc::new(preparer);
+        let profile = ModelProfile::new(
+            "glm54",
+            ModelEncoding::Glm(Arc::new(GlmEncoding::from_snapshot(&snapshot)?)),
+        )
+        .with_tokenizer(&snapshot)?
+        .with_loaded_vision(preparer.clone())
+        .with_glm54_video(&snapshot)?;
+        let url = format!(
+            "data:video/mp4;base64,{}",
+            STANDARD.encode(std::fs::read(std::env::var("CUTEAFD_GLM54_VIDEO")?)?)
+        );
+        let body = json!({"model":"glm54","messages":[{"role":"user","content":[
+            {"type":"video_url","video_url":{"url":url}}, {"type":"text","text":"Describe the clip."}]}]});
+        let built = build(&profile, Default::default(), &Default::default(), body)
+            .map_err(|err| anyhow::anyhow!(err.message))?;
+        assert_eq!(built.work.videos, [0]);
+        assert_eq!(built.prompt, oracle["prompt"].as_str().unwrap());
+        let decode = || preparer.prepare_visual(&built.work.media, &[], &built.work.videos);
+        let (prepared, prompts) = decode()?;
+        assert_eq!(prepared.image_tokens, 17 * 48);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(
+            prompts[0].replace("<|image|>", &"<|image|>".repeat(48)),
+            oracle["replacement"].as_str().unwrap()
+        );
+        let (text, literals) = super::super::glimmer::expand_marker(
+            built.prompt,
+            built.literal_spans,
+            &prompts,
+            "<|video|>",
+        )?;
+        let ids = cuteafd_loader_io::encode_tokenizer_prompt(&snapshot, &text, &literals)?;
+        let images: Vec<_> = prepared.images.iter().map(|p| (**p).clone()).collect();
+        let cfg = serde_json::from_reader(std::fs::File::open(snapshot.join("config.json"))?)?;
+        let expanded = cuteafd_loader_io::media::SpanExpander::from_config(&cfg, 154880)?
+            .expand(&ids, &images, 4096)?;
+        assert_eq!(json!(expanded.tokens), oracle["ids"]);
+        let busy = Rejection::visual_media(
+            decode()
+                .err()
+                .context("second request must exceed live RGB budget")?,
+        );
+        assert_eq!(busy.status.as_u16(), 503);
+        assert!(busy.retry);
+        drop(images);
+        drop(prepared);
+        assert_eq!(decode()?.0.images.len(), 17);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires FFmpeg and CUTEAFD_GLM54_LONG_VIDEO (4096 frames, 4 fps, 28x28)"]

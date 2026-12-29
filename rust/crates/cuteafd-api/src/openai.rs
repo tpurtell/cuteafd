@@ -175,7 +175,7 @@ pub struct ModelProfile {
     /// Fidelity feature overrides only; never advertises a loaded vision encoder.
     pub probe_media_preparer: Option<Arc<media::MediaPreparer>>,
     pub grouped_images: bool,
-    glimmer_video: bool,
+    paired_video: bool,
     ling_video: Option<media::LingVideo>,
     pub audio_preparer: Option<Arc<media::audio::AudioPreparer>>,
     pub audio_health: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -229,7 +229,7 @@ impl ModelProfile {
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false, vision_refusal: None };
-        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, glimmer_video: false, ling_video: None, vision_health: None,
+        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, paired_video: false, ling_video: None, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None, sidecars: None,
             literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
@@ -262,11 +262,23 @@ impl ModelProfile {
     /// Install only after the matching encoder is loaded and ready. A processor
     /// alone must never be advertised as a vision deployment.
     pub fn with_loaded_vision(mut self, preparer: Arc<media::MediaPreparer>) -> Self {
-        self.glimmer_video = false;
+        self.paired_video = false;
         self.ling_video = None;
         self.media_preparer = Some(preparer);
         self.capabilities.vision = true;
         self
+    }
+
+    /// GLM-5.4 video uses image rows inside timestamped video spans.
+    /// Call only after the pair-capable tower has been admitted.
+    pub fn with_glm54_video(mut self, snapshot: &std::path::Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(self.capabilities.vision && !self.grouped_images
+            && matches!(&self.encoding, ModelEncoding::Glm(_))
+            && self.media_preparer.as_ref().is_some_and(|p| p.config().family == cuteafd_loader_io::media::ImageFamily::Glm54),
+            "GLM-5.4 video requires a loaded GLM-5.4 vision encoder");
+        media::glm54::validate_processor(snapshot)?;
+        self.paired_video = true;
+        Ok(self)
     }
 
     /// The Ling-3.3 backend installs its temporal pair decoder after tower admission.
@@ -286,7 +298,7 @@ impl ModelProfile {
             && self.media_preparer.as_ref().is_some_and(|p| p.config().family == cuteafd_loader_io::media::ImageFamily::Muse),
             "Glimmer video requires a loaded Muse-Glimmer vision encoder");
         media::glimmer::validate_processor(snapshot)?;
-        self.glimmer_video = true;
+        self.paired_video = true;
         Ok(self)
     }
 
@@ -1220,7 +1232,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
     }
-    images::guard_media(profile.glimmer_video || profile.ling_video.is_some(), &mut body, profile.capabilities).map_err(Rejection::bad)?;
+    images::guard_media(profile.paired_video || profile.ling_video.is_some(), &mut body, profile.capabilities).map_err(Rejection::bad)?;
     let probe = headers.get(probe::HEADER).and_then(|v| v.to_str().ok()).and_then(|id| probe::registry().claim(id));
     let probe_preparer = probe.as_ref().filter(|p| p.spec.feature_scoring())
         .and(profile.probe_media_preparer.as_ref());
@@ -1313,7 +1325,7 @@ fn build_shielded(
         return Err(Rejection::unavailable("audio encoder unavailable"));
     }
     let (media_sources, videos) = match &profile.media_preparer {
-        Some(preparer) => media::extract_sources(&body, preparer.limits.images, profile.glimmer_video || profile.ling_video.is_some()).map_err(Rejection::bad)?,
+        Some(preparer) => media::extract_sources(&body, preparer.limits.images, profile.paired_video || profile.ling_video.is_some()).map_err(Rejection::bad)?,
         None => (Vec::new(), Vec::new()),
     };
     if (!media_sources.is_empty() || probe.as_ref().is_some_and(|p| !p.spec.media.is_empty()))
@@ -1425,6 +1437,9 @@ fn build_shielded(
         Some((Err(message), _)) => return Err(Rejection::bad(message)),
     };
     if !videos.is_empty() {
+        if probe.is_some() && matches!(profile.encoding, ModelEncoding::Glm(_)) {
+            return Err(Rejection::bad("GLM-5.4 video probes are unsupported"));
+        }
         if profile.ling_video.is_some() && (media_sources.len() != 1 || probe.is_some()) {
             return Err(Rejection::bad("Ling video accepts one clip without images or probes"));
         }

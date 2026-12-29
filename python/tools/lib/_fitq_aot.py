@@ -3,6 +3,8 @@
 # Additional dense target codes beyond fq6 and plain8. Routed experts have their own code sets.
 QWEN4_MOE_EXTRA_DENSE_CODES = ("fq4p5", "fq5", "fq5p5")
 
+EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
+
 # The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows.
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 # Native compute capability and top-k reply type of the INT8 decode programs.

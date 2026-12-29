@@ -1,6 +1,7 @@
 //! Conservative installed-package bounds until manifest-backed planning (#776).
 use super::*;
 use anyhow::Context;
+use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
 use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
 use cuteafd_loader_placement::placement::SparkWorkingSet;
 use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
@@ -236,6 +237,13 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>)
     -> anyhow::Result<(cuteafd_core::OwnerBytes, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
+    catalog_owner_bytes_for_decode(catalog, family, working, rank, extent, requested, manifest, Policy::Exact)
+}
+
+fn catalog_owner_bytes_for_decode(catalog: &cuteafd_loader_placement::OfficialV41Catalog, family: &str,
+    working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>, decode: Policy)
+    -> anyhow::Result<(cuteafd_core::OwnerBytes, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
     if catalog.fp8().is_some() {
         return Ok((native_catalog_owner_bytes(catalog, family, working, rank, extent)?,
             catalog.routed_prefill(requested, false)?));
@@ -277,6 +285,10 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     } else { requested };
     let decoder_tiers = exl3.decoder_tiers();
     let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
+    if decode == Policy::Int8 {
+        anyhow::ensure!(family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 && !compact,
+            "native routed INT8 decode requires ordinary V4.1 MUL1 expert slices");
+    }
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
         let fitq_prefill = if family == "nemochonk" {
             requested.routed_for_spark_tiers(Some(codebook), decoder_tiers, false, false)?
@@ -285,15 +297,18 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
                 cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?)?
         };
         log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
-        let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
+        let programs = RoutedPrograms { prefill: fitq_prefill, decode, c6_decode: false };
+        let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), extent.capacity as usize)?;
         anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
         let manifests = capacities.iter().map(|&cap|
-            cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest(&root, codebook, cap, fitq_prefill)
+            cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest(&root, codebook, cap, programs)
         ).collect::<anyhow::Result<Vec<_>>>()?;
         validate_exl3_owner_manifests(&manifests, geometry, width, compact, Some(codebook),
-            Some(decoder_tiers), &capacities, fitq_prefill)?;
+            Some(decoder_tiers), &capacities, programs)?;
         return Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, working.spark_ranks, compact, extent)?, fitq_prefill));
     }
+    anyhow::ensure!(decode == Policy::Exact,
+        "EXL3_DECODE=rtx:int8 requires installed {layout}/m*-a8-decode manifests, which the 16-bit census cannot price");
     recorded_exl3_owner(rows, family, geometry, width, working.spark_ranks, compact,
         Some(codebook), Some(decoder_tiers), requested, extent)
         .with_context(|| format!("{}: {}/{layout} is not installed, and its Spark slot census row (#776) does not serve",
@@ -415,8 +430,9 @@ fn validate_exl3_owner_manifests(
     codebook: Option<cuteafd_loader_io::Exl3Codebook>,
     tiers: Option<&[usize]>,
     capacities: &[u32],
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    programs: RoutedPrograms,
 ) -> anyhow::Result<()> {
+    let fitq_prefill = programs.prefill;
     anyhow::ensure!(manifests.len() == capacities.len(), "EXL3 retained manifests differ from owner extent");
     anyhow::ensure!(
         manifests.iter().zip(capacities).all(|(m, &cap)| {
@@ -438,11 +454,18 @@ fn validate_exl3_owner_manifests(
             anyhow::ensure!(m["compute"] == serde_json::json!([12, 1]) && m["sms"] == 48 && m["intermediate"] == u64::from(width)
                 && m["output_dtype"] == "bf16" && m.get("input_format").is_none_or(|v| v == "bf16")
                 && (m["descriptor_rows"] == 7) == compact
-                && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
+                && tiers.is_none_or(|t| if programs.a8_decode(cap) {
+                    !compact && m["swiglu_limit"] == 10.0 && t.iter().all(|code|
+                        m["bits"].as_array().is_some_and(|menu| menu.iter().any(|value| value == *code as u64)))
+                } else { m["bits"] == serde_json::json!(t) }),
                 "invalid DeepSeek V4.1 SM121 EXL3 manifest for width{width}/m{cap}");
             if let Some(codebook) = codebook {
                 codebook.check_aot_codebook(m)?;
-                check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
+                if programs.a8_decode(cap) {
+                    programs.check_export(cap, m)?;
+                } else {
+                    check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
+                }
             }
         }
     } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE)
@@ -531,7 +554,6 @@ fn exl3_manifest_owner_bytes(
     epilogue: Exl3Epilogue,
     segment_width: Option<u32>,
     extent: cuteafd_core::OwnerExtent,
-    decoded_rows: bool,
 ) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let bf16_input = geometry.exl3_bf16_input();
     let layout = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
@@ -557,12 +579,8 @@ fn exl3_manifest_owner_bytes(
         let tables = u64::from(rows)
             .checked_mul(16 + 8 * u64::from(geometry.topk))
             .context("EXL3 merged-wave tables overflow")?;
-        let decoded = if decoded_rows {
-            u64::from(rows).checked_mul(hidden * 2).context("EXL3 decoded plane overflow")?
-        } else { 0 };
         let io = input_io.checked_add(route_io)
             .and_then(|v| v.checked_add(tables))
-            .and_then(|v| v.checked_add(decoded))
             .context("EXL3 merged-wave I/O overflow")?;
         let pinned_staging = pinned_routes
             .checked_add(u64::from(extent.staging_rows) * 16)
@@ -575,30 +593,27 @@ fn exl3_manifest_owner_bytes(
 /// Merge a calibrated EXL3 prefill owner's waves into `bytes`: the segment
 /// arena shares backing storage with singleton scratch (`max` plus conservative
 /// capacity-private headroom), `inputs[0]` aliases the staged plane, and wave
-/// tables / optional FITQ decoded plane / pinned descriptors add once.
+/// tables and pinned descriptors add once.
 pub fn exl3_merge_calibrated_waves(
     bytes: &mut cuteafd_core::OwnerBytes,
     geometry: cuteafd_core::ExpertGeometry,
     width: u32,
     extent: cuteafd_core::OwnerExtent,
-    decoded_rows: bool,
 ) -> Option<()> {
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some(()) };
     let segment = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
         geometry.hidden, width, geometry.topk, geometry.experts);
     let seg_arena = segment.layout(rows)?.1;
-    let private_head: u64 = if decoded_rows { 64 << 20 } else { 64 << 10 };
+    let private_head: u64 = 64 << 10;
     bytes.scratch = bytes.scratch
         .max(seg_arena.checked_add(private_head)?)
         .checked_add(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
     let staged_row = exl3_staged_row_bytes(geometry);
     let extra_rows = u64::from(staged.saturating_sub(extent.capacity));
     let tables = u64::from(rows).checked_mul(16 + 8 * u64::from(geometry.topk))?;
-    let decoded = if decoded_rows { u64::from(rows).checked_mul(u64::from(geometry.hidden) * 2)? } else { 0 };
     bytes.io = bytes.io
         .checked_add(extra_rows.checked_mul(staged_row)?)?
-        .checked_add(tables)?
-        .checked_add(decoded)?;
+        .checked_add(tables)?;
     bytes.pinned_staging = bytes.pinned_staging.checked_add(u64::from(extent.staging_rows) * 16)?;
     Some(())
 }
@@ -623,13 +638,18 @@ fn exl3_owner_bytes_from_manifests(
     compact: bool,
     extent: cuteafd_core::OwnerExtent,
 ) -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    let tiers = manifests.iter().filter_map(|m| m["bits"].as_array()).flatten().filter_map(serde_json::Value::as_u64)
+    // Native decode's bits are the entire supported menu. Only the paired prefill
+    // tiers determine whether the package carries merged-wave segment kernels.
+    let has_paired_prefill = manifests.iter().any(|m| m["exl3_slots"].is_null());
+    let tiers = manifests.iter().filter(|m| m["exl3_slots"].is_null()).filter_map(|m| m["bits"].as_array()).flatten().filter_map(serde_json::Value::as_u64)
         .map(|bits| bits as usize).collect::<Vec<_>>();
-    let segment_width = (exl3_tiers_have_segments(&tiers)
+    // Slot manifests advertise a class menu, while offline sizing can omit bits entirely.
+    // Neither the menu nor the checkpoint's selected tiers determine segment support.
+    let fitq = manifests.iter().any(|m| m["codebook"] == "fitq" || !m["fitq2_slots"].is_null());
+    let segment_width = (has_paired_prefill && !fitq && exl3_tiers_have_segments(&tiers)
         && exl3_has_segments(geometry, width, compact.then_some(world), world))
         .then_some(width);
-    let decoded_rows = manifests.first().is_some_and(|m| m["codebook"] == "fitq");
-    exl3_manifest_owner_bytes(manifests, geometry, Exl3Epilogue::Sum, segment_width, extent, decoded_rows)
+    exl3_manifest_owner_bytes(manifests, geometry, Exl3Epilogue::Sum, segment_width, extent)
 }
 
 pub fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
@@ -662,7 +682,7 @@ pub fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     // Recorded rows describe scratch. Installed kernels additionally pass the ABI
     // check in routed_capacity_manifest before owner validation.
     validate_exl3_owner_manifests(&manifests, geometry, width, compact,
-        codebook, tiers, &capacities, fitq_prefill)?;
+        codebook, tiers, &capacities, fitq_prefill.into())?;
     Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)?, fitq_prefill))
 }
 
@@ -771,14 +791,6 @@ pub fn charge_package_owners(device: &mut DeviceLayout, executions: &cuteafd_cor
 /// Packed routes stage per queued unit.
 pub fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, extent: cuteafd_core::OwnerExtent,
     segment_width: Option<u32>) -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    exl3_owner_bytes_for(family, geometry, extent, segment_width, false)
-}
-
-/// [`exl3_owner_bytes`] for a checkpoint whose merged waves read BF16 rows decoded
-/// from the staged FP8 K32 rows (FITQ, #659): the decode plane of the widest wave.
-pub fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometry,
-    extent: cuteafd_core::OwnerExtent, segment_width: Option<u32>, decoded_rows: bool)
-    -> anyhow::Result<cuteafd_core::OwnerBytes> {
     const DECODE_SET: u64 = 51 * (1 << 20);
     const DECODE_SET_128: u64 = 76 * (1 << 20);
     let hidden = u64::from(geometry.hidden);
@@ -793,7 +805,7 @@ pub fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometry
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io: u64::from(extent.capacity) * row,
         pinned_staging: u64::from(extent.staging_rows) * topk * 8 };
     if let Some(width) = segment_width {
-        exl3_merge_calibrated_waves(&mut bytes, geometry, width, extent, decoded_rows)
+        exl3_merge_calibrated_waves(&mut bytes, geometry, width, extent)
             .context("EXL3 merged-wave extent overflow")?;
     }
     Ok(bytes)
@@ -822,16 +834,15 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
     }
     if geometry.exl3_bf16_input() {
         // Non-FP32-reply BF16-ingress layouts (Qwen4 MoE) run ordinary scalar-row
-        // exports; `Exl3Worker::segments_directory_for_input` skips K32-wire and
-        // FITQ-decoded segment programs.
+        // exports without segment programs.
         return false;
     }
     geometry.hidden % 512 == 0
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
-/// Mirror segment_export_options in package_exl3_aot.py. Half-rate EXL3 and
-/// FITQ tiers with row headers have no row-addressed kernel.
+/// Check the tier encodings supported by row-addressed kernels. Callers
+/// must separately exclude FITQ slot packages, even for plain 4/6-bit tiers.
 pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
     use cuteafd_loader_io::formats::exl3_storage::{EXL3_K2P5, fitq_srow_header_bytes};
     tiers.iter().all(|&b| b != EXL3_K2P5 && fitq_srow_header_bytes(b) == 0)
@@ -840,7 +851,7 @@ pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
 /// [`exl3_segment_width`] of the package `catalog` runs.
 fn exl3_catalog_segment_width(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
-    if catalog.exl3().is_some_and(|exl3| !exl3_tiers_have_segments(exl3.decoder_tiers())) { return None; }
+    if catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq() || !exl3_tiers_have_segments(exl3.decoder_tiers())) { return None; }
     exl3_segment_width(geometry, world)
 }
 
@@ -872,21 +883,12 @@ pub fn exl3_staged_row_bytes(geometry: cuteafd_core::ExpertGeometry) -> u64 {
 /// `singleton + exl3_wave_bytes`.
 pub fn exl3_wave_bytes(geometry: cuteafd_core::ExpertGeometry, width: u32,
     extent: cuteafd_core::OwnerExtent) -> Option<(u64, u64)> {
-    exl3_wave_bytes_for(geometry, width, extent, false)
-}
-
-/// [`exl3_wave_bytes`], plus a FITQ program's BF16 decode plane of the widest
-/// wave (FITQ merged waves read rows decoded per member). The shared A16 arena
-/// is charged for both FITQ programs; the A8 arena is smaller.
-pub fn exl3_wave_bytes_for(geometry: cuteafd_core::ExpertGeometry, width: u32,
-    extent: cuteafd_core::OwnerExtent, decoded_rows: bool) -> Option<(u64, u64)> {
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some((0, 0)) };
     let segment = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(geometry.hidden, width,
         geometry.topk, geometry.experts);
     let arena = segment.layout(rows)?.1 + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES;
     let tables = u64::from(rows) * (16 + 8 * u64::from(geometry.topk));
-    let decoded = if decoded_rows { u64::from(rows) * u64::from(geometry.hidden) * 2 } else { 0 };
-    Some((arena + u64::from(staged) * exl3_staged_row_bytes(geometry) + tables + decoded, u64::from(extent.staging_rows) * 16))
+    Some((arena + u64::from(staged) * exl3_staged_row_bytes(geometry) + tables, u64::from(extent.staging_rows) * 16))
 }
 
 /// Muse retains the widest installed TP slice of this world, never a refused
@@ -913,7 +915,7 @@ pub fn muse_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
     // queued unit (each unit's upload reads its own until its fence).
     let maps = u64::from(extent.capacity) * 12;
     let mut bytes = exl3_manifest_owner_bytes(
-        &manifests, geometry, Exl3Epilogue::PartialReplies, exl3_segment_width(geometry, world), extent, false)?;
+        &manifests, geometry, Exl3Epilogue::PartialReplies, exl3_segment_width(geometry, world), extent)?;
     bytes.scratch += maps;
     bytes.pinned_staging += maps;
     Ok(bytes)
@@ -939,7 +941,7 @@ pub fn ml4_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
         .cloned().with_context(|| format!("Mistral Large 4 TP{world} census has no m{capacity}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
     exl3_manifest_owner_bytes(
-        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent, false)
+        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent)
 }
 
 /// Native width states coexist, while their stream and live I/O are shared.
@@ -1200,9 +1202,19 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     }
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
     if !native {
-        charge_executions_beside(device, input, working, family, executions,
-            options.fitq_prefill.for_decode_rows(options.decode_rows)?,
-            options.workspace_manifest.as_deref())?;
+        let prefill = options.fitq_prefill.for_decode_rows(options.decode_rows)?;
+        let manifest = options.workspace_manifest.as_deref();
+        let decode = options.fitq_decode.opt_in().routed;
+        if family == "deepseek_v41" && decode == Policy::Int8 {
+            let rank = device.index as usize;
+            if !working.selected_ranks().contains(&rank) { return Ok(()); }
+            charge_package_owners(device, executions, |extent| {
+                catalog_owner_bytes_for_decode(catalog, family, working, rank, extent, prefill, manifest, decode)
+                    .map(|(bytes, _)| bytes)
+            })?;
+        } else {
+            charge_executions_beside(device, input, working, family, executions, prefill, manifest)?;
+        }
         if installed_exl3 {
             charge_exl3_mount(device, catalog, working, "EXL3 mount staging above serve")?;
         }
@@ -1243,7 +1255,7 @@ pub fn kimi_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent) -> anyh
         .cloned().with_context(|| format!("Kimi TP6 census has no m{capacity}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
     exl3_manifest_owner_bytes(
-        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent, false)
+        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent)
 }
 
 pub fn kimi_charge(device: &mut DeviceLayout, world: usize, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
@@ -1287,5 +1299,42 @@ pub fn charge_owners(device: &mut DeviceLayout, executions: &cuteafd_core::Spark
         device.items.push(Item::new(Category::Workspace, "execution staging",
             format!("pinned route staging, {} units", shape.buffered_units), total.pinned_bytes, Basis::Formula));
     }
+    Ok(())
+}
+
+#[test]
+fn fitq_slots_use_singleton_scratch_even_with_buffered_units() -> anyhow::Result<()> {
+    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+    use crate::plan::fitq_bank::offline_capacity_manifest;
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    let waves = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 1024, compiled: 1024,
+        staging_rows: 1024, buffered_units: 3 };
+    let single = OwnerExtent { buffered_units: 1, ..waves };
+    let mut manifests = [1, 16, 80, 128, 256, 1024].map(|capacity|
+        offline_capacity_manifest(geometry, true, 1024, geometry.experts as usize, capacity, false));
+    assert_eq!(exl3_segment_width(geometry, 2), Some(1024));
+    let price = |rows: &[serde_json::Value], extent|
+        exl3_package_owner_bytes_from_manifests(rows, geometry, 1024, 2, false, extent);
+    let expected = price(&manifests, single)?;
+    assert_eq!(price(&manifests, waves)?, expected);
+    // A nonempty fq4/fq6 menu passes the ordinary EXL3 tier check too.
+    assert!(exl3_tiers_have_segments(&[4, 6]));
+    for manifest in &mut manifests {
+        manifest.as_object_mut().unwrap().remove("fitq2_slots");
+        manifest["bits"] = serde_json::json!([4, 6]);
+        manifest["codebook"] = "fitq".into();
+    }
+    assert_eq!(price(&manifests, waves)?, price(&manifests, single)?);
+    for manifest in &mut manifests {
+        manifest["codebook"] = "mul1".into();
+    }
+    let merged = price(&manifests, waves)?;
+    let singleton = price(&manifests, single)?;
+    assert!(merged.scratch + merged.io > singleton.scratch + singleton.io);
+    // Older non-FITQ census rows omit bits but retain segment kernels.
+    for manifest in &mut manifests {
+        manifest.as_object_mut().unwrap().remove("bits");
+    }
+    assert_eq!(price(&manifests, waves)?, merged);
     Ok(())
 }

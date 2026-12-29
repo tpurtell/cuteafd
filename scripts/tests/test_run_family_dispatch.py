@@ -1493,6 +1493,8 @@ def check_exl3_decode(request):
         model_type = "nemochonk"
     qcfg = checkpoint.get("quantization_config") or {}
     codebook = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
+    if model_type == "deepseek_v41" and codebook == "mul1" and routed_i8 and not core_i8:
+        return
     if model_type == "muse_glimmer" and codebook == "fitq":
         if not core_i8:
             print(f"Error: test/model: EXL3_DECODE={request} asks for routed int8 decode, and muse_glimmer is a dense model", file=sys.stderr)
@@ -3519,6 +3521,17 @@ def test_malformed_exl3_prefill_parts_are_refused_before_launch(tmp_path, value)
     result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_PREFILL={value}\n")
     assert result.returncode != 0 and "EXL3_PREFILL must be auto, int8 or exact, or part:mode items" in result.stderr, result.stderr
     assert "cuteafd serve-glmf" not in result.stderr and "expertd-native" not in result.stderr, result.stderr
+
+def test_v41_mixed_exl3_decode_reaches_the_coordinator(tmp_path):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}}
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    result = _family_launch_result(tmp_path, config, "test/v41-exl3",
+        "SPARK_COUNT=2\nVISION=off\nEXL3_DECODE=core:auto,rtx:int8\n", extra_args=("--wip", "v41-int8-test"),
+        extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3", "STUB_PLAN_EXL3_DECODE": "core:exact,rtx:int8|opt-in"})
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert "CUTEAFD_EXL3_DECODE=core:exact,rtx:int8" in serve.replace("\\", ""), serve
+
 
 @pytest.mark.parametrize("codebook,value", [("mul1", None), ("mul1", "auto"), ("mul1", "int8"), ("mul1", "exact"), (None, "int8")])
 def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codebook, value):

@@ -495,6 +495,19 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
 impl PrefixFamily<RingSpan> for GlmfPrefix<'_, '_> {
     type Placement = GlmfPlacement;
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "glm5_flash",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            false,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "glm5_flash uses a custom serving loop outside shared::qwen::scheduler with KDA positional marks (Arena/Pool) and replicated KV pages (#1521)",
+        )
+    }
+
     /// The NoPE latent records, with the DSA index cache and KDA state storage the marks and
     /// pages hold; heads replicate units and split each mark's KDA state, layers own distinct
     /// units, context splits units by parity. With it goes the record of the drafter's rings in the marks.

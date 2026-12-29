@@ -887,7 +887,7 @@ fn recipe_inputs(gpus: usize, ranks: usize) -> crate::placement::families::minim
         host_prefix: serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }, bms_marks: 0, device_sampling: true,
         expert_usage: None, resident_weight_limit: None,
         push_required: false,
-        mount }
+        mount, dmabuf_kv: false }
 }
 
 /// H1 contract: the shared recipe charges each physical owner exactly once on
@@ -2688,4 +2688,116 @@ fn standalone_bms_marks_admit_exact_owners_without_drafter_and_zero_for_k1() {
     let mut bad = fp8;
     bad.bms_marks = 2;
     assert!(bad.bms_marks().is_err());
+}
+
+#[test]
+fn minimax_kv_tier_off_spark_and_spark_ddr5_admission_and_zero_other_bytes() -> Result<()> {
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_core::remote_arena::{
+        DMABUF_AFFINE_OVERALLOC_BYTES, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+
+    let (dir, expected) = heads_recipe_fixture_with_experts(128);
+    let manifest_path = dir.path().join("PROGRAMS.json");
+    std::fs::write(&manifest_path, expected.manifest.to_string())?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+
+    let make_opts = |sparks: usize, kv_tier: KvTierPlanMode, host_cache_bytes: Option<u64>, dspark: bool| {
+        let mut host = testing::SimulatedHost::raptor();
+        host.gpu_count = 2;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(manifest_path.clone());
+        layout.minimax_kv = cuteafd_ffi::minimax_m3::KvLayout::Fp8;
+        layout.kv_tier = kv_tier;
+        layout.host_cache_bytes = host_cache_bytes;
+        layout.minimax_dspark = dspark;
+        layout.target_pool_tokens = Some(8_192);
+        PlanOptions {
+            placement: cuteafd_loader_plan::plan::ExpertPlacement::from_spark_ranks(sparks),
+            attention_placement: Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads),
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        }
+    };
+
+    // 1. Default `KV_TIER=off`: zero Spark remote-arena KV items, unchanged v10 plan.
+    let off = input.plan(&make_opts(4, KvTierPlanMode::Off, None, false))?;
+    assert!(off.placement_supported && off.fits, "off: {:?}", off.hints);
+    let off_ml = off.memory_layout.as_ref().expect("off memory_layout");
+    for d in off_ml.devices.iter().filter(|d| d.kind == DeviceKind::Spark) {
+        assert!(d.items.iter().all(|i| i.group != OWNER_REMOTE_ARENA_KV && i.group != OWNER_REMOTE_ARENA_REGISTRATION));
+    }
+
+    // 2. `KV_TIER=spark` (2xRTX + 4xSpark): zeroes host_budget_bytes and attaches exact
+    //    `remote-arena/kv` + `remote-arena/registration` on every Spark rank (`other_bytes == 0`).
+    let spark = input.plan(&make_opts(4, KvTierPlanMode::Spark, None, false))?;
+    assert!(spark.placement_supported && spark.fits, "spark: {:?}", spark.hints);
+    assert_eq!(spark.host_budget_bytes, 0);
+    let spark_ml = spark.memory_layout.as_ref().expect("spark memory_layout");
+    let spark_devs: Vec<_> = spark_ml.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+    assert_eq!(spark_devs.len(), 4);
+    for d in &spark_devs {
+        let kv_item = d.items.iter().find(|i| i.group == OWNER_REMOTE_ARENA_KV).expect("remote-arena/kv item");
+        let reg_item = d.items.iter().find(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION).expect("remote-arena/registration item");
+        assert_eq!(kv_item.category, Category::Prefix);
+        assert_eq!(reg_item.category, Category::Transport);
+        assert!(kv_item.bytes > 0 && reg_item.bytes > 0);
+        let total_spark: u64 = d.items.iter().map(|i| i.bytes).sum();
+        assert!(total_spark <= d.capacity_bytes);
+        assert!(d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+    }
+
+    // 3. `KV_TIER=spark-ddr5`: preserves BOTH Spark remote-arena/kv AND positive DDR5 host cache!
+    let hybrid = input.plan(&make_opts(4, KvTierPlanMode::SparkDdr5, None, false))?;
+    assert!(hybrid.placement_supported && hybrid.fits, "spark-ddr5: {:?}", hybrid.hints);
+    assert!(hybrid.host_budget_bytes > 0);
+    let hybrid_ml = hybrid.memory_layout.as_ref().expect("spark-ddr5 memory_layout");
+    for d in hybrid_ml.devices.iter().filter(|d| d.kind == DeviceKind::Spark) {
+        assert!(d.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
+        assert!(d.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION));
+    }
+
+    // 4. `MiniMaxInputs::dmabuf_kv` charges exact +DMABUF_AFFINE_OVERALLOC_BYTES per layer KV plane
+    //    and leaves `dmabuf_kv = false` 100% untouched.
+    use cuteafd_loader_placement::placement::{planner::{Contract, Recipe as _}, Onboard};
+    let plain_in = recipe_inputs(2, 4);
+    let mut dmabuf_in = plain_in.clone();
+    dmabuf_in.dmabuf_kv = true;
+    let req = crate::placement::families::minimax_m3::request(
+        plain_in.context, Some(8192), Onboard::Layers(0), plain_in.prefill,
+        cuteafd_loader_placement::placement::planner::Operation::Serving, None, Default::default(),
+    );
+    let c_plain = plain_in.prepare(&req)?;
+    let c_dmabuf = dmabuf_in.prepare(&req)?;
+    let kv_payload_bytes = |c: &Contract| -> u64 {
+        c.components.iter().filter_map(|comp| match &comp.kind {
+            cuteafd_loader_placement::placement::planner::ComponentKind::Allocation { template, .. }
+                if template.id.starts_with("minimax.kv.") => Some(template.bytes),
+            _ => None,
+        }).sum()
+    };
+    let kv_count = c_plain.components.iter().filter(|comp| matches!(
+        &comp.kind,
+        cuteafd_loader_placement::placement::planner::ComponentKind::Allocation { template, .. }
+            if template.id.starts_with("minimax.kv.")
+    )).count() as u64;
+    let expected_planes = (plain_in.cfg.layers * 3 * if plain_in.heads() { plain_in.gpus } else { 1 }) as u64;
+    assert_eq!(kv_count, expected_planes);
+    assert_eq!(
+        kv_payload_bytes(&c_dmabuf) - kv_payload_bytes(&c_plain),
+        kv_count * DMABUF_AFFINE_OVERALLOC_BYTES as u64
+    );
+
+    // 5. Fail-closed refusals: 0 Sparks, HOST_CACHE_BYTES=0 on spark-ddr5, and dSpark drafter!
+    for mode in [KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+        let zero_sparks = input.plan(&make_opts(0, mode, None, false))?;
+        assert!(!zero_sparks.placement_supported || !zero_sparks.fits);
+        let with_dspark = input.plan(&make_opts(4, mode, None, true))?;
+        assert!(!with_dspark.placement_supported || !with_dspark.fits);
+    }
+    let zero_ddr5 = input.plan(&make_opts(4, KvTierPlanMode::SparkDdr5, Some(0), false))?;
+    assert!(!zero_ddr5.placement_supported || !zero_ddr5.fits);
+    Ok(())
 }
