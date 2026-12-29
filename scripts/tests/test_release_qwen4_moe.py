@@ -515,10 +515,11 @@ def test_dense_glimmer_fitq_requires_abi_without_experts(release, tmp_path):
         release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
 
 
-def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["min", "max"])
+def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch, profile):
     monkeypatch.setenv("HF_HOME", str(tmp_path))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    config = "examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config"
+    config = f"examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-{profile}.config"
     family, _, scopes = release.entry_scopes(ROOT, {"config": config, "set": {}})
     assert family == "qwen4_moe"
     package = scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]

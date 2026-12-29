@@ -36,7 +36,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-1spark.config", "qwen4-35b-a3b-fp8-1rtx-6spark.config",
-                 "qwen4-35b-a3b-fitq2-k3-cal-v5-min.config",
+                 "qwen4-35b-a3b-fitq2-k3-cal-v5-min.config", "qwen4-35b-a3b-fitq2-k3-cal-v5-max.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
@@ -1795,13 +1795,14 @@ def test_glm54_configs_pin_the_published_packages() -> None:
         assert not [token for token in PRIVATE if token in text], name
 
 
-def test_qwen4_moe_cal_v5_qualification() -> None:
-    name = "qwen4-35b-a3b-fitq2-k3-cal-v5-min.config"
+@pytest.mark.parametrize("profile,count,devices", [("min", "1", "0"), ("max", "2", "0,1")])
+def test_qwen4_moe_cal_v5_qualification(profile, count, devices) -> None:
+    name = f"qwen4-35b-a3b-fitq2-k3-cal-v5-{profile}.config"
     assert name in QUALIFICATION
     assert keys(EXAMPLES / name) == {
         "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5",
         "MODEL_REVISION": "20df8664d80b3b835c69abedce838dc501358ecf",
-        "RTX_GPUS": "1", "COORDINATOR_GPUS": "0", "SPARK_COUNT": "0",
+        "RTX_GPUS": count, "COORDINATOR_GPUS": devices, "SPARK_COUNT": "0",
     }
     assert not list(EXAMPLES.glob("qwen4-35b-a3b-*mul1*.config"))
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
