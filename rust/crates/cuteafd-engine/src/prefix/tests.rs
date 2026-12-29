@@ -4111,3 +4111,35 @@ fn kv_tier_cache_helpers_ownership_superseded_rules_and_eviction_protection() {
         assert!(pc.settled());
     }
 }
+
+#[test]
+fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() {
+    let mut fake = Fake::new(24, 4, 0);
+    fake.rule = ReuseRule::paged(ROWS);
+    fake.markless = true;
+    let mut pc = cache(&fake, 8, 0);
+    let root = seq(10, 2 * ROWS);
+    let a = [root.clone(), seq(100, 2 * ROWS)].concat();
+    let b = [root, seq(200, 2 * ROWS)].concat();
+    let (_, _, pa) = serve(&mut pc, &fake, 0, &a, &[], a.len());
+    pc.release(&fake, &pa.pages).unwrap();
+    let owner = pc.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+    let (resume, _, pb) = serve(&mut pc, &fake, 1, &b, &[], b.len());
+    assert_eq!(resume, 2 * ROWS);
+    let sibling = pc.oldest_entry_in_bank(SnapshotKind::Prompt, Some(owner)).unwrap();
+    let victim = pc.evictable_snapshot_by_id(owner).unwrap();
+    let plan = |pc: &PrefixCache<Shared>, width| {
+        let v = pc.evictable_snapshot_by_id(owner).unwrap();
+        pc.vault_move_plan(&v, &v.pages, width)
+    };
+    assert_eq!(&victim.pages[..2], &pb.pages[..2]);
+    assert_eq!(plan(&pc, 2), Some(Some((sibling, 2))));
+    assert!(plan(&pc, 4).is_none(), "cannot split a native unit");
+    pc.retain_pages_for_dma(&victim.pages[3..4]).unwrap();
+    assert!(plan(&pc, 2).is_none(), "DMA pins the private suffix");
+    pc.release_dma_pages(&fake, &victim.pages[3..4]).unwrap();
+    assert!(pc.evict_snapshot(&fake, sibling).unwrap());
+    assert!(plan(&pc, 2).is_none(), "a running placement alone cannot anchor a restore");
+    pc.release(&fake, &pb.pages).unwrap();
+    assert_eq!(plan(&pc, 2), Some(None));
+}

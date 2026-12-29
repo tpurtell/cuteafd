@@ -4199,6 +4199,7 @@ fn two_sixty_percent_returning_conversations_admitted_atomically_via_kv_reserve_
     for id in [1u64, 2] {
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: id,
                 kind: SnapshotKind::Turn,
                 last_use: id,
@@ -4321,6 +4322,7 @@ fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_rec
         });
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: 1,
                 kind: SnapshotKind::Prompt,
                 last_use: 1,
@@ -4372,6 +4374,7 @@ fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_rec
         });
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: 2,
                 kind: SnapshotKind::Turn,
                 last_use: 2,
@@ -4604,6 +4607,7 @@ fn nonblocking_restore_lets_active_requests_keep_stepping_uninterrupted() {
 
     let snap_id = coord
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: 9,
             kind: SnapshotKind::Turn,
             last_use: 1,
@@ -5624,6 +5628,7 @@ fn partial_multi_unit_restore_failure_invalidates_snapshot_and_reclaims_slots_sa
     }
     let snap2 = coord2
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: 43,
             kind: SnapshotKind::Turn,
             last_use: 1,
@@ -5808,6 +5813,7 @@ fn restore_uses_explicit_pages_per_unit_stride_with_extra_frontier_pages_no_shif
 
     let snap_id = coord
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: 70,
             kind: SnapshotKind::Turn,
             last_use: 1,
@@ -5933,6 +5939,7 @@ fn restore_admission_rejects_duplicate_conversation_id_and_concurrent_snapshot_p
     for id in [1u64, 2] {
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: id,
                 kind: SnapshotKind::Turn,
                 last_use: id,
@@ -7882,6 +7889,7 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
     });
     let orig_tokens = seq_tokens(100, 128);
     let orig_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 77,
         kind: SnapshotKind::Turn,
         last_use: 1,
@@ -7907,6 +7915,7 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
     assert_eq!(orig_id, 77);
 
     let rogue = |snap_id: u64| VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: snap_id,
         kind: SnapshotKind::Prompt,
         last_use: 99,
@@ -8171,6 +8180,7 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
         max_evict_units_per_step: 4,
     });
     let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 88,
         kind: SnapshotKind::Turn,
         last_use: 1,
@@ -8276,6 +8286,7 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     // and return the rejected snapshot intact!
     let detached_dup = coord
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: snap_id,
             kind: SnapshotKind::Turn,
             last_use: 2,
@@ -8346,6 +8357,7 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     stx2.poll(&mut vault, &mut fences)?;
     assert!(stx2.is_committed());
     let snap2 = coord.record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 89,
         kind: SnapshotKind::Prompt,
         last_use: 1,

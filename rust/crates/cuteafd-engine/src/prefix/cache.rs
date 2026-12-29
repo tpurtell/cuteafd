@@ -851,6 +851,33 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let total = self.pool.pages_for(capacity.max(tokens));
         self.make_room_for(family, self.pool.need_for(0..total), None)?;
         let pages = self.pool.alloc_for(0..total)?;
+        self.bind_allocated(family, tokens, capacity, pages, build)
+    }
+
+    /// Bind a retained immutable prefix and fresh restore destinations in one placement.
+    /// The caller has made room for the suffix. No eviction between lookup and share.
+    pub fn admit_vault_restore<F: PrefixFamily<M, Placement = P>, P>(
+        &mut self, family: &F, tokens: usize, capacity: usize,
+        prefix: Option<(EntryId, usize)>, build: impl FnOnce(Vec<u32>) -> P,
+    ) -> Result<Admitted<P>, PrefixError> {
+        let Some((id, count)) = prefix else {
+            return self.admit_cold(family, tokens, capacity, build);
+        };
+        let total = self.pool.pages_for(capacity.max(tokens));
+        let mut pages = self.entries.get(&id)
+            .filter(|entry| count < total && count <= entry.tokens.len() / self.layout.page_rows)
+            .and_then(|entry| entry.pages.get(..count))
+            .ok_or_else(|| PrefixError::Host("missing retained vault prefix".into()))?
+            .to_vec();
+        let suffix = self.pool.alloc_for(count..total)?;
+        self.pool.share(&pages);
+        pages.extend(suffix);
+        self.bind_allocated(family, tokens, capacity, pages, build)
+    }
+
+    fn bind_allocated<F: PrefixFamily<M, Placement = P>, P>(&mut self, family: &F,
+        tokens: usize, capacity: usize, pages: Vec<u32>, build: impl FnOnce(Vec<u32>) -> P,
+    ) -> Result<Admitted<P>, PrefixError> {
         let mut placement = build(pages.clone());
         let admitted = family.bind(&mut placement)
             .map_err(|source| PrefixError::Family { what: "bind", source })
@@ -2022,6 +2049,38 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let sole_owned: std::collections::BTreeSet<u32> =
             victim.sole_owner_pages.iter().copied().collect();
         required_pages.iter().all(|p| sole_owned.contains(p))
+    }
+
+    /// Plan an exclusive move, preferring the whole snapshot. Otherwise leave a run of
+    /// shared, complete native units on card. Entry IDs name immutable page lists and are
+    /// never reused. This weak binding neither pins card memory nor trusts token equality.
+    pub fn vault_move_plan(
+        &self, victim: &EvictableSnapshot, required: &[u32], pages_per_unit: usize,
+    ) -> Option<Option<(EntryId, usize)>> {
+        if required.is_empty() || pages_per_unit == 0 || !victim.pages.starts_with(required) {
+            return None;
+        }
+        if self.is_sole_owner_of_pages(victim, required) {
+            return Some(None);
+        }
+        let sole: std::collections::BTreeSet<_> = victim.sole_owner_pages.iter().copied().collect();
+        let count = required.iter().position(|page| sole.contains(page))?;
+        if count == 0 || count % pages_per_unit.max(1) != 0
+            || !required[count..].iter().all(|page| sole.contains(page))
+        {
+            return None;
+        }
+        // Prefer a short system prompt over a long sibling so keeping it during restore
+        // costs as few extra pages as possible.
+        let (&owner, _) = self.entries.iter()
+            .filter(|(&id, e)| id != victim.id && e.tokens.len() / self.layout.page_rows >= count
+                && e.pages.starts_with(&required[..count]))
+            .min_by_key(|(_, e)| e.pages.len())?;
+        Some(Some((owner, count)))
+    }
+
+    pub fn has_vault_prefix(&self, owner: EntryId, count: usize) -> bool {
+        self.entries.get(&owner).is_some_and(|e| e.pages.len() >= count)
     }
 
     /// Evict a previously selected retained snapshot after its exclusive move-out completes (or

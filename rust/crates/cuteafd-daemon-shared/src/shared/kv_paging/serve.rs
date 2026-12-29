@@ -1572,10 +1572,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return true;
         }
         let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
-        !victim
+        victim
             .pages
             .get(..total_unit_pages)
-            .is_some_and(|req_pages| cache.is_sole_owner_of_pages(&victim, req_pages))
+            .and_then(|req_pages| {
+                cache.vault_move_plan(&victim, req_pages, pages_per_unit)
+            })
+            .is_none()
     }
 
     /// Returns `true` when capturing a `kind` snapshot right now would force `PrefixCache` to
@@ -1808,14 +1811,20 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 let pages_per_unit = (native_rows / page_rows).max(1);
                 let complete_units = victim.tokens.len().div_ceil(native_rows);
                 let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
-                // Share the exact same sole-ownership check as `KvTierCoordinator` (never retire
-                // shared Prompts because Landing 1's vault matches whole vaulted snapshots only).
-                let all_pages_sole_owned = complete_units > 0
+                // Use the same private-unit eligibility check as the coordinator.
+                let can_move = complete_units > 0
                     && victim
                         .pages
                         .get(..total_unit_pages)
-                        .is_some_and(|req_pages| cache.is_sole_owner_of_pages(&victim, req_pages));
-                if all_pages_sole_owned {
+                        .and_then(|req_pages| {
+                            cache.vault_move_plan(
+                                &victim,
+                                req_pages,
+                                pages_per_unit,
+                            )
+                        })
+                        .is_some();
+                if can_move {
                     let Some(slot) = mark_slot else {
                         // No live GPU mark slot: let manager drop cleanly on card.
                         self.active_eviction_meta = None;
@@ -2215,6 +2224,19 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         identity: &PrefixIdentity,
         compatible: Option<&dyn Fn(&M, usize) -> bool>,
     ) -> Option<VaultedPrefixMatch> {
+        self.match_available_vaulted_prefix(None, tokens, media, sampled, identity, compatible)
+    }
+
+    /// A suffix can only be matched with proof that its retained prefix is still live.
+    pub(crate) fn match_available_vaulted_prefix(
+        &self,
+        cache: Option<&PrefixCache<E, M>>,
+        tokens: &[u32],
+        media: &[MediaSpan],
+        sampled: bool,
+        identity: &PrefixIdentity,
+        compatible: Option<&dyn Fn(&M, usize) -> bool>,
+    ) -> Option<VaultedPrefixMatch> {
         if tokens.is_empty() {
             return None;
         }
@@ -2226,6 +2248,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             let resume = snap.tokens.len();
             if resume == 0 || resume > tokens.len() || !tokens.starts_with(&snap.tokens) {
                 continue;
+            }
+            if let Some((owner, count)) = snap.shared_prefix {
+                if !cache.is_some_and(|c| c.has_vault_prefix(owner, count)) {
+                    continue;
+                }
             }
             let exact_whole_prompt = resume == tokens.len();
             // Review #5381 I12: fail closed if metadata is missing — never serve a vaulted
@@ -2379,6 +2406,18 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.coordinator
             .check_single_context_fits_card(lease.prompt(), hot_card_tokens)?;
 
+        let Some(snap) = self.coordinator.vaulted_snapshots().get(&snapshot_id) else {
+            return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+        };
+        let shared_prefix = snap.shared_prefix;
+        let first = shared_prefix.map_or(0, |(_, count)| count);
+        let keep = shared_prefix.map(|(owner, _)| owner);
+        if keep.is_some_and(|id| !cache.has_vault_prefix(id, first)
+            || first > cache.pool().full_pages(family.write_frontier(snap.tokens.len())))
+        {
+            return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+        }
+
         // Check banker's rule BEFORE evicting or allocating any card pages!
         let pre_room = cache.room(family);
         let Some(admitted_pages) =
@@ -2412,7 +2451,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         // Ensure `admitted_pages` are physically free per-half by vaulting inactive card snapshots
         // first! Always release our pre-pin on EVERY non-admitted path and right before
         // `admit_returning_restore`.
-        let need_halves = cache.pool().need_for(0..admitted_pages).0;
+        let need_halves = cache.pool().need_for(first..admitted_pages).0;
         let free_h = cache.pool().free_halves();
         if free_h[0] < need_halves[0] || free_h[1] < need_halves[1] {
             if !allow_evict {
@@ -2420,9 +2459,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 return Ok(BeginRestoreOutcome::Waiting);
             }
             let evict_res = if single_step_evict {
-                self.ensure_free_halves_step(cache, family, need_halves, None)
+                self.ensure_free_halves_step(cache, family, need_halves, keep)
             } else {
-                self.ensure_free_halves(cache, family, need_halves, None)
+                self.ensure_free_halves(cache, family, need_halves, keep)
             };
             if !matches!(evict_res, Ok(EvictStepResult::NoEvictableVictim)) {
                 *eviction_stepped = true;
@@ -2440,6 +2479,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     }
                     let now_h = cache.pool().free_halves();
                     if now_h[0] < need_halves[0] || now_h[1] < need_halves[1] {
+                        // A longer sibling can hold more than just the common prefix.
+                        // Fall through to ordinary admission instead of waiting on our own keep.
+                        if keep.is_some() {
+                            return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+                        }
                         return Ok(BeginRestoreOutcome::Waiting);
                     }
                 }
@@ -2468,7 +2512,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.coordinator.unpin_vaulted_snapshot(snapshot_id);
         // If a tier failure during `ensure_free_halves` dropped `snapshot_id`, signal cleanly so
         // the scheduler can fall back to cold prefill instead of failing a cold-servable request!
-        if !self.coordinator.vaulted_snapshots().contains_key(&snapshot_id) {
+        if !self.coordinator.vaulted_snapshots().contains_key(&snapshot_id)
+            || keep.is_some_and(|id| !cache.has_vault_prefix(id, first))
+        {
             return Ok(BeginRestoreOutcome::SnapshotUnavailable);
         }
 
@@ -2489,10 +2535,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .checked_mul(cache.pool().page_rows())
             .ok_or(KvPagingError::Overflow("restore_alloc_rows"))?;
         let admitted = cache
-            .admit_cold(family, lease.prompt(), alloc_rows, build_placement)
+            .admit_vault_restore(family, lease.prompt(), alloc_rows, shared_prefix, build_placement)
             .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
         let card_pages = family.pages(&admitted.placement).to_vec();
-        let dest_frames: Vec<(u32, u64)> = card_pages
+        // The request owns the entire placement. Only fresh suffix pages can be DMA
+        // destinations or quarantined by a failed transport.
+        let dest_frames: Vec<(u32, u64)> = card_pages[first..]
             .iter()
             .map(|&p| (p, u64::from(cache.pool().generation(p))))
             .collect();
@@ -2503,7 +2551,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .checked_add(1)
             .ok_or(KvPagingError::Overflow("kv_tier_conversation_id"))?;
 
-        match self.coordinator.admit_returning_restore(
+        match self.coordinator.admit_bound_restore(
+            shared_prefix,
             reserve,
             room_before_alloc,
             active_demands,
