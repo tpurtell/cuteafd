@@ -501,17 +501,8 @@ impl<'e, 'a> scheduler::Backend<'a> for V4Backend<'e, 'a, '_> {
         Ok(())
     }
     fn cancel(&self, _: &Placement) -> Result<()> {
-        // Selection runs outside the verifier's submission guard. On a rank-0
-        // drain fault, publish abort before terminal teardown drains both ranks.
-        // The original error quarantines this placement even after teardown.
-        crate::shared::experts::rtx::pair::submit(
-            || self.engine.require_live(),
-            || self.engine.shutdown_submission(&mut self.links.borrow_mut()),
-            || {
-                self.engine.drain_state()?;
-                self.engine.require_live()
-            },
-        )
+        // Propagate terminal errors so the scheduler quarantines the placement.
+        self.engine.cancel_submission(&mut self.links.borrow_mut())
     }
 }
 
