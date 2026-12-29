@@ -268,6 +268,21 @@ impl SequenceState {
     }
 }
 
+/// Keep distinct wire/output receipts but round the physical prefill allocation only once.
+pub fn expert_pair_tail(layout: &crate::families::inkling2::execution::UnitLayout, decode: bool,
+    prefix: &str, location: Location, maximum: u64) -> Result<Option<Component>, Refusal> {
+    let Some((wire, output)) = layout.expert_pair(decode) else { return Ok(None) };
+    let bytes = wire.checked_add(output).ok_or(Refusal::Overflow("Inkling expert pair"))?;
+    allocation_granularity_component(AllocationGranularity {
+        id: format!("{prefix}.expert_pair.tail"), location, lifetime: Lifetime::TARGET,
+        backings: [("expert_wire", wire), ("expert_output", output)].into_iter()
+            .map(|(name, size)| GranularityBacking {
+                backing: format!("{prefix}.{name}"), requests: vec![size as u64],
+            }).collect(),
+        evidence: GranularityEvidence::Contiguous { bytes: bytes as u64 },
+    }, maximum).map(Some)
+}
+
 /// One allocation; zero bytes charge nothing.
 fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifetime, category: Category,
     group: &str, maximum: u64) -> Option<Component> {
@@ -436,6 +451,7 @@ impl InklingInputs {
         out.extend(buffer(format!("{prefix}.uploads"), Location::PINNED,
             uploads.capacity_bytes().map_err(refusal)? as u64, Lifetime::TARGET, Category::Staging,
             "shared completion-held metadata and token sources", maximum));
+        out.extend(expert_pair_tail(&layout, decode, prefix, location, maximum)?);
         for (name, bytes) in layout.buffers {
             out.extend(buffer(format!("{prefix}.{name}"), location, bytes as u64, Lifetime::TARGET, Category::Workspace,
                 "Inkling native forward UnitLayout owner", maximum));
@@ -854,6 +870,45 @@ mod tests {
         assert_eq!(ingress(Some(ExpertStorage::Mxfp8)), cuteafd_core::SparkIngress::Fp8K32);
         assert_eq!(ingress(Some(ExpertStorage::Exl3 { bits: 4 })), cuteafd_core::SparkIngress::Fp8K32);
         assert_eq!(ingress(Some(ExpertStorage::Nvfp4)), cuteafd_core::SparkIngress::Bf16);
+    }
+
+    #[test]
+    fn prefill_expert_views_round_as_one_request() -> anyhow::Result<()> {
+        use crate::families::inkling2::execution::UnitLayout;
+        let cfg = Inkling2Config::from_hf(&crate::families::inkling2::config::tests::release_config())?;
+        let mut layout = UnitLayout::serving_format(&cfg, 2752, 2752, crate::families::inkling2::DEFAULT_KV, 2)?;
+        let gpu = Location::coordinator(0);
+        assert_eq!(layout.expert_pair(false), Some((13_077_504, 25_362_432)));
+        assert!(expert_pair_tail(&layout, true, "decode", gpu, 1)?.is_none());
+        let mut saved = 0;
+        for slot in 0..3 {
+            let prefix = format!("inkling2.unit.0.{slot}");
+            let component = expert_pair_tail(&layout, false, &prefix, gpu, 1)?.unwrap();
+            let ComponentKind::AllocationGranularity(tail) = component.kind else { panic!() };
+            assert_eq!(tail.requests(), [38_439_936]);
+            assert_eq!(tail.bytes()?, 1_405_952);
+            saved += allocation_granularity_forecast(&[13_077_504, 25_362_432])? - tail.bytes()?;
+        }
+        assert_eq!(saved, 6_291_456);
+
+        // At exactly 1 MiB the wire alone would enter the small pool.
+        let wire = SM120_SHARED_REQUEST_BYTES as usize;
+        for bytes in [wire - 256, wire + 1] {
+            layout.buffers.insert("expert_wire".into(), bytes);
+            assert!(layout.expert_pair(false).is_none());
+        }
+        layout.buffers.insert("expert_wire".into(), wire);
+        let mut parts = ["expert_wire", "expert_output"].into_iter().map(|name|
+            buffer(format!("unit.{name}"), gpu, layout.buffers[name] as u64, Lifetime::TARGET,
+                Category::Workspace, "Inkling native forward UnitLayout owner", 1).unwrap()).collect::<Vec<_>>();
+        parts.extend(expert_pair_tail(&layout, false, "unit", gpu, 1)?);
+        fixed_request_tails(&mut parts, 1, &[])?;
+        assert_eq!(parts.len(), 3);
+        assert!(pooled_small_request_tails(&parts.iter().collect::<Vec<_>>(),
+            PhaseOrder::TARGET_THEN_DRAFT, 1)?.is_empty());
+        layout.buffers.remove("expert_output");
+        assert!(layout.expert_pair(false).is_none());
+        Ok(())
     }
 
     #[test]
