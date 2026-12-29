@@ -613,7 +613,7 @@ mod tests {
     fn vocabulary_modes_share_execution_residency_and_startup_semantics() {
         let source = 1_323_827_200;
         let packed = 682_598_400;
-        let packed12 = 997_799_424;
+        let packed12 = 1_001_274_112;
         for (text, mode) in [("off", Fp8Head::Off), ("0", Fp8Head::Off),
             ("bf16", Fp8Head::Off), ("draft", Fp8Head::Draft),
             ("", Fp8Head::Packed), ("auto", Fp8Head::Packed),
@@ -644,13 +644,13 @@ mod tests {
             let (bytes, format) = Fp8Head::Packed.resident(source / ranks);
             assert_eq!((bytes, format), (layout.total_bytes() as u64, "bf16-packed12"));
             assert_eq!(Fp8Head::Packed.load_bytes(source / ranks), source / ranks + bytes);
-            assert_eq!(layout.capacity as u64, 713_638 / ranks);
+            assert_eq!(layout.capacity as u64, 1_292_800 / ranks);
         }
-        assert_eq!(Fp8Head::Packed.resident(source).0, 997_799_424);
-        assert_eq!(Fp8Head::Packed.resident(source / 2).0, 498_900_224);
-        // Between the E4M3 copy and BF16: 1.5 bytes per weight plus under half a percent.
+        assert_eq!(Fp8Head::Packed.resident(source).0, 1_001_274_112);
+        assert_eq!(Fp8Head::Packed.resident(source / 2).0, 500_637_440);
+        // Between the E4M3 copy and BF16: 1.5 bytes per weight plus under one percent.
         let per_weight = Fp8Head::Packed.resident(source).0 as f64 / (129280.0 * 5120.0);
-        assert!(per_weight > 1.5 && per_weight < 1.5 * 1.005, "{per_weight}");
+        assert!(per_weight > 1.5 && per_weight < 1.5 * 1.01, "{per_weight}");
     }
 
     #[test]

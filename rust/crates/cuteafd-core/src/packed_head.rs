@@ -29,7 +29,8 @@ pub enum PackedHeadError {
     #[error("packed head [{n}, {k}]: needs n a positive multiple of 16, k a positive multiple of 128 and n * k < 2^32")]
     Shape { n: usize, k: usize },
     #[error("packed head: {exceptions} values lie outside their rows' {WINDOW}-exponent windows, but the table \
-             holds {capacity}")]
+             holds {capacity}. To keep the head in BF16, set V41_FP8_HEAD=off for V4.1 or \
+             GLM5_FLASH_FP8_HEAD=off for GLM Flash.")]
     Capacity { exceptions: u64, capacity: u64 },
     #[error("packed head verification failed in {rows} rows (first: row {first}): the planes and table do not \
              decode to the BF16 source")]
@@ -94,13 +95,10 @@ impl PackedHeadLayout {
     /// Exception table entries for `n * k` weights.
     pub const fn capacity(n: u64, k: u64) -> u64 {
         // V4.1 FITQ2 plain8 heads have more near-zero values after undoing the
-        // input rotation. Size by the densest measured TP2 shard, so both
-        // ranks share a layout and TP1 can hold their combined exceptions.
-        if k == 5120 {
-            (n * 356_819).div_ceil(64_640)
-        } else {
-            (n * k).div_ceil(VALUES_PER_EXCEPTION)
-        }
+        // input rotation. One entry per 512 weights is the smallest power-of-two
+        // density covering the observed TP2 shards (up to 356,819 of 330,956,800).
+        let stride = if k == 5120 { 512 } else { VALUES_PER_EXCEPTION };
+        (n * k).div_ceil(stride)
     }
 
     fn region_bytes(n: u64, k: u64) -> [u64; 7] {
@@ -338,11 +336,12 @@ mod tests {
     #[test]
     fn layout_aligns_every_region_and_admits_v41_heads_exactly() {
         let full = PackedHeadLayout::new(129_280, 5120).unwrap();
-        assert_eq!(full.capacity, 713_638);
-        assert_eq!(full.total_bytes(), 997_799_424);
-        assert_eq!(PackedHeadLayout::bytes(129_280, 5120), 997_799_424);
+        assert_eq!(full.capacity, 1_292_800);
+        assert_eq!(full.total_bytes(), 1_001_274_112);
+        assert_eq!(PackedHeadLayout::bytes(129_280, 5120), 1_001_274_112);
         let shard = PackedHeadLayout::new(64_640, 5120).unwrap();
-        assert_eq!(shard.total_bytes(), 498_900_224);
+        assert_eq!(shard.capacity, 646_400);
+        assert_eq!(shard.total_bytes(), 500_637_440);
         // Per-shard 16-exponent window misses after BF16 reconstruction:
         // Morrowmake 2.60 bpw (#1535) and AdrienBrault 3.25 bpw respectively.
         for [left, right] in [[355_577usize, 354_370], [356_819, 355_474]] {
@@ -361,8 +360,8 @@ mod tests {
             assert_eq!(layout.offset(Region::Base), layout.n * layout.k * 3 / 2);
             assert_eq!(layout.total_bytes() - layout.offset(Region::Status), 256);
         }
-        // 12 bits per weight plus under half a percent for bases, row pointers and the table.
-        assert!(full.total_bytes() as f64 / (129_280.0 * 5120.0) < 1.5 * 1.005);
+        // 12 bits per weight plus under one percent for bases, row pointers and the table.
+        assert!(full.total_bytes() as f64 / (129_280.0 * 5120.0) < 1.5 * 1.01);
         for (n, k) in [(0, 5120), (8, 5120), (16, 64), (16, 0), (65_536, 65_536)] {
             assert_eq!(PackedHeadLayout::new(n, k), Err(PackedHeadError::Shape { n, k }));
         }
@@ -415,6 +414,8 @@ mod tests {
         assert_eq!(status, PackStatus { exceptions: 7, bad_rows: 0, first_bad_row: u64::MAX, max_row_exceptions: 3 });
         assert_eq!(status.check(7), Ok(()));
         assert_eq!(status.check(6), Err(PackedHeadError::Capacity { exceptions: 7, capacity: 6 }));
+        let message = status.check(6).unwrap_err().to_string();
+        assert!(message.contains("V41_FP8_HEAD=off") && message.contains("GLM5_FLASH_FP8_HEAD=off"));
         let failed = PackStatus { bad_rows: 2, first_bad_row: 11, ..status };
         assert_eq!(failed.check(7), Err(PackedHeadError::Verification { rows: 2, first: 11 }));
         assert!(failed.check(7).unwrap_err().to_string().contains("first: row 11"));
