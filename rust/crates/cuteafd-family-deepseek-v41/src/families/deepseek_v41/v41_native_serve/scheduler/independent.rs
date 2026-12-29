@@ -245,8 +245,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             };
             let drafting = seeds;
             // The anchors' rows are known since the last commit: fetch them across the draft phase.
-            super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members,
-                &drafting.iter().map(|seed| vec![seed.1]).collect::<Vec<_>>());
+            let lane_rows = draft.borrow().as_deref().map_or(members.len(), DraftRuntime::lane_rows);
+            super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, lane_rows, None);
             let (drafted, draft_us) = if drafting.is_empty() { (Vec::new(), 0) } else { loop {
                 let proposed = {
                     let mut draft = draft.borrow_mut();
@@ -273,7 +273,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             };
             let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
             // Issue Engram prefetches AFTER grammar truncation so rejected rows never read host tables.
-            super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, &inputs);
+            super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, lane_rows, Some(&inputs));
             let shared = active.borrow().iter().flatten().any(|r| r.lane() != lane);
             let (inputs, mut batch, capture) = {
                 let active = active.borrow();

@@ -153,6 +153,28 @@ mod unit_retirement_tests {
     }
 }
 
+/// A raw token ID alone cannot identify an image barrier. Keep demand
+/// masks authoritative while the hook lacks per-member media identity.
+fn decode_hint_members<'t>(members: &[(&'t [u32], &'t [u32])], image_requests: usize,
+    lane_rows: usize, table_rows: usize) -> Vec<(&'t [u32], &'t [u32])> {
+    if image_requests > 0 { return Vec::new(); }
+    crate::shared::qwen::scheduler::bounded_hint_members(members, lane_rows.min(table_rows))
+}
+
+#[test]
+fn decode_hint_members_keep_anchors_under_table_and_lane_caps_and_skip_images() {
+    let prefix = [1, 2, 3];
+    let rows = [4, 5, 6, 7];
+    let members = vec![(prefix.as_slice(), rows.as_slice()); 64];
+    for (lane, table) in [(64, 85), (128, 64), (256, 85)] {
+        let hints = decode_hint_members(&members, 0, lane, table);
+        assert_eq!(hints.len(), members.len());
+        assert_eq!(hints.iter().map(|(_, r)| r.len()).sum::<usize>(), lane.min(table));
+        assert!(hints.iter().all(|&(p, r)| p == prefix && r[0] == 4 && rows.starts_with(r)));
+        assert!(decode_hint_members(&members, 1, lane, table).is_empty());
+    }
+}
+
 pub struct Requests<'a> {
     cache: BackboneCache<'a>,
     /// Per capture lane: the lease whose snapshot is queued.
@@ -373,18 +395,13 @@ impl<'a> Requests<'a> {
     pub fn lookahead_running(&self, lease: CacheLease) {
         if let Some(ahead) = self.request(lease).ok().and_then(|request| request.lookahead.as_ref()) { ahead.running(); }
     }
-    /// Fetch a decode round's rows into the Engram row caches as early as they
-    /// are known: the anchors as the round starts (overlapping the draft phase),
-    /// then anchor + drafts the moment the drafter returns (before trimming);
-    /// rows already cached or in flight are not read again.
-    /// Advisory: the verify gather reads whatever has not landed.
-    pub fn prefetch_drafts(&self, lane: usize, proposals: &[(CacheLease, &[u32])]) {
-        // Image requests keep their masks at gather time; drafts never carry images,
-        // but a request's own image history is resolved there, not here.
-        if self.image_requests > 0 { return; }
-        let inputs: Result<Vec<_>> = proposals.iter().filter(|(_, tokens)| !tokens.is_empty())
-            .map(|&(lease, tokens)| Ok((&self.request(lease)?.history, tokens))).collect();
-        if let Err(error) = inputs.and_then(|inputs| self.pipeline.prefetch_drafts(lane, &inputs)) {
+    /// The shared scheduler's `Backend::prefetch_decode` input is native history
+    /// before the anchor, then anchor + shaped drafts. The hint has no lease or
+    /// publication rights. Demand gathers retain ownership of exact history.
+    pub fn prefetch_decode(&self, lane: usize, lane_rows: usize, members: &[(&[u32], &[u32])]) {
+        let hints = decode_hint_members(members, self.image_requests, lane_rows, self.pipeline.decode_hint_tokens());
+        if hints.is_empty() { return; }
+        if let Err(error) = self.pipeline.prefetch_decode(lane, &hints) {
             tracing::debug!(%error, "Engram draft look-ahead skipped");
         }
     }
