@@ -7119,6 +7119,9 @@ mod measured_adoption_tests {
                 a8: A8Block::Default,
                 weights_sha256: "test".into(),
                 addendum: None,
+                names_layers: String::new(),
+                names_experts: String::new(),
+                ragged: None,
             };
             let opaque_headers: Vec<&SafetensorsTensorMetadata> = manifest
                 .records

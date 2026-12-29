@@ -488,8 +488,13 @@ pub fn compact_core_plan_for_rank(
                 let (k, n, side) = if is_mtp {
                     (proj.shape[1], proj.stored_outputs, 1usize)
                 } else {
-                    let Some(sh) = weights::share_for_mode(cfg, p, ranks, resolved.core_mode)
-                    else {
+                    let Some(sh) = weights::share_for_compact(
+                        cfg,
+                        p,
+                        ranks,
+                        resolved.core_mode,
+                        compact.contains_key("output"),
+                    ) else {
                         continue;
                     };
                     match sh {

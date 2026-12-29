@@ -102,8 +102,16 @@ fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) 
                 layer: record.layer, role: record.role.clone(), shard: record.shard.clone(), parts: record.parts.clone() });
         }
     }
-    (fitq2::Manifest { records, shards: manifest.shards.clone(), a8: manifest.a8, weights_sha256: manifest.weights_sha256.clone(),
-        addendum: manifest.addendum.clone() }, parts)
+    (fitq2::Manifest {
+        records,
+        shards: manifest.shards.clone(),
+        a8: manifest.a8,
+        weights_sha256: manifest.weights_sha256.clone(),
+        addendum: manifest.addendum.clone(),
+        names_layers: manifest.names_layers.clone(),
+        names_experts: manifest.names_experts.clone(),
+        ragged: manifest.ragged.clone(),
+    }, parts)
 }
 
 fn check_exl3_quantization(name: &str, quant: &Value) -> Result<()> {
@@ -112,10 +120,15 @@ fn check_exl3_quantization(name: &str, quant: &Value) -> Result<()> {
     Ok(())
 }
 
-fn read_selected_config(
-    snapshot: &Path,
-    mode: CoreView,
-) -> Result<(Option<(Manifest, Vec<u8>)>, String, Vec<u8>, Value)> {
+struct SelectedConfig {
+    mc: Option<(Manifest, Vec<u8>)>,
+    config_name: String,
+    config_bytes: Vec<u8>,
+    companion_params: Option<(String, Vec<u8>)>,
+    config: Value,
+}
+
+fn read_selected_config(snapshot: &Path, mode: CoreView) -> Result<SelectedConfig> {
     ensure!(snapshot.extension().is_none_or(|ext| ext != "fitq") || !snapshot.is_file(),
         "FITQ 1.0 containers are not read");
     let mc = Manifest::read(snapshot)?;
@@ -128,8 +141,47 @@ fn read_selected_config(
     if let Some(variant) = variant {
         variant.check_metadata(&config_name, &config_bytes)?;
     }
-    let config: Value = serde_json::from_slice(&config_bytes)
+    let raw_config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+    let mut companion_params = None;
+    let config = if variant.is_none() && config_name == "config.json" {
+        let params_path = snapshot.join("params.json");
+        if params_path.is_file() {
+            let params_bytes = metadata_bytes(&params_path)
+                .with_context(|| format!("selecting CORE_VIEW={mode}: params.json"))?;
+            let params: Value = serde_json::from_slice(&params_bytes)
+                .with_context(|| format!("parsing selected CORE_VIEW={mode} companion params.json"))?;
+            if super::header_policy::is_nemochonk_hf_config(&raw_config)
+                || super::header_policy::is_nemochonk_config(&params)
+            {
+                if fitq2::detected(&raw_config) {
+                    fitq2::unique_json(&params_bytes)?;
+                }
+                let merged = if super::header_policy::is_nemochonk_config(&raw_config) {
+                    super::header_policy::cross_check_nemochonk_config_and_params(&raw_config, &params)?;
+                    raw_config
+                } else {
+                    super::header_policy::merge_nemochonk_config_with_params(&raw_config, &params)?
+                };
+                companion_params = Some(("params.json".to_owned(), params_bytes));
+                merged
+            } else {
+                raw_config
+            }
+        } else if super::header_policy::is_nemochonk_hf_config(&raw_config)
+            && !super::header_policy::is_nemochonk_config(&raw_config)
+            && (fitq2::detected(&raw_config) || raw_config.get("num_hidden_layers").is_some())
+        {
+            anyhow::bail!(
+                "NemoChonk HF config.json requires companion params.json for architecture metadata \
+                 (vision_encoder, rope_theta, dsa.sharing, router_bias_space, shortcut_moe_pos1)"
+            );
+        } else {
+            raw_config
+        }
+    } else {
+        raw_config
+    };
     if fitq2::detected(&config) {
         ensure!(mode == CoreView::Original, "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW is not accepted");
         ensure!(mc.is_none() && config_name == "config.json", "FITQ 2.0 requires a standalone config.json");
@@ -158,7 +210,13 @@ fn read_selected_config(
             );
         }
     }
-    Ok((mc, config_name, config_bytes, config))
+    Ok(SelectedConfig {
+        mc,
+        config_name,
+        config_bytes,
+        companion_params,
+        config,
+    })
 }
 
 impl CheckpointView {
@@ -191,13 +249,18 @@ impl CheckpointView {
     /// selected variant's config JSON with its declared metadata digest check), without opening
     /// weight indices, quantize configs, or tensor shards.
     pub fn select_config(snapshot: &Path, mode: CoreView) -> Result<Value> {
-        let (_, _, _, config) = read_selected_config(snapshot, mode)?;
-        Ok(config)
+        Ok(read_selected_config(snapshot, mode)?.config)
     }
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, native_non128: bool,
         forms: impl Fn(&Value) -> fitq2::Forms, role: Option<&dyn Fn(&str) -> bool>) -> Result<Self> {
-        let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
+        let SelectedConfig {
+            mc,
+            config_name,
+            config_bytes,
+            companion_params,
+            config,
+        } = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
@@ -240,6 +303,10 @@ impl CheckpointView {
         if let Some((_, bytes)) = &mc {
             bind(MC_MANIFEST, bytes);
             metadata_files.push(MC_MANIFEST.to_owned());
+        }
+        if let Some((params_name, params_bytes)) = &companion_params {
+            bind(params_name, params_bytes);
+            metadata_files.push(params_name.clone());
         }
         let mut quantize_config = None;
         for name in std::iter::once(config_name.as_str()).chain(quant_names.iter().map(String::as_str)) {

@@ -10810,3 +10810,916 @@ fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
         );
     }
 }
+
+/// Write a faithful synthetic NemoChonk FITQ 2.0 ragged package mirroring every real-package
+/// form of the `kakapo` `level4/out` & `out-empirical` packages (`#1537` / `#1612` PR 1):
+/// - Companion `params.json` + HF `config.json` (`model_type: "nemochonk"`, `sublayer_types`,
+///   `quantization_config.version: "2.0"`)
+/// - `tok_embeddings.weight`: `Kind::Int8Row` (`Bf16Rows`)
+/// - `output.weight`: `Kind::InputRotated` (`fq6`, `rot_in=128, rot_out=1`, `Bf16Rows`)
+/// - Trunk DSA `wk`/`wv`: `Kind::Exact` BF16; mixed core codes (`fq4p5`, `fq5`, `fq5p5`, `fq6`, `plain8`)
+/// - Stock bare ungated `gate_up` & `down` (`halves == 1`, NO `.weight` suffix) across all MoE
+///   layers + `mtp_layers.0` (`rec.layer == -1`, `fq6`, summary key `"mtp.0"`)
+/// - Optional quantized `fq6` MTP `indexer.{wk,wq_b}` & `routed_expert_{down_proj,up_proj}`
+/// - Mixed Pixtral vision tower: `Kind::NativeVisionFq6` (`fq6`, `rot_out=1`) + `Kind::Exact` BF16
+///   (including `layers.{1,2}.feed_forward.w1.weight`, `patch_conv`, norms).
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
+pub fn write_real_package_ragged_nemochonk_snapshot(
+    dir: &Path,
+    base_params: &Value,
+    ragged_blocks_fn: &dyn Fn(Option<usize>, usize, usize) -> usize,
+    include_mtp: bool,
+    quantize_mtp_pair_proj: bool,
+    include_vision: bool,
+    mutate_manifest: &dyn Fn(&mut Value),
+) -> NemoChonkConfig {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir).unwrap();
+    let mut params_json = base_params.clone();
+    if let Some(obj) = params_json.as_object_mut() {
+        obj.remove("quantization");
+        obj.remove("converted");
+        if !include_mtp {
+            obj.remove("mtp");
+        }
+        if !include_vision {
+            obj.remove("vision_encoder");
+        }
+    }
+    let cfg = NemoChonkConfig::from_params(&params_json).expect("valid NemoChonk params.json");
+    std::fs::write(
+        dir.join("params.json"),
+        serde_json::to_vec(&params_json).unwrap(),
+    )
+    .unwrap();
+
+    // Synthesize exact matching HF `config.json` with `sublayer_types` + `quantization_config`.
+    let sublayer_types: Vec<&str> = cfg
+        .hybrid_layer_pattern
+        .chars()
+        .map(|c| match c {
+            'M' => "linear_attention",
+            '*' => "indexed_attention",
+            '-' => "feed_forward",
+            'E' => "merged_experts",
+            other => panic!("unexpected pattern char {other}"),
+        })
+        .collect();
+    let mut hf_cfg = json!({
+        "architectures": ["NemoChonkForCausalLM"],
+        "model_type": "nemochonk",
+        "torch_dtype": "bfloat16",
+        "num_hidden_layers": cfg.n_layers,
+        "sublayer_types": sublayer_types,
+        "hidden_size": cfg.dim,
+        "intermediate_size": cfg.hidden_dim,
+        "hidden_act": "clamped_relu2",
+        "activation_clamp": cfg.squared_relu_tanh_clamp_scale,
+        "vocab_size": cfg.vocab_size,
+        "rms_norm_eps": cfg.norm_eps,
+        "tie_word_embeddings": cfg.tied_embeddings,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "num_attention_heads": cfg.n_heads,
+        "num_key_value_heads": cfg.n_kv_heads,
+        "head_dim": cfg.head_dim,
+        "index_topk": cfg.dsa.topk,
+        "index_n_heads": cfg.dsa.n_heads,
+        "index_head_dim": cfg.dsa.head_dim,
+        "index_norm_eps": cfg.dsa.norm_eps,
+        "gdp_heads": cfg.gdp.n_qk_heads,
+        "gdp_key_dim": cfg.gdp.qk_head_dim,
+        "gdp_value_dim": cfg.gdp.v_head_dim,
+        "gdp_rank": cfg.gdp.num_householder,
+        "linear_conv_kernel_dim": cfg.gdp.conv_kernel_size,
+        "num_residual_streams": cfg.wide_residual.num_residuals,
+        "residual_max_forget": cfg.wide_residual.retention_max_forget,
+        "num_experts": cfg.moe.num_experts,
+        "num_experts_per_tok": cfg.moe.num_experts_per_tok,
+        "moe_intermediate_size": cfg.moe.expert_hidden_dim,
+        "expert_hidden_size": cfg.moe.expert_latent_dim,
+        "routed_scaling_factor": cfg.moe.routed_scale,
+        "num_nextn_predict_layers": cfg.mtp.as_ref().map_or(0, |m| m.n_layers),
+        "quantization_config": {
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        },
+    });
+    if let Some(lb) = cfg.gdp.decay_lower_bound {
+        hf_cfg["gdp_decay_lower_bound"] = json!(lb);
+    }
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&hf_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let keep_list = crate::families::nemochonk::core::expected(
+        &cfg,
+        include_mtp.then_some(crate::families::nemochonk::core::MtpLinear::Bf16),
+    );
+    let keep_names: BTreeSet<&str> = keep_list.keys().map(String::as_str).collect();
+    let dsa_sublayers: BTreeSet<usize> = cfg
+        .blocks
+        .iter()
+        .filter(|b| b.is_dsa())
+        .map(|b| b.mixer_sublayer)
+        .collect();
+    let all_tensors = tensors_for_config(&cfg);
+
+    #[derive(Clone)]
+    struct PlannedPart {
+        key: String,
+        field: &'static str,
+        dtype: &'static str,
+        shape: Vec<usize>,
+        len: u64,
+    }
+    struct PlannedRec {
+        name: String,
+        json_base: Value,
+        parts: Vec<PlannedPart>,
+    }
+
+    let mut recs: Vec<PlannedRec> = Vec::new();
+    let mut next_part_id: u32 = 0;
+    let mut next_part = |field: &'static str, dtype: &'static str, shape: Vec<usize>| -> PlannedPart {
+        let id = next_part_id;
+        next_part_id += 1;
+        let elems: u64 = shape.iter().map(|&d| d as u64).product();
+        PlannedPart {
+            key: format!("p{id}"),
+            field,
+            dtype,
+            shape,
+            len: elems * fitq2_item_bytes(dtype),
+        }
+    };
+
+    let mut sign_groups: BTreeMap<String, ()> = BTreeMap::new();
+    let mut ensure_sign = |recs: &mut Vec<PlannedRec>,
+                           next_part: &mut dyn FnMut(&'static str, &'static str, Vec<usize>) -> PlannedPart,
+                           sign_name: String,
+                           layer: i64,
+                           k: usize|
+     -> String {
+        if sign_groups.contains_key(&sign_name) {
+            return sign_name;
+        }
+        let bits = next_part("bits", "U32", vec![k / 32]);
+        let json_base = json!({
+            "kind": "signs",
+            "n": k,
+            "block": 128,
+            "shape": [k],
+            "layer": layer,
+            "role": "signs",
+            "parts": { "bits": bits.key },
+        });
+        recs.push(PlannedRec {
+            name: sign_name.clone(),
+            json_base,
+            parts: vec![bits],
+        });
+        sign_groups.insert(sign_name.clone(), ());
+        sign_name
+    };
+
+    let push_packed = |recs: &mut Vec<PlannedRec>,
+                       next_part: &mut dyn FnMut(&'static str, &'static str, Vec<usize>) -> PlannedPart,
+                       name: String,
+                       layer: i64,
+                       role: &str,
+                       code: &str,
+                       shape: [usize; 2],
+                       sign_in: String,
+                       rot_out: u64| {
+        let [n, k] = shape;
+        let s_row = next_part("s_row", "F32", vec![n]);
+        let mut parts_obj = serde_json::Map::new();
+        let mut parts = Vec::new();
+        if code == "plain8" {
+            let u8_part = next_part("u8", "U8", vec![n, k]);
+            parts_obj.insert("u8".into(), json!(u8_part.key));
+            parts_obj.insert("s_row".into(), json!(s_row.key));
+            parts.push(u8_part);
+            parts.push(s_row);
+            if rot_out > 1 {
+                let out_signs = next_part("out_signs", "U32", vec![n / 32]);
+                parts_obj.insert("out_signs".into(), json!(out_signs.key));
+                parts.push(out_signs);
+            }
+            let json_base = json!({
+                "kind": "plain8",
+                "shape": [n, k],
+                "layer": layer,
+                "role": role,
+                "rot_in": 128,
+                "rot_out": rot_out,
+                "sign_in": sign_in,
+                "parts": Value::Object(parts_obj),
+            });
+            recs.push(PlannedRec { name, json_base, parts });
+        } else {
+            let (words, unit_bits) = fitq2_code_meta(code);
+            let streams = next_part("streams", "U32", vec![k / 16, n / 16, words]);
+            parts_obj.insert("streams".into(), json!(streams.key));
+            parts_obj.insert("s_row".into(), json!(s_row.key));
+            parts.push(streams);
+            parts.push(s_row);
+            if rot_out > 1 {
+                let out_signs = next_part("out_signs", "U32", vec![n / 32]);
+                parts_obj.insert("out_signs".into(), json!(out_signs.key));
+                parts.push(out_signs);
+            }
+            let json_base = json!({
+                "kind": "packed",
+                "shape": [n, k],
+                "layer": layer,
+                "role": role,
+                "rot_in": 128,
+                "rot_out": rot_out,
+                "sign_in": sign_in,
+                "tile_order": "input_major",
+                "effort": "default",
+                "code": code,
+                "unit": f32::from_bits(unit_bits) as f64,
+                "parts": Value::Object(parts_obj),
+            });
+            recs.push(PlannedRec { name, json_base, parts });
+        }
+    };
+
+    let full_blocks = cfg.moe.expert_hidden_dim / 128;
+    let latent = cfg.moe.expert_latent_dim;
+    let mut ragged_layers_json = serde_json::Map::new();
+    let mut routed_seen: BTreeSet<(Option<usize>, usize)> = BTreeSet::new();
+    let trunk_routed_codes = ["fq1p25", "fq2p5", "fq4p5"];
+    let gdp_codes = ["fq4p5", "fq5", "fq5p5", "fq6"];
+
+    let extra_mtp_quant: BTreeSet<&str> = if include_mtp && quantize_mtp_pair_proj {
+        BTreeSet::from([
+            "mtp_layers.0.attention.indexer.wk.weight",
+            "mtp_layers.0.attention.indexer.wq_b.weight",
+            "mtp_layers.0.routed_expert_down_proj.weight",
+            "mtp_layers.0.routed_expert_up_proj.weight",
+        ])
+    } else {
+        BTreeSet::new()
+    };
+
+    for (name, dtype, shape) in &all_tensors {
+        if name.ends_with(".qscale_weight") || name.ends_with(".weight_scale") {
+            continue;
+        }
+        // Routed experts: emit bare `gate_up` & `down` with ragged per-expert width.
+        let is_mtp_routed = name.starts_with("mtp_layers.0.experts.");
+        let is_trunk_routed = name.starts_with("layers.") && name.contains(".experts.");
+        if is_trunk_routed || is_mtp_routed {
+            let (sub_opt, expert_idx) = if is_mtp_routed {
+                let tail = name.strip_prefix("mtp_layers.0.experts.").unwrap();
+                let (e_str, _) = tail.split_once('.').unwrap();
+                (None, e_str.parse::<usize>().unwrap())
+            } else {
+                let tail = name.strip_prefix("layers.").unwrap();
+                let (sub_str, rest) = tail.split_once(".experts.").unwrap();
+                let (e_str, _) = rest.split_once('.').unwrap();
+                (Some(sub_str.parse::<usize>().unwrap()), e_str.parse::<usize>().unwrap())
+            };
+            if !routed_seen.insert((sub_opt, expert_idx)) {
+                continue;
+            }
+            let n_e = ragged_blocks_fn(sub_opt, expert_idx, full_blocks);
+            let inter_e = n_e * 128;
+            let (layer_prefix, layer_field, role, code, gu_sign_name, down_sign_name) =
+                match sub_opt {
+                    Some(sub) => (
+                        format!("layers.{sub}"),
+                        sub as i64,
+                        "experts",
+                        trunk_routed_codes[expert_idx % trunk_routed_codes.len()],
+                        format!("L{sub}.in.experts.gate_up"),
+                        format!("L{sub}.in.experts.{expert_idx}.down"),
+                    ),
+                    None => (
+                        "mtp_layers.0".to_owned(),
+                        -1i64,
+                        "mtp",
+                        "fq6",
+                        "MTP.in.layers.0.experts.gate_up".to_owned(),
+                        format!("MTP.in.layers.0.experts.{expert_idx}.down"),
+                    ),
+                };
+            let gu_sign = ensure_sign(&mut recs, &mut next_part, gu_sign_name, layer_field, latent);
+            let dn_sign = ensure_sign(&mut recs, &mut next_part, down_sign_name, layer_field, inter_e);
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                format!("{layer_prefix}.experts.{expert_idx}.gate_up"),
+                layer_field,
+                role,
+                code,
+                [inter_e, latent],
+                gu_sign,
+                128,
+            );
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                format!("{layer_prefix}.experts.{expert_idx}.down"),
+                layer_field,
+                role,
+                code,
+                [latent, inter_e],
+                dn_sign,
+                128,
+            );
+            continue;
+        }
+
+        // `tok_embeddings.weight`: Kind::Int8Row (`scale` F16 + `u8` U8).
+        if name == "tok_embeddings.weight" {
+            let scale = next_part("scale", "F16", vec![shape[0]]);
+            let u8_part = next_part("u8", "U8", shape.clone());
+            let json_base = json!({
+                "kind": "int8row",
+                "shape": shape,
+                "layer": -1,
+                "role": "embedding",
+                "parts": { "scale": scale.key, "u8": u8_part.key },
+            });
+            recs.push(PlannedRec {
+                name: name.clone(),
+                json_base,
+                parts: vec![scale, u8_part],
+            });
+            continue;
+        }
+
+        // `output.weight`: Kind::InputRotated (`fq6`, `rot_in=128, rot_out=1`, no `out_signs`).
+        if name == "output.weight" {
+            let sign = ensure_sign(&mut recs, &mut next_part, "HEAD.in".into(), -1, shape[1]);
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                name.clone(),
+                -1,
+                "head",
+                "fq6",
+                [shape[0], shape[1]],
+                sign,
+                1,
+            );
+            continue;
+        }
+
+        // Trunk DSA `wk`/`wv`: keep as Kind::Exact BF16 (matching real kakapo package).
+        let is_trunk_dsa_kv = name.strip_prefix("layers.").is_some_and(|rest| {
+            rest.split_once('.').is_some_and(|(sub, tail)| {
+                matches!(tail, "attention.wk.weight" | "attention.wv.weight")
+                    && sub.parse::<usize>().ok().is_some_and(|s| dsa_sublayers.contains(&s))
+            })
+        });
+        if is_trunk_dsa_kv {
+            let sub: usize = name.strip_prefix("layers.").unwrap().split('.').next().unwrap().parse().unwrap();
+            let data = next_part("data", "BF16", shape.clone());
+            recs.push(PlannedRec {
+                name: name.clone(),
+                json_base: json!({
+                    "kind": "exact",
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "layer": sub as i64,
+                    "role": "attn",
+                    "parts": { "data": data.key },
+                }),
+                parts: vec![data],
+            });
+            continue;
+        }
+
+        // Keep-list core linears + optional quantized MTP linears.
+        if keep_names.contains(name.as_str()) || extra_mtp_quant.contains(name.as_str()) {
+            let is_mtp = name.starts_with("mtp_");
+            let layer_id = if is_mtp {
+                -1i64
+            } else {
+                name.strip_prefix("layers.")
+                    .and_then(|r| r.split('.').next())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(-1)
+            };
+            let code = if is_mtp {
+                "fq6"
+            } else if name.ends_with(".attention.wo.weight") {
+                if layer_id % 2 == 0 { "plain8" } else { "fq6" }
+            } else if name.contains(".attention.") && !dsa_sublayers.contains(&(layer_id as usize)) {
+                // GDP (wq, wk, wv, wo_gate): homogeneous per layer across fq4p5..fq6.
+                gdp_codes[(layer_id as usize) % gdp_codes.len()]
+            } else if name.contains(".shared_experts.") || name.contains(".ffn.ffn.") {
+                match (layer_id as usize) % 4 {
+                    0 => "fq5",
+                    1 => "fq5p5",
+                    2 => "fq6",
+                    _ => "plain8",
+                }
+            } else {
+                if layer_id % 2 == 0 { "fq6" } else { "plain8" }
+            };
+            let sign_name = if is_mtp {
+                format!("MTP.in.k{}", shape[1])
+            } else {
+                format!("L{layer_id}.in.core.k{}", shape[1])
+            };
+            let sign = ensure_sign(&mut recs, &mut next_part, sign_name, layer_id, shape[1]);
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                name.clone(),
+                layer_id,
+                if is_mtp { "mtp" } else { "core" },
+                code,
+                [shape[0], shape[1]],
+                sign,
+                128,
+            );
+            continue;
+        }
+
+        // Mixed Pixtral vision tower: 2D weights as NativeVisionFq6 EXCEPT layers.{1,2}.feed_forward.w1.
+        if crate::families::nemochonk::weights::is_vision_tensor(name)
+            && shape.len() == 2
+            && name.ends_with(".weight")
+            && name != "vision_encoder.transformer.layers.1.feed_forward.w1.weight"
+            && name != "vision_encoder.transformer.layers.2.feed_forward.w1.weight"
+        {
+            let sign = ensure_sign(
+                &mut recs,
+                &mut next_part,
+                format!("VISION.in.k{}", shape[1]),
+                -1,
+                shape[1],
+            );
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                name.clone(),
+                -1,
+                "vision",
+                "fq6",
+                [shape[0], shape[1]],
+                sign,
+                1,
+            );
+            continue;
+        }
+
+        // Remaining exact native tensors (norms, router, conv1d, MTP exact, exact vision).
+        let dtype_static: &'static str = match &**dtype {
+            "BF16" => "BF16",
+            "F32" => "F32",
+            "F16" => "F16",
+            "U8" => "U8",
+            "I32" => "I32",
+            "U32" => "U32",
+            other => panic!("unexpected fixture exact dtype {other}"),
+        };
+        let layer_id = if name.starts_with("mtp_") || crate::families::nemochonk::weights::is_vision_tensor(name) {
+            -1i64
+        } else if let Some(rest) = name.strip_prefix("layers.") {
+            rest.split('.').next().unwrap().parse::<i64>().unwrap()
+        } else {
+            -1i64
+        };
+        let role = if crate::families::nemochonk::weights::is_vision_tensor(name) {
+            "vision"
+        } else if name.starts_with("mtp_") {
+            "mtp"
+        } else {
+            "exact"
+        };
+        let data = next_part("data", dtype_static, shape.clone());
+        recs.push(PlannedRec {
+            name: name.clone(),
+            json_base: json!({
+                "kind": "exact",
+                "dtype": dtype_static,
+                "shape": shape,
+                "layer": layer_id,
+                "role": role,
+                "parts": { "data": data.key },
+            }),
+            parts: vec![data],
+        });
+    }
+
+    // Build `meta.ragged_expert_intermediate.layers` for every layer that has at least one n_e < full_blocks.
+    for b in cfg.moe_blocks() {
+        let sub = cfg.blocks[b].mixer_sublayer;
+        let blocks: Vec<usize> = (0..cfg.moe.num_experts)
+            .map(|e| ragged_blocks_fn(Some(sub), e, full_blocks))
+            .collect();
+        if blocks.iter().any(|&n| n < full_blocks) {
+            ragged_layers_json.insert(
+                sub.to_string(),
+                json!({ "full_blocks": full_blocks, "blocks": blocks }),
+            );
+        }
+    }
+    if include_mtp && cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
+        let blocks: Vec<usize> = (0..cfg.moe.num_experts)
+            .map(|e| ragged_blocks_fn(None, e, full_blocks))
+            .collect();
+        if blocks.iter().any(|&n| n < full_blocks) {
+            ragged_layers_json.insert(
+                "mtp.0".to_owned(),
+                json!({ "full_blocks": full_blocks, "blocks": blocks }),
+            );
+        }
+    }
+
+    let shard_count = if recs.len() > 4000 { 8 } else { 1 };
+    let chunk_len = recs.len().div_ceil(shard_count);
+    let mut shards_meta = Vec::with_capacity(shard_count);
+    let mut weight_map = serde_json::Map::new();
+    let mut tensors_manifest = serde_json::Map::new();
+
+    for (shard_idx, chunk) in recs.chunks(chunk_len).enumerate() {
+        let file_name = if shard_count == 1 {
+            "model.safetensors".to_owned()
+        } else {
+            format!("model-{:05}-of-{:05}.safetensors", shard_idx + 1, shard_count)
+        };
+        let mut header_map = serde_json::Map::new();
+        header_map.insert(
+            "__metadata__".into(),
+            json!({
+                "format": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            }),
+        );
+        let mut cursor = 0u64;
+        let mut pad_idx = 0usize;
+        for rec in chunk {
+            let mut rec_json = rec.json_base.clone();
+            rec_json["shard"] = json!(shard_idx);
+            tensors_manifest.insert(rec.name.clone(), rec_json);
+            for part in &rec.parts {
+                let needs_align =
+                    part.len >= 256 || matches!(part.field, "streams" | "u8" | "s_row");
+                if needs_align && cursor % 256 != 0 {
+                    let pad_len = 256 - (cursor % 256);
+                    header_map.insert(
+                        format!("__fitq_pad_{pad_idx}"),
+                        json!({
+                            "dtype": "U8",
+                            "shape": [pad_len],
+                            "data_offsets": [cursor, cursor + pad_len],
+                        }),
+                    );
+                    pad_idx += 1;
+                    cursor += pad_len;
+                }
+                let start = cursor;
+                let end = cursor + part.len;
+                header_map.insert(
+                    part.key.clone(),
+                    json!({
+                        "dtype": part.dtype,
+                        "shape": part.shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+                weight_map.insert(part.key.clone(), json!(file_name));
+                cursor = end;
+            }
+        }
+        let base_json = serde_json::to_vec(&header_map).unwrap();
+        let mut offset = ((base_json.len() + 8) as u64).next_multiple_of(256);
+        let (final_raw, total_bytes) = loop {
+            let total = (cursor + offset).next_multiple_of(16384);
+            let pad_len = total - offset - cursor;
+            let mut raw = if pad_len > 0 {
+                let mut v = Vec::with_capacity(base_json.len() + 96);
+                v.extend_from_slice(&base_json[..base_json.len() - 1]);
+                let suffix = format!(
+                    ",\"__fitq_shard_pad\":{{\"data_offsets\":[{cursor},{}],\"dtype\":\"U8\",\"shape\":[{pad_len}]}}}}",
+                    cursor + pad_len
+                );
+                v.extend_from_slice(suffix.as_bytes());
+                v
+            } else {
+                base_json.clone()
+            };
+            let needed = ((raw.len() + 8) as u64).next_multiple_of(256);
+            if needed == offset {
+                raw.resize((offset - 8) as usize, b' ');
+                break (raw, total);
+            }
+            offset = needed;
+        };
+        let mut f = std::fs::File::create(dir.join(&file_name)).unwrap();
+        f.write_all(&(final_raw.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&final_raw).unwrap();
+        f.set_len(total_bytes).unwrap();
+        shards_meta.push(json!({
+            "file": file_name,
+            "bytes": total_bytes,
+            "data_offset": offset,
+            "sha256": "0".repeat(64),
+        }));
+    }
+
+    let mut meta = json!({
+        "snapshot": "2.0",
+        "partial": null,
+        "a8_block_size": 128,
+        "names": {
+            "embedding": "tok_embeddings.weight",
+            "experts": "experts",
+            "head": "output.weight",
+            "layers": "layers.",
+        },
+        "shards": shards_meta,
+        "weights_sha256": "fixture-nemochonk-ragged-real-forms",
+    });
+    if !ragged_layers_json.is_empty() {
+        meta["required_features"] = json!([cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE]);
+        meta[cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE] = json!({
+            "block": 128,
+            "align_blocks": 1,
+            "layers": Value::Object(ragged_layers_json),
+        });
+    }
+    let mut manifest_root = json!({
+        "format": "FITQ",
+        "version": 2,
+        "tile_order": "input_major",
+        "meta": meta,
+        "tensors": tensors_manifest,
+    });
+    mutate_manifest(&mut manifest_root);
+    std::fs::write(
+        dir.join("fitq_manifest.json"),
+        serde_json::to_vec(&manifest_root).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "metadata": {}, "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    cfg
+}
+
+/// `#1612` PR 1 end-to-end offline planner & catalog verification mirroring every real-package
+/// form of the `kakapo` NemoChonk-Flash FITQ 2.0 ragged checkpoints (`-no-zeros` / `-empirically-alive`):
+/// - Opens 92-layer / 512-expert Flash package with companion `params.json` + HF `config.json`,
+///   `Int8Row` embedding, `InputRotated` head (`Bf16Rows`), exact BF16 trunk DSA `wk`/`wv`,
+///   mixed core codes (`fq4p5..fq6`, `plain8`), stock ungated bare `gate_up`/`down`, ragged
+///   intermediate widths (`13..=56` blocks across 36 MoE layers + `mtp.0` `rec.layer == -1`),
+///   quantized `fq6` MTP pair projections, and mixed 211-`NativeVisionFq6` + 65-`Exact` vision;
+/// - Plans 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, `--mtp 0`, `VISION=off` & `VISION=auto`
+///   cleanly (`fits == true`, `executable() == true`, **`other_bytes == 0`**);
+/// - Fails closed on `VISION=rtx|spark` (`#1616`), `--mtp 3`, `EXPERT_SWAP_BOUNDARY=static|on`,
+///   mismatched `128 * full_blocks != expert_hidden_dim`, and unlisted uniformly shrunk layers.
+#[test]
+fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other() {
+    use crate::families::nemochonk::fitq2::{
+        plan_core_exact_staging, plan_trunk_routed_staging, Fitq2Catalog,
+    };
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::{PlanInput, RuntimeStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &flash_params_json(),
+        &|sub_opt, e, full_blocks| match sub_opt {
+            // Trunk: mirror real 13..=56 block distribution across 512 experts.
+            Some(sub) => 13 + ((sub * 7 + e * 11) % (full_blocks - 12)),
+            // MTP: mirror real 50..=56 block distribution.
+            None => 50 + (e % (full_blocks - 49)),
+        },
+        true,
+        true,
+        true,
+        &|_| {},
+    );
+
+    // 1. Open via CheckpointView + NemoChonkConfig::read + Fitq2Catalog::open (TP1 & TP2).
+    let cfg_disk = NemoChonkConfig::read(dir.path()).unwrap();
+    assert_eq!(cfg_disk.n_layers, 92);
+    assert_eq!(cfg_disk.moe.num_experts, 512);
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    assert!(view.metadata_files().iter().any(|f| f == "params.json"));
+    assert!(view.metadata_files().iter().any(|f| f == "config.json"));
+    let manifest = view.fitq2().expect("FITQ 2.0 ragged manifest");
+    assert_eq!(manifest.ragged.as_ref().unwrap().layers.len(), 37);
+
+    // Verify exact 211 NativeVisionFq6 + 65 Exact = 276 vision records.
+    let vis_fq6 = manifest
+        .records
+        .values()
+        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
+        .count();
+    let vis_exact = manifest
+        .records
+        .iter()
+        .filter(|(k, r)| weights::is_vision_tensor(k) && r.kind == cuteafd_loader_io::formats::fitq2::Kind::Exact)
+        .count();
+    assert_eq!((vis_fq6, vis_exact), (211, 65));
+
+    let cat_tp2 = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+    assert!(cat_tp2.is_ragged);
+    assert!(cat_tp2.embedding_is_int8row);
+    assert!(cat_tp2.head_is_input_rotated);
+    assert!(cat_tp2.vision_is_fitq2_fq6);
+    assert!(cat_tp2.mtp_has_quantized_pair_proj);
+    assert!(cat_tp2.has_mtp && cat_tp2.mtp_routed_is_fitq2 && cat_tp2.has_vision);
+    assert!(cat_tp2.vision_inventory(&cfg, &view.config().unwrap()).unwrap().is_none());
+    assert!(!cat_tp2.core_projections.contains_key("output"));
+
+    // Verify core exact staging routes Int8Row embedding & InputRotated head through Bf16Rows,
+    // and keeps trunk DSA wk/wv in verbatim BF16 on their owning rank.
+    let exact_r0 = plan_core_exact_staging(&cfg, &cat_tp2, manifest, 0, 2, false).unwrap();
+    let exact_r1 = plan_core_exact_staging(&cfg, &cat_tp2, manifest, 1, 2, false).unwrap();
+    assert!(
+        exact_r0.decoded_embedding.is_some() && exact_r1.decoded_embedding.is_none(),
+        "rank 0 owns Whole(0) Int8Row tok_embeddings.weight"
+    );
+    assert!(exact_r0.decoded_verbatim.is_empty(), "head_rank=1 owns InputRotated output.weight");
+    assert_eq!(exact_r1.decoded_verbatim.len(), 1);
+    assert_eq!(exact_r1.decoded_verbatim[0].record_name, "output.weight");
+    assert!(
+        exact_r0.verbatim.iter().any(|e| e.record_name == "layers.5.attention.wk.weight")
+            && exact_r1.verbatim.iter().any(|e| e.record_name == "layers.12.attention.wk.weight"),
+        "exact BF16 trunk DSA wk/wv must be staged on their alternating DSA owning ranks"
+    );
+
+    // Verify trunk routed staging plans all 36 MoE layers on TP2 rank 0 & rank 1 with exact accounting.
+    let routed_r0 = plan_trunk_routed_staging(&cfg, &cat_tp2, &view, 2, 0, false, ExpertTileOrder::InputMajor).unwrap();
+    assert_eq!(routed_r0.len(), 36);
+    assert!(routed_r0.values().all(|p| p.verify_accounting().is_ok()));
+
+    // 2. Full PlanInput::open_with_families + 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, --mtp 0.
+    let bank_dir = tempfile::tempdir().unwrap();
+    let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_dir.path(),
+        &cfg,
+        &cat_tp2,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![],
+            include_mtp: false,
+            ..Default::default()
+        },
+    );
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let make_opts = |mtp: usize, vision: MediaMode, swap: ExpertSwapBoundary| {
+        let mut opts = plan_options(2, 0, 16, 64);
+        opts.vision = vision;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+        layout.native_mtp_layers = mtp;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.expert_swap_boundary = swap;
+        layout.workspace_manifest = Some(bank_manifest.clone());
+        opts
+    };
+
+    for vision_mode in [MediaMode::Off, MediaMode::Auto] {
+        let report = input
+            .plan(&make_opts(0, vision_mode, ExpertSwapBoundary::Off))
+            .unwrap();
+        assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "vision={vision_mode:?}: {:?}", report.hints);
+        assert!(
+            report.fits && report.placement_supported && report.executable(),
+            "2x RTX PRO 6000 --mtp 0 vision={vision_mode:?} must fit and execute: {:?}",
+            report.hints
+        );
+        assert!(report.encoder.as_ref().is_none_or(|e| !e.vision_on()));
+        let acc = report
+            .fitq2
+            .as_ref()
+            .and_then(|f| f.resident_accounting.as_ref())
+            .expect("FITQ 2.0 resident_accounting");
+        assert_eq!(acc.other_bytes, 0, "FITQ 2.0 resident accounting other_bytes must be 0");
+        let mem = report.memory_layout.as_ref().unwrap();
+        for dev in &mem.devices {
+            assert!(
+                dev.items
+                    .iter()
+                    .all(|i| !i.group.trim().is_empty() && !i.group.eq_ignore_ascii_case("other")),
+                "vision={vision_mode:?} {}: unnamed/other item in {:?}",
+                dev.name(),
+                dev.items
+            );
+            assert!(
+                dev.used_bytes() <= dev.capacity_bytes,
+                "vision={vision_mode:?} {}: used {} > capacity {}",
+                dev.name(),
+                dev.used_bytes(),
+                dev.capacity_bytes
+            );
+        }
+        let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").expect("rtx1");
+        assert!(
+            rtx1.items
+                .iter()
+                .any(|i| i.group == "target vocabulary head cuBLAS workspace"),
+            "InputRotated BF16 head must charge target vocabulary head cuBLAS workspace on head rank rtx1: {:?}",
+            rtx1.items
+        );
+        assert!(
+            !rtx1.items.iter().any(|i| {
+                i.group.contains("vocabulary head projection scratch")
+                    || i.group.contains("half of the target vocabulary")
+            }),
+            "InputRotated BF16 head must not charge split-head or trellis head scratch: {:?}",
+            rtx1.items
+        );
+    }
+
+    // 3. Fail-closed checks: explicit VISION=rtx|spark (#1616), --mtp 3, EXPERT_SWAP_BOUNDARY=static|on.
+    for bad_vision in [MediaMode::Rtx(None), MediaMode::Spark(None)] {
+        let r = input
+            .plan(&make_opts(0, bad_vision, ExpertSwapBoundary::Off))
+            .unwrap();
+        assert!(!r.placement_supported, "explicit vision={bad_vision:?} must fail closed");
+        assert!(
+            r.hints.iter().any(|h| h.what.contains("#1616")),
+            "vision={bad_vision:?} refusal should cite #1616: {:?}",
+            r.hints
+        );
+    }
+    let bad_mtp = input
+        .plan(&make_opts(3, MediaMode::Off, ExpertSwapBoundary::Off))
+        .unwrap();
+    assert!(!bad_mtp.placement_supported, "--mtp 3 with quantized MTP pair projections must fail closed");
+    assert!(
+        bad_mtp
+            .hints
+            .iter()
+            .any(|h| h.what.contains("--mtp 0") || h.how.contains("--mtp 0")),
+        "MTP refusal should direct user to --mtp 0: {:?}",
+        bad_mtp.hints
+    );
+    for bad_swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let r = input
+            .plan(&make_opts(0, MediaMode::Off, bad_swap))
+            .unwrap();
+        assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on ragged must fail closed");
+    }
+
+    // 4. Structural catalog fail-closed checks on tiny ragged NemoChonk fixture:
+    //    (a) 128 * full_blocks != cfg.moe.expert_hidden_dim fails closed;
+    //    (b) unlisted MoE sublayer uniformly shrunk below cfg.moe.expert_hidden_dim fails closed!
+    let bad_full = tempfile::tempdir().unwrap();
+    let tiny_cfg = write_real_package_ragged_nemochonk_snapshot(
+        bad_full.path(),
+        &tiny_params_json(),
+        &|_sub_opt, e, full_blocks| if e == 0 { full_blocks - 1 } else { full_blocks },
+        false,
+        false,
+        false,
+        &|root| {
+            // Shrink every expert of layer 3 to 3 blocks and claim full_blocks=5 != 4 (512/128).
+            root["meta"][cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE]["layers"]["3"]["full_blocks"] = json!(5);
+        },
+    );
+    let bad_full_view = CheckpointView::select(bad_full.path(), CoreView::Original).unwrap();
+    let bad_full_err = format!("{:#}", Fitq2Catalog::open(&tiny_cfg, &bad_full_view, 1).unwrap_err());
+    assert!(bad_full_err.contains("full_blocks=5"), "{bad_full_err}");
+
+    let unlisted_shrunk = tempfile::tempdir().unwrap();
+    let tiny_cfg2 = write_real_package_ragged_nemochonk_snapshot(
+        unlisted_shrunk.path(),
+        &tiny_params_json(),
+        &|_sub_opt, _e, full_blocks| full_blocks - 1, // ALL experts shrunk uniformly to 3 blocks!
+        false,
+        false,
+        false,
+        &|root| {
+            // Remove ragged feature & summary so layer 3 is unlisted with uniform shrunk width 384 != 512.
+            let meta = root["meta"].as_object_mut().unwrap();
+            meta.remove("required_features");
+            meta.remove(cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE);
+        },
+    );
+    let unlisted_view = CheckpointView::select(unlisted_shrunk.path(), CoreView::Original).unwrap();
+    let unlisted_err = format!("{:#}", Fitq2Catalog::open(&tiny_cfg2, &unlisted_view, 1).unwrap_err());
+    assert!(
+        unlisted_err.contains("differs from expected [512, 256]")
+            || unlisted_err.contains("differs from expected [256, 512]"),
+        "unlisted uniformly shrunk MoE layer must fail against config expert_hidden_dim=512: {unlisted_err}"
+    );
+}

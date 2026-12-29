@@ -19,10 +19,17 @@ pub use cuteafd_loader_placement::formats::fitq2::{
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        fitq2_layer_codes, fitq2_routed_programs_of, routed_slices, DenseSlice, MatrixBytes,
+        fitq2_layer_codes, fitq2_routed_programs_of, local_routed_slice, routed_record_halves,
+        routed_slices, DenseSlice, MatrixBytes,
     },
     placement::AttentionPlacement,
-    plan::{checkpoint::CheckpointView, fitq_prefill::Request},
+    plan::{
+        checkpoint::{
+            header_policy::{detect_header_family, HeaderFamily},
+            CheckpointView,
+        },
+        fitq_prefill::Request,
+    },
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -239,56 +246,6 @@ fn accumulate_matrix_bytes(dst: &mut MatrixBytes, src: &MatrixBytes) -> anyhow::
     add_bytes(&mut dst.output_signs, src.output_signs)
 }
 
-fn local_routed_matrix_bytes(
-    record: &Record,
-    projection: &str,
-    routed_tp: usize,
-) -> anyhow::Result<MatrixBytes> {
-    ensure!(routed_tp != 0, "zero FITQ routed_tp");
-    let [n, k] = record.shape.as_slice() else {
-        anyhow::bail!("expected routed matrix")
-    };
-    let down = match projection {
-        "down_proj" | "down" | "w2" => true,
-        "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => {
-            false
-        }
-        _ => anyhow::bail!("unknown routed projection {projection}"),
-    };
-    let halves = if matches!(projection, "gate_up_proj" | "gate_up") {
-        2
-    } else {
-        1
-    };
-    let divisor = routed_tp
-        .checked_mul(halves)
-        .context("invalid FITQ routed_tp")?;
-    let (rows, columns) = if down {
-        ensure!(k % routed_tp == 0, "uneven routed K split");
-        (*n, k / routed_tp)
-    } else {
-        ensure!(n % divisor == 0, "uneven routed N split");
-        (n / divisor, *k)
-    };
-    check_slice(rows, columns)?;
-    let matrix = record
-        .parts
-        .get("streams")
-        .context("routed FITQ requires packed streams")?;
-    let count = |extent: usize, bytes: u64| {
-        (extent as u64)
-            .checked_mul(halves as u64)
-            .and_then(|v| v.checked_mul(bytes))
-            .context("FITQ local vector bytes overflow")
-    };
-    Ok(MatrixBytes {
-        tiles: matrix.byte_length / routed_tp as u64,
-        row_scales: count(rows, 4)?,
-        input_signs: count(columns, 2)?,
-        output_signs: count(rows, 2)?,
-    })
-}
-
 fn ep_routed_per_rank(
     manifest: &Manifest,
     layers: usize,
@@ -296,6 +253,7 @@ fn ep_routed_per_rank(
     routed_ep: usize,
     sparks: usize,
     rtx: usize,
+    family_gated: Option<bool>,
     all_routed_slices: &BTreeMap<String, MatrixBytes>,
 ) -> anyhow::Result<BTreeMap<String, MatrixBytes>> {
     ensure!(routed_ep > 1, "ep_routed_per_rank expects routed_ep > 1");
@@ -314,8 +272,8 @@ fn ep_routed_per_rank(
             format!("{name}: invalid FITQ routed expert index {expert_str:?}")
         })?;
         let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
-        let slice =
-            local_routed_matrix_bytes(r, proj, routed_tp).with_context(|| name.clone())?;
+        let slice = local_routed_slice(manifest, layer, expert_str, proj, r, routed_tp, None, family_gated)
+            .with_context(|| name.clone())?;
         accumulate_matrix_bytes(
             by_layer
                 .entry(layer.to_owned())
@@ -389,6 +347,7 @@ fn check_spark_routed_divisibility(
     sparks: usize,
     routed_tp: usize,
     routed_ep: usize,
+    family_gated: Option<bool>,
 ) -> anyhow::Result<Option<String>> {
     let mut experts_per_layer: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut first_infeasible: Option<String> = None;
@@ -420,45 +379,71 @@ fn check_spark_routed_divisibility(
             }
             _ => anyhow::bail!("{name}: unknown routed projection {proj}"),
         };
-        let halves = if matches!(proj, "gate_up_proj" | "gate_up") {
-            2
-        } else {
-            1
-        };
-        let divisor = routed_tp
-            .checked_mul(halves)
-            .context("invalid FITQ routed_tp")?;
-        if down {
-            if *k % routed_tp != 0 {
+        let halves = routed_record_halves(manifest, layer, expert_str, proj, &r.shape, family_gated)
+            .with_context(|| name.clone())?;
+        if let Some(summary) = manifest.ragged_layer(layer) {
+            let n_e = summary.expert_blocks(expert).with_context(|| {
+                format!("{name}: missing ragged block count for expert {expert}")
+            })?;
+            let full_inter = summary.full_intermediate();
+            if full_inter % routed_tp != 0 {
                 first_infeasible.get_or_insert_with(|| {
                     format!(
-                        "{name}: uneven routed K split for {sparks} Sparks (K={k}, routed_tp={routed_tp})"
+                        "{name}: uneven ragged full_intermediate split for {sparks} Sparks (I={full_inter}, routed_tp={routed_tp})"
                     )
                 });
             } else {
-                let local_k = *k / routed_tp;
-                if local_k == 0 || local_k % 128 != 0 {
+                let local_inter = full_inter / routed_tp;
+                if local_inter == 0 || local_inter % 128 != 0 {
                     first_infeasible.get_or_insert_with(|| {
                         format!(
-                            "{name}: Spark count {sparks} splits K={k} into {local_k} (must be a positive multiple of 128)"
+                            "{name}: Spark count {sparks} splits ragged full_intermediate={full_inter} into {local_inter} (must be a positive multiple of 128)"
+                        )
+                    });
+                } else if n_e < routed_tp {
+                    first_infeasible.get_or_insert_with(|| {
+                        format!(
+                            "{name}: ragged expert {expert} has only {n_e} block(s) across routed_tp={routed_tp} for {sparks} Sparks (zero-block rank slice unsupported in PR 1)"
                         )
                     });
                 }
             }
-        } else if *n % divisor != 0 {
-            first_infeasible.get_or_insert_with(|| {
-                format!(
-                    "{name}: uneven routed N split for {sparks} Sparks (N={n}, divisor={divisor})"
-                )
-            });
         } else {
-            let local_n = *n / divisor;
-            if local_n == 0 || local_n % 128 != 0 {
+            let divisor = routed_tp
+                .checked_mul(halves)
+                .context("invalid FITQ routed_tp")?;
+            if down {
+                if *k % routed_tp != 0 {
+                    first_infeasible.get_or_insert_with(|| {
+                        format!(
+                            "{name}: uneven routed K split for {sparks} Sparks (K={k}, routed_tp={routed_tp})"
+                        )
+                    });
+                } else {
+                    let local_k = *k / routed_tp;
+                    if local_k == 0 || local_k % 128 != 0 {
+                        first_infeasible.get_or_insert_with(|| {
+                            format!(
+                                "{name}: Spark count {sparks} splits K={k} into {local_k} (must be a positive multiple of 128)"
+                            )
+                        });
+                    }
+                }
+            } else if *n % divisor != 0 {
                 first_infeasible.get_or_insert_with(|| {
                     format!(
-                        "{name}: Spark count {sparks} splits N={n} into {local_n} (must be a positive multiple of 128)"
+                        "{name}: uneven routed N split for {sparks} Sparks (N={n}, divisor={divisor})"
                     )
                 });
+            } else {
+                let local_n = *n / divisor;
+                if local_n == 0 || local_n % 128 != 0 {
+                    first_infeasible.get_or_insert_with(|| {
+                        format!(
+                            "{name}: Spark count {sparks} splits N={n} into {local_n} (must be a positive multiple of 128)"
+                        )
+                    });
+                }
             }
         }
         experts_per_layer
@@ -528,10 +513,17 @@ fn inventory(
     let routed_ep = routed_world / routed_tp;
     let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
     let uneven = routed_ep == 1 && family.is_some_and(|f| f.fitq2_uneven_tp());
+    let family_gated =
+        detect_header_family(&view.config()?).map(HeaderFamily::routed_experts_are_gated);
     if sparks > 0 && !uneven {
-        if let Some(infeasible) =
-            check_spark_routed_divisibility(manifest, count, sparks, routed_tp, routed_ep)?
-        {
+        if let Some(infeasible) = check_spark_routed_divisibility(
+            manifest,
+            count,
+            sparks,
+            routed_tp,
+            routed_ep,
+            family_gated,
+        )? {
             // Validate full checkpoint integrity independently of the Spark world split
             // (including dense core codes, gate/up code+sign matching, fused halves,
             // packed stream parts, and per-layer tiers) before returning a topology error.
@@ -542,7 +534,7 @@ fn inventory(
     // First, so that a package no routed program decodes is refused by the name the family gives it.
     let codes = fitq2_layer_codes(view)?;
     if !codes.is_empty() {
-        fitq2_routed_programs_of(&codes, true).context(UnsupportedRoutedCodes)?;
+        fitq2_routed_programs_of(&codes, family_gated.unwrap_or(true)).context(UnsupportedRoutedCodes)?;
     }
     let (routed_layers, all_routed_slices) = if uneven {
         cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
@@ -560,6 +552,7 @@ fn inventory(
             routed_ep,
             sparks,
             rtx,
+            family_gated,
             &all_routed_slices,
         )?
     };

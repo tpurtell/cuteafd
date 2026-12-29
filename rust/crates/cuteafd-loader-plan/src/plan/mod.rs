@@ -79,8 +79,7 @@ pub fn v41_audio(requested: Option<MediaMode>) -> Result<MediaMode, PlanError> {
 /// Explicit placement still reports missing or unsupported checkpoint tensors.
 pub fn resolve_audio(mode: MediaMode, snapshot: &Path) -> Result<MediaMode, PlanError> {
     if mode == MediaMode::Off { return Ok(mode); }
-    let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
-    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join(config_name))
+    let config = cuteafd_loader_placement::plan::checkpoint::read_plain_config(snapshot)
         .map_err(|error| PlanError::InvalidOption { option: "audio placement", reason: error.to_string() })?;
     resolve_audio_config(mode, snapshot, &config)
 }
