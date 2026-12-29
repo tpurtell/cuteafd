@@ -5331,8 +5331,22 @@ audio_encoder_hash=""
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
   if ((check_restart_layout)); then
-    preflight_json="$(deployment_plan)" || release_die "EXL3_PREFILL=$fitq_prefill: layout check failed; nothing was stopped"
-    release_validate_deployment "$preflight_json" "$checkpoint_family"
+    # The old coordinator still holds host memory. Neither fits nor the exit
+    # status determines admission here. Read only program refusals, including
+    # errors emitted before the planner can produce a deployment report.
+    preflight_err="$(mktemp "$plan_config_dir/int8-check-XXXXXX")"
+    preflight_json="$(deployment_plan 2>"$preflight_err")" || :
+    preflight_hints="$(jq -r '.report.hints[]? | if type == "object" then .what else . end' \
+      <<<"$preflight_json" 2>/dev/null || :)"
+    preflight_stderr="$(<"$preflight_err")"
+    rm -f "$preflight_err"
+    [[ -z "$preflight_stderr" ]] || printf '%s\n' "$preflight_stderr" >&2
+    if refusal="$(grep -F -e 'EXL3_PREFILL=int8 needs int8 prefill programs' \
+        -e 'int8 prefill needs this export' -e 'only some of the INT8 prefill programs' \
+        -e 'MUL1 int8 prefill runs programs of the form' -e 'export activations differ from routed prefill int8' \
+        <<<"$preflight_hints"$'\n'"$preflight_stderr")"; then
+      release_die "$refusal; nothing was stopped"
+    fi
     restart_generic_services
     # Admission still uses fresh samples after the old workers release memory.
     sample_generic_spark_memory
