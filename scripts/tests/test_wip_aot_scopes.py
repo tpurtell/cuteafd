@@ -957,6 +957,12 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
             with pytest.raises(ValueError, match=f"NemoChonk vision matrix {names[0]}"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
             manifest["tensors"][names[0]][field] = good
+        for part in ("streams", "s_row"):
+            good = manifest["tensors"][names[0]]["parts"].pop(part)
+            path.write_text(json.dumps(manifest))
+            with pytest.raises(ValueError, match=f"NemoChonk vision matrix {names[0]} .*missing required parts"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+            manifest["tensors"][names[0]]["parts"][part] = good
         for name in names:
             del manifest["tensors"][name]
         path.write_text(json.dumps(manifest))

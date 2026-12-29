@@ -1020,6 +1020,9 @@ def fitq2_native_scope(family, values) -> str:
                     f'NemoChonk vision matrix {name} in {manifest_path} requires packed fq6 '
                     f'tile_order={_FITQ2_TILE_ORDER!r} rot_in={_FITQ2_ROTATION} rot_out=1, got {record!r}'
                 )
+            parts, req = record.get('parts'), ('streams', 's_row')
+            if not isinstance(parts, dict) or any(not isinstance(parts.get(k), str) or not parts[k] for k in req):
+                raise ValueError(f'NemoChonk vision matrix {name} in {manifest_path} is missing required parts {req}')
             continue
         # These loaders decode input-only rotated heads to BF16 at load time.
         plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33', 'deepseek_v41', 'nemochonk')

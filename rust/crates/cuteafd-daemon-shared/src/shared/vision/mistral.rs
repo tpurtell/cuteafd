@@ -573,13 +573,14 @@ mod tests {
             &std::fs::read(dir.join(MANIFEST)).unwrap(), &std::fs::read(dir.join(INDEX)).unwrap(), None).unwrap()
     }
 
-    /// The tower of the Flash packages, sizes only: every matrix `fq6` except the two gates in `W1`.
-    fn write_flash_package(dir: &Path) {
+    /// The tower of the Flash packages, sizes only: with `packed` every matrix is `fq6` except the two gates in `W1`,
+    /// otherwise all are BF16. The embedding is `int8row`.
+    fn write_flash_package(dir: &Path, packed: bool) {
         use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
         use serde_json::json;
         let mut records = Vec::new();
         for (name, shape) in flash_contract().tower_tensors() {
-            if shape.len() == 2 && !W1.contains(&name.as_str()) {
+            if packed && shape.len() == 2 && !W1.contains(&name.as_str()) {
                 let sign = format!("VISION.in.{}", name.strip_suffix(".weight").unwrap());
                 let (mut signs, mut parts) = signs_record(shape[1], 128, 5);
                 signs["role"] = json!("vision");
@@ -606,7 +607,7 @@ mod tests {
         use cuteafd_loader::plan::testing::{t, write_safetensors};
         use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
         let (dir, original) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        write_flash_package(dir.path());
+        write_flash_package(dir.path(), true);
         let (manifest, contract) = (read_package(dir.path()), flash_contract());
         let spec = TowerSpec::nemochonk_pixtral(Some(&manifest), dir.path(), 3080).unwrap();
 
@@ -634,6 +635,14 @@ mod tests {
         assert_eq!(spec.native.weight_bytes, plan.arena.bytes() as u64);
         assert_eq!(spec.decoded_host_bytes(false) as u64, plan.decoded_host_bytes);
         assert!(plan.decoded_host_bytes > 0 && bf16.decoded_host_bytes(false) == 0);
+
+        // A tower without packed matrices still decodes its two marker rows: packed values, BF16 values and the scale.
+        let exact = tempfile::tempdir().unwrap();
+        write_flash_package(exact.path(), false);
+        let manifest = read_package(exact.path());
+        let spec = TowerSpec::nemochonk_pixtral(Some(&manifest), exact.path(), 3080).unwrap();
+        assert_eq!(spec.decoded_host_bytes(false), 5632 + 2 * 5632 + 4);
+        assert_eq!(spec.decoded_host_bytes(false) as u64, contract.check_fitq2(&manifest).unwrap());
 
         std::fs::remove_file(dir.path().join("params.json")).unwrap();
         let error = TowerSpec::nemochonk_pixtral(Some(&manifest), dir.path(), 3080).unwrap_err();
@@ -791,6 +800,12 @@ mod tests {
             let bytes = cuteafd_ffi::vision::NativeVision::required(&library, &spec.native).unwrap().total_bytes();
             let width = spec.native.output_width as usize;
             let mut runtime = VitRuntime::load(spec, &library, 0, bytes).unwrap();
+            // A panicking observer comes back as a panic, and the tower encodes on afterwards.
+            let (rgb, mut output) = (vec![0u8; 4 * 14 * 14 * 3], vec![0u16; cuteafd_ffi::vision::output_rows([2, 2], true) * width]);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.native.encode_observed(&rgb, [2, 2], &lut, &mut output, &mut |_, _, _, _| panic!("observer"))
+            }));
+            assert_eq!(*panic.unwrap_err().downcast_ref::<&str>().unwrap(), "observer");
             images.iter().map(|path| {
                 let size = path.file_stem().unwrap().to_str().unwrap().rsplit_once('.').unwrap().1;
                 let (rows, cols) = size.split_once('x').unwrap();

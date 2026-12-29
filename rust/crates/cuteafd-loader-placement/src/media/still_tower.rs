@@ -45,7 +45,7 @@ pub struct StillTowerInventory {
 
 impl StillTowerInventory {
     /// NemoChonk's Pixtral tower, resident as BF16. `decoded_host_bytes` is the workspace that a FITQ 2.0
-    /// package needs to decode one of its matrices.
+    /// package needs to decode one of its matrices or marker rows.
     pub fn pixtral(contract: &cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract,
         max_output_rows: usize, decoded_host_bytes: u64) -> Result<Self> {
         let limit = contract.max_merged_tokens();

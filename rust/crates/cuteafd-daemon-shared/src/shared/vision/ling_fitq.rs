@@ -138,6 +138,7 @@ impl Sources {
             byte_offset: values.base,
             byte_length: (cols * 2) as u64,
         };
+        self.mount_bytes = self.mount_bytes.max(Bf16Rows::host_bytes(&Kind::Int8Row, [1, cols])?);
         self.push_bytes = self.push_bytes.max(cols * 2);
         self.int8_rows.insert(metadata.name.clone(), Int8Row { row, cols, rects: [scale, values] });
         Ok((path, metadata))

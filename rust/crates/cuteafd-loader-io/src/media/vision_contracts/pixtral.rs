@@ -6,7 +6,7 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::formats::fitq2::{Bf16Rows, Kind, Manifest, Record, FITQ2_FQ6_MARKER};
 use crate::SafetensorsTensorMetadata;
@@ -265,7 +265,8 @@ impl NemoChonkPixtralContract {
 
     /// Check the tower of a FITQ 2.0 package: exact BF16 tensors and `fq6` matrices that become BF16
     /// while loading. Any other code, rotation, shape or part size is refused by name. Returns the
-    /// largest host workspace of one matrix decoder; the resident tower is the BF16 one either way.
+    /// largest host workspace that decoding one matrix or one `int8row` marker row takes; the resident
+    /// tower is the BF16 one either way.
     pub fn check_fitq2(&self, manifest: &Manifest) -> Result<u64> {
         let part = |name: &str, record: &Record, field: &str, bytes: usize| {
             let part = record.parts.get(field).with_context(|| format!("{name}: missing part {field}"))?;
@@ -311,12 +312,10 @@ impl NemoChonkPixtralContract {
                 ),
             }
         }
-        let found = manifest.records.keys().filter(|name| is_vision_tensor(name)).count();
-        ensure!(
-            found == expected.len(),
-            "unexpected Pixtral vision tensor count: found {found}, expected {}",
-            expected.len()
-        );
+        let known: BTreeSet<&str> = expected.iter().map(|(name, _)| name.as_str()).collect();
+        if let Some(name) = manifest.records.keys().find(|name| is_vision_tensor(name) && !known.contains(name.as_str())) {
+            anyhow::bail!("{name}: not a tensor of the Pixtral tower");
+        }
         let name = "tok_embeddings.weight";
         let embedding = manifest.records.get(name).with_context(|| format!("missing {name} for the image marker rows"))?;
         ensure!(
@@ -339,6 +338,7 @@ impl NemoChonkPixtralContract {
         } else {
             part(name, embedding, "scale", vocab * 2)?;
             part(name, embedding, "u8", vocab * self.lm_hidden)?;
+            host = host.max(Bf16Rows::host_bytes(&Kind::Int8Row, [1, self.lm_hidden])?);
         }
         Ok(host as u64)
     }
@@ -607,7 +607,15 @@ mod tests {
             assert_eq!(contract.check_fitq2(&stored(&contract, &GATES)).unwrap(), *widest.iter().max().unwrap() as u64);
             let all: Vec<_> = contract.tower_tensors().into_iter().map(|t| t.0).collect();
             let all: Vec<_> = all.iter().map(String::as_str).collect();
-            assert_eq!(contract.check_fitq2(&stored(&contract, &all)).unwrap(), 0);
+            // Without a packed matrix the marker rows remain: the packed row, its BF16 values and the scale.
+            let mut exact = stored(&contract, &all);
+            assert_eq!(contract.check_fitq2(&exact).unwrap(), 3 * lm as u64 + 4);
+            let embedding = exact.records.get_mut("tok_embeddings.weight").unwrap();
+            let mut data = embedding.parts.remove("u8").unwrap();
+            (data.dtype, data.byte_length) = (DType::Bf16, data.byte_length * 2);
+            embedding.parts.insert("data".into(), data);
+            embedding.kind = Kind::Exact;
+            assert_eq!(contract.check_fitq2(&exact).unwrap(), 0);
         }
     }
 
@@ -648,7 +656,7 @@ mod tests {
         refuse(&sign, &|m| drop(m.records.remove(&sign)));
         refuse(&sign, &|m| m.records.get_mut(&sign).unwrap().shape = vec![1024]);
         refuse(norm, &|m| drop(m.records.remove(norm)));
-        refuse("tensor count", &|m| {
+        refuse("vision_encoder.extra.weight", &|m| {
             let record = m.records[norm].clone();
             m.records.insert("vision_encoder.extra.weight".into(), record);
         });
