@@ -563,7 +563,7 @@ const MAX_UNRELEASED_SLOT_RETRIES: u32 = 16;
 /// Maximum consecutive non-progressing ticks while waiting for bounded per-tick eviction to free
 /// a GPU `MarkArena` staging slot before falling back to `PrefixCache::take_staging_mark_slot`
 /// (prevents livelock if an async backing vault repeatedly rolls back without going `Down`).
-const MAX_MARK_SLOT_EVICT_STALLS: u32 = 8;
+pub(super) const MAX_MARK_SLOT_EVICT_STALLS: u32 = 8;
 
 /// Completed mark-bearing vaulted restore parked across `poll_and_step` ticks while bounded
 /// per-tick eviction (`<= max_evict_units_per_step` units/tick) frees a GPU `MarkArena` staging
@@ -2506,14 +2506,17 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     });
                 }
             } else {
+                // Count only genuine eviction progress toward freeing a `MarkSlot`; draining a
+                // rolled-back store in `report.cleanup.drained_clean` is NOT progress (if cleanup
+                // had freed a slot, the `mark_arena_free() > 0` branch above already promoted the
+                // restore; Review #5450).
                 let eviction_advanced = matches!(
                     mark_evict_outcome,
                     Some(Ok(SingleEvictProgress::Progressed))
                 ) || (matches!(
                     mark_evict_outcome,
                     Some(Ok(SingleEvictProgress::InProgress))
-                ) && active_evict_after != active_evict_before)
-                    || report.cleanup.drained_clean > 0;
+                ) && active_evict_after != active_evict_before);
                 if eviction_advanced {
                     self.mark_slot_evict_stalls = 0;
                 } else if mark_evict_outcome.is_some() {
