@@ -60,14 +60,15 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
     }
 }
 
-/// Build the header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
+/// Build the header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks, with the drafter when `mtp` is on.
 pub(super) fn inventory(
     model: &Model,
     input: &PlanInput,
+    mtp: bool,
     gpus: usize,
     sparks: usize,
 ) -> Result<recipe::Inventory> {
-    header_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks)
+    header_inventory(model.cfg(), input, mtp, gpus, sparks)
 }
 
 pub fn header_inventory(
@@ -443,7 +444,7 @@ fn solve(
             );
         }
     }
-    let inv = inventory(model, input, gpus, sparks)?;
+    let inv = inventory(model, input, mtp, gpus, sparks)?;
     // What the routed experts decode and prefill in: a FITQ 2.0 checkpoint's automatic parts follow the installed bank.
     let (decode, fitq_prefill) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
         let view = input.checkpoint().view.as_ref().context(

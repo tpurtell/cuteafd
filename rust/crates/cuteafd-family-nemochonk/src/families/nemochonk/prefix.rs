@@ -872,21 +872,123 @@ mod tests {
         Ok(())
     }
 
-    /// Pages and marks of both cards match the plan wherever the attention layers sit, and the pool is the same size (#1634).
+    /// Each card allocates the pages and marks that the solved plan charges to it, for every split of Flash's attention
+    /// layers that the placement may choose (#1634).
     #[test]
     fn moved_attention_layers_allocate_what_the_plan_charges() -> Result<()> {
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::{
+            header_inventory_for,
+            tests::{flash_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts},
+        };
+        use cuteafd_loader_nemochonk::{families::nemochonk::fitq2::Fitq2Catalog, placement::families::nemochonk as recipe};
+        use cuteafd_loader_placement::{
+            placement::planner as p,
+            plan::{checkpoint::{CheckpointView, CoreView}, fitq_decode, fitq_prefill},
+        };
+        use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir()?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts { core_code: "fq6", routed_codes: vec!["fq1p25", "fq1p75", "fq2"], include_mtp: true, ..Default::default() },
+            &|bytes| format!("{:x}", Sha256::digest(bytes)),
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let core_mode = Fitq2Catalog::open(&cfg, &view, 2)?.core_mode;
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let inv = header_inventory_for(&cfg, &input, core_mode, true, 2, 0)?;
+        let (slots, marks, decode_rows) = (16, 4, 64);
         for dsa in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I4m] {
             let kv = NemoChonkKvFormats { dsa, draft: GqaPlaneKvLayout::Bf16 };
-            let mut whole = None;
-            for cfg in cache::dsa_splits(&nano_config(), true) {
-                let gdp = GdpStateLayout::new(&cfg, 2, 16, 4, 64, true)?;
-                let cards = [DsaPageLayout::new(&cfg, 0, 2, dsa, 64)?, DsaPageLayout::new(&cfg, 1, 2, dsa, 64)?];
-                let (layout, _) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &[(&gdp, &cards[0]), (&gdp, &cards[1])])?;
-                for block in 0..cfg.blocks.len() {
-                    let owner = cache::dsa_owner(&cfg, block, 2);
-                    assert_eq!([0, 1].map(|rank| cards[rank].owns_kv(block)), [owner == Some(0), owner == Some(1)]);
-                }
-                assert_eq!(*whole.get_or_insert((layout.page_bytes, layout.mark_bytes)), (layout.page_bytes, layout.mark_bytes));
+            let settings = recipe::Settings {
+                context: p::Context::resolve(262_144, Some(262_144)),
+                pool: Some(262_144),
+                target: None,
+                slots,
+                marks,
+                decode_rows,
+                device_sampling: true,
+                prefill: p::PrefillShape { rows: 2752, waves: 3 },
+                kv,
+                onboard: p::Pin::Auto,
+                mtp: true,
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                vision_peer_ranks: None,
+                media_cache_bytes: 0,
+                graphs: false,
+                host_prefix: None,
+                replies: Default::default(),
+                weight_limit: None,
+                peer_diagnostics: false,
+                rtx_expert_workspace: None,
+                mtp_expert_workspace: None,
+                fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: fitq_decode::Decode::EXACT,
+                trellis_scratch: None,
+                head_trellis_scratch: None,
+                mtp_trellis_scratch: None,
+                spark_exl3_workspaces: None,
+                partial_expert_cache: None,
+                dmabuf_kv: false,
+            };
+            // Cards large enough for every split: this test is about what is charged, not about what fits.
+            let budgets = vec![
+                recipe::planned_budget(0, 512 << 30),
+                recipe::planned_budget(1, 512 << 30),
+                p::Budget {
+                    id: "host".into(),
+                    locations: vec![p::Location::HOST, p::Location::PINNED],
+                    physical_bytes: 512 << 30,
+                    logical_bytes: 512 << 30,
+                    headroom: 26 << 30,
+                    baseline: p::Baseline::Sampled { free: 400 << 30, phase: p::Phase::Load, source: "test".into() },
+                },
+            ];
+            let mut seen: Vec<[usize; 2]> = Vec::new();
+            recipe::place_dsa(
+                &cfg,
+                &inv,
+                |cfg, inv| -> Result<()> {
+                    let (plan, ..) = recipe::solve(cfg, inv, &settings, budgets.clone())?;
+                    let charged = |card: usize, names: &[&str]| -> usize {
+                        let ids: Vec<_> = names.iter().map(|name| format!("nemochonk.r{card}.{name}")).collect();
+                        plan.facts.allocations.iter().filter(|a| ids.contains(&a.id)).map(|a| a.bytes as usize).sum()
+                    };
+                    let pages = usize::try_from(plan.pool_tokens)? / PAGE_ROWS;
+                    let gdp = GdpStateLayout::new(cfg, 2, slots as usize, marks as usize, decode_rows as usize, true)?;
+                    let cards = [DsaPageLayout::new(cfg, 0, 2, dsa, pages)?, DsaPageLayout::new(cfg, 1, 2, dsa, pages)?];
+                    for (card, layout) in cards.iter().enumerate() {
+                        let open = layout.staging(&gdp)?.map(|s| s.slot_bytes()).transpose()?.unwrap_or(0);
+                        // One buffer per owned layer and one per owned indexer; the driver rounds each up.
+                        let buffers = |layers: usize, page: usize| {
+                            layers * (pages * page).next_multiple_of(p::SM120_ALLOCATION_GRANULARITY_BYTES as usize)
+                        };
+                        let kv_pages = buffers(layout.owned_kv_blocks().count(), layout.kv_page_bytes());
+                        let indexers = buffers(layout.owned_indexer_blocks().count(), layout.idx_page_bytes());
+                        assert_eq!([kv_pages, indexers], [charged(card, &["dsa.kv"]), charged(card, &["dsa.indexer"])], "pages of card {card}");
+                        assert_eq!(
+                            marks as usize * (gdp.mark_bytes()? + open),
+                            charged(card, &["gdp.marks", "dsa.open-page-marks"]),
+                            "marks of card {card}"
+                        );
+                    }
+                    for block in 0..cfg.blocks.len() {
+                        let owner = cache::dsa_owner(cfg, block, 2);
+                        assert_eq!([0, 1].map(|card| cards[card].owns_kv(block)), [owner == Some(0), owner == Some(1)]);
+                    }
+                    family_layout(cfg, core_mode, kv, &[(&gdp, &cards[0]), (&gdp, &cards[1])])?;
+                    seen.push([cards[0].page_bytes(), cards[1].page_bytes()]);
+                    Ok(())
+                },
+                |_| 0,
+            )?;
+            assert_eq!(seen.len(), 6, "6/6 to 11/1");
+            for pair in seen.windows(2) {
+                assert!(pair[1][0] > pair[0][0] && pair[1][1] < pair[0][1], "a moved layer takes its pages along: {seen:?}");
+                assert_eq!(pair[1][0] + pair[1][1], pair[0][0] + pair[0][1]);
             }
         }
         Ok(())
@@ -907,18 +1009,22 @@ mod tests {
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let cfg = nano_config();
+        // Moved attention layers come only with MTP, which the KV tier refuses; the geometry holds for them as well (#1634).
+        let splits = cache::dsa_splits(&nano_config(), true);
+        let moved = splits.last().unwrap();
 
-        for (gpus, dsa_kv) in [
-            (1usize, GqaRowServingLayout::Fp8),
-            (2usize, GqaRowServingLayout::Fp8),
-            (2usize, GqaRowServingLayout::I4m),
+        for (cfg, gpus, dsa_kv) in [
+            (&splits[0], 1usize, GqaRowServingLayout::Fp8),
+            (&splits[0], 2usize, GqaRowServingLayout::Fp8),
+            (&splits[0], 2usize, GqaRowServingLayout::I4m),
+            (moved, 2usize, GqaRowServingLayout::Fp8),
+            (moved, 2usize, GqaRowServingLayout::I4m),
         ] {
             let kv = NemoChonkKvFormats {
                 dsa: dsa_kv,
                 draft: GqaPlaneKvLayout::Bf16,
             };
-            let state_layout = GdpStateLayout::new(&cfg, gpus, 2, 2, 64, false)?;
+            let state_layout = GdpStateLayout::new(cfg, gpus, 2, 2, 64, false)?;
             let mut gdp_banks = Vec::with_capacity(gpus);
             let mut dsa_banks = Vec::with_capacity(gpus);
             let mut readers = Vec::with_capacity(gpus);
@@ -930,7 +1036,7 @@ mod tests {
                 let device = Device { library: &library, id: rank as i32 };
                 let stream = Rc::new(Stream::new(device)?);
                 let gdp = Rc::new(state_layout.allocate(rank, device, vec![Rc::clone(&stream)])?);
-                let dsa_layout = DsaPageLayout::new(&cfg, rank, gpus, dsa_kv, pages)?;
+                let dsa_layout = DsaPageLayout::new(cfg, rank, gpus, dsa_kv, pages)?;
                 let dsa = Rc::new(dsa_layout.allocate_with_dmabuf(rank, device, &state_layout, true)?);
                 let kv_backings = dsa.kv_owners();
                 let owned_kv = dsa_layout.owned_kv_blocks().count();
@@ -970,7 +1076,7 @@ mod tests {
                 .zip(&dsa_banks)
                 .map(|(g, d)| (g.layout(), d.layout()))
                 .collect();
-            let (layout, identity) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &rank_layouts)?;
+            let (layout, identity) = family_layout(cfg, CoreNumericsMode::Bf16, kv, &rank_layouts)?;
             let family = NemoChonkPrefix {
                 gdp_blocks: cfg.gdp_blocks(),
                 mtp: None,
@@ -996,11 +1102,12 @@ mod tests {
                     .map(|&(dev, _, _)| dev)
                     .ok_or_else(|| crate::shared::kv_paging::KvPagingError::Rejected("unmapped".into()))
             })?;
-            let planned = recipe::spark_kv_components(&cfg, gpus, dsa_kv)?;
+            let planned = recipe::spark_kv_components(cfg, gpus, dsa_kv)?;
             assert_eq!(
                 mapper.component_specs(),
                 planned,
-                "gpus={gpus} dsa_kv={dsa_kv:?}: mapper components must match spark_kv_components 1:1"
+                "gpus={gpus} dsa_kv={dsa_kv:?} moved={}: mapper components must match spark_kv_components 1:1",
+                cfg.dsa_moved
             );
             assert_eq!(mapper.device_ids().len(), gpus);
 

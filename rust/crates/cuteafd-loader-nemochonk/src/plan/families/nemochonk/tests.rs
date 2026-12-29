@@ -1118,6 +1118,13 @@ fn budgeted_plan_input_nano_1x_and_2x_rtx_c16_c64_rows64_128_bf16_and_fp8() {
                 view_mode.name(),
                 served_report.hints
             );
+            // The plan names an attention split only where one may be chosen: two cards and MTP on, not a drafter that is off (#1634).
+            for mtp in [3, 0] {
+                served_opts.layout.as_mut().unwrap().native_mtp_layers = mtp;
+                let report = input.plan_with_cpu_limit(&served_opts, CPU_30S).unwrap();
+                let split: Vec<_> = report.memory_layout.as_ref().unwrap().notes.iter().filter(|n| n.starts_with("DSA attention layers")).collect();
+                assert_eq!(split.len(), usize::from(gpus == 2 && mtp > 0), "{gpus}xRTX MTP {mtp}: {split:?}");
+            }
         }
     }
 }
@@ -10820,6 +10827,36 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 },
             },
         ];
+        // 6d. Attention layers move only on two cards without Sparks beside MTP, where swapping is refused, so a plan with
+        //     swapping never holds a moved split (#1634). With swapping off, the server's solve and the planner's
+        //     admission choose the same split and pool.
+        let inventory = |gpus, sparks| header_inventory_for(&cfg, &input, cat.core_mode, true, gpus, sparks).unwrap();
+        for (gpus, sparks) in [(1, 0), (1, sparks), (2, sparks)] {
+            assert!(inventory(gpus, sparks).moved_targets.is_empty(), "{label} {gpus} RTX, {sparks} Sparks");
+        }
+        let movable = inventory(2, 0);
+        assert!(!movable.moved_targets.is_empty(), "{label}");
+        let two_cards = recipe::Settings { mtp: true, onboard: p::Pin::Auto, pool: None, ..settings.clone() };
+        let two_budgets = vec![recipe::planned_budget(0, PRO_TOTAL_BYTES), recipe::planned_budget(1, PRO_TOTAL_BYTES), budgets[3].clone()];
+        let admit = |boundary| {
+            recipe::place_dsa(&cfg, &movable, |cfg, inv| {
+                let swap = recipe::ExpertSwapOptions { boundary, budget_bytes: None, ranking: None };
+                recipe::admit_with_boundary(cfg, &cat, &view, inv, two_cards.clone(), two_budgets.clone(), ExpertTileOrder::InputMajor, &swap,
+                    |_| unreachable!("no expert cache on two cards"))
+            }, |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()))
+        };
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let error = admit(boundary).err().unwrap().to_string();
+            assert!(error.contains("requires 1 coordinator GPU"), "{label} {boundary}: {error}");
+            let plan = input.plan(&make_opts(boundary, 2, 0, 3, OnboardSetting::Auto, None, &manifest)).unwrap();
+            assert!(!plan.placement_supported && plan.hints.iter().any(|h| h.what.contains("requires 1 coordinator GPU")), "{label} {boundary}: {:?}", plan.hints);
+        }
+        let (planned, _, admitted) = admit(ExpertSwapBoundary::Off).unwrap();
+        let (served, _, (solved, ..)) = recipe::place_dsa(&cfg, &movable, |cfg, inv| recipe::solve(cfg, inv, &two_cards, two_budgets.clone()),
+            |(solved, _, encoder)| recipe::dsa_rank(solved, encoder.as_ref())).unwrap();
+        assert!(served.dsa_moved > 0, "{label}: MTP on card 1 leaves room on card 0");
+        assert_eq!((planned.dsa_moved, admitted.solved.pool_tokens), (served.dsa_moved, solved.pool_tokens), "{label}");
+
         // 7a. Partial-only (`onboard_layers == 0`) admission for `static` and `on` must report
         //     non-zero GPU 0 expert peak bytes matching the partial arena layout while keeping
         //     `expert_ranges[0].layers == 0` (Review #5415 [IMPORTANT] 4), whereas `off` reports 0.

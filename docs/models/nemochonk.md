@@ -47,6 +47,8 @@ that use them still emit `[UNQUALIFIED_WORK]` warnings until the measured table 
 On two RTX cards every DSA attention layer sits whole on one card, half of them on each. The MTP drafter lies on the
 second card, so without Sparks the planner moves attention layers with their KV to the first card when that gives a
 larger KV pool. The plan and the server log name the split. Without the drafter the halves stay as they are.
+This holds for every NemoChonk with MTP on two cards without Sparks: the plan of the original Nano (32 requests, FP8 KV)
+moves one of eight layers and grows from 16.9M to 20.4M pool tokens, or to 19.3M with images. Nano has not run live this way.
 
 The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
 more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit
