@@ -7695,6 +7695,20 @@ def test_nemochonk_pixtral_vision_auto_rtx_spark_first_and_params_json_dispatch(
     assert _kv_flag(nano_serve, "--media-cache-bytes") == "512MiB", nano_serve
     assert "--vision-peers" not in shlex.split(nano_serve), nano_serve
 
+    # 1b. A config.json in Hugging Face form names no tower; params.json beside it does (#1616).
+    hf_ckpt = tmp_path / "nano_hf_ckpt"
+    shutil.copytree(nano_ckpt, hf_ckpt)
+    hf_cfg = {"model_type": "nemochonk", "architectures": ["NemoChonkForCausalLM"], "hidden_size": 3072}
+    (hf_ckpt / "config.json").write_text(json.dumps(hf_cfg))
+    for vision in ("auto", "rtx"):
+        hf_res = _family_launch_result(
+            tmp_path / f"nano_hf_{vision}", hf_cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + f"VISION={vision}\n",
+            extra_args=("--wip", "nemochonk-v991"), checkpoint_source=hf_ckpt, encoder_plan=nano_plan,
+        )
+        assert hf_res.returncode == 0, hf_res.stderr
+        hf_serve = next(line for line in hf_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+        assert _kv_flag(hf_serve, "--vision") == "rtx:0", hf_serve
+
     # 2. Flash 1xRTX + 2 Sparks -> VISION=auto places Pixtral on Spark 0 first with --vision-peers and --encoder-max-tokens 3080!
     flash_cfg = _nemochonk_config(with_mtp=True)
     flash_cfg["dim"] = 5632

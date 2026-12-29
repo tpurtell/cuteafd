@@ -5543,7 +5543,7 @@ if [[ -n "$expert_input" && "$expert_input" != fp8 ]]; then
 fi
 if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == glm5_flash
           || "$family" == muse_spark || "$family" == muse_glimmer || "$family" == minimax_m3 || "$family" == kimi_k3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == hy4_flash || "$family" == hy4 || "$family" == nemochonk || "$family" == glm54 || "$family" == ling33 || "$checkpoint_family" == mistral_large4 ) && "$vision" != off ]] &&
-   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get("vision_config") or d.get("vision_encoder")) else 1)' "$root/snapshots/$revision/$selected_config"; } ||
+   python3 -c 'import runpy,sys; d=runpy.run_path(sys.argv[1])["load_config"](sys.argv[2]); sys.exit(0 if (d.get("vision_config") or d.get("vision_encoder")) else 1)' "$repo_root/scripts/lib/checkpoint-family.py" "$root/snapshots/$revision/$selected_config"; } ||
    [[ "$audio" != off ]]; then
   selected="$(python3 -c '
 import json,sys
