@@ -591,14 +591,6 @@ pub fn write_routed_packages(
     for class in ActivationClass::ALL {
         let geom = class.geometry();
         let pkg_name = routed::package_name(class, routed_programs);
-        let activation = match class {
-            ActivationClass::Unclamped => "silu",
-            ActivationClass::Clamp10 => "silu_post_clamp",
-        };
-        let swiglu_limit = match class {
-            ActivationClass::Unclamped => Value::Null,
-            ActivationClass::Clamp10 => json!(10.0),
-        };
         let layouts: Vec<(String, usize, usize, bool)> = cards
             .iter()
             .map(|&c| (format!("rtx-tp{c}"), 1, c, false))
@@ -611,79 +603,156 @@ pub fn write_routed_packages(
         for (layout_name, ep_groups, routed_tp, spark) in layouts {
             let layout_dir = dir.join("exl3").join(&pkg_name).join(layout_name);
             let local_width = geom.intermediate as usize / routed_tp;
-            let local_experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(geom.experts as usize, ep_groups).unwrap();
-            for policy in &policies {
-                for capacity in policy.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
-                    let kernel = policy.slot_kernel(capacity);
-                    let prefill = capacity > 128;
-                    let a8 = kernel.a8();
-                    let mut manifest = offline_capacity_manifest(
-                        geom,
-                        spark,
-                        local_width,
-                        local_experts,
-                        capacity,
-                        prefill && a8,
-                    );
-                    let program_class = routed_programs.class;
-                    for (k, v) in json!({
-                        "intermediate": local_width,
-                        "experts": local_experts,
-                        "top_k": geom.topk,
-                        "activation": activation,
-                        "swiglu_limit": swiglu_limit,
-                        "compute": [12, u8::from(spark)],
-                        "sms": if spark { 48 } else { 188 },
-                        "output_dtype": if spark { "bf16" } else { "fp32" },
-                        "codebook": "fitq",
-                        "fitq_abi": 1,
-                        "fitq2_routed_layout": "option_c_input_major",
-                        "bits": routed_programs.class.menu(),
-                        "decode_capacity": !prefill,
-                        "direct": false,
-                        "activations": if a8 { "a8" } else { "a16" },
-                        "native_info_version": cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
-                        "fitq2_slots": {
-                            "abi_version": 1,
-                            "slot_count": 4,
-                            "slot_class": program_class.name(),
-                            "menu": kernel.menu(program_class),
-                            "fitq_code_menu": kernel.menu_mask(program_class),
-                            "tile_order": "input_major",
-                            "path": kernel.path(),
-                            "kernel": kernel.kernel(),
-                        },
-                    })
-                    .as_object()
-                    .unwrap()
-                    {
-                        if k == "fitq2_slots" {
-                            let mut obj = v.clone();
-                            if obj["kernel"].is_null() {
-                                obj.as_object_mut().unwrap().remove("kernel");
-                            }
-                            manifest[k] = obj;
-                        } else {
-                            manifest[k] = v.clone();
-                        }
-                    }
-                    if prefill && a8 {
-                        manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation": spark});
-                    } else if !prefill && a8 {
-                        manifest["a8_decode"] = json!(true);
-                    }
-                    let export_dir = layout_dir.join(policy.export(capacity));
-                    std::fs::create_dir_all(&export_dir).unwrap();
-                    std::fs::write(
-                        export_dir.join("v41_exl3.json"),
-                        serde_json::to_vec(&manifest).unwrap(),
-                    )
+            let local_experts =
+                cuteafd_core::tp_units::fitq_ep_compiled_experts(geom.experts as usize, ep_groups)
                     .unwrap();
-                }
-            }
+            write_routed_layout_manifests(
+                &layout_dir,
+                class,
+                routed_programs,
+                spark,
+                local_width,
+                local_experts,
+                &policies,
+            );
         }
     }
     programs_path
+}
+
+/// Write Spark routed slot manifests using explicit `(world, local_width, compiled_experts)` specs
+/// independent of Rust's `routed::ep_tp` / `fitq_ep_compiled_experts` helpers.
+fn write_routed_spark_manifests_independent(
+    dir: &Path,
+    routed_programs: SlotPrograms,
+    spark_specs: &[(usize, usize, usize)],
+    include_a8_decode: bool,
+) {
+    let policies: Vec<cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms> = if include_a8_decode {
+        vec![
+            routed::PROGRAMS,
+            cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+                prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8,
+                decode: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+                c6_decode: false,
+            },
+        ]
+    } else {
+        vec![cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+            prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8,
+            decode: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+            c6_decode: false,
+        }]
+    };
+    for class in ActivationClass::ALL {
+        let pkg_name = routed::package_name(class, routed_programs);
+        for &(world, local_width, local_experts) in spark_specs {
+            for rank in 0..world {
+                let layout_dir = dir
+                    .join("exl3")
+                    .join(&pkg_name)
+                    .join(format!("tp{world}-rank{rank}"));
+                write_routed_layout_manifests(
+                    &layout_dir,
+                    class,
+                    routed_programs,
+                    true,
+                    local_width,
+                    local_experts,
+                    &policies,
+                );
+            }
+        }
+    }
+}
+
+fn write_routed_layout_manifests(
+    layout_dir: &Path,
+    class: ActivationClass,
+    routed_programs: SlotPrograms,
+    spark: bool,
+    local_width: usize,
+    local_experts: usize,
+    policies: &[cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms],
+) {
+    let geom = class.geometry();
+    let activation = match class {
+        ActivationClass::Unclamped => "silu",
+        ActivationClass::Clamp10 => "silu_post_clamp",
+    };
+    let swiglu_limit = match class {
+        ActivationClass::Unclamped => Value::Null,
+        ActivationClass::Clamp10 => json!(10.0),
+    };
+    for policy in policies {
+        for capacity in policy.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
+            let kernel = policy.slot_kernel(capacity);
+            let prefill = capacity > 128;
+            let a8 = kernel.a8();
+            let mut manifest = offline_capacity_manifest(
+                geom,
+                spark,
+                local_width,
+                local_experts,
+                capacity,
+                prefill && a8,
+            );
+            let program_class = routed_programs.class;
+            for (k, v) in json!({
+                "intermediate": local_width,
+                "experts": local_experts,
+                "top_k": geom.topk,
+                "activation": activation,
+                "swiglu_limit": swiglu_limit,
+                "compute": [12, u8::from(spark)],
+                "sms": if spark { 48 } else { 188 },
+                "output_dtype": if spark { "bf16" } else { "fp32" },
+                "codebook": "fitq",
+                "fitq_abi": 1,
+                "fitq2_routed_layout": "option_c_input_major",
+                "bits": routed_programs.class.menu(),
+                "decode_capacity": !prefill,
+                "direct": false,
+                "activations": if a8 { "a8" } else { "a16" },
+                "native_info_version": cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+                "fitq2_slots": {
+                    "abi_version": 1,
+                    "slot_count": 4,
+                    "slot_class": program_class.name(),
+                    "menu": kernel.menu(program_class),
+                    "fitq_code_menu": kernel.menu_mask(program_class),
+                    "tile_order": "input_major",
+                    "path": kernel.path(),
+                    "kernel": kernel.kernel(),
+                },
+            })
+            .as_object()
+            .unwrap()
+            {
+                if k == "fitq2_slots" {
+                    let mut obj = v.clone();
+                    if obj["kernel"].is_null() {
+                        obj.as_object_mut().unwrap().remove("kernel");
+                    }
+                    manifest[k] = obj;
+                } else {
+                    manifest[k] = v.clone();
+                }
+            }
+            if prefill && a8 {
+                manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation": spark});
+            } else if !prefill && a8 {
+                manifest["a8_decode"] = json!(true);
+            }
+            let export_dir = layout_dir.join(policy.export(capacity));
+            std::fs::create_dir_all(&export_dir).unwrap();
+            std::fs::write(
+                export_dir.join("v41_exl3.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+    }
 }
 
 /// Install a complete `PROGRAMS.json` (all step programs + all dense programs) and both routed packages
@@ -2538,14 +2607,78 @@ mod tests {
         assert!(err9.contains("invalid spark ranks: 9"), "9-Spark FITQ 2.0 plan refusal mismatch: {err9}");
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let catalog = Arc::new(Catalog::open(&view).unwrap());
-        let ok6_launch = Launch::open(
+        // Independent (world, local_width, compiled_experts) table pinned directly from
+        // python/tools/aot/package_exl3_aot.py::profiles_for_role("spark", "ling33_{unclamped,clamp10}", codebook="fitq")
+        // so Launch::open validates real on-disk manifests rather than reusing Rust's ep_tp/compiled_experts helpers.
+        const PACKAGER_NEW_SPARK_LAYOUTS: [(usize, usize, usize); 5] = [
+            (3, 1280, 171),
+            (5, 256, 512),
+            (6, 640, 171),
+            (7, 1280, 74),
+            (8, 640, 128),
+        ];
+        let routed_programs = catalog.routed_programs(&view).unwrap();
+        write_routed_spark_manifests_independent(
+            programs.parent().unwrap(),
+            routed_programs,
+            &PACKAGER_NEW_SPARK_LAYOUTS,
+            true,
+        );
+        for &(sparks, expected_width, expected_experts) in &PACKAGER_NEW_SPARK_LAYOUTS {
+            let ok_launch = Launch::open(
+                &view,
+                catalog.clone(),
+                &LaunchRequest {
+                    purpose: Purpose::Serve,
+                    programs: &programs,
+                    sms: &[188, 188],
+                    sparks,
+                    drafts: false,
+                    kv_cache: MlaKvLayout::Fp8,
+                    kda_state: KdaState::F32,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    waves: 1,
+                    context: 32768,
+                    sequences: 8,
+                    prefill: fitq_prefill::Request::Auto,
+                    decode: fitq_decode::Request::AUTO,
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{sparks}-Spark Ling-3.3 launch (width={expected_width}, experts={expected_experts}) failed: {e:#}"
+                )
+            });
+            assert_eq!(ok_launch.bank.sparks(), sparks);
+            assert!(
+                ok_launch.bank.fitq().expect("fitq bank").sparks_installed,
+                "{sparks}-Spark launch must actually validate installed tp{sparks}-rank* manifests"
+            );
+        }
+        // Negative control: tampering a shipped manifest's compiled expert count must fail closed in Launch::open.
+        let tampered_dir = programs
+            .parent()
+            .unwrap()
+            .join("exl3")
+            .join(routed::package_name(ActivationClass::Unclamped, routed_programs))
+            .join("tp3-rank0")
+            .join(routed::PROGRAMS.export(64));
+        let tampered_manifest = tampered_dir.join("v41_exl3.json");
+        let mut bad_json: Value =
+            serde_json::from_slice(&std::fs::read(&tampered_manifest).unwrap()).unwrap();
+        assert_eq!(bad_json["intermediate"], 1280);
+        assert_eq!(bad_json["experts"], 171);
+        bad_json["experts"] = json!(170);
+        std::fs::write(&tampered_manifest, serde_json::to_vec(&bad_json).unwrap()).unwrap();
+        let err_mismatch = Launch::open(
             &view,
             catalog.clone(),
             &LaunchRequest {
                 purpose: Purpose::Serve,
                 programs: &programs,
                 sms: &[188, 188],
-                sparks: 6,
+                sparks: 3,
                 drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
@@ -2557,8 +2690,13 @@ mod tests {
                 prefill: fitq_prefill::Request::Auto,
                 decode: fitq_decode::Request::AUTO,
             },
-        ).expect("6-Spark Ling-3.3 launch must succeed under EP3xTP2");
-        assert_eq!(ok6_launch.bank.sparks(), 6);
+        )
+        .unwrap_err();
+        let err_mismatch = format!("{err_mismatch:#}");
+        assert!(
+            err_mismatch.contains("170") || err_mismatch.contains("171") || err_mismatch.contains("experts"),
+            "tampered 3-Spark manifest must fail closed on expert-count mismatch: {err_mismatch}"
+        );
         let bad9_launch = format!(
             "{:#}",
             Launch::open(
