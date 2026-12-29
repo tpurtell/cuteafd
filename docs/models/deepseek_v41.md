@@ -46,9 +46,9 @@ hosts and addresses): Official 1214 MXFP4 (fit-driven `ENGRAM_PLACEMENT=auto`:
 `HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
-Full EXL3 quants of 1214: [min, 2.9 bpw](../../examples/configs/v41-flash-1214-exl3-min.config) ·
+Full EXL3 quant of 1214 (2× RTX, no Sparks):
 [max, 2.5 bpw](../../examples/configs/v41-flash-1214-exl3-max.config); see [EXL3 fidelity](#exl3-fidelity)
-and [EXL3 memory](#exl3-memory). Min and max name the hardware: the min quant has more bits.
+and [EXL3 memory](#exl3-memory). The Mia 2.9 bpw 1× RTX + 2 Sparks card and config retired for v10 (`#1625`); its v9 card stays in Retired.
 The earlier 1017 MXFP4 (min/max and release-only FP8/NVFP4 reply showcase) and
 StridedPLE starting configs were retired with the 1017 checkpoint while serving
 support remains.

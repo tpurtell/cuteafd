@@ -1,0 +1,152 @@
+{
+  "build": "REPLACE-ME-v10-rc",
+  "profile": "smoke",
+  "defaults": {
+    "timeout_s": 1200,
+    "run_timeout_s": 1800,
+    "set": {
+      "ENABLE_BENCH": "on",
+      "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:REPLACE-ME-v10-rc"
+    },
+    "fabric": true
+  },
+  "entries": [
+    {
+      "name": "hy4.1-flash-fitq2-k4-1rtx",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4.1-flash-fitq2-k4-min.config",
+      "gpus": [
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4",
+        "MODEL_REVISION": "8ab5aa979c8e5c3a5dc2fa8e96fd5f84f189be0f",
+        "RTX_GPUS": "1",
+        "COORDINATOR_GPUS": "1",
+        "SPARK_COUNT": "0",
+        "ADDR": "0.0.0.0:8853",
+        "SPECULATOR": "auto",
+        "EXPERT_BACKEND": "local",
+        "VISION": "auto",
+        "AUDIO": "off"
+      }
+    },
+    {
+      "name": "glm54-fitq2-2bpw-max",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-2bpw-max.config",
+      "gpus": [
+        0,
+        1
+      ],
+      "sparks": [
+        "REPLACE-ME-spark-0",
+        "REPLACE-ME-spark-1",
+        "REPLACE-ME-spark-2",
+        "REPLACE-ME-spark-3"
+      ],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw",
+        "MODEL_REVISION": "7ca84673ccba6d65e125d8b5fe0998dc9a3d120e",
+        "RTX_GPUS": "2",
+        "COORDINATOR_GPUS": "0,1",
+        "SPARK_COUNT": "4",
+        "ADDR": "0.0.0.0:8854",
+        "EXPERT_PORT": "27800",
+        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v10-rc",
+        "SPARK_0_HOST": "REPLACE-ME-spark-0",
+        "SPARK_0_LANE_A": "192.0.2.1",
+        "SPARK_1_HOST": "REPLACE-ME-spark-1",
+        "SPARK_1_LANE_A": "192.0.2.2",
+        "SPARK_2_HOST": "REPLACE-ME-spark-2",
+        "SPARK_2_LANE_A": "192.0.2.3",
+        "SPARK_3_HOST": "REPLACE-ME-spark-3",
+        "SPARK_3_LANE_A": "192.0.2.4",
+        "SPECULATOR": "auto",
+        "EXPERT_BACKEND": "spark",
+        "VISION": "auto",
+        "AUDIO": "off"
+      }
+    },
+    {
+      "name": "glm54-fitq2-k4-max",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k4-max.config",
+      "gpus": [
+        0,
+        1
+      ],
+      "sparks": [
+        "REPLACE-ME-spark-0",
+        "REPLACE-ME-spark-1",
+        "REPLACE-ME-spark-2",
+        "REPLACE-ME-spark-3"
+      ],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/GLM-5.4-FITQ2-K4",
+        "MODEL_REVISION": "56c2f29778262b091d4d3301fa5a3486037de7a3",
+        "RTX_GPUS": "2",
+        "COORDINATOR_GPUS": "0,1",
+        "SPARK_COUNT": "4",
+        "ADDR": "0.0.0.0:8855",
+        "EXPERT_PORT": "28000",
+        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v10-rc",
+        "SPARK_0_HOST": "REPLACE-ME-spark-0",
+        "SPARK_0_LANE_A": "192.0.2.1",
+        "SPARK_1_HOST": "REPLACE-ME-spark-1",
+        "SPARK_1_LANE_A": "192.0.2.2",
+        "SPARK_2_HOST": "REPLACE-ME-spark-2",
+        "SPARK_2_LANE_A": "192.0.2.3",
+        "SPARK_3_HOST": "REPLACE-ME-spark-3",
+        "SPARK_3_LANE_A": "192.0.2.4",
+        "SPECULATOR": "auto",
+        "EXPERT_BACKEND": "spark",
+        "VISION": "auto",
+        "AUDIO": "off"
+      }
+    },
+    {
+      "name": "nemochonk-flash-fitq2-3.4bpw-empirically-alive-max",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-mxfp4-2rtx.config",
+      "gpus": [
+        0,
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive",
+        "MODEL_REVISION": "b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
+        "RTX_GPUS": "2",
+        "COORDINATOR_GPUS": "0,1",
+        "SPARK_COUNT": "0",
+        "ADDR": "0.0.0.0:8856",
+        "FAMILY": "nemochonk",
+        "EXPERT_BACKEND": "local",
+        "VISION": "off"
+      }
+    },
+    {
+      "name": "nemochonk-flash-fitq2-2.75bpw-max",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-mxfp4-2rtx.config",
+      "gpus": [
+        0,
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw",
+        "MODEL_REVISION": "6a2e33b5684de8168d2b7b1916f2088895a8d2af",
+        "RTX_GPUS": "2",
+        "COORDINATOR_GPUS": "0,1",
+        "SPARK_COUNT": "0",
+        "ADDR": "0.0.0.0:8857",
+        "FAMILY": "nemochonk",
+        "EXPERT_BACKEND": "local",
+        "VISION": "off"
+      }
+    }
+  ]
+}

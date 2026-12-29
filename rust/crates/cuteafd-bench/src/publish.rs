@@ -36,6 +36,8 @@ pub fn family_title(family: &str) -> &str {
         "glm5_flash" => "GLM 5.3 Flash",
         "mimo_v2" => "MiMo V2",
         "muse_spark" => "Muse Spark",
+        "muse_glimmer" => "Muse-Glimmer",
+        "nemochonk" => "NemoChonk",
         "qwen4" => "Qwen 3.8",
         "qwen4_moe" => "Qwen4 MoE",
         "qwen3_5" => "Qwen 3.5 / 3.8 dense",
@@ -104,6 +106,11 @@ impl Column {
     /// The reference layout a labelled smoke directory carries for this column.
     fn reference(self) -> Option<u8> {
         match self { Column::OneRtx => Some(1), Column::TwoRtx => Some(2) }
+    }
+
+    /// The index of this column in `MatrixRow::cells`.
+    fn cell_index(self) -> usize {
+        match self { Column::OneRtx => 0, Column::TwoRtx => 1 }
     }
 }
 
@@ -336,7 +343,9 @@ struct RawMatrix {
 struct Supplemental {
     family: String,
     checkpoint: String,
+    column: Column,
     spark_ranks: usize,
+    compare_to: Option<String>,
     cell: Cell,
 }
 
@@ -346,8 +355,12 @@ struct RawSupplemental {
     family: String,
     checkpoint: String,
     spark_ranks: usize,
-    #[serde(rename = "1rtx")]
-    one_rtx: RawCell,
+    #[serde(default)]
+    compare_to: Option<String>,
+    #[serde(rename = "1rtx", default)]
+    one_rtx: Option<RawCell>,
+    #[serde(rename = "2rtx", default)]
+    two_rtx: Option<RawCell>,
 }
 
 #[derive(Deserialize)]
@@ -422,15 +435,30 @@ impl Matrix {
         validate_retired(&raw.retired)?;
         let mut supplemental = Vec::new();
         let mut layouts = BTreeSet::new();
-        for RawSupplemental { family, checkpoint, spark_ranks, one_rtx } in raw.supplemental {
-            anyhow::ensure!((1..=8).contains(&spark_ranks)
-                && rows.iter().any(|row| row.family == family && row.checkpoint == checkpoint)
-                && layouts.insert((family.clone(), checkpoint.clone(), spark_ranks)),
-                "invalid or duplicate supplemental layout: {family}/{checkpoint}, {spark_ranks} Sparks");
-            let cell = cell(Column::OneRtx, one_rtx, &family, &checkpoint)?;
+        for RawSupplemental { family, checkpoint, spark_ranks, compare_to, one_rtx, two_rtx } in raw.supplemental {
+            let (column, raw_cell) = match (one_rtx, two_rtx) {
+                (Some(c), None) => (Column::OneRtx, c),
+                (None, Some(c)) => (Column::TwoRtx, c),
+                _ => bail!("supplemental card {family}/{checkpoint} must specify exactly one of 1rtx or 2rtx"),
+            };
+            anyhow::ensure!(!family.trim().is_empty() && !checkpoint.trim().is_empty(),
+                "every supplemental card needs a family and a checkpoint");
+            let valid_target = match &compare_to {
+                Some(base) => spark_ranks <= 8 && base != &checkpoint
+                    && rows.iter().any(|row| row.family == family && &row.checkpoint == base
+                        && row.cells[column.cell_index()].status != Status::Na),
+                None => (1..=8).contains(&spark_ranks) && column == Column::OneRtx
+                    && rows.iter().any(|row| row.family == family && row.checkpoint == checkpoint
+                        && row.cells[column.cell_index()].status != Status::Na),
+            };
+            anyhow::ensure!(valid_target
+                && layouts.insert((family.clone(), checkpoint.clone(), column.key(), spark_ranks)),
+                "invalid or duplicate supplemental layout: {family}/{checkpoint}, {} + {spark_ranks} Sparks",
+                column.title());
+            let cell = cell(column, raw_cell, &family, &checkpoint)?;
             anyhow::ensure!(cell.status != Status::Current || cell.report.is_some(),
                 "{family}/{checkpoint}: current supplemental card needs a pinned report");
-            supplemental.push(Supplemental { family, checkpoint, spark_ranks, cell });
+            supplemental.push(Supplemental { family, checkpoint, column, spark_ranks, compare_to, cell });
         }
         Ok(Matrix { rows, mc_views: raw.mc_views, supplemental, retired: raw.retired })
     }
@@ -663,9 +691,9 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 22] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mistral_large4",
-    "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
-    "ernie55_flash", "lfm3", "ergo", "ling33"];
+const FAMILIES: [&str; 24] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mistral_large4",
+    "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "muse_glimmer", "qwen3_5", "inkling2",
+    "inkling2_mini", "minimax_m3", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling33", "nemochonk"];
 
 fn without_release_candidate(name: &str) -> &str {
     name.rsplit_once("-rc").filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -884,13 +912,19 @@ fn render_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Result<St
 fn supplemental_results(placed: &[Placed], entries: &[Supplemental]) -> Result<String> {
     if entries.is_empty() { return Ok(String::new()); }
     let escape = crate::render::svg::escape;
-    let mut out = String::from("### Supplemental layouts\n\n<table>\n<tr><th>Model · quant</th><th>Layout</th><th>Card</th></tr>\n");
+    let heading = if entries.iter().any(|entry| entry.compare_to.is_some()) {
+        "### Supplemental comparisons"
+    } else {
+        "### Supplemental layouts"
+    };
+    let mut out = format!("{heading}\n\n<table>\n<tr><th>Model · quant</th><th>Layout</th><th>Card</th></tr>\n");
     for entry in entries {
+        let gpus = match entry.column { Column::OneRtx => 1, Column::TwoRtx => 2 };
         let cell = match entry.cell.status {
             Status::Current => {
                 let dir = entry.cell.report.as_ref().context("supplemental card needs a pinned report")?;
                 let p = placed.iter().find(|p| &p.dir == dir && accepted(&p.report)
-                    && p.report.server.hardware.used_gpus() == 1
+                    && p.report.server.hardware.used_gpus() == gpus
                     && p.report.server.hardware.sparks.len() == entry.spark_ranks
                     && !p.report.server.column_5090() && !p.report.server.simulated_5090()
                     && p.report.server.family.as_deref() == Some(entry.family.as_str())
@@ -902,8 +936,18 @@ fn supplemental_results(placed: &[Placed], entries: &[Supplemental]) -> Result<S
             Status::Held => Resolved::Held(entry.cell.reason.clone()),
             Status::Na => Resolved::Na(entry.cell.reason.clone()),
         };
-        out.push_str(&format!("<tr><td>{}</td><td>1× RTX + {}× Spark{}</td>{}</tr>\n",
-            escape(&entry.checkpoint), entry.spark_ranks, if entry.spark_ranks == 1 { "" } else { "s" }, grid_cell(&cell)));
+        let layout = match entry.spark_ranks {
+            0 => entry.column.title().to_string(),
+            1 => format!("{} + 1× Spark", entry.column.title()),
+            n => format!("{} + {n}× Sparks", entry.column.title()),
+        };
+        let model_cell = match &entry.compare_to {
+            Some(base) => format!(
+                "<a href=\"docs/models/{}.md\"><b>{}</b></a><br><sub>{}</sub><br><sub>vs {}</sub>",
+                entry.family, family_title(&entry.family), escape(&entry.checkpoint), escape(base)),
+            None => escape(&entry.checkpoint),
+        };
+        out.push_str(&format!("<tr><td>{model_cell}</td><td>{layout}</td>{}</tr>\n", grid_cell(&cell)));
     }
     out.push_str("</table>\n\n");
     Ok(out)
@@ -1160,6 +1204,13 @@ pub fn publish(root: &Path, dirs: &[PathBuf], matrix_path: &Path) -> Result<(Pat
             }
         }
     }
+    for entry in &matrix.supplemental {
+        if let Some(dir) = &entry.cell.report {
+            if let Some(p) = placed.iter().find(|p| &p.dir == dir) {
+                rerender(&root.join(&p.dir), &p.report)?;
+            }
+        }
+    }
     let release = releases.into_iter().next().or_else(|| {
         dirs.is_empty().then(|| placed.iter().find_map(report_release)).flatten()
     });
@@ -1217,6 +1268,17 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_and_muse_glimmer_are_named_and_have_publication_pages() {
+        assert_eq!(super::family_title("nemochonk"), "NemoChonk");
+        assert!(super::FAMILIES.contains(&"nemochonk"));
+        assert_eq!(super::family_title("muse_glimmer"), "Muse-Glimmer");
+        assert!(super::FAMILIES.contains(&"muse_glimmer"));
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
+        assert!(root.join("docs/models/nemochonk.md").is_file());
+        assert!(root.join("docs/models/muse_glimmer.md").is_file());
+    }
+
+    #[test]
     fn ernie55_flash_is_named_and_has_its_publication_page() {
         assert_eq!(super::family_title("ernie55_flash"), "ERNIE 5.5 Flash");
         assert!(super::FAMILIES.contains(&"ernie55_flash"));
@@ -1258,13 +1320,21 @@ mod tests {
     #[test]
     fn release_smoke_families_have_named_publication_pages() {
         let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
-        let smoke: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.join("scripts/bench/release-smoke-v7.json")).unwrap()).unwrap();
-        let families: BTreeSet<_> = smoke["entries"].as_array().unwrap().iter()
-            .map(|entry| entry["family"].as_str().unwrap()).collect();
+        let mut families = BTreeSet::new();
+        for rel in [
+            "scripts/bench/release-smoke-v7.json",
+            "scripts/bench/release-smoke-v10.json",
+            "scripts/bench/release-smoke-v10-supplemental.json",
+        ] {
+            let smoke: Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join(rel)).unwrap()).unwrap();
+            for entry in smoke["entries"].as_array().unwrap() {
+                families.insert(entry["family"].as_str().unwrap().to_owned());
+            }
+        }
         assert!(!families.is_empty());
-        for family in families {
-            assert!(FAMILIES.contains(&family), "{family} is missing from FAMILIES");
+        for family in &families {
+            assert!(FAMILIES.contains(&family.as_str()), "{family} is missing from FAMILIES");
             assert_ne!(family_title(family), family, "{family} needs a display title");
             assert!(root.join("docs/models").join(format!("{family}.md")).is_file(),
                 "{family} needs its publication page");
@@ -1848,11 +1918,146 @@ mod tests {
             "supplemental": [{"family": "hy4_flash", "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
                 "spark_ranks": 1, "1rtx": {"status": "current", "report": supp.dir}}],
         });
-        let html = results(&[main, supp], &Matrix::parse(&with_supp.to_string()).unwrap()).unwrap();
+        let html = results(&[main.clone(), supp], &Matrix::parse(&with_supp.to_string()).unwrap()).unwrap();
         assert!(!html.contains("### Multi-core views"), "{html}");
         assert!(html.contains("### Supplemental layouts"), "{html}");
         assert!(html.contains("1× RTX + 1× Spark"), "{html}");
         assert!(html.contains("benchmarks/hy4_flash/hy4-1spark/card.svg"), "{html}");
+
+        // Supplemental comparisons support 0-Spark 1x RTX and 2x RTX comparison checkpoints.
+        let with_comp = serde_json::json!({
+            "schema": MATRIX_SCHEMA,
+            "cells": [{"family": "hy4_flash", "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                "1rtx": {"status": "current", "report": main.dir},
+                "2rtx": {"status": "na", "reason": "not measured"}}],
+            "mc_views": [],
+            "supplemental": [{
+                "family": "hy4_flash",
+                "checkpoint": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4",
+                "compare_to": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                "spark_ranks": 0,
+                "1rtx": {"status": "pending", "reason": "v10 1x RTX comparison"}
+            }],
+        });
+        let comp_html = results(&[main], &Matrix::parse(&with_comp.to_string()).unwrap()).unwrap();
+        assert!(comp_html.contains("### Supplemental comparisons"), "{comp_html}");
+        assert!(comp_html.contains("<td>1× RTX</td>"), "{comp_html}");
+        assert!(comp_html.contains("vs wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC"), "{comp_html}");
+    }
+
+    #[test]
+    fn supplemental_comparisons_validate_baseline_column_and_match_two_rtx_reports() {
+        let base_checkpoint = "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw";
+        let comp_checkpoint = "wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw";
+
+        // Reject a comparison when the baseline's cell in the selected column is `na`,
+        // while permitting `pending` so release rosters can be staged before measurements.
+        let doc = |one_rtx: Value, two_rtx: Value, supp_col: &str, spark_ranks: usize, supp_cell: Value| {
+            let mut supp = serde_json::json!({
+                "family": "glm54",
+                "checkpoint": comp_checkpoint,
+                "compare_to": base_checkpoint,
+                "spark_ranks": spark_ranks,
+            });
+            supp.as_object_mut().unwrap().insert(supp_col.into(), supp_cell);
+            serde_json::json!({
+                "schema": MATRIX_SCHEMA,
+                "cells": [{
+                    "family": "glm54",
+                    "checkpoint": base_checkpoint,
+                    "1rtx": one_rtx,
+                    "2rtx": two_rtx,
+                }],
+                "supplemental": [supp],
+            })
+        };
+        let na = || serde_json::json!({"status": "na", "reason": "not applicable"});
+        let pending = || serde_json::json!({"status": "pending", "reason": "v10 pending"});
+
+        // 2x RTX comparison against a baseline with `2rtx: na` is rejected; `1rtx: pending` passes.
+        assert!(Matrix::parse(&doc(pending(), na(), "2rtx", 4, pending()).to_string())
+            .unwrap_err().to_string().contains("invalid or duplicate supplemental layout"));
+        assert!(Matrix::parse(&doc(pending(), na(), "1rtx", 0, pending()).to_string()).is_ok());
+
+        // 1x RTX comparison against a baseline with `1rtx: na` is rejected; `2rtx: pending` passes.
+        assert!(Matrix::parse(&doc(na(), pending(), "1rtx", 0, pending()).to_string())
+            .unwrap_err().to_string().contains("invalid or duplicate supplemental layout"));
+        let pending_2rtx = Matrix::parse(&doc(na(), pending(), "2rtx", 4, pending()).to_string()).unwrap();
+        let pending_html = results(&[], &pending_2rtx).unwrap();
+        assert!(pending_html.contains("### Supplemental comparisons"), "{pending_html}");
+        assert!(pending_html.contains("<td>2× RTX + 4× Sparks</td>"), "{pending_html}");
+        assert!(pending_html.contains("vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw"), "{pending_html}");
+
+        // A pinned `current` 2x RTX supplemental comparison renders its card cleanly,
+        // and a 1x RTX report at the exact same pinned path is rejected.
+        let mut comp_2rtx = marked("glm54-2bpw-max", 2, None);
+        comp_2rtx.dir = PathBuf::from("benchmarks/glm54/glm54-2bpw-max");
+        comp_2rtx.report.server.family = Some("glm54".into());
+        comp_2rtx.report.server.model = comp_checkpoint.into();
+        comp_2rtx.report.server.configuration.snapshot = None;
+        assert_eq!(comp_2rtx.report.server.hardware.used_gpus(), 2);
+        assert_eq!(comp_2rtx.report.server.hardware.sparks.len(), 4);
+
+        let pinned_2rtx = Matrix::parse(&doc(
+            na(),
+            pending(),
+            "2rtx",
+            4,
+            serde_json::json!({"status": "current", "report": comp_2rtx.dir}),
+        ).to_string()).unwrap();
+        let html = results(&[comp_2rtx.clone()], &pinned_2rtx).unwrap();
+        assert!(html.contains("### Supplemental comparisons"), "{html}");
+        assert!(html.contains("<td>2× RTX + 4× Sparks</td>"), "{html}");
+        assert!(html.contains("benchmarks/glm54/glm54-2bpw-max/card.svg"), "{html}");
+        assert!(html.contains("vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw"), "{html}");
+
+        let mut wrong_1rtx = comp_2rtx;
+        wrong_1rtx.report.server.hardware.gpus.truncate(1);
+        assert_eq!(wrong_1rtx.report.server.hardware.used_gpus(), 1);
+        let err = results(&[wrong_1rtx], &pinned_2rtx).unwrap_err().to_string();
+        assert!(err.contains("no measured report for the supplemental layout"), "{err}");
+    }
+
+    #[test]
+    fn supplemental_layout_without_compare_to_rejects_na_and_accepts_pending_one_rtx_target() {
+        let checkpoint = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC";
+        let doc = |one_rtx: Value| {
+            serde_json::json!({
+                "schema": MATRIX_SCHEMA,
+                "cells": [{
+                    "family": "hy4_flash",
+                    "checkpoint": checkpoint,
+                    "1rtx": one_rtx,
+                    "2rtx": {"status": "na", "reason": "not applicable"},
+                }],
+                "supplemental": [{
+                    "family": "hy4_flash",
+                    "checkpoint": checkpoint,
+                    "spark_ranks": 1,
+                    "1rtx": {"status": "pending", "reason": "v10 1x RTX + 1x Spark"},
+                }],
+            })
+        };
+
+        let err = Matrix::parse(
+            &doc(serde_json::json!({"status": "na", "reason": "not applicable"})).to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!("invalid or duplicate supplemental layout: hy4_flash/{checkpoint}, 1× RTX + 1 Sparks")
+        );
+
+        let parsed = Matrix::parse(
+            &doc(serde_json::json!({"status": "pending", "reason": "v10 pending"})).to_string(),
+        )
+        .unwrap();
+        assert_eq!(parsed.supplemental.len(), 1);
+        assert!(parsed.supplemental[0].compare_to.is_none());
+        let html = results(&[], &parsed).unwrap();
+        assert!(html.contains("### Supplemental layouts"), "{html}");
+        assert!(html.contains("1× RTX + 1× Spark"), "{html}");
     }
 
     #[test]
@@ -1942,14 +2147,15 @@ mod tests {
         assert_eq!(family_title("ergo"), "Ergo");
         assert!(FAMILIES.contains(&"ergo"));
         assert!(root.join("docs/models/ergo.md").is_file());
-        for checkpoint in ["Amazon-FMR/Ergo", "wrldsuksgo2mars/Ergo-EXL3-K4-MC"] {
-            assert!(rendered.contains(&format!("<a href=\"docs/models/ergo.md\"><b>Ergo</b></a><br><sub>{checkpoint}</sub>")),
-                "{checkpoint} row missing");
-        }
+        assert!(rendered.contains("<a href=\"docs/models/ergo.md\"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub>"),
+            "Ergo EXL3-K4-MC row missing");
+        assert!(!rendered.split_once("\n### Retired").unwrap().0.contains("<sub>Amazon-FMR/Ergo</sub>"),
+            "retired Ergo MXFP4 must not appear in active main table");
         assert!(matrix.mc_views.is_empty());
-        assert!(matrix.supplemental.is_empty());
+        assert_eq!(matrix.supplemental.len(), 5);
         assert!(rendered.starts_with("<table>\n<tr><th>Model · quant</th><th>1× RTX</th>"));
         assert!(!rendered.contains("### Multi-core views"));
+        assert!(rendered.contains("### Supplemental comparisons"));
         assert!(!rendered.contains("### Supplemental layouts"));
         assert!(!rendered.contains("### RTX vs Spark expert comparison"));
         let retired = rendered.split_once("\n### Retired").unwrap().1;
@@ -2030,6 +2236,10 @@ mod tests {
             "hy4-flash-exl3-k4-mc-1rtx-1spark", "hy4-flash-exl3-k4-mc-1rtx-4spark",
             "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max",
             "ml4-exl3-min", "ml4-exl3-max",
+            // v10 retirements (#1625).
+            "v41-flash-1214-exl3-min",
+            "glmf-mc-mul1-k6-min", "glmf-mc-mul1-k6-max",
+            "ergo-mxfp4-min", "ergo-mxfp4-max",
         ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
@@ -2058,7 +2268,11 @@ mod tests {
             "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-k6-max",
             "hy4-flash-exl3-k4-mc-1rtx-1spark", "hy4-flash-exl3-k4-mc-1rtx-4spark",
             "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max",
-            "ml4-exl3-min", "ml4-exl3-max"]));
+            "ml4-exl3-min", "ml4-exl3-max",
+            // v10 retirements (#1625).
+            "v41-flash-1214-exl3-min",
+            "glmf-mc-mul1-k6-min", "glmf-mc-mul1-k6-max",
+            "ergo-mxfp4-min", "ergo-mxfp4-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.

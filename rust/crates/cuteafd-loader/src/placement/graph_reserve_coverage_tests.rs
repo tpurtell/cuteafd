@@ -63,9 +63,9 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
     let mut out = BTreeSet::new();
     for cell in matrix["cells"].as_array().unwrap().iter().chain(matrix["supplemental"].as_array().unwrap()) {
         let family = cell["family"].as_str().unwrap();
-        // Qwen4 MoE decode graphs stay receipt-gated (its configs set
-        // DECODE_GRAPHS=off), as model_family() treats its example configs.
-        if family == "qwen4_moe" { continue }
+        // Qwen4 MoE, GLM-5.4, and Ling-3.3 decode graphs stay receipt-gated
+        // until measured, matching model_family() for their example configs.
+        if matches!(family, "qwen4_moe" | "glm54" | "ling33") { continue }
         for (column, ranks) in [("1rtx", 1), ("2rtx", 2)] {
             if matches!(cell[column]["status"].as_str(), Some("current" | "pending")) {
                 // ERNIE qualifies exactly one attachment per coordinator rank
@@ -604,11 +604,7 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         }
     }
     for family in targets {
-        // Hy4-flash EXL3 left current-matrix.json (#1347) and active v7 smoke entries (#1621);
-        // release-smoke-v7.json keeps export_only_entries for Hy4.1-flash FITQ2 and Hy4-flash EXL3.
-        if family != "hy4_flash" {
-            assert!(matrix_cells.iter().any(|(f, _)| f == family), "missing {family} in current-matrix.json");
-        }
+        assert!(matrix_cells.iter().any(|(f, _)| f == family), "missing {family} in current-matrix.json");
         assert!(smoke_cards.iter().any(|(f, _, _)| f == family), "missing {family} in release-smoke-v7.json");
     }
 
