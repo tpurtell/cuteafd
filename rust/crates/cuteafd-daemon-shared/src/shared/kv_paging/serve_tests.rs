@@ -2103,6 +2103,7 @@ fn kv_tier_error_injection_record_duplicate_unreleased_slot_cancel_and_tier_fail
         let id = runtime.register_vaulted_snapshot(
             &mut cache,
             VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: 42,
                 kind: SnapshotKind::Turn,
                 last_use: 1,
@@ -2126,6 +2127,7 @@ fn kv_tier_error_injection_record_duplicate_unreleased_slot_cancel_and_tier_fail
             .register_vaulted_snapshot(
                 &mut cache,
                 VaultedSnapshot {
+                    shared_prefix: None,
                     snapshot_id: 42,
                     kind: SnapshotKind::Turn,
                     last_use: 2,
@@ -3711,6 +3713,7 @@ fn kv_tier_cleanup_drained_outside_poll_and_step_and_eviction_error_preserve_slo
     // fail closed (return None even for partial text-only prompts!).
     let t_nometa = vec![99u32; 64];
     let _ = runtime.coordinator_mut().record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 9999,
         kind: SnapshotKind::Turn,
         last_use: 999,
@@ -4203,6 +4206,7 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         let _ = rt.register_vaulted_snapshot(
             &mut cache2,
             VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: s2_id,
                 kind: SnapshotKind::Turn,
                 last_use: 999,
@@ -6920,6 +6924,200 @@ mod mark_side_payload_tests {
             cache.release(&family, &placement.pages)?;
             let sd = rt.shutdown(&mut cache, &family, Vec::new())?;
             assert_eq!(sd.released_vaulted_snapshots, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_system_prompt_vaults_only_private_units_and_restores_exact_marks() -> anyhow::Result<()> {
+        // Drop the anchor during the store, before admission, or after admission.
+        for drop_at in ["store", "match", "fetch", "cancel"] {
+            let family = MarkSimFamily::new(8, 3, 2, OpenPageRows::CarriedByMark);
+            let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+                family.layout(),
+                PrefixConfig {
+                    entries: 4,
+                    mark_slots: 3,
+                    keep_logits: true,
+                    min_tokens: 64,
+                },
+                None,
+            )?;
+            let mut rt = build_mark_runtime(&family, 5, family.make_mark_vault(4 * MARK_BYTES as u64)?);
+            let tokens: Vec<_> = (100..100 + (6 * PAGE_ROWS - 7) as u32).collect();
+            let build = |pages| ServingPlacement {
+                len: 0,
+                slot: 1,
+                pages,
+                verified_tokens: Vec::new(),
+            };
+            let mut p = cache
+                .admit_cold(&family, tokens.len(), tokens.len(), build)?
+                .placement;
+            p.slot = 0;
+            p.len = PAGE_ROWS;
+            family.write_live_snapshot(0, &p.pages, &tokens[..PAGE_ROWS]);
+            assert!(cache.capture(
+                &family,
+                SnapshotKind::Prompt,
+                &tokens[..PAGE_ROWS],
+                &p,
+                After::default()
+            )?);
+            let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+            p.len = tokens.len();
+            family.write_live_snapshot(0, &p.pages, &tokens);
+            let logits = [1.25f32, -3.5];
+            assert!(cache.capture(
+                &family,
+                SnapshotKind::Turn,
+                &tokens,
+                &p,
+                After::from_logits(&logits, true)
+            )?);
+            cache.release(&family, &p.pages)?;
+            let root = p.pages[0];
+            assert_eq!((cache.pool().refs(root), cache.pool().free()), (2, 2));
+
+            // Four transfers per step. No publication, early release or prefix copy.
+            assert_eq!(
+                rt.ensure_free_halves_step(&mut cache, &family, [7, 0], Some(anchor))?,
+                EvictStepResult::InProgress
+            );
+            let active = rt.coordinator().active_eviction().unwrap();
+            assert_eq!(active.moved_units.len(), 4);
+            assert_eq!(active.moved_units[0].logical_unit_idx, 1);
+            assert!(active.unit_frames.iter().all(|&(page, _)| page != root));
+            assert_eq!(cache.pool().free(), 2);
+            if drop_at == "store" {
+                assert!(cache.evict_snapshot(&family, anchor)?);
+                assert!(matches!(
+                    rt.ensure_free_halves_step(&mut cache, &family, [7, 0], None)?,
+                    EvictStepResult::RolledBack { .. }
+                ));
+                assert!(rt.coordinator().vaulted_snapshots().is_empty());
+                assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
+                assert_eq!(cache.peek(&tokens, true), tokens.len());
+                rt.shutdown(&mut cache, &family, Vec::new())?;
+                continue;
+            }
+            assert_eq!(
+                rt.ensure_free_halves_step(&mut cache, &family, [7, 0], Some(anchor))?,
+                EvictStepResult::Sufficient
+            );
+            assert_eq!((cache.pool().refs(root), cache.pool().free()), (1, 7));
+            let acc = rt.coordinator().accounting();
+            assert_eq!(
+                (
+                    acc.hot_card_units,
+                    acc.exclusive_vault_units,
+                    acc.card_clean_drops
+                ),
+                (1, 5, 0)
+            );
+            let hit = rt
+                .match_available_vaulted_prefix(Some(&cache), &tokens, &[], true, &family.record_format(), None)
+                .unwrap();
+            assert_eq!((hit.resume, hit.units), (tokens.len(), 5));
+            if drop_at == "match" {
+                assert!(cache.evict_snapshot(&family, anchor)?);
+                assert!(rt
+                    .match_available_vaulted_prefix(
+                        Some(&cache),
+                        &tokens,
+                        &[],
+                        true,
+                        &family.record_format(),
+                        None
+                    )
+                    .is_none());
+            }
+            // Destroy the released device bytes so success requires actual suffix transfers.
+            for page in 0..8 {
+                if page != root as usize {
+                    family.kv_mem.lock().unwrap()[page * LATENT_PAGE_BYTES..(page + 1) * LATENT_PAGE_BYTES]
+                        .fill(0xDD);
+                }
+            }
+            let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), PAGE_ROWS);
+            let lease = reserve.lease(tokens.len(), 16, 1, 1024).unwrap();
+            let outcome = rt.begin_vaulted_restore(
+                &mut cache,
+                &family,
+                &mut reserve,
+                &[],
+                &lease,
+                None,
+                false,
+                hit.snapshot_id,
+                build,
+            )?;
+            if drop_at == "match" {
+                assert!(matches!(outcome, BeginRestoreOutcome::SnapshotUnavailable));
+                assert_eq!(cache.pool().free(), 8);
+                assert_eq!(
+                    rt.shutdown(&mut cache, &family, Vec::new())?
+                        .released_vaulted_snapshots,
+                    1
+                );
+                continue;
+            }
+            let BeginRestoreOutcome::Admitted {
+                conversation_id,
+                mut placement,
+                card_pages,
+            } = outcome
+            else {
+                panic!("expected admitted suffix restore")
+            };
+            assert_eq!(card_pages[0], root);
+            assert_eq!(cache.pool().refs(root), 2);
+            assert!(cache.evict_snapshot(&family, anchor)?);
+            assert_eq!(cache.pool().refs(root), 1);
+            assert!(rt.poll_and_step(&mut cache, &family)?.completions.is_empty());
+            if drop_at == "cancel" {
+                rt.cancel_restore(conversation_id, 1, card_pages, &mut cache, &family)?;
+            } else {
+                let mut report = rt.poll_and_step(&mut cache, &family)?;
+                let Some(RestoreCompletion::Ready { resume, meta, .. }) = report.completions.pop() else {
+                    panic!("expected ready suffix restore")
+                };
+                assert_eq!(resume, tokens.len());
+                assert_eq!(
+                    meta.as_ref().unwrap().after.logits.as_deref(),
+                    Some(logits.as_slice())
+                );
+                let plan = exact_restore_plan(&cache, resume, tokens.len());
+                let ctx = RestoreContext {
+                    native_tokens: &tokens,
+                    media: &[],
+                    approximate_from: None,
+                };
+                rt.apply_ready_restore(
+                    conversation_id,
+                    &mut cache,
+                    &family,
+                    &mut placement,
+                    meta.as_ref(),
+                    &plan,
+                    &ctx,
+                )?;
+                assert_eq!(
+                    family.live_slot_marks.lock().unwrap()[1],
+                    family.expected_mark(&tokens)
+                );
+                let kv = family.kv_mem.lock().unwrap();
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let off = placement.pages[pos / PAGE_ROWS] as usize * LATENT_PAGE_BYTES
+                        + (pos % PAGE_ROWS) * LATENT_ROW_BYTES;
+                    assert_eq!(&kv[off..off + LATENT_ROW_BYTES], &expected_latent_row(tok, pos));
+                }
+                drop(kv);
+                cache.release(&family, &card_pages)?;
+            }
+            assert_eq!(cache.pool().free(), 8);
+            rt.shutdown(&mut cache, &family, Vec::new())?;
+            assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
         }
         Ok(())
     }

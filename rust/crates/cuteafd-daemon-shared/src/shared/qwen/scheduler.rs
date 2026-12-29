@@ -3269,7 +3269,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let vault_hit = if cold {
                     None
                 } else {
-                    tier.match_vaulted_prefix(
+                    tier.match_available_vaulted_prefix(
+                        Some(cache),
                         ready.job().keys.tokens(),
                         ready.job().keys.spans(),
                         true,
