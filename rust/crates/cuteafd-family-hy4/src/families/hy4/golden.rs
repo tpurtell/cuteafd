@@ -171,14 +171,28 @@ fn check_qualification(args: &GoldenArgs) -> Result<()> {
     Ok(())
 }
 
+// A diagnostic run can dump single-window logits without qualifying the model.
+fn published_verdict_requested(args: &GoldenArgs, layers: usize) -> Result<bool> {
+    let complete = args.last_layer.checked_add(1) == Some(layers) && !args.skip_routed_experts;
+    ensure!(!args.nll || complete,
+        "Hy4 published --nll requires all target layers and routed experts");
+    Ok(complete && (args.nll || args.save_logits.is_some()))
+}
+
 fn fidelity_run(args: &GoldenArgs, reference: &Reference, score: Fidelity, unit: usize,
-    decode_rows: usize, seconds: f64) -> Result<fidelity::Run> {
+    decode_rows: usize, seconds: f64,
+    qualification: Option<mul1_prefill::Precision>) -> Result<fidelity::Run> {
+    let route = match qualification {
+        Some(mul1_prefill::Precision::A8) => "a8",
+        Some(mul1_prefill::Precision::A16) => "a16",
+        None => "off",
+    };
     PublishedRun {
         panel: Panel::Hy4, snapshot: &args.snapshot, view: args.attention.core_view,
         verify_rows: args.decode.then_some(decode_rows),
         settings: serde_json::json!({"core_view": args.attention.core_view.name(), "mla_kv_cache": args.kv_cache.label(),
             "decode_rows": decode_rows, "prefill_units": unit, "prefill_waves": args.prefill_waves,
-            "decode": args.decode, "decode_graphs": args.decode_graphs}),
+            "mul1_prefill": route, "decode": args.decode, "decode_graphs": args.decode_graphs}),
     }.score(reference, score, seconds)
 }
 
@@ -250,6 +264,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         (None, tokens, window_dir)
     };
 
+    let emit_verdict = published.is_some() && published_verdict_requested(&args, cfg.layers)?;
     let max_resume = args
         .resume_at
         .iter()
@@ -1020,10 +1035,10 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                     ctx_agg.kl, ctx_agg.top1 * 100.0, ctx_agg.top3_contained * 100.0,
                 );
             }
-            if args.nll || args.save_logits.is_some() {
+            if emit_verdict {
                 let reference = published.as_ref().context("missing Hy4 published reference")?;
                 report_verdict("hy4-golden", args.save_logits.as_deref(), args.nll, fidelity_run(&args, reference, agg, unit, decode_rows,
-                    started.elapsed().as_secs_f64())?)?;
+                    started.elapsed().as_secs_f64(), qualification)?)?;
             }
         }
         if args.decode_graphs {
@@ -1110,6 +1125,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn mul1_headers_reject_incomplete_published_verdicts() -> anyhow::Result<()> {
+        let mut args = parse(&["--core-view", "k6-compact", "--golden", "/panel", "--nll"])?;
+        let layers = args.last_layer + 1;
+        assert!(super::published_verdict_requested(&args, layers)?);
+        assert!(super::published_verdict_requested(&args, layers + 1).is_err());
+        args.skip_routed_experts = true;
+        assert!(super::published_verdict_requested(&args, layers).is_err());
+        args.nll = false;
+        args.save_logits = Some("/dump".into());
+        assert!(!super::published_verdict_requested(&args, layers)?);
+        args.skip_routed_experts = false;
+        assert!(super::published_verdict_requested(&args, layers)?);
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires installed Hy4 MC, published reference and A8 qualification"]
     async fn installed_mul1_headers_and_verdict() -> anyhow::Result<()> {
@@ -1123,7 +1154,9 @@ mod tests {
             let reference = super::load_published_hy4_reference(std::path::Path::new(&panel), cfg.vocab_size)?;
             let dir = tempfile::tempdir()?;
             args.save_logits = Some(dir.path().to_owned());
-            let run = super::fidelity_run(&args, &reference, super::Fidelity::default(), 2048, 64, 0.)?;
+            let run = super::fidelity_run(&args, &reference, super::Fidelity::default(), 2048, 64, 0.,
+                Some(super::mul1_prefill::Precision::A8))?;
+            assert_eq!(run.settings["mul1_prefill"], "a8");
             assert_eq!(run.settings["core_view"], view);
             assert_eq!(run.precision.as_ref().unwrap().expert_bpw, 4.);
             assert!(super::report_verdict("hy4-golden", args.save_logits.as_deref(), args.nll, run).unwrap_err().to_string().contains("no generated rows"));
