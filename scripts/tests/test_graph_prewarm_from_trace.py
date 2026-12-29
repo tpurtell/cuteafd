@@ -2618,8 +2618,8 @@ def test_glm54_draft_profile_and_target_only_merge(tmp_path):
 def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkeypatch):
     import gzip
 
-    # #41905 / #41920 and #41957 / #41958, with all draft keys plus one
-    # target table reader per rank. These probes cannot replace the targets.
+    # Each mounted trace retains every draft key and one target table reader
+    # per rank. These probes cannot replace the measured target inventories.
     fixture = SCRIPT.parents[1] / "tests/fixtures/glm54-draft-prewarm.json.gz"
     evidence = json.loads(gzip.decompress(fixture.read_bytes()))
     installed = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm54/src/families/glm54/prewarm.json"
@@ -2630,9 +2630,22 @@ def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkey
     path = tmp_path / "prewarm.json"
     path.write_text(json.dumps(target))
 
-    expected = [(1, 0, 822, 12), (2, 11, 775, 13), (1, 0, 832, 13), (2, 11, 789, 14)]
-    for sample, (ranks, onboard, hits, keys) in zip(evidence, expected, strict=True):
-        assert sample["onboard_layers"] == onboard
+    def merged(ranks):
+        layouts = json.loads(path.read_text())["layouts"]
+        layout, = [p for p in layouts if p["ranks"] == ranks and p["spark_ranks"] == 4]
+        draft, = layout["drafts"]
+        return {(e["sequences"], e["bound"]): e["replay_hits"] for e in draft["entries"]}
+
+    expected = [
+        # Job, TP, onboard layers, request replays, replayed keys.
+        (41905, 1, 0, 822, 12), (41920, 2, 11, 775, 13),
+        (41957, 1, 0, 832, 13), (41958, 2, 11, 789, 14),
+        (41987, 1, 0, 833, 15), (41988, 2, 11, 787, 15),
+        (42118, 1, 0, 421, 5),
+    ]
+    through_c4 = {(n, b) for n in range(1, 5) for b in MODULE.GLM54_DRAFT_BOUNDS}
+    for sample, (job, ranks, onboard, hits, keys) in zip(evidence, expected, strict=True):
+        assert (sample["job"], sample["onboard_layers"]) == (job, onboard)
         row = MODULE.generate_glm54(sample["traces"], ranks, 4, onboard)
         draft, = row["drafts"]
         assert draft["profile"]["home"] == ranks - 1
@@ -2647,20 +2660,25 @@ def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkey
             argv.extend(["--trace", str(source)])
         monkeypatch.setattr("sys.argv", argv)
         MODULE.main()
+        if job == 41958:
+            # A lone capture in each of two launches still proves no replay.
+            assert merged(1)[2, 768] == 2
+            assert through_c4 - merged(1).keys() == {(3, 1536), (3, 768), (4, 2056)}
+            assert through_c4 - merged(2).keys() == {(2, 768), (3, 768)}
+        if job == 41988:
+            # TP2 alone has replayed this key. TP1 needs its own trace.
+            assert through_c4 - merged(1).keys() == {(4, 2056)}
+            assert merged(2).keys() == through_c4
+            assert merged(2)[4, 2056] == 2
+    assert merged(1).keys() == merged(2).keys() == through_c4
+    assert (merged(1)[4, 2056], merged(2)[4, 2056]) == (79, 2)
     assert json.loads(path.read_text()) == document
 
-    # Reapplying the original, narrower traces must neither inflate replay
-    # counts nor forget later demand. Two lone captures still give zero hits.
-    for sample in evidence[:2]:
+    # Reapplying overlapping snapshots must not inflate per-key peaks.
+    for sample in reversed(evidence):
         traces = sample["traces"]
         row = MODULE.generate_glm54(traces, len(traces), 4, sample["onboard_layers"])
         MODULE.merge_glm54_layout(path, row, draft_only=True)
     assert json.loads(path.read_text()) == document
-    for ranks, late, cold in [(1, (2, 768), {(3, 1536), (3, 768), (4, 2056)}),
-                              (2, (4, 2056), {(2, 768), (3, 768)})]:
-        layout, = [p for p in document["layouts"] if p["ranks"] == ranks and p["spark_ranks"] == 4]
-        entries = {(e["sequences"], e["bound"]): e["replay_hits"] for e in layout["drafts"][0]["entries"]}
-        assert entries[late] == 2
-        assert cold.isdisjoint(entries)
     with pytest.raises(ValueError, match="wrong GLM-5.4 draft home"):
         MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)
