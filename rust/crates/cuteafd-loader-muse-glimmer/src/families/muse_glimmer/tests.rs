@@ -146,6 +146,7 @@ fn mixed_dense_fitq_codes_preserve_native_extents_and_require_each_program() -> 
         }
     })?;
     let ck = Checkpoint::open(dir.path())?;
+    deployment(dir.path(), true, &["fitq_fq0p75", "fitq_plain8"])?;
     let fq6_only = glimmer_manifest(true, true, 1, true);
     for (rank, ranks) in [(0, 1), (0, 2), (1, 2)] {
         let layout = ck.weights(rank, ranks)?;
@@ -176,7 +177,7 @@ fn dense_fitq2_k6() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fixture(dir.path())?;
     let ck = Checkpoint::open(dir.path())?;
-    deployment(dir.path(), true)?;
+    deployment(dir.path(), true, &[])?;
     for ranks in [1, 2] {
         let weights = ck.weights(ranks - 1, ranks)?;
         assert_eq!(weights.dense.len(), 52 * 8);
@@ -189,7 +190,7 @@ fn dense_fitq2_k6() -> Result<()> {
 #[test]
 #[ignore = "requires cached meta-models/Muse-Glimmer-1.5-30B snapshot"]
 fn native_bf16() -> Result<()> {
-    deployment(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?), false)?;
+    deployment(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?), false, &[])?;
     let ck = Checkpoint::open(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?))?;
     let one = ck.weights(0, 1)?;
     let a = ck.weights(0, 2)?;
@@ -206,12 +207,36 @@ fn native_bf16() -> Result<()> {
     Ok(())
 }
 
-fn deployment(path: &Path, fitq: bool) -> Result<()> {
+#[test]
+fn uniform_unqualified_dense_codes_warn_without_mixed_projections() -> Result<()> {
+    for (code, book) in [("plain8", "fitq_plain8"), ("fq4", "fitq_t4")] {
+        let dir = tempfile::tempdir()?;
+        super::testing::fixture_with_codes(dir.path(), None, |_, _| code)?;
+        deployment(dir.path(), true, &[book])?;
+    }
+    Ok(())
+}
+
+fn deployment(path: &Path, fitq: bool, expected_books: &[&str]) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    crate::plan::admission::with_default_manifest_for_tests(&dir.path().join("absent.json"), || {
+        check_deployment(path, fitq, expected_books)
+    })
+}
+
+fn check_deployment(path: &Path, fitq: bool, expected_books: &[&str]) -> Result<()> {
     use cuteafd_loader_plan::plan::{
         deployment::{DeploymentOptions, DeploymentSpec},
         testing::{env::SimCluster, BudgetedPlanInput},
     };
     let input = BudgetedPlanInput::open_with_families(path, crate::FAMILIES)?;
+    if !expected_books.is_empty() {
+        let mut opts = SimCluster::zero_spark(1).plan_options();
+        opts.layout = None;
+        let inventory = input.plan(&opts)?;
+        assert!(inventory.memory_layout.is_none());
+        assert!(inventory.unqualified_work_warnings.iter().all(|w| w.area != "fitq_dense"));
+    }
     for ranks in [1, 2] {
         let mut opts = SimCluster::zero_spark(ranks).plan_options();
         opts.decode_rows = Some(64);
@@ -236,6 +261,20 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
         assert!(report.host_budget_bytes > 0);
         assert!(report.encoder.as_ref().unwrap().vision_on());
         assert_eq!(report.fitq2.is_some(), fitq);
+        let mut warnings = report.unqualified_work_warnings.iter().filter(|w| w.area == "fitq_dense");
+        let notes = &report.memory_layout.as_ref().unwrap().notes;
+        let mut warnings_in_notes = notes.iter().filter(|note| note.contains("area=fitq_dense "));
+        if !expected_books.is_empty() {
+            let warning = warnings.next().expect("unqualified Glimmer dense codes");
+            assert_eq!(warning.family, "muse_glimmer");
+            assert!(warning.cell.starts_with(&format!("tp={ranks},codes=")));
+            for &book in expected_books {
+                assert!(warning.cell.contains(book), "{}", warning.cell);
+            }
+            assert_eq!(warnings_in_notes.next(), Some(&warning.format()));
+        }
+        assert!(warnings.next().is_none());
+        assert!(warnings_in_notes.next().is_none());
         if let Some(inventory) = report.fitq2 {
             assert_eq!(inventory.routed_bytes, 0);
             assert_eq!(inventory.resident_accounting.unwrap().other_bytes, 0);
