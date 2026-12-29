@@ -610,17 +610,42 @@ pub fn startup_fill_specs(
 }
 
 /// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
-/// Ling-3.3-flash until `#1571` live GPU qualification clears it.
+/// Ling-3.3-flash for unmeasured cells.
+///
+/// `1×RTX + 2×Sparks` (`gpus == 1 && sparks == 2`) passed live GPU qualification in `#1571` for
+/// `static` (with or without `dSpark`, including strict bitwise `spec == decode`) and `on`
+/// (without `dSpark`), returning `None`. Untested topologies (`gpus != 1 || sparks != 2`) and
+/// `on + dSpark` continue emitting `[UNQUALIFIED_WORK]` until `#1520` Step 4 live GPU
+/// fixed-snapshot `R_t` verify-vs-serial-decode qualification clears them.
 pub fn expert_swap_unqualified_warning(
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    gpus: usize,
     sparks: usize,
-) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
-    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+    dspark: bool,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    if !boundary.is_enabled() {
+        return None;
+    }
+    let qualified_topology = gpus == 1 && sparks == 2;
+    if qualified_topology && !(boundary.is_online() && dspark) {
+        return None;
+    }
+    let suffix = if dspark { "+dspark" } else { "" };
+    let detail = if boundary.is_online() && dspark {
+        if qualified_topology {
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on + dSpark is implemented under #1520 Step 4 (Option C3) and pending live GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1571 qualified static with/without dSpark and on without dSpark on 1xRTX+2xSpark)"
+        } else {
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without on+dSpark (#1571); this topology and on+dSpark combination await live GPU fixed-snapshot R_t qualification (#1520 Step 4)"
+        }
+    } else {
+        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark (#1571); this topology is unmeasured"
+    };
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         crate::plan::ID,
-        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
-        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is implemented under #1570 and pending live GPU qualification (#1571)",
-    )
+        format!("boundary={boundary}/{gpus}xRTX+{sparks}xSpark{suffix}"),
+        detail,
+    ))
 }
 
 /// Installed `exl3/` package directory name for one activation class and slot class.

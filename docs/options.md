@@ -1904,12 +1904,13 @@ Sparks — including `EP×TP` — on Hy4-flash, NemoChonk, and Ling-3.3-flash, a
 (`EP=1`) Sparks on GLM-5.3-Flash, GLM-5.4, and Qwen4 MoE; speculative drafting is supported under
 per-step lossless pinned-map invariance — see [online swaps and drafting](#online-swaps-and-drafting);
 qualified `1×RTX + 2×Sparks` cells are `static` and `on` without drafting on GLM-5.3-Flash,
-Hy4-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`) and Qwen4 MoE
-(`#1577`), while `on` + drafting emits `[UNQUALIFIED_WORK]` across all six families until `#1520`
-Step 4 live GPU fixed-snapshot `R_t` verify-vs-serial-decode bitwise qualification clears each
-family, and GLM-5.3-Flash `static` + drafting, GLM-5.4, NemoChonk, Ling-3.3-flash, and other Spark
-counts on GLM-5.3-Flash / Hy4-flash / Qwen4 MoE also emit `[UNQUALIFIED_WORK]` until live GPU
-qualification clears them). Other families, non-FITQ2 checkpoints, and unknown values fail closed.
+Hy4-flash, Ling-3.3-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`),
+Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), while `on` + drafting emits
+`[UNQUALIFIED_WORK]` across all six families until `#1520` Step 4 live GPU fixed-snapshot `R_t`
+verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` +
+drafting, GLM-5.4, NemoChonk, and other Spark counts on GLM-5.3-Flash / Hy4-flash /
+Ling-3.3-flash / Qwen4 MoE also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears
+them). Other families, non-FITQ2 checkpoints, and unknown values fail closed.
 
 ## Memory and pools
 

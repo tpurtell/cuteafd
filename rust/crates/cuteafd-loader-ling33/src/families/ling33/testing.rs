@@ -3473,7 +3473,28 @@ mod tests {
         };
         assert_share_matches_routed_total(&off_report, "off auto");
 
-        // `static` and `on` emit `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`, `family="ling33"`, `#1571`)
+        // Qualified `#1571` `1xRTX + 2xSpark` cells (`static` and `on` without `dSpark`) emit
+        // zero `[UNQUALIFIED_WORK]` warnings in `cuteafd plan --layout`.
+        for (mode, tag) in [
+            (ExpertSwapBoundary::Static, "EXPERT_SWAP_BOUNDARY=static:"),
+            (ExpertSwapBoundary::On, "EXPERT_SWAP_BOUNDARY=on:"),
+        ] {
+            let rep_2 = run_plan(1, 2, &|lo| {
+                lo.expert_swap_boundary = mode;
+                lo.spark_bytes = 120 << 30;
+            });
+            assert!(rep_2.fits, "1x2 {mode}: {:?}", rep_2.hints);
+            assert!(
+                rep_2.unqualified_work_warnings.is_empty(),
+                "qualified 1xRTX+2xSpark {mode} must emit 0 [UNQUALIFIED_WORK] warnings: {:?}",
+                rep_2.unqualified_work_warnings
+            );
+            let notes = &rep_2.memory_layout.as_ref().unwrap().notes;
+            assert!(notes.iter().any(|n| n.contains(tag)), "{notes:?}");
+        }
+
+        // Still-unmeasured Spark counts (`1xRTX + 4xSpark`, `1xRTX + 3xSpark`) retain
+        // `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`, `family="ling33"`, `#1571`)
         // and compute `spark_rank_share` using the same unified-arena `routed_total`!
         let off_l0 = run_plan(1, 4, &|lo| {
             lo.onboard = Some(OnboardSetting::Layers(0));
@@ -3491,10 +3512,29 @@ mod tests {
             assert_eq!(rep.unqualified_work_warnings.len(), 1);
             let w = &rep.unqualified_work_warnings[0];
             assert_eq!((w.area, w.family), ("expert_swap_boundary", "ling33"));
+            assert_eq!(w.cell, format!("boundary={mode}/1xRTX+4xSpark"));
             assert!(w.detail.contains("#1571"), "{}", w.detail);
             let notes = &rep.memory_layout.as_ref().unwrap().notes;
             assert!(notes.iter().any(|n| n.contains(tag)), "{notes:?}");
             assert_share_matches_routed_total(&rep, &format!("{mode} auto"));
+
+            let rep_3 = run_plan(1, 3, &|lo| {
+                lo.expert_swap_boundary = mode;
+            });
+            assert!(rep_3.fits, "1x3 {mode}: {:?}", rep_3.hints);
+            let w3 = rep_3
+                .unqualified_work_warnings
+                .iter()
+                .find(|w| w.area == "expert_swap_boundary")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "unmeasured 1xRTX+3xSpark {mode} must emit expert_swap_boundary warning: {:?}",
+                        rep_3.unqualified_work_warnings
+                    )
+                });
+            assert_eq!(w3.family, "ling33");
+            assert_eq!(w3.cell, format!("boundary={mode}/1xRTX+3xSpark"));
+            assert!(w3.detail.contains("#1571"), "{}", w3.detail);
 
             // With `Layers(0)` held, paging adds RTX cached experts onto GPU 0 while keeping the
             // same Spark charges, so `routed_total` grows and `spark_rank_share` must decrease!

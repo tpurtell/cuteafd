@@ -222,12 +222,14 @@ fn fill(
         let (inputs, admitted) =
             admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
         let admitted = plan_transfer(launch, &inputs, admitted)?;
-        report
-            .unqualified_work_warnings
-            .push(routed::expert_swap_unqualified_warning(
-                options.expert_swap_boundary,
-                inputs.sparks,
-            ));
+        if let Some(warning) = routed::expert_swap_unqualified_warning(
+            options.expert_swap_boundary,
+            inputs.shape.gpus,
+            inputs.sparks,
+            inputs.draft.is_some(),
+        ) {
+            report.unqualified_work_warnings.push(warning);
+        }
         (inputs, admitted)
     } else {
         let admitted = admit_by_route(launch, &inputs, onboard, options.spark_reply_formats)?;
