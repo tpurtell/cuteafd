@@ -334,10 +334,10 @@ fn a_pool_above_the_ceiling_lacks_its_own_bytes() {
 
 #[test]
 fn unsupported_layouts_are_refused_by_name() {
-    for (case, reason) in [(Case { sparks: 1, ..CASE }, "do not fit on 1 Spark"), (Case { sparks: 3, ..CASE }, "do not run on 3 Sparks"),
-        (Case { sparks: 8, ..CASE }, "not on 8")] {
-        let error = format!("{:#}", case.launch().unwrap_err());
-        assert!(error.contains(reason), "{error}");
+    let error = format!("{:#}", Case { sparks: 9, ..CASE }.launch().unwrap_err());
+    assert!(error.contains("not on 9"), "{error}");
+    for sparks in cuteafd_core::tp_units::FITQ_SPARK_WORLDS {
+        Case { sparks, ..CASE }.launch().unwrap_or_else(|e| panic!("{sparks} Sparks failed: {e:#}"));
     }
 }
 

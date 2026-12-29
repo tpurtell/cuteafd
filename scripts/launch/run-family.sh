@@ -3431,8 +3431,16 @@ if [[ "$family" == lfm3 ]]; then
 fi
 if [[ -n "$exact_routed_name" ]]; then
   [[ "$ranks" =~ ^[0-8]$ ]] || release_die "$exact_routed_name supports 0–8 Spark ranks"
-  # Ling-3.3 FITQ must let the planner try smaller worlds for an implicit inventory.
-  [[ "$family" == ling33 ]] || count_explicit=1
+  # Ling-3.3 FITQ and NemoChonk FITQ 2.0 must let the planner resolve automatic Spark
+  # counts for an implicit inventory (matching wip.sh's auto table and plan_spark_count).
+  if [[ "$family" == nemochonk ]]; then
+    nemochonk_fitq="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+      jq -r '.quantization_config.quant_method == "fitq"' "$snapshot/$selected_config")" ||
+      release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
+    [[ "$nemochonk_fitq" == true ]] || count_explicit=1
+  elif [[ "$family" != ling33 ]]; then
+    count_explicit=1
+  fi
 fi
 if [[ "$family" == qwen4_moe ]]; then
   [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Qwen4 MoE supports 0–8 Spark ranks"

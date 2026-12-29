@@ -191,10 +191,9 @@ pub(super) fn checked(
             )?;
             (fitq_decode::Request::EXACT, has_supported_experts, routed_backend, resolved)
         };
-    let fitq_h128_blocks = routed_backend
+    let routed_is_fitq = routed_backend
         .codebook()
-        .is_some_and(|c| c.is_fitq())
-        .then_some(cfg.moe.expert_hidden_dim / 128);
+        .is_some_and(|c| c.is_fitq());
     resolved.publish(default_decode);
     if args.engine.prefix.kv_tier.into_mode().is_enabled() {
         anyhow::ensure!(
@@ -214,7 +213,7 @@ pub(super) fn checked(
             routed_layers: cfg.moe_blocks().len(),
             has_supported_experts,
             replies: cuteafd_core::spark_reply::requested(),
-            fitq_h128_blocks,
+            routed_is_fitq,
         },
     )?;
     Ok((resolved, prefix))
@@ -505,15 +504,18 @@ mod tests {
         );
         checked(&args_7s, &flash_input, &flash_cfg).unwrap();
 
-        // Uneven 3-Spark Flash world fails closed!
+        // Any 1..=8 Spark Flash world (including odd 3, 5, 6, 7) is accepted under gcd(N, U) (#1505).
         let args_3s = parse_serve(
             flash_dir.path(),
             &["--peers", "127.0.0.1:19000,127.0.0.1:19001,127.0.0.1:19002"],
         );
-        let err_3s = checked(&args_3s, &flash_input, &flash_cfg).unwrap_err();
+        checked(&args_3s, &flash_input, &flash_cfg).unwrap();
+        let peers_9s = (0..9).map(|i| format!("127.0.0.1:{}", 19000 + i)).collect::<Vec<_>>().join(",");
+        let args_9s = parse_serve(flash_dir.path(), &["--peers", &peers_9s]);
+        let err_9s = checked(&args_9s, &flash_input, &flash_cfg).unwrap_err();
         assert!(
-            err_3s.to_string().contains("even") || err_3s.to_string().contains("H128"),
-            "expected uneven Spark world refusal, got {err_3s:#}"
+            format!("{err_9s:#}").contains("at most 8 Spark ranks"),
+            "expected >8 Spark world refusal, got {err_9s:#}"
         );
 
         // Without a bank, automatic routed prefill stays at 16 bits. The dense policy is independent.

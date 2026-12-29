@@ -147,16 +147,6 @@ impl Family for Ling33 {
     fn fitq2_family_layout(&self) -> bool {
         true
     }
-    /// 4 Sparks run `EP2 x TP2` (`routed_tp = 2`, `routed_ep = 2`); 6 Sparks return `6` so
-    /// `plan::fitq2::inspect` refuses `1280 % 6 != 0` fail-closed.
-    fn fitq2_routed_tp(&self, sparks: usize, rtx: usize) -> usize {
-        match sparks {
-            0 => rtx,
-            1 => 1,
-            2 | 4 => 2,
-            other => other,
-        }
-    }
     fn fitq2_dense_slices(
         &self,
         view: &CheckpointView,

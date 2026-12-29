@@ -613,7 +613,11 @@ pub mod fixture {
         let sms: u64 = if spark { 48 } else { 188 };
         let hidden = geometry.hidden as u64;
         let width = (geometry.intermediate as usize / routed_tp) as u64;
-        let experts = (geometry.experts as usize / ep_groups) as u64;
+        let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+            geometry.experts as usize,
+            ep_groups,
+        )
+        .expect("valid EP group count") as u64;
         let topk = geometry.topk as u64;
         let gated = geometry.activation.is_gated();
         let activation = match geometry.activation() {
@@ -972,11 +976,24 @@ pub mod fixture {
         tile_order: ExpertTileOrder,
         spark: bool,
     ) -> Result<()> {
+        write_slot_a8_decode_ep(root, geometry, tp, 1, class, tile_order, spark)
+    }
+
+    /// Add the INT8 decode programs (`m<c>-a8-decode`) for an `(routed_tp, ep_groups)` layout of `class`.
+    pub fn write_slot_a8_decode_ep(
+        root: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        ep_groups: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        tile_order: ExpertTileOrder,
+        spark: bool,
+    ) -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
         let (compute, output) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
         for cap in cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES {
             let doc = slot_export_manifest(
-                geometry, tp, 1, class, SlotKernel::A8Decode, tile_order, compute, output, cap,
+                geometry, tp, ep_groups, class, SlotKernel::A8Decode, tile_order, compute, output, cap,
             );
             let dir = root.join(format!("m{cap}-a8-decode"));
             std::fs::create_dir_all(&dir)?;

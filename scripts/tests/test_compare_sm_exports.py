@@ -2537,10 +2537,13 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=export, export_slots=export_slots))
 
     def record(fn, target, width, experts, rows, *form, **options):
-        if fn is export_slots:  # a FITQ 2.0 slot package: its class stands for the codes
+        if fn is export_slots:  # a FITQ 2.0 or native slot package: its class stands for the codes
             assert not form
             topk, dtype, routing = options.pop("topk"), options.pop("output_dtype"), "auto"
-            bits = package.FITQ_SLOT_CLASSES[options["slot_class"]]  # as `export_slots`
+            slot_class = options["slot_class"]
+            bits = (package.EXL3_SLOT_MENUS[slot_class]
+                    if hasattr(package, "EXL3_SLOT_MENUS") and slot_class in package.EXL3_SLOT_MENUS
+                    else package.FITQ_SLOT_CLASSES[slot_class])  # as `export_slots`
         else:
             bits, routing, topk, dtype = form
         recorded.append((str(target.relative_to(output)), json.dumps(
@@ -2679,6 +2682,95 @@ def test_a_slot_package_without_int8_decode_in_its_role_refuses_the_flag(monkeyp
     monkeypatch.setattr(package, "FITQ_SLOT_A8_DECODE_GEOMETRIES", {"coordinator": ("hy4f",), "spark": ()})
     with pytest.raises(ValueError, match="--fitq-a8-decode requires .* in the spark role"):
         _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 1))
+
+
+@pytest.mark.parametrize("source_layouts", [False, True])
+def test_fitq_spark_compare_exports_match_profiles_for_role_all_geometries(monkeypatch, tmp_path, source_layouts):
+    """#1505: compare-sm-exports must NOT apply even_world to FITQ Spark profiles; every FITQ geometry
+    must export the exact 1..=8 EPxTP profile list of package_exl3_aot.profiles_for_role('spark', ..., codebook='fitq')
+    and match package_exl3_aot.build() (including glmf tp3/5/6/7 and ling33 tp4 EP2xTP2)."""
+    package = _fitq_package()
+    bits_csv = ",".join(str(b) for b in package.FITQ_SLOT_CLASSES["X"])
+    for geometry in sorted(package.FITQ_GEOMETRIES):
+        extra = [
+            "--geometry", geometry,
+            "--capacities", "1,256",
+            "--bits", bits_csv,
+            "--codebook", "fitq",
+            "--role", "spark",
+            "--fitq-a8-decode",
+            *(["--source-package-layouts"] if source_layouts else []),
+        ]
+        out = tmp_path / f"{geometry}-{int(source_layouts)}"
+        recorded = _recorded_exl3(monkeypatch, package, extra, out, (12, 1))
+        seen_profiles = []
+        for target, construction in recorded:
+            profile = target.split("/")[0]
+            width, experts, _rows, topk, dtype, *_ = json.loads(construction)
+            entry = (profile, width, experts, topk, dtype)
+            if not seen_profiles or seen_profiles[-1] != entry:
+                seen_profiles.append(entry)
+        expected = [
+            (profile, width, experts, topk, dtype)
+            for profile, width, experts, topk, dtype, _ in package.profiles_for_role("spark", geometry, codebook="fitq")
+        ]
+        assert seen_profiles == expected, (geometry, source_layouts)
+        assert [int(p.split("-")[0][2:]) for p, *_ in seen_profiles] == list(range(1, 9)), geometry
+        by_world = {int(p.split("-")[0][2:]): (w, e) for p, w, e, _, _ in seen_profiles}
+        if geometry == "glmf":
+            # Uneven EP worlds (tp3/5/6/7) with ceil(288/ep) compiled experts must be exported.
+            assert by_world[3] == (2048, 96)
+            assert by_world[5] == (2048, 58)
+            assert by_world[6] == (1024, 96)
+            assert by_world[7] == (2048, 42)
+        elif geometry in package.LING33_EXPERTS:
+            # Ling-3.3 tp4 (EP2xTP2) and all other uneven EP worlds must be exported.
+            assert by_world[4] == (640, 256)
+            assert by_world[3] == (1280, 171)
+            assert by_world[6] == (640, 171)
+            assert by_world[7] == (1280, 74)
+            assert by_world[8] == (640, 128)
+        shipped = _shipped_exl3(monkeypatch, package, extra, out)
+        assert sorted(spec for _, spec in recorded) == sorted(shipped), (geometry, source_layouts)
+
+
+@pytest.mark.parametrize("codebook", ["mcg", "mul1"])
+def test_native_slot_spark_compare_exports_keep_even_world_filter(monkeypatch, tmp_path, codebook):
+    """Native standalone slot codebooks (MCG/MUL1) keep the even_world Spark filter (matching package_exl3_aot.py:2257),
+    and legacy baselines without codebook-aware profiles_for_role keep their historical even_world filter for FITQ."""
+    package = _fitq_package()
+    bits_csv = ",".join(str(b) for b in package.EXL3_SLOT_MENUS[codebook])
+    extra = [
+        "--geometry", "glmf",
+        "--capacities", "1,256",
+        "--bits", bits_csv,
+        "--codebook", codebook,
+        "--role", "spark",
+    ]
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path / codebook, (12, 1))
+    profiles = sorted({target.split("/")[0] for target, _ in recorded})
+    assert profiles == ["tp1-width2048", "tp2-width1024", "tp4-width512", "tp8-width256"]
+
+    # With --source-package-layouts, matches package.build() exactly.
+    extra_src = [*extra, "--source-package-layouts"]
+    recorded_src = _recorded_exl3(monkeypatch, package, extra_src, tmp_path / f"{codebook}-src", (12, 1))
+    shipped_src = _shipped_exl3(monkeypatch, package, extra_src, tmp_path / f"{codebook}-src")
+    assert sorted(spec for _, spec in recorded_src) == sorted(shipped_src)
+
+    # Legacy pre-#1505 baseline (profiles_for_role has no codebook parameter) retains even_world for FITQ.
+    legacy = SimpleNamespace(
+        **{name: getattr(package, name) for name in dir(package) if not name.startswith("__")},
+    )
+    legacy.profiles_for_role = lambda role, geometry: package.shard_profiles(geometry, role)
+    fitq_bits = ",".join(str(b) for b in package.FITQ_SLOT_CLASSES["X"])
+    legacy_recorded = _recorded_exl3(
+        monkeypatch, legacy,
+        ["--geometry", "glmf", "--capacities", "1", "--bits", fitq_bits, "--codebook", "fitq", "--role", "spark"],
+        tmp_path / f"legacy-{codebook}", (12, 1),
+    )
+    assert sorted({target.split("/")[0] for target, _ in legacy_recorded}) == [
+        "tp1-width2048", "tp2-width1024", "tp4-width512", "tp8-width256",
+    ]
 
 
 def test_export_exl3_requires_the_fitq_pin_and_a_known_codebook(tmp_path):

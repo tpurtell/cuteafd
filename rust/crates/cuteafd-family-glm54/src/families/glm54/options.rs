@@ -44,7 +44,7 @@ pub struct EngineArgs {
     /// `auto` is `context` on two cards, the only placement there.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto")]
     pub attention_placement: String,
-    /// The 2 or 4 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
+    /// The 1 to 8 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
     /// Served context: `auto` fits the pool, a number pins it.
@@ -146,12 +146,17 @@ impl EngineArgs {
             );
             ensure!(
                 !self.peers.is_empty(),
-                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (2 or 4 Sparks)"
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers ({} to {} Sparks)",
+                routed::SPARK_WORLDS[0],
+                routed::SPARK_WORLDS[routed::SPARK_WORLDS.len() - 1]
             );
             ensure!(
                 !matches!(self.rtx_expert_layers, OnboardSetting::All),
                 "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
             );
+            if mode.is_online() {
+                routed::check_online_swap_sparks(self.peers.len())?;
+            }
         } else {
             ensure!(
                 self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),

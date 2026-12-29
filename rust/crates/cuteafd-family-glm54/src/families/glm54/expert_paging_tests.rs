@@ -141,6 +141,32 @@ fn cli_and_option_validation_for_glm54_expert_swap_boundary() {
         );
     }
 
+    // On refuses EP>1 Spark worlds (3, 5, 6, 7) fail-closed; Static accepts them, and On accepts EP1 (1, 2, 4, 8).
+    let peers_for = |n: usize| -> String {
+        (0..n).map(|i| format!("127.0.0.1:{}", 19441 + i)).collect::<Vec<_>>().join(",")
+    };
+    for (sparks, split_tag) in [(3usize, "EP3xTP1"), (5, "EP5xTP1"), (6, "EP3xTP2"), (7, "EP7xTP1")] {
+        let peers = peers_for(sparks);
+        let err = options(base(&["--expert-swap-boundary", "on", "--peers", &peers]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("EXPERT_SWAP_BOUNDARY=on") && err.contains(split_tag),
+            "{sparks} Sparks on unexpected error: {err}"
+        );
+        assert!(
+            options(base(&["--expert-swap-boundary", "static", "--peers", &peers])).is_ok(),
+            "{sparks} Sparks static should pass EngineArgs::check"
+        );
+    }
+    for sparks in [1usize, 2, 4, 8] {
+        let peers = peers_for(sparks);
+        assert!(
+            options(base(&["--expert-swap-boundary", "on", "--peers", &peers])).is_ok(),
+            "{sparks} Sparks (EP1) on should pass EngineArgs::check"
+        );
+    }
+
     // Both Static and On refuse 0 Sparks, TP2, and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
         assert!(options(base(&["--expert-swap-boundary", mode])).is_err(), "{mode} without peers");

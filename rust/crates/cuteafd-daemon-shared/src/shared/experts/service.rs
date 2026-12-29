@@ -491,8 +491,6 @@ pub(super) struct Fitq2SparkSource {
     pub layer_prefixes: std::collections::BTreeMap<usize, String>,
     /// The routed exports' `bits`, which name the package: the slot class menu (#1053).
     pub tiers: Vec<usize>,
-    /// Supported Spark world counts (`1..=8`).
-    pub supported_worlds: Vec<usize>,
     /// Pre-validated Qwen4 MoE catalog when `family == "qwen4_moe"`.
     pub qwen4_catalog: Option<cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2Catalog>,
 }
@@ -539,7 +537,6 @@ impl Fitq2SparkSource {
                     layer_prefixes: (0..geometry.layers as usize)
                         .map(|layer| (layer, format!("layers.{layer}.ffn"))).collect(),
                     tiers: slots.class.menu().to_vec(),
-                    supported_worlds: cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
             }
@@ -584,15 +581,12 @@ impl Fitq2SparkSource {
                     cfg.layers
                 );
                 let tiers = catalog.routed.class.menu().to_vec();
-                let supported_worlds =
-                    cuteafd_loader_qwen4::families::qwen4::fitq2::FITQ2_SPARK_WORLDS.to_vec();
                 Ok(Self {
                     family: "qwen4_moe",
                     view: view.clone(),
                     geometry,
                     layer_prefixes,
                     tiers,
-                    supported_worlds,
                     qwen4_catalog: Some(catalog),
                 })
             }
@@ -713,21 +707,12 @@ impl Fitq2SparkSource {
                 }
                 let programs = cuteafd_loader_placement::formats::fitq2::fitq2_routed_programs(view, false)?;
                 let tiers = programs.class.menu().to_vec();
-                let h128_blocks = inter / 128;
-                let supported_worlds: Vec<usize> = (1..=8)
-                    .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
-                    .collect();
-                ensure!(
-                    !supported_worlds.is_empty(),
-                    "NemoChonk FITQ 2.0 intermediate {inter} has no even H128 Spark world"
-                );
                 Ok(Self {
                     family: "nemochonk",
                     view: view.clone(),
                     geometry,
                     layer_prefixes,
                     tiers,
-                    supported_worlds,
                     qwen4_catalog: None,
                 })
             }
@@ -775,7 +760,6 @@ impl Fitq2SparkSource {
                     geometry: ExpertGeometry::GLM5_FLASH,
                     layer_prefixes,
                     tiers: programs.class.menu().to_vec(),
-                    supported_worlds: vec![1, 2, 4, 8],
                     qwen4_catalog: None,
                 })
             }
@@ -789,7 +773,6 @@ impl Fitq2SparkSource {
                     geometry: routed::GEOMETRY,
                     layer_prefixes: catalog.experts.keys().map(|&layer| (layer, format!("model.layers.{layer}.mlp"))).collect(),
                     tiers: programs.class.menu().to_vec(),
-                    supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
             }
@@ -804,7 +787,6 @@ impl Fitq2SparkSource {
                     layer_prefixes: (0..catalog.cfg.layers).filter(|&layer| catalog.cfg.is_moe(layer))
                         .map(|layer| (layer, routed_prefix(layer))).collect(),
                     tiers: programs.class.menu().to_vec(),
-                    supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
             }
@@ -824,7 +806,6 @@ impl Fitq2SparkSource {
                     geometry: routed::GEOMETRY,
                     layer_prefixes: layers.into_iter().map(|layer| (layer, routed_prefix(layer))).collect(),
                     tiers: programs.class.menu().to_vec(),
-                    supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
             }
@@ -835,35 +816,21 @@ impl Fitq2SparkSource {
         }
     }
 
-    /// `(ep_groups, routed_tp)` split for `world` Spark ranks.
+    /// `(ep_groups, routed_tp)` split for `world` Spark ranks via the universal `tp = gcd(world, U)` rule.
     pub(super) fn ep_tp(&self, world: usize) -> Result<(usize, usize)> {
-        if self.family == "ling33" {
-            return match world {
-                1 => Ok((1, 1)),
-                2 => Ok((1, 2)),
-                4 => Ok((2, 2)),
-                6 => anyhow::bail!(
-                    "ling33 native FITQ 2.0 Spark worker does not support world=6 \
-                     (1280 % 6 != 0 && 512 % 6 != 0); use 2 Sparks (EP1xTP2) or 4 Sparks (EP2xTP2)"
-                ),
-                _ => anyhow::bail!(
-                    "ling33 native FITQ 2.0 Spark worker does not support world={world} \
-                     (supported: {:?}); use 2 Sparks (EP1xTP2) or 4 Sparks (EP2xTP2)",
-                    self.supported_worlds
-                ),
-            };
-        }
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, self.geometry.intermediate as usize)
+            .map_err(|_| anyhow::anyhow!(
+                "{} native FITQ 2.0 Spark worker does not support world={world} (supported: 1..=8)",
+                self.family
+            ))?;
         ensure!(
-            self.supported_worlds.contains(&world),
-            "{} native FITQ 2.0 Spark worker does not support world={world} (supported: {:?})",
+            split.ep <= self.geometry.experts as usize,
+            "{} native FITQ 2.0 Spark worker EP{} exceeds {} experts",
             self.family,
-            self.supported_worlds
+            split.ep,
+            self.geometry.experts
         );
-        if self.family == "qwen4_moe" && world == 8 {
-            Ok((2, 4))
-        } else {
-            Ok((1, world))
-        }
+        Ok((split.ep, split.tp))
     }
 
     /// Take the slot class the coordinator chose for every rank. This rank runs that one or none.
@@ -1193,7 +1160,21 @@ impl Fitq2SparkSource {
             })?;
             let staged = if let Some(catalog) = &self.qwen4_catalog {
                 let width = self.geometry.intermediate as usize / routed_tp;
-                let expert_count = self.geometry.experts as usize / ep_groups;
+                let expert_count = cuteafd_core::tp_units::fitq_ep_group_size(
+                    self.geometry.experts as usize,
+                    ep_groups,
+                    ep_rank,
+                )
+                .map_err(|_| anyhow::anyhow!(
+                    "invalid Qwen4 FITQ 2.0 EP group {ep_rank}/{ep_groups}"
+                ))?;
+                let compiled_experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+                    self.geometry.experts as usize,
+                    ep_groups,
+                )
+                .map_err(|_| anyhow::anyhow!(
+                    "invalid Qwen4 FITQ 2.0 EP group count {ep_groups}"
+                ))?;
                 let part = cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2RankPartition {
                     rank,
                     ep_world: ep_groups,
@@ -1203,7 +1184,7 @@ impl Fitq2SparkSource {
                     width,
                     intermediate_start: tp_rank * width,
                     expert_count,
-                    expert_start: ep_rank * expert_count,
+                    compiled_experts,
                     layout_name: format!("tp{}-rank{}", world, rank),
                 };
                 cuteafd_loader_qwen4::families::qwen4::fitq2::plan_qwen4_routed_layer_staging(
@@ -3781,12 +3762,11 @@ mod fitq2_service_tests {
             q_experts.epilogue(),
             crate::shared::experts::exl3::execution::Exl3Epilogue::Sum
         );
-        for ok_w in [1usize, 2, 4, 8] {
+        for ok_w in cuteafd_core::tp_units::FITQ_SPARK_WORLDS {
             q_experts.require_wire(crate::shared::spark_topology::world(ok_w)?)?;
         }
-        for bad_w in [3usize, 5, 6, 7] {
-            assert!(q_experts.require_wire(crate::shared::spark_topology::world(bad_w)?).is_err());
-        }
+        assert!(q_src.ep_tp(0).is_err());
+        assert!(q_src.ep_tp(9).is_err());
 
         let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
         let q_exec = cuteafd_core::SparkExecutions::admit(
@@ -4071,12 +4051,11 @@ mod fitq2_service_tests {
                 anyhow::bail!("{label}: expected Experts::Fitq2 for glm5_flash");
             };
             assert_eq!(experts.geometry()?, ExpertGeometry::GLM5_FLASH, "{label}");
-            for ok_w in [1usize, 2, 4, 8] {
+            for ok_w in cuteafd_core::tp_units::FITQ_SPARK_WORLDS {
                 experts.require_wire(crate::shared::spark_topology::world(ok_w)?)?;
             }
-            for bad_w in [3usize, 5, 6, 7] {
-                assert!(experts.require_wire(crate::shared::spark_topology::world(bad_w)?).is_err());
-            }
+            assert!(src.ep_tp(0).is_err());
+            assert!(src.ep_tp(9).is_err());
             let id = WorkerIdentity::from_view(
                 &view,
                 ExpertGeometry::GLM5_FLASH,
@@ -4130,7 +4109,7 @@ mod fitq2_service_tests {
         }
 
         // INT8 decode (#1378), fq5 among the codes: plan and Spark take the same programs, bytes and layers.
-        use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode, placement::SparkAdmission};
+        use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode_ep, placement::SparkAdmission};
         use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{routed_programs, spark_workspace};
         use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
         let (geometry, order) = (ExpertGeometry::GLM5_FLASH, ExpertTileOrder::InputMajor);
@@ -4138,7 +4117,12 @@ mod fitq2_service_tests {
         write_glmf(dir.path(), &[(43, &["fq2p5", "fq3", "fq3p5"]), (44, &["fq4", "fq4p5", "fq5"])])?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let routed = routed_programs(&view)?.context("no experts")?;
-        for (world, prefill) in [1usize, 2, 4, 8].into_iter().flat_map(|world| [(world, Policy::Int8), (world, Policy::Exact)]) {
+        for (world, prefill) in cuteafd_core::tp_units::FITQ_SPARK_WORLDS
+            .into_iter()
+            .flat_map(|world| [(world, Policy::Int8), (world, Policy::Exact)])
+        {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let programs = RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: false };
             let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
                 &programs.capacities(Exl3RowPolicy::for_geometry(geometry), 4096)?, Some(64), 256, 2)?;
@@ -4155,11 +4139,11 @@ mod fitq2_service_tests {
                 experts.admit_selection(&mut cfg, &WorkerSelection::new(identity, &[43, 44])?.with_model(model.clone())?
                     .with_fitq_programs(programs)?)?;
                 let package = source.package_directory(&cfg)?;
-                write_spark_fitq2_slot_package(&package, geometry, world, 1, SlotClass::X, order, &[1, 80, 128, 256], "bf16", true)?;
-                write_slot_a8_decode(&package, geometry, world, SlotClass::X, order, true)?;
+                write_spark_fitq2_slot_package(&package, geometry, split.tp, split.ep, SlotClass::X, order, &[1, 80, 128, 256], "bf16", true)?;
+                write_slot_a8_decode_ep(&package, geometry, split.tp, split.ep, SlotClass::X, order, true)?;
                 assert_eq!(source.validate_package_and_tile_order(&cfg, &package)?, order, "{at}");
                 let (_, plan) = source.plan_rank_staging(&cfg, order)?;
-                let own = SparkAdmission::fitq2_workspace(&model, geometry, world, 1, rank, &package, programs, order, &plan.residencies)?;
+                let own = SparkAdmission::fitq2_workspace(&model, geometry, split.tp, split.ep, rank, &package, programs, order, &plan.residencies)?;
                 assert_eq!(own, spark_workspace(routed, world, &model.executions, programs)?, "{at}");
                 // A Spark whose own build lacks the INT8 prefill program that the coordinator chose names it, says
                 // that its build is the older one, and gives both ways out. It reads the package only: this worker
@@ -4207,16 +4191,15 @@ mod fitq2_service_tests {
             push_host_arena: false,
         };
         let empty = WorkerSelection::new(identity.clone(), &[])?.with_model(model.clone())?;
-        assert!(experts.admit_selection(&mut config, &empty).is_err());
         experts.admit_selection(&mut config, &empty.with_remote_engram(tables)?)?;
         assert!(config.resident_layers(geometry.layers as usize)?.is_empty());
         let (_, map) = push::prepare_remote_engram_sources(view.snapshot(), tables, config.world)?;
         assert_eq!(map.num_ranks(), config.world);
-        // An Engram request must never relax the expert ABI for a hybrid selection.
-        let hybrid = WorkerSelection::new(identity, &[1])?.with_model(model)?
-            .with_remote_engram(tables)?.with_fitq_prefill(Policy::Exact);
-        let error = experts.admit_selection(&mut config, &hybrid).unwrap_err();
-        assert!(error.to_string().contains("does not support world=6"), "{error:#}");
+        // An Engram request must never relax FITQ program policy for a hybrid selection.
+        let hybrid_unsealed = WorkerSelection::new(identity, &[1])?.with_model(model)?
+            .with_remote_engram(tables)?;
+        let error = experts.admit_selection(&mut config, &hybrid_unsealed).unwrap_err();
+        assert!(error.to_string().contains("seal FITQ routed program policy"), "{error:#}");
         Ok(())
     }
 
@@ -4344,15 +4327,20 @@ mod fitq2_service_tests {
         let order = ExpertTileOrder::InputMajor;
         write_rtx_slot_package(&package.join("rtx-tp1"), geometry, 1, routed.class, order, [12, 0], "fp32", &caps, true, true)?;
         write_slot_a8_decode(&package.join("rtx-tp1"), geometry, 1, routed.class, order, false)?;
-        for world in [1, 2, 4] {
+        for world in routed::SPARK_WORLDS {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)?;
+            let compiled = ExpertGeometry {
+                experts: cuteafd_core::tp_units::fitq_ep_compiled_experts(geometry.experts as usize, split.ep)? as u32,
+                ..geometry
+            };
             for rank in 0..world {
                 let layout = package.join(format!("tp{world}-rank{rank}"));
-                write_spark_fitq2_slot_package(&layout, geometry, world, 1, routed.class, order, &caps, "bf16", true)?;
-                write_slot_a8_decode(&layout, geometry, world, routed.class, order, true)?;
+                write_spark_fitq2_slot_package(&layout, geometry, split.tp, split.ep, routed.class, order, &caps, "bf16", true)?;
+                write_slot_a8_decode(&layout, compiled, split.tp, routed.class, order, true)?;
             }
         }
 
-        for (world, decode) in [1usize, 2, 4].into_iter().flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)]) {
+        for (world, decode) in routed::SPARK_WORLDS.into_iter().flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)]) {
             for (request, prefill) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
                 let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
                     rows: 4096, decode_rows: 64, prefill: request,
@@ -4403,18 +4391,18 @@ mod fitq2_service_tests {
                     let dense = WorkerSelection::new(identity, &[0, 1])?.with_model(model.clone())?.with_fitq_programs(programs)?;
                     assert!(experts.admit_selection(&mut config, &dense).is_err());
                 }
-                for unsupported in [3usize, 5, 6, 7, 8] {
-                    let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
-                        &view, "hy4_flash")?;
-                    assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
-                }
+                let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
+                    &view, "hy4_flash")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected Fitq2") };
+                assert!(source.ep_tp(0).is_err() && source.ep_tp(9).is_err());
             }
         }
         Ok(())
     }
 
-    /// Qwen4 FITQ 2.0 (#1377): plan and Spark take the same programs, tile order, bytes and layers from the same files,
-    /// on 1, 2, 4 and 8 Sparks, decoding in 16 bits and in INT8.
+    /// Qwen4 FITQ 2.0 (#1377, #1505): plan and Spark take the same programs, tile order, bytes and layers from the same
+    /// files, across all 1..=8 Spark worlds (including short EP groups on 3, 5, 6 and 7 Sparks), decoding in 16 bits
+    /// and in INT8.
     #[test]
     fn qwen4_fitq2_sparks_and_coordinator_agree() -> Result<()> {
         use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, SparkReplyFormat};
@@ -4435,7 +4423,10 @@ mod fitq2_service_tests {
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
         let package = package_root_beside(&manifest, &catalog.package_name())?;
-        for (world, routed) in [1usize, 2, 4, 8].into_iter().flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)]) {
+        for (world, routed) in cuteafd_core::tp_units::FITQ_SPARK_WORLDS
+            .into_iter()
+            .flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)])
+        {
             let at = format!("{world} Sparks, {routed} decode");
             let topology = Qwen4Fitq2Topology::new(1, world, 38, 40, 2752, 3, 64, MountMode::DirectMount)?
                 .with_decode(&catalog, Decode { core: Policy::Exact, routed })?;
@@ -4553,7 +4544,8 @@ mod fitq2_service_tests {
             let mut modules = modules::WarmModules::load_fitq2(&library, source, &config, None)?;
             let prepared = modules.take_fitq2_plan()?;
             let held = fitq2_plan_global_experts(&prepared.staged_layers[0].1)?;
-            let first = rank / 4 * HALF as usize;
+            let ep_rank = rank / 4;
+            let first = ep_rank * HALF as usize;
             assert!(held.iter().copied().eq(first..first + HALF as usize), "rank {rank}");
             let (weights, budget) = backend::load_fitq2(&library, source, &config, prepared, None)?;
             let executor = world.topology().executor_id(rank)?;
@@ -4592,9 +4584,10 @@ mod fitq2_service_tests {
                 for (route, &raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
                     let id = i32::from_ne_bytes(raw);
                     let global = expert(route as u32) as usize;
-                    let expected = held.contains(&global).then(|| global - first);
-                    let got = (0..HALF as i32).contains(&id).then_some(id as usize);
-                    assert_eq!(got, expected, "rank {rank}, {kind:?}, expert {global}");
+                    let expected = cuteafd_core::tp_units::fitq_ep_translate_route(
+                        global as i32, GEOMETRY.experts as usize, 2, ep_rank,
+                    );
+                    assert_eq!(id, expected, "rank {rank}, {kind:?}, expert {global}");
                 }
             }
         }
@@ -4626,10 +4619,15 @@ mod fitq2_service_tests {
             cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, routed::spark_executions(4096, 64, 1)?)?;
         let layers = [3, 25, 54, 77];
         for world in routed::SPARK_WORLDS {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, routed::GEOMETRY.intermediate as usize)?;
+            let compiled = ExpertGeometry {
+                experts: cuteafd_core::tp_units::fitq_ep_compiled_experts(routed::GEOMETRY.experts as usize, split.ep)? as u32,
+                ..routed::GEOMETRY
+            };
             let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
                 rows: 4096, decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
             for rank in 0..world {
-                write_slot_programs(&bank.spark_dir(rank), routed::GEOMETRY, world, routed_programs.class, bank.tile_order,
+                write_slot_programs(&bank.spark_dir(rank), compiled, split.tp, routed_programs.class, bank.tile_order,
                     routed::PROGRAMS, true, 4096)?;
                 let mut config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, world, rank)?;
                 config.capacity = 4096;
@@ -4655,11 +4653,10 @@ mod fitq2_service_tests {
                 // Layer 2 is dense, and layer 80 is a logical number.
                 for wrong in [2, 80] { assert!(select(&[wrong]).and_then(|s| experts.admit_selection(&mut config, &s)).is_err()); }
             }
-            for unsupported in [1, 3, 8] {
-                let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
-                    &view, "glm54")?;
-                assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
-            }
+            let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
+                &view, "glm54")?;
+            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected Fitq2") };
+            assert!(source.ep_tp(0).is_err() && source.ep_tp(9).is_err());
         }
         Ok(())
     }
@@ -4811,7 +4808,14 @@ mod fitq2_service_tests {
                     assert_eq!(layer_plan.intermediate_start, expected_tp_rank * expected_width);
                     // FITQ writes an expert's gate over its up in one record, and each rank reads its rows of both halves.
                     let start = expected_tp_rank * expected_width;
-                    let prefix = format!("{}.experts.{}", layer_plan.layer_prefix, expected_ep_rank * expected_experts);
+                    let first_global = cuteafd_core::tp_units::fitq_ep_global_expert(
+                        512,
+                        expected_ep,
+                        expected_ep_rank,
+                        0,
+                    )
+                    .unwrap();
+                    let prefix = format!("{}.experts.{first_global}", layer_plan.layer_prefix);
                     let read: Vec<_> = layer_plan.projections[..3].iter()
                         .map(|p| (p.kind, p.record_name.clone(), p.global_shape, p.s_row_range.clone(), p.in_sign_range.clone())).collect();
                     assert_eq!(read, [
@@ -5020,17 +5024,18 @@ mod fitq2_service_tests {
             let _ = ExpertPackage::check(&rank_pkgs[0])?;
         }
 
-        // Fail-closed 6-Spark refusal citing 1280 % 6 != 0 && 512 % 6 != 0 and recommending 2 or 4 Sparks.
+        // All 1..=8 Spark worlds are supported under tp = gcd(N, 10), ep = N / tp (#1505).
         let cfg1 = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?;
         let experts = Experts::open(&cfg1, &view, "ling33")?;
-        let err6 = format!("{:#}", experts.require_wire(crate::shared::spark_topology::world(6)?).unwrap_err());
-        assert!(
-            err6.contains("1280 % 6 != 0") && err6.contains("512 % 6 != 0") && err6.contains("2 Sparks") && err6.contains("4 Sparks"),
-            "unexpected 6-Spark refusal: {err6}"
-        );
-        for unsupported in [3usize, 5, 7, 8] {
-            assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
+        let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected Fitq2") };
+        for (world_size, want_ep, want_tp) in [
+            (1usize, 1usize, 1usize), (2, 1, 2), (3, 3, 1), (4, 2, 2),
+            (5, 1, 5), (6, 3, 2), (7, 7, 1), (8, 4, 2),
+        ] {
+            experts.require_wire(crate::shared::spark_topology::world(world_size)?)?;
+            assert_eq!(source.ep_tp(world_size)?, (want_ep, want_tp), "world {world_size}");
         }
+        assert!(source.ep_tp(0).is_err() && source.ep_tp(9).is_err());
         Ok(())
     }
 

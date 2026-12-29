@@ -26,8 +26,8 @@ use super::{Catalog, ExpertRank};
 
 pub const GEOMETRY: ExpertGeometry = ExpertGeometry::HY4_FLASH;
 
-/// Sparks that can share the experts: every rank holds whole 128-row blocks and has exported programs.
-pub const SPARK_WORLDS: [usize; 3] = [1, 2, 4];
+/// Sparks that can share the experts (`1..=8`, via the universal `tp = gcd(N, U)` rule).
+pub const SPARK_WORLDS: [usize; 8] = cuteafd_core::tp_units::FITQ_SPARK_WORLDS;
 
 /// What a launch asks of the installed programs.
 #[derive(Debug, Clone, Copy)]
@@ -423,6 +423,19 @@ fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
 fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
 fn layout(routed: SlotPrograms, world: usize, spark: bool) -> RoutedLayout {
+    if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, GEOMETRY.intermediate as usize)
+            .expect("validated Hy4-flash Spark world");
+        let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(GEOMETRY.experts as usize, split.ep)
+            .expect("validated Hy4-flash EP group count");
+        return RoutedLayout {
+            geometry: GEOMETRY,
+            width: split.width,
+            experts,
+            routed,
+            spark,
+        };
+    }
     RoutedLayout {
         geometry: GEOMETRY,
         width: GEOMETRY.intermediate as usize / world,

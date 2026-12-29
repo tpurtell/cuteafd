@@ -7,16 +7,16 @@
 //!
 //! Supported FITQ 2.0 topologies:
 //! - **0 Sparks (`2x RTX PRO 6000` for 2bpw, or `1x RTX`)**: `EP1 x TP{cards}` (`I=1280` or `I=640`, `E=512`)
-//! - **1 Spark**: `EP1 x TP1` (`E=512, I=1280`)
-//! - **2 Sparks**: `EP1 x TP2` (`E=512, I=640`)
-//! - **4 Sparks**: **`EP2 x TP2`** (`E=256, I=640`, `ep_rank = rank / 2`, `tp_rank = rank % 2`)
-//! - **6 Sparks**: **fail-closed refusal** (`1280 % 6 != 0 && 512 % 6 != 0`, recommend 2 or 4 Sparks)
+//! - **1..=8 Sparks**: universal `tp = gcd(N, 10)`, `ep = N / tp` with contiguous halves for
+//!   `ep == 2` and interleaved `e % ep` groups for `ep >= 3`
+//!   (e.g. 1S `EP1xTP1`, 2S `EP1xTP2`, 3S `EP3xTP1`, 4S `EP2xTP2`, 5S `EP1xTP5`, 6S `EP3xTP2`,
+//!   7S `EP7xTP1`, 8S `EP4xTP2`)
 //!
 //! INT8 decode caps at `FITQ_A8_DECODE_MAX_ROWS = 64` (`65..=128` runs as two 64-row launches;
 //! NO `m128` INT8 decode programs are ever required).
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, ExpertPackage, FfnActivation,
     SparkExecutions,
@@ -51,8 +51,8 @@ pub const GEOMETRY: ExpertGeometry = ExpertGeometry::LING33_UNCLAMPED;
 /// Post-SiLU clamped routed expert geometry (`L64..71`, `silu_post_clamp(10.0)`).
 pub const GEOMETRY_CLAMP10: ExpertGeometry = ExpertGeometry::LING33_CLAMP10;
 
-/// Supported Spark worlds for Ling-3.3-flash FITQ 2.0 routed experts (plus `0` for 2x RTX local 2bpw).
-pub const SPARK_WORLDS: [usize; 3] = [1, 2, 4];
+/// Supported Spark worlds for Ling-3.3-flash FITQ 2.0 routed experts (`1..=8`, via `tp = gcd(N, U)`).
+pub const SPARK_WORLDS: [usize; 8] = cuteafd_core::tp_units::FITQ_SPARK_WORLDS;
 
 /// Default shipping routed program policy (INT8 prefill + 64-row-max INT8 decode, no C6).
 pub const PROGRAMS: RoutedPrograms = RoutedPrograms {
@@ -112,23 +112,13 @@ pub fn classes_for_layers(cfg: &Ling33Config, layers: &[usize]) -> Vec<Activatio
         .collect()
 }
 
-/// `(ep_groups, routed_tp)` for `sparks` Spark ranks.
-/// Refuses 6 Sparks fail-closed (`1280 % 6 != 0 && 512 % 6 != 0`) and recommends 2 or 4 Sparks.
+/// `(ep_groups, routed_tp)` for `sparks` Spark ranks (`1..=8`), via the universal `tp = gcd(N, U)` rule.
 pub fn ep_tp(sparks: usize) -> Result<(usize, usize)> {
-    match sparks {
-        1 => Ok((1, 1)),
-        2 => Ok((1, 2)),
-        4 => Ok((2, 2)),
-        6 => bail!(
-            "Ling-3.3-flash FITQ 2.0 routed experts cannot run on 6 Sparks \
-             (1280 % 6 != 0 && 512 % 6 != 0: neither intermediate 1280 nor 512 experts divide evenly by 6); \
-             use 2 Sparks (EP1xTP2) or 4 Sparks (EP2xTP2), or 0 Sparks on 2x RTX for 2bpw"
-        ),
-        _ => bail!(
-            "Ling-3.3-flash FITQ 2.0 routed experts run on 0 Sparks (local RTX) or {SPARK_WORLDS:?} Sparks, \
-             not on {sparks}; use 2 Sparks (EP1xTP2) or 4 Sparks (EP2xTP2)"
-        ),
-    }
+    let split = cuteafd_core::tp_units::fitq_spark_split(sparks, GEOMETRY.intermediate as usize)
+        .map_err(|_| anyhow::anyhow!(
+            "Ling-3.3-flash FITQ 2.0 routed experts run on 0 Sparks (local RTX) or 1..=8 Sparks, not on {sparks}"
+        ))?;
+    Ok((split.ep, split.tp))
 }
 
 /// `(ep_groups, ep_rank, routed_tp, tp_rank)` for Spark `rank` in `sparks` ranks
@@ -496,7 +486,7 @@ impl RoutedBank {
             .collect()
     }
 
-    /// Staged routed experts of `layers` on Spark `rank` (`EP1xTP1`, `EP1xTP2`, or `EP2xTP2` on 4 Sparks).
+    /// Staged routed experts of `layers` on Spark `rank` across any 1..=8 Spark `EPxTP` world.
     pub fn spark_layers(
         &self,
         view: &CheckpointView,
@@ -652,10 +642,12 @@ fn layout(
     spark: bool,
 ) -> RoutedLayout {
     let geometry = class.geometry();
+    let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(geometry.experts as usize, ep_groups)
+        .expect("validated Ling-3.3-flash EP group count");
     RoutedLayout {
         geometry,
         width: geometry.intermediate as usize / routed_tp,
-        experts: geometry.experts as usize / ep_groups,
+        experts,
         routed,
         spark,
     }

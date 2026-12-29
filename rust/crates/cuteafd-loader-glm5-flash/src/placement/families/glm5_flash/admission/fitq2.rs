@@ -95,8 +95,8 @@ struct Routed {
     static_split: Option<StaticSplitOwners>,
 }
 
-/// Build the same physical TP shard for a planner inventory, an onboard
-/// prefix, or a Spark suffix. GLM Flash retains the full expert set per rank.
+/// Build the same physical EP×TP shard for a planner inventory, an onboard
+/// prefix, or a Spark suffix.
 pub(crate) fn routed_arena(
     layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
     experts: usize,
@@ -106,16 +106,29 @@ pub(crate) fn routed_arena(
     device: i32,
 ) -> Result<WeightArenaLayout> {
     ensure!(rank < ranks, "invalid FITQ routed rank");
+    let Some(first) = layers.first() else {
+        return rank_arena_layout(device, if spark { "spark-fitq2" } else { "fitq2" }, layers);
+    };
+    let (ep_groups, ep_rank, routed_tp, tp_rank) = if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(ranks, first.global_intermediate)
+            .map_err(|_| anyhow::anyhow!("invalid FITQ Spark world {ranks}"))?;
+        let (ep_rank, tp_rank) = split
+            .rank_coords(rank)
+            .map_err(|_| anyhow::anyhow!("invalid FITQ Spark rank {rank}/{ranks}"))?;
+        (split.ep, ep_rank, split.tp, tp_rank)
+    } else {
+        (1, 0, ranks, rank)
+    };
     for layer in layers {
-        verify_fitq2_ep_expert_block(layer, 0, 1, experts)?;
+        verify_fitq2_ep_expert_block(layer, ep_rank, ep_groups, experts)?;
         ensure!(
             layer.spark == spark
-                && layer.world == ranks
-                && layer.rank == rank
-                && layer.global_intermediate % ranks == 0
-                && layer.local_intermediate == layer.global_intermediate / ranks
-                && layer.intermediate_start == rank * layer.local_intermediate,
-            "wrong FITQ routed shard at {} rank {rank}/{ranks}",
+                && layer.world == routed_tp
+                && layer.rank == tp_rank
+                && layer.global_intermediate % routed_tp == 0
+                && layer.local_intermediate == layer.global_intermediate / routed_tp
+                && layer.intermediate_start == tp_rank * layer.local_intermediate,
+            "wrong FITQ routed shard at {} rank {rank}/{ranks} (EP{ep_groups}xTP{routed_tp})",
             layer.layer_prefix
         );
     }
@@ -244,7 +257,7 @@ impl Routed {
                 rtx.policy.staging_policy().routed(),
                 ExpertTileOrder::InputMajor,
             )?;
-            let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
+            let layers = routed_layers(input.cfg, &routed, &inventory, programs, 1, 0)?
                 .context("missing GLM Flash FITQ routed layers")?;
             let layers = &layers[..count];
             let layout = routed_arena(layers, input.cfg.experts, false, ranks, rank, device)?;
@@ -900,7 +913,7 @@ mod tests {
             false,
             ExpertTileOrder::InputMajor,
         )?;
-        let shards = routed_layers(&cfg, &routed, &inventory, programs)?.unwrap();
+        let shards = routed_layers(&cfg, &routed, &inventory, programs, 1, 0)?.unwrap();
         routed_arena(&shards, cfg.experts, false, 2, 1, 0)?;
         assert!(routed_arena(&shards, cfg.experts, false, 2, 0, 0).is_err());
         assert!(routed_arena(&shards, cfg.experts, true, 2, 1, 0).is_err());
@@ -908,7 +921,7 @@ mod tests {
         let mut layers = inventory.values_mut();
         layers.next().unwrap().tiles += 256;
         layers.next().unwrap().tiles -= 256;
-        let err = routed_layers(&cfg, &routed, &inventory, programs).unwrap_err();
+        let err = routed_layers(&cfg, &routed, &inventory, programs, 1, 0).unwrap_err();
         assert!(err.to_string().contains("disagrees with inventory"));
         Ok(())
     }

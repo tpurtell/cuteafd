@@ -63,12 +63,15 @@ fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
         (&|l| l.decode_rows = 129, "stops at 128"),
         (&|l| l.cards = 3, "1 or 2 cards"),
         (&|l| l.cards = 2, "rtx-tp2"),
-        (&|l| l.sparks = 1, "do not fit on 1 Spark"),
-        (&|l| l.sparks = 3, "3 Sparks can't share evenly"),
-        (&|l| l.sparks = 5, "[2, 4] Sparks, not on 5"),
+        (&|l| l.sparks = 9, "not on 9"),
     ] {
         let error = refused(change);
         assert!(error.contains(says), "{says}: {error}");
+    }
+    // Every Spark count 1..=8 opens cleanly under the universal gcd(N, U) split (#1505).
+    for sparks in SPARK_WORLDS {
+        let bank = open(&RoutedRequest { sparks, ..launch(&programs) })?;
+        assert_eq!(bank.sparks, sparks);
     }
     // Asked for 16 bits, a build without any expert programs still names INT8, and no missing program.
     for change in [&(|l: &mut RoutedRequest<'_>| l.prefill = Request::Exact) as &dyn Fn(&mut RoutedRequest<'_>),

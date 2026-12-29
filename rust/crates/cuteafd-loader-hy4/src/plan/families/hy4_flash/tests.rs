@@ -2270,12 +2270,38 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         let no_sparks = fitq_input.plan(&make_plan_opts(
             1, 0, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
         ))?;
-        assert!(!no_sparks.placement_supported && no_sparks.hints.iter().any(|h| h.what.contains("Sparks")), "mode={mode} 0 sparks: {:?}", no_sparks.hints);
+        assert!(
+            !no_sparks.placement_supported
+                && no_sparks.hints.iter().any(|h| {
+                    h.what.contains("Sparks")
+                        && h.how.contains("Use 1 to 8 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.")
+                }),
+            "mode={mode} 0 sparks: {:?}",
+            no_sparks.hints
+        );
 
+        // #1505: 3 Sparks (EP1xTP3 for I=1536) is valid on Hy4-flash FITQ 2.0 and emits
+        // [UNQUALIFIED_WORK], while > 8 Sparks fails closed.
         let three_sparks = fitq_input.plan(&make_plan_opts(
             1, 3, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
         ))?;
-        assert!(!three_sparks.placement_supported, "mode={mode} 3 sparks must fail closed: {:?}", three_sparks.hints);
+        assert!(
+            three_sparks.placement_supported
+                && three_sparks
+                    .unqualified_work_warnings
+                    .iter()
+                    .any(|w| w.area == "fitq2_spark_world" && w.family == "hy4_flash"),
+            "mode={mode} 3 sparks must admit with fitq2_spark_world warning: hints={:?} warnings={:?}",
+            three_sparks.hints,
+            three_sparks.unqualified_work_warnings
+        );
+        let nine_sparks = fitq_input.plan(&make_plan_opts(
+            1, 9, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
+        ));
+        assert!(
+            nine_sparks.is_err() || !nine_sparks.as_ref().unwrap().placement_supported,
+            "mode={mode} 9 sparks must fail closed"
+        );
 
         for all_onboard in [OnboardSetting::All, OnboardSetting::Layers(41)] {
             let all = fitq_input.plan(&make_plan_opts(

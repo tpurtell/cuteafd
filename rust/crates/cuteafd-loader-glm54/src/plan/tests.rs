@@ -91,7 +91,7 @@ fn a_plan_names_the_activations_of_decode() {
 
 #[test]
 fn what_cannot_run_is_refused_by_name() {
-    for (gpus, sparks, reason) in [(1, 0, "rtx0 lacks"), (2, 0, "rtx1 lacks"), (1, 1, "do not fit on 1 Spark")] {
+    for (gpus, sparks, reason) in [(1, 0, "rtx0 lacks"), (2, 0, "rtx1 lacks"), (1, 1, "spark0 lacks")] {
         let error = refusal(&plan(gpus, sparks, |_| {}));
         assert!(error.contains(reason), "{gpus}+{sparks}: {error}");
     }
@@ -105,9 +105,21 @@ fn what_cannot_run_is_refused_by_name() {
     assert!(error.contains("has 1048576 positions, not 2097152"), "{error}");
     assert!(launch::context(131072, 262144).is_err());
     assert_eq!([0, 1000, 131072].map(|asked| launch::context(131072, asked).unwrap()), [131072, 1000, 131072]);
-    // The shared inspection of the package comes before the family's own check, and says it too.
-    let error = try_plan("fq4", 2, 3, |_| {}).unwrap_err().to_string();
-    assert!(error.contains("for 3 Sparks"), "{error}");
+    // All 1..=8 Spark counts plan cleanly (odd 3, 5, 6, 7 included); 9 Sparks fails closed (#1505).
+    for (gpus, sparks) in [(2, 3), (1, 5), (1, 6), (1, 7), (1, 8)] {
+        let report = try_plan("fq4", gpus, sparks, |options| {
+            options.layout.as_mut().unwrap().spark_rank_bytes = vec![115 << 30; sparks];
+        })
+        .unwrap_or_else(|e| panic!("{gpus}+{sparks}: {e:#}"));
+        assert!(
+            report.fits && report.placement_supported && report.solver_placement.is_some() && report.wip_launchable(),
+            "{gpus}+{sparks}: {:?}",
+            report.hints
+        );
+        assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+    }
+    let error = try_plan("fq4", 2, 9, |_| {}).unwrap_err().to_string();
+    assert!(error.contains("invalid spark ranks: 9"), "{error}");
 }
 
 /// The experts take 65 to 128 decode rows as two launches, on the cards and on the Sparks.
@@ -497,6 +509,39 @@ fn expert_swap_boundary_plan_static_on_warnings_and_refusals() {
     });
     assert!(!all_pinned.fits);
     assert!(refusal(&all_pinned).contains("RTX_EXPERT_LAYERS="));
+
+    //    e) `on` on EP>1 Spark worlds (3 -> EP3xTP1, 6 -> EP3xTP2) fails closed by name;
+    //       `static` on 6 Sparks still fits without hitting the online EP refusal.
+    for (sparks, expected_split) in [(3usize, "EP3xTP1"), (6, "EP3xTP2")] {
+        let on_ep = plan(1, sparks, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            layout.expert_swap_boundary = ExpertSwapBoundary::On;
+            layout.pool_tokens = Some(524_288);
+            layout.glm5_drafter_disabled = true;
+        });
+        assert!(!on_ep.fits, "{sparks} Sparks with EXPERT_SWAP_BOUNDARY=on must refuse");
+        let msg = refusal(&on_ep);
+        assert!(
+            msg.contains("EXPERT_SWAP_BOUNDARY=on") && msg.contains(expected_split),
+            "{sparks} Sparks unexpected refusal: {msg}"
+        );
+        assert!(
+            on_ep.hints.iter().any(|h| h.how.contains("EXPERT_SWAP_BOUNDARY=static") && h.how.contains("EP1")),
+            "{sparks} Sparks expected actionable online-swap remedy, got: {:?}",
+            on_ep.hints
+        );
+    }
+    let static_6s = plan(1, 6, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::Static;
+        layout.pool_tokens = Some(524_288);
+    });
+    assert!(
+        static_6s.fits,
+        "6 Sparks with EXPERT_SWAP_BOUNDARY=static should fit: {:?} {:?}",
+        static_6s.config_error,
+        static_6s.hints
+    );
 }
 
 /// Review #5391 `[IMPORTANT]` #2: When `EXPERT_SWAP_BOUNDARY=on` falls back to whole-layer `off`
@@ -553,4 +598,57 @@ fn expert_swap_boundary_on_spark_shortfall_note_does_not_suggest_lowering_pool_t
         notes.iter().all(|n| !n.contains("POOL_TOKENS") && !n.contains("insufficient card VRAM")),
         "Spark shortfall note must NOT blame card VRAM or suggest lowering POOL_TOKENS: {notes:?}"
     );
+}
+
+/// #1505 R3 Point 2: automatic Spark count selection on GLM-5.4 stays within today's qualified
+/// worlds `[2, 4]`, while explicit `SPARK_COUNT=3|5|6|7|8` succeeds and emits `[UNQUALIFIED_WORK]`.
+#[test]
+fn glm54_auto_spark_count_stays_qualified_and_explicit_uneven_emits_unqualified_work() {
+    let package = package("fq4");
+    let input = PlanInput::from_checkpoint_with_families(
+        Checkpoint::open_view(package.checkpoint.view.as_ref().unwrap()).unwrap(),
+        crate::FAMILIES,
+    );
+    let host = SimulatedHost::raptor();
+    let base_options = || {
+        let mut layout = LayoutOptions {
+            rtx_bytes: vec![host.gpu_bytes],
+            spark_bytes: 128 << 30,
+            host_memory: Some(host.host_ram),
+            workspace_manifest: Some(package.programs.clone()),
+            glm5_drafter_disabled: true,
+            ..Default::default()
+        };
+        layout.decode_graphs = false;
+        PlanOptions {
+            placement: ExpertPlacement::Local,
+            vision: MediaMode::Off,
+            spark_budget_bytes: Some(128 << 30),
+            layout: Some(layout),
+            ..Default::default()
+        }
+    };
+    // Automatic selection (explicit=None): 8/6/5 -> 4 (warn), 4 -> 4 (no warn).
+    for (available, want) in [(8usize, 4usize), (6, 4), (5, 4), (4, 4)] {
+        let report = input.plan_spark_count(&base_options(), available, None).unwrap();
+        assert!(report.fits && report.placement_supported, "auto {available}: {:?}", report.hints);
+        assert_eq!(report.spark_ranks, want, "auto {available}");
+        assert_eq!(report.spark_count_warning.is_some(), available != want, "auto {available}");
+        assert!(
+            report.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+            "auto {available} must not emit fitq2_spark_world: {:?}",
+            report.unqualified_work_warnings
+        );
+    }
+    // Explicit uneven/unmeasured Spark worlds succeed and emit structured [UNQUALIFIED_WORK].
+    for sparks in [5usize, 6, 7, 8] {
+        let report = input.plan_spark_count(&base_options(), 8, Some(sparks)).unwrap();
+        assert!(report.fits && report.placement_supported, "explicit {sparks}: {:?}", report.hints);
+        assert_eq!(report.spark_ranks, sparks, "explicit {sparks}");
+        assert!(
+            report.unqualified_work_warnings.iter().any(|w| w.area == "fitq2_spark_world" && w.family == "glm54"),
+            "explicit {sparks} Sparks must emit fitq2_spark_world warning: {:?}",
+            report.unqualified_work_warnings
+        );
+    }
 }

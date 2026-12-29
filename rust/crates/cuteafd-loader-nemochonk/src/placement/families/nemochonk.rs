@@ -1369,7 +1369,7 @@ pub fn contract(
     }
 
     let mut requires = Vec::new();
-    let spark_exl3_recipe = if inv.sparks > 0 {
+    let spark_exl3_widths: Option<(Vec<usize>, usize)> = if inv.sparks > 0 {
         match &inv.routed_backend {
             RoutedBackend::Mxfp4 => {
                 if crate::plan::families::nemochonk::spark_package_key(cfg).is_none() {
@@ -1392,13 +1392,27 @@ pub fn contract(
                         geometry(cfg)
                     ))
                 })?;
-                let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
-                    &package,
-                    cfg.moe.expert_hidden_dim,
-                    inv.sparks,
-                )
-                .map_err(|err| invalid(format!("nemochonk Spark EXL3 recipe: {err}")))?;
-                Some(recipe)
+                if *codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
+                    let split = cuteafd_core::tp_units::fitq_spark_split(
+                        inv.sparks,
+                        cfg.moe.expert_hidden_dim,
+                    )
+                    .map_err(|_| invalid(format!("nemochonk Spark FITQ 2.0 unsupported world {}", inv.sparks)))?;
+                    let compiled = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+                        cfg.moe.num_experts,
+                        split.ep,
+                    )
+                    .map_err(|_| invalid(format!("nemochonk Spark FITQ 2.0 invalid EP world {}", split.ep)))?;
+                    Some((vec![split.width; inv.sparks], compiled))
+                } else {
+                    let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
+                        &package,
+                        cfg.moe.expert_hidden_dim,
+                        inv.sparks,
+                    )
+                    .map_err(|err| invalid(format!("nemochonk Spark EXL3 recipe: {err}")))?;
+                    Some((recipe.stored_widths, cfg.moe.num_experts))
+                }
             }
         }
     } else {
@@ -1573,7 +1587,7 @@ pub fn contract(
             let remote_sublayers: Vec<usize> =
                 inv.routed[count..].iter().map(|l| l.sublayer).collect();
             for rank in 0..inv.sparks {
-                let ws = if let Some(recipe) = &spark_exl3_recipe {
+                let ws = if let Some((stored_widths, compiled_experts)) = &spark_exl3_widths {
                     if let Some(exact) = &s.spark_exl3_workspaces {
                         if exact.len() != inv.sparks {
                             return Err(invalid(format!(
@@ -1585,13 +1599,20 @@ pub fn contract(
                         exact[rank]
                     } else {
                         let width = u32::try_from(
-                            *recipe
-                                .stored_widths
+                            *stored_widths
                                 .get(rank)
                                 .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
                         )
                         .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
-                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend, routed_programs).map_err(refusal)?
+                        workspace::spark_exl3_workspace_with_experts(
+                            cfg,
+                            width,
+                            *compiled_experts,
+                            executions,
+                            &inv.routed_backend,
+                            routed_programs,
+                        )
+                        .map_err(refusal)?
                     }
                 } else {
                     let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;
@@ -2409,7 +2430,7 @@ pub fn admit_with_boundary(
     );
     ensure!(
         inv.sparks > 0,
-        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (1/2/4/8 Nano or 1/2/4/7/8 Flash)"
+        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (1..=8)"
     );
     ensure!(
         inv.routed_backend.is_exl3(),
@@ -2578,13 +2599,26 @@ pub fn admit_with_boundary(
                 remote_count,
             )?;
             let online_sizing = if include_online {
-                Some(OnlinePullPlanSizing::compute(
+                let spark_split = cuteafd_core::tp_units::fitq_spark_split(
+                    inv.sparks,
+                    cfg.moe.expert_hidden_dim,
+                )
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "NemoChonk EXPERT_SWAP_BOUNDARY=on invalid FITQ 2.0 Spark split \
+                         (sparks={}, intermediate={}): {err}",
+                        inv.sparks,
+                        cfg.moe.expert_hidden_dim
+                    )
+                })?;
+                Some(OnlinePullPlanSizing::compute_with_tp(
                     view,
                     cfg.moe.expert_latent_dim,
                     cfg.moe.expert_hidden_dim,
                     cfg.moe.num_experts,
                     false,
                     inv.sparks,
+                    spark_split.tp,
                     remote_count,
                 )?)
             } else {

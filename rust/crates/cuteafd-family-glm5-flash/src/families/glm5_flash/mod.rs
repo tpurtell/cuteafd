@@ -1342,6 +1342,22 @@ mod draft_cli_tests {
                 "--expert-swap-boundary", mode, "--peers", "127.0.0.1:19441", "--draft", "/tmp/draft",
             ])).is_ok(), "mode {mode} must permit --draft");
         }
+        // `on` fails closed on EP>1 Spark worlds (3 -> EP3xTP1, 6 -> EP3xTP2); `static` accepts them.
+        for (sparks, split_tag) in [(3usize, "EP3xTP1"), (5, "EP5xTP1"), (6, "EP3xTP2"), (7, "EP7xTP1")] {
+            let peers = (0..sparks)
+                .map(|i| format!("127.0.0.1:{}", 19441 + i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let err = check_options(&parse(&["--expert-swap-boundary", "on", "--peers", &peers]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("EXPERT_SWAP_BOUNDARY=on") && err.contains(split_tag),
+                "{sparks} Sparks on unexpected error: {err}"
+            );
+            check_options(&parse(&["--expert-swap-boundary", "static", "--peers", &peers]))
+                .unwrap_or_else(|e| panic!("{sparks} Sparks static must pass check_options: {e}"));
+        }
         // `cohort` and unknown values fail closed.
         for bad in ["cohort", "auto", "dynamic", ""] {
             assert!(Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
@@ -2584,6 +2600,12 @@ fn fp8_prefill_policy(args: &EngineArgs, kda: bool) -> engine::Fp8Prefill {
         kda_bits: i32::from(enabled("kda-in", kda)) | (i32::from(enabled("kda-o", kda)) << 1) }
 }
 
+/// Count non-empty comma-separated Spark peer addresses consistently across option checks,
+/// console layout, and runtime `[UNQUALIFIED_WORK]` warnings.
+pub(crate) fn peer_count(peers: Option<&str>) -> usize {
+    peers.map_or(0, |s| s.split(',').filter(|p| !p.trim().is_empty()).count())
+}
+
 /// Option combinations rejected before any checkpoint or native work.
 fn check_options(args: &EngineArgs) -> Result<()> {
     let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
@@ -2626,6 +2648,15 @@ fn check_options(args: &EngineArgs) -> Result<()> {
             args.peers.is_some() && !args.skip_experts,
             "EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers and active routed experts"
         );
+        if mode.is_online() {
+            let peer_count = peer_count(args.peers.as_deref());
+            if peer_count > 0 {
+                cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::ensure_online_swap_world(
+                    peer_count,
+                    cuteafd_core::ExpertGeometry::GLM5_FLASH.intermediate as usize,
+                )?;
+            }
+        }
     } else {
         ensure!(
             args.expert_static_ranking_json.is_none() && args.expert_static_budget_bytes.is_none(),

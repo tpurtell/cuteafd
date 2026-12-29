@@ -298,10 +298,13 @@ pub fn admit_with_boundary(
     );
     ensure!(
         inputs.sparks > 0,
-        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (2 or 4 Sparks)"
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks ({} to {} Sparks)",
+        super::routed::SPARK_WORLDS[0],
+        super::routed::SPARK_WORLDS[super::routed::SPARK_WORLDS.len() - 1]
     );
     // GLM-5.4 `bank.routed` is unconditionally `SlotPrograms` (slot-ABI).
     if online_mode {
+        super::routed::check_online_swap_sparks(inputs.sparks)?;
         ensure!(
             launch.bank.tile_order == ExpertTileOrder::InputMajor,
             "GLM-5.4 EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",

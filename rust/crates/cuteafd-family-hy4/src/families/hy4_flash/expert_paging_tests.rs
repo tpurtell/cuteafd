@@ -175,7 +175,8 @@ fn cli_and_option_validation_for_hy4_flash_expert_swap_boundary() -> Result<()> 
         );
     }
 
-    // Both Static and On refuse 0 Sparks, 3 Sparks, TP2 (`--split-device`), and `--rtx-expert-layers all`.
+    // Both Static and On accept 1..=8 Sparks (#1505, e.g. 3 peers = EP1xTP3) and refuse
+    // 0 Sparks, > 8 Sparks (9 peers), TP2 (`--split-device`), and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
         assert!(parse_serve(&["--expert-swap-boundary", mode]).is_err(), "{mode} without peers");
         assert!(
@@ -185,8 +186,18 @@ fn cli_and_option_validation_for_hy4_flash_expert_swap_boundary() -> Result<()> 
                 "--peers",
                 "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443",
             ])
+            .is_ok(),
+            "{mode} with 3 peers must succeed under #1505 1..=8 Spark support"
+        );
+        assert!(
+            parse_serve(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446,127.0.0.1:19447,127.0.0.1:19448,127.0.0.1:19449",
+            ])
             .is_err(),
-            "{mode} with 3 peers"
+            "{mode} with 9 peers must fail closed"
         );
         assert!(
             parse_serve(&[

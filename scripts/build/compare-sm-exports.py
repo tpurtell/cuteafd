@@ -846,7 +846,11 @@ def _export_exl3(extra, output, compute=None):
             compact=compact, **({"geometry": geometry} if "geometry" in parameters else {}))
     a8_decode = "--fitq-a8-decode" in extra
     # A baseline package that predates the FITQ 2.0 slot packages (#1053) has no selector.
-    slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None
+    native_slot = (hasattr(package, "EXL3_SLOT_MENUS")
+                   and codebook in package.EXL3_SLOT_MENUS
+                   and bits == package.EXL3_SLOT_MENUS[codebook])
+    slot_class = codebook if native_slot else (
+        package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None)
     if a8_decode and (compact or not package.supports_a8_decode(geometry, role, bits)):
         raise ValueError(f"--fitq-a8-decode requires a FITQ 2.0 slot class with INT8 decode in the {role} role")
     if compact:
@@ -855,11 +859,17 @@ def _export_exl3(extra, output, compute=None):
         role = "spark"
         profiles = package.compact_profiles(geometry, package.build_profiles(role, geometry))
     else:
-        profiles = (package.build_profiles(role, geometry) if "--source-package-layouts" in extra
-                    else package.profiles_for_role(role, geometry))
-        if codebook == "fitq" and role == "spark" and hasattr(package, "even_world"):
-            allowed = getattr(package, "fitq_world", package.even_world)
-            profiles = [entry for entry in profiles if allowed(geometry, int(entry[0].split("-")[0][2:]))]
+        profile_fn = package.build_profiles if "--source-package-layouts" in extra else package.profiles_for_role
+        profile_kw = {"codebook": codebook} if "codebook" in inspect.signature(profile_fn).parameters else {}
+        profiles = profile_fn(role, geometry, **profile_kw)
+        # Match package_exl3_aot.py::build: even_world applies to native standalone slot
+        # packages (MCG/MUL1), not to FITQ 2.0 slot packages (which serve 1..=8 Sparks via
+        # EP x TP, #1505, or exact contiguous H128 widths for V4.1). Older baselines without a
+        # codebook-aware profile selector keep their historical filter for FITQ.
+        if (native_slot or (codebook == "fitq" and not profile_kw)) and role == "spark" and hasattr(package, "even_world"):
+            allowed = package.even_world if native_slot else getattr(package, "fitq_world", package.even_world)
+            profiles = [entry for entry in profiles
+                        if allowed(geometry, int(entry[0].split("-")[0][2:]))]
     qualify = "--qualify-mul1-a8" in extra
     if qualify:
         package.check_mul1_a8_qualification(geometry, role, codebook, bits, capacities)

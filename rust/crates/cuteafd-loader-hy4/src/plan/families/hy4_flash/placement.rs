@@ -384,14 +384,14 @@ pub(super) fn layout(
             let what = format!(
                 "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks ({SPARK_WORLDS:?}), got {remote_world}"
             );
-            report.refuse_placement(what.clone(), "Use 1, 2, or 4 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.");
+            report.refuse_placement(what.clone(), "Use 1 to 8 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.");
             return empty(vec![what]);
         }
     }
     // Without this, the plan below would quietly leave the Sparks out.
     if model.fitq2.is_some() && remote_world > 0 && !SPARK_WORLDS.contains(&remote_world) {
-        let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1, 2 or 4 Sparks, not on {remote_world}");
-        report.refuse_placement(what.clone(), "Use 1, 2 or 4 Sparks (SPARK_COUNT), or none.");
+        let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1 to 8 Sparks, not on {remote_world}");
+        report.refuse_placement(what.clone(), "Use 1 to 8 Sparks (SPARK_COUNT), or none.");
         return empty(vec![what]);
     }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
@@ -985,8 +985,15 @@ fn layout_for_experts(
         widest as f64 / model.routed_bytes as f64
     };
     if ranks > 0 && onboarded < routed.len() {
+        let split_label = if launch.is_some() {
+            let split = cuteafd_core::tp_units::fitq_spark_split(ranks, cfg.moe_intermediate)
+                .expect("checked FITQ 2.0 Spark world");
+            format!("EP{}xTP{}", split.ep, split.tp)
+        } else {
+            format!("TP{ranks}")
+        };
         notes.push(format!(
-            "Spark: TP{ranks} slices of routed layers {}..={}; widest rank {:.2} GiB",
+            "Spark: {split_label} slices of routed layers {}..={}; widest rank {:.2} GiB",
             routed[onboarded],
             cfg.layers - 1,
             widest as f64 / GIB

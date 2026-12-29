@@ -48,17 +48,6 @@ pub fn prefill_limits(local: bool) -> cuteafd_loader_placement::serving_capacity
 }
 
 impl Family for Qwen4Moe {
-    fn fitq2_routed_tp(&self, sparks: usize, rtx: usize) -> usize {
-        match sparks {
-            0 => rtx,
-            // 8 Sparks run EP2 x TP4 (width = 512 / 4 = 128, preserving rot_in = rot_out = 128).
-            8 => 4,
-            // 1/2/4 Sparks run pure intermediate TP (`sparks`); uneven Spark counts (3, 5, 6, 7)
-            // return `sparks` so `routed_slices` fails closed on uneven K splits.
-            n => n,
-        }
-    }
-
     fn fitq2_dense_slices(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
         -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {

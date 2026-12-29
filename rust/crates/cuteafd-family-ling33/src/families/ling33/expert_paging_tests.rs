@@ -144,7 +144,7 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
         ExpertSwapBoundary::Off
     );
 
-    // Static and On parse and pass check on 1xRTX + 1, 2, or 4 Sparks.
+    // Static and On parse and pass check on 1xRTX + 1 to 8 Sparks.
     for peers in [
         "127.0.0.1:19441",
         "127.0.0.1:19441,127.0.0.1:19442",
@@ -172,9 +172,13 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
         );
     }
 
-    // Both Static and On refuse 0 Sparks, TP2, invalid Spark counts (3, 6), and `--rtx-expert-layers all`.
+    // Both Static and On refuse 0 Sparks, TP2, > 8 Sparks, and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
-        assert!(parse_checked(&["--expert-swap-boundary", mode]).is_err(), "{mode} without peers");
+        let no_peers_err = parse_checked(&["--expert-swap-boundary", mode]).unwrap_err().to_string();
+        assert!(
+            no_peers_err.contains("requires Spark --peers (1 to 8 Sparks)"),
+            "{mode} without peers: {no_peers_err}"
+        );
         assert!(
             parse_checked(&[
                 "--expert-swap-boundary",
@@ -199,6 +203,7 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
             .is_err(),
             "{mode} with rtx-expert-layers all"
         );
+        // #1505: 3, 6, and 8 Sparks are valid on Ling-3.3 FITQ 2.0 (interleaved EPxTP); > 8 fails closed.
         assert!(
             parse_checked(&[
                 "--expert-swap-boundary",
@@ -206,8 +211,8 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
                 "--peers",
                 "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443",
             ])
-            .is_err(),
-            "{mode} with 3 Sparks"
+            .is_ok(),
+            "{mode} with 3 Sparks must succeed under #1505"
         );
         assert!(
             parse_checked(&[
@@ -216,8 +221,18 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
                 "--peers",
                 "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446",
             ])
+            .is_ok(),
+            "{mode} with 6 Sparks must succeed under #1505"
+        );
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446,127.0.0.1:19447,127.0.0.1:19448,127.0.0.1:19449",
+            ])
             .is_err(),
-            "{mode} with 6 Sparks"
+            "{mode} with 9 Sparks must fail closed"
         );
     }
 
