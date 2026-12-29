@@ -9131,4 +9131,274 @@ mod mark_side_payload_tests {
         assert_eq!(rt.mark_vault_stats().unwrap().used_bytes, 0);
         Ok(())
     }
+
+    #[test]
+    fn begin_vaulted_restore_drains_pending_bms_seal_on_freed_nondirty_page() -> anyhow::Result<()> {
+        // Manual review #52431 [IMPORTANT] 1 regression:
+        // A BMS request (e.g. GLM-5.4 `OpenPageRows::CarriedByMark`) queues an async GPU commit
+        // seal on its CUDA stream, then ends without a turn snapshot and releases its pages with
+        // `dirty == false` so `PrefixCache::release` does NOT call `family.drain()`. Before any
+        // unordered RDMA/host restore copy writes onto those reallocated pages, `begin_vaulted_restore`
+        // MUST call `family.drain()` unconditionally so the late seal completes first and can
+        // never overwrite restored KV bytes.
+        struct PendingBmsSealFamily {
+            inner: MarkSimFamily,
+            /// Queued async GPU BMS seals: `(page, stale_fill_byte)` executed only when `drain()` runs.
+            pending_seals: Arc<Mutex<Vec<(u32, u8)>>>,
+            drain_calls: Arc<AtomicUsize>,
+            fail_next_drain: Arc<AtomicBool>,
+        }
+
+        impl PrefixFamily<()> for PendingBmsSealFamily {
+            type Placement = ServingPlacement;
+
+            fn layout(&self) -> FamilyLayout {
+                self.inner.layout()
+            }
+            fn kv_tier_spec(&self) -> CoreSpec {
+                self.inner.kv_tier_spec()
+            }
+            fn pages<'p>(&self, p: &'p ServingPlacement) -> &'p [u32] {
+                self.inner.pages(p)
+            }
+            fn commit_point(&self, p: &ServingPlacement) -> usize {
+                self.inner.commit_point(p)
+            }
+            fn capture(&self, mark: MarkSlot, p: &ServingPlacement, len: usize) -> Result<(), BoxError> {
+                self.inner.capture(mark, p, len)
+            }
+            fn restore(
+                &self,
+                mark: Option<MarkSlot>,
+                p: &mut ServingPlacement,
+                len: usize,
+            ) -> Result<(), BoxError> {
+                self.inner.restore(mark, p, len)
+            }
+            fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+                self.inner.copy_rows(copy)
+            }
+            fn drain(&self) -> Result<(), BoxError> {
+                self.drain_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_next_drain.swap(false, Ordering::SeqCst) {
+                    return Err("injected GPU stream drain failure".into());
+                }
+                let seals = std::mem::take(&mut *self.pending_seals.lock().unwrap());
+                if !seals.is_empty() {
+                    let mut kv = self.inner.kv_mem.lock().unwrap();
+                    for (pg, fill) in seals {
+                        let off = pg as usize * LATENT_PAGE_BYTES;
+                        kv[off..off + LATENT_PAGE_BYTES].fill(fill);
+                    }
+                }
+                Ok(())
+            }
+            fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+                self.inner.page_segments(page)
+            }
+            fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
+                self.inner.mark_segments(mark)
+            }
+        }
+
+        let pages = 4;
+        let mark_slots = 2;
+        let pending_seals = Arc::new(Mutex::new(Vec::new()));
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+        let fail_next_drain = Arc::new(AtomicBool::new(false));
+        let family = PendingBmsSealFamily {
+            inner: MarkSimFamily::new(pages, mark_slots, 4, OpenPageRows::CarriedByMark),
+            pending_seals: Arc::clone(&pending_seals),
+            drain_calls: Arc::clone(&drain_calls),
+            fail_next_drain: Arc::clone(&fail_next_drain),
+        };
+        let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let mark_vault = family.inner.make_mark_vault((4 * MARK_BYTES) as u64)?;
+        let mut rt = build_mark_runtime(&family.inner, 8, mark_vault);
+
+        // 1. Capture and vault BMS snapshot S1 (75 tokens = 2 pages) to Host DDR5, freeing all
+        //    GPU KV pages (`free == 4`).
+        let t1: Vec<u32> = (0..75u32).map(|i| 8100 + i).collect();
+        let p1 = cache
+            .admit_cold(&family, t1.len(), t1.len(), |ps| ServingPlacement {
+                len: t1.len(),
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            })?
+            .placement;
+        family.inner.write_live_snapshot(0, &p1.pages, &t1);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &t1, &p1, After::default())?);
+        cache.release(&family, &p1.pages)?;
+        assert_eq!(
+            rt.ensure_free_pages(&mut cache, &family, pages, None)?,
+            EvictStepResult::Sufficient
+        );
+        assert_eq!(cache.pool().free(), pages);
+
+        // 2. Simulate an unrelated BMS request R2 that uses GPU pages, queues async GPU commit
+        //    seals on all of them (stale 0xDD bytes), and terminates WITHOUT a turn snapshot.
+        //    `PrefixCache::release` sees `dirty == false` and does NOT drain the stream.
+        let r2 = cache
+            .admit_cold(&family, pages * PAGE_ROWS, pages * PAGE_ROWS, |ps| ServingPlacement {
+                len: pages * PAGE_ROWS,
+                slot: 1,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            })?
+            .placement;
+        {
+            let mut seals = pending_seals.lock().unwrap();
+            for &pg in &r2.pages {
+                seals.push((pg, 0xDD));
+            }
+        }
+        let drains_before_release = drain_calls.load(Ordering::SeqCst);
+        cache.release(&family, &r2.pages)?;
+        assert_eq!(
+            drain_calls.load(Ordering::SeqCst),
+            drains_before_release,
+            "PrefixCache::release with dirty == false must reproduce the non-draining release path"
+        );
+        assert_eq!(
+            pending_seals.lock().unwrap().len(),
+            pages,
+            "async BMS seals must still be queued on the GPU stream after non-dirty release"
+        );
+        assert_eq!(cache.pool().free(), pages);
+
+        // 3. Returning S1 request: first inject a `family.drain()` failure to verify fail-closed
+        //    behavior with zero destination pages leaked and zero restores admitted.
+        let mut q1 = t1.clone();
+        q1.extend_from_slice(&[9991, 9992]);
+        let hit = rt
+            .match_vaulted_prefix(&q1, &[], true, &family.record_format(), None)
+            .expect("vaulted BMS snapshot S1 must match");
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), PAGE_ROWS);
+        let lease = reserve.lease(q1.len(), 16, 1, 256).unwrap();
+
+        fail_next_drain.store(true, Ordering::SeqCst);
+        let drain_err = rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            None,
+            false,
+            hit.snapshot_id,
+            |ps| ServingPlacement {
+                len: 0,
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            },
+        );
+        assert!(
+            matches!(drain_err, Err(KvPagingError::Prefix(ref msg)) if msg.contains("injected GPU stream drain failure")),
+            "begin_vaulted_restore must fail closed on family.drain() error"
+        );
+        assert_eq!(cache.pool().free(), pages, "drain failure must not leak card pages");
+        assert!(rt.coordinator().active_restore_ids().is_empty());
+        assert_eq!(pending_seals.lock().unwrap().len(), pages);
+
+        // 4. Retry `begin_vaulted_restore` with healthy `family.drain()`: unconditional drain MUST
+        //    flush every pending BMS seal BEFORE any restore copy starts, so once the vaulted
+        //    restore lands, NO late seal remains queued and every restored KV + mark byte matches.
+        let drains_before_restore = drain_calls.load(Ordering::SeqCst);
+        let (conv_id, mut p1_restored) = match rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            None,
+            false,
+            hit.snapshot_id,
+            |ps| ServingPlacement {
+                len: 0,
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            },
+        )? {
+            BeginRestoreOutcome::Admitted { conversation_id, placement, .. } => {
+                (conversation_id, placement)
+            }
+            BeginRestoreOutcome::Waiting => anyhow::bail!("expected Admitted, got Waiting"),
+            BeginRestoreOutcome::SnapshotUnavailable => {
+                anyhow::bail!("expected Admitted, got SnapshotUnavailable")
+            }
+        };
+        assert_eq!(
+            drain_calls.load(Ordering::SeqCst),
+            drains_before_restore + 1,
+            "begin_vaulted_restore must unconditionally call family.drain() before restore fetch"
+        );
+        assert!(
+            pending_seals.lock().unwrap().is_empty(),
+            "all pending async BMS seals must have completed before restore fetch writes destination pages"
+        );
+
+        // Complete the restore and verify every KV row and positional mark is intact (no 0xDD overwrite).
+        let mut ready_meta = None;
+        let mut reached_ready = false;
+        for _ in 0..8 {
+            let rep = rt.poll_and_step(&mut cache, &family)?;
+            for comp in rep.completions {
+                match comp {
+                    RestoreCompletion::Ready { conversation_id, meta, resume, .. }
+                        if conversation_id == conv_id =>
+                    {
+                        assert_eq!(resume, t1.len());
+                        ready_meta = meta;
+                        reached_ready = true;
+                        break;
+                    }
+                    RestoreCompletion::Failed { reason, .. } => {
+                        anyhow::bail!("unexpected restore failure: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            if reached_ready {
+                break;
+            }
+        }
+        assert!(reached_ready, "S1 restore must reach Ready");
+        let plan1 = exact_restore_plan(&cache, t1.len(), q1.len());
+        let ctx1 = RestoreContext { native_tokens: &q1, media: &[], approximate_from: None };
+        rt.apply_ready_restore(
+            conv_id,
+            &mut cache,
+            &family,
+            &mut p1_restored,
+            ready_meta.as_ref(),
+            &plan1,
+            &ctx1,
+        )?;
+        assert_eq!(p1_restored.len, t1.len());
+        assert_eq!(family.inner.live_slot_marks.lock().unwrap()[0], family.inner.expected_mark(&t1));
+        {
+            let kv = family.inner.kv_mem.lock().unwrap();
+            for (pos, &tok) in t1.iter().enumerate() {
+                let pg = p1_restored.pages[pos / PAGE_ROWS] as usize;
+                let row = pos % PAGE_ROWS;
+                let off = pg * LATENT_PAGE_BYTES + row * LATENT_ROW_BYTES;
+                assert_eq!(
+                    &kv[off..off + LATENT_ROW_BYTES],
+                    &expected_latent_row(tok, pos)[..],
+                    "restored KV row {pos} must not be overwritten by late BMS seal"
+                );
+            }
+        }
+        cache.release(&family, &p1_restored.pages)?;
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(cache.pool().free(), pages);
+        Ok(())
+    }
 }
