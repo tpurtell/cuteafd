@@ -33,6 +33,9 @@
 mod plan;
 #[path = "fitq2_mtp.rs"]
 mod mtp;
+#[path = "fitq2_expert_cache.rs"]
+mod expert_cache;
+pub use expert_cache::*;
 pub use mtp::{MtpQuantized, MtpNative, MtpNativeFormat};
 pub use plan::*;
 
@@ -2390,11 +2393,49 @@ pub fn resolve_decode_and<T>(
     external_draft: Option<Fitq2ExternalDraftBank<'_>>,
     bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification, &[usize]) -> Result<T>,
 ) -> Result<((Qwen4Fitq2Topology, ProgramBankVerification, T), Option<String>)> {
+    resolve_decode_and_swap(
+        catalog,
+        topology,
+        manifest_path,
+        decode,
+        prefill,
+        spark_reply,
+        rank_sms,
+        external_draft,
+        false,
+        bind,
+    )
+}
+
+/// Variant of [`resolve_decode_and`] that also forces `rtx-tp1` routed program bank verification
+/// when `require_rtx_routed` is `true` (e.g. `EXPERT_SWAP_BOUNDARY=static|on` with
+/// `onboard_layers == 0`, where GPU 0 mounts partial experts at decode capacity).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_decode_and_swap<T>(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    decode: fitq_decode::Request,
+    prefill: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+    require_rtx_routed: bool,
+    bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification, &[usize]) -> Result<T>,
+) -> Result<((Qwen4Fitq2Topology, ProgramBankVerification, T), Option<String>)> {
     let rank_sms = coordinator_sms(rank_sms, topology.rtx_ranks);
     decode.resolve(|decode| {
         let topology = topology.clone().with_decode(catalog, decode)?;
-        let mut bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, &rank_sms,
-            external_draft)?;
+        let mut bank = verify_program_bank_with_draft_and_swap(
+            catalog,
+            &topology,
+            manifest_path,
+            prefill,
+            spark_reply,
+            &rank_sms,
+            external_draft,
+            require_rtx_routed,
+        )?;
         let draft = bind(&topology, &mut bank, &rank_sms)?;
         Ok((topology, bank, draft))
     })
@@ -2412,6 +2453,32 @@ pub fn verify_program_bank_with_draft(
     spark_reply: SparkReplyFormat,
     rank_sms: &[usize],
     external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+) -> Result<ProgramBankVerification> {
+    verify_program_bank_with_draft_and_swap(
+        catalog,
+        topology,
+        manifest_path,
+        request,
+        spark_reply,
+        rank_sms,
+        external_draft,
+        false,
+    )
+}
+
+/// Variant of [`verify_program_bank_with_draft`] that additionally requires `rtx-tp1` routed
+/// program bank verification when `require_rtx_routed` is `true` (used by `#1576`
+/// `EXPERT_SWAP_BOUNDARY=static|on` when `onboard_layers == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_program_bank_with_draft_and_swap(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    request: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+    require_rtx_routed: bool,
 ) -> Result<ProgramBankVerification> {
     ensure!(
         manifest_path.is_file(),
@@ -2510,7 +2577,8 @@ pub fn verify_program_bank_with_draft(
         spark_reply,
     )?;
 
-    // 3. Verify RTX routed program bank when any layers are onboarded.
+    // 3. Verify RTX routed program bank when any layers are onboarded OR when
+    //    EXPERT_SWAP_BOUNDARY=static|on will mount partial experts on GPU 0.
     let mut int8 = Int8Programs::default();
     let mut resolved_tile_order = TileOrder::default();
     let layout = |part: &Qwen4Fitq2RankPartition, spark| RoutedLayout {
@@ -2522,14 +2590,32 @@ pub fn verify_program_bank_with_draft(
     };
     let rtx_layout = layout(&rtx_part0, false);
     let mut rtx_layouts = Vec::new();
-    let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
-    if topology.onboard_layers > 0 {
+    let check_rtx_routed = topology.onboard_layers > 0 || require_rtx_routed;
+    let rtx_rows = if topology.onboard_layers > 0 {
+        topology.bound_rows()
+    } else {
+        topology.decode_rows
+    };
+    let rtx_prefill = if topology.onboard_layers > 0 {
+        resolved_prefill.rtx_routed
+    } else {
+        Policy::Exact
+    };
+    let rtx_programs = topology.routed_programs(catalog.routed, rtx_prefill);
+    let rtx_bank_caps = if topology.onboard_layers > 0 {
+        capacities.clone()
+    } else {
+        let ladder = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE);
+        let prog_caps = rtx_programs.capacities(ladder, rtx_rows)?;
+        ladder.capacities(*prog_caps.last().context("no RTX routed capacity")? as usize)?
+    };
+    if check_rtx_routed {
         ensure!(
             rtx_dir.is_dir(),
             "missing Qwen4 MoE FITQ 2.0 RTX layout directory {}",
             rtx_dir.display()
         );
-        rtx_layout.check_bank(&rtx_dir, &capacities, resolved_prefill.rtx_routed, &mut resolved_tile_order)?;
+        rtx_layout.check_bank(&rtx_dir, &rtx_bank_caps, rtx_prefill, &mut resolved_tile_order)?;
         if topology.decode.routed == Policy::Int8 {
             check_int8_decode(&rtx_layout, &rtx_dir, &mut int8, &mut resolved_tile_order)?;
         }
@@ -2576,7 +2662,7 @@ pub fn verify_program_bank_with_draft(
                 rtx_layout.check_bank(&rtx_dir, &capacities, Policy::Exact, &mut resolved_tile_order)
                     .context("coordinator RTX layout")?;
                 // The Sparks' half comes from the same build: without INT8 experts here it has none either.
-                if topology.decode.routed == Policy::Int8 {
+                if !check_rtx_routed && topology.decode.routed == Policy::Int8 {
                     check_int8_decode(&rtx_layout, &rtx_dir, &mut int8, &mut resolved_tile_order)?;
                 }
             }
@@ -2639,13 +2725,13 @@ pub fn verify_program_bank_with_draft(
     }
     let dense_core_programs = core_charges.programs.clone();
 
-    if topology.onboard_layers > 0 {
+    if check_rtx_routed {
         // A slot package: every program this launch binds is the kernel its capacity needs.
         if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
-            for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
-                let export = programs.export(cap);
-                let value = rtx_layout.check_installed(&rtx_dir, &export, cap, programs.slot_kernel(cap), &mut resolved_tile_order)?;
-                programs.check_export(cap, &value).with_context(|| rtx_dir.join(export).display().to_string())?;
+            for cap in rtx_programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), rtx_rows)? {
+                let export = rtx_programs.export(cap);
+                let value = rtx_layout.check_installed(&rtx_dir, &export, cap, rtx_programs.slot_kernel(cap), &mut resolved_tile_order)?;
+                rtx_programs.check_export(cap, &value).with_context(|| rtx_dir.join(export).display().to_string())?;
             }
         }
         rtx_layouts.push(rtx_part0.layout_name);

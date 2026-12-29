@@ -10,7 +10,7 @@
 
 use super::{
     layer_routed_arena_layout, manifest_shard_inventory_sha256, resolve_bank_prefill_policy,
-    resolve_decode_and, resolve_exact_tensor_layer, MtpNative, MtpNativeFormat,
+    resolve_decode_and_swap, resolve_exact_tensor_layer, MtpNative, MtpNativeFormat,
     Fitq2ExternalDraftBank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
     Qwen4Fitq2RankPartition, Qwen4Fitq2Topology, ResolvedFitq2Prefill, FITQ2_DECODE_ROWS,
     FITQ2_RTX_WORLDS, FITQ2_SPARK_WORLDS,
@@ -2777,6 +2777,28 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         None => (None, None),
     };
 
+    let swap = super::Qwen4ExpertSwapOptions {
+        boundary: layout.expert_swap_boundary,
+        ..Default::default()
+    };
+    if swap.boundary.is_enabled() {
+        if let Err(err) = super::validate_qwen4_expert_swap(
+            &catalog,
+            &topology,
+            None,
+            native || external_drafter.is_some(),
+            &swap,
+        ) {
+            return refusal_plan(
+                format!("{err:#}"),
+                "Use 1xRTX + active Sparks (1/2/4 pure-TP for on, 1/2/4/8 for static), a slot-ABI \
+                 FITQ 2.0 checkpoint with at least one Spark layer, and disable drafters for \
+                 EXPERT_SWAP_BOUNDARY=on (or set EXPERT_SWAP_BOUNDARY=off)."
+                    .into(),
+            );
+        }
+    }
+
     // Verify installed FITQ 2.0 AOT program bank (`fitq_abi == 1` + C5/C6 ABI +
     // 7 compact-core stages + optional DFlash2 `draft_bf16_*` + RTX/Spark `v41_exl3.json` manifests).
     let manifest_path = layout
@@ -2787,7 +2809,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         parsed,
         sequences,
     });
-    let ((topology, bank, mtp), why_exact) = match resolve_decode_and(
+    let ((topology, bank, mtp), why_exact) = match resolve_decode_and_swap(
         &catalog,
         &topology,
         &manifest_path,
@@ -2796,6 +2818,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         spark_reply,
         &rank_sms,
         external_bank,
+        swap.boundary.is_enabled(),
         |topology, bank, sms| {
             native.then(|| bind_mtp_programs(ctx.view, MtpNativeFormat::Fq6, 0, &manifest_path, topology, bank, sms)).transpose()
         },
@@ -2828,6 +2851,21 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             );
         }
     };
+
+    if swap.boundary.is_enabled() {
+        if let Err(err) = super::validate_qwen4_expert_swap(
+            &catalog,
+            &topology,
+            Some(bank.tile_order),
+            native || external_drafter.is_some(),
+            &swap,
+        ) {
+            return refusal_plan(
+                format!("{err:#}"),
+                "Install an InputMajor FITQ 2.0 slot-ABI program bank or set EXPERT_SWAP_BOUNDARY=off.".into(),
+            );
+        }
+    }
 
     // Build exact memory table + `#1061` staging plan and assert byte-for-byte parity.
     let table = Qwen4Fitq2MemoryTable::build(
@@ -2874,8 +2912,13 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
     } else {
         external_drafter.as_ref().map(Fitq2DraftAdmission::ExternalDflash)
     };
+    let admitted_caches = std::cell::RefCell::new(Vec::<(
+        EncoderKind,
+        Option<cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
+    )>::new());
     let (encoder, (mut memory_layout, fits, hints)) = place_tower(homes, text_only, vision, |encoder| {
-        solve_fitq2_memory_layout_with_draft(
+        let admitted = super::solve_fitq2_memory_layout_with_swap(
+            ctx.view,
             &catalog,
             &topology,
             &bank,
@@ -2887,26 +2930,43 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             Fitq2LiveSamples::default(),
             draft_admission,
             Some(encoder),
-        )
+            &swap,
+        )?;
+        admitted_caches
+            .borrow_mut()
+            .push((encoder.kind.clone(), admitted.partial_expert_cache));
+        Ok((admitted.memory_layout, admitted.fits, admitted.hints))
     })?;
+    let partial_expert_cache = admitted_caches
+        .into_inner()
+        .into_iter()
+        .rev()
+        .find(|(kind, _)| *kind == encoder.kind)
+        .and_then(|(_, cache)| cache);
     memory_layout.notes.push(format!("vision {:?}: {}; {} bytes admitted", encoder.kind, encoder.reason, encoder.admitted_bytes()));
 
     // Preserve target-only staging parity. The draft owns two independent
     // arenas, and opens its readers only after the target readers retire.
-    let accounting = if let Some((draft, _)) = &mtp {
-        staging.accounting.with_sequential_load(&draft.accounting()?)?
+    let base_accounting = if let Some(cache) = &partial_expert_cache {
+        super::partial_cache_resident_accounting(&staging, &catalog, cache)?
     } else {
         staging.accounting
     };
+    let accounting = if let Some((draft, _)) = &mtp {
+        base_accounting.with_sequential_load(&draft.accounting()?)?
+    } else {
+        base_accounting
+    };
     let speculator = if native { Some("mtp") } else { external_drafter.as_ref().map(|_| "dflash2") };
-    let unqualified_work_warnings = if layout.inventory {
+    let active_sparks = if topology.has_spark_layers() { sparks } else { 0 };
+    let mut unqualified_work_warnings = if layout.inventory {
         Vec::new()
     } else {
         (crate::plan::families::qwen4_moe::measured::ServingCell {
             config: &ctx.input.checkpoint().config,
             core: ctx.view.mode(),
             rtx,
-            sparks: if topology.has_spark_layers() { sparks } else { 0 },
+            sparks: active_sparks,
             speculator: speculator.unwrap_or("off"),
             kv: layout.qwen_kv,
             fitq_prefill: bank.resolved_prefill.core,
@@ -2915,6 +2975,12 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         })
         .unmeasured()
     };
+    if swap.boundary.is_enabled() {
+        unqualified_work_warnings.push(super::expert_swap_unqualified_warning(
+            swap.boundary,
+            active_sparks,
+        ));
+    }
 
     Ok(Some(ExecutablePlan {
         runtime: RuntimeStatus::Serving,
@@ -3235,6 +3301,43 @@ pub fn solve_fitq2_memory_layout_with_draft(
     draft: Option<Fitq2DraftAdmission<'_>>,
     encoder: Option<&EncoderPlacement>,
 ) -> Result<(MemoryLayout, bool, Vec<Hint>)> {
+    let (memory_layout, fits, hints, _) = solve_fitq2_memory_layout_inner(
+        catalog,
+        topology,
+        bank,
+        table,
+        staging,
+        layout,
+        manifest_path,
+        spark_budget_fallback,
+        live,
+        draft,
+        encoder,
+        None,
+    )?;
+    Ok((memory_layout, fits, hints))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_fitq2_memory_layout_inner(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    bank: &ProgramBankVerification,
+    table: &Qwen4Fitq2MemoryTable,
+    staging: &Qwen4Fitq2StagingPlan,
+    layout: &LayoutOptions,
+    manifest_path: &std::path::Path,
+    spark_budget_fallback: Option<u64>,
+    live: Fitq2LiveSamples<'_>,
+    draft: Option<Fitq2DraftAdmission<'_>>,
+    encoder: Option<&EncoderPlacement>,
+    partial_cache: Option<&super::Fitq2PartialCacheContract>,
+) -> Result<(
+    MemoryLayout,
+    bool,
+    Vec<Hint>,
+    Option<super::Qwen4PartialCacheFallback>,
+)> {
     let native_mtp = match draft {
         Some(Fitq2DraftAdmission::NativeMtp(mtp)) => Some(mtp),
         _ => None,
@@ -3450,6 +3553,29 @@ pub fn solve_fitq2_memory_layout_with_draft(
             add_pinned_pte(&mut extra_fixed_pinned_logical_pte, pinned_bytes)?;
         }
     }
+    if let Some(pc) = partial_cache {
+        ensure!(
+            rtx == 1 && remote,
+            "Qwen4 MoE FITQ 2.0 partial expert cache requires 1 RTX coordinator GPU and active Sparks"
+        );
+        ensure!(
+            pc.pinned_layers == topology.onboard_layers,
+            "Qwen4 MoE FITQ 2.0 partial expert cache pinned_layers ({}) != topology.onboard_layers ({})",
+            pc.pinned_layers,
+            topology.onboard_layers
+        );
+        let masked_delta = super::masked_spark_route_staging_delta(
+            bound_rows,
+            cfg.topk,
+            cfg.hidden,
+            waves,
+        )?;
+        add_pinned_pte(&mut extra_fixed_pinned_logical_pte, masked_delta)?;
+        if let Some(online) = &pc.online {
+            add_pinned_pte(&mut extra_fixed_pinned_logical_pte, online.lane_meta_stage_bytes)?;
+            add_pinned_pte(&mut extra_fixed_pinned_logical_pte, online.pull_words_bytes)?;
+        }
+    }
 
     // Shared 2-RTX residual hop layout, TP2/terminal peer exchange, and Spark intake owners.
     let hop_layout = if rtx == 2 {
@@ -3509,6 +3635,8 @@ pub fn solve_fitq2_memory_layout_with_draft(
     let mut rtx_data: Vec<RankSolveData> = Vec::with_capacity(rtx);
     let mut hints = Vec::new();
     let mut fits = true;
+    let mut rtx_shortfall: Option<String> = None;
+    let mut spark_shortfall: Option<String> = None;
 
     for rank in 0..rtx {
         let physical = layout.rtx_bytes[rank];
@@ -3623,15 +3751,91 @@ pub fn solve_fitq2_memory_layout_with_draft(
             push_req(&mut device_requests, rtx_mem.exact_weight_bytes);
         }
 
-        rtx_mem.append_routed_items(&mut items);
-        if let Some(arena) = &rtx_mem.routed_arena {
-            push_req(&mut device_requests, arena.bytes() as u64);
-        }
-        for &bytes in &rtx_mem.routed_workspace_requests {
-            push_req(&mut device_requests, bytes);
-        }
-        if let Some(ws) = rtx_mem.routed_workspace {
-            push_req(&mut device_requests, ws.requests[1] as u64);
+        if let Some(pc) = partial_cache.filter(|_| rank == 0) {
+            if let Some(arena) = &pc.arena_layout {
+                let bytes = arena.bytes() as u64;
+                items.push(MemoryItem::new(
+                    Category::Experts,
+                    cuteafd_core::expert_cache::OWNER_CACHE_ARENA,
+                    format!("fitq2-{}", rtx_mem.partition.layout_name),
+                    bytes,
+                    Basis::Exact,
+                ));
+                push_req(&mut device_requests, bytes);
+            }
+            if pc.card_workspace[0] > 0 {
+                items.push(MemoryItem::new(
+                    Category::Experts,
+                    "FITQ2 RTX routed scratch",
+                    pc.rtx_routed_policy.label(),
+                    pc.card_workspace[0],
+                    Basis::Exact,
+                ));
+            }
+            for &bytes in &pc.card_scratch {
+                push_req(&mut device_requests, bytes);
+            }
+            if pc.card_workspace[1] > 0 {
+                items.push(MemoryItem::new(
+                    Category::Experts,
+                    "FITQ2 RTX routed output",
+                    "fp32",
+                    pc.card_workspace[1],
+                    Basis::Exact,
+                ));
+                push_req(&mut device_requests, pc.card_workspace[1]);
+            }
+            if pc.split.bitset_bytes > 0 {
+                items.push(MemoryItem::new(
+                    Category::Workspace,
+                    cuteafd_core::expert_cache::OWNER_LANE_META,
+                    "residency-bitsets",
+                    pc.split.bitset_bytes,
+                    Basis::Exact,
+                ));
+                push_req(&mut device_requests, pc.split.bitset_bytes);
+            }
+            let split_work_total = pc
+                .split
+                .split_rtx_ids_bytes
+                .checked_add(pc.split.split_cold_masks_bytes)
+                .and_then(|v| v.checked_add(pc.split.split_hot_shared_bytes))
+                .context("FITQ 2.0 partial split work overflow")?;
+            if split_work_total > 0 {
+                items.push(MemoryItem::new(
+                    Category::Workspace,
+                    cuteafd_core::expert_cache::OWNER_SPLIT_WORK,
+                    format!("m{}", topology.decode_rows),
+                    split_work_total,
+                    Basis::Exact,
+                ));
+                push_req(&mut device_requests, pc.split.split_rtx_ids_bytes);
+                push_req(&mut device_requests, pc.split.split_cold_masks_bytes);
+                push_req(&mut device_requests, pc.split.split_hot_shared_bytes);
+            }
+            if let Some(online) = &pc.online {
+                if online.pull_area_raw_bytes > 0 {
+                    items.push(MemoryItem::new(
+                        Category::Experts,
+                        cuteafd_core::expert_cache::OWNER_PULL_AREA,
+                        format!("k_stage={}", online.k_stage),
+                        online.pull_area_raw_bytes,
+                        Basis::Exact,
+                    ));
+                    push_req(&mut device_requests, online.pull_area_raw_bytes);
+                }
+            }
+        } else {
+            rtx_mem.append_routed_items(&mut items);
+            if let Some(arena) = &rtx_mem.routed_arena {
+                push_req(&mut device_requests, arena.bytes() as u64);
+            }
+            for &bytes in &rtx_mem.routed_workspace_requests {
+                push_req(&mut device_requests, bytes);
+            }
+            if let Some(ws) = rtx_mem.routed_workspace {
+                push_req(&mut device_requests, ws.requests[1] as u64);
+            }
         }
 
         items.push(MemoryItem::new(
@@ -3943,7 +4147,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
             entries > 0,
             host_cache_active,
             rank == 0 && external_dflash.is_some_and(MoeDrafter::push_mount),
-        );
+        ) + u64::from(rank == 0 && partial_cache.is_some_and(|pc| pc.online.is_some()));
         let stream_slab_bytes = cuda_stream_slab_bytes(stream_peak)
             .map_err(|e| anyhow::anyhow!("FITQ 2.0 driver stream slabs: {e}"))?;
         if stream_slab_bytes > 0 {
@@ -4205,6 +4409,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
                     rd.cap,
                 ),
             };
+            rtx_shortfall.get_or_insert_with(|| what.clone());
             hints.push(Hint {
                 what,
                 how: "Free VRAM from other CUDA processes, use larger RTX memory, add a second \
@@ -4292,11 +4497,13 @@ pub fn solve_fitq2_memory_layout_with_draft(
             if req_units > max_units {
                 fits = false;
                 let raw = pool_policy.raw_requested().unwrap_or(requested_tokens);
+                let what = format!(
+                    "Qwen4 MoE FITQ 2.0 pinned KV pool ({raw} tokens / {req_units} units) \
+                     exceeds available RTX capacity ({max_units} units)"
+                );
+                rtx_shortfall.get_or_insert_with(|| what.clone());
                 hints.push(Hint {
-                    what: format!(
-                        "Qwen4 MoE FITQ 2.0 pinned KV pool ({raw} tokens / {req_units} units) \
-                         exceeds available RTX capacity ({max_units} units)"
-                    ),
+                    what,
                     how: "Lower --pool-tokens or offload routed experts to Sparks.".into(),
                 });
                 max_units
@@ -4316,19 +4523,21 @@ pub fn solve_fitq2_memory_layout_with_draft(
         let minimum_units = floor_tokens.div_ceil(unit_rows);
         if chosen_units < minimum_units {
             fits = false;
+            let what = if context.required() > 0 && pool_tokens < context.required() {
+                format!(
+                    "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) cannot hold \
+                     requested context ({} tokens)",
+                    context.required()
+                )
+            } else {
+                format!(
+                    "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) is below \
+                     KV_MIN_TOKENS ({floor_tokens} tokens)"
+                )
+            };
+            rtx_shortfall.get_or_insert_with(|| what.clone());
             hints.push(Hint {
-                what: if context.required() > 0 && pool_tokens < context.required() {
-                    format!(
-                        "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) cannot hold \
-                         requested context ({} tokens)",
-                        context.required()
-                    )
-                } else {
-                    format!(
-                        "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) is below \
-                         KV_MIN_TOKENS ({floor_tokens} tokens)"
-                    )
-                },
+                what,
                 how: "Lower KV_MIN_TOKENS / --context-tokens, free RTX VRAM, or offload routed \
                       experts to Sparks."
                     .into(),
@@ -4337,8 +4546,10 @@ pub fn solve_fitq2_memory_layout_with_draft(
     }
     if chosen_units == 0 && fits {
         fits = false;
+        let what = "Qwen4 MoE FITQ 2.0 leaves zero room for GQA KV pool on RTX".to_owned();
+        rtx_shortfall.get_or_insert_with(|| what.clone());
         hints.push(Hint {
-            what: "Qwen4 MoE FITQ 2.0 leaves zero room for GQA KV pool on RTX".into(),
+            what,
             how: "Add RTX memory or offload routed experts to 1/2/4/8 Sparks.".into(),
         });
     }
@@ -4439,10 +4650,12 @@ pub fn solve_fitq2_memory_layout_with_draft(
         let effective_cap = match policy.spark_cap {
             Some(cap) if cap == 0 || cap > physical => {
                 fits = false;
+                let what = format!(
+                    "SPARK_MEMORY_CAP ({cap}) exceeds Spark rank {rank} physical capacity ({physical})"
+                );
+                spark_shortfall.get_or_insert_with(|| what.clone());
                 hints.push(Hint {
-                    what: format!(
-                        "SPARK_MEMORY_CAP ({cap}) exceeds Spark rank {rank} physical capacity ({physical})"
-                    ),
+                    what,
                     how: "Set SPARK_MEMORY_CAP within physical Spark memory.".into(),
                 });
                 physical
@@ -4451,6 +4664,32 @@ pub fn solve_fitq2_memory_layout_with_draft(
             None => physical,
         };
         let mut items = spark_mem.memory_items();
+        let online_spark_extra = if let Some(online) = partial_cache.and_then(|pc| pc.online.as_ref()) {
+            if online.spark_export_arena_bytes > 0 {
+                items.push(MemoryItem::new(
+                    Category::Experts,
+                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                    "fitq2-online-export",
+                    online.spark_export_arena_bytes,
+                    Basis::Exact,
+                ));
+            }
+            if online.spark_export_reg_bytes > 0 {
+                items.push(MemoryItem::new(
+                    Category::Transport,
+                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
+                    "fitq2-online-export-mr",
+                    online.spark_export_reg_bytes,
+                    Basis::Exact,
+                ));
+            }
+            online
+                .spark_export_arena_bytes
+                .checked_add(online.spark_export_reg_bytes)
+                .context("FITQ 2.0 online Spark export byte overflow")?
+        } else {
+            0
+        };
         // The worker loads its tower before the experts. The live baseline is
         // reconciled to before media, so price it once at every peak.
         let vision_bytes = if let Some(tower) = tower.filter(|tower| tower.spark_ranks().contains(&rank)) {
@@ -4510,6 +4749,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
             .and_then(|v| v.checked_add(spark_mem.load_staging_bytes))
             .and_then(|v| v.checked_add(resident_baseline_bytes))
             .and_then(|v| v.checked_add(vision_bytes))
+            .and_then(|v| v.checked_add(online_spark_extra))
             .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark load peak overflow")?;
         let spark_staging_transient = staging
@@ -4522,18 +4762,21 @@ pub fn solve_fitq2_memory_layout_with_draft(
             .and_then(|v| v.checked_add(spark_staging_transient))
             .and_then(|v| v.checked_add(resident_baseline_bytes))
             .and_then(|v| v.checked_add(vision_bytes))
+            .and_then(|v| v.checked_add(online_spark_extra))
             .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark staging peak overflow")?;
         let peak_need = serving_total.max(load_peak_total).max(staging_peak_total);
         if peak_need > effective_cap {
             fits = false;
+            let what = format!(
+                "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) requires {peak_need} bytes \
+                 (serving {serving_total}, load peak {load_peak_total}, #1061 transient peak {spark_staging_transient}) \
+                 > budget {effective_cap} bytes",
+                spark_mem.partition.layout_name
+            );
+            spark_shortfall.get_or_insert_with(|| what.clone());
             hints.push(Hint {
-                what: format!(
-                    "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) requires {peak_need} bytes \
-                     (serving {serving_total}, load peak {load_peak_total}, #1061 transient peak {spark_staging_transient}) \
-                     > budget {effective_cap} bytes",
-                    spark_mem.partition.layout_name
-                ),
+                what,
                 how: "Use more Spark ranks (1, 2, 4, or 8) or increase Spark memory budget.".into(),
             });
         }
@@ -4589,6 +4832,24 @@ pub fn solve_fitq2_memory_layout_with_draft(
         staging_peak
     )];
 
+    let shortfall = if !fits {
+        if let Some(detail) = spark_shortfall {
+            Some(super::Qwen4PartialCacheFallback::SparkCapacityShortfall { detail })
+        } else if let Some(detail) = rtx_shortfall {
+            Some(super::Qwen4PartialCacheFallback::CardVramShortfall { detail })
+        } else {
+            Some(super::Qwen4PartialCacheFallback::HostOrOtherShortfall {
+                detail: hints
+                    .iter()
+                    .map(|h| h.what.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            })
+        }
+    } else {
+        None
+    };
+
     Ok((
         MemoryLayout {
             devices,
@@ -4598,6 +4859,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
         },
         fits,
         hints,
+        shortfall,
     ))
 }
 

@@ -213,6 +213,8 @@ impl LocalRouted<'_> {
 
 /// All-local and all-Spark are endpoints of the same admitted hybrid.
 pub struct HybridExperts<'a> {
+    /// First before `local`: `OnlineStepDriver`'s `GpuRepackExecutor` drops before the weight arena.
+    pub partial: Option<RefCell<super::expert_cache::PartialExpertCache<'a>>>,
     pub local: Option<LocalRouted<'a>>,
     pub local_layers: Vec<usize>,
     pub transport: Vec<RefCell<SparkLink<'a>>>,
@@ -2762,9 +2764,35 @@ impl<'a> Qwen4Engine<'a> {
         placement: &cuteafd_loader_placement::placement::Placement, spec: cuteafd_loader_placement::placement::HopSpec) -> Result<()> {
         let planned = placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
             (assignment.experts != cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
-        ensure!(experts.local_layers == planned
-            && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == planned,
-            "Qwen resident expert IDs differ from admitted homes");
+        if let Some(partial) = &experts.partial {
+            let partial = partial.borrow();
+            ensure!(
+                self.gdn_banks.len() == 1 && !experts.transport.is_empty(),
+                "Qwen partial expert cache requires 1 coordinator GPU and active Sparks"
+            );
+            ensure!(
+                experts.local_layers == planned,
+                "Qwen resident expert IDs differ from admitted whole-pinned homes"
+            );
+            let mut expected_whole = planned.clone();
+            for &layer_id in partial.layers.keys() {
+                ensure!(
+                    expected_whole.binary_search(&layer_id).is_err(),
+                    "Qwen partial expert layer {layer_id} overlaps whole-pinned layer"
+                );
+                expected_whole.push(layer_id);
+            }
+            expected_whole.sort_unstable();
+            ensure!(
+                matches!(&experts.local, Some(LocalRouted::Whole(_)))
+                    && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == expected_whole,
+                "Qwen partial expert cache Whole layers differ from admitted pinned+partial union"
+            );
+        } else {
+            ensure!(experts.local_layers == planned
+                && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == planned,
+                "Qwen resident expert IDs differ from admitted homes");
+        }
         validate_moe_mtp_mode(
             self.cfg.architecture,
             matches!(&experts.mtp, Some(MtpExperts::Tp2(_))),
@@ -3317,6 +3345,113 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
+    pub fn has_online_expert_cache(&self) -> bool {
+        matches!(
+            &self.experts,
+            Some(Experts::Hybrid(experts))
+                if experts.partial.as_ref().is_some_and(|p| p.borrow().has_online())
+        )
+    }
+
+    pub fn online_expert_cache_telemetry(
+        &self,
+    ) -> Option<crate::shared::experts::cache::OnlineCacheTelemetry> {
+        let Some(Experts::Hybrid(experts)) = &self.experts else {
+            return None;
+        };
+        experts.partial.as_ref()?.borrow().telemetry()
+    }
+
+    /// Legal step-boundary hook (`EXPERT_SWAP_BOUNDARY=on`), guarded by live-state + fail-closed
+    /// terminal shutdown on error or panic.
+    pub fn tick_online_expert_cache_guarded(&self) -> Result<()> {
+        if !self.has_online_expert_cache() {
+            return Ok(());
+        }
+        self.require_live()?;
+        struct PanicGuard<'e, 'a>(&'e Qwen4Engine<'a>, bool);
+        impl Drop for PanicGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.shutdown_submission();
+                }
+            }
+        }
+        let mut guard = PanicGuard(self, false);
+        match self.tick_online_expert_cache() {
+            Ok(()) => {
+                guard.1 = true;
+                Ok(())
+            }
+            Err(err) => {
+                guard.1 = true;
+                self.shutdown_submission()?;
+                Err(err)
+            }
+        }
+    }
+
+    fn tick_online_expert_cache(&self) -> Result<()> {
+        let Some(Experts::Hybrid(experts)) = &self.experts else {
+            return Ok(());
+        };
+        let Some(partial) = &experts.partial else {
+            return Ok(());
+        };
+        partial.borrow_mut().tick()
+    }
+
+    fn drain_online_repack_shutdown(&self) -> Result<()> {
+        let Some(Experts::Hybrid(experts)) = &self.experts else {
+            return Ok(());
+        };
+        let Some(partial) = &experts.partial else {
+            return Ok(());
+        };
+        self.gdn_banks[0]
+            .device
+            .run(|| partial.borrow().drain_repack_shutdown())
+    }
+
+    /// Before layer 0 / CUDA graph replay of a decode step on GPU 0: sync any changed online swap
+    /// metadata via ring-framed stream-ordered copies (zero `stream.drain()`).
+    ///
+    /// # Safety
+    /// Forwarded to [`super::expert_cache::PartialExpertCache::begin_step`] on GPU 0's live decode stream.
+    unsafe fn begin_online_expert_step(
+        &self,
+        stream: *mut c_void,
+    ) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+        let Some(Experts::Hybrid(experts)) = &self.experts else {
+            return Ok(None);
+        };
+        let Some(partial) = &experts.partial else {
+            return Ok(None);
+        };
+        // SAFETY: forwarded from caller.
+        unsafe { partial.borrow_mut().begin_step(stream) }
+    }
+
+    /// After a decode step completes submission on GPU 0: record the matching non-blocking GPU
+    /// completion event on `stream`.
+    ///
+    /// # Safety
+    /// Forwarded to [`super::expert_cache::PartialExpertCache::end_step`] on GPU 0's live decode stream.
+    unsafe fn end_online_expert_step(
+        &self,
+        token: Option<(crate::shared::experts::cache::SwapEpoch, usize)>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(Experts::Hybrid(experts)) = &self.experts else {
+            return Ok(());
+        };
+        let Some(partial) = &experts.partial else {
+            return Ok(());
+        };
+        // SAFETY: forwarded from caller.
+        unsafe { partial.borrow_mut().end_step(token, stream) }
+    }
+
     pub fn require_live(&self) -> Result<()> {
         use crate::shared::peer_split::{TerminalPeerError, TerminalState};
         if self.terminal.get() != TerminalState::Active {
@@ -3345,7 +3480,14 @@ impl<'a> Qwen4Engine<'a> {
                 }
                 Ok(())
             },
-            ranks: || self.drain_state(),
+            ranks: || {
+                self.drain_state()?;
+                if let Err(err) = self.drain_online_repack_shutdown() {
+                    self.library.quarantine_module_after_failed_drain();
+                    return Err(err);
+                }
+                Ok(())
+            },
             links: || {
                 if let Some(Experts::Hybrid(experts)) = &self.experts { for link in &experts.transport { link.try_borrow_mut()?.terminal_quiesce()?; } }
                 Ok(())
@@ -3381,6 +3523,10 @@ impl<'a> Qwen4Engine<'a> {
     /// has issued, and its upload fence precedes this stream's drain.
     fn cancel_submission(&self, kind: crate::shared::experts::rtx::pair::Recovery) -> Result<()> {
         use crate::shared::experts::rtx::pair::Recovery;
+        ensure!(
+            !self.has_online_expert_cache(),
+            "Qwen online expert cache steps cannot recover without terminal drain"
+        );
         if kind == Recovery::HostGather {
             ensure!(self.gdn_banks.len() == 1 && self.hops.is_none()
                 && !self.has_sparks(),
@@ -4444,6 +4590,11 @@ impl<'a> Qwen4Engine<'a> {
 
     fn verify_step(&self, sequences: &mut [(&mut Qwen4Placement, &[u32])], on_layer: LayerHook<'_>,
         spec: bool, graphs: bool) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            !(spec && self.has_online_expert_cache()),
+            "Qwen4 MoE EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance"
+        );
         self.last_verify.clear();
         if let Some(bms) = &self.bms { bms.require_idle()?; }
         let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
@@ -4924,67 +5075,101 @@ impl<'a> Qwen4Engine<'a> {
         self.stage_embedding(w, tokens, HC, &w.streams[0], graphed && tables.header.is_none())?;
         self.inject_media(w, media, &tables.seq_first, &w.streams[0], t, HC)?;
         let rows = Scalar::I32(t as i32);
-        if graphed {
-            return self.decode_graphed(w, tables, t, rows, logit_rows);
-        }
-        let cap = if tables.decode { self.decode_cap() } else { "m4096" };
-        let layers = &self.weights.layers;
-        let mut cur = 0usize;
-        let spec = tables.spec;
-        if self.cfg.ple_layers.contains(&0) {
-            self.finish_ple(w)?;
-        }
-        self.enter(w, &mut cur, None, &layers[0], 0, rows, spec)?;
-        for (index, layer) in layers.iter().enumerate() {
-            match layer.attention {
-                Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, cap, spec)?,
-                Qwen4Attention::Full => self.full(w, index, layer, rows, cap, tables, visit)?,
-            }
-            // Attention back into the streams, then the MLP site's input.
-            self.post_pre(w, cur, layer, "mlp", rows)?;
-            cur ^= 1;
-            self.moe(w, index, layer, t, rows, tables.decode)?;
-            let forced_rows = forced.map(|f| f(index)).transpose()?.flatten();
-            match layers.get(index + 1) {
-                Some(next) => {
-                    let has_ple = self.cfg.ple_layers.contains(&(index + 1));
-                    if has_ple || on_layer.is_some() || forced_rows.is_some() {
-                        // Materialize this layer's output first (PLE and hooks see it).
-                        self.post(w, &mut cur, rows)?;
-                        if let Some(on_layer) = on_layer.as_mut() {
-                            on_layer(index, &self.download(&w.streams[cur], t * HC * row)?)?;
-                        }
-                        if let Some(rows_forced) = forced_rows {
-                            ensure!(rows_forced.len() == t * HC * row, "teacher-forced streams of the wrong size");
-                            self.library.copy_h2d(cuteafd_ffi::CuteafdDeviceBuffer { bytes: rows_forced.len(),
-                                ..w.streams[cur].buffer }, &rows_forced)?;
-                        }
-                        if has_ple {
-                            self.finish_ple(w)?;
-                        }
-                        self.enter(w, &mut cur, None, next, index + 1, rows, spec)?;
-                    } else {
-                        self.enter(w, &mut cur, Some(()), next, index + 1, rows, spec)?;
-                    }
-                }
-                None => {
-                    self.post(w, &mut cur, rows)?;
-                    if let Some(on_layer) = on_layer.as_mut() {
-                        on_layer(index, &self.download(&w.streams[cur], t * HC * row)?)?;
-                    }
+        let online_token = if tables.decode {
+            // SAFETY: `self.execution_stream()` is GPU 0's live decode stream; `end_online_expert_step`
+            // runs on the same stream before returning, and any error drains/terminates the engine
+            // immediately so no unfinished epoch or ring slot can leak across steps.
+            match unsafe { self.begin_online_expert_step(self.execution_stream()) } {
+                Ok(token) => token,
+                Err(err) => {
+                    self.shutdown_submission()?;
+                    return Err(err);
                 }
             }
-            crate::shared::console::layer_mark(index);
+        } else {
+            None
+        };
+        let step_result = if graphed {
+            self.decode_graphed(w, tables, t, rows, logit_rows)
+        } else {
+            let cap = if tables.decode { self.decode_cap() } else { "m4096" };
+            let layers = &self.weights.layers;
+            let mut cur = 0usize;
+            let spec = tables.spec;
+            (|| -> Result<Option<DeviceLogits>> {
+                if self.cfg.ple_layers.contains(&0) {
+                    self.finish_ple(w)?;
+                }
+                self.enter(w, &mut cur, None, &layers[0], 0, rows, spec)?;
+                for (index, layer) in layers.iter().enumerate() {
+                    match layer.attention {
+                        Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, cap, spec)?,
+                        Qwen4Attention::Full => self.full(w, index, layer, rows, cap, tables, visit)?,
+                    }
+                    // Attention back into the streams, then the MLP site's input.
+                    self.post_pre(w, cur, layer, "mlp", rows)?;
+                    cur ^= 1;
+                    self.moe(w, index, layer, t, rows, tables.decode)?;
+                    let forced_rows = forced.map(|f| f(index)).transpose()?.flatten();
+                    match layers.get(index + 1) {
+                        Some(next) => {
+                            let has_ple = self.cfg.ple_layers.contains(&(index + 1));
+                            if has_ple || on_layer.is_some() || forced_rows.is_some() {
+                                // Materialize this layer's output first (PLE and hooks see it).
+                                self.post(w, &mut cur, rows)?;
+                                if let Some(on_layer) = on_layer.as_mut() {
+                                    on_layer(index, &self.download(&w.streams[cur], t * HC * row)?)?;
+                                }
+                                if let Some(rows_forced) = forced_rows {
+                                    ensure!(rows_forced.len() == t * HC * row, "teacher-forced streams of the wrong size");
+                                    self.library.copy_h2d(cuteafd_ffi::CuteafdDeviceBuffer { bytes: rows_forced.len(),
+                                        ..w.streams[cur].buffer }, &rows_forced)?;
+                                }
+                                if has_ple {
+                                    self.finish_ple(w)?;
+                                }
+                                self.enter(w, &mut cur, None, next, index + 1, rows, spec)?;
+                            } else {
+                                self.enter(w, &mut cur, Some(()), next, index + 1, rows, spec)?;
+                            }
+                        }
+                        None => {
+                            self.post(w, &mut cur, rows)?;
+                            if let Some(on_layer) = on_layer.as_mut() {
+                                on_layer(index, &self.download(&w.streams[cur], t * HC * row)?)?;
+                            }
+                        }
+                    }
+                    crate::shared::console::layer_mark(index);
+                }
+                self.last_streams.set((tables.decode, cur));
+                if layers.len() < self.cfg.layers {
+                    self.drain_partial_step()?;
+                    return Ok(None);
+                }
+                if logit_rows > 0 {
+                    self.head(w, &w.streams[cur], t, rows, logit_rows)?;
+                }
+                Ok(Some(self.device_logits(w, logit_rows, false)))
+            })()
+        };
+        match step_result {
+            Ok(output) => {
+                // SAFETY: paired with `begin_online_expert_step` on the same live stream;
+                // terminate/drain immediately on error so no ring slot leaks.
+                if let Err(err) = unsafe { self.end_online_expert_step(online_token, self.execution_stream()) } {
+                    self.shutdown_submission()?;
+                    return Err(err);
+                }
+                Ok(output)
+            }
+            Err(err) => {
+                if online_token.is_some() {
+                    self.shutdown_submission()?;
+                }
+                Err(err)
+            }
         }
-        self.last_streams.set((tables.decode, cur));
-        if layers.len() < self.cfg.layers {
-            self.drain_partial_step()?;
-            return Ok(None);
-        }
-        if logit_rows > 0 {
-            self.head(w, &w.streams[cur], t, rows, logit_rows)?;
-        }
-        Ok(Some(self.device_logits(w, logit_rows, false)))
     }
 
     fn stage_step_tables(&self, w: &Workspace<'_>, tables: &StepTables) -> Result<()> {
@@ -6068,6 +6253,17 @@ impl<'a> Qwen4Engine<'a> {
         match self.experts.as_ref().context("MoE layer without experts")? {
             Experts::Hybrid(experts) if index < self.cfg.layers => {
                 if !experts.local_layer(index) {
+                    if decode && self.active_owner.get() == 0 {
+                        if let Some((bitset_off, skip_spark)) = experts
+                            .partial
+                            .as_ref()
+                            .and_then(|p| p.borrow().layer_entry(index))
+                        {
+                            return self.moe_experts_partial_decode(
+                                experts, w, index, t, rows, bitset_off, skip_spark,
+                            );
+                        }
+                    }
                     let mut link = self.spark_link(0).context("Qwen remote layer has no landing link")?.borrow_mut();
                     let exchange = link.exchange()?;
                     if self.active_owner.get() == 0 {
@@ -6285,6 +6481,254 @@ impl<'a> Qwen4Engine<'a> {
         unsafe {
             exchange.reduce(slot, w.live(&w.shared, self.cfg.hidden * 2).cast(),
                 w.live(&w.delta, self.cfg.hidden * 2).cast(), t, self.execution_stream())
+        }
+    }
+
+    /// Decode-only `#1576` partial-layer expert dispatch on GPU 0:
+    /// - When `skip_spark == true` (100% resident in partial cache), runs full RTX Whole locally.
+    /// - Otherwise splits routes by residency bitset, launches a masked Spark decode wave for cold
+    ///   experts, overlaps GPU 0 shared + RTX hot execution into `hot_plus_shared`, and reduces
+    ///   landed Spark cold replies with `hot_plus_shared` into `delta`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_partial_decode(
+        &self,
+        experts: &HybridExperts<'a>,
+        w: &Workspace<'_>,
+        index: usize,
+        t: usize,
+        rows: Scalar,
+        bitset_off: usize,
+        skip_spark: bool,
+    ) -> Result<()> {
+        let h = self.cfg.hidden;
+        let local = experts
+            .local
+            .as_ref()
+            .context("Qwen partial expert cache missing Whole RTX owner")?;
+        let LocalRouted::Whole(whole) = local else {
+            anyhow::bail!("Qwen partial expert cache requires Whole RTX owner");
+        };
+        if skip_spark {
+            self.shared(w, &self.weights.layers[index], rows)?;
+            self.exchange_window(index, true, true)?;
+            let input = self.routed_input(w, local);
+            let routes = crate::shared::experts::rtx::Routes {
+                ids: w.route_ids.buffer.ptr,
+                weights: w.route_weights.buffer.ptr,
+            };
+            // SAFETY: complete layer resident in single-card Whole arena on GPU 0's serialized stream.
+            return unsafe {
+                whole.enqueue_phase(
+                    UsagePhase::Decode,
+                    index,
+                    t,
+                    input,
+                    routes,
+                    w.live_buffer(&w.shared, h * 2),
+                    w.live_buffer(&w.delta, h * 2),
+                    self.execution_stream(),
+                    &mut || {
+                        crate::shared::decode_graph::fatal_drain(
+                            self.shutdown_submission(),
+                            "Qwen partial whole abort",
+                        )
+                    },
+                )
+            };
+        }
+
+        let (rtx_ids_slice, cold_masks_slice, hot_shared_slice, bitset_ptr) = {
+            let partial = experts
+                .partial
+                .as_ref()
+                .context("Qwen partial expert cache missing")?
+                .borrow();
+            ensure!(
+                t <= partial.max_rows,
+                "Qwen partial decode rows {t} exceed max_rows {}",
+                partial.max_rows
+            );
+            let route_bytes = t
+                .checked_mul(self.cfg.topk * 4)
+                .context("Qwen partial route bytes overflow")?;
+            let mask_bytes = t.checked_mul(4).context("Qwen partial mask bytes overflow")?;
+            let out_bytes = t
+                .checked_mul(h * 2)
+                .context("Qwen partial output bytes overflow")?;
+            let rtx_ids = partial.rtx_ids_buffer();
+            let cold_masks = partial.cold_masks_buffer();
+            let hot_shared = partial.hot_plus_shared_buffer();
+            ensure!(
+                route_bytes <= rtx_ids.bytes
+                    && mask_bytes <= cold_masks.bytes
+                    && out_bytes <= hot_shared.bytes,
+                "Qwen partial split buffers undersized for {t} rows"
+            );
+            (
+                cuteafd_ffi::CuteafdDeviceBuffer {
+                    bytes: route_bytes,
+                    ..rtx_ids
+                },
+                cuteafd_ffi::CuteafdDeviceBuffer {
+                    bytes: mask_bytes,
+                    ..cold_masks
+                },
+                cuteafd_ffi::CuteafdDeviceBuffer {
+                    bytes: out_bytes,
+                    ..hot_shared
+                },
+                partial.bitset_ptr(bitset_off),
+            )
+        };
+
+        // SAFETY: `route_ids`, `bitset_ptr`, `rtx_ids_slice`, and `cold_masks_slice` are live
+        // GPU 0 buffers for `t` rows ordered on `self.execution_stream()`.
+        unsafe {
+            self.library.split_routes_by_bitset(
+                w.route_ids.buffer.ptr,
+                bitset_ptr,
+                rtx_ids_slice.ptr,
+                cold_masks_slice.ptr,
+                t,
+                self.cfg.topk,
+                self.cfg.experts,
+                self.execution_stream(),
+            )?;
+        }
+
+        let mut link = self
+            .spark_link(0)
+            .context("Qwen partial layer has no Spark link")?
+            .borrow_mut();
+        let exchange = link.exchange()?;
+        let wave = self.wave_send_masked(w, index, t, cold_masks_slice, exchange)?;
+
+        // Overlap GPU 0 shared + RTX hot slots while masked Spark decode wave runs remotely.
+        self.shared(w, &self.weights.layers[index], rows)?;
+        let input = self.routed_input(w, local);
+        let rtx_routes = crate::shared::experts::rtx::Routes {
+            ids: rtx_ids_slice.ptr,
+            weights: w.route_weights.buffer.ptr,
+        };
+        // SAFETY: `rtx_ids_slice` holds hot routes (-1 for cold), `shared` is ready on stream,
+        // and `hot_shared_slice` is disjoint from `delta` and in-flight Spark staging.
+        unsafe {
+            whole.enqueue_phase(
+                UsagePhase::Decode,
+                index,
+                t,
+                input,
+                rtx_routes,
+                w.live_buffer(&w.shared, h * 2),
+                hot_shared_slice,
+                self.execution_stream(),
+                &mut || {
+                    crate::shared::decode_graph::fatal_drain(
+                        self.shutdown_submission(),
+                        "Qwen partial hot abort",
+                    )
+                },
+            )?;
+        }
+        self.exchange_window(index, true, false)?;
+
+        let slot = wave.slot();
+        exchange.land(wave, self.execution_stream())?;
+        // SAFETY: `hot_shared_slice` holds `bf16(rtx_hot + shared)` and `delta` is live `[t, h]`
+        // BF16 on `self.execution_stream()`; Spark cold replies are ordered after `exchange.land`.
+        unsafe {
+            exchange.reduce(
+                slot,
+                hot_shared_slice.ptr.cast(),
+                w.live(&w.delta, h * 2).cast(),
+                t,
+                self.execution_stream(),
+            )
+        }
+    }
+
+    /// Masked decode variant of [`Self::wave_send`] (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`,
+    /// `#1520` §5.4): submits only cold experts to Sparks while caller overlaps GPU 0 shared +
+    /// RTX hot experts before calling `exchange.land` + `exchange.reduce`.
+    fn wave_send_masked(
+        &self,
+        w: &Workspace<'_>,
+        index: usize,
+        t: usize,
+        cold_masks: cuteafd_ffi::CuteafdDeviceBuffer,
+        exchange: &mut crate::shared::spark_waves::Waves<'_>,
+    ) -> Result<crate::shared::spark_waves::WaveTicket> {
+        let kind = ExpertV2SourceKind::Decode;
+        let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
+        let layout = crate::shared::experts::staging::RouteStaging::with_masks(
+            t,
+            topk,
+            if bf16 { h * 2 } else { h + h / 32 },
+        )?;
+        ensure!(
+            exchange.ranks() <= MAX_RANKS,
+            "{} Spark ranks exceed the reduction planes",
+            exchange.ranks()
+        );
+        let sized = |buffer: cuteafd_ffi::CuteafdDeviceBuffer, bytes: usize| {
+            cuteafd_ffi::CuteafdDeviceBuffer { bytes, ..buffer }
+        };
+        let input = if bf16 {
+            w.live_buffer(&w.x, h * 2)
+        } else {
+            w.wire.buffer
+        };
+        let request_id = self.request_id.get();
+        self.request_id.set(
+            request_id
+                .checked_add(1)
+                .context("Qwen Spark request id overflow")?,
+        );
+        let position = w.position.get();
+        let combined_reply = crate::shared::spark_waves::single_reply_eligible(t, kind);
+        // SAFETY: `route_ids`, `route_weights`, `input`, and `cold_masks` hold `t` rows in stream
+        // order on `self.execution_stream()` before any subsequent work reuses them.
+        unsafe {
+            exchange.send_masked(
+                t,
+                exchange.compact_payload(t),
+                layout,
+                [
+                    sized(w.route_ids.buffer, layout.route_bytes),
+                    sized(w.route_weights.buffer, layout.route_bytes),
+                    sized(input, layout.wire_bytes),
+                ],
+                cold_masks,
+                self.execution_stream(),
+                combined_reply,
+                Box::new(move |routes, wire| {
+                    let mut request = ExpertProtocolV2Request::new_bytes(
+                        request_id,
+                        17,
+                        index as u32,
+                        h as u32,
+                        if bf16 {
+                            ExpertV2Dtype::Bf16
+                        } else {
+                            ExpertV2Dtype::Fp8E4m3Ue8m0K32
+                        },
+                        (0..t as u32)
+                            .map(|row| ExpertProtocolV2RowDescriptor {
+                                row_id: u64::from(row),
+                                source_kind: kind,
+                                source_request_id: 1,
+                                token_position: (position + row as usize) as u64,
+                                route_offset: row * topk as u32,
+                                route_count: topk as u32,
+                            })
+                            .collect(),
+                        routes,
+                        wire,
+                    )?;
+                    request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                    Ok(request)
+                }),
+            )
         }
     }
 
