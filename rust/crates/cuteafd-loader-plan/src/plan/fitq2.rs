@@ -2358,14 +2358,14 @@ mod tests {
             );
         }
 
-        // --- Finding 6b: `fitq2_family_layout` branch (for an unlisted family) also enforces the
-        //     same native FITQ allowlist BEFORE entering the branch. (`hy4_flash` is allowlisted
-        //     since #1572.) ---
+        // --- Finding 6b: `fitq2_family_layout` branch (for an unlisted registered family) also
+        //     enforces the same native FITQ allowlist BEFORE entering the branch. (`hy4_flash` is
+        //     allowlisted since #1572.) ---
         static UNLISTED_OPEN_CALLS: AtomicUsize = AtomicUsize::new(0);
         struct UnlistedFitq2LayoutFamily;
         impl Family for UnlistedFitq2LayoutFamily {
             fn id(&self) -> &'static str {
-                "unlisted_fitq2_layout"
+                "ernie55_flash"
             }
             fn detect(&self, _: &Checkpoint) -> bool {
                 true
@@ -2396,9 +2396,9 @@ mod tests {
             assert_eq!(UNLISTED_OPEN_CALLS.load(Ordering::SeqCst), 0);
             assert!(
                 refused.hints.iter().any(|h| {
-                    h.what.contains(&format!("unlisted_fitq2_layout: EXPERT_SWAP_BOUNDARY={boundary}"))
+                    h.what.contains(&format!("ernie55_flash: EXPERT_SWAP_BOUNDARY={boundary}"))
                 }),
-                "unlisted_fitq2_layout {boundary}: expected allowlist refusal hint, got {:?}",
+                "ernie55_flash {boundary}: expected allowlist refusal hint, got {:?}",
                 refused.hints
             );
         }
