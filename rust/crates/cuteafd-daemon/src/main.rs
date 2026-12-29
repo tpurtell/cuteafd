@@ -1870,6 +1870,18 @@ mod media_defaults_tests {
     }
 
     #[test]
+    fn coordinator_devices_preserve_nonzero_lead_and_split_order() -> anyhow::Result<()> {
+        let args = ["cuteafd", "serve-step5", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--device", "7"];
+        let single = super::commands::family::command().try_get_matches_from(args)?;
+        assert_eq!(super::coordinator_devices(&single), [7]);
+        let pair = super::commands::family::command()
+            .try_get_matches_from(args.into_iter().chain(["--split-device", "2"]))?;
+        assert_eq!(super::coordinator_devices(&pair), [7, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn sidecar_asr_allows_tp2_across_all_22_multi_rtx_commands_and_refuses_unsupported_topologies() -> anyhow::Result<()> {
         use clap::{FromArgMatches, Parser};
         let multi_rtx_cases: Vec<(&str, Vec<&str>)> = vec![
@@ -1911,6 +1923,7 @@ mod media_defaults_tests {
             ];
             argv.extend_from_slice(&tp2_flags);
             let matches = super::commands::family::command().try_get_matches_from(argv)?;
+            assert_eq!(super::coordinator_devices(&matches), [0, 1], "{sub}");
             let cli = super::Cli::from_arg_matches(&matches)?;
             let (api, family, host_placement) =
                 super::command_api_args(&cli.command).expect("serve command has api args");
@@ -2996,20 +3009,21 @@ fn configure_sidecar_cuda_module_loading(command: &Commands) -> Result<Option<&'
     )
 }
 
-fn command_is_multi_rtx(matches: &clap::ArgMatches) -> bool {
+/// CUDA ordinals in primary planner rank order. Count-based launches use
+/// contiguous ordinals, while explicit device pairs can be reversed.
+fn coordinator_devices(matches: &clap::ArgMatches) -> Vec<i32> {
     let Some((_, sub)) = matches.subcommand() else {
-        return false;
+        return vec![0];
     };
-    sub.try_get_one::<i32>("split_device")
-        .ok()
-        .flatten()
-        .is_some()
-        || sub
-            .try_get_one::<u32>("rtx_gpus")
-            .ok()
-            .flatten()
-            .copied()
-            .is_some_and(|n| n > 1)
+    if let Ok(Some(&count)) = sub.try_get_one::<u32>("rtx_gpus") {
+        return (0..count as i32).collect();
+    }
+    let device = |key: &str| sub.try_get_one::<i32>(key).ok().flatten().copied();
+    std::iter::once(device("device").unwrap_or(0)).chain(device("split_device")).collect()
+}
+
+fn command_is_multi_rtx(matches: &clap::ArgMatches) -> bool {
+    coordinator_devices(matches).len() > 1
 }
 
 fn validate_sidecar_topology(
@@ -3412,9 +3426,8 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             let manifest = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("manifest").ok().flatten().cloned())
                 .unwrap_or_else(|| std::path::PathBuf::from("/opt/cuteafd/share/PROGRAMS.json"));
-            let default_device = sub_matches
-                .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
-                .unwrap_or(0);
+            let devices = coordinator_devices(&matches);
+            let default_device = devices[0];
             // Only allocate/install coordinator GpuTurn when an IN-PROCESS RTX sidecar is active
             // on a paired TP2 coordinator; remote Spark sidecars never contend on RTX GpuTurn.
             let gpu_turn = (sidecar.in_process_enabled() && command_is_paired_rtx(&command))
@@ -3505,6 +3518,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             if !elastic_plans.is_empty() {
                 _elastic_plan_guard =
                     Some(shared::elastic_vmm::install_elastic_sidecar_plans(elastic_plans));
+            }
+            if sidecar.in_process_enabled() && !sidecar.elastic_vmm_enabled() {
+                shared::memory_report::reconcile::install_static_sidecar_graph_growth(&devices)?;
             }
             {
                 let mut remote_connected = Vec::new();
