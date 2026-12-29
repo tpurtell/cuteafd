@@ -857,8 +857,15 @@ shared_deployment_args() {
   readiness_args=(--require-ready)
   [[ -z "$wip_slot" ]] || readiness_args=()
   shared_lfm3_args "$1"
+  shift
   if ((lfm3_enabled)) && [[ "$(get ELASTIC_VMM off)" != on ]]; then
     readiness_args+=("${lfm3_args[@]}")
+    if [[ "$lfm3_speculator" == dflash2 ]]; then
+      # A common logical memory cap can conceal different physical SM counts.
+      local sms
+      sms="$(release_cuda_device_values sms "$@")" || release_die "cannot query coordinator SM counts"
+      readiness_args+=(--sidecar-lfm3-sms "$sms")
+    fi
   fi
   local asr_spec tts_spec
   asr_spec="$(get SIDECAR_ASR "")"
@@ -2213,7 +2220,7 @@ if ((dry_run == 0 && SPARK_COUNT > 0)) && [[ -z "$(get SPARK_MEMORY_CAP)" ]]; th
 
 fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
-shared_deployment_args deepseek_v41
+shared_deployment_args deepseek_v41 "${release_gpu_uuids[@]}"
 shared_graph_reserve_args
 v41_cap_args=(--gpu-memory-cap "$profile_cap")
 if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
@@ -5312,7 +5319,7 @@ audio_encoder_hash=""
     sample_generic_spark_memory
   fi
   [[ -z "$(get KV_POOL_SIZE)" ]] || deployment_args+=(--kv-pool-size "$(get KV_POOL_SIZE)")
-  shared_deployment_args "$family"
+  shared_deployment_args "$family" "${coordinator_uuids[@]}"
   # Only unresolved settings enter the config channel. Every other serving
   # choice is already represented by the composed argv above.
   plan_config_dir="$(cuteafd_cache_root)/run-config"

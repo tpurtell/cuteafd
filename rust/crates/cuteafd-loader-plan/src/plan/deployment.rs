@@ -96,10 +96,11 @@ pub struct TtsSizing {
     pub spark: TtsSparkSizing,
 }
 
-/// Retained TP1 owners on the coordinator selected for a static LFM3 sidecar.
+/// Retained TP1 owners on one candidate coordinator for the static LFM3 sidecar.
 /// The graph reserve includes growth. Load staging retires before primary admission.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Lfm3Sizing {
+    pub sms: u32,
     pub pool_tokens: u64,
     pub max_sequences: usize,
     pub prefill_rows: usize,
@@ -114,7 +115,7 @@ pub struct Lfm3Sizing {
 pub struct DeploymentSpec<'a> {
     pub version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lfm3_sizing: Option<Lfm3Sizing>,
+    pub lfm3_sizing: Option<Vec<Lfm3Sizing>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asr_sizing: Option<AsrSizing>,
     #[serde(skip_serializing_if = "Option::is_none")]

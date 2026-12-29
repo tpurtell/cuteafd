@@ -411,6 +411,9 @@ pub(crate) struct PlanArgs {
     pub(crate) sidecar_lfm3_snapshot: Option<PathBuf>,
     #[arg(long, requires = "sidecar_lfm3_snapshot")]
     pub(crate) sidecar_lfm3_draft: Option<PathBuf>,
+    /// Physical SM counts in logical coordinator order for DFlash2 sidecar placement.
+    #[arg(long, requires = "sidecar_lfm3_draft", value_delimiter = ',')]
+    pub(crate) sidecar_lfm3_sms: Vec<u32>,
     #[arg(long, requires = "sidecar_lfm3_snapshot")]
     pub(crate) sidecar_lfm3_pool_tokens: Option<u64>,
     #[arg(long, requires = "sidecar_lfm3_snapshot")]

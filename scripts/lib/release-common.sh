@@ -71,10 +71,19 @@ release_resolve_bounded() {
 # CUDA and NVML can enumerate cards differently. UUID is the only join key;
 # querying the driver here creates no context or device allocation.
 release_cuda_total_bytes() {
-  python3 - "$1" <<'PYCAPACITY'
+  release_cuda_device_values bytes "$1"
+}
+
+# Print one value per UUID in the requested logical order.
+release_cuda_device_values() {
+  python3 - "$@" <<'PYCAPACITY'
 import ctypes, sys, uuid
 try:
-    wanted = uuid.UUID(sys.argv[1].removeprefix('GPU-')).bytes
+    field = sys.argv[1]
+    wanted = [uuid.UUID(arg.removeprefix('GPU-')).bytes for arg in sys.argv[2:]]
+    if field not in ('bytes', 'sms') or not wanted:
+        raise ValueError('expected bytes or sms and at least one coordinator UUID')
+    values = {}
     cuda = ctypes.CDLL('libcuda.so.1')
     def checked(name, *args):
         function = getattr(cuda, name)
@@ -90,16 +99,25 @@ try:
         checked('cuDeviceGet', ctypes.byref(device), ctypes.c_int(ordinal))
         identity = (ctypes.c_ubyte * 16)()
         checked('cuDeviceGetUuid_v2', ctypes.byref(identity), device)
-        if bytes(identity) != wanted:
+        key = bytes(identity)
+        if key not in wanted:
             continue
-        total = ctypes.c_size_t()
-        checked('cuDeviceTotalMem_v2', ctypes.byref(total), device)
-        if total.value == 0:
-            raise ValueError('CUDA reported zero device capacity')
-        print(total.value)
-        break
-    else:
-        raise ValueError(f'no CUDA device matches UUID {sys.argv[1]}')
+        if field == 'sms':
+            value = ctypes.c_int()
+            # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+            checked('cuDeviceGetAttribute', ctypes.byref(value), ctypes.c_int(16), device)
+        else:
+            value = ctypes.c_size_t()
+            checked('cuDeviceTotalMem_v2', ctypes.byref(value), device)
+        if value.value <= 0:
+            raise ValueError(f'CUDA reported invalid device {field}')
+        values[key] = value.value
+        if len(values) == len(wanted):
+            break
+    for key, arg in zip(wanted, sys.argv[2:]):
+        if key not in values:
+            raise ValueError(f'no CUDA device matches UUID {arg}')
+    print(','.join(str(values[key]) for key in wanted))
 except (OSError, AttributeError, ValueError) as error:
     sys.exit(f'coordinator CUDA capacity: {error}')
 PYCAPACITY

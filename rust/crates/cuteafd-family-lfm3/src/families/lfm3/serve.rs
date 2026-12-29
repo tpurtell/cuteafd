@@ -966,29 +966,46 @@ impl StaticSidecarPlan {
 
 /// Price the sidecar in isolation. The launcher deducts its retained owners from
 /// each candidate's headroom alongside the primary plan and other sidecars.
-pub fn static_sidecar_sizing(args: &api::SidecarArgs, layout: &cuteafd_loader_plan::plan::layout::LayoutOptions)
-    -> Result<Lfm3Sizing> {
+pub fn static_sidecar_sizing(
+    args: &api::SidecarArgs, layout: &cuteafd_loader_plan::plan::layout::LayoutOptions, physical_sms: &[u32],
+) -> Result<Vec<Lfm3Sizing>> {
+    let ranks = layout.rtx_bytes.len();
+    ensure!(physical_sms.is_empty() || physical_sms.len() == ranks,
+        "--sidecar-lfm3-sms needs one SM count per coordinator GPU ({ranks})");
     let manifest_path = layout.workspace_manifest.clone().unwrap_or_else(|| "/opt/cuteafd/share/PROGRAMS.json".into());
     let spec = InProcessSidecarSpec::from_args(args, PathBuf::new(), manifest_path, 0)?;
     let checkpoint = Checkpoint::open(&spec.snapshot)?;
     let manifest = programs::manifest(&spec.manifest)?;
+    // Solve against the largest card in isolation so an ineligible smaller
+    // candidate cannot veto the larger one. The launcher checks actual headroom.
     let capacity = *layout.rtx_bytes.iter().max().context("LFM3 sidecar needs an RTX")?;
-    let plan = StaticSidecarPlan::new(&spec, &checkpoint, &manifest, layout.coordinator_sms(0) as usize)?;
-    let native = programs::inventory(&manifest, 1, plan.launch.formats)?;
-    ensure!(plan.launch.prefill_rows <= native.rows as u64 && plan.launch.decode_rows <= native.head_rows,
-        "LFM3 sidecar rows exceed native capacities");
     let (total, available) = cuteafd_loader_plan::plan::layout::recipe_host_memory(layout)?;
     let host = crate::shared::prefix::budget::HostMemory { total, available };
-    let admitted = plan.admit(&checkpoint, &[(capacity, capacity)], None, host, native.scratch_bytes)?;
-    let (weights_bytes, kv_bytes, workspace_bytes, graphs_bytes) =
-        sidecar_owner_bytes(&admitted.plan, &plan.selection.reserves);
-    Ok(Lfm3Sizing {
-        pool_tokens: admitted.plan.pool_tokens,
-        max_sequences: plan.slots,
-        prefill_rows: admitted.capacity.rows,
-        dflash2: plan.drafter.is_some(),
-        weights_bytes, kv_bytes, workspace_bytes, graphs_bytes,
-    })
+    let mut sizes: Vec<Lfm3Sizing> = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        let sms = physical_sms.get(rank).copied().unwrap_or_else(|| layout.coordinator_sms(rank));
+        ensure!(sms > 0, "LFM3 sidecar needs a positive SM count for coordinator {rank}");
+        if let Some(size) = sizes.iter().find(|size| size.sms == sms) {
+            sizes.push(size.clone());
+            continue;
+        }
+        let plan = StaticSidecarPlan::new(&spec, &checkpoint, &manifest, sms as usize)?;
+        let native = programs::inventory(&manifest, 1, plan.launch.formats)?;
+        ensure!(plan.launch.prefill_rows <= native.rows as u64 && plan.launch.decode_rows <= native.head_rows,
+            "LFM3 sidecar rows exceed native capacities");
+        let admitted = plan.admit(&checkpoint, &[(capacity, capacity)], None, host, native.scratch_bytes)?;
+        let (weights_bytes, kv_bytes, workspace_bytes, graphs_bytes) =
+            sidecar_owner_bytes(&admitted.plan, &plan.selection.reserves);
+        sizes.push(Lfm3Sizing {
+            sms,
+            pool_tokens: admitted.plan.pool_tokens,
+            max_sequences: plan.slots,
+            prefill_rows: admitted.capacity.rows,
+            dflash2: plan.drafter.is_some(),
+            weights_bytes, kv_bytes, workspace_bytes, graphs_bytes,
+        });
+    }
+    Ok(sizes)
 }
 
 fn sidecar_owner_bytes(plan: &p::ResolvedPlan, graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved])
@@ -2196,7 +2213,7 @@ mod tests {
         let layout = LayoutOptions {
             workspace_manifest: Some(path.clone()),
             host_memory: Some((128 << 30, 96 << 30)),
-            rtx_bytes: vec![96 << 30; 2],
+            rtx_bytes: vec![32 << 30, 96 << 30],
             ..Default::default()
         };
         let args = api::SidecarArgs {
@@ -2205,9 +2222,18 @@ mod tests {
             lfm3_prefill_rows: Some(512),
             ..Default::default()
         };
-        let off = static_sidecar_sizing(&args, &layout)?;
+        let off = static_sidecar_sizing(&args, &layout, &[])?;
         let args = api::SidecarArgs { lfm3_draft: Some(draft), ..args };
-        let on = static_sidecar_sizing(&args, &layout)?;
+        let on = static_sidecar_sizing(&args, &layout, &[])?;
+        assert_eq!((on[0].sms, on[1].sms), (170, 188));
+        let resident = |s: &Lfm3Sizing| s.weights_bytes + s.workspace_bytes + s.graphs_bytes + s.kv_bytes;
+        assert!(resident(&on[1]) > resident(&on[0]));
+        assert!(static_sidecar_sizing(&args, &layout, &[188]).is_err());
+        let capped = LayoutOptions { rtx_bytes: vec![32 << 30; 2], ..layout };
+        let reversed = static_sidecar_sizing(&args, &capped, &[188, 170])?;
+        assert_eq!(resident(&reversed[0]), resident(&on[1]));
+        assert_eq!(resident(&reversed[1]), resident(&on[0]));
+        let (off, on) = (&off[1], &on[1]);
         assert!(!off.dflash2 && on.dflash2);
         assert_eq!((on.pool_tokens, on.max_sequences, on.prefill_rows), (131072, 40, 512));
         let spec = InProcessSidecarSpec::from_args(&args, PathBuf::new(), path, 1)?;

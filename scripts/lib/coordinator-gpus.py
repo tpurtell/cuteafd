@@ -237,12 +237,13 @@ def price_spark_tts_from_sizing(
 
 
 def planned_lfm3_sidecar_bytes(
-    deployment: dict, pool_tokens: int, max_sequences: int, prefill_rows: int, dflash2: bool,
+    deployment: dict, rank: int, ranks: int, pool_tokens: int, max_sequences: int, prefill_rows: int, dflash2: bool,
 ) -> int:
-    """Only admit the static sidecar the Rust deployment actually sized."""
-    sizing = deployment.get("lfm3_sizing")
-    if not isinstance(sizing, dict):
-        raise SelectionError("deployment needs LFM3 sizing (pass --sidecar-lfm3-snapshot to cuteafd plan --deployment)")
+    """Charge the retained owners for this logical rank's TP1 sidecar."""
+    sizes = deployment.get("lfm3_sizing")
+    if not isinstance(sizes, list) or len(sizes) != ranks or not isinstance(sizes[rank], dict):
+        raise SelectionError("deployment needs LFM3 sizing per coordinator GPU (pass --sidecar-lfm3-snapshot to cuteafd plan --deployment)")
+    sizing = sizes[rank]
     if (sizing.get("pool_tokens") != pool_tokens or sizing.get("max_sequences") != max_sequences
             or sizing.get("prefill_rows") != prefill_rows or sizing.get("dflash2") is not dflash2):
         raise SelectionError("deployment LFM3 sizing does not match sidecar pool, concurrency, prefill or drafter")
@@ -736,10 +737,6 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     elif kind == "tts":
         tts_sizing = planned_tts_sidecar_sizing(deployment)
         sidecar_bytes = tts_sizing["native_ledger_bytes"]
-    elif not args.elastic_vmm:
-        sidecar_bytes = planned_lfm3_sidecar_bytes(
-            deployment, pool_tokens, args.max_concurrent, args.lfm3_prefill_rows, args.lfm3_speculator == "dflash2",
-        )
 
     # --- Spark placement attempt for SM121-capable sidecars (Qwen3-ASR, Qwen3-TTS) ---
     if spark_capable and effective in ("auto", "spark", "spark-idle", "spark-pin"):
@@ -1092,6 +1089,11 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
 
     for logical in candidate_ranks:
         gpu = selected[logical]
+        if kind == "lfm3":
+            sidecar_bytes = planned_lfm3_sidecar_bytes(
+                deployment, logical, len(selected), pool_tokens, args.max_concurrent,
+                args.lfm3_prefill_rows, args.lfm3_speculator == "dflash2",
+            )
         reserved = reserved_by_rank.get(logical, 0)
         fixed = fixed_per_rank[logical] + reserved
         planned_kv = kv_per_rank[logical]
@@ -1105,7 +1107,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         after_sidecar = after_fixed - sidecar_bytes
         remaining = min(after_sidecar, planned_kv) if planned_kv > 0 else after_sidecar
         if remaining >= min_kv:
-            evaluated.append((reserved > 0, remaining, logical, gpu, after_fixed))
+            evaluated.append((reserved > 0, remaining, logical, gpu, after_fixed, sidecar_bytes))
         else:
             reasons.append(
                 f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
@@ -1127,7 +1129,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     # ranks retain their full planned KV, then prefer the largest remaining KV
     # headroom (tie-break: lower logical rank).
     evaluated.sort(key=lambda item: (item[0], -item[1], item[2]))
-    _has_reserved, remaining, logical, gpu, headroom = evaluated[0]
+    _has_reserved, remaining, logical, gpu, headroom, sidecar_bytes = evaluated[0]
     return {
         "kind": kind,
         "placement": "rtx",

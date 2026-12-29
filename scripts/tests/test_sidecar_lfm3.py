@@ -65,7 +65,7 @@ def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProc
 
 def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: int = 0) -> Path:
     path.write_text(json.dumps({
-        "lfm3_sizing": fake_lfm3_sizing(),
+        "lfm3_sizing": fake_lfm3_sizing(ranks=sum(d["kind"] == "rtx" for d in rtx_devices)),
         "spark_ranks": spark_expert_world,
         "spark_expert_world": spark_expert_world,
         "memory_layout": {"devices": rtx_devices},
@@ -80,6 +80,60 @@ def _make_fake_lfm3_snapshot(path: Path) -> Path:
 
 
 # --- coordinator-gpus.py sidecar-admit ---------------------------------------
+
+
+def _load_selector():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("coordinator_gpus", SELECTOR)
+    assert spec and spec.loader
+    cg = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cg
+    try:
+        spec.loader.exec_module(cg)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return cg
+
+
+@pytest.mark.parametrize("smaller", [0, 1])
+def test_lfm3_prices_each_candidate_in_logical_order(tmp_path: Path, monkeypatch, smaller: int) -> None:
+    cg = _load_selector()
+    gpus = [cg.Gpu(g["index"], g["uuid"], g["pci"], g["total"], g["free"])
+            for g in fake_gpus(2, free_mib=96 << 10)]
+    monkeypatch.setattr(cg, "inventory", lambda *args, **kwargs: gpus)
+    uuids = [gpu.uuid for gpu in reversed(gpus)]
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": i, "items": [{"category": "weights", "bytes": 92 * GIB},
+                                              {"category": "kv", "bytes": 4 * GIB}]}
+        for i in range(2)
+    ])
+    plan = json.loads(deployment.read_text())
+    sizes = plan["lfm3_sizing"] = fake_lfm3_sizing(dflash2=True, ranks=2)
+    # Attention scratch at 170 vs 188 SMs with eight active sequences.
+    delta = 8 * 532_480
+    sizes[smaller]["sms"] = 170
+    sizes[smaller]["weights_bytes"] -= delta  # Category::Drafter includes attention scratch.
+    deployment.write_text(json.dumps(plan))
+    large = 3_739_505_040
+    floor = 4 * GIB - large + 1
+    monkeypatch.setattr(sys, "argv", [str(SELECTOR), "sidecar-admit", "--uuids", ",".join(uuids),
+                        "--deployment", str(deployment), "--lfm3-speculator", "dflash2",
+                        "--min-primary-kv-bytes", str(floor)])
+    args = cg.parse_args()
+    chosen = cg.sidecar_admit(args)
+    assert chosen["logical_device"] == smaller and chosen["gpu_uuid"] == uuids[smaller]
+    assert chosen["estimated_bytes"] == large - delta
+    assert chosen["remaining_primary_kv_bytes"] == 4 * GIB - (large - delta)
+    args.gpu = f"rtx:{1 - smaller}"
+    with pytest.raises(cg.SelectionError, match="insufficient VRAM"):
+        cg.sidecar_admit(args)
+    args.min_primary_kv_bytes = 0
+    assert cg.sidecar_admit(args)["estimated_bytes"] == large
+    sizes.pop()
+    deployment.write_text(json.dumps(plan))
+    with pytest.raises(cg.SelectionError, match="sizing per coordinator"):
+        cg.sidecar_admit(args)
 
 
 def test_sidecar_admit_succeeds_with_generous_kv_and_tracks_pool_tokens(tmp_path: Path) -> None:
@@ -427,6 +481,11 @@ def test_static_sidecar_dflash2_is_independent_of_primary(tmp_path: Path, mode: 
         else:
             assert args[args.index("--sidecar-lfm3-draft") + 1].endswith(LFM3_DRAFTER)
     assert "--draft" not in argv and "--drafter-snapshot" not in plan
+    assert "--sidecar-lfm3-sms" not in argv
+    if mode == "off":
+        assert "--sidecar-lfm3-sms" not in plan
+    else:
+        assert plan[plan.index("--sidecar-lfm3-sms") + 1] == "188"
 
 
 def test_missing_static_sidecar_drafter_names_download_and_opt_out(tmp_path: Path) -> None:
@@ -935,16 +994,7 @@ def test_run_family_elastic_vmm_rechecks_lfm3_after_coresident_asr_and_tts_witho
          double-counting LFM3's static graph reserve or the shared 16 MiB dummy slab;
       2. Fail closed when adding a larger elastic slot (e.g. TTS 2,720 MiB > LFM3-65k 2,352 MiB)
          exceeds `lendable_kv`!"""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("coordinator_gpus", SELECTOR)
-    assert spec and spec.loader
-    cg = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = cg
-    try:
-        spec.loader.exec_module(cg)
-    finally:
-        sys.modules.pop(spec.name, None)
+    cg = _load_selector()
 
     lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
     asr_snap = tmp_path / "asr-snap"

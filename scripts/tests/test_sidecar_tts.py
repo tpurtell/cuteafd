@@ -96,7 +96,7 @@ def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProc
 
 def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: int = 0) -> Path:
     path.write_text(json.dumps({
-        "lfm3_sizing": fake_lfm3_sizing(),
+        "lfm3_sizing": fake_lfm3_sizing(ranks=sum(d["kind"] == "rtx" for d in rtx_devices)),
         "spark_ranks": spark_expert_world,
         "spark_expert_world": spark_expert_world,
         "asr_sizing": ASR_8K,

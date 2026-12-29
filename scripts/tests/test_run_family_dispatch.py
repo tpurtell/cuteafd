@@ -2008,7 +2008,7 @@ if family in ("qwen4_moe", "nemochonk") and value("--speculator") == "auto":
 if value("--sidecar-lfm3-snapshot"):
     deployment["lfm3_sizing"] = fake_lfm3_sizing(int(value("--sidecar-lfm3-pool-tokens")),
         int(value("--sidecar-lfm3-max-sequences")), int(value("--sidecar-lfm3-prefill-rows", "4096")),
-        bool(value("--sidecar-lfm3-draft")))
+        bool(value("--sidecar-lfm3-draft")), ranks=gpus)
 if value("--sidecar-asr-pool-tokens"):
     pool = int(value("--sidecar-asr-pool-tokens"))
     deployment["asr_sizing"] = dict(pool_tokens=pool, native_ledger_bytes={8192: 2_604_170_240, 8256: 2_611_510_528}[pool])
