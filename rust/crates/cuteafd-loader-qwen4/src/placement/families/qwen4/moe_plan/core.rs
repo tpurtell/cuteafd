@@ -196,6 +196,9 @@ fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<Stri
 
 pub struct CorePrograms {
     programs: BTreeMap<String, (u64, u64)>,
+    /// Optional `qwen4moe2` head-split half programs read from the sibling `PROGRAMS.json`
+    /// (outside the sealed `qwen4moe` core receipt, #1595).
+    head_split: BTreeMap<String, (u64, u64)>,
     pub(super) live: bool,
     /// The kit carries the MC compact-core stage programs.
     compact: bool,
@@ -244,6 +247,25 @@ impl CorePrograms {
         format!("{:x}", digest.finalize()) == expected
     }
 
+    pub fn has_head_split(&self, kv_format: GqaRowServingLayout, live: bool) -> bool {
+        crate::families::qwen4::head_split::programs_for(
+            crate::families::qwen4::config::Qwen4Architecture::Moe,
+            kv_format,
+            live,
+        )
+        .iter()
+        .all(|name| self.head_split.contains_key(name))
+    }
+
+    pub fn require_head_split(&self, kv_format: GqaRowServingLayout, live: bool) -> Result<()> {
+        crate::families::qwen4::head_split::check_programs_for(
+            crate::families::qwen4::config::Qwen4Architecture::Moe,
+            kv_format,
+            live,
+            |name| self.head_split.contains_key(name),
+        )
+    }
+
     pub(super) fn contains(&self, name: &str) -> bool {
         self.programs.contains_key(name)
     }
@@ -253,20 +275,60 @@ impl CorePrograms {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_head_split_exports(&self, live: bool) -> Self {
+        use crate::families::qwen4::{config::Qwen4Architecture, head_split};
+        // Exact SM120 capacity_rows & scratch_bytes_at_capacity from SparkInfer `qwen4moe2` export.
+        let verified_entry = |name: &str| -> (u64, u64) {
+            let base = name.strip_suffix("_live").unwrap_or(name);
+            match base {
+                "qwen4moe2_gdn_commit" => (64, 0),
+                "qwen4moe2_gdn_m64" => (64, 1_839_104),
+                "qwen4moe2_gdn_m4096" => (4096, 192_977_920),
+                "qwen4moe2_attn_projection_m64" => (64, 671_744),
+                "qwen4moe2_attn_projection_m4096" => (4096, 42_991_616),
+                "qwen4moe2_attn_post_c" | "qwen4moe2_attn_post_c_kv_fp8" => (4096, 0),
+                "qwen4moe2_sparse_gqa_m64" | "qwen4moe2_sparse_gqa_kv_fp8_m64" => (64, 2_048),
+                "qwen4moe2_sparse_gqa_m4096" | "qwen4moe2_sparse_gqa_kv_fp8_m4096" => (4096, 32_768),
+                "qwen4moe2_attn_o_m64" => (64, 262_144),
+                "qwen4moe2_attn_o_m4096" => (4096, 16_777_216),
+                "qwen4moe2_shared" => (4096, 6_299_648),
+                other => panic!("unexpected qwen4moe2 program {other}"),
+            }
+        };
+        let mut head_split = self.head_split.clone();
+        for layout in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8] {
+            for name in head_split::programs_for(Qwen4Architecture::Moe, layout, live) {
+                let entry = verified_entry(&name);
+                head_split.insert(name, entry);
+            }
+        }
+        Self {
+            programs: self.programs.clone(),
+            head_split,
+            live: self.live || live,
+            compact: self.compact,
+            object_digests: self.object_digests.clone(),
+            receipt_sha256: self.receipt_sha256.clone(),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn with_bms_exports(&self) -> Self {
         let mut programs = self.programs.clone();
         for name in EXPECTED_BMS_CORE_NAMES {
             let cap = if name.ends_with("_m64") || name.contains("_bms_seal_kv_") { 64 } else { 4096 };
             programs.entry(name.to_owned()).or_insert((cap, 0));
         }
-        Self { programs, live: self.live, compact: self.compact, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+        Self { programs, head_split: self.head_split.clone(), live: self.live, compact: self.compact, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
     }
 
     #[cfg(test)]
     pub(super) fn without_export(&self, name: &str) -> Self {
         let mut programs = self.programs.clone();
         programs.remove(name);
-        Self { programs, live: self.live, compact: self.compact, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+        let mut head_split = self.head_split.clone();
+        head_split.remove(name);
+        Self { programs, head_split, live: self.live, compact: self.compact, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
     }
 
     /// The kit with the MC compact-core stage programs (their scratch: the GDN layer's at
@@ -282,7 +344,7 @@ impl CorePrograms {
             };
             programs.insert(name.to_owned(), entry);
         }
-        Self { programs, live: self.live, compact: true, object_digests: self.object_digests.clone(),
+        Self { programs, head_split: self.head_split.clone(), live: self.live, compact: true, object_digests: self.object_digests.clone(),
             receipt_sha256: self.receipt_sha256.clone() }
     }
 
@@ -462,7 +524,62 @@ impl CorePrograms {
                     "{name}: duplicate coordinator object");
             }
         }
-        Ok(Self { programs, live, compact, object_digests, receipt_sha256: receipt_sha })
+        let mut head_split = BTreeMap::new();
+        for entry in manifest_programs.iter().filter(|entry| entry["family"] == "qwen4moe2") {
+            let name = entry["name"].as_str().context("qwen4moe2 program name")?.to_owned();
+            let cap = entry["capacity_rows"].as_u64().context("qwen4moe2 capacity_rows")?;
+            let scratch = core_scratch(&name, entry, false)?;
+            ensure!(cap > 0, "{name}: invalid qwen4moe2 capacity_rows");
+            if let Some(object) = entry["object_sha256"].as_str() {
+                object_digests.insert(name.clone(), object.to_owned());
+            }
+            ensure!(head_split.insert(name, (cap, scratch)).is_none(), "duplicate qwen4moe2 entry in PROGRAMS.json");
+        }
+        Ok(Self { programs, head_split, live, compact, object_digests, receipt_sha256: receipt_sha })
+    }
+
+    /// General step scratch and independent index-top-k scratch for one rank of
+    /// `ATTENTION_PLACEMENT=heads`, matching `WorkspaceFactory::create` (`workspace_scratch_programs`)
+    /// across whole shared `qwen4moe_*` ops and `qwen4moe2_*` half ops.
+    pub(super) fn workspace_heads(
+        &self,
+        rows: usize,
+        ple: bool,
+        mtp_shared: bool,
+        kv_format: cuteafd_core::GqaRowServingLayout,
+        prefill: bool,
+    ) -> Result<(u64, u64)> {
+        use crate::families::qwen4::{
+            config::Qwen4Architecture, workspace_index_topk_program, workspace_scratch_programs,
+            WorkspaceStepLayers,
+        };
+        let layers = if mtp_shared { WorkspaceStepLayers::HalfAndMtp } else { WorkspaceStepLayers::Half };
+        let (names, _) = workspace_scratch_programs(
+            Qwen4Architecture::Moe,
+            !prefill,
+            rows,
+            kv_format,
+            ple.then_some(true),
+            false,
+            false,
+            layers,
+        )?;
+        let read = |name: &str| -> Result<u64> {
+            let (cap, bytes) = self
+                .programs
+                .get(name)
+                .or_else(|| self.head_split.get(name))
+                .with_context(|| format!("missing Qwen4 MoE head-split program {name}"))?;
+            ensure!(*cap >= rows as u64, "{name}: row capacity {cap} below {rows}");
+            Ok(*bytes)
+        };
+        let mut general = 0u64;
+        for name in &names {
+            general = general.max(read(name)?);
+        }
+        let topk_name = workspace_index_topk_program(Qwen4Architecture::Moe, !prefill, rows);
+        let index = read(&topk_name)?;
+        Ok((general, index))
     }
 
     /// The existing executor owns one general scratch and one independent index-top-k scratch per workspace.

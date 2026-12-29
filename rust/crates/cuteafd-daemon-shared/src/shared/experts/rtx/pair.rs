@@ -986,8 +986,31 @@ impl<'a> Pair<'a> {
                     };
                     self.combine.partial_f32(&self.add, routed, half_slice, sum_slice, out_slice, rows, self.hidden, stream)
                 }
-                (PartialDtype::Bf16, SharedHalf::F32 { .. }) => {
-                    anyhow::bail!("an FP32 shared half needs FP32 routed partials")
+                (PartialDtype::Bf16, SharedHalf::F32 { half, .. }) => {
+                    let bf16_off = elem_off
+                        .checked_mul(2)
+                        .context("TP2 BF16 routed combine offset overflow")?;
+                    let f32_off = elem_off
+                        .checked_mul(4)
+                        .context("TP2 FP32 shared combine offset overflow")?;
+                    let f32_bytes = count
+                        .checked_mul(4)
+                        .context("TP2 FP32 shared combine byte count overflow")?;
+                    ensure!(
+                        f32_off.checked_add(f32_bytes).is_some_and(|end| end <= half.bytes),
+                        "TP2 FP32 shared half slice exceeds buffer"
+                    );
+                    // FP32 addition is commutative: `partial(arg0_f32, arg1_bf16, out)` computes
+                    // `dtype(FP32(shared_f32) + FP32(routed_bf16))` with at most one rounding to
+                    // the exchange dtype (`Bf16` or `F32`).
+                    self.combine.partial(
+                        half.ptr.wrapping_byte_add(f32_off).cast(),
+                        backend.output().wrapping_byte_add(bf16_off).cast(),
+                        out_slice,
+                        rows,
+                        self.hidden,
+                        stream,
+                    )
                 }
             }
         }
@@ -3844,6 +3867,139 @@ mod tests {
                     };
                     assert!(res.is_err(), "accepted invalid block partition {bad:?}");
                 }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn bf16_routed_with_f32_shared_half_matches_fp32_oracle_and_live_sum() -> Result<()> {
+            use crate::shared::experts::rtx::combine::host_kernels::{bf16_of, f32_of};
+            use crate::shared::memory::device::{Allocation, Device, Stream};
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_device_flags(&library, 0)?;
+            fixture.peer_ordering_model(&library)?;
+            const ROWS: usize = 8;
+            const LIVE_ROWS: usize = 3;
+            const HIDDEN: usize = 16;
+            const TOPK: usize = 2;
+
+            struct Bf16Backend<'a> { rank: u8, out: Allocation<'a> }
+            impl RtxExpertLayer for Bf16Backend<'_> {
+                fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
+                fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+                fn uses_fp8_input(&self) -> bool { false }
+                fn layers(&self) -> &[usize] { &[0] }
+                fn device(&self) -> i32 { self.out.device.id }
+                fn workspace_bytes(&self) -> usize { self.out.buffer.bytes }
+                fn output(&self) -> *mut c_void { self.out.buffer.ptr }
+                unsafe fn enqueue(&mut self, _: usize, _: usize, _: ExpertInput, _: Routes,
+                    _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> { Ok(()) }
+            }
+
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            let ranks = [0, 1].map(|r| RankDevice { device: devices[r].id, stream: streams[r].raw });
+
+            let routed_bf16: Vec<u16> = (0..ROWS * HIDDEN)
+                .map(|i| bf16_of((((i * 19 + 5) % 41) as f32 - 20.0) * 0.125))
+                .collect();
+            let shared_f32: Vec<f32> = (0..ROWS * HIDDEN)
+                .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) * 0.0625 + 0.001953125)
+                .collect();
+            let routed_bytes: Vec<u8> = routed_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let shared_bytes: Vec<u8> = shared_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            // FP32 exchange must refuse BF16 routed partials fail-closed.
+            let f32_backends: [Box<dyn RtxExpertLayer>; 2] = [0u8, 1].map(|rank| {
+                let out = Allocation::new(devices[rank as usize], ROWS * HIDDEN * 2, crate::shared::memory::TEST).unwrap();
+                Box::new(Bf16Backend { rank, out }) as Box<dyn RtxExpertLayer>
+            });
+            let f32_err = devices[0]
+                .run(|| Pair::new(&library, ranks, f32_backends, HIDDEN, TOPK, ROWS, ROWS, 1, ExchangeDtype::F32))
+                .err()
+                .expect("FP32 exchange must refuse BF16 routed partials");
+            assert!(f32_err.to_string().contains("FP32 exchange requires FP32 routed partials"), "{f32_err:#}");
+
+            let exchange = ExchangeDtype::Bf16;
+            {
+                let backends: [Box<dyn RtxExpertLayer>; 2] = [0u8, 1].map(|rank| {
+                    let out = Allocation::new(devices[rank as usize], ROWS * HIDDEN * 2, crate::shared::memory::TEST).unwrap();
+                    devices[rank as usize].run(|| library.copy_h2d(out.buffer, &routed_bytes)).unwrap();
+                    Box::new(Bf16Backend { rank, out }) as Box<dyn RtxExpertLayer>
+                });
+                let mut pair = devices[0].run(|| Pair::new(&library, ranks, backends, HIDDEN, TOPK, ROWS, ROWS, 1, exchange))?;
+                pair.sum_on_host();
+                let alloc = |bytes| Allocation::new(devices[0], bytes, crate::shared::memory::TEST);
+                let (shared, sum, out) = (alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?);
+                devices[0].run(|| library.copy_h2d(shared.buffer, &shared_bytes))?;
+                let rank0 = pair.ranks[0].borrow();
+                // SAFETY: initialized fixture buffers on rank 0's stream.
+                unsafe {
+                    pair.combine_output(
+                        &**rank0,
+                        SharedHalf::F32 { half: shared.buffer, sum: sum.buffer },
+                        out.buffer.ptr,
+                        ROWS,
+                        streams[0].raw,
+                    )?;
+                }
+                let payload_bytes = pair.combine.payload_bytes(ROWS, HIDDEN);
+                let mut got = vec![0u8; payload_bytes];
+                devices[0].run(|| library.copy_d2h_quiescent(&mut got, CuteafdDeviceBuffer { bytes: payload_bytes, ..out.buffer }))?;
+                let expected: Vec<u8> = shared_f32
+                    .iter()
+                    .zip(&routed_bf16)
+                    .flat_map(|(&sh, &rt)| bf16_of(sh + f32_of(rt)).to_le_bytes())
+                    .collect();
+                assert_eq!(got, expected, "Bf16 routed + F32 shared half mismatch");
+
+                // Short shared-half buffer must fail closed before launching the kernel.
+                let short_half = CuteafdDeviceBuffer { bytes: ROWS * HIDDEN * 4 - 4, ..shared.buffer };
+                let err = unsafe {
+                    pair.combine_output(
+                        &**rank0,
+                        SharedHalf::F32 { half: short_half, sum: sum.buffer },
+                        out.buffer.ptr,
+                        ROWS,
+                        streams[0].raw,
+                    )
+                }
+                .unwrap_err();
+                assert!(err.to_string().contains("shared half"), "{err:#}");
+
+                // `_live` sum updates rows `0..LIVE_ROWS` and leaves inactive tail rows `LIVE_ROWS..ROWS` untouched.
+                let sentinel = vec![0xA5u8; ROWS * HIDDEN * 2];
+                let (live_out, live_rows) = (alloc(ROWS * HIDDEN * 2)?, alloc(4)?);
+                devices[0].run(|| {
+                    library.copy_h2d(live_out.buffer, &sentinel)?;
+                    library.copy_h2d(live_rows.buffer, &(LIVE_ROWS as i32).to_le_bytes())
+                })?;
+                // SAFETY: initialized fixture buffers; `sum_live` reads `0..LIVE_ROWS` and writes `live_out[0..LIVE_ROWS]`.
+                unsafe {
+                    pair.combine.sum_live(
+                        out.buffer.ptr,
+                        out.buffer.ptr,
+                        live_out.buffer.ptr.cast(),
+                        ROWS,
+                        HIDDEN,
+                        live_rows.buffer.ptr.cast(),
+                        streams[0].raw,
+                    )?;
+                }
+                let mut got_live = vec![0u8; ROWS * HIDDEN * 2];
+                devices[0].run(|| library.copy_d2h_quiescent(&mut got_live, live_out.buffer))?;
+                let active_bytes = LIVE_ROWS * HIDDEN * 2;
+                assert_eq!(&got_live[active_bytes..], &sentinel[active_bytes..], "inactive tail rows mutated");
+                let expected_active: Vec<u8> = shared_f32[..LIVE_ROWS * HIDDEN]
+                    .iter()
+                    .zip(&routed_bf16[..LIVE_ROWS * HIDDEN])
+                    .flat_map(|(&sh, &rt)| {
+                        let half = f32_of(bf16_of(sh + f32_of(rt)));
+                        bf16_of(half + half).to_le_bytes()
+                    })
+                    .collect();
+                assert_eq!(&got_live[..active_bytes], expected_active.as_slice(), "active live rows mismatch");
             }
             Ok(())
         }

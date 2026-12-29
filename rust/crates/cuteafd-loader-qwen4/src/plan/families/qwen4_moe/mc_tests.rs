@@ -708,7 +708,7 @@ fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
         let layout = report.memory_layout.as_ref().unwrap();
         // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
         // the selected stage programs (the daemon's pending code adds the same names).
-        let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
+        let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
         let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT,
             vec![188, 188], None, false)?.expect("fp8-compact split core");
         let names = compact.programs(model.geometry(), &shape)?;
@@ -1380,6 +1380,7 @@ fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyho
         let compact = CompactCore::read(&model, &kit_handle.manifest()?, CorePrecision::EXACT, vec![188], Some(draft_rows), false)?;
         let shape = Shape {
             embedding_home: EmbeddingHome::Device(0),
+            attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
             rtx: 1,
             sparks: 0,
             onboard: Some(40),

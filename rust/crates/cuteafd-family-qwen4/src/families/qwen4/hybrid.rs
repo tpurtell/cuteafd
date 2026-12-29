@@ -29,12 +29,12 @@ pub(super) fn backend_budget(candidate: &ExpertCandidate, rank: usize) -> Result
         .context("Qwen backend budget overflow")
 }
 
-pub(super) fn push_plan(catalog: &OfficialV41Catalog, layers: &[usize], gpus: usize, attention: AttentionPlacement,
-    _rows: usize, _args: &EngineArgs, candidate: Option<&ExpertCandidate>) -> Result<Option<CoordinatorExperts>> {
+pub(super) fn push_plan(_catalog: &OfficialV41Catalog, layers: &[usize], gpus: usize, attention: AttentionPlacement,
+    moe: bool, _rows: usize, _args: &EngineArgs, candidate: Option<&ExpertCandidate>) -> Result<Option<CoordinatorExperts>> {
     if layers.is_empty() { return Ok(None); }
     let budgets = (0..gpus).map(|rank| candidate.map_or(Ok(usize::MAX),
         |candidate| backend_budget(candidate, rank))).collect::<Result<Vec<_>>>()?;
-    Ok(Some(if gpus == 2 && attention == AttentionPlacement::Heads {
+    Ok(Some(if gpus == 2 && attention == AttentionPlacement::Heads && !moe {
         CoordinatorExperts::Whole { owners: budgets.into_iter().enumerate().map(|(gpu, budget)| WholeOwner { rank: gpu,
             selections: layers.iter().map(|&layer| ExpertLayer::BackboneTp2 { layer, rank: expert_half(attention, gpu) }).collect(),
             budget }).collect() }
@@ -343,7 +343,7 @@ impl Opened {
                 PushPolicy::Mount => MountMode::DirectMount,
             }.check_exl3_mtp()?;
         }
-        let pushed = if let Some(experts) = push_plan(catalog, &layers, gpus, attention, rows, args, Some(candidate))? {
+        let pushed = if let Some(experts) = push_plan(catalog, &layers, gpus, attention, moe, rows, args, Some(candidate))? {
             match policy.plan(|| CoordinatorPush::prepare_alone(source, Some(catalog), gpus, Some(experts)))? {
                 Some(push) => {
                     let (pushed, ()) = push.receive_with::<rtx::push::NoDense, _>(devices.to_vec(), Some(catalog), 0, None, || ());
@@ -361,9 +361,19 @@ impl Opened {
                 crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
                 streams[0], rows * self.cfg.hidden * 4))?)
         } else { None };
+        let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
+            (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let local = if layers.is_empty() {
             drop(preloaded.ranks);
-            None
+            if gpus == 2 && attention == AttentionPlacement::Heads {
+                let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
+                    device: devices[rank].id, stream: streams[rank] });
+                Some(engine::LocalRouted::Heads(engine::HeadSplit::sparks_only(
+                    &self.library, ranks, self.cfg.hidden, rows, decode_rows, 1,
+                )?))
+            } else {
+                None
+            }
         } else if gpus == 1 {
             let package = whole_package(args, catalog)?;
             if moe { log_prefill(&package); }
@@ -402,7 +412,8 @@ impl Opened {
                 self.cfg.hidden, rows, combine)?))
         } else {
             // Each half loads on the GPU that holds it, so everything up to `pair` is in half order.
-            let holders = [0, 1].map(|half| expert_half(attention, half));
+            // Qwen4 MoE splits I512 evenly (256/256), keeping natural rank order [0, 1].
+            let holders = if moe { [0, 1] } else { [0, 1].map(|half| expert_half(attention, half)) };
             let pair_devices = holders.map(|gpu| devices[gpu]);
             let budgets = [backend_budget(candidate, holders[0])?, backend_budget(candidate, holders[1])?];
             let pushed = pushed.map(|mut ranks| { if holders[0] == 1 && ranks.len() == 2 { ranks.swap(0, 1); } ranks });
@@ -459,9 +470,11 @@ impl Opened {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
                 device: devices[rank].id, stream: streams[rank] });
             if attention == AttentionPlacement::Heads {
-                let lanes = args.prefill_shape()?.map_or(1, |shape| shape.waves as usize);
-                Some(engine::LocalRouted::Heads(engine::HeadSplit::new(&self.library, ranks, pair, self.cfg.hidden, self.cfg.topk,
-                    rows, decode_rows, lanes)?))
+                let lanes = if moe { 1 } else { args.prefill_shape()?.map_or(1, |shape| shape.waves as usize) };
+                let copy_streams = !moe || remote.is_empty();
+                Some(engine::LocalRouted::Heads(engine::HeadSplit::new_with_copy_streams(
+                    &self.library, ranks, pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows, lanes, copy_streams,
+                )?))
             } else { Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
                 ranks, pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows,
                 catalog.exl3().is_some() && !geometry.exl3_bf16_input(), if moe { "qwen4moe" } else { "qwen4" })?))) }
@@ -501,8 +514,6 @@ impl Opened {
         } else if admitted.draft_budget > 0 {
             Some(devices[0].run(|| self.local_mtp_experts(args, self.cfg.layers, streams[0], admitted.draft_budget))?)
         } else { None };
-        let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
-            (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let engram_active = engram_plan.as_ref().is_some_and(|p| p.is_spark());
         let mut transport = Vec::new();
         if !remote.is_empty() || engram_active {
@@ -691,16 +702,29 @@ impl Opened {
         let combine = cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
         let rank_devices = || [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
             device: devices[rank].id, stream: streams[rank] });
-        let local = match (plan.target_mode, <[_; 2]>::try_from(targets)) {
-            (MoeOwnerMode::Tp2, Ok(pair)) => {
+        let attention = admitted.placement.attention_placement;
+        let local = match (attention, plan.target_mode, <[_; 2]>::try_from(targets)) {
+            (AttentionPlacement::Heads, MoeOwnerMode::Tp2, Ok(pair)) => {
+                let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
+                Some(engine::LocalRouted::Heads(engine::HeadSplit::new_with_copy_streams(
+                    &self.library, rank_devices(), pair, self.cfg.hidden, self.cfg.topk,
+                    rows, decode_rows, 1, remote.is_empty(),
+                )?))
+            }
+            (AttentionPlacement::Heads, MoeOwnerMode::None, Err(empty)) if empty.is_empty() => {
+                Some(engine::LocalRouted::Heads(engine::HeadSplit::sparks_only(
+                    &self.library, rank_devices(), self.cfg.hidden, rows, decode_rows, 1,
+                )?))
+            }
+            (_, MoeOwnerMode::Tp2, Ok(pair)) => {
                 let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
                 Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
                     rank_devices(), pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows, false, "qwen4moe")?)))
             }
-            (MoeOwnerMode::Whole, Err(mut whole)) => Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(
+            (_, MoeOwnerMode::Whole, Err(mut whole)) => Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(
                 &self.library, devices[0].id, Box::new(whole.pop().context("Qwen4 MoE whole target missing")?),
                 self.cfg.hidden, rows, combine)?)),
-            (MoeOwnerMode::None, Err(empty)) if empty.is_empty() => None,
+            (_, MoeOwnerMode::None, Err(empty)) if empty.is_empty() => None,
             _ => anyhow::bail!("Qwen4 MoE target rank count differs from coordinator plan"),
         };
         let mtp = match (plan.draft_mode, draft) {
