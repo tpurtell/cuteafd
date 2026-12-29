@@ -425,7 +425,7 @@ impl<'a> LocalExperts<'a> {
             if !path.is_file() { missing.get_or_insert((export, capacity)); continue; }
             let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
                 .with_context(|| path.display().to_string())?).with_context(|| path.display().to_string())?;
-            if programs.decode == Policy::Int8 {
+            if programs.decode == Policy::Int8 || !meta["exl3_slots"].is_null() {
                 programs.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
             } else {
                 Exl3Prefill::from(programs.prefill).check_export(capacity, &meta).with_context(|| path.display().to_string())?;
