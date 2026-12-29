@@ -26,8 +26,7 @@ EXAMPLES = ROOT / "examples" / "configs"
 STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)\.config$")
 # Qualification configs for families without a release card yet (#273, #274), checked by test_serve_launch_new_families.py.
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
-                    ("glm53-flash-exl3-k4-mc",
-                     "glm53-flash-exl3-k4-mc-mul1",
+                    ("glm53-flash-exl3-k4-mc-mul1",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano", "flash") for size in ("min", "max")),
@@ -56,12 +55,11 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-exl3-k4-mc-fp8-max.config",
                  "kimi-k31-exl3-k2-mc-min.config", "kimi-k31-exl3-k2-mc-max.config",
                  "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config",
-                 "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
                  *(f"muse-glimmer-1.5-30b-{variant}-{size}.config"
                    for variant in ("bf16", "fitq2-k6") for size in ("min", "max"))} | NEW_PUBLICATIONS
 V4_PREP = {"qwen35-9b-bf16-min.config",
            "qwen38-27b-bf16-min.config", "qwen38-27b-fp8-min.config"}
-FP8_EXAMPLES = {"glm53-flash-exl3-k4-mc-fp8-max.config"}
+FP8_EXAMPLES = {"glm53-flash-exl3-k325-mc-fp8-max.config"}
 PRIVATE = ("raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "10.55.", "/home/", "/mnt/",
            "sparknest")
 
@@ -90,8 +88,8 @@ CHECKPOINTS = {
     "zai-org/GLM-5.3-Flash": GLMF,
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-Core-K6": {**GLMF, "quantization_config": {
         "quant_method": "exl3", "bits": 4.0, "core_bits": 6.0, "head_bits": 6.0, "mtp_bits": 4.0}},
-    "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}},
+    "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC": {**GLMF, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {**MIMO, "hidden_size": 4096},
     "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {**MIMO, "hidden_size": 6144},
@@ -545,9 +543,10 @@ DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "deepseek-v41-mxfp4", "v41-flash-strided",
     "glm53-flash-tr3", "glm53-exl3", "glm53-exl3-k6core", "glm53-flash-exl3", "muse-spark-exl3",
     "step5-exl3-k6core", "glm53-exlr8", "glm53-flash-exlr8-k4", "glm53-nvfp4", "glm53-flash-nvfp4",
-    "step5-nvfp4", "glm53-flash-exl3-k4-mc-fitq",
+    "step5-nvfp4", "glm53-flash-exl3-k4-mc", "glm53-flash-exl3-k4-mc-k6", "glm53-flash-exl3-k4-mc-fitq",
     "glm53-flash-fitqp-k4-mc", "qwen4-35b-a3b-fitqp-k4-mc",
     "mistral-large4-exl3-k4") for size in ("min", "max")} | {
+    "glm53-flash-exl3-k4-mc-fp8-max.config",
     "qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
     "qwen4-35b-a3b-fitqp-k4-mc-1rtx-2spark.config",
     "qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config",
@@ -627,10 +626,10 @@ def test_v5_smoke_card_inventory() -> None:
                 "required": True,
             }
     # Seven v5 cards left with their deleted checkpoints (#637: GLM and GLM Flash EXLR8,
-    # GLM Flash K3.25-Core-FP8), six V4.1 1017 / StridedPLE cards (Decision #306), and
-    # two Mistral Large 4 cards (#1370).
-    assert len(cards) == 22
-    assert len({(family, model) for family, model, _ in cards}) == 14
+    # GLM Flash K3.25-Core-FP8), six V4.1 1017 / StridedPLE cards (Decision #306),
+    # two Mistral Large 4 cards (#1370), and two GLM Flash MCG K4 cards (#1618).
+    assert len(cards) == 20
+    assert len({(family, model) for family, model, _ in cards}) == 13
     assert sum(column == "5090" for _, _, column in cards) == 3
     assert not names.intersection(entry["name"] for entry in smoke["retired"])
 
@@ -642,7 +641,6 @@ V7_COMPACT = "scripts/bench/release-smoke-v7-mc-compact.json"
 
 MC_CHECKPOINTS = {
     "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
-    "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
     "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
     "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC",
@@ -730,9 +728,9 @@ def test_v6_smoke_matrix_retires_the_5090_column() -> None:
         assert identity not in cards, identity
         cards.add(identity)
     # The GLM 5.3 EXLR8 1x and GLM Flash EXLR8 2x cards (#637), the four V4.1
-    # 1017 / StridedPLE cards (Decision #306), and the two Mistral Large 4 cards
-    # (#1370) left with their deleted checkpoints.
-    assert len(names) == len(smoke["entries"]) == 29
+    # 1017 / StridedPLE cards (Decision #306), the two Mistral Large 4 cards
+    # (#1370), and the two GLM Flash MCG K4 cards (#1618) left with their deleted checkpoints.
+    assert len(names) == len(smoke["entries"]) == 27
     # The approved v6 families and their columns (V4.1 moved to 1214 post-v7).
     assert {(family, column) for family, _, column in cards} >= {
         ("kimi_k3", "1rtx"), ("kimi_k3", "2rtx"),
@@ -771,7 +769,7 @@ def test_v6_mc_main_cards_use_the_original_core_except_kimi_1x() -> None:
 
 def test_v6_compact_mode_matrix_covers_every_mc_family() -> None:
     compact = json.loads((ROOT / V6_COMPACT).read_text())
-    assert len(compact["entries"]) == 21
+    assert len(compact["entries"]) == 18
     views: dict[str, set] = {}
     ports: dict[str, set] = {}
     for entry in compact["entries"]:
@@ -804,8 +802,8 @@ HY4_MC = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC"
 HY4_FULL_MC = "wrldsuksgo2mars/Hy4-EXL3-K4-MC"
 GLMF_MUL1 = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1"
 V7_MC = MC_CHECKPOINTS | {HY4_MC, HY4_FULL_MC, GLMF_MUL1}
-# TJ 2026-11-28: the v7 compact comparison set keeps only these four checkpoints.
-V7_COMPARED = {"wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", GLMF_MUL1, HY4_MC, HY4_FULL_MC}
+# TJ 2026-11-28: the v7 compact comparison set keeps only these checkpoints (MCG K4 retired in #1618).
+V7_COMPARED = {GLMF_MUL1, HY4_MC, HY4_FULL_MC}
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
@@ -1467,10 +1465,19 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
     path = EXAMPLES / name
     values = keys(path)
     if name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
-        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-"))
+        # The MCG K4 recipes these were cut from left with their checkpoint (#1618),
+        # so the inherited layout is pinned here instead.
+        expected = dict(values)
+        minimum = name.endswith("-min.config")
+        assert values["RTX_GPUS"] == ("1" if minimum else "2")
+        assert values["SPARK_COUNT"] == ("2" if minimum else "0")
+        assert values["EXPERT_BACKEND"] == ("spark" if minimum else "local")
+        assert values["POOL_TOKENS"] == "auto" and values["SPECULATOR"] == "dflash2"
+        assert values["SPECULATOR_MODEL_ID"] == "incoai/GLM-5.3-Flash-DFlash2"
+        assert values["VISION"] == "auto" and values["AUDIO"] == "auto"
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
-        expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-"))
-    elif name.startswith(("glm53-exl3-k4-mc-", "step5-exl3-k4-mc-", "muse-spark-exl3-k4-mc-")):
+        expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-mul1-"))
+    else:
         # The K4-v1 / Core-K6 recipes these were cut from left with their checkpoints
         # (#637), so the inherited layout is pinned here instead.
         expected = dict(values)
@@ -1480,15 +1487,11 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         assert values["SPARK_COUNT"] == (("3" if step5 else "4") if minimum else "6")
         assert values["EXPERT_BACKEND"] == "spark" and values["POOL_TOKENS"] == "auto"
         assert values["SPECULATOR"] == ("mtp" if step5 else "dflash2")
-    else:
-        # GLM Flash: the K6 view example shares every layout key with the original view.
-        expected = keys(EXAMPLES / name.replace("exl3-k4-mc-", "exl3-k4-mc-k6-"))
     publication = next((model, revision, doc) for stem, model, revision, doc in [
         ("glm53-flash-exl3-k4-mc-mul1-", "GLM-5.3-Flash-EXL3-K4-MC-MUL1",
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
          "175fb98fab962a07f9ec77d51c0f7505eb0091b6", "glm5_flash"),
-        ("glm53-flash-", "GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "glm5_flash"),
         ("glm53-exl3-k4-mc-", "GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e", "glm5"),
         ("step5-exl3-k4-mc-", "Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", "step5"),
         ("muse-spark-exl3-k4-mc-", "Muse-Spark-Open-EXL3-K4-MC", "cc5dc2537083177e3f02ea0b2d9dfc179d40425c", "muse_spark"),
@@ -1936,40 +1939,37 @@ def test_v4_matrix_card_set_and_retired_pins() -> None:
         assert report["created"] == max(d["created"] for d in candidates)
 
 
-def test_glmf_mc_comparison_keeps_compact_modes_supplementary() -> None:
+def test_glmf_mc_retired_checkpoint_configs_removed_and_history_preserved() -> None:
+    retired_model = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"
+    for name in (
+        "glm53-flash-exl3-k4-mc-min.config", "glm53-flash-exl3-k4-mc-max.config",
+        "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
+        "glm53-flash-exl3-k4-mc-fp8-max.config",
+    ):
+        assert not (EXAMPLES / name).exists(), name
     comparisons = json.loads((ROOT / "scripts/bench/release-smoke-v51-mc-core-comparison.json").read_text())
-    compact = [entry for entry in comparisons["entries"] if entry["family"] == "glm5_flash"]
-    assert {entry["set"]["CORE_VIEW"] for entry in compact} == {"k8-compact", "k6-compact", "fp8-compact"}
-    for entry in compact:
-        config = keys(ROOT / entry["config"])
-        assert config["MODEL_ID"] == entry["set"]["MODEL_ID"] == "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"
-        assert config["MODEL_REVISION"] == entry["set"]["MODEL_REVISION"] == "558931fe149f59b49d19b2376a692bd7a12fb8b7"
-        assert config["CORE_VIEW"] == "original"
-        assert entry["gpus"] == [0, 1] and entry["sparks"] == []
-        assert entry["set"]["EXPERT_BACKEND"] == "local"
-        assert entry["set"]["SPARK_COUNT"] == "0"
+    assert not any(entry["family"] == "glm5_flash" for entry in comparisons["entries"])
     assert not any(entry["family"] == "glm5_flash" for entry in comparisons["unsupported"])
     release = json.loads((ROOT / "scripts/bench/release-smoke-v5.json").read_text())
-    regular = [entry for entry in release["entries"] if entry["set"].get("MODEL_ID") == config["MODEL_ID"]]
-    assert {entry["name"] for entry in regular} == {"glmf-mc-original-min", "glmf-mc-original-max"}
-    assert all(entry["set"]["CORE_VIEW"] == "original" for entry in regular)
+    assert not any(entry["set"].get("MODEL_ID") == retired_model for entry in release["entries"])
     old_model = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-Core-K6"
     assert not any(entry["set"].get("MODEL_ID") == old_model for entry in release["entries"])
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert not any(row["checkpoint"] == old_model for row in published["cells"])
     # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 carries the family
-    # (wide-rotation FITQp-K4 retired 2026-12-20, #1033).
-    assert not any(row["checkpoint"] == config["MODEL_ID"] for row in published["cells"])
+    # (wide-rotation FITQp-K4 retired 2026-12-20, #1033; MCG K4 checkpoint/configs retired 2026-12-29, #1618).
+    assert not any(row["checkpoint"] == retired_model for row in published["cells"])
     assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1}
     for size in ("min", "max"):
         retired = next(entry for entry in published["retired"] if entry["name"] == f"glmf-mc-k8-compact-{size}")
+        assert_archived_config(retired)
         report = json.loads((ROOT / retired["report"] / "report.json").read_text())
         settings = {item["name"]: item["value"] for item in report["server"]["configuration"]["settings"]}
         assert settings["core-view"] == "k8-compact", size
     for suffix in ("5090", "min", "max"):
         retired = next(entry for entry in published["retired"] if entry["name"] == f"glm53f-exl3-k6-{suffix}")
         assert retired["release_note"] == "replaced by K4 MC original"
-        assert (ROOT / retired["config"]).is_file()
+        assert_archived_config(retired)
 
 
 @pytest.mark.parametrize("family,model,revision,sparks", [

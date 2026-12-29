@@ -380,57 +380,6 @@
       }
     },
     {
-      "name": "glmf-mc-k8-compact-min",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-min.config",
-      "gpus": [
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1"
-      ],
-      "set": {
-        "RTX_GPUS": "1",
-        "COORDINATOR_GPUS": "1",
-        "SPARK_COUNT": "2",
-        "ADDR": "0.0.0.0:8818",
-        "EXPERT_PORT": "23600",
-        "SPECULATOR": "dflash2",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-        "MODEL_REVISION": "558931fe149f59b49d19b2376a692bd7a12fb8b7",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "EXPERT_BACKEND": "spark",
-        "CORE_VIEW": "k8-compact"
-      }
-    },
-    {
-      "name": "glmf-mc-k8-compact-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "ADDR": "0.0.0.0:8819",
-        "EXPERT_PORT": "23800",
-        "EXPERT_BACKEND": "local",
-        "SPECULATOR": "dflash2",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-        "MODEL_REVISION": "558931fe149f59b49d19b2376a692bd7a12fb8b7",
-        "CORE_VIEW": "k8-compact"
-      }
-    },
-    {
       "name": "glmf-mc-mul1-original-min",
       "family": "glm5_flash",
       "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config",

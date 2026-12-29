@@ -379,7 +379,6 @@ def seed_checkpoint_metadata(hf):
     aliases = {
         "wrldsuksgo2mars/DeepSeek-V4-Pro-EXL3-K2-Core-K6": {**DSV4, "quantization_config": {"quant_method": "exl3"}},
         "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC": GLM5,
-        "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC": GLMF,
         "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1": GLMF,
         "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC": GLMF,
         "wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC": {"model_type": "step5_vl", "text_config": {

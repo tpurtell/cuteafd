@@ -1289,7 +1289,7 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         }
         let capture = [
             (&["step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
-            (&["glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"][..],
+            (&["glm53-flash-exl3-k4-mc-mul1-min.config", "glm53-flash-exl3-k4-mc-mul1-max.config"][..],
               "capture_glm_flash_real_planner_launch"),
             (&["qwen35-9b-bf16-min.config", "qwen38-27b-bf16-min.config",
               "qwen38-27b-fp8-min.config"][..], "capture_qwen_real_planner_launch"),
@@ -1575,7 +1575,7 @@ fn installed_mc_views_cover_executable_projection_manifests() {
     for (model, revision) in [
         ("Muse-Spark-Open-EXL3-K4-MC", "cc5dc2537083177e3f02ea0b2d9dfc179d40425c"),
         ("GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e"),
-        ("GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7"),
+        ("GLM-5.3-Flash-EXL3-K4-MC-MUL1", "1bca67feffab2747e0e489e571185bc06336ee26"),
         ("Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4"),
         ("Kimi-K3.1-Pro-EXL3-K2-MC", "1455b31b0acc53f36df916864fb541d9f536b3f8"),
     ] {
