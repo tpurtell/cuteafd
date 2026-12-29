@@ -141,7 +141,7 @@ impl Opened {
                 } else {
                     Default::default()
                 };
-                let (placement, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs {
+                let (placement, solved) = qwen4::dual_admitted_with_dmabuf(&qwen4::QwenDualInputs {
                     attention,
                     decode_graphs: cand.decode_graphs, target_pool: None,
                     experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!cand.mtp_fp8_head),
@@ -157,7 +157,7 @@ impl Opened {
                     onboard: cand.onboard.map(|setting| setting.resolve(catalog.routed_experts().routed_layers()))
                         .unwrap_or(Onboard::Auto),
                     host: host.clone(), encoders,
-                })?;
+                }, cand.kv_tier_mode().uses_spark())?;
                 Ok(DualCandidate { rows, sparks, experts, host, placement, solved, draft_budget })
             },
             |cand| &cand.solved,
@@ -165,6 +165,15 @@ impl Opened {
         let args = &admitted_args;
         let DualCandidate { rows, sparks, experts, mut host, placement, solved, draft_budget } = chosen;
         let host_headroom = super::engram::host_headroom_from_solved(&solved);
+        let kv_owners = if heads { vec![0usize; layers] } else { qwen4::dual_owners(layers) };
+        let (spark_kv_plan, spark_kv_deduct) = self.plan_flash_next_spark_kv_tier(
+            args,
+            &placement,
+            layers,
+            &kv_owners,
+            heads,
+            decode_rows,
+        )?;
         let mut engram_plan = self.resolve_flash_next_engram_plan(
             args,
             &placement,
@@ -173,6 +182,7 @@ impl Opened {
             decode_rows,
             &mut host,
             host_headroom,
+            spark_kv_deduct,
         )?;
         tracing::info!(ledger = %serde_json::to_string(&cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&solved))?,
             "Qwen dual admitted phase ledger");
@@ -280,8 +290,23 @@ impl Opened {
         let context = crate::shared::context::pool_context("qwen4", context, pool)?;
         let engine_ranks = [(devices[0], &programs[0], std::rc::Rc::clone(&streams[0])), (devices[1], &programs[1], std::rc::Rc::clone(&streams[1]))];
         let prefill_shape = args.prefill_shape()?;
-        let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(&self.library, self.cfg.clone(), model, ple, &owners,
-            &engine_ranks, context, args.prefill_rows, prefill_shape, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding)?;
+        let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows_dmabuf(&self.library, self.cfg.clone(), model, ple, &owners,
+            &engine_ranks, context, args.prefill_rows, prefill_shape, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding, None, args.kv_tier_mode().uses_spark())?;
+        if let Some(kv_plan) = spark_kv_plan {
+            let peers = super::hybrid::parse_peers(args)?;
+            let peer_count = peers.len();
+            engine.set_spark_kv_tier(
+                crate::shared::prefix::SparkKvTierSpec {
+                    library: std::sync::Arc::clone(&self.library),
+                    peers,
+                    per_rank_arena_bytes: usize::try_from(kv_plan.per_rank_arena_bytes)?,
+                    gpu_ids: vec![devices[0].id, devices[1].id],
+                    shared_ctx: None,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                format!("2xRTX+{peer_count}xSpark"),
+            );
+        }
         engine.use_graphs = args.decode_graphs;
         engine.configure_buckets(args.decode_graph_buckets, live, None)?;
         engine.attention_plan = plan;

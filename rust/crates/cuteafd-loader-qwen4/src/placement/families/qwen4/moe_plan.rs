@@ -1651,6 +1651,9 @@ pub struct QwenMoe<'a> {
     compact: Option<CompactCore>,
     /// Upgrade PLE `RowCache` to 2 MiB THP backing and add `remote-arena/engram-scratch`.
     spark_engram: bool,
+    /// When true (`KV_TIER=spark|spark-ddr5`), each full-attention KV arena includes
+    /// `+ DMABUF_AFFINE_OVERALLOC_BYTES` for 4 KiB dma-buf export alignment (`#1521`).
+    dmabuf_kv: bool,
 }
 
 /// True iff `(rtx, sparks, kv_format)` is in the publicly promoted Qwen4 MoE
@@ -1848,7 +1851,7 @@ impl<'a> QwenMoe<'a> {
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
             fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
-            exl3: None, compact: None, spark_engram: false };
+            exl3: None, compact: None, spark_engram: false, dmabuf_kv: false };
         match embedding_trial {
             Some(cap) => recipe.with_trial_cap(cap),
             None => Ok(recipe),
@@ -1859,6 +1862,13 @@ impl<'a> QwenMoe<'a> {
     /// `remote-arena/engram-scratch`) when `ENGRAM_PLACEMENT` resolves to `spark`.
     pub fn with_spark_engram(mut self, enabled: bool) -> Self {
         self.spark_engram = enabled;
+        self
+    }
+
+    /// Charge `+ DMABUF_AFFINE_OVERALLOC_BYTES` per full-attention KV arena when
+    /// `KV_TIER=spark|spark-ddr5` (`#1521`).
+    pub fn with_dmabuf_kv(mut self, enabled: bool) -> Self {
+        self.dmabuf_kv = enabled;
         self
     }
 
@@ -2349,7 +2359,7 @@ impl<'a> QwenMoe<'a> {
             let act = Activation::choice(0, choice);
             self.model.core_profile(
                 &mut c, s, &arena_plan, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
-                self.warm_mark_layout(),
+                self.warm_mark_layout(), self.dmabuf_kv,
             )?;
             if let Some(compact) = &self.compact {
                 compact.extend(&mut c, cfg, s, owners, &act)?;
@@ -3146,6 +3156,7 @@ impl Model {
         act: &Activation,
         allow_rotated_i4mr: bool,
         warm: Option<WarmRingLayout>,
+        dmabuf_kv: bool,
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
@@ -3221,7 +3232,14 @@ impl Model {
                         ByteCurve::fixed(0, max)
                     } else {
                         ensure!(unit % full == 0, "Qwen4 MoE per-layer KV arena geometry");
-                        ByteCurve::paged(unit, unit, SM120_ALLOCATION_GRANULARITY_BYTES, full, max)
+                        let pad = if dmabuf_kv {
+                            full.checked_mul(cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64)
+                                .context("Qwen4 MoE KV dmabuf pad overflow")?
+                        } else {
+                            0
+                        };
+                        let first = unit.checked_add(pad).context("Qwen4 MoE KV dmabuf first overflow")?;
+                        ByteCurve::paged(first, unit, SM120_ALLOCATION_GRANULARITY_BYTES, full, max)
                     }
                 } else { pooled_backing_curve(unit, max) };
                 add(c, format!("qwen4moe.rtx{rank}.{scope}.qsa-kv-and-index"), loc, Category::Kv, life, pooled, act)?;

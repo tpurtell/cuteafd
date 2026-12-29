@@ -648,6 +648,19 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
         args.token_io.embed_placement == EmbedPlacement::Gpu && args.token_io.token_select == SelectPlacement::Device,
         "Hy4-flash serving requires GPU embedding and device token selection"
     );
+    args.prefix.check_kv_tier(
+        crate::shared::prefix::FamilyPrefixCapabilities::for_family("hy4_flash"),
+        "hy4_flash",
+        "Hy4-flash",
+    )?;
+    let kv_tier_mode = args.prefix.kv_tier.into_mode();
+    if kv_tier_mode.uses_spark() {
+        ensure!(
+            !args.peers.is_empty(),
+            "Hy4-flash KV_TIER={} requires at least one Spark peer (--peers) (#1521)",
+            kv_tier_mode.label()
+        );
+    }
     let validated_engram = super::engram::validate_engram_cli(&args)?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     let (formats, resolved_attention, attention_placement) = args.validate_kv_and_placement()?;
@@ -764,6 +777,11 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 args.peers.clear();
             };
             if model.fitq2.is_some() && onboard_req == Onboard::Layers(routed_layers.len()) {
+                ensure!(
+                    !kv_tier_mode.uses_spark(),
+                    "Hy4-flash KV_TIER={} cannot run with RTX_EXPERT_LAYERS=all because all-onboarded FITQ 2.0 launches drop Spark peers (#1521)",
+                    kv_tier_mode.label()
+                );
                 local(&mut worker_args);
             }
             let mut prefill = worker_args.prefill()?;
@@ -773,6 +791,11 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 None => None,
             };
             if let Some(why) = &cards_only {
+                ensure!(
+                    !kv_tier_mode.uses_spark(),
+                    "Hy4-flash KV_TIER={} requires Spark peers, but Spark launch fell back to cards-only: {why} (#1521)",
+                    kv_tier_mode.label()
+                );
                 tracing::warn!("{why}");
                 local(&mut worker_args);
                 prefill = worker_args.prefill()?;
@@ -888,6 +911,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 vision: worker_args.media.vision,
                 vision_replicas: worker_args.media.vision_replicas,
                 media_cache_bytes: worker_args.media.media_cache_bytes,
+                kv_tier: worker_args.prefix.kv_tier.into_plan_mode(),
             };
             let explain_admission = |error: anyhow::Error| match &cards_only {
                 Some(why) => error.context(why.clone()),
@@ -915,13 +939,30 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
             }).map_err(explain_admission)?;
 
+            // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV-tier
+            // vaults before evaluating Spark Remote Engram so both never double-allocate Spark RAM.
+            let spark_kv_plan = if kv_tier_mode.uses_spark() {
+                let components = inputs
+                    .spark_kv_components()
+                    .map_err(|e| anyhow::anyhow!("Hy4-flash Spark KV-tier component layout failed: {e}"))?;
+                Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                    &admitted.solved,
+                    worker_args.peers.len(),
+                    cuteafd_loader_hy4::families::hy4_flash::execution::PAGE_ROWS as u16,
+                    &components,
+                    None,
+                )?)
+            } else {
+                None
+            };
+
             let engram_mode = worker_args.engram_placement.into_mode();
             let engram_needs_sparks = !cfg.engram_layers.is_empty()
                 && !validated_engram.engram_peers.is_empty()
                 && engram_mode != cuteafd_core::remote_arena::EngramPlacementMode::Local
                 && !(engram_mode == cuteafd_core::remote_arena::EngramPlacementMode::Auto
                     && worker_args.engram_warm);
-            let (engram_leftovers, engram_sessions, engram_probe_err) = if !engram_needs_sparks {
+            let (mut engram_leftovers, engram_sessions, engram_probe_err) = if !engram_needs_sparks {
                 (None, None, None)
             } else if !worker_args.peers.is_empty() {
                 (
@@ -938,6 +979,15 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     Err(err) => (None, None, Some(format!("{err:#}"))),
                 }
             };
+            if let (Some(kv_plan), Some(leftovers)) = (&spark_kv_plan, &mut engram_leftovers) {
+                let kv_deduct = kv_plan
+                    .per_rank_arena_bytes
+                    .saturating_add(kv_plan.per_rank_registration_bytes)
+                    .saturating_add(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+                for leftover in leftovers.iter_mut() {
+                    *leftover = leftover.saturating_sub(kv_deduct);
+                }
+            }
             let mut engram_plan = super::engram::resolve_runtime_engram_plan(
                 &worker_args,
                 &checkpoint,
@@ -1109,6 +1159,20 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 engram_outcome,
             )?;
             let effective_engram_warm = worker_args.engram_warm && engram_session.is_none();
+            let spark_kv_plan = if kv_tier_mode.uses_spark() {
+                let components = inputs
+                    .spark_kv_components()
+                    .map_err(|e| anyhow::anyhow!("Hy4-flash Spark KV-tier component layout failed: {e}"))?;
+                Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                    &admitted.solved,
+                    worker_args.peers.len(),
+                    cuteafd_loader_hy4::families::hy4_flash::execution::PAGE_ROWS as u16,
+                    &components,
+                    None,
+                )?)
+            } else {
+                None
+            };
 
             cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4_flash");
             publish_provenance(&worker_args, &pre, &admitted, resolved_attention, decode_rows)?;
@@ -1231,7 +1295,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 .as_ref()
                 .filter(|d| d.tp == 2)
                 .map_or(0, |d| d.draft_rows());
-            let mut engine = Hy4Engine::new_serving_with_engram(
+            let mut engine = Hy4Engine::new_serving_with_engram_and_dmabuf(
                 &devices,
                 &programs,
                 Some(preloaded_programs),
@@ -1256,6 +1320,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 inputs.target_prefill.as_ref(),
                 launch.as_ref().map(|launch| &launch.dense),
                 pushed,
+                inputs.dmabuf_kv,
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?
@@ -1340,8 +1405,22 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 .publish();
 
             let logits_device = engine.logits_device_id();
-            let backend = Hy4Backend::new(engine, served_context, unit_rows,
+            let mut backend = Hy4Backend::new(engine, served_context, unit_rows,
                 worker_args.prefill_packing, host, &worker_args.snapshot, media.preparer.is_some())?;
+            if let Some(spark_kv_plan) = spark_kv_plan {
+                backend = backend.with_spark_kv_tier(
+                    crate::shared::prefix::SparkKvTierSpec {
+                        library: Arc::clone(&library),
+                        peers: worker_args.peers.clone(),
+                        per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+                        gpu_ids: device_ids.clone(),
+                        shared_ctx: None,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                    format!("{}xRTX+{}xSpark", device_ids.len(), worker_args.peers.len()),
+                    host_quota,
+                );
+            }
             let mut image = media.preparer.clone();
             let mut health = media.encoder.health_handle();
             backend.enable_expert_usage();
@@ -1928,6 +2007,7 @@ mod tests {
             engram_staging_bytes: 32 << 20,
             engram_scratch_bytes: 0,
             resident_weight_limit: None,
+            dmabuf_kv: false,
         };
         let req = hy4_place::request(
             inputs.context,
@@ -2045,6 +2125,45 @@ mod tests {
             let without: Vec<_> = bms_retained.iter().filter(|r| &r.allocation.id != id).cloned().collect();
             assert!(super::reconcile_runtime_inventory(&bms.solved, &bms_inputs, &bms_weights, &without).is_err());
         }
+
+        // `#1521` KV_TIER=spark (`dmabuf_kv == true`) adds exactly `DMABUF_AFFINE_OVERALLOC_BYTES`
+        // to `dsa_kv` and `dsa_index` and reconciles with `other_bytes == 0`.
+        let dmabuf_inputs = Hy4Inputs { dmabuf_kv: true, ..inputs.clone() };
+        let dmabuf_admitted = dmabuf_inputs.admit(req.clone())?;
+        let dmabuf_contract = dmabuf_inputs.prepare(&dmabuf_admitted.solved.request)?;
+        let dmabuf_pages = dmabuf_admitted.solved.pool_tokens.div_ceil(dmabuf_admitted.solved.pool_page_rows);
+        let (mut dmabuf_weights, mut dmabuf_retained) = (Vec::new(), Vec::new());
+        for alloc in dmabuf_admitted.solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
+            if alloc.id.starts_with("hy4_flash/target/gpu") {
+                dmabuf_weights.push(Receipt { allocation: alloc.clone(), address: addr });
+            } else if super::retained_owner(&alloc.id)
+                && alloc.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, dmabuf_contract.phase_order)
+            {
+                let curve = dmabuf_contract
+                    .components
+                    .iter()
+                    .find_map(|c| match &c.kind {
+                        ComponentKind::Allocation { template, .. } if template.id == alloc.id => Some(&c.bytes),
+                        _ => None,
+                    })
+                    .expect("dmabuf contract curve");
+                let piece = curve.0.iter().find(|p| (p.first..=p.last).contains(&dmabuf_pages)).unwrap();
+                let mut rec = alloc.clone();
+                rec.bytes = piece.bytes_at_first + piece.bytes_per_page * (dmabuf_pages - piece.first);
+                if rec.id.ends_with(".dsa_kv") || rec.id.ends_with(".dsa_index") {
+                    assert!(
+                        rec.bytes >= cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64,
+                        "{} missing dmabuf pad",
+                        rec.id
+                    );
+                }
+                dmabuf_retained.push(Receipt { allocation: rec, address: addr });
+            } else {
+                continue;
+            }
+            addr += 0x1000;
+        }
+        super::reconcile_runtime_inventory(&dmabuf_admitted.solved, &dmabuf_inputs, &dmabuf_weights, &dmabuf_retained)?;
 
         // 2-GPU ContextSplit reconciliation: context_exchange.{0,1} and rank-1 wave metadata are admitted & verified.
         let modes_ctx = hy4_place::layer_modes(&inputs.cfg, 2, AttentionPlacement::Context);

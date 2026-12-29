@@ -628,6 +628,7 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
             target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
             prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, decode_graph_buckets: Default::default(),
             expert_usage: false, resident_weight_limit: None, vision: MediaMode::Auto, vision_replicas: 1, media_cache_bytes: None,
+            kv_tier: Default::default(),
         }).map_err(anyhow::Error::from);
         let code = |gpu| cuteafd_loader_placement::placement::inventory::loaded_code_allowance("hy4_flash", "exl3", gpus == 2, gpu,
             arch, None).bytes;
@@ -723,7 +724,7 @@ fn a_spark_needs_room_to_load() -> Result<()> {
         context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30),
         host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true,
         decode_graph_buckets: Default::default(), expert_usage: false, resident_weight_limit: None, vision: MediaMode::Auto,
-        vision_replicas: 1, media_cache_bytes: None,
+        vision_replicas: 1, media_cache_bytes: None, kv_tier: Default::default(),
     })?;
     let request = place::request(inputs.context, None, Onboard::Layers(20), prefill, Operation::Serving, None, replies);
     let row = inputs.admit(request.clone())?.solved.phases.iter().find(|row| row.budget == "spark1" && row.phase == Phase::Load)

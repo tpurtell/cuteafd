@@ -359,6 +359,15 @@ pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineA
 }
 
 impl EngineArgs {
+    /// Active `#1521` KV-tiering mode for serving launches (`Off` on golden / direct engine runs).
+    pub(super) fn kv_tier_mode(&self) -> crate::shared::kv_paging::KvTierMode {
+        self.planner_host_prefix
+            .as_ref()
+            .map_or(crate::shared::kv_paging::KvTierMode::Off, |(prefix, _)| {
+                prefix.kv_tier.into_mode()
+            })
+    }
+
     fn planned_mark_slots(&self, mark_bytes: u64) -> Result<u64> {
         ensure!(mark_bytes > 0, "Qwen prefix mark stride is empty");
         Ok(match self.planner_mark_rule {
@@ -1790,7 +1799,8 @@ impl Opened {
         let auto_onboard = raw_args.onboard.map(|s| s.resolve(self.cfg.layers))
             .unwrap_or(cuteafd_loader_placement::placement::Onboard::Auto) == cuteafd_loader_placement::placement::Onboard::Auto;
         let local_fallback_args = (raw_args.prefill_waves == 0 && raw_args.peers.is_some()
-            && !raw_args.shared_only && !raw_args.local_experts && auto_onboard)
+            && !raw_args.shared_only && !raw_args.local_experts && auto_onboard
+            && !raw_args.kv_tier_mode().uses_spark())
             .then(|| -> Result<EngineArgs> {
                 let mut local = raw_args.clone();
                 local.engram_peers = raw_args.engram_peers.clone().or_else(|| raw_args.peers.clone());
@@ -1872,6 +1882,14 @@ impl Opened {
             &inventory)?;
         let args = &admitted_args;
         let prefill_shape = args.prefill_shape()?;
+        let (spark_kv_plan, spark_kv_deduct) = self.plan_flash_next_spark_kv_tier(
+            args,
+            &admitted_experts.placement,
+            layers,
+            &vec![0usize; layers],
+            false,
+            decode_rows,
+        )?;
         let mut engram_plan = self.resolve_flash_next_engram_plan(
             args,
             &admitted_experts.placement,
@@ -1880,6 +1898,7 @@ impl Opened {
             decode_rows,
             &mut admitted_host,
             admitted_experts.host_headroom,
+            spark_kv_deduct,
         )?;
         let media = media(args)?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
@@ -2016,8 +2035,23 @@ impl Opened {
             config: args.elastic_vmm_config,
             host_cache_placement: args.elastic_host_cache_placement,
         });
-        let mut engine = engine::Qwen4Engine::new_with_decode_rows_elastic(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
-            max_context, args.prefill_rows, prefill_shape, pages, args.slots, decode_rows, args.kv_format, embedding, elastic_setup)?;
+        let mut engine = engine::Qwen4Engine::new_with_decode_rows_dmabuf(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
+            max_context, args.prefill_rows, prefill_shape, pages, args.slots, decode_rows, args.kv_format, embedding, elastic_setup, args.kv_tier_mode().uses_spark())?;
+        if let Some(kv_plan) = spark_kv_plan {
+            let peers = hybrid::parse_peers(args)?;
+            let peer_count = peers.len();
+            engine.set_spark_kv_tier(
+                crate::shared::prefix::SparkKvTierSpec {
+                    library: std::sync::Arc::clone(&self.library),
+                    peers,
+                    per_rank_arena_bytes: usize::try_from(kv_plan.per_rank_arena_bytes)?,
+                    gpu_ids: vec![device.id],
+                    shared_ctx: None,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                format!("1xRTX+{peer_count}xSpark"),
+            );
+        }
         engine.use_graphs = args.decode_graphs;
         engine.configure_buckets(args.decode_graph_buckets, live, None)?;
         engine.attention_plan = attention_plan;
@@ -2110,7 +2144,8 @@ impl Opened {
             && raw_args.peers.is_some()
             && !raw_args.local_experts
             && auto_onboard
-            && graph_census_trial_cap.is_none();
+            && graph_census_trial_cap.is_none()
+            && !raw_args.kv_tier_mode().uses_spark();
         ensure!(self.moe.is_some() != self.experts.is_some(),
             "Qwen4 MoE needs exactly one routed source: official FP8 sets or an MC EXL3 catalog");
 
@@ -2474,6 +2509,7 @@ impl Opened {
                     &core_programs, pending_code.clone(), head)?,
             }
                 .with_spark_engram(spark_engram)
+                .with_dmabuf_kv(cand_args.kv_tier_mode().uses_spark())
                 .with_encoders(encoders.clone());
             // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
             // (coordinators' onboarded prefix and, when Sparks are present, every Spark rank's routed suffix).
@@ -2522,13 +2558,38 @@ impl Opened {
             spark_witnesses.clear();
         }
         plan = admitted_plan;
+        let kv_tier_mode = args.kv_tier_mode();
+        // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV vaults
+        // before evaluating Spark Remote Engram so both never double-allocate Spark RAM.
+        let mut spark_kv_plan = if kv_tier_mode.uses_spark() {
+            ensure!(
+                plan.shape.sparks > 0 && !peer_list.is_empty(),
+                "Qwen4 MoE KV_TIER={} requires at least one Spark peer (#1521)",
+                kv_tier_mode.label()
+            );
+            let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
+                &self.cfg,
+                &exec.owners,
+                false,
+                args.kv_format,
+            )?;
+            Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &solved,
+                plan.shape.sparks,
+                engine::UNIT_ROWS as u16,
+                &comps,
+                None,
+            )?)
+        } else {
+            None
+        };
         let validated_engram = engram::validate_engram_cli(args)?;
         let engram_mode = args.engram_placement.into_mode();
         let engram_needs_sparks = !self.cfg.ple_layers.is_empty()
             && !validated_engram.engram_peers.is_empty()
             && engram_mode != cuteafd_core::remote_arena::EngramPlacementMode::Local
             && !(engram_mode == cuteafd_core::remote_arena::EngramPlacementMode::Auto && args.engram_warm);
-        let (engram_leftovers, engram_sessions, engram_probe_err) = if !engram_needs_sparks {
+        let (mut engram_leftovers, engram_sessions, engram_probe_err) = if !engram_needs_sparks {
             (None, None, None)
         } else if plan.shape.sparks > 0 {
             (
@@ -2551,6 +2612,15 @@ impl Opened {
                 Err(err) => (None, None, Some(format!("{err:#}"))),
             }
         };
+        if let (Some(kv_plan), Some(leftovers)) = (&spark_kv_plan, &mut engram_leftovers) {
+            let kv_deduct = kv_plan
+                .per_rank_arena_bytes
+                .saturating_add(kv_plan.per_rank_registration_bytes)
+                .saturating_add(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+            for leftover in leftovers.iter_mut() {
+                *leftover = leftover.saturating_sub(kv_deduct);
+            }
+        }
         let mut engram_plan = engram::resolve_runtime_engram_plan(
             args,
             &self.checkpoint,
@@ -2568,6 +2638,21 @@ impl Opened {
                     plan = spark_engram_plan;
                     solved = spark_engram_solved;
                     exec = spark_engram_exec;
+                    if kv_tier_mode.uses_spark() {
+                        let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
+                            &self.cfg,
+                            &exec.owners,
+                            false,
+                            args.kv_format,
+                        )?;
+                        spark_kv_plan = Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                            &solved,
+                            plan.shape.sparks,
+                            engine::UNIT_ROWS as u16,
+                            &comps,
+                            None,
+                        )?);
+                    }
                 }
                 Err(err) => match engram_plan.requested {
                     cuteafd_core::remote_arena::EngramPlacementMode::Auto => {
@@ -2721,7 +2806,7 @@ impl Opened {
                     Some(elastic_setup),
                 )?
             } else {
-                engine::Qwen4Engine::new_placed_with_decode_rows(
+                engine::Qwen4Engine::new_placed_with_decode_rows_dmabuf(
                     &self.library,
                     self.cfg.clone(),
                     model_weights,
@@ -2736,9 +2821,25 @@ impl Opened {
                     plan.decode_rows,
                     args.kv_format,
                     embedding,
+                    None,
+                    kv_tier_mode.uses_spark(),
                 )?
             }
         };
+        if let Some(kv_plan) = spark_kv_plan {
+            let peers = hybrid::parse_peers(args)?;
+            engine.set_spark_kv_tier(
+                crate::shared::prefix::SparkKvTierSpec {
+                    library: std::sync::Arc::clone(&self.library),
+                    peers,
+                    per_rank_arena_bytes: usize::try_from(kv_plan.per_rank_arena_bytes)?,
+                    gpu_ids: plan.devices.clone(),
+                    shared_ctx: None,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                format!("{}xRTX+{}xSpark", plan.devices.len(), plan.shape.sparks),
+            );
+        }
         engine.use_graphs = args.decode_graphs;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
         engine.configure_buckets(args.decode_graph_buckets, plan.shape.live_core, Some(bucket_reason))?;
@@ -3089,9 +3190,30 @@ impl Opened {
             PushPolicy::Required => MountMode::PushGroup,
             PushPolicy::Mount => MountMode::DirectMount,
         };
+        let kv_tier_mode = args.kv_tier_mode();
+        if kv_tier_mode.is_enabled() {
+            ensure!(
+                draft.is_none() && args.mtp == 0,
+                "Qwen4 MoE native FITQ 2.0 KV_TIER={} does not support native MTP (set SPECULATOR=off or dflash2; #1521)",
+                kv_tier_mode.label()
+            );
+            ensure!(
+                !args.elastic_vmm_config.enabled,
+                "Qwen4 MoE native FITQ 2.0 KV_TIER={} cannot combine with ELASTIC_VMM=on (#1521)",
+                kv_tier_mode.label()
+            );
+        }
         let (catalog, topology) = fitq2_startup::validate_execution(
             args, &self.cfg, &fitq2.view, mount_mode, draft.is_some(),
         )?;
+        if kv_tier_mode.uses_spark() {
+            ensure!(
+                topology.has_spark_layers() && topology.spark_ranks > 0,
+                "Qwen4 MoE native FITQ 2.0 KV_TIER={} requires active Spark expert ranks (got {}; use KV_TIER=host-ddr5 or KV_TIER=off; #1521)",
+                kv_tier_mode.label(),
+                topology.spark_ranks
+            );
+        }
         fitq2_startup::check_tower_home(args, &topology)?;
         let topology = topology.with_decode(&catalog, fitq2.topology.decode)?;
         if QUALIFY_TP2_PUSH {
@@ -3720,6 +3842,41 @@ impl Opened {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let fitq2_spark_kv_bytes = if kv_tier_mode.uses_spark() {
+            let mut per_rank: Option<u64> = None;
+            for dev in memory_layout
+                .devices
+                .iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
+            {
+                let arena: u64 = dev
+                    .items
+                    .iter()
+                    .filter(|item| item.group == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV)
+                    .map(|item| item.bytes)
+                    .sum();
+                ensure!(
+                    arena > 0,
+                    "Qwen4 MoE native FITQ 2.0 KV_TIER={} Spark rank {} missing admitted {} reservation (#1521)",
+                    kv_tier_mode.label(),
+                    dev.index,
+                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV
+                );
+                if let Some(prev) = per_rank {
+                    ensure!(
+                        prev == arena,
+                        "Qwen4 MoE native FITQ 2.0 KV_TIER={} Spark rank {} vault size ({arena}) differs from rank 0 ({prev})",
+                        kv_tier_mode.label(),
+                        dev.index
+                    );
+                } else {
+                    per_rank = Some(arena);
+                }
+            }
+            Some(per_rank.context("Qwen4 MoE native FITQ 2.0 KV_TIER Spark vault missing Spark devices")?)
+        } else {
+            None
+        };
         let mut engine = {
             let engine_ranks: Vec<_> = devices
                 .iter()
@@ -3734,7 +3891,7 @@ impl Opened {
                 config: args.elastic_vmm_config,
                 host_cache_placement: args.elastic_host_cache_placement,
             });
-            engine::Qwen4Engine::new_placed_with_decode_rows_elastic(
+            engine::Qwen4Engine::new_placed_with_decode_rows_dmabuf(
                 &self.library,
                 self.cfg.clone(),
                 mounted.model_weights,
@@ -3750,8 +3907,23 @@ impl Opened {
                 args.kv_format,
                 mounted.embedding,
                 elastic_setup,
+                kv_tier_mode.uses_spark(),
             )?
         };
+        if let Some(per_rank_arena_bytes) = fitq2_spark_kv_bytes {
+            let peers = hybrid::parse_peers(args)?;
+            engine.set_spark_kv_tier(
+                crate::shared::prefix::SparkKvTierSpec {
+                    library: std::sync::Arc::clone(&self.library),
+                    peers,
+                    per_rank_arena_bytes: usize::try_from(per_rank_arena_bytes)?,
+                    gpu_ids: device_ids.clone(),
+                    shared_ctx: None,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                format!("{}xRTX+{}xSpark", device_ids.len(), active_spark_world),
+            );
+        }
         engine.use_graphs = args.decode_graphs;
         engine.moe_graph_reserves = Some(graph_reserves);
         engine.configure_buckets(args.decode_graph_buckets, false, None)?;
@@ -3822,6 +3994,7 @@ impl Opened {
         decode_rows: usize,
         host: &mut cuteafd_loader_qwen4::placement::families::qwen4::QwenHost,
         host_headroom: u64,
+        spark_kv_deduct_bytes: u64,
     ) -> Result<engram::RuntimeEngramPlan> {
         let validated = engram::validate_engram_cli(args)?;
         let requested = args.engram_placement.into_mode();
@@ -3910,6 +4083,9 @@ impl Opened {
                 }
             }
         }
+        for leftover in &mut leftovers {
+            *leftover = leftover.saturating_sub(spark_kv_deduct_bytes);
+        }
         let mut plan = engram::resolve_runtime_engram_plan(
             args,
             &self.checkpoint,
@@ -3931,6 +4107,107 @@ impl Opened {
             decode_rows,
         )?;
         Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_flash_next_spark_kv_tier(
+        &self,
+        args: &EngineArgs,
+        placement: &cuteafd_loader_placement::placement::Placement,
+        layers: usize,
+        owners: &[usize],
+        heads: bool,
+        decode_rows: usize,
+    ) -> Result<(Option<cuteafd_core::remote_arena::SparkKvTierPlan>, u64)> {
+        let mode = args.kv_tier_mode();
+        if !mode.uses_spark() {
+            return Ok((None, 0));
+        }
+        let peers = hybrid::parse_peers(args)?;
+        ensure!(
+            !peers.is_empty(),
+            "Qwen4 KV_TIER={} requires at least one Spark peer (--peers; #1521)",
+            mode.label()
+        );
+        let (mut leftovers, _sessions) = engram::probe_spark_leftovers(&peers, args.serving_encoder.as_ref())?;
+        let remote: Vec<usize> = placement
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(layer, assignment)| {
+                (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark)
+                    .then_some(layer)
+            })
+            .collect();
+        if !remote.is_empty() {
+            if let Some(catalog) = self.experts.as_ref() {
+                let rtx_layers: Vec<usize> = placement
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(layer, assignment)| {
+                        (assignment.experts != cuteafd_loader_placement::placement::ExpertHome::Spark)
+                            .then_some(layer)
+                    })
+                    .collect();
+                let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+                    rtx_layers,
+                    spark_layers: remote,
+                    spark_ranks: peers.len(),
+                    prefill_lanes: 1,
+                };
+                let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+                let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+                    source,
+                    cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+                )?;
+                let admission = crate::shared::placement::SparkAdmission::plan_view(
+                    &view,
+                    cuteafd_core::ExpertGeometry::QWEN4,
+                    Some(catalog),
+                    &working,
+                    peers.len(),
+                    admission::spark_model(
+                        backend,
+                        args.prefill_wave_rows(),
+                        args.resolved_prefill()?.waves,
+                        decode_rows,
+                        self.spark_bf16(),
+                    )?,
+                )?;
+                for (leftover, used) in leftovers.iter_mut().zip(admission.planned_rank_bytes()) {
+                    *leftover = leftover.saturating_sub(used);
+                }
+            }
+        }
+        for leftover in &mut leftovers {
+            *leftover = leftover
+                .saturating_sub(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+        }
+        let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
+            &self.cfg,
+            &owners[..layers.min(owners.len())],
+            heads,
+            args.kv_format,
+        )?;
+        let target_units = cuteafd_core::memory_policy::MemoryPolicy::current()
+            .kv_target
+            .filter(|&t| t > 0)
+            .map(|t| t.div_ceil(engine::UNIT_ROWS as u64));
+        let kv_plan = cuteafd_core::remote_arena::plan_spark_kv_tier_vaults(
+            &leftovers,
+            target_units,
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+            engine::UNIT_ROWS as u16,
+            &comps,
+        )
+        .map_err(|e| anyhow::anyhow!("Qwen4 Spark KV-tier vault admission declined fail-closed: {e}"))?;
+        let deduct = kv_plan
+            .per_rank_arena_bytes
+            .saturating_add(kv_plan.per_rank_registration_bytes)
+            .saturating_add(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+        Ok((Some(kv_plan), deduct))
     }
 
     fn local_mtp_experts<'s>(&'s self, args: &EngineArgs, layer: usize,

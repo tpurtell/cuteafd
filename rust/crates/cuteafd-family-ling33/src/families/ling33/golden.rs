@@ -126,6 +126,11 @@ pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(u
 /// The runs of the check: a long prompt, and short ones that decode across the end of an index page.
 /// Refuses what no launch could run, before one is loaded.
 fn check_args(args: &GoldenArgs) -> Result<()> {
+    ensure!(
+        !args.engine.prefix.kv_tier.into_mode().is_enabled(),
+        "ling33-golden does not support KV_TIER={} (golden verification runs without KV tiering; set KV_TIER=off; #1521)",
+        args.engine.prefix.kv_tier.into_mode().label()
+    );
     ensure!(args.engine.max_sequences >= BATCH, "ling33-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
     ensure!(args.run.prompt_rows.is_none_or(|rows| rows > BEFORE_INDEX_PAGE + 64), "--prompt-rows {} is no long prompt", args.run.prompt_rows.unwrap_or(0));
     Ok(())
@@ -585,6 +590,7 @@ mod tests {
     #[test]
     fn runs_that_would_prove_nothing_are_refused_by_name() {
         for (flags, tokens, context, message) in [
+            (&["--kv-tier", "host-ddr5"][..], 1 << 16, 1 << 20, "ling33-golden does not support KV_TIER=host_ddr5"),
             (&["--max-sequences", "3"][..], 1 << 16, 1 << 20, "--max-sequences 3"),
             (&["--prompt-rows", "300"], 1 << 16, 1 << 20, "--prompt-rows 300"),
             (&[], 500, 1 << 20, "tokens, not 500"),

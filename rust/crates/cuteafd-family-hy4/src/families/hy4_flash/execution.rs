@@ -2407,6 +2407,64 @@ impl<'a> Hy4Engine<'a> {
     pub(super) fn new_serving_with_engram(
         devices: &[Device<'a>],
         programs: &'a Programs<'a>,
+        preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
+        checkpoint: &Checkpoint,
+        cfg: Hy4FlashConfig,
+        formats: KvFormats,
+        placement: EnginePlacement,
+        unit_rows: usize,
+        decode_rows: usize,
+        prefill_waves: usize,
+        max_pages: usize,
+        max_sequences: usize,
+        max_context: usize,
+        admitted_context: usize,
+        mark_slots: usize,
+        skip_routed_experts: bool,
+        onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
+        draft_peer_rows: usize,
+        media: crate::shared::vision::push::Contribution,
+        engram_session: Option<crate::shared::remote_arena_session::SparkEngramServingSession>,
+        engram_warm: bool,
+        target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
+        fitq2: Option<&DensePrograms>,
+        pushed: Option<Vec<crate::shared::memory::weight_arena::DeviceWeightArena<'a>>>,
+    ) -> Result<Self> {
+        Self::new_serving_with_engram_and_dmabuf(
+            devices,
+            programs,
+            preloaded_programs,
+            checkpoint,
+            cfg,
+            formats,
+            placement,
+            unit_rows,
+            decode_rows,
+            prefill_waves,
+            max_pages,
+            max_sequences,
+            max_context,
+            admitted_context,
+            mark_slots,
+            skip_routed_experts,
+            onboarded_experts,
+            draft_peer_rows,
+            media,
+            engram_session,
+            engram_warm,
+            target_prefill,
+            fitq2,
+            pushed,
+            false,
+        )
+    }
+
+    /// Serving & multi-sequence constructor with optional dma-buf exportable DSA KV/index pools
+    /// (`dmabuf_kv == true` strictly under `KV_TIER=spark|spark-ddr5`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_serving_with_engram_and_dmabuf(
+        devices: &[Device<'a>],
+        programs: &'a Programs<'a>,
         mut preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
         checkpoint: &Checkpoint,
         cfg: Hy4FlashConfig,
@@ -2429,6 +2487,7 @@ impl<'a> Hy4Engine<'a> {
         target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
         fitq2: Option<&DensePrograms>,
         pushed: Option<Vec<crate::shared::memory::weight_arena::DeviceWeightArena<'a>>>,
+        dmabuf_kv: bool,
     ) -> Result<Self> {
         ensure!((1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
             "Hy4-flash split-K decode exports cover at most {WIDE_DECODE_ROWS} rows; got {decode_rows}");
@@ -2530,7 +2589,7 @@ impl<'a> Hy4Engine<'a> {
             // Split-capable launches never exceed the admitted decode/verify rows.
             let attn_scratch = mla_split_scratch_bytes(decode_rows, parts)
                 .max(if context_split { hy4_dsa_partial_scratch_bytes(decode_rows) } else { 0 });
-            let cache = Rc::new(Hy4CacheRank::new(
+            let cache = Rc::new(Hy4CacheRank::new_with_dmabuf(
                 vec![stream.clone()],
                 &cfg,
                 &weights.layout.layers,
@@ -2540,6 +2599,7 @@ impl<'a> Hy4Engine<'a> {
                 max_rows,
                 mark_slots,
                 decode_rows,
+                dmabuf_kv,
             )?);
             let chain_rows = target_prefill.map(|plan| plan.chain_rows(parts, unit_rows, decode_rows))
                 .transpose()?.unwrap_or(max_rows);

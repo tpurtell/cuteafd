@@ -166,6 +166,29 @@ impl Args {
         cuteafd_core::concurrency::validate("lfm3", self.max_sequences as u64)?;
         let formats = KvFormats::resolve(Some(self.gqa_kv_cache), Some(self.swa_kv_cache))?;
         self.prefix.resolve_entries(self.max_sequences);
+        self.prefix.check_kv_tier(
+            crate::shared::prefix::FamilyPrefixCapabilities::for_family("lfm3"),
+            "lfm3",
+            "LFM3",
+        )?;
+        let kv_tier_mode = self.prefix.kv_tier.into_mode();
+        if kv_tier_mode.is_enabled() {
+            ensure!(
+                !self.api.sidecar.elastic_vmm_config().enabled,
+                "LFM3 KV_TIER={} cannot combine with ELASTIC_VMM=on (#1521)",
+                kv_tier_mode.label()
+            );
+            ensure!(
+                self.prefix.prefix_cache_entries > 0,
+                "LFM3 KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+                kv_tier_mode.label()
+            );
+            ensure!(
+                self.prefix.host_cache_bytes.enabled(),
+                "LFM3 KV_TIER={} requires positive HOST_CACHE_BYTES for Host DDR5 KV pages and vaulted positional marks (#1521)",
+                kv_tier_mode.label()
+            );
+        }
         let prefill = self.prefill()?;
         let decode_rows = self.resolved_decode_rows(devices.len())?;
         if formats.full.bms_layout().is_some() {

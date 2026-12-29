@@ -247,7 +247,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
                 placed_inputs.loaded_weights = cand.planner_media_weights.filter(|(gpu, _)| *gpu == cand.device)
                     .map_or(ResidentWeights::default(), |(_, bytes)| bytes);
             }
-            let (placement, solved) = qwen4::admitted(&placed_inputs)?;
+            let (placement, solved) = qwen4::admitted_with_dmabuf(&placed_inputs, cand.kv_tier_mode().uses_spark())?;
             let selected = placed_inputs.experts.as_ref()
                 .map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned())
                 .transpose()?;

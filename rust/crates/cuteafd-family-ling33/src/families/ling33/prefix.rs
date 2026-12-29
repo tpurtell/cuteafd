@@ -147,6 +147,16 @@ impl<'a> Cards<'a> {
         self.cards.iter().flat_map(|card| card.cache.owners().into_iter().chain(card.arena.clone())).collect()
     }
 
+    /// Exportable MLA KV + CSA index buffers only (passed to Spark `RemoteArenaCopyEngine`).
+    fn kv_allocations(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cards.iter().flat_map(|card| card.cache.owners()).collect()
+    }
+
+    /// Positional mark arenas only (registered into `mark_host_ddr5` under `KV_TIER=spark`).
+    fn mark_allocations(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cards.iter().filter_map(|card| card.arena.clone()).collect()
+    }
+
     /// The arenas of the marks under the plan's names. The units are the engine's.
     pub fn owners(&self) -> Vec<Owner> {
         self.cards.iter().filter_map(|card| Some(Owner::device(format!("ling33.r{}.marks", card.layout.gpu), card.arena.as_ref()?.raw_buffer()))).collect()
@@ -279,22 +289,90 @@ impl<'a> Kept<'a> {
     /// The shared cache over these units and marks, with the copies in main memory that the plan admitted. `args` have
     /// their number of entries resolved, as the plan had. The cache has to go before this does.
     pub fn cache(&self, args: &PrefixArgs) -> Result<PrefixCache<HostCopyEngine<'a>, ()>> {
+        let (cache, _) = self.cache_with_spark(args, None)?;
+        Ok(cache)
+    }
+
+    /// As [`Self::cache`], attaching Spark `#1519` RDMA KV tiering when `args.kv_tier` uses Spark
+    /// and routing through `HostCopyEngine::prepare_for_kv_tier` for all modes.
+    ///
+    /// Returns `(cache, reported_bytes)` where `reported_bytes` is the Spark cluster vault bytes
+    /// under `KV_TIER=spark|spark-ddr5` and the host cache quota otherwise.
+    pub fn cache_with_spark(
+        &self,
+        args: &PrefixArgs,
+        spark: Option<crate::shared::prefix::SparkKvTierSpec>,
+    ) -> Result<(PrefixCache<HostCopyEngine<'a>, ()>, u64)> {
         check_partial(args)?;
         let entries = args.prefix_cache_entries;
         ensure!(entries != AUTO_ENTRIES, "Ling-3.3's prefix cache needs the number of entries that its plan was made for");
         ensure!(entries == 0 || self.cards.marks() > 0, "--prefix-cache-entries {entries}: Ling-3.3's plan has no prefix marks on the cards");
         ensure!(self.host_bytes == 0 || args.host_cache_bytes.enabled(),
             "--host-cache-bytes {}, and Ling-3.3's plan has {} bytes of main memory for snapshots", args.host_cache_bytes, self.host_bytes);
-        let host = match (entries, self.host_bytes) {
-            (0, _) | (_, 0) => None,
-            (_, bytes) => {
-                let library = self.cards.cards[0].stream.device.library;
-                let allocations = self.cards.allocations().into_iter().chain(self.rings.as_ref().map(|rings| rings.arena.clone())).collect();
-                Some((args.host_config_for(self.layout, self.context, bytes)?, HostCopyEngine::registered_owned(library, allocations)?))
-            }
+        let library = self.cards.cards[0].stream.device.library;
+        let kv_tier_mode = args.kv_tier.into_mode();
+        let (host, reported_bytes) = if kv_tier_mode.uses_spark() {
+            let spark_spec = spark.context(
+                "Ling-3.3-flash KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
+            )?;
+            let cluster_bytes = spark_spec
+                .per_rank_arena_bytes
+                .saturating_mul(spark_spec.peers.len()) as u64;
+            // SAFETY: `self.kv_allocations()` retains strong `Rc<Allocation>` references inside
+            // `RemoteArenaCopyEngine` through drop/quarantine.
+            let engine = unsafe {
+                crate::shared::prefix::HostTier::build(
+                    cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                    library,
+                    &[],
+                    self.kv_allocations(),
+                    vec![],
+                    Some(spark_spec),
+                )?
+            };
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 0;
+            let prepared =
+                HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+            (prepared, cluster_bytes)
+        } else {
+            let host = match (entries, self.host_bytes) {
+                (0, _) | (_, 0) => None,
+                (_, bytes) => {
+                    let allocations = self.all_allocations();
+                    Some((args.host_config_for(self.layout, self.context, bytes)?, HostCopyEngine::registered_owned(library, allocations)?))
+                }
+            };
+            let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+            let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+            (prepared, host_bytes)
         };
         let config = PrefixConfig { entries, mark_slots: self.cards.marks(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
-        Ok(PrefixCache::new(self.layout, config, host)?)
+        Ok((PrefixCache::new(self.layout, config, host)?, reported_bytes))
+    }
+
+    /// Exportable MLA KV + CSA index allocations only (for Spark RDMA dma-buf export).
+    pub fn kv_allocations(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cards.kv_allocations()
+    }
+
+    /// Positional mark arenas only, including the dSpark drafter's `rings.arena` when attached
+    /// (registered into `mark_host_ddr5` under `KV_TIER=spark`).
+    pub fn mark_allocations(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cards
+            .mark_allocations()
+            .into_iter()
+            .chain(self.rings.as_ref().map(|rings| rings.arena.clone()))
+            .collect()
+    }
+
+    /// All KV/index and positional mark allocations (registered into `fallback_ddr5` under `KV_TIER=spark-ddr5`).
+    pub fn all_allocations(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cards
+            .allocations()
+            .into_iter()
+            .chain(self.rings.as_ref().map(|rings| rings.arena.clone()))
+            .collect()
     }
 
     /// The arenas of the marks, and what the drafter's part of them needs, under the plan's names.
@@ -326,14 +404,34 @@ impl PrefixFamily for Kept<'_> {
 
     fn layout(&self) -> FamilyLayout { self.layout }
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+        if self.layout.mark_bytes == 0 {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "ling33",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                true,
+                false,
+                self.layout.page_owners == PageOwners::Parity,
+                self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
+                "Ling-3.3-flash KV tiering requires positive positional mark storage (mark_bytes > 0) (#1521)",
+            );
+        }
+        if self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0 {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "ling33",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                true,
+                true,
+                self.layout.page_owners == PageOwners::Parity,
+                true,
+                "Ling-3.3-flash KV tiering does not support separate draft page/ring pools (#1521)",
+            );
+        }
+        cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
             "ling33",
             cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-            true,
-            self.layout.mark_bytes > 0,
-            self.layout.page_owners == PageOwners::Parity,
-            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
-            cuteafd_engine::prefix::family_kv_tier_summary_reason("ling33"),
+            UNIT_ROWS as u16,
+            false,
+            false,
         )
     }
     fn record_format(&self) -> PrefixIdentity { self.identity }
@@ -417,11 +515,28 @@ pub struct Keep;
 impl<'a> Snapshots<'a> for Keep {
     type Family = Kept<'a>;
 
-    fn open(&self, engine: &Engine<'a>, drafter: Option<Rc<Drafter<'a>>>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, _: usize)
-        -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
+    fn open_with_spark(
+        &self,
+        engine: &Engine<'a>,
+        drafter: Option<Rc<Drafter<'a>>>,
+        table: Rc<RefCell<IndexTable>>,
+        sizes: &Sizes,
+        args: &PrefixArgs,
+        _: usize,
+        spark: Option<crate::shared::prefix::SparkKvTierSpec>,
+    ) -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>, u64)> {
         let family = Kept::new(engine, drafter, table, sizes)?;
-        let (cache, owners) = (family.cache(args)?, family.owners());
-        Ok((family, cache, owners))
+        let (cache, reported_bytes) = family.cache_with_spark(args, spark)?;
+        let owners = family.owners();
+        Ok((family, cache, owners, reported_bytes))
+    }
+
+    fn all_allocations(&self, family: &Kept<'a>) -> Vec<Rc<Allocation<'a>>> {
+        family.all_allocations()
+    }
+
+    fn mark_allocations(&self, family: &Kept<'a>) -> Vec<Rc<Allocation<'a>>> {
+        family.mark_allocations()
     }
 }
 

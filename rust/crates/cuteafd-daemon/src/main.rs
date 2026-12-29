@@ -278,7 +278,10 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         prefix.check_spark_placement(caps, &context)?;
         prefix.check_kv_tier(caps, family, &context)?;
         if prefix.kv_tier.into_mode().is_enabled() {
-            if matches!(command, Commands::Glm54Golden(_) | Commands::NemoChonkGolden(_)) {
+            if matches!(
+                command,
+                Commands::Glm54Golden(_) | Commands::NemoChonkGolden(_) | Commands::Ling33Golden(_)
+            ) {
                 anyhow::bail!(
                     "KV_TIER={} is not supported for golden identity commands on {context}; \
                      golden runs do not attach KvTierRuntime (use --kv-tier off) (#1521)",
@@ -294,13 +297,57 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
                     );
                 }
             }
+            if let Commands::ServeQwen4(args) = command {
+                if args.engine.mtp > 0 {
+                    anyhow::bail!(
+                        "KV_TIER={} for {context} does not yet support native MTP drafter KV \
+                         arenas; pass --mtp 0 (or use cold DFlash2 / --kv-tier off) (#1521)",
+                        prefix.kv_tier.into_mode().label()
+                    );
+                }
+                if args.qwen4_moe_prefix_draft {
+                    anyhow::bail!(
+                        "KV_TIER={} for {context} does not yet support --qwen4-moe-prefix-draft \
+                         (warm DFlash2 prefix rings are not vaulted; use cold DFlash2 or --kv-tier off) (#1521)",
+                        prefix.kv_tier.into_mode().label()
+                    );
+                }
+                if args.api.sidecar.elastic_vmm_config().enabled {
+                    anyhow::bail!(
+                        "KV_TIER={} for {context} cannot combine with ELASTIC_VMM=on \
+                         (use ELASTIC_VMM=off or --kv-tier off) (#1521)",
+                        prefix.kv_tier.into_mode().label()
+                    );
+                }
+            }
+            if let Commands::ServeLfm3(args) = command {
+                if args.api.sidecar.elastic_vmm_config().enabled {
+                    anyhow::bail!(
+                        "KV_TIER={} for {context} cannot combine with ELASTIC_VMM=on \
+                         (use ELASTIC_VMM=off or --kv-tier off) (#1521)",
+                        prefix.kv_tier.into_mode().label()
+                    );
+                }
+            }
         }
         if prefix.kv_tier.into_mode().uses_spark() {
             let spark_peers = match command {
                 Commands::ServeHy4(args) => Some(args.peers.len()),
+                Commands::ServeHy4f(args) => Some(args.peers.len()),
                 Commands::ServeMinimax(args) => Some(args.peers.len()),
                 Commands::ServeGlm54(args) => Some(args.engine.peers.len()),
+                Commands::ServeLing33(args) => Some(args.engine.peers.len()),
                 Commands::ServeNemoChonk(args) => Some(args.peers.len()),
+                Commands::ServeQwen4(args) => Some(
+                    if args.engine.local_experts || args.engine.shared_only {
+                        0
+                    } else {
+                        args.engine
+                            .peers
+                            .as_deref()
+                            .map_or(0, |p| p.split(',').filter(|s| !s.is_empty()).count())
+                    },
+                ),
                 _ => None,
             };
             if let Some(0) = spark_peers {
@@ -1094,11 +1141,46 @@ mod media_defaults_tests {
             super::validate_command_host_cache_placement(&ok_cmd)?;
         }
 
+        // `serve-qwen4` fails closed on native MTP (`--mtp > 0`), warm DFlash2
+        // (`--qwen4-moe-prefix-draft`), and `--local-experts` under Spark modes; cold DFlash2
+        // or `--mtp 0` succeeds cleanly.
+        for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+            let mut mtp_argv = vec![
+                "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", mode, "--mtp", "3",
+            ];
+            if mode != "host-ddr5" {
+                mtp_argv.extend(["--peers", "10.55.0.1:19441"]);
+            }
+            let mtp_cmd = super::cli::Cli::try_parse_from(mtp_argv)?.command;
+            let mtp_err = super::validate_command_host_cache_placement(&mtp_cmd)
+                .expect_err("serve-qwen4 --mtp 3 with enabled KV_TIER must fail closed");
+            assert!(format!("{mtp_err:#}").contains("#1521") && format!("{mtp_err:#}").contains("MTP"), "{mtp_err:#}");
+
+            let mut warm_argv = vec![
+                "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", mode, "--qwen4-moe-prefix-draft",
+            ];
+            if mode != "host-ddr5" {
+                warm_argv.extend(["--peers", "10.55.0.1:19441"]);
+            }
+            let warm_cmd = super::cli::Cli::try_parse_from(warm_argv)?.command;
+            let warm_err = super::validate_command_host_cache_placement(&warm_cmd)
+                .expect_err("serve-qwen4 --qwen4-moe-prefix-draft with enabled KV_TIER must fail closed");
+            assert!(format!("{warm_err:#}").contains("#1521"), "{warm_err:#}");
+        }
+        let qwen_local_spark = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--kv-tier", "spark", "--local-experts",
+        ])?.command;
+        assert!(super::validate_command_host_cache_placement(&qwen_local_spark).is_err());
+
         // Review #5437 [IMPORTANT #4]: golden commands must reject enabled `--kv-tier` up front
         // before probing devices or loading weights (they do not attach `KvTierRuntime`).
         for (golden_sub, extra) in [
             ("glm54-golden", vec!["--peers", "10.55.0.1:19441"]),
             ("nemochonk-golden", vec!["--peers", "10.55.0.1:19441", "--host-cache-bytes", "auto", "--mtp", "0"]),
+            ("ling33-golden", vec!["--peers", "10.55.0.1:19441"]),
         ] {
             for mode in ["spark", "spark-ddr5", "host-ddr5"] {
                 let mut argv = vec![

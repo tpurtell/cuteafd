@@ -100,7 +100,8 @@ impl Planned {
             resident_weight_limit: Some(budget::resident_weight_limit()),
             // Only a launch that names a drafter has one in its plan.
             draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms,
-                programs: &args.manifest })  })?;
+                programs: &args.manifest }),
+            kv_tier: args.prefix.kv_tier.into_plan_mode() })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
@@ -142,7 +143,7 @@ impl Planned {
     fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
         load: impl FnMut(usize, Device<'a>) -> Result<Weights<'a>>) -> Result<Engine<'a>> {
         let (sizes, mut load) = (self.sizes()?, load);
-        Engine::open(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, self.taps(), |gpu, device, _| load(gpu, device))
+        Engine::open_with_dmabuf(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, self.taps(), self.inputs.dmabuf_kv, |gpu, device, _| load(gpu, device))
     }
 
     /// The engine as planned on `devices`, with the dense weights read through the mount.
@@ -328,6 +329,19 @@ fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>,
 fn check_on_host<'p>(args: &'p EngineArgs, view: &CheckpointView, replies: SparkReplyFormats) -> Result<(&'p [SocketAddr], Vec<u64>)> {
     let cfg = Ling33Config::from_hf(&view.config()?)?;
     let (_, sparks) = args.onboard(cfg.routed_layers().len());
+    args.prefix.check_kv_tier(
+        crate::shared::prefix::FamilyPrefixCapabilities::for_family("ling33"),
+        "ling33",
+        "Ling-3.3-flash",
+    )?;
+    let kv_tier = args.prefix.kv_tier.into_mode();
+    if kv_tier.uses_spark() {
+        ensure!(
+            sparks > 0,
+            "Ling-3.3-flash KV_TIER={} requires active Spark peers (got 0; check --peers and RTX_EXPERT_LAYERS; #1521)",
+            kv_tier.label()
+        );
+    }
     routed::check_sparks(sparks)?;
     routed::check_replies(sparks, args.exl3_prefill, replies)?;
     group::route(view.snapshot(), args.devices().len())?;
@@ -410,7 +424,31 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let preparer = still.as_ref().map(|processor| processor.preparer());
     // Its sessions open on workers that have their experts, so it comes after the admission.
     let link = remote.then(|| planned.link(peers, &library, devices[0])).transpose()?;
-    let backend = planned.backend(args, &library, &programs, engine, experts, link, still)?;
+    let mut backend = planned.backend(args, &library, &programs, engine, experts, link, still)?;
+    if args.prefix.kv_tier.into_mode().uses_spark() {
+        let components = planned.inputs.spark_kv_components()?;
+        let unit_rows = (cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS
+            * cuteafd_loader_ling33::families::ling33::cache::INDEX_RATIO) as u16;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &solved,
+            peers.len(),
+            unit_rows,
+            &components,
+            None,
+        )?;
+        backend = backend.with_spark_kv_tier(
+            crate::shared::prefix::SparkKvTierSpec {
+                library: Arc::clone(&library),
+                peers: peers.to_vec(),
+                per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+                gpu_ids: ids.clone(),
+                shared_ctx: None,
+                timeout: std::time::Duration::from_secs(30),
+            },
+            format!("{}xRTX+{}xSpark", ids.len(), peers.len()),
+            planned.inputs.host_prefix.quota_bytes,
+        );
+    }
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, media, preparer, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }

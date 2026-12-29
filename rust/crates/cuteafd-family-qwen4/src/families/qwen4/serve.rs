@@ -137,6 +137,51 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     }
     cuteafd_core::concurrency::validate(family, args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
+    args.prefix.check_kv_tier(
+        crate::shared::prefix::FamilyPrefixCapabilities::for_family("qwen4"),
+        "qwen4",
+        "Qwen4",
+    )?;
+    let kv_tier_mode = args.prefix.kv_tier.into_mode();
+    if kv_tier_mode.is_enabled() {
+        anyhow::ensure!(
+            args.engine.mtp == 0,
+            "{family} KV_TIER={} does not support native MTP (--mtp > 0; set SPECULATOR=off or dflash2; #1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            !args.qwen4_moe_prefix_draft,
+            "{family} KV_TIER={} does not support --qwen4-moe-prefix-draft (warm DFlash2 prefix rings are not yet vaulted; use cold DFlash2; #1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            !args.api.sidecar.elastic_vmm_config().enabled,
+            "{family} KV_TIER={} cannot combine with ELASTIC_VMM=on (use ELASTIC_VMM=off or KV_TIER=off; #1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            args.prefix.prefix_cache_entries > 0,
+            "{family} KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            args.prefix.host_cache_bytes.enabled(),
+            "{family} KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
+            kv_tier_mode.label()
+        );
+        if kv_tier_mode.uses_spark() {
+            let peer_count = args
+                .engine
+                .peers
+                .as_deref()
+                .map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+            anyhow::ensure!(
+                !args.engine.local_experts && !args.engine.shared_only && peer_count > 0,
+                "{family} KV_TIER={} requires at least one Spark peer (--peers without --local-experts/--shared-only; use KV_TIER=host-ddr5 or KV_TIER=off; #1521)",
+                kv_tier_mode.label()
+            );
+        }
+    }
     let api = args.api.load()?;
     let (model_encoding, eos) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {
@@ -449,10 +494,43 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
     };
     anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
     let family = Qwen4Prefix::new(engine, |mark| args.mark_rule_with_host(lanes, engine.host_prefix_config.is_some()).slots(mark))?;
-    let host = engine.host_prefix_config.clone().map(|config|
-        HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
-        .transpose()?;
-    let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+    let kv_tier_mode = args.kv_tier.into_mode();
+    let (host, host_bytes) = if kv_tier_mode.uses_spark() {
+        let spark_spec = engine
+            .spark_kv_tier
+            .borrow_mut()
+            .take_for_prefix_cache(label)?;
+        let cluster_bytes = spark_spec
+            .per_rank_arena_bytes
+            .saturating_mul(spark_spec.peers.len()) as u64;
+        cuteafd_bench::context::ResolvedSettings::default()
+            .value("spark-kv-tier-bytes", cluster_bytes)
+            .publish();
+        // SAFETY: `family.kv_owners()` holds strong `Rc<Allocation>` references to the root
+        // 4 KiB-aligned dma-buf KV arenas retained by `RemoteArenaCopyEngine` through drop/quarantine.
+        let copy = unsafe {
+            crate::shared::prefix::HostTier::build(
+                cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                engine.library,
+                &[],
+                family.kv_owners(),
+                vec![],
+                Some(spark_spec),
+            )?
+        };
+        let mut host_cfg = cuteafd_hostcache::config::Config::default();
+        host_cfg.bytes = 0;
+        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, copy)))?;
+        let quota = engine.host_prefix_config.as_ref().map_or(0, |c| c.bytes);
+        (prepared, quota)
+    } else {
+        let host = engine.host_prefix_config.clone().map(|config|
+            HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
+            .transpose()?;
+        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+        (host, host_bytes)
+    };
     let layout = family.layout();
     let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens };
@@ -523,6 +601,58 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn profile(&self) -> &std::cell::RefCell<[f64; 2]> { &self.engine.profile }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
         prefix_cache(self.engine, args, lanes)
+    }
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>>
+    {
+        let mode = args.kv_tier.into_mode();
+        if !mode.uses_spark() {
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+        }
+        let host_quota_bytes = self.engine.host_prefix_config.as_ref().map_or(0, |c| c.bytes);
+        anyhow::ensure!(
+            host_quota_bytes > 0,
+            "Qwen4 KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota for vaulted positional marks (#1521)",
+            mode.label()
+        );
+        let (fallback_ddr5, mark_host_ddr5) = match mode {
+            crate::shared::kv_paging::KvTierMode::SparkDdr5 => {
+                // Single shared CudaCopyEngine registering BOTH KV/index arenas AND mark arenas.
+                let fb_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.engine.library,
+                    family.snapshot_owners(),
+                )?;
+                (Some((fb_cuda, host_quota_bytes)), None)
+            }
+            crate::shared::kv_paging::KvTierMode::Spark => {
+                // Dedicated CudaCopyEngine registering ONLY mark arenas (KV stays on Spark).
+                let mark_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.engine.library,
+                    family.mark_owners(),
+                )?;
+                (None, Some((mark_cuda, host_quota_bytes)))
+            }
+            _ => (None, None),
+        };
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_spark(
+            args,
+            family,
+            cache,
+            crate::shared::kv_paging::SparkKvTierFactoryConfig {
+                library: self.engine.library,
+                fallback_ddr5,
+                mark_host_ddr5,
+                reserved_vault_slots: 0,
+                kv_min_tokens: 0,
+                vault_limits: None,
+                topology: self.engine.spark_kv_topology.borrow().clone(),
+                kv_format: self.engine.kv_format.label(),
+            },
+        )
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>)
         -> Result<(scheduler::Prompt, cuteafd_engine::media::RequestMedia, Vec<cuteafd_engine::media::EncodeJob>)> {

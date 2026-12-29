@@ -58,6 +58,8 @@ pub struct FactsRequest<'a> {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// None: the launch does not draft.
     pub draft: Option<DraftFacts<'a>>,
+    /// Exclusive whole-page KV tiering mode (`--kv-tier`, default `Off`; `#1521`).
+    pub kv_tier: cuteafd_core::prefix::KvTierPlanMode,
 }
 
 /// Provisional decode-graph working set for Ling-3.3-flash (scaled from Ling-3.2's measured SM120
@@ -103,6 +105,20 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         cfg.max_position,
         shape.context
     );
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            request.prefix_entries > 0,
+            "Ling-3.3-flash KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            request.kv_tier.label()
+        );
+        if request.kv_tier.uses_spark() {
+            ensure!(
+                launch.bank.sparks > 0,
+                "Ling-3.3-flash KV_TIER={} requires at least one Spark rank (got 0; #1521)",
+                request.kv_tier.label()
+            );
+        }
+    }
 
     let context = shape.context as u64;
     let context = Context::resolve(context, request.explicit_context.then_some(context));
@@ -151,6 +167,17 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
             )
             .context("the host prefix cache of Ling-3.3-flash does not fit its quota")?
     };
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            quota > 0,
+            "Ling-3.3-flash KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled); pass --host-cache-bytes auto|<size> (#1521)",
+            request.kv_tier.label()
+        );
+    }
+    // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks until
+    // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
+    // to 2 HostStore staging slots.
+    let host_stages_marks = quota > 0 && !request.kv_tier.is_enabled();
     let mark_slots = match request.prefix_entries {
         0 => 0,
         entries => request.prefix_slots.unwrap_or_else(|| {
@@ -159,10 +186,17 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
                 entries,
                 geometry.mark_bytes,
                 request.prefix_mark_budget,
-                quota > 0,
+                host_stages_marks,
             )
         }),
     };
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            mark_slots > 0,
+            "Ling-3.3-flash KV_TIER={} requires at least 1 device mark slot (got 0; check --prefix-entries / --prefix-slots; #1521)",
+            request.kv_tier.label()
+        );
+    }
 
     let programs = (0..gpus).map(|gpu| launch.program_set_on(gpu, request.draft.map(|facts| facts.kv_cache))).collect::<Result<Vec<_>>>()?;
     let (budgets, code) = budgets_and_code("ling33", "Ling-3.3-flash", &request.cards,
@@ -247,6 +281,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         },
         budgets,
         resident_weight_limit: request.resident_weight_limit,
+        dmabuf_kv: request.kv_tier.uses_spark(),
     })
 }
 

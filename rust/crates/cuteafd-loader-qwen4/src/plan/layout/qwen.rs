@@ -47,14 +47,31 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         report.refuse_placement(what.clone(), "Set SPECULATOR=off when using GQA_KV_CACHE=i4m or i8:i4m.");
         return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
     }
+    if options.kv_tier.is_enabled() && options.native_mtp_layers > 0 {
+        let what = format!(
+            "Qwen4 KV_TIER={} does not support native MTP (--native-mtp-layers > 0; MTP drafter KV arena & lagging frontier are not yet vaulted; set SPECULATOR=off; #1521)",
+            options.kv_tier.label()
+        );
+        report.refuse_placement(what.clone(), "Use SPECULATOR=off or set KV_TIER=off.");
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
     let routed = model.spec().moe_layers();
     let onboard_setting = options.resolve_onboard(routed);
     let all_onboarded = routed > 0 && onboard_setting == Some(Onboard::Layers(routed));
     let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
     let remote_world = if report.placement == ExpertPlacement::Local || all_onboarded { 0 } else { report.spark_ranks };
+    if options.kv_tier.uses_spark() && remote_world == 0 {
+        let what = format!(
+            "Qwen4 KV_TIER={} requires at least one Spark rank (got 0{}; #1521)",
+            options.kv_tier.label(),
+            if all_onboarded { "; RTX_EXPERT_LAYERS=all disables Spark peers" } else { "" }
+        );
+        report.refuse_placement(what.clone(), "Supply Spark ranks (SPARK_COUNT > 0 with RTX_EXPERT_LAYERS=auto), or use KV_TIER=host-ddr5 or KV_TIER=off.");
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
     let explicit_waves = requested_prefill_waves(options);
 
-    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) || options.kv_tier.uses_spark() {
         return layout_for_experts(report, model, input, options, remote_world, all_onboarded, routed, available_spark_ranks);
     }
 
@@ -281,7 +298,52 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
         if let (Ok(cfg), Ok(span)) = (&cfg, &span) {
             let engram_ranks = if expert_world > 0 { expert_world } else { available_spark_ranks };
             let expert_ranks_active = expert_world > 0 && !working.spark_layers.is_empty();
-            let spark_leftovers = super::engram::qwen_spark_leftover_bytes(options, &sparks, engram_ranks);
+            let mut spark_leftovers = super::engram::qwen_spark_leftover_bytes(options, &sparks, engram_ranks);
+            // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV vaults
+            // before evaluating Spark Remote Engram.
+            let spark_kv_plan = if options.kv_tier.uses_spark() {
+                let owners = vec![0usize; cfg.layers];
+                let kv_leftovers: Vec<u64> = spark_leftovers
+                    .iter()
+                    .take(expert_world)
+                    .map(|l| l.saturating_sub(SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES))
+                    .collect();
+                let effective_target_tokens = options
+                    .target_pool_tokens
+                    .filter(|&t| t > 0)
+                    .or_else(|| cuteafd_core::memory_policy::MemoryPolicy::current().kv_target.filter(|&t| t > 0));
+                let target_units = effective_target_tokens
+                    .map(|t| t.div_ceil(crate::serving_capacity::QWEN_UNIT_ROWS as u64));
+                match qwen4::qwen4_spark_kv_components(cfg, &owners, false, options.qwen_kv).and_then(|comps| {
+                    cuteafd_core::remote_arena::plan_spark_kv_tier_vaults(
+                        &kv_leftovers,
+                        target_units,
+                        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+                        crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+                        &comps,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                }) {
+                    Ok(kv_plan) => {
+                        let kv_deduct = kv_plan
+                            .per_rank_arena_bytes
+                            .saturating_add(kv_plan.per_rank_registration_bytes)
+                            .saturating_add(SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+                        for leftover in &mut spark_leftovers {
+                            *leftover = leftover.saturating_sub(kv_deduct);
+                        }
+                        Some(kv_plan)
+                    }
+                    Err(error) => {
+                        let what = format!("Qwen4 KV_TIER={} Spark vault admission refused: {error:#}", options.kv_tier.label());
+                        report.refuse_placement(what.clone(), "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.");
+                        notes.push(what);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             match super::engram::evaluate_qwen_engram_plan(
                 "qwen4", checkpoint, cfg, options, gpus, engram_ranks, expert_ranks_active, spark_leftovers,
             ) {
@@ -333,6 +395,19 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
                             }
                         }
                     }
+                    if let Some(kv_plan) = &spark_kv_plan {
+                        attach_spark_kv_tier_items(&mut sparks, kv_plan);
+                        notes.push(format!(
+                            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+                            options.kv_tier.label(),
+                            kv_plan.per_rank_arena_bytes as f64 / GIB as f64,
+                            kv_plan.cluster_arena_bytes as f64 / GIB as f64,
+                            kv_plan.complete_vault_tokens,
+                            kv_plan.complete_native_units,
+                            kv_plan.per_rank_registration_bytes,
+                            report.host_budget_bytes as f64 / GIB as f64,
+                        ));
+                    }
                     super::engram::publish_qwen_engram_report(report, &mut notes, &plan);
                 }
                 Err(error) => {
@@ -371,8 +446,35 @@ fn placement(input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanRepo
     let decode_rows = options.decode_rows as usize;
     let geometry = crate::serving_capacity::qwen_cache_geometry_rows(&cfg, cfg.layers, mtp, options.qwen_kv, decode_rows)?;
     let mark = geometry.ranks[0].retained_mark_bytes;
-    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
-        options.prefix_entries("qwen4"), mark, options.mimo_prefix_mark_bytes, host.prefix_quota > 0)) * mark;
+    let entries = options.prefix_entries("qwen4");
+    if options.kv_tier.is_enabled() {
+        anyhow::ensure!(
+            !mtp,
+            "Qwen4 KV_TIER={} does not support native MTP (set SPECULATOR=off; #1521)",
+            options.kv_tier.label()
+        );
+        anyhow::ensure!(
+            entries > 0,
+            "Qwen4 KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            options.kv_tier.label()
+        );
+        anyhow::ensure!(
+            host.prefix_quota > 0,
+            "Qwen4 KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
+            options.kv_tier.label()
+        );
+    }
+    let host_stages_marks = host.prefix_quota > 0 && !options.kv_tier.is_enabled();
+    let mark_slots = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
+        entries, mark, options.mimo_prefix_mark_bytes, host_stages_marks));
+    if options.kv_tier.is_enabled() {
+        anyhow::ensure!(
+            mark_slots > 0,
+            "Qwen4 KV_TIER={} requires at least 1 device mark slot (got 0; #1521)",
+            options.kv_tier.label()
+        );
+    }
+    let marks = mark_slots * mark;
     let prefill_shape = if options.prefill_waves > 1 {
         anyhow::ensure!(expert_world > 0,
             "Qwen prefill waves require single-owner Spark experts");
@@ -426,7 +528,7 @@ fn placement(input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanRepo
         pending_code_bytes: 0, max_context: shape.context_tokens,
         requested_pool: options.pool_tokens.filter(|&n| n > 0), spark_ranks, host, encoders,
     };
-    let (placement, solved) = qwen4::admitted(&inputs)?;
+    let (placement, solved) = qwen4::admitted_with_dmabuf(&inputs, options.kv_tier.uses_spark())?;
     device.items.retain(|item| item.category == Category::Runtime);
     publish_host(report, options, &inputs.host, &solved)?;
     adopt_encoder(report, &inputs.encoders, &solved, sparks, notes)?;
@@ -792,7 +894,50 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
     }
     if report.fits && report.placement_supported && report.solver_placement.is_some() {
         let engram_ranks = if expert_world > 0 { expert_world } else { available_spark_ranks };
-        let spark_leftovers = super::engram::qwen_spark_leftover_bytes(options, &sparks, engram_ranks);
+        let mut spark_leftovers = super::engram::qwen_spark_leftover_bytes(options, &sparks, engram_ranks);
+        let spark_kv_plan = if options.kv_tier.uses_spark() {
+            let owners = qwen4::dual_owners(cfg.layers);
+            let kv_leftovers: Vec<u64> = spark_leftovers
+                .iter()
+                .take(expert_world)
+                .map(|l| l.saturating_sub(SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES))
+                .collect();
+            let effective_target_tokens = options
+                .target_pool_tokens
+                .filter(|&t| t > 0)
+                .or_else(|| cuteafd_core::memory_policy::MemoryPolicy::current().kv_target.filter(|&t| t > 0));
+            let target_units = effective_target_tokens
+                .map(|t| t.div_ceil(crate::serving_capacity::QWEN_UNIT_ROWS as u64));
+            match qwen4::qwen4_spark_kv_components(&cfg, &owners, attention == AttentionPlacement::Heads, options.qwen_kv).and_then(|comps| {
+                cuteafd_core::remote_arena::plan_spark_kv_tier_vaults(
+                    &kv_leftovers,
+                    target_units,
+                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+                    crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+                    &comps,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            }) {
+                Ok(kv_plan) => {
+                    let kv_deduct = kv_plan
+                        .per_rank_arena_bytes
+                        .saturating_add(kv_plan.per_rank_registration_bytes)
+                        .saturating_add(SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+                    for leftover in &mut spark_leftovers {
+                        *leftover = leftover.saturating_sub(kv_deduct);
+                    }
+                    Some(kv_plan)
+                }
+                Err(error) => {
+                    let what = format!("Qwen4 dual KV_TIER={} Spark vault admission refused: {error:#}", options.kv_tier.label());
+                    report.refuse_placement(what.clone(), "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.");
+                    notes.push(what);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         match super::engram::evaluate_qwen_engram_plan(
             "qwen4", input.checkpoint(), &cfg, options, 2, engram_ranks, expert_ranks_active, spark_leftovers,
         ) {
@@ -854,6 +999,19 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
                         }
                     }
                 }
+                if let Some(kv_plan) = &spark_kv_plan {
+                    attach_spark_kv_tier_items(&mut sparks, kv_plan);
+                    notes.push(format!(
+                        "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+                        options.kv_tier.label(),
+                        kv_plan.per_rank_arena_bytes as f64 / GIB as f64,
+                        kv_plan.cluster_arena_bytes as f64 / GIB as f64,
+                        kv_plan.complete_vault_tokens,
+                        kv_plan.complete_native_units,
+                        kv_plan.per_rank_registration_bytes,
+                        report.host_budget_bytes as f64 / GIB as f64,
+                    ));
+                }
                 super::engram::publish_qwen_engram_report(report, &mut notes, &plan);
             }
             Err(error) => {
@@ -914,8 +1072,34 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
     // the head split's also repeat the index tails on each GPU.
     let [_, mark_bytes] = crate::serving_capacity::qwen_prefix_strides(&cfg, cfg.layers, mtp, options.qwen_kv, decode_rows,
         attention == AttentionPlacement::Heads)?;
+    let entries = options.prefix_entries("qwen4");
+    if options.kv_tier.is_enabled() {
+        anyhow::ensure!(
+            !mtp,
+            "Qwen4 KV_TIER={} does not support native MTP (set SPECULATOR=off; #1521)",
+            options.kv_tier.label()
+        );
+        anyhow::ensure!(
+            entries > 0,
+            "Qwen4 KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            options.kv_tier.label()
+        );
+        anyhow::ensure!(
+            host_owners.prefix_quota > 0,
+            "Qwen4 KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
+            options.kv_tier.label()
+        );
+    }
+    let host_stages_marks = host_owners.prefix_quota > 0 && !options.kv_tier.is_enabled();
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(concurrency,
-        options.prefix_entries("qwen4"), mark_bytes, options.mimo_prefix_mark_bytes, host_owners.prefix_quota > 0));
+        entries, mark_bytes, options.mimo_prefix_mark_bytes, host_stages_marks));
+    if options.kv_tier.is_enabled() {
+        anyhow::ensure!(
+            marks > 0,
+            "Qwen4 KV_TIER={} requires at least 1 device mark slot (got 0; #1521)",
+            options.kv_tier.label()
+        );
+    }
     let ple = checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
         .map(|t| (resident.ple_row_bytes, t.meta.dtype == cuteafd_core::DType::F8E4M3));
     let headroom = cuteafd_loader_placement::placement::reserve::gpu("qwen4");
@@ -935,7 +1119,7 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
         onboard: options.resolve_onboard(catalog.routed_experts().routed_layers()).unwrap_or(Onboard::Auto),
         host: host_owners, encoders,
     };
-    let (placement, solved) = qwen4::dual_admitted(&inputs).context("solving Qwen owner ranges")?;
+    let (placement, solved) = qwen4::dual_admitted_with_dmabuf(&inputs, options.kv_tier.uses_spark()).context("solving Qwen owner ranges")?;
     for (rank, device) in devices.iter_mut().enumerate() {
         device.items.extend(placement.items[rank].iter().cloned());
         device.kv_tokens = placement.pool_tokens;

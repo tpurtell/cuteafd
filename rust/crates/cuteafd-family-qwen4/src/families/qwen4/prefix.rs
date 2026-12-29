@@ -248,6 +248,17 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         unit_ranges_of(&self.paged, unit as usize)
     }
 
+    /// Root full-attention KV arenas (`dmabuf_exportable_exact_raw` when `KV_TIER=spark|spark-ddr5`).
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.engine.kv_owners()
+    }
+
+    /// Positional-mark device arenas (GDN/PLE/index-tail/BMS open-page marks) registered for
+    /// host DDR5 vaulted-mark transfers under `KV_TIER=spark`.
+    pub fn mark_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.arenas.clone()
+    }
+
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         let mut owners = self.engine.snapshot_owners();
         owners.extend(self.arenas.iter().cloned());
@@ -380,14 +391,58 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+        let has_parity = layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity;
+        let has_draft_pages = layout.draft_bytes > 0 || layout.draft_page_bytes > 0;
+        if self.engine.weights.mtp.is_some() {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                true,
+                "Qwen4 KV_TIER does not support native MTP (MTP drafter KV arena & lagging frontier are not yet vaulted; set SPECULATOR=off or dflash2; #1521)",
+            );
+        }
+        if self.engine.dflash().and_then(|draft| draft.warm_mark()).is_some() {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                true,
+                "Qwen4 KV_TIER does not support warm DFlash2 (--qwen4-moe-prefix-draft ring marks are not yet vaulted; use cold DFlash2 or SPECULATOR=off; #1521)",
+            );
+        }
+        if self.engine.elastic_vmm().is_some() {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                has_draft_pages,
+                "Qwen4 KV_TIER does not support ELASTIC_VMM=on (use ELASTIC_VMM=off or KV_TIER=off; #1521)",
+            );
+        }
+        if layout.mark_bytes == 0 || has_draft_pages {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                has_draft_pages,
+                cuteafd_engine::prefix::family_kv_tier_summary_reason("qwen4"),
+            );
+        }
+        cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
             "qwen4",
             cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
-            true,
-            layout.mark_bytes > 0,
-            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
-            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            cuteafd_engine::prefix::family_kv_tier_summary_reason("qwen4"),
+            UNIT_ROWS as u16,
+            has_parity,
+            false,
         )
     }
 
@@ -1263,5 +1318,601 @@ mod rollback_tests {
         assert_ne!(id1, id2);
         assert!(id1.to_string().contains("/rht128="));
         assert!(id2.to_string().contains("/rht128="));
+    }
+
+    #[test]
+    fn qwen4_kv_tier_spark_mapper_parity_vaulted_marks_frontier_and_corruption_fail_closed()
+    -> anyhow::Result<()> {
+        use super::{Frontier, MarkLayout, BLOCK_KEY_BYTES, POOL_PAGE_BYTES};
+        use crate::families::qwen4::engine::{PAGE_ROWS, UNIT_PAGES, UNIT_ROWS};
+        use crate::shared::kv_paging::{
+            build_shared_kv_tier_runtime, BeginRestoreOutcome, EvictStepResult,
+            InMemoryMarkSideVault, KvPagingError, MarkSideVault, MarkVaultFault,
+            PrefixFamilyPageMapper, RestoreCompletion, TierHealth,
+        };
+        use crate::shared::memory::device::{Allocation, Device};
+        use crate::shared::memory::Tag;
+        use crate::shared::prefix::{HostCopyEngine, KvTierModeArg, PrefixArgs};
+        use cuteafd_core::prefix::{
+            FamilyKvTierSpec, KvTierPageKind, OpenPageRows, ReuseRule,
+        };
+        use cuteafd_core::remote_arena::{
+            DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN,
+        };
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_engine::reserve::{KvReserve, ReserveConfig};
+        use cuteafd_engine::prefix::{
+            validate_family_kv_tier_spec, After, BoxError, FamilyLayout, Mark, MarkSlot,
+            MarkStore, PrefixCache, PrefixConfig, PrefixFamily, RestoreCandidate, RestoreContext,
+            RestorePlan, SnapshotKind, TailCopy,
+        };
+        use cuteafd_hostcache::copy::DeviceRange;
+        use cuteafd_loader_qwen4::{
+            families::qwen4::Qwen4Attention,
+            families::qwen4::Qwen4Config,
+            placement::families::qwen4::{dual_owners, qwen4_spark_kv_components},
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+
+        // Tiny Qwen4 config (8 layers -> 2 full layers + 6 GDN layers across 2 GPUs).
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(8))?;
+
+        // Synthetic Qwen4Prefix harness using the EXACT `Allocation::dmabuf_exportable_exact_raw`
+        // root KV arena + `Allocation::view` records/pools layout, `MarkLayout` multi-owner mark
+        // arenas, `Frontier` metadata, and `Qwen4Prefix::kv_tier_spec` contract!
+        struct Qwen4KvHarness<'a> {
+            library: &'a cuteafd_ffi::NativeLibrary,
+            kv_arenas: Vec<Rc<Allocation<'a>>>,
+            /// Per full layer: (owner_gpu, kv_view, pool_view, unit_kv_bytes).
+            paged: Vec<(usize, Rc<Allocation<'a>>, Rc<Allocation<'a>>, usize)>,
+            mark_arenas: Vec<Rc<Allocation<'a>>>,
+            live_state: Vec<Rc<Allocation<'a>>>,
+            mark_layout: MarkLayout,
+            pages: usize,
+            slots: usize,
+            bms: bool,
+            kv_format: GqaRowServingLayout,
+        }
+
+        impl<'a> Qwen4KvHarness<'a> {
+            fn new(
+                library: &'a cuteafd_ffi::NativeLibrary,
+                cfg: &Qwen4Config,
+                owners: &[usize],
+                heads: bool,
+                kv_format: GqaRowServingLayout,
+                pages: usize,
+                slots: usize,
+                dmabuf_kv: bool,
+            ) -> anyhow::Result<Self> {
+                let rank_cfg = if heads { cfg.tp2_half()? } else { cfg.clone() };
+                let kv_page_bytes = rank_cfg.kv_page_bytes(kv_format);
+                let unit_kv_bytes = UNIT_PAGES * kv_page_bytes;
+                let records = pages * unit_kv_bytes;
+                let pooled = pages * POOL_PAGE_BYTES;
+                let logical = records + pooled;
+                let mut kv_arenas = Vec::new();
+                let mut paged = Vec::new();
+                let dev0 = Device { library, id: 0 };
+
+                let layer_entries: Vec<usize> = if heads {
+                    let full_count = cfg
+                        .attention
+                        .iter()
+                        .filter(|&&a| a == Qwen4Attention::Full)
+                        .count();
+                    let mut v = vec![0usize; full_count];
+                    v.extend(std::iter::repeat_n(1usize, full_count));
+                    v
+                } else {
+                    cfg.attention
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &a)| (a == Qwen4Attention::Full).then_some(owners[i]))
+                        .collect()
+                };
+                for gpu in layer_entries {
+                    let arena = if dmabuf_kv {
+                        let raw = logical + DMABUF_AFFINE_OVERALLOC_BYTES;
+                        let alloc = Rc::new(Allocation::dmabuf_exportable_exact_raw(
+                            dev0,
+                            logical,
+                            raw,
+                            Tag::kv("qwen4/kv-arena"),
+                        )?);
+                        assert_eq!(alloc.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                        assert_eq!(alloc.raw_buffer().bytes, raw);
+                        library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+                        alloc
+                    } else {
+                        let alloc = Rc::new(Allocation::new(dev0, logical, Tag::kv("qwen4/kv-arena"))?);
+                        library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+                        alloc
+                    };
+                    let kv_view = Rc::new(Allocation::view(&arena, 0, records)?);
+                    let pool_view = Rc::new(Allocation::view(&arena, records, pooled)?);
+                    kv_arenas.push(arena);
+                    paged.push((gpu, kv_view, pool_view, unit_kv_bytes));
+                }
+
+                // Mark regions: GDN state + PLE conv + index tail (+ BMS open page when BMS).
+                let bms = kv_format.bms_layout().is_some();
+                let mut regions = vec![(0i32, 4096usize), (0i32, 1024usize), (0i32, 2048usize)];
+                if bms {
+                    regions.push((0i32, PAGE_ROWS * BLOCK_KEY_BYTES));
+                }
+                let mark_layout = MarkLayout::new(&regions)?;
+                let mut mark_arenas = Vec::new();
+                let mut live_state = Vec::new();
+                for &(_, stride) in &mark_layout.owners {
+                    let a = Rc::new(Allocation::new(dev0, slots * stride, Tag::prefix("qwen4/prefix-marks"))?);
+                    library.cuda_zero_bytes(a.buffer, a.buffer.bytes)?;
+                    mark_arenas.push(a);
+                    // 2 active sequence slots (slot 0 src, slot 1 dst).
+                    let l = Rc::new(Allocation::new(dev0, 2 * stride, Tag::kv("qwen4/live-state"))?);
+                    library.cuda_zero_bytes(l.buffer, l.buffer.bytes)?;
+                    live_state.push(l);
+                }
+                Ok(Self {
+                    library,
+                    kv_arenas,
+                    paged,
+                    mark_arenas,
+                    live_state,
+                    mark_layout,
+                    pages,
+                    slots,
+                    bms,
+                    kv_format,
+                })
+            }
+
+            fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+                let mut out = self.kv_arenas.clone();
+                out.extend(self.mark_arenas.iter().cloned());
+                out
+            }
+
+            fn live_buf(&self, seq_slot: usize) -> anyhow::Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+                let stride = self.mark_layout.owners[0].1;
+                crate::shared::prefix::view(self.live_state[0].buffer, seq_slot * stride, stride)
+            }
+
+            fn mark_buf(&self, slot: MarkSlot) -> anyhow::Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+                let stride = self.mark_layout.owners[0].1;
+                crate::shared::prefix::view(
+                    self.mark_arenas[0].buffer,
+                    slot.0 as usize * stride,
+                    stride,
+                )
+            }
+        }
+
+        #[derive(Clone)]
+        struct HarnessPlacement {
+            units: Vec<u32>,
+            slot: usize,
+            len: usize,
+            restored_frontier: RefCell<Option<Frontier>>,
+        }
+
+        impl PrefixFamily<Frontier> for Qwen4KvHarness<'_> {
+            type Placement = HarnessPlacement;
+            fn write_frontier(&self, len: usize) -> usize {
+                if self.bms {
+                    cuteafd_core::bms_write_frontier(len)
+                } else {
+                    len
+                }
+            }
+            fn kv_tier_spec(&self) -> FamilyKvTierSpec {
+                FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+                    "qwen4",
+                    KvTierPageKind::GqaHybridWithMarks,
+                    UNIT_ROWS as u16,
+                    false,
+                    false,
+                )
+            }
+            fn layout(&self) -> FamilyLayout {
+                let page_bytes: usize = self
+                    .paged
+                    .iter()
+                    .map(|(_, _, _, uk)| uk + POOL_PAGE_BYTES)
+                    .sum();
+                FamilyLayout {
+                    open_page: OpenPageRows::of(self.bms, true),
+                    page_rows: UNIT_ROWS,
+                    pages: self.pages,
+                    page_bytes,
+                    mark_bytes: self.mark_layout.bytes,
+                    draft_bytes: 0,
+                    draft_page_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: Default::default(),
+                }
+            }
+            fn pages<'p>(&self, p: &'p HarnessPlacement) -> &'p [u32] {
+                &p.units
+            }
+            fn extend_pages(&self, p: &mut HarnessPlacement, units: &[u32]) -> Result<(), BoxError> {
+                p.units.extend_from_slice(units);
+                Ok(())
+            }
+            fn commit_point(&self, p: &HarnessPlacement) -> usize {
+                p.len
+            }
+            fn capture_meta(&self, _p: &HarnessPlacement, len: usize) -> Result<Frontier, BoxError> {
+                Ok(Frontier { target: len, predictors: Vec::new(), pending: false, warm: None })
+            }
+            fn restore_with(
+                &self,
+                mark: Option<&Mark>,
+                saved: Option<&Frontier>,
+                p: &mut HarnessPlacement,
+                plan: &RestorePlan,
+                _ctx: &RestoreContext<'_>,
+            ) -> Result<(), BoxError> {
+                let saved = saved.ok_or("Qwen snapshot frontier metadata absent")?;
+                if saved.target != plan.resume() || !saved.valid_predictors(false) {
+                    return Err("Qwen snapshot frontier metadata mismatch".into());
+                }
+                let Some(Mark::Slot(slot)) = mark else {
+                    return Err("Qwen snapshot mark absent".into());
+                };
+                self.restore(Some(*slot), p, plan.resume())?;
+                *p.restored_frontier.borrow_mut() = Some(saved.clone());
+                Ok(())
+            }
+            fn capture(&self, slot: MarkSlot, p: &HarnessPlacement, _len: usize) -> Result<(), BoxError> {
+                let src = self.live_buf(p.slot)?;
+                let dst = self.mark_buf(slot)?;
+                let mut host = vec![0u8; src.bytes];
+                self.library.copy_d2h_quiescent(&mut host, src)?;
+                self.library.copy_h2d(dst, &host)?;
+                Ok(())
+            }
+            fn restore(&self, mark: Option<MarkSlot>, p: &mut HarnessPlacement, len: usize) -> Result<(), BoxError> {
+                let slot = mark.ok_or("missing mark")?;
+                let src = self.mark_buf(slot)?;
+                let dst = self.live_buf(p.slot)?;
+                let mut host = vec![0u8; src.bytes];
+                self.library.copy_d2h_quiescent(&mut host, src)?;
+                self.library.copy_h2d(dst, &host)?;
+                p.len = len;
+                Ok(())
+            }
+            fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+                for &(_, ref kv, ref pool, uk) in &self.paged {
+                    let from_k = crate::shared::prefix::view(kv.buffer, copy.from as usize * uk, uk)?;
+                    let to_k = crate::shared::prefix::view(kv.buffer, copy.to as usize * uk, uk)?;
+                    let mut buf = vec![0u8; uk];
+                    self.library.copy_d2h_quiescent(&mut buf, from_k)?;
+                    self.library.copy_h2d(to_k, &buf)?;
+                    let from_p = crate::shared::prefix::view(pool.buffer, copy.from as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?;
+                    let to_p = crate::shared::prefix::view(pool.buffer, copy.to as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?;
+                    let mut pbuf = vec![0u8; POOL_PAGE_BYTES];
+                    self.library.copy_d2h_quiescent(&mut pbuf, from_p)?;
+                    self.library.copy_h2d(to_p, &pbuf)?;
+                }
+                Ok(())
+            }
+            fn drain(&self) -> Result<(), BoxError> {
+                Ok(())
+            }
+            fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+                self.paged
+                    .iter()
+                    .flat_map(|(_, kv, pool, uk)| {
+                        let k = crate::shared::prefix::view(kv.buffer, page as usize * uk, *uk).unwrap();
+                        let p = crate::shared::prefix::view(
+                            pool.buffer,
+                            page as usize * POOL_PAGE_BYTES,
+                            POOL_PAGE_BYTES,
+                        )
+                        .unwrap();
+                        [
+                            DeviceRange { addr: k.ptr as u64, bytes: k.bytes },
+                            DeviceRange { addr: p.ptr as u64, bytes: p.bytes },
+                        ]
+                    })
+                    .collect()
+            }
+            fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
+                let stride = self.mark_layout.owners[0].1;
+                self.mark_layout
+                    .regions
+                    .iter()
+                    .map(|&(owner, off, bytes)| {
+                        let b = crate::shared::prefix::view(
+                            self.mark_arenas[owner].buffer,
+                            slot.0 as usize * stride + off,
+                            bytes,
+                        )
+                        .unwrap();
+                        DeviceRange { addr: b.ptr as u64, bytes: b.bytes }
+                    })
+                    .collect()
+            }
+        }
+
+        // 1. 1:1 `PrefixFamilyPageMapper::from_family_with_devices` parity with
+        //    `qwen4_spark_kv_components` across 1-GPU Whole, 2-GPU Layers, and 2-GPU Heads
+        //    for BOTH non-BMS (Fp8) and BMS (I4m)!
+        for (owners, heads, kv_format) in [
+            (vec![0; cfg.layers], false, GqaRowServingLayout::Fp8),
+            (vec![0; cfg.layers], false, GqaRowServingLayout::I4m),
+            (dual_owners(cfg.layers), false, GqaRowServingLayout::Fp8),
+            (vec![0; cfg.layers], true, GqaRowServingLayout::Fp8),
+            (vec![0; cfg.layers], true, GqaRowServingLayout::I4m),
+        ] {
+            let h = Qwen4KvHarness::new(&library, &cfg, &owners, heads, kv_format, 4, 3, true)?;
+            validate_family_kv_tier_spec(&h.kv_tier_spec(), h.layout())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let ranges: Vec<(i32, u64, u64)> = h
+                .paged
+                .iter()
+                .flat_map(|&(gpu, ref kv, ref pool, _)| {
+                    let g = gpu as i32;
+                    [
+                        (g, kv.buffer.ptr as u64, kv.buffer.ptr as u64 + kv.buffer.bytes as u64),
+                        (g, pool.buffer.ptr as u64, pool.buffer.ptr as u64 + pool.buffer.bytes as u64),
+                    ]
+                })
+                .collect();
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(&h, |r| {
+                ranges
+                    .iter()
+                    .find(|&&(_, s, e)| r.addr >= s && r.addr + r.bytes as u64 <= e)
+                    .map(|&(d, _, _)| d)
+                    .ok_or_else(|| KvPagingError::Rejected("unmapped".into()))
+            })?;
+            let expected = qwen4_spark_kv_components(&cfg, &owners, heads, kv_format)?;
+            assert_eq!(
+                mapper.component_specs(),
+                expected,
+                "heads={heads} kv_format={kv_format:?}: live mapper must match qwen4_spark_kv_components 1:1"
+            );
+        }
+
+        // 2. End-to-end `KvTierRuntime` (HostDdr5) vaulted positional-mark + `Frontier` metadata
+        //    round-trip (non-BMS Fp8 & BMS I4m) + [UNQUALIFIED_WORK] + corruption/truncation/
+        //    length-mismatch fail-closed checks!
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == UNQUALIFIED_WORK_TARGET {
+                    self.0.lock().unwrap().push(format!("{event:?}"));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        for kv_format in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I4m] {
+            let h = Qwen4KvHarness::new(&library, &cfg, &vec![0; cfg.layers], false, kv_format, 4, 3, false)?;
+            let mut prefix_args = PrefixArgs::sidecar_device_only(1);
+            prefix_args.kv_tier = KvTierModeArg::HostDdr5;
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 64 << 20;
+            let host_engine = HostCopyEngine::registered_owned(&library, h.snapshot_owners())?;
+            let host = HostCopyEngine::prepare_for_kv_tier(prefix_args.kv_tier, Some((host_cfg, host_engine)))?;
+            let mut cache: PrefixCache<HostCopyEngine<'_>, Frontier> = PrefixCache::new(
+                h.layout(),
+                PrefixConfig { entries: 4, mark_slots: 3, keep_logits: true, min_tokens: 1 },
+                host,
+            )?;
+
+            // Off emits 0 warnings; HostDdr5 emits exactly 1 [UNQUALIFIED_WORK].
+            let mut off_args = PrefixArgs::sidecar_device_only(1);
+            off_args.kv_tier = KvTierModeArg::Off;
+            let off_events = Arc::new(Mutex::new(Vec::new()));
+            let off_rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&off_events)), || {
+                build_shared_kv_tier_runtime(&off_args, &h, &mut cache)
+            })?;
+            assert!(off_rt.is_none() && off_events.lock().unwrap().is_empty());
+
+            let on_events = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&on_events)), || {
+                build_shared_kv_tier_runtime(&prefix_args, &h, &mut cache)
+            })?
+            .expect("Qwen4 HostDdr5 KvTierRuntime");
+            assert_eq!(on_events.lock().unwrap().len(), 1);
+            assert!(on_events.lock().unwrap()[0].contains(UNQUALIFIED_WORK_MARKER));
+
+            // Populate 340 tokens (1 full 256-row unit + 1 sealed 64-row BMS page + 20 open rows) + distinct GDN/PLE/BMS mark bytes.
+            let len = UNIT_ROWS + PAGE_ROWS + 20;
+            let tokens: Vec<u32> = (500..500 + len as u32).collect();
+            let src = cache
+                .admit_cold(&h, len, len, |units| HarnessPlacement {
+                    units,
+                    slot: 0,
+                    len,
+                    restored_frontier: RefCell::new(None),
+                })?
+                .placement;
+            let mut expected_kv = Vec::new();
+            for (li, &(_, ref kv, ref pool, uk)) in h.paged.iter().enumerate() {
+                for (ui, &u) in src.units.iter().enumerate() {
+                    let kdata: Vec<u8> = (0..uk).map(|i| ((i * 3 + li * 11 + ui * 7) % 251) as u8 + 1).collect();
+                    let pdata: Vec<u8> = (0..POOL_PAGE_BYTES).map(|i| ((i * 5 + li * 13 + ui * 9) % 251) as u8 + 1).collect();
+                    library.copy_h2d(crate::shared::prefix::view(kv.buffer, u as usize * uk, uk)?, &kdata)?;
+                    library.copy_h2d(crate::shared::prefix::view(pool.buffer, u as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?, &pdata)?;
+                    expected_kv.push((kdata, pdata));
+                }
+            }
+            let expected_mark: Vec<u8> = (0..h.mark_layout.bytes)
+                .map(|i| ((i * 17 + 19) % 251) as u8 + 1)
+                .collect();
+            library.copy_h2d(h.live_buf(0)?, &expected_mark)?;
+            assert!(cache.capture(&h, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+            cache.release(&h, &src.units)?;
+
+            // Evict ALL 4 device units -> snapshot + mark + Frontier vaulted to Host DDR5!
+            assert_eq!(rt.ensure_free_pages(&mut cache, &h, 4, None)?, EvictStepResult::Sufficient);
+            assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
+            assert_eq!(cache.stats().entries_prompt + cache.stats().entries_turn, 0);
+
+            // Poison ALL GPU buffers (KV arenas, live state, mark arenas).
+            for arena in &h.kv_arenas {
+                library.copy_h2d(arena.buffer, &vec![0xCCu8; arena.buffer.bytes])?;
+            }
+            for live in &h.live_state {
+                library.copy_h2d(live.buffer, &vec![0xDDu8; live.buffer.bytes])?;
+            }
+            for ma in &h.mark_arenas {
+                library.copy_h2d(ma.buffer, &vec![0xEEu8; ma.buffer.bytes])?;
+            }
+
+            // Restore from Host DDR5 vault -> verify bit-identical KV, mark, AND Frontier metadata!
+            let mut query = tokens.clone();
+            query.push(999);
+            let hit = rt
+                .match_vaulted_prefix(&query, &[], true, &h.record_format(), None)
+                .expect("Qwen4 vaulted snapshot match");
+            let mut reserve = KvReserve::new(ReserveConfig::new(UNIT_ROWS, 0, -1, 1024).unwrap(), UNIT_ROWS);
+            let lease = reserve.lease(query.len(), 16, 1, 1024).unwrap();
+            let BeginRestoreOutcome::Admitted {
+                conversation_id,
+                mut placement,
+                ..
+            } = rt.begin_vaulted_restore(
+                &mut cache,
+                &h,
+                &mut reserve,
+                &[],
+                &lease,
+                None,
+                false,
+                hit.snapshot_id,
+                |card_pages| HarnessPlacement {
+                    units: card_pages,
+                    slot: 1,
+                    len: 0,
+                    restored_frontier: RefCell::new(None),
+                },
+            )?
+            else {
+                anyhow::bail!("expected Admitted restore");
+            };
+            let mut ready = None;
+            for _ in 0..8 {
+                let rep = rt.poll_and_step(&mut cache, &h)?;
+                if let Some(c) = rep.completions.into_iter().next() {
+                    ready = Some(c);
+                    break;
+                }
+            }
+            let Some(RestoreCompletion::Ready { conversation_id: done_id, resume, meta, .. }) = ready
+            else {
+                anyhow::bail!("expected Ready completion");
+            };
+            assert_eq!((done_id, resume), (conversation_id, len));
+            let plan = RestorePlan::under(
+                cache.layout().reuse(),
+                RestoreCandidate {
+                    common: resume,
+                    snapshot_end: resume,
+                    target_end: query.len(),
+                    resume,
+                    media: &[],
+                    saved_media: &[],
+                },
+            );
+            let ctx = RestoreContext {
+                native_tokens: &query,
+                media: &[],
+                approximate_from: None,
+            };
+            rt.apply_ready_restore(
+                conversation_id,
+                &mut cache,
+                &h,
+                &mut placement,
+                meta.as_ref(),
+                &plan,
+                &ctx,
+            )?;
+            let dst = placement;
+            assert_eq!((resume, dst.len), (len, len));
+            let frontier = dst.restored_frontier.borrow().clone().expect("restored Frontier metadata");
+            assert_eq!(frontier.target, len);
+            assert!(frontier.predictors.is_empty() && !frontier.pending && frontier.warm.is_none());
+
+            let mut restored_mark = vec![0u8; h.mark_layout.bytes];
+            library.copy_d2h_quiescent(&mut restored_mark, h.live_buf(1)?)?;
+            assert_eq!(restored_mark, expected_mark, "kv_format={kv_format:?}: vaulted mark mismatch");
+            let mut idx = 0usize;
+            for &(_, ref kv, ref pool, uk) in &h.paged {
+                for &u in &dst.units {
+                    let mut got_k = vec![0u8; uk];
+                    let mut got_p = vec![0u8; POOL_PAGE_BYTES];
+                    library.copy_d2h_quiescent(&mut got_k, crate::shared::prefix::view(kv.buffer, u as usize * uk, uk)?)?;
+                    library.copy_d2h_quiescent(&mut got_p, crate::shared::prefix::view(pool.buffer, u as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?)?;
+                    assert_eq!(got_k, expected_kv[idx].0);
+                    assert_eq!(got_p, expected_kv[idx].1);
+                    idx += 1;
+                }
+            }
+            cache.release(&h, &dst.units)?;
+
+            // 3. Corruption / truncation / length-mismatch / non-quiescent fault fail-closed checks
+            //    on `InMemoryMarkSideVault` over Qwen4's exact `mark_segments`.
+            let segs = h.mark_segments(MarkSlot(0));
+            let mark_bytes = h.mark_layout.bytes;
+            let mut vault = InMemoryMarkSideVault::new(
+                mark_bytes,
+                (mark_bytes * 2) as u64,
+                |r| Ok(vec![0x5Au8; r.bytes]),
+                |_, _| Ok(()),
+            )?;
+            let handle = vault.capture_mark(&mut cache, &segs)?;
+            // Empty / truncated / oversized capture segments fail closed.
+            assert!(matches!(vault.capture_mark(&mut cache, &[]), Err(KvPagingError::Rejected(_))));
+            let mut trunc = segs.clone();
+            trunc[0].bytes -= 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &trunc), Err(KvPagingError::Rejected(_))));
+            let mut over = segs.clone();
+            over[0].bytes += 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &over), Err(KvPagingError::Rejected(_))));
+            // Truncated handle bytes, corrupted/stale generation, and length-mismatched restore fail closed.
+            let mut bad_len = handle;
+            bad_len.bytes -= 1;
+            assert!(matches!(vault.restore_mark(&mut cache, bad_len, &segs), Err(KvPagingError::Rejected(_))));
+            let mut stale_gen = handle;
+            stale_gen.generation = stale_gen.generation.wrapping_add(1);
+            assert!(matches!(vault.restore_mark(&mut cache, stale_gen, &segs), Err(KvPagingError::Rejected(_))));
+            assert!(matches!(vault.restore_mark(&mut cache, handle, &trunc), Err(KvPagingError::Rejected(_))));
+            // Non-quiescent restore fault quarantines slot and marks tier Down fail-closed.
+            *vault.fault_handle().lock().unwrap() = Some(MarkVaultFault::FailNextRestore {
+                quiescent: false,
+                reason: "injected Qwen4 mark DMA fault".into(),
+            });
+            assert!(matches!(
+                vault.restore_mark(&mut cache, handle, &segs),
+                Err(KvPagingError::Transport { quiescent: false, .. })
+            ));
+            assert!(matches!(
+                <InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>, Frontier>>::health(&vault),
+                TierHealth::Down { quiescent: false, .. }
+            ));
+            assert_eq!(
+                <InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>, Frontier>>::stats(&vault).quarantined_slots,
+                1
+            );
+        }
+        Ok(())
     }
 }

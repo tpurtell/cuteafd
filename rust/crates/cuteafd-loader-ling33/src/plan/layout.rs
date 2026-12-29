@@ -41,6 +41,18 @@ pub(super) fn layout(
     } else {
         requested.spark_ranks()
     };
+    if options.kv_tier.uses_spark() && sparks == 0 {
+        let what = format!(
+            "Ling-3.3-flash KV_TIER={} requires at least one Spark rank (got 0{}; #1521)",
+            options.kv_tier.label(),
+            if onboard == Onboard::Layers(experts) { "; RTX_EXPERT_LAYERS=all disables Spark peers" } else { "" }
+        );
+        report.refuse_placement(
+            what.clone(),
+            "Supply Spark ranks (1, 2, or 4 with RTX_EXPERT_LAYERS=auto), or use KV_TIER=host-ddr5 or KV_TIER=off.",
+        );
+        return empty(what);
+    }
     match with_sparks(catalog, input, report, options, sparks, onboard) {
         Ok(memory) => memory,
         Err(error) => {
@@ -148,6 +160,7 @@ fn with_sparks(
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
         draft: options.ling33_drafter_snapshot.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: options.ling33_draft_kv, sms: &sms, programs: &programs }),
+        kv_tier: options.kv_tier,
     })?;
     fill(&launch, &inputs, report, options, onboard)
 }
@@ -210,7 +223,7 @@ fn fill(
             notes.push(format!("Ling-3.3-flash dense stack fallback: {note}"));
         }
     }
-    let devices = fitq_layout::devices(
+    let mut devices = fitq_layout::devices(
         ID,
         &placed,
         &admitted.solved,
@@ -219,6 +232,35 @@ fn fill(
         |gpu| inputs.dense.cards[gpu].arena.bytes(),
         &mut notes,
     )?;
+    if options.kv_tier.uses_spark() {
+        let components = inputs.spark_kv_components()?;
+        let unit_rows = (crate::families::ling33::cache::PAGE_ROWS
+            * crate::families::ling33::cache::INDEX_RATIO) as u16;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            inputs.sparks,
+            unit_rows,
+            &components,
+            options.target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
+                options.kv_tier.label()
+            )
+        })?;
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        notes.push(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            options.kv_tier.label(),
+            spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
+            spark_kv_plan.cluster_arena_bytes as f64 / GIB,
+            spark_kv_plan.complete_vault_tokens,
+            spark_kv_plan.complete_native_units,
+            spark_kv_plan.per_rank_registration_bytes,
+            inputs.host_prefix.quota_bytes as f64 / GIB,
+        ));
+    }
     if inputs.sparks > 0 {
         let (ep, tp) = routed::ep_tp(inputs.sparks)?;
         notes.push(format!(

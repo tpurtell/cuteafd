@@ -680,3 +680,301 @@ fn a_prompt_repeated_exactly_needs_the_logits_of_its_last_row() -> Result<()> {
         Ok(())
     })
 }
+
+/// `#1521` PR 8: verifies `Cache::new_with_dmabuf`, `Kept::kv_tier_spec`, live
+/// `PrefixFamilyPageMapper::from_family_with_devices` 1:1 parity with `spark_kv_components_for_caches`
+/// across 1-GPU & 2-GPU (`ByTurns` + asymmetric `MostOnFirst`) and non-BMS & BMS (`I4m`), plus
+/// real `KvTierRuntime` (`HostDdr5`) vaulted positional-mark round-trip (KDA recurrent + conv +
+/// CSA open blocks + BMS open page) & `[UNQUALIFIED_WORK]` warning behavior.
+#[test]
+fn ling33_kv_tier_dmabuf_mapper_parity_and_vaulted_marks_round_trip() -> Result<()> {
+    use crate::shared::kv_paging::{
+        build_shared_kv_tier_runtime, BeginRestoreOutcome, EvictStepResult,
+        PrefixFamilyPageMapper, RestoreCompletion,
+    };
+    use crate::shared::prefix::KvTierModeArg;
+    use cuteafd_core::prefix::{KvTierEligibility, OpenPageRows};
+    use cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+    use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+    use cuteafd_engine::reserve::{KvReserve, ReserveConfig};
+    use cuteafd_engine::prefix::{
+        validate_family_kv_tier_spec, MarkSlot, RestoreCandidate, RestoreContext, RestorePlan,
+    };
+    use cuteafd_loader_ling33::families::ling33::placement::spark_kv_components_for_caches;
+    use cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Live dmabuf allocation sizes, alignment, owner split, spec validation, and 1:1 mapper parity.
+    for (gpus, owners, kv) in [
+        (1usize, MlaOwners::ByTurns, MlaKvLayout::Fp8),
+        (1, MlaOwners::ByTurns, MlaKvLayout::I4m),
+        (2, MlaOwners::ByTurns, MlaKvLayout::Fp8),
+        (2, MlaOwners::MostOnFirst, MlaKvLayout::I4mRopeI8),
+    ] {
+        on_cards_drafting(with(gpus, kv), Extra { owners, ..Extra::default() }, |rig| {
+            let engine = rig.backend.engine();
+            // Verify `Cache::new_with_dmabuf(..., true)` exact raw size & 4 KiB alignment on every GPU.
+            let rounded = |b: usize| b.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
+            for gpu in &engine.gpus {
+                let dmabuf_cache = crate::families::ling33::engine::Cache::new_with_dmabuf(gpu.stream.device, gpu.cache.layout.clone(), true)?;
+                let want_rec = rounded(gpu.cache.layout.bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES);
+                let want_idx = rounded(gpu.cache.layout.index_bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES);
+                let kv_owners = dmabuf_cache.owners();
+                assert_eq!(kv_owners[0].raw_buffer().bytes, want_rec);
+                assert_eq!(kv_owners[1].raw_buffer().bytes, want_idx);
+                assert_eq!(dmabuf_cache.records().ptr as usize % 4096, 0);
+                assert_eq!(dmabuf_cache.keys().ptr as usize % 4096, 0);
+            }
+
+            let (family, _cache) = kept(&rig)?;
+            let spec = family.kv_tier_spec();
+            let fam_layout = family.layout();
+            validate_family_kv_tier_spec(&spec, fam_layout).map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert!(matches!(spec.eligibility, KvTierEligibility::Supported { .. }));
+            assert!(spec.has_positional_marks);
+            assert!(!spec.parity_pool);
+            assert_eq!(
+                fam_layout.open_page,
+                if kv.is_bms() { OpenPageRows::CarriedByMark } else { OpenPageRows::NoBmsPages }
+            );
+            assert_eq!(family.kv_allocations().len(), 2 * gpus);
+            assert_eq!(family.mark_allocations().len(), gpus);
+            assert_eq!(family.all_allocations().len(), 3 * gpus);
+
+            let gpu_ranges: Vec<(i32, u64, u64)> = engine
+                .gpus
+                .iter()
+                .flat_map(|g| {
+                    let dev = g.stream.device.id;
+                    [
+                        (dev, g.cache.records().ptr as u64, g.cache.records().bytes as u64),
+                        (dev, g.cache.keys().ptr as u64, g.cache.keys().bytes as u64),
+                    ]
+                })
+                .collect();
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(&family, |r| {
+                gpu_ranges
+                    .iter()
+                    .find(|&&(_, base, len)| r.addr >= base && r.addr + r.bytes as u64 <= base + len)
+                    .map(|&(dev, _, _)| dev)
+                    .ok_or_else(|| crate::shared::kv_paging::KvPagingError::Rejected("unmapped".into()))
+            })?;
+            let layouts: Vec<CacheLayout> = engine.gpus.iter().map(|g| g.cache.layout.clone()).collect();
+            assert_eq!(
+                mapper.component_specs(),
+                spark_kv_components_for_caches(&layouts)?,
+                "gpus={gpus} owners={owners:?} kv={kv:?}: live mapper must match spark_kv_components_for_caches 1:1"
+            );
+            Ok(())
+        })?;
+    }
+
+    // 2. Real `KvTierRuntime` (HostDdr5) end-to-end vaulted positional-mark round-trip (non-BMS & BMS):
+    //    capture -> evict/vault -> poison ALL GPU buffers -> restore -> verify bit-exact slot & units!
+    for (gpus, kv) in [(1usize, MlaKvLayout::Fp8), (2, MlaKvLayout::I4m)] {
+        on_cards(with(gpus, kv), |rig| {
+            let mut args = PrefixArgs {
+                prefix_cache_entries: 8,
+                host_cache_bytes: HostBudget::Bytes(HOST),
+                ..served()
+            };
+            args.kv_tier = KvTierModeArg::HostDdr5;
+            let (family, mut cache, _) = rig.snapshots(&args, MARKS, HOST)?;
+
+            struct Capture(Arc<Mutex<Vec<String>>>);
+            impl tracing::Subscriber for Capture {
+                fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+                fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+                fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+                fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+                fn event(&self, event: &tracing::Event<'_>) {
+                    if event.metadata().target() == UNQUALIFIED_WORK_TARGET {
+                        self.0.lock().unwrap().push(format!("{event:?}"));
+                    }
+                }
+                fn enter(&self, _: &tracing::span::Id) {}
+                fn exit(&self, _: &tracing::span::Id) {}
+            }
+            let off_args = PrefixArgs { kv_tier: KvTierModeArg::Off, ..args.clone() };
+            let off_events = Arc::new(Mutex::new(Vec::new()));
+            let off_rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&off_events)), || {
+                build_shared_kv_tier_runtime(&off_args, &family, &mut cache)
+            })?;
+            assert!(off_rt.is_none() && off_events.lock().unwrap().is_empty());
+
+            let on_events = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&on_events)), || {
+                build_shared_kv_tier_runtime(&args, &family, &mut cache)
+            })?
+            .expect("Ling-3.3 HostDdr5 KvTierRuntime");
+            assert_eq!(on_events.lock().unwrap().len(), 1);
+            assert!(on_events.lock().unwrap()[0].contains(UNQUALIFIED_WORK_MARKER));
+
+            // Prefill 340 tokens (1 full 256-token unit + 1 sealed 64-row BMS page + 20 open BMS rows).
+            let len = 340usize;
+            let tokens = prompt(400, 17);
+            let mut first = admit(&rig, &family, &mut cache, &tokens[..len], 0)?.placement;
+            rig.prefill_in(cache.pool(), &mut first, &tokens[..len])?;
+            let bytes = fill(&rig)?;
+            rig.backend.engine().drain()?;
+            assert!(snapshot(&family, &mut cache, &tokens[..len], &first)?);
+            cache.release(&family, &first.pages)?;
+
+            // Force eviction of ALL device units -> snapshot + mark vaulted to Host DDR5!
+            let total_units = family.layout().pages;
+            assert_eq!(rt.ensure_free_pages(&mut cache, &family, total_units, None)?, EvictStepResult::Sufficient);
+            assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
+            assert_eq!(cache.stats().entries_prompt + cache.stats().entries_turn, 0);
+
+            // Poison ALL GPU buffers (records, keys, KDA states, conv tails, CSA tails, BMS open pages, mark arenas).
+            let _other = rig.backend.engine().gpus.iter().enumerate().map(|(gpu, card)| {
+                buffers(card)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(which, buffer)| {
+                        let data = coded(gpu + 2, which, buffer.bytes);
+                        write(&rig, gpu, buffer, &data).map(|()| data)
+                    })
+                    .collect()
+            }).collect::<Result<Vec<Vec<_>>>>()?;
+            for (gpu, card) in family.cards.cards.iter().enumerate() {
+                if let Some(arena) = &card.arena {
+                    write(&rig, gpu, arena.buffer, &vec![0xDDu8; arena.buffer.bytes])?;
+                }
+            }
+            rig.backend.engine().drain()?;
+
+            // Restore from Host DDR5 vault -> verify bit-identical KDA/conv/CSA/BMS slot + units!
+            let hit = rt
+                .match_vaulted_prefix(&tokens, &[], true, &family.record_format(), None)
+                .expect("Ling-3.3 vaulted snapshot match");
+            let mut reserve = KvReserve::new(ReserveConfig::new(UNIT_ROWS, 0, -1, 1024).unwrap(), UNIT_ROWS);
+            let lease = reserve.lease(tokens.len(), 16, 1, 1024).unwrap();
+            let BeginRestoreOutcome::Admitted {
+                conversation_id,
+                mut placement,
+                ..
+            } = rt.begin_vaulted_restore(
+                &mut cache,
+                &family,
+                &mut reserve,
+                &[],
+                &lease,
+                None,
+                false,
+                hit.snapshot_id,
+                |card_pages| rig.backend.placement(card_pages, 1),
+            )?
+            else {
+                anyhow::bail!("expected Admitted restore");
+            };
+            let mut ready = None;
+            for _ in 0..8 {
+                let rep = rt.poll_and_step(&mut cache, &family)?;
+                if let Some(c) = rep.completions.into_iter().next() {
+                    ready = Some(c);
+                    break;
+                }
+            }
+            let Some(RestoreCompletion::Ready { conversation_id: done_id, resume, meta, .. }) = ready
+            else {
+                anyhow::bail!("expected Ready completion");
+            };
+            assert_eq!((done_id, resume), (conversation_id, len));
+            let plan = RestorePlan::under(
+                cache.layout().reuse(),
+                RestoreCandidate {
+                    common: resume,
+                    snapshot_end: resume,
+                    target_end: tokens.len(),
+                    resume,
+                    media: &[],
+                    saved_media: &[],
+                },
+            );
+            let ctx = RestoreContext {
+                native_tokens: &tokens,
+                media: &[],
+                approximate_from: None,
+            };
+            rt.apply_ready_restore(
+                conversation_id,
+                &mut cache,
+                &family,
+                &mut placement,
+                meta.as_ref(),
+                &plan,
+                &ctx,
+            )?;
+            let dst = placement;
+            assert_eq!((resume, dst.len, family.state_rows[1].get()), (len, len, len));
+            let found = contents(&rig, &family)?;
+            assert_slot(&rig, &bytes, &found, 0, 1);
+            let causal_frontier = family.write_frontier(len);
+            for (n, (&old, &new)) in first.pages.iter().zip(&dst.pages).enumerate().take(2) {
+                let rows = if n == 0 {
+                    UNIT_ROWS
+                } else {
+                    causal_frontier.saturating_sub(UNIT_ROWS)
+                };
+                for (gpu, card) in rig.backend.engine().gpus.iter().enumerate() {
+                    let layout = &card.cache.layout;
+                    for (&(which, source, nbytes), &(_, target, _)) in
+                        unit_places(layout, old, rows).iter().zip(&unit_places(layout, new, rows))
+                    {
+                        assert_eq!(
+                            found[gpu][which][target..target + nbytes],
+                            bytes[gpu][which][source..source + nbytes],
+                            "gpus={gpus} kv={kv:?} unit {n} ({rows} causal rows) {old}->{new} GPU {gpu} buf {which}"
+                        );
+                    }
+                }
+            }
+            cache.release(&family, &dst.pages)?;
+
+            // 3. Corruption / truncation / length-mismatch / non-quiescent fault fail-closed checks.
+            let segs = family.mark_segments(MarkSlot(0));
+            let mark_bytes = family.layout().mark_bytes;
+            let mut vault = crate::shared::kv_paging::InMemoryMarkSideVault::new(
+                mark_bytes,
+                (mark_bytes * 2) as u64,
+                |r| Ok(vec![0x6Bu8; r.bytes]),
+                |_, _| Ok(()),
+            )?;
+            use crate::shared::kv_paging::{KvPagingError, MarkSideVault, MarkVaultFault, TierHealth};
+            let handle = vault.capture_mark(&mut cache, &segs)?;
+            assert!(matches!(vault.capture_mark(&mut cache, &[]), Err(KvPagingError::Rejected(_))));
+            let mut trunc = segs.clone();
+            trunc[0].bytes -= 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &trunc), Err(KvPagingError::Rejected(_))));
+            let mut over = segs.clone();
+            over[0].bytes += 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &over), Err(KvPagingError::Rejected(_))));
+            let mut bad_len = handle;
+            bad_len.bytes -= 1;
+            assert!(matches!(vault.restore_mark(&mut cache, bad_len, &segs), Err(KvPagingError::Rejected(_))));
+            let mut stale = handle;
+            stale.generation = stale.generation.wrapping_add(1);
+            assert!(matches!(vault.restore_mark(&mut cache, stale, &segs), Err(KvPagingError::Rejected(_))));
+            assert!(matches!(vault.restore_mark(&mut cache, handle, &trunc), Err(KvPagingError::Rejected(_))));
+            *vault.fault_handle().lock().unwrap() = Some(MarkVaultFault::FailNextRestore {
+                quiescent: false,
+                reason: "injected Ling-3.3 mark DMA fault".into(),
+            });
+            assert!(matches!(
+                vault.restore_mark(&mut cache, handle, &segs),
+                Err(KvPagingError::Transport { quiescent: false, .. })
+            ));
+            assert!(matches!(
+                <crate::shared::kv_paging::InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::health(&vault),
+                TierHealth::Down { quiescent: false, .. }
+            ));
+            assert_eq!(
+                <crate::shared::kv_paging::InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::stats(&vault).quarantined_slots,
+                1
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
