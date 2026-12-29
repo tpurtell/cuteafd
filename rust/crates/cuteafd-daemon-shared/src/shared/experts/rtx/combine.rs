@@ -50,8 +50,8 @@ impl Combine {
 pub enum SharedHalf {
     /// BF16 rows, or null for a layer without a shared half: its routed partials go out as they are.
     Bf16(*const u16),
-    /// FP32 rows, for a backend with FP32 routed partials. `sum` is scratch of the same extent; only a
-    /// BF16 link uses it, between this rank's addition and its rounding to BF16. It overlaps neither
+    /// FP32 rows, for a backend with FP32 or BF16 routed partials. `sum` is scratch of the same extent; only a
+    /// BF16 link with FP32 routed partials uses it, between this rank's addition and its rounding to BF16. It overlaps neither
     /// the payload, the inputs nor anything else in use, keeps its address for every graph replay,
     /// and is free again once the rounding has run in stream order.
     F32 { half: CuteafdDeviceBuffer, sum: CuteafdDeviceBuffer },
@@ -83,8 +83,8 @@ impl<'a> FusedCombine<'a> {
                 library,
                 host_kernels::partial,
                 host_kernels::sum,
-                None,
-                None,
+                Some(host_kernels::partial_live),
+                Some(host_kernels::sum_live),
             ),
             exchange,
         }
@@ -1115,6 +1115,52 @@ pub mod host_kernels {
         0
     }
 
+    /// Host counterpart of `cuteafd_rtx_tp2_partial_live_async`.
+    /// # Safety
+    /// Non-null pointers must address at least `min(rows, *live_rows_ptr) * hidden` host elements.
+    pub unsafe extern "C" fn partial_live(
+        routed: *const f32,
+        shared: *const u16,
+        out: *mut c_void,
+        rows: u32,
+        hidden: u32,
+        dtype: u32,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> i32 {
+        if live_rows_ptr.is_null() {
+            return 1;
+        }
+        let live = unsafe { *live_rows_ptr }.min(rows);
+        if live == 0 {
+            return 0;
+        }
+        unsafe { partial(routed, shared, out, u64::from(live) * u64::from(hidden), dtype, stream) }
+    }
+
+    /// Host counterpart of `cuteafd_rtx_tp2_sum_live_async`.
+    /// # Safety
+    /// All operand pointers must address at least `min(rows, *live_rows_ptr) * hidden` host elements.
+    pub unsafe extern "C" fn sum_live(
+        rank0: *const c_void,
+        rank1: *const c_void,
+        out: *mut u16,
+        rows: u32,
+        hidden: u32,
+        dtype: u32,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> i32 {
+        if live_rows_ptr.is_null() {
+            return 1;
+        }
+        let live = unsafe { *live_rows_ptr }.min(rows);
+        if live == 0 {
+            return 0;
+        }
+        unsafe { sum(rank0, rank1, out, u64::from(live) * u64::from(hidden), dtype, stream) }
+    }
+
     /// Host counterpart of `cuteafd_rtx_tp2_sum_async` (`route_reduce.cu:638-658`).
     /// # Safety
     /// All three pointers must address `count` host elements of the selected dtype.
@@ -1161,7 +1207,12 @@ pub mod host_kernels {
     pub fn load(library: &NativeLibrary, exchange: ExchangeDtype) -> (FusedCombine<'_>, F32Add<'_>) {
         // SAFETY: each function touches exactly the elements its kernel would.
         unsafe {
-            (FusedCombine { kernels: RtxTp2Combine::from_host_kernels_for_tests(library, partial, sum, None, None), exchange },
+            (FusedCombine {
+                kernels: RtxTp2Combine::from_host_kernels_for_tests(
+                    library, partial, sum, Some(partial_live), Some(sum_live),
+                ),
+                exchange,
+            },
                 F32Add::from_host_kernel_for_tests(library, add))
         }
     }

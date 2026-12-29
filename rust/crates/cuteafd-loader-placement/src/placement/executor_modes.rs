@@ -82,10 +82,11 @@ pub const QWEN4: ExecutorModes = ExecutorModes {
     attention: AttentionPlacement::Layers,
 };
 
-/// Qwen4 MoE: whole-width contiguous layer ranges on GPU0/GPU1 with boundary and exit residual hops.
+/// Qwen4 MoE: whole-width contiguous layer ranges on GPU0/GPU1 with boundary and exit residual hops,
+/// or explicit head-split (`ATTENTION_PLACEMENT=heads`, #1595).
 pub const QWEN4_MOE: ExecutorModes = ExecutorModes {
     family: "qwen4_moe",
-    modes: &[WHOLE0, WHOLE1],
+    modes: &[WHOLE0, WHOLE1, LayerMode::HeadSplit],
     draft_experts: &[ExpertHome::RtxWhole { gpu: 0 }],
     hops: true,
     attention: AttentionPlacement::Layers,

@@ -946,7 +946,22 @@ fn qwen4_moe_2rtx_layer_placement_and_tp2_pass_executor_check() {
     assert_eq!(dual_tp2.hops[1].at, HopPoint::Exit);
     executor.check(&dual_tp2).unwrap();
 
-    for mode in [S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+    // 2-RTX head split (`ATTENTION_PLACEMENT=heads`, #1595) passes executor check with zero hops.
+    let mut heads_req = tp2_request([44 * GIB; 2], Onboard::Auto);
+    heads_req.executor = executor;
+    heads_req.attention_placement = Some(AttentionPlacement::Heads);
+    heads_req.hops = HopSpec { terminal: TerminalHome::Replicated, ..MHC };
+    for layer in &mut heads_req.layers {
+        layer.modes = vec![LayerMode::HeadSplit];
+        layer.kv_unit = KvDemand { unit_bytes_whole: UNIT, unit_bytes_split: [UNIT; 2], unit_bytes_context: None };
+    }
+    let dual_heads = solve(&heads_req).unwrap();
+    assert_eq!(dual_heads.attention_placement, AttentionPlacement::Heads);
+    assert!(dual_heads.layers.iter().all(|l| l.mode == LayerMode::HeadSplit));
+    assert!(dual_heads.hops.iter().all(|h| h.kind != HopKind::Boundary));
+    executor.check(&dual_heads).unwrap();
+
+    for mode in [S0, S1, LayerMode::ContextSplit] {
         let mut unsupported = dual.clone();
         unsupported.layers[2].mode = mode;
         assert!(matches!(executor.check(&unsupported),

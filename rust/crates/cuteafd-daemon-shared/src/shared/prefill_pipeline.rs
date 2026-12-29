@@ -170,6 +170,7 @@ pub struct UnitSegment {
 }
 
 /// Source metadata owned by a deferred Spark request builder.
+#[derive(Clone)]
 pub struct ReplyOrigins(Vec<(u64, u64, cuteafd_transport::ExpertV2SourceKind)>);
 impl ReplyOrigins {
     pub fn combined_reply_eligible(&self) -> bool {

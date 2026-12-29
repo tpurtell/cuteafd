@@ -727,4 +727,65 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn qwen4_moe_head_split_arenas_halve_layers_and_keep_globals_and_mtp_on_gpu0() -> Result<()> {
+        let checkpoint = crate::placement::families::qwen4::moe_plan::fixture::synthetic_qwen4_moe_checkpoint()?;
+        let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+        let half = cfg.tp2_half()?;
+        let embedding = embedding_table_bytes(&checkpoint)?;
+        assert_eq!(half.shared_intermediate, 256);
+        assert_eq!(SharedGateUpLayout::new(&half)?.rows, 513);
+
+        for mtp in [false, true] {
+            for device_embedding in [0usize, embedding] {
+                let arenas = head_split_arenas(&checkpoint, &cfg, cfg.layers, mtp, Default::default(), device_embedding)?;
+                assert_eq!(arenas.len(), 2 + usize::from(mtp), "mtp={mtp}");
+                let mut shared_half_views = [0usize; 2];
+                let mut mtp_shared_views = 0usize;
+                for (gpu, arena) in &arenas {
+                    let is_mtp = arena.id().contains("/mtp/");
+                    assert_eq!(arena.bytes(), arena.payload_bytes() + arena.padding_bytes());
+                    assert!(!is_mtp || *gpu == 0, "MTP arena must live on GPU 0");
+                    for (name, view) in arena.views() {
+                        assert_eq!(view.offset() % 256, 0, "{name} alignment");
+                        if is_mtp {
+                            assert!(name.starts_with("mtp."), "unexpected target tensor {name} in MTP arena");
+                            if name.contains(".mlp.shared_expert.gate_proj.weight+") {
+                                assert_eq!(view.bytes(), 1025 * 2048 * 2, "{name}");
+                                mtp_shared_views += 1;
+                            }
+                            continue;
+                        }
+                        if name == "lm_head.weight"
+                            || name == "embedding.table"
+                            || name.contains("hyper_connection_mixer")
+                            || name.contains(".ple.")
+                        {
+                            assert_eq!(*gpu, 0, "global/PLE tensor {name} must live only on GPU 0");
+                        }
+                        if name.contains(".mlp.shared_expert.gate_proj.weight+") {
+                            assert_eq!(view.bytes(), 513 * 2048 * 2, "gpu={gpu} {name}");
+                            shared_half_views[*gpu] += 1;
+                        } else if name.ends_with(".mlp.shared_expert.down_proj.weight") {
+                            assert_eq!(view.bytes(), 2048 * 256 * 2, "gpu={gpu} {name}");
+                        } else if name.contains(".self_attn.q_proj.weight+") {
+                            assert_eq!(view.bytes(), 5248 * 2048 * 2, "gpu={gpu} {name}");
+                        } else if name.ends_with(".self_attn.o_proj.weight") {
+                            assert_eq!(view.bytes(), 2048 * 2048 * 2, "gpu={gpu} {name}");
+                        } else if name.contains(".linear_attn.in_proj_qkv.weight+") {
+                            assert_eq!(view.bytes(), 6176 * 2048 * 2, "gpu={gpu} {name}");
+                        } else if name.ends_with(".linear_attn.out_proj.weight") {
+                            assert_eq!(view.bytes(), 2048 * 2048 * 2, "gpu={gpu} {name}");
+                        }
+                    }
+                }
+                assert_eq!(shared_half_views, [40, 40], "every target layer's shared gate+up must live halved on both GPUs");
+                assert_eq!(mtp_shared_views, usize::from(mtp));
+                assert_eq!(arenas[0].1.view("embedding.table").is_some(), device_embedding > 0);
+                assert!(arenas[1].1.view("embedding.table").is_none());
+            }
+        }
+        Ok(())
+    }
+
 }

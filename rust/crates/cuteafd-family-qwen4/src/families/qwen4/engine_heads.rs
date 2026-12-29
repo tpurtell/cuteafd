@@ -22,9 +22,23 @@ use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_qwen4::families::qwen4::head_split;
 
-pub(super) const PREFIX: &str = "qwen42_";
-pub(super) const SHARED: &str = "qwen42_shared";
-pub(super) const GDN_COMMIT: &str = "qwen42_gdn_commit";
+pub(super) fn prefix(arch: Qwen4Architecture) -> &'static str {
+    head_split::prefix(arch)
+}
+pub(super) fn shared(arch: Qwen4Architecture) -> &'static str {
+    match arch {
+        Qwen4Architecture::FlashNext => "qwen42_shared",
+        Qwen4Architecture::Moe => "qwen4moe2_shared",
+    }
+}
+pub(super) fn gdn_commit(arch: Qwen4Architecture) -> &'static str {
+    match arch {
+        Qwen4Architecture::FlashNext => "qwen42_gdn_commit",
+        Qwen4Architecture::Moe => "qwen4moe2_gdn_commit",
+    }
+}
+#[cfg(test)]
+const GDN_COMMIT: &str = "qwen42_gdn_commit";
 
 /// What a partial is of; with the layer's parity it names the receive slot.
 #[derive(Clone, Copy)]
@@ -110,41 +124,98 @@ impl<'a> Workspace<'a> {
     pub(super) fn partials(&self) -> Result<&Partials<'a>> { self.half.as_ref().context("Qwen workspace without head-split partials") }
 }
 
-/// The routed halves and the links the two GPUs sum their partials over.
+/// The routed halves (if any layers are RTX-resident) and the links the two GPUs sum their partials over.
 pub struct HeadSplit<'a> {
-    pub pair: Pair<'a>,
+    pub pair: Option<Pair<'a>>,
     pub exchange: PeerExchange<'a>,
     attention: FusedCombine<'a>,
+    fallback_combine: FusedCombine<'a>,
 }
 
 impl<'a> HeadSplit<'a> {
-    /// Both routed halves ready to run, and their links.
+    /// Both routed halves ready to run, and their links (with prefill overlap copy streams).
     #[allow(clippy::too_many_arguments)]
     pub fn new(library: &'a NativeLibrary, devices: [RankDevice; 2], experts: [Box<dyn RtxExpertLayer + 'a>; 2],
         hidden: usize, topk: usize, rows: usize, decode_rows: usize, lanes: usize) -> Result<Self> {
-        let split = Self::unprimed(library, devices, experts, hidden, topk, rows, decode_rows, lanes)?;
+        Self::new_with_copy_streams(library, devices, experts, hidden, topk, rows, decode_rows, lanes, true)
+    }
+
+    /// Both routed halves ready to run, with explicit copy-stream overlap control (`copy_streams`
+    /// is disabled when Spark ranks handle routed layers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_copy_streams(library: &'a NativeLibrary, devices: [RankDevice; 2], experts: [Box<dyn RtxExpertLayer + 'a>; 2],
+        hidden: usize, topk: usize, rows: usize, decode_rows: usize, lanes: usize, copy_streams: bool) -> Result<Self> {
+        let split = Self::unprimed_with_copy_streams(library, devices, experts, hidden, topk, rows, decode_rows, lanes, copy_streams)?;
         split.prime(library, devices, hidden, topk, rows)?;
         Ok(split)
     }
 
+    /// Head-split partial link alone, for `onboard == 0` where every routed layer runs on Sparks
+    /// (zero local routed-expert pair or route-exchange allocations).
+    pub fn sparks_only(library: &'a NativeLibrary, devices: [RankDevice; 2], hidden: usize, rows: usize,
+        decode_rows: usize, lanes: usize) -> Result<Self> {
+        Ok(Self {
+            pair: None,
+            exchange: PeerExchange::new_abortable(library, devices, 4 * lanes, (rows * hidden * 4).max(256),
+                decode_rows * hidden * 4)?,
+            attention: FusedCombine::new(library, ExchangeDtype::F32)?,
+            fallback_combine: FusedCombine::new(library, ExchangeDtype::Bf16)?,
+        })
+    }
+
     /// Links for `lanes` units of `rows` rows, as [`head_split::exchange_requests`] prices them.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn unprimed(library: &'a NativeLibrary, devices: [RankDevice; 2], experts: [Box<dyn RtxExpertLayer + 'a>; 2],
         hidden: usize, topk: usize, rows: usize, decode_rows: usize, lanes: usize) -> Result<Self> {
+        Self::unprimed_with_copy_streams(library, devices, experts, hidden, topk, rows, decode_rows, lanes, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unprimed_with_copy_streams(library: &'a NativeLibrary, devices: [RankDevice; 2], experts: [Box<dyn RtxExpertLayer + 'a>; 2],
+        hidden: usize, topk: usize, rows: usize, decode_rows: usize, lanes: usize, copy_streams: bool) -> Result<Self> {
         let Combine::FusedAllReduce { exchange } = Combine::fused_from_env(ExchangeDtype::Bf16)? else {
             anyhow::bail!("the Qwen head split sums its MoE partials on both GPUs") };
         let attention = ExchangeDtype::F32;
-        tracing::info!(moe = ?exchange, ?attention, "Qwen head split link formats");
+        tracing::info!(moe = ?exchange, ?attention, copy_streams, "Qwen head split link formats");
+        let base_exchange = PeerExchange::new_abortable(library, devices, 4 * lanes, (rows * hidden * 4).max(256),
+            decode_rows * hidden * 4)?;
+        let peer_exchange = if copy_streams { base_exchange.with_copy_streams(OVERLAP_BLOCKS)? } else { base_exchange };
         Ok(Self {
-            pair: Pair::new(library, devices, experts, hidden, topk, rows, decode_rows, 1, exchange)?,
-            exchange: PeerExchange::new_abortable(library, devices, 4 * lanes, (rows * hidden * 4).max(256),
-                decode_rows * hidden * 4)?.with_copy_streams(OVERLAP_BLOCKS)?,
+            pair: Some(Pair::new(library, devices, experts, hidden, topk, rows, decode_rows, 1, exchange)?),
+            exchange: peer_exchange,
             attention: FusedCombine::new(library, attention)?,
+            fallback_combine: FusedCombine::new(library, exchange)?,
         })
+    }
+
+    pub fn layers(&self) -> Vec<usize> {
+        self.pair.as_ref().map_or_else(Vec::new, |pair| pair.layers.clone())
+    }
+
+    pub fn uses_fp8_input(&self) -> bool {
+        self.pair.as_ref().is_some_and(Pair::uses_fp8_input)
+    }
+
+    pub fn group_rows(&self, rows: usize) -> Result<usize> {
+        self.pair.as_ref().map_or(Ok(rows), |pair| pair.group_rows(rows))
+    }
+
+    pub fn weight_read_bytes(&self) -> Result<usize> {
+        self.pair.as_ref().map_or(Ok(0), Pair::weight_read_bytes)
+    }
+
+    fn moe_combine(&self) -> &FusedCombine<'a> {
+        self.pair.as_ref().map_or(&self.fallback_combine, |pair| &pair.combine)
+    }
+
+    fn pair_ref(&self) -> Result<&Pair<'a>> {
+        self.pair.as_ref().context("Qwen head-split local routed pair is absent (all routed layers on Sparks)")
     }
 
     /// Runs both routed halves once at every capacity over zeroed rows, freed before the caches are allocated.
     fn prime(&self, library: &'a NativeLibrary, devices: [RankDevice; 2], hidden: usize, topk: usize, rows: usize) -> Result<()> {
+        let Some(pair) = &self.pair else { return Ok(()); };
         for (rank, at) in devices.into_iter().enumerate() {
             Device { library, id: at.device }.run(|| {
                 let plane = |bytes: usize| -> Result<Allocation<'a>> {
@@ -155,9 +226,9 @@ impl<'a> HeadSplit<'a> {
                 let planes = [rows * hidden * 2, rows * topk * 4, rows * topk * 4, rows * hidden * 4, rows * hidden * 4, rows * hidden * 4]
                     .into_iter().map(plane).collect::<Result<Vec<_>>>()?;
                 let [input, ids, weights, half, sum, out] = &planes[..] else { unreachable!() };
-                let input = if self.pair.uses_fp8_input() { ExpertInput::Fp8K32(input.buffer.ptr) } else { ExpertInput::Bf16(input.buffer.ptr) };
+                let input = if pair.uses_fp8_input() { ExpertInput::Fp8K32(input.buffer.ptr) } else { ExpertInput::Bf16(input.buffer.ptr) };
                 // SAFETY: zeroed, disjoint maximum-row planes on this GPU; `prime` drains the stream before they drop.
-                unsafe { self.pair.prime(rank, input, Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr }, rows,
+                unsafe { pair.prime(rank, input, Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr }, rows,
                     SharedHalf::F32 { half: half.buffer, sum: sum.buffer }, out.buffer.ptr) }
             })?;
         }
@@ -167,14 +238,20 @@ impl<'a> HeadSplit<'a> {
 
 /// One GPU's geometry, after checking that the engine can run these halves.
 pub(super) fn geometry(cfg: &Qwen4Config, weights: &Qwen4Weights<'_>, owners: &[usize],
-    ranks: &[(Device<'_>, &Programs<'_>, Rc<crate::shared::memory::device::Stream<'_>>)], decode_rows: usize,
-    kv_format: cuteafd_core::GqaRowServingLayout) -> Result<Qwen4Config> {
+    ranks: &[(Device<'_>, &Programs<'_>, Rc<crate::shared::memory::device::Stream<'_>>)], max_context: usize,
+    decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout) -> Result<Qwen4Config> {
     ensure!(owners.is_empty() && ranks.len() == head_split::RANKS && weights.peer_layers.len() == weights.layers.len(),
         "the Qwen head split needs every layer on both GPUs");
     ensure!(decode_rows <= DECODE_ROWS, "the Qwen head split runs up to {DECODE_ROWS} decode rows");
     ensure!(weights.layers.iter().zip(&weights.peer_layers).all(|(a, b)| a.half && b.half && a.attention == b.attention),
         "the two GPUs hold different Qwen layers");
-    for (_, programs, _) in ranks { head_split::check_programs(kv_format, |name| programs.contains(name))?; }
+    for (_, programs, _) in ranks {
+        if cfg.architecture == Qwen4Architecture::Moe {
+            super::super::programs::validate_head_split(cfg, programs, max_context, kv_format, false)?;
+        } else {
+            head_split::check_programs_for(cfg.architecture, kv_format, false, |name| programs.contains(name))?;
+        }
+    }
     cfg.tp2_half()
 }
 
@@ -206,25 +283,43 @@ impl<'a> Qwen4Engine<'a> {
     /// is queued before its push, so a graph never holds up the GPU that it waits for. Router, shared half and routed
     /// experts launch directly. With `head` the last graph ends in the logits and their greedy tokens.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn heads_layers(&self, work: [&Workspace<'a>; 2], tables: &StepTables, t: usize, cur: usize, graphs: bool, head: bool,
-        mut on_layer: LayerHook<'_>, forced: CheckedForced<'_>) -> Result<usize> {
+    pub(super) fn heads_layers(
+        &self,
+        work: [&Workspace<'a>; 2],
+        tables: &StepTables,
+        t: usize,
+        cur: usize,
+        graphs: bool,
+        head: bool,
+        mut on_layer: LayerHook<'_>,
+        forced: CheckedForced<'_>,
+        mut spark_exchange: Option<&mut crate::shared::spark_waves::Waves<'_>>,
+        reply_origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>,
+    ) -> Result<usize> {
         let split = self.head_split()?;
         // One stream per GPU orders each plane's last use before its next write, see [`slot`].
         ensure!((0..2).all(|rank| split.exchange.stream(rank) == self.gdn_banks[rank].stream), "the Qwen head split's exchange left the engine's streams");
-        split.pair.begin_checks(&[t], false)?;
+        if let Some(pair) = &split.pair {
+            pair.begin_checks(&[t], false)?;
+        }
         let mut call = Call { work, rows: t, cur };
-        let (rows, cap) = (Scalar::I32(i32::try_from(t)?), if tables.decode { self.decode_cap() } else { "m4096" });
+        let live_bucket = graphs.then_some(tables.header).flatten().map(|h| h.bucket_rows as usize);
+        let seg_count = live_bucket.unwrap_or(t);
+        let rows = Scalar::I32(i32::try_from(t)?);
+        let seg_rows = Scalar::I32(i32::try_from(seg_count)?);
+        let cap = if tables.decode { self.decode_cap() } else { "m4096" };
         let (h, layers) = (self.cfg.hidden, self.weights.layers.len());
-        let sent = split.pair.combine.payload_bytes(t, h);
-        // Prefill-only overlapped copy/compute path: decode and CUDA graph capture stay untouched.
-        let blocks = if tables.decode || graphs || self.bms.is_some() || split.exchange.copy_stream(0).is_none() {
+        let moe_combine = split.moe_combine();
+        let sent = moe_combine.payload_bytes(t, h);
+        // Prefill-only overlapped copy/compute path: decode, CUDA graphs, and Spark-hybrid stay on main streams.
+        let blocks = if tables.decode || graphs || self.bms.is_some() || self.has_sparks() || split.exchange.copy_stream(0).is_none() {
             None
         } else {
             overlap_blocks(t)
         };
         let mut copy_pending = [false; 2];
-        let run = |part: Part, index: usize, body: &dyn Fn() -> Result<()>| if graphs {
-            self.replay(GraphKey::heads(part, index, t, self.weights.layers.get(index).map(|layer| layer.attention), tables), body)
+        let run = |w: &Workspace<'a>, part: Part, index: usize, body: &dyn Fn() -> Result<()>| if graphs {
+            self.replay_layer(w, GraphKey::heads(part, index, t, self.weights.layers.get(index).map(|layer| layer.attention), tables), body)
         } else { body() };
         if self.cfg.ple_layers.contains(&0) {
             self.on_owner(0, || {
@@ -233,8 +328,10 @@ impl<'a> Qwen4Engine<'a> {
             })?;
         }
         self.heads_send(split, &call)?;
-        // Whether a layer starts from GPU 0's finished streams, not from the previous layer's MoE payloads.
+        // Whether a layer starts from GPU 0's finished streams, not from the previous layer's MoE output.
         let mut sent_streams = true;
+        // Whether the previous layer's MoE ran on Sparks (leaving final `delta` directly on both GPUs).
+        let mut prev_spark = false;
         for index in 0..layers {
             let full = self.weights.layers[index].attention == Qwen4Attention::Full;
             let score = if tables.decode || !tables.long || !full { None } else { score_split(t) };
@@ -253,7 +350,7 @@ impl<'a> Qwen4Engine<'a> {
                             let moe_own = self.moe_payload(split, w)?.0;
                             for range in blocks {
                                 split.exchange.wait(rank, slot(index - 1, Phase::Moe))?;
-                                self.heads_add_range(&split.pair.combine, split, &call, rank,
+                                self.heads_add_range(moe_combine, split, &call, rank,
                                     slot(index - 1, Phase::Moe), moe_own, range.clone())?;
                                 self.post_pre_range(w, streams, layer, "attn", range.clone())?;
                             }
@@ -262,6 +359,7 @@ impl<'a> Qwen4Engine<'a> {
                                 copy_pending[rank] = false;
                             }
                         }
+                        if rank == 0 { self.tap_entry(w, index, t)?; }
                         if !full {
                             self.gdn(w, index, layer, rows, cap, tables.spec)?;
                             let attn_out = self.attention_out(w, layer)?;
@@ -288,19 +386,24 @@ impl<'a> Qwen4Engine<'a> {
                         copy_pending[rank] = true;
                         return Ok(());
                     }
-                    if !entered { split.exchange.wait(rank, slot(index - 1, Phase::Moe))?; }
-                    run(Part::Attention, index, &|| {
-                        if entered { self.hc_pre(w, streams, layer, rows)?; } else {
-                            self.heads_add(&split.pair.combine, split, &call, rank, slot(index - 1, Phase::Moe), self.moe_payload(split, w)?.0)?;
-                            self.post_pre(w, streams, layer, "attn", rows)?;
+                    if !entered && (!prev_spark || rank == 1) {
+                        split.exchange.wait(rank, slot(index - 1, Phase::Moe))?;
+                    }
+                    run(w, Part::Attention, index, &|| {
+                        if entered { self.hc_pre(w, streams, layer, seg_rows)?; } else {
+                            if !prev_spark {
+                                self.heads_add(moe_combine, split, &call, rank, slot(index - 1, Phase::Moe), self.moe_payload(split, w)?.0, seg_count)?;
+                            }
+                            self.post_pre(w, streams, layer, "attn", seg_rows)?;
                         }
-                        if !full { return self.gdn(w, index, layer, rows, cap, tables.spec); }
+                        if rank == 0 { self.tap_entry(w, index, seg_count)?; }
+                        if !full { return self.gdn(w, index, layer, seg_rows, cap, tables.spec); }
                         let (cache, tails, blocks) = self.cache(index, tables.spec)?;
-                        self.attend_records(w, Some(index), layer, cache, tails, blocks, rows, cap, tables, None)?;
+                        self.attend_records(w, Some(index), layer, cache, tails, blocks, seg_rows, cap, tables, None)?;
                         if score.is_some() { return Ok(()); }
                         let pages = w.attention_tables([0; 2], tables.page_width);
-                        if tables.long { self.index_topk(w, blocks, 0..t, cap, tables, pages.pools)?; }
-                        self.attend_blocks(w, Some(index), layer, cache, rows, cap, tables, pages, None)
+                        if tables.long { self.index_topk(w, blocks, 0..seg_count, cap, tables, pages.pools)?; }
+                        self.attend_blocks(w, Some(index), layer, cache, seg_rows, cap, tables, pages, None)
                     })?;
                     match score {
                         Some(at) => self.heads_blocks(split, &call, rank, index, tables, at),
@@ -330,44 +433,123 @@ impl<'a> Qwen4Engine<'a> {
             let next = index + 1;
             let finish = next == layers || self.cfg.ple_layers.contains(&next) || on_layer.is_some() || forced_rows.is_some();
             let streams = call.cur;
-            for rank in 0..2 {
-                self.on_owner(rank, || {
-                    let (w, layer) = (work[rank], self.half_layer(rank, index));
-                    if let Some(blocks) = blocks.as_deref() {
-                        let attn_out = self.attention_out(w, layer)?;
-                        for range in blocks {
-                            split.exchange.wait(rank, slot(index, Phase::Attention))?;
-                            self.heads_add_range(&split.attention, split, &call, rank,
-                                slot(index, Phase::Attention), attn_out, range.clone())?;
-                            self.post_pre_range(w, streams, layer, "mlp", range.clone())?;
-                            self.moe_front_range(w, index, layer, range.clone())?;
-                        }
-                        if copy_pending[rank] {
-                            split.exchange.wait_copy_done(rank)?;
-                            copy_pending[rank] = false;
-                        }
-                        // GPU 1 always sends. GPU 0 does unless it finishes the streams alone.
-                        if rank == 0 && finish {
-                            return self.heads_experts(split, w, rank, index, t);
-                        }
-                        self.heads_experts_blocked(split, w, rank, index, t, blocks)?;
-                        copy_pending[rank] = true;
-                        return Ok(());
-                    }
-                    split.exchange.wait(rank, slot(index, Phase::Attention))?;
-                    run(Part::Ffn, index, &|| {
-                        self.heads_add(&split.attention, split, &call, rank, slot(index, Phase::Attention), self.attention_out(w, layer)?)?;
-                        self.post_pre(w, streams, layer, "mlp", rows)
+            let spark = self.spark_layer(index);
+            if spark {
+                // Spark-routed layer under `heads`:
+                // 1. Both GPUs finish attention combine + `post_pre("mlp")` into identical `w.x`.
+                for rank in 0..2 {
+                    self.on_owner(rank, || {
+                        let (w, layer) = (work[rank], self.half_layer(rank, index));
+                        split.exchange.wait(rank, slot(index, Phase::Attention))?;
+                        run(w, Part::Ffn, index, &|| {
+                            self.heads_add(&split.attention, split, &call, rank, slot(index, Phase::Attention), self.attention_out(w, layer)?, seg_count)?;
+                            self.post_pre(w, streams, layer, "mlp", seg_rows)
+                        })
                     })?;
-                    self.moe_front(w, index, layer, t, rows)?;
-                    self.heads_experts(split, w, rank, index, t)?;
-                    // GPU 1 always sends. GPU 0 does unless it finishes the streams alone.
-                    if rank == 0 && finish { return Ok(()); }
-                    split.exchange.push(rank, slot(index, Phase::Moe), self.moe_payload(split, w)?.0, sent)
+                }
+                // 2. GPU 0 routes & launches the non-blocking Spark RDMA wave before shared halves run.
+                let exchange = spark_exchange.as_deref_mut().context("Qwen head split Spark layer missing exchange")?;
+                let wave = self.on_owner(0, || {
+                    let (w, layer) = (work[0], self.half_layer(0, index));
+                    self.moe_router(w, layer, t, rows)?;
+                    self.wave_send_only(w, index, t, tables.decode, exchange, reply_origins.clone())
                 })?;
+                // 3. Both GPUs run their FP32 shared-expert halves in parallel with the Spark wave;
+                //    GPU 1 pushes its FP32 shared half to GPU 0's MoE slot.
+                for rank in 0..2 {
+                    self.on_owner(rank, || {
+                        let (w, layer) = (work[rank], self.half_layer(rank, index));
+                        self.shared(w, layer, rows)?;
+                        if rank == 1 {
+                            split.exchange.push(1, slot(index, Phase::Moe), w.live(&w.shared, h * 4), t * h * 4)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                // 4. GPU 0 sums shared_0 + shared_1 in rank order into `w[0].routed` (BF16), lands
+                //    the Spark wave, reduces `spark_routed + shared_bf16` into `w[0].delta`, and
+                //    (unless GPU 0 finishes the streams alone) pushes `w[0].delta` to `w[1].delta`.
+                self.on_owner(0, || {
+                    let w0 = work[0];
+                    split.exchange.wait(0, slot(index, Phase::Moe))?;
+                    let recv = split.exchange.recv(0, slot(index, Phase::Moe))?;
+                    // SAFETY: `w0.shared` (rank 0) and `recv` (rank 1) hold `t` FP32 rows;
+                    // `w0.routed` holds `[t, h]` BF16 and is unused elsewhere in `heads_layers`.
+                    unsafe {
+                        split.attention.sum(
+                            w0.live(&w0.shared, h * 4),
+                            recv,
+                            w0.routed.buffer.ptr.cast(),
+                            t,
+                            h,
+                            self.execution_stream(),
+                        )?;
+                    }
+                    self.exchange_window(index, tables.decode, false)?;
+                    let wave_slot = wave.slot();
+                    exchange.land(wave, self.execution_stream())?;
+                    // SAFETY: `w0.routed` holds `BF16(shared_0 + shared_1)` and `w0.delta` is live `[t, h]` BF16.
+                    unsafe {
+                        exchange.reduce(
+                            wave_slot,
+                            w0.routed.buffer.ptr.cast(),
+                            w0.live(&w0.delta, h * 2).cast(),
+                            t,
+                            self.execution_stream(),
+                        )?;
+                    }
+                    if !finish {
+                        split.exchange.push_to(
+                            0,
+                            slot(index, Phase::Moe),
+                            w0.live(&w0.delta, h * 2),
+                            work[1].live(&work[1].delta, h * 2),
+                            t * h * 2,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for rank in 0..2 {
+                    self.on_owner(rank, || {
+                        let (w, layer) = (work[rank], self.half_layer(rank, index));
+                        if let Some(blocks) = blocks.as_deref() {
+                            let attn_out = self.attention_out(w, layer)?;
+                            for range in blocks {
+                                split.exchange.wait(rank, slot(index, Phase::Attention))?;
+                                self.heads_add_range(&split.attention, split, &call, rank,
+                                    slot(index, Phase::Attention), attn_out, range.clone())?;
+                                self.post_pre_range(w, streams, layer, "mlp", range.clone())?;
+                                self.moe_front_range(w, index, layer, range.clone())?;
+                            }
+                            if copy_pending[rank] {
+                                split.exchange.wait_copy_done(rank)?;
+                                copy_pending[rank] = false;
+                            }
+                            // GPU 1 always sends. GPU 0 does unless it finishes the streams alone.
+                            if rank == 0 && finish {
+                                return self.heads_experts(split, w, rank, index, t);
+                            }
+                            self.heads_experts_blocked(split, w, rank, index, t, blocks)?;
+                            copy_pending[rank] = true;
+                            return Ok(());
+                        }
+                        split.exchange.wait(rank, slot(index, Phase::Attention))?;
+                        run(w, Part::Ffn, index, &|| {
+                            self.heads_add(&split.attention, split, &call, rank, slot(index, Phase::Attention), self.attention_out(w, layer)?, seg_count)?;
+                            self.post_pre(w, streams, layer, "mlp", seg_rows)
+                        })?;
+                        self.moe_front(w, index, layer, t, rows)?;
+                        self.heads_experts(split, w, rank, index, t)?;
+                        // GPU 1 always sends. GPU 0 does unless it finishes the streams alone.
+                        if rank == 0 && finish { return Ok(()); }
+                        split.exchange.push(rank, slot(index, Phase::Moe), self.moe_payload(split, w)?.0, sent)
+                    })?;
+                }
             }
             call.cur ^= 1;
             sent_streams = finish;
+            prev_spark = !finish && spark;
             if finish {
                 let ple = next < layers && self.cfg.ple_layers.contains(&next);
                 self.on_owner(0, || {
@@ -377,7 +559,7 @@ impl<'a> Qwen4Engine<'a> {
                         let moe_own = self.moe_payload(split, w)?.0;
                         for range in blocks {
                             split.exchange.wait(0, slot(index, Phase::Moe))?;
-                            self.heads_add_range(&split.pair.combine, split, &call, 0,
+                            self.heads_add_range(moe_combine, split, &call, 0,
                                 slot(index, Phase::Moe), moe_own, range.clone())?;
                             self.post_range(w, streams, range.clone())?;
                         }
@@ -390,31 +572,33 @@ impl<'a> Qwen4Engine<'a> {
                         }
                         return if ple { self.ple(w, done, self.half_layer(0, next), rows, tables.spec) } else { Ok(()) };
                     }
-                    split.exchange.wait(0, slot(index, Phase::Moe))?;
+                    if !spark { split.exchange.wait(0, slot(index, Phase::Moe))?; }
                     if ple { self.finish_ple(w)?; }
-                    let post = || {
-                        self.heads_add(&split.pair.combine, split, &call, 0, slot(index, Phase::Moe), self.moe_payload(split, w)?.0)?;
-                        self.post(w, &mut { streams }, rows)
+                    let post = |post_rows: Scalar, post_count: usize| -> Result<()> {
+                        if !spark {
+                            self.heads_add(moe_combine, split, &call, 0, slot(index, Phase::Moe), self.moe_payload(split, w)?.0, post_count)?;
+                        }
+                        self.post(w, &mut { streams }, post_rows)
                     };
                     let done = &w.streams[streams ^ 1];
-                    let enter_ple = || if ple { self.ple(w, done, self.half_layer(0, next), rows, tables.spec) } else { Ok(()) };
+                    let enter_ple = |ple_rows: Scalar| if ple { self.ple(w, done, self.half_layer(0, next), ple_rows, tables.spec) } else { Ok(()) };
                     if graphs && (ple || head) {
-                        return run(Part::Finish, next, &|| {
-                            post()?;
-                            enter_ple()?;
-                            if next < layers { return Ok(()); }
+                        return run(w, Part::Finish, next, &|| {
+                            post(seg_rows, seg_count)?;
+                            enter_ple(seg_rows)?;
+                            if next < layers || live_bucket.is_some() { return Ok(()); }
                             self.head(w, done, t, rows, t)?;
                             self.select_greedy(w, t)
                         });
                     }
-                    post()?;
+                    post(rows, t)?;
                     let bytes = t * HC * h * 2;
                     if let Some(hook) = on_layer.as_mut() { hook(index, &self.download(done, bytes)?)?; }
                     if let Some(forced) = forced_rows {
                         ensure!(forced.len() == bytes, "teacher-forced streams of the wrong size");
                         self.library.copy_h2d(CuteafdDeviceBuffer { bytes, ..done.buffer }, &forced)?;
                     }
-                    enter_ple()
+                    enter_ple(rows)
                 })?;
                 call.cur ^= 1;
                 if next < layers { self.heads_send(split, &call)?; }
@@ -426,7 +610,9 @@ impl<'a> Qwen4Engine<'a> {
                 self.on_owner(rank, || split.exchange.wait_copy_done(rank))?;
             }
         }
-        split.pair.finish_checks()?;
+        if let Some(pair) = &split.pair {
+            pair.finish_checks()?;
+        }
         Ok(call.cur)
     }
 
@@ -449,9 +635,21 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Adds the peer's partial in `slot`, which this GPU has waited for, to `own` in rank order, into `delta`.
-    fn heads_add(&self, combine: &FusedCombine<'_>, split: &HeadSplit<'a>, call: &Call<'_, 'a>, rank: usize, slot: usize, own: *mut c_void)
+    /// When `self.live_rows_ptr` is active (bucketed decode), bounds reads/writes via `combine.sum_live`.
+    #[allow(clippy::too_many_arguments)]
+    fn heads_add(&self, combine: &FusedCombine<'_>, split: &HeadSplit<'a>, call: &Call<'_, 'a>, rank: usize, slot: usize, own: *mut c_void, rows: usize)
         -> Result<()> {
-        self.heads_add_range(combine, split, call, rank, slot, own, 0..call.rows)
+        let live = self.live_rows_ptr.get().cast::<u32>();
+        if !live.is_null() {
+            let h = self.cfg.hidden;
+            let received = split.exchange.recv(rank, slot)?;
+            let (first, second) = if rank == 0 { (own, received) } else { (received, own) };
+            let out = call.work[rank].live(&call.work[rank].delta, h * 2);
+            // SAFETY: `own`, `received`, and `delta` hold at least `rows` rows; `*live` bounds
+            // the live rows pushed into `received`, so inactive suffix rows are never read.
+            return unsafe { combine.sum_live(first, second, out.cast(), rows, h, live, self.execution_stream()) };
+        }
+        self.heads_add_range(combine, split, call, rank, slot, own, 0..rows)
     }
 
     /// Adds row slice `range` of the peer's partial in `slot` to `own` in rank order into `delta`.
@@ -548,13 +746,13 @@ impl<'a> Qwen4Engine<'a> {
         split.exchange.record_copy_done(rank)
     }
 
-    /// `moe_front` (`qwen4_router_scores`, `router_select_softmax`, `qwen42_shared`, and
+    /// `moe_front` (`router_scores`, `router_select_softmax`, half `shared`, and
     /// `qwen4_expert_input_quant`) over row slice `range` (`>= OVERLAP_MIN_BLOCK` rows,
     /// preserving exact TMA routes and wire-row layout).
     fn moe_front_range(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, range: std::ops::Range<usize>)
         -> Result<()> {
-        ensure!(layer.half && !layer.compact() && self.cfg.architecture == Qwen4Architecture::FlashNext,
-            "overlapped head-split MoE front requires Flash Next half layers");
+        ensure!(layer.half && !layer.compact(),
+            "overlapped head-split MoE front requires standard BF16 half layers");
         let h = self.cfg.hidden;
         let n = range.len();
         let rows = Scalar::I32(i32::try_from(n)?);
@@ -563,15 +761,16 @@ impl<'a> Qwen4Engine<'a> {
         let logits = off(w.router_logits.buffer.ptr, self.cfg.experts * 4);
         let ids = off(w.route_ids.buffer.ptr, self.cfg.topk * 4);
         let weights = off(w.route_weights.buffer.ptr, self.cfg.topk * 4);
-        self.run(FixedProgram::Scores.name(self.cfg.architecture),
-            &[("x", x), ("w", layer.ptr("gate")?), ("logits", logits)], &[rows])?;
+        let scores = [("x", x), ("w", layer.ptr("gate")?), ("logits", logits), ("scratch", w.scratch.buffer.ptr)];
+        let score_ptrs = if self.cfg.architecture == Qwen4Architecture::Moe { &scores[..] } else { &scores[..3] };
+        self.run(FixedProgram::Scores.name(self.cfg.architecture), score_ptrs, &[rows])?;
         // SAFETY: sliced logits and route outputs are live `[n, ...]` planes on this stream.
         unsafe {
             self.library.router_select_softmax(logits, ids, weights, n,
                 self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
         }
         if !self.spark_layer(index) {
-            self.run(SHARED, &[
+            self.run(shared(self.cfg.architecture), &[
                 ("x", x),
                 ("w_gate_up", layer.ptr("shared.w_gate_up")?),
                 ("w_down", layer.ptr("shared.w_down")?),
@@ -579,7 +778,7 @@ impl<'a> Qwen4Engine<'a> {
                 ("scratch", w.scratch.buffer.ptr),
             ], &[rows])?;
         }
-        if self.head_split()?.pair.uses_fp8_input() {
+        if self.head_split()?.uses_fp8_input() {
             let wire_stride = h + h / 32;
             let values_ptr = off(w.wire.buffer.ptr, wire_stride);
             let grid = self.quantize_grids[self.active_owner.get()].blocks(n, h);
@@ -597,7 +796,7 @@ impl<'a> Qwen4Engine<'a> {
     /// This GPU's MoE payload on the link, and the scratch of its sum before a BF16 link rounds it.
     fn moe_payload(&self, split: &HeadSplit<'a>, w: &Workspace<'a>) -> Result<(*mut c_void, CuteafdDeviceBuffer)> {
         let (partials, h) = (w.partials()?, self.cfg.hidden);
-        Ok(match split.pair.combine.exchange {
+        Ok(match split.moe_combine().exchange {
             // The attention partial left `sum` before this layer's MoE.
             ExchangeDtype::Bf16 => (w.live(&partials.payload, h * 2), w.live_buffer(&partials.sum, h * 4)),
             ExchangeDtype::F32 => (w.live(&partials.sum, h * 4), CuteafdDeviceBuffer::default()),
@@ -606,8 +805,9 @@ impl<'a> Qwen4Engine<'a> {
 
     /// This GPU's routed half of layer `index` plus its shared half, as the MoE payload.
     fn heads_experts(&self, split: &HeadSplit<'a>, w: &Workspace<'a>, rank: usize, index: usize, t: usize) -> Result<()> {
+        let pair = split.pair_ref()?;
         let h = self.cfg.hidden;
-        let input = if split.pair.uses_fp8_input() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, h * 2)) };
+        let input = if pair.uses_fp8_input() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, h * 2)) };
         let (payload, sum) = self.moe_payload(split, w)?;
         // SAFETY: this GPU's planes hold `t` rows and are live until its stream drains; the routes are out of the
         // router's logits, which then carry the packed routes; the payload leaves before the next layer reuses it.
@@ -615,8 +815,8 @@ impl<'a> Qwen4Engine<'a> {
             let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
             let shared = SharedHalf::F32 { half: w.live_buffer(&w.shared, h * 4), sum };
             let mut abort = || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen head split abort");
-            if w.decode { split.pair.enqueue(rank, index, 0, t, input, routes, w.router_logits.buffer, shared, payload, &mut abort) }
-            else { split.pair.enqueue_prefill(rank, index, 0, t, input, routes, w.router_logits.buffer, shared, payload, &mut abort) }
+            if w.decode { pair.enqueue(rank, index, 0, t, input, routes, w.router_logits.buffer, shared, payload, &mut abort) }
+            else { pair.enqueue_prefill(rank, index, 0, t, input, routes, w.router_logits.buffer, shared, payload, &mut abort) }
         }
     }
 
@@ -625,14 +825,15 @@ impl<'a> Qwen4Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn heads_experts_blocked(&self, split: &HeadSplit<'a>, w: &Workspace<'a>, rank: usize, index: usize, t: usize,
         blocks: &[std::ops::Range<usize>]) -> Result<()> {
+        let pair = split.pair_ref()?;
         let h = self.cfg.hidden;
-        let input = if split.pair.uses_fp8_input() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, h * 2)) };
+        let input = if pair.uses_fp8_input() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, h * 2)) };
         let (payload, sum) = self.moe_payload(split, w)?;
-        let row_bytes = h * split.pair.combine.exchange.element_bytes();
+        let row_bytes = h * pair.combine.exchange.element_bytes();
         // SAFETY: this GPU's planes hold `t` rows and are live until its streams drain; each block's
         // copy waits on its producer-ready event and `wait_copy_done` joins before local reuse.
         unsafe {
-            split.pair.enqueue_blocked(
+            pair.enqueue_blocked(
                 rank, index, 0, t, input,
                 Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr },
                 w.router_logits.buffer,
@@ -666,8 +867,22 @@ impl UnitHooks<'_, '_, '_, '_, '_, '_, '_, '_, '_> {
             self.begin_unit(unit)?;
             self.engine.on_owner(1, || self.select(1, unit))?;
             if self.engine.ple.is_some() { *self.engine.ple_pending.borrow_mut() = self.pending[unit.index].take(); }
-            let cur = self.engine.heads_layers([self.workspace(0)?, self.workspace(1)?], &self.tables[unit.index], unit.rows.len(), 0,
-                false, false, None, None)?;
+            let _taps = self.engine.dflash.get().is_some().then(|| {
+                *self.engine.tap_spans.borrow_mut() = Some(unit_tap_span(self.tokens.len(), &unit.rows).into_iter().collect());
+                ClearTapSpans(&self.engine.tap_spans)
+            });
+            let cur = self.engine.heads_layers(
+                [self.workspace(0)?, self.workspace(1)?],
+                &self.tables[unit.index],
+                unit.rows.len(),
+                0,
+                false,
+                false,
+                None,
+                None,
+                self.transports.get_mut(0).map(|exchange| &mut **exchange),
+                unit.reply_origins()?,
+            )?;
             self.current[unit.index][0] = cur;
             self.end_unit(unit)?;
             self.commit_unit(unit)?;
@@ -1014,8 +1229,8 @@ pub(super) mod tests {
         assert_eq!(halves, [1, 0]);
         assert!(devices[0].run(|| HeadSplit::unprimed(&library, peers, [experts(0, Some(0))?, experts(1, Some(0))?], cfg.hidden, cfg.topk, prefill_cap, DECODE_ROWS, 1)).is_err());
         let mut split = devices[0].run(|| HeadSplit::unprimed(&library, peers, [experts(0, Some(halves[0]))?, experts(1, Some(halves[1]))?], cfg.hidden, cfg.topk, prefill_cap, DECODE_ROWS, 1))?;
-        split.pair.combine.exchange = link;
-        split.pair.sum_on_host();
+        split.pair.as_mut().unwrap().combine.exchange = link;
+        split.pair.as_mut().unwrap().sum_on_host();
         split.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
         split.prime(&library, peers, cfg.hidden, cfg.topk, prefill_cap)?;
         // Both links take the requests the planner charges, one by one (copy streams add zero device buffers).
@@ -1026,7 +1241,7 @@ pub(super) mod tests {
         if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
             routes.insert(routes.len() - 1, 256);
         }
-        assert_eq!(allocated(&split.pair.routes), [routes.clone(), routes]);
+        assert_eq!(allocated(&split.pair.as_ref().unwrap().routes), [routes.clone(), routes]);
         assert_eq!(allocated(&split.exchange), [0; 2].map(|_: i32| head_split::exchange_requests(cfg.hidden as u64, prefill_cap as u64, 1).unwrap()));
         assert!(split.exchange.copy_stream(0).is_some() && split.exchange.copy_stream(1).is_some());
         engine.set_experts(Experts::Hybrid(HybridExperts { partial: None, local: Some(LocalRouted::Heads(split)), local_layers: (0..LAYERS).collect(),
@@ -1233,7 +1448,7 @@ pub(super) mod tests {
         let attn_stride = half.heads * engine.cfg.head_dim * 2;
         let block_row_bytes = engine.block_row_bytes();
         let wire_stride = h + h / 32;
-        let moe_row_bytes = h * split.pair.combine.exchange.element_bytes();
+        let moe_row_bytes = h * split.moe_combine().exchange.element_bytes();
         let copy = [0, 1].map(|r| split.exchange.copy_stream(r).expect("copy stream") as usize);
 
         // 1. Copy-stream slice pushes: exact src/dst pointer and byte-length partitions for GDN,
@@ -1314,7 +1529,7 @@ pub(super) mod tests {
                 let shared_base = work[rank].live(&work[rank].shared, h * 4) as usize;
                 let sum_base = work[rank].live(&work[rank].partials()?.sum, h * 4) as usize;
                 let payload_base = engine.moe_payload(split, &work[rank])?.0 as usize;
-                let is_bf16 = split.pair.combine.exchange == ExchangeDtype::Bf16;
+                let is_bf16 = split.moe_combine().exchange == ExchangeDtype::Bf16;
                 if rank == 0 && finish {
                     let add = sum_iter.next().with_context(|| format!("L{layer} rank 0 unsplit MoE add"))?;
                     ensure!(add.stream == peers[0].stream as usize);
@@ -1798,7 +2013,7 @@ pub(super) mod tests {
             let mut hook = |layer: usize, bytes: &[u8]| { seen.push((layer, bytes.len())); Ok(()) };
             let replace = |layer: usize| Ok((layer == 1).then(|| vec![0u8; t * HC * cfg.hidden * 2]));
             let step = engine.heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, if hooked { Some(&mut hook) } else { None },
-                if hooked { Some(&replace) } else { None }).and_then(|_| engine.drain_state());
+                if hooked { Some(&replace) } else { None }, None, None).and_then(|_| engine.drain_state());
             if let Err(error) = step {
                 // Undelivered copies still point into these planes.
                 std::mem::forget((work, engine));
@@ -2033,7 +2248,7 @@ pub(super) mod tests {
                         }
                         let (events, router_before) = (fixture.events()?.len(), fixture.router_select_ops(library)?.len());
                         fixture.record_program_launches(library)?;
-                        engine.heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, None, None)?;
+                        engine.heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, None, None, None, None)?;
                         engine.drain_state()?;
                         let trace = &fixture.events()?[events..];
                         assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "t={t}");
@@ -2153,5 +2368,351 @@ pub(super) mod tests {
                 ensure!(c1 < free, "rank 1 copy stream drained at event {c1} after memory free at {free}");
                 Ok(())
             })
+    }
+
+    /// Build a complete Qwen4 MoE head-split manifest (shared `qwen4moe_*` + `_live` twins +
+    /// all 22 verified SM120 `qwen4moe2_*` exact & `_live` stems matching SparkInfer `b0d804d24364`).
+    fn qwen4_moe_head_split_manifest(cfg: &Qwen4Config, include_live: bool) -> Result<Value> {
+        use serde_json::json;
+        let ptr_meta = |name: &str, op: &str, half: bool| -> Value {
+            let h = cfg.hidden;
+            let attn = if half { cfg.heads * cfg.head_dim / 2 } else { cfg.heads * cfg.head_dim };
+            let (dtype, shape, role) = match name {
+                "live_rows_ptr" => ("int32", "[1]".to_owned(), "in"),
+                "scratch" => ("uint8", "[scratch]".to_owned(), "scratch"),
+                "out" if half && matches!(op, "gdn" | "attn_o" | "shared") => ("float32", format!("[rows,{h}]"), "out"),
+                "out" if op == "sparse_gqa" => ("bfloat16", format!("[rows,{attn}]"), "out"),
+                "out" if op == "hc_post" => ("bfloat16", format!("[rows,{HC},{h}]"), "out"),
+                "out" | "y" => ("bfloat16", format!("[rows,{h}]"), "out"),
+                "x" | "a" | "b" => ("bfloat16", format!("[rows,{h}]"), "in"),
+                "residual" | "streams" => ("bfloat16", format!("[rows,{HC},{h}]"), if op == "ple_fp8" { "inout" } else { "in" }),
+                "residual_out" => ("bfloat16", format!("[rows,{HC},{h}]"), "out"),
+                "inject" => ("bfloat16", format!("[rows,{HC}]"), if op == "hc_post_pre" { "inout" } else if op == "hc_pre" { "out" } else { "in" }),
+                "normed" => ("bfloat16", format!("[rows,{HC},{h}]"), if op == "add_post_norm" { "out" } else { "in" }),
+                "logits" => ("float32", format!("[rows,{}]", cfg.experts), "out"),
+                "positions" | "kv_slots" | "pool_slots" => ("int64", "[rows]".to_owned(), "in"),
+                "rope_positions" | "block_rope_positions" => ("int32", "[rows,3]".to_owned(), "in"),
+                "slots" | "state_slots" | "seq_first" | "hidden_rows" => ("int32", "[rows]".to_owned(), "in"),
+                "lengths" => ("int32", "[rows]".to_owned(), "out"),
+                "blocks" => ("int32", "[rows,512]".to_owned(), "in"),
+                "indices" => ("int32", "[rows,2112]".to_owned(), if op == "index_expand" { "out" } else { "in" }),
+                "output_indices" => ("int32", "[rows,512]".to_owned(), "out"),
+                "query" => ("bfloat16", format!("[rows,{attn}]"), if op == "attn_post_c" { "out" } else { "in" }),
+                "gate" | "attn" => ("bfloat16", format!("[rows,{attn}]"), if op == "attn_post_c" { "out" } else { "in" }),
+                "index_q" => ("bfloat16", "[rows,512]".to_owned(), if op == "attn_post_c" { "out" } else { "in" }),
+                "kv_cache" | "tails" | "index_cache" | "conv_state" | "state" => ("uint8", "[state]".to_owned(), if op == "sparse_gqa" || op == "index_topk" { "in" } else { "inout" }),
+                "replay" => ("uint8", "[replay]".to_owned(), if op.ends_with("commit") { "in" } else { "out" }),
+                _ => ("bfloat16", "[param]".to_owned(), "in"),
+            };
+            json!({"name": name, "dtype": dtype, "shape": shape, "role": role})
+        };
+
+        let mut programs = Vec::<Value>::new();
+        let mut push_prog = |family: &str, name: &str, op: &str, ptrs: &[&str], scalars: &str, cap: u64, scratch: u64, geom: Value, has_live: bool| {
+            let half = family == "qwen4moe2";
+            let pointers: Vec<Value> = ptrs.iter().map(|p| ptr_meta(p, op, half)).collect();
+            let scalar_arr: Vec<Value> = scalars.chars().enumerate().map(|(i, c)| {
+                json!({"name": format!("s{i}"), "type": if c == 'l' { "int64" } else { "int32" }})
+            }).collect();
+            let scratch_obj = if scratch > 0 { json!({"scratch": scratch}) } else { json!({}) };
+            programs.push(json!({
+                "name": name, "family": family, "op": op, "geometry": geom,
+                "pointers": pointers, "scalars": scalar_arr,
+                "scratch_bytes_at_capacity": scratch_obj, "capacity_rows": cap,
+            }));
+            if include_live && has_live {
+                let mut live_ptrs = pointers;
+                live_ptrs.push(json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+                let mut live_geom = geom;
+                live_geom["live_rows"] = json!(true);
+                programs.push(json!({
+                    "name": format!("{name}_live"), "family": family, "op": format!("{op}_live"),
+                    "geometry": live_geom, "pointers": live_ptrs, "scalars": scalar_arr,
+                    "scratch_bytes_at_capacity": scratch_obj, "capacity_rows": cap,
+                }));
+            }
+        };
+
+        // 1. Whole shared `qwen4moe_*` entries from the checked-in core fixture (+ live twins for decode ops).
+        let core_rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let live_whole_ops = [
+            "hc_pre", "hc_post_pre", "hc_post", "hc_normed", "ple_fp8", "index_expand",
+            "attn_post_c", "attn_post_c_kv_fp8",
+            "sparse_gqa_m64", "sparse_gqa_kv_fp8_m64",
+            "gdn_m64", "attn_projection_m64", "index_topk_m64", "attn_o_m64",
+        ];
+        for row in &core_rows {
+            let name = row["name"].as_str().unwrap();
+            let op = name.strip_prefix("qwen4moe_").unwrap();
+            let base_op = op.rsplit_once("_m").map_or(op, |(s, _)| s);
+            let base_op = base_op.strip_suffix("_kv_fp8").or_else(|| base_op.strip_suffix("_kv_i8_i4"))
+                .or_else(|| base_op.strip_suffix("_kv_i8")).or_else(|| base_op.strip_suffix("_kv_i4"))
+                .unwrap_or(base_op);
+            let ptrs: Vec<&str> = row["pointers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let scalars = row["scalar_kinds"].as_str().unwrap();
+            let cap = row["capacity_rows"].as_u64().unwrap();
+            let scratch = row["scratch"].get("scratch").and_then(Value::as_u64).unwrap_or(0);
+            push_prog("qwen4moe", name, base_op, &ptrs, scalars, cap, scratch, row["geometry"].clone(), live_whole_ops.contains(&op));
+        }
+
+        // 2. All 22 verified SM120 `qwen4moe2_*` half-head entries matching SparkInfer `b0d804d24364`.
+        push_prog(
+            "qwen4moe2", "qwen4moe2_gdn_commit", "gdn_commit",
+            &["state", "conv_state", "replay", "tables"], "iii", 64, 0,
+            json!({"value_heads": 16, "key_heads": 8, "channels": 4096, "replay_rows": 64, "replay_bytes": 1_318_912}),
+            false,
+        );
+        for (cap, scratch, has_live, ptrs, scalars) in [
+            (64u64, 1_839_104u64, true, &["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out", "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch"][..], "ii"),
+            (4096, 192_977_920, false, &["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out", "conv_state", "state", "slots", "seq_first", "out", "scratch"][..], "i"),
+        ] {
+            let decode = cap == 64;
+            push_prog(
+                "qwen4moe2", &format!("qwen4moe2_gdn_m{cap}"), "gdn", ptrs, scalars, cap, scratch,
+                json!({
+                    "hidden": 2048, "key_heads": 8, "value_heads": 16, "head_dim": 128,
+                    "in_width": 6176, "eps": cfg.rms_norm_eps, "fp8_weights": false, "max_rows": cap,
+                    "replay_rows": if decode { json!(64) } else { Value::Null },
+                    "replay_bytes": if decode { json!(1_318_912) } else { Value::Null },
+                    "chunked_min_rows": if decode { Value::Null } else { json!(64) },
+                    "output_dtype": "float32",
+                }),
+                has_live,
+            );
+        }
+        for (cap, scratch, has_live) in [(64u64, 671_744u64, true), (4096, 42_991_616, false)] {
+            push_prog(
+                "qwen4moe2", &format!("qwen4moe2_attn_projection_m{cap}"), "attn_projection",
+                &["x", "w_in", "scratch"], "i", cap, scratch,
+                json!({"hidden": 2048, "in_width": 5248, "fp8_weights": false, "max_rows": cap}),
+                has_live,
+            );
+        }
+        for (tag, kv, rec) in [("", "bf16", 1024u64), ("_kv_fp8", "fp8", 528)] {
+            push_prog(
+                "qwen4moe2", &format!("qwen4moe2_attn_post_c{tag}"), "attn_post_c",
+                &["proj", "q_norm", "k_norm", "iq_norm", "ik_norm", "rope_positions", "block_rope_positions", "positions",
+                  "kv_slots", "pool_slots", "state_slots", "seq_first", "kv_cache", "tails", "replay", "index_cache",
+                  "query", "gate", "index_q"],
+                "ii", 4096, 0,
+                json!({
+                    "hidden": 2048, "heads": 8, "kv_heads": 1, "head_dim": 256, "index_heads": 4,
+                    "rope_dim": cfg.rope_dim, "rope_theta": cfg.rope_theta, "mrope_section": [11, 11, 10],
+                    "page_rows": 64, "eps": cfg.rms_norm_eps, "max_rows": 4096, "tail_bytes": 784,
+                    "kv_format": kv, "record_bytes": rec,
+                }),
+                true,
+            );
+            for (cap, scratch, has_live, route) in [(64u64, 2_048u64, true, "decode"), (4096, 32_768, false, "prefill")] {
+                push_prog(
+                    "qwen4moe2", &format!("qwen4moe2_sparse_gqa{tag}_m{cap}"), "sparse_gqa",
+                    &["query", "kv_cache", "positions", "page_table", "indices", "out", "scratch"],
+                    "iiii", cap, scratch,
+                    json!({
+                        "heads": 8, "kv_heads": 1, "head_dim": 256, "width": 2112,
+                        "softmax_scale": (256.0f64).sqrt().recip(),
+                        "max_rows": cap, "route": route, "kv_format": kv, "record_bytes": rec,
+                        "reduction": "direct",
+                    }),
+                    has_live,
+                );
+            }
+        }
+        for (cap, scratch, has_live) in [(64u64, 262_144u64, true), (4096, 16_777_216, false)] {
+            push_prog(
+                "qwen4moe2", &format!("qwen4moe2_attn_o_m{cap}"), "attn_o",
+                &["attn", "gate", "w_o", "out", "scratch"], "i", cap, scratch,
+                json!({"hidden": 2048, "width": 2048, "fp8_weights": false, "max_rows": cap, "output_dtype": "float32"}),
+                has_live,
+            );
+        }
+        push_prog(
+            "qwen4moe2", "qwen4moe2_shared", "shared",
+            &["x", "w_gate_up", "w_down", "out", "scratch"], "i", 4096, 6_299_648,
+            json!({"hidden": 2048, "inter": 256, "rows": 513, "output_dtype": "float32"}),
+            true,
+        );
+        Ok(json!({
+            "schema": 1,
+            "capability": [12, 0],
+            "capacities": {"decode_rows": 64, "prefill_rows": 4096, "max_context": 1_048_576},
+            "programs": programs,
+        }))
+    }
+
+    /// End-to-end Qwen4 MoE (`Qwen4Architecture::Moe`) `ATTENTION_PLACEMENT=heads` CPU fixture:
+    /// - validates `HeadSplit::sparks_only` (zero route-exchange allocations);
+    /// - validates `PartialDtype::Bf16` routed + `SharedHalf::F32` shared combine across both
+    ///   prefill (including overlapped blocks) and decode steps with `order::check_reuse`;
+    /// - validates `DECODE_GRAPH_BUCKETS=on` (`configure_buckets` + `qwen4moe2_*_live` launches);
+    /// - validates `Qwen4Prefix` head-split snapshot/restore identity.
+    #[test]
+    fn qwen4_moe_head_split_runs_bf16_routed_f32_shared_live_and_sparks_only() -> Result<()> {
+        use crate::families::qwen4::prefix::Qwen4Prefix;
+        static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _graphs = GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut hf: Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        hf["text_config"]["num_hidden_layers"] = serde_json::json!(LAYERS);
+        hf["text_config"]["layer_types"] = serde_json::json!(["linear_attention", "linear_attention", "linear_attention", "full_attention"]);
+        hf["text_config"]["vocab_size"] = serde_json::json!(2048);
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        assert_eq!(cfg.architecture, Qwen4Architecture::Moe);
+        assert_eq!(cfg.ple_layers, [1]);
+
+        let manifest = qwen4_moe_head_split_manifest(&cfg, true)?;
+        let entries = manifest["programs"].as_array().context("programs")?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 { fixture.configure_memory(&library, id, 96 << 30)?; }
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.register_programs(&library, entries)?;
+        fixture.accept_program_launches(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let programs = [0, 1].map(|rank| devices[rank].run(|| library.programs()?.with_manifest_value(manifest.clone())).unwrap());
+        let streams = [Rc::new(Stream::new(devices[0])?), Rc::new(Stream::new(devices[1])?)];
+        let peers = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
+
+        // 1. Sparks-only (`onboard == 0`) allocates ONLY the partial exchange, zero route buffers, zero copy streams.
+        let sparks_only = devices[0].run(|| HeadSplit::sparks_only(&library, peers, cfg.hidden, PREFILL, DECODE_ROWS, 1))?;
+        assert!(sparks_only.pair.is_none());
+        assert!(sparks_only.exchange.copy_stream(0).is_none() && sparks_only.exchange.copy_stream(1).is_none());
+        let expected_exchange = head_split::exchange_requests(cfg.hidden as u64, PREFILL as u64, 1)
+            .context("exchange_requests")?;
+        for rank in 0..2 {
+            let got: Vec<u64> = sparks_only.exchange.allocation_buffers().into_iter()
+                .filter(|(owner, ..)| *owner == rank).map(|(.., b)| b.bytes as u64).collect();
+            assert_eq!(got, expected_exchange, "sparks_only exchange bytes rank {rank}");
+        }
+        drop(sparks_only);
+
+        // 2. 2x RTX FP8 local routed (`PartialDtype::Bf16`, `uses_fp8_input == false`) + `SharedHalf::F32`.
+        struct MoeBf16Routed<'a> { rank: u8, output: Allocation<'a> }
+        impl RtxExpertLayer for MoeBf16Routed<'_> {
+            fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
+            fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+            fn uses_fp8_input(&self) -> bool { false }
+            fn layers(&self) -> &[usize] { &[0, 1, 2, 3] }
+            fn device(&self) -> i32 { self.output.device.id }
+            fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
+            fn output(&self) -> *mut c_void { self.output.buffer.ptr }
+            unsafe fn enqueue(&mut self, _: usize, _: usize, input: ExpertInput, _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+                ensure!(matches!(input, ExpertInput::Bf16(_)), "Qwen4 MoE FP8 routed experts read BF16 rows");
+                Ok(())
+            }
+        }
+
+        let kv_format = cuteafd_core::GqaRowServingLayout::Fp8;
+        let halves = |rank: usize| (0..LAYERS).map(|layer| Qwen4Layer::stand_in(devices[rank], cfg.attention[layer], true)).collect::<Result<Vec<_>>>();
+        let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
+        let weights = Qwen4Weights {
+            layers: halves(0)?,
+            peer_layers: halves(1)?,
+            mixer: [one(0)?, one(0)?, one(0)?],
+            head: Qwen4Head::Bf16(one(0)?),
+            mtp: None,
+        };
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let path = dir.path().join("embedding.bin");
+        std::fs::File::create(&path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+        let source = crate::shared::token_io::EmbedSource {
+            path, offset: 0, vocab: cfg.vocab_size, hidden: cfg.hidden, snapshot: None, tensor_name: "embedding".into(),
+        };
+        let (embedding, ()) = devices[0].run(|| TokenEmbedding::load(&library, source, crate::shared::token_io::EmbedPlacement::Gpu, || Ok(())))?;
+        let ranks = [(devices[0], &programs[0], Rc::clone(&streams[0])), (devices[1], &programs[1], Rc::clone(&streams[1]))];
+        let ple = Some(devices[0].run(|| crate::families::qwen4::ple::PleTable::stand_in(&library, dir.path().join("ple.bin"), &cfg, PREFILL, 1, DECODE_ROWS))?);
+
+        const PAGES: usize = PREFILL * 4 + 16;
+        let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+            &library, cfg.clone(), weights, ple, &[], &ranks, 8192, PREFILL, None, PAGES, SLOTS, DECODE_ROWS, kv_format, embedding,
+        )?;
+        assert_eq!(
+            engine.paged_buffers().iter().map(|c| (c.planes[0].device_id, c.width.record)).collect::<Vec<_>>(),
+            vec![(0, 528), (1, 528)],
+            "Qwen4 MoE heads KV cache must have 528 B padded FP8 half-records on both GPUs"
+        );
+
+        let routed = |gpu: usize| -> Result<Box<dyn RtxExpertLayer + '_>> {
+            Ok(Box::new(MoeBf16Routed {
+                rank: gpu as u8,
+                output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
+            }))
+        };
+        let mut split = devices[0].run(|| {
+            HeadSplit::unprimed(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1)
+        })?;
+        split.pair.as_mut().unwrap().combine.exchange = ExchangeDtype::Bf16;
+        split.pair.as_mut().unwrap().sum_on_host();
+        split.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
+        split.prime(&library, peers, cfg.hidden, cfg.topk, PREFILL)?;
+        engine.set_experts(Experts::Hybrid(HybridExperts {
+            partial: None,
+            local: Some(LocalRouted::Heads(split)),
+            local_layers: (0..LAYERS).collect(),
+            transport: Vec::new(),
+            mtp: None,
+            terminal: None,
+        }));
+
+        // Enable decode graph buckets (`qwen4moe_*_live` + `qwen4moe2_*_live`).
+        engine.use_graphs = true;
+        engine.configure_buckets(crate::shared::decode_graph::DecodeGraphBuckets::On, true, None)?;
+        assert!(engine.bucketed, "live decode buckets must activate when all qwen4moe*_live & qwen4moe2*_live exist");
+
+        // Run prefill (overlapped 512 rows) and decode (8 rows) through `heads_layers` and check launches + reuse ordering.
+        fixture.trace_program_launches(&library)?;
+        host_kernels::trace_sums(Some(Fixture::event_emitter(&library)?));
+        let mut recorded = Recorded::new(&fixture, &library, entries, peers, &engine)?;
+        for (t, decode) in [(512usize, false), (8, true)] {
+            let work = [
+                engine.on_owner(0, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1))?,
+                engine.on_owner(1, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1))?,
+            ];
+            let page_stride = if decode { 16 } else { 4 };
+            let tables = StepTables { decode, spec: false, long: false, page_width: 4, page_stride, pool_stride: usize::from(decode) * 4, ..Default::default() };
+            if let Some(ple) = &engine.ple {
+                let rows = StepTables { ple_ids: vec![0; t * cfg.ple_rows()], ..Default::default() };
+                *engine.ple_pending.borrow_mut() = Some(ple.mapped().begin(Arc::new(rows), decode)?);
+            }
+            let events = fixture.events()?.len();
+            fixture.record_program_launches(&library)?;
+            let step = engine
+                .heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, None, None, None, None)
+                .and_then(|_| engine.drain_state());
+            if let Err(error) = step {
+                std::mem::forget((work, engine));
+                return Err(error.context(format!("qwen4_moe heads t={t} decode={decode}")));
+            }
+            let trace = &fixture.events()?[events..];
+            assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "push/wait mismatch t={t}");
+            let launches = fixture.program_launches(&library)?;
+            for launch in &launches { check_pointers(&fixture, &library, &entries[launch.index as usize], launch)?; }
+            recorded.add(&launches)?;
+            let launched_names: Vec<&str> = launches.iter().map(|l| entries[l.index as usize]["name"].as_str().unwrap()).collect();
+            let cap_tag = if decode { "m64" } else { "m4096" };
+            assert!(launched_names.contains(&format!("qwen4moe2_gdn_{cap_tag}").as_str()), "t={t}: {launched_names:?}");
+            assert!(launched_names.contains(&format!("qwen4moe2_attn_projection_{cap_tag}").as_str()));
+            assert!(launched_names.contains(&"qwen4moe2_attn_post_c_kv_fp8"));
+            assert!(launched_names.contains(&format!("qwen4moe2_sparse_gqa_kv_fp8_{cap_tag}").as_str()));
+            assert!(launched_names.contains(&format!("qwen4moe2_attn_o_{cap_tag}").as_str()));
+            assert!(launched_names.contains(&"qwen4moe2_shared"));
+            assert!(!launched_names.iter().any(|n| n.starts_with("qwen42_")), "must never launch FlashNext stems");
+        }
+        order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
+        host_kernels::trace_sums(None);
+
+        // 3. Prefix-cache head-split geometry matches the planner's `prefix_geometry_heads` byte-for-byte.
+        let _prefix = Qwen4Prefix::new(&engine, |_| 1)?;
+        let runtime = Qwen4Prefix::geometry(&engine)?.host_geometry();
+        let admitted = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry_heads(
+            &cfg, LAYERS, false, kv_format, DECODE_ROWS,
+        )?;
+        assert_eq!(runtime, admitted, "head-split Qwen4 MoE prefix geometry must match planner byte-for-byte");
+        Ok(())
     }
 }

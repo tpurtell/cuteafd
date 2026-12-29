@@ -63,6 +63,10 @@ pub struct Launch<'a> {
 
 impl Launch<'_> {
     pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.cfg.architecture == Qwen4Architecture::FlashNext,
+            "ATTENTION_PLACEMENT=heads Launch check is for Qwen 3.8 Flash Next only"
+        );
         self.cfg.tp2_half()?;
         ensure!(self.gpus == RANKS, "ATTENTION_PLACEMENT=heads needs two RTX GPUs");
         ensure!(self.exl3_on_rtx,
@@ -79,23 +83,124 @@ impl Launch<'_> {
     }
 }
 
-/// Refuse a library without the half programs. `contains` looks a program name up.
-pub fn check_programs(kv_format: GqaRowServingLayout, contains: impl Fn(&str) -> bool) -> Result<()> {
-    let missing: Vec<_> = programs(kv_format).into_iter().filter(|name| !contains(name)).collect();
-    ensure!(missing.is_empty(), "ATTENTION_PLACEMENT=heads needs the half programs {}; rebuild the image with the qwen42 geometry",
-        missing.join(", "));
+/// What Qwen4 MoE `ATTENTION_PLACEMENT=heads` (#1595 Step 2a) needs from a launch besides its
+/// geometry; plan and serve refuse with the same words.
+pub struct MoeLaunch<'a> {
+    pub cfg: &'a Qwen4Config,
+    pub gpus: usize,
+    pub kv_format: GqaRowServingLayout,
+    pub decode_rows: usize,
+    /// The checkpoint view keeps the original BF16 core (official FP8 or MC EXL3 `original`).
+    pub original_core: bool,
+    /// Native FITQ 2.0 checkpoint (deferred to #1595 Step 2b).
+    pub fitq2: bool,
+}
+
+impl MoeLaunch<'_> {
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.cfg.architecture == Qwen4Architecture::Moe,
+            "ATTENTION_PLACEMENT=heads MoeLaunch applies to Qwen4 MoE only"
+        );
+        self.cfg.tp2_half()?;
+        ensure!(self.gpus == RANKS, "ATTENTION_PLACEMENT=heads needs two RTX GPUs");
+        ensure!(
+            !self.fitq2,
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE native FITQ 2.0 is deferred to #1595 Step 2b; use ATTENTION_PLACEMENT=auto or layers"
+        );
+        ensure!(
+            self.original_core,
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE runs CORE_VIEW=original (BF16 core) only in #1595 Step 2a (compact views deferred to Step 2b); use CORE_VIEW=original or ATTENTION_PLACEMENT=layers"
+        );
+        ensure!(
+            matches!(self.kv_format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8),
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE supports GQA_KV_CACHE=fp8 or bf16 in #1595 Step 2a (integer/BMS KV deferred to Step 2b), not {}",
+            self.kv_format
+        );
+        ensure!(
+            self.decode_rows <= super::VERIFY_ROWS,
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE supports DECODE_ROWS up to {} in #1595 Step 2a (DECODE_ROWS=128 deferred to Step 2b), not {}",
+            super::VERIFY_ROWS,
+            self.decode_rows
+        );
+        Ok(())
+    }
+}
+
+/// The half-program manifest family for `arch`.
+pub const fn family(arch: Qwen4Architecture) -> &'static str {
+    match arch {
+        Qwen4Architecture::FlashNext => "qwen42",
+        Qwen4Architecture::Moe => "qwen4moe2",
+    }
+}
+
+/// The half-program name prefix for `arch`.
+pub const fn prefix(arch: Qwen4Architecture) -> &'static str {
+    match arch {
+        Qwen4Architecture::FlashNext => "qwen42_",
+        Qwen4Architecture::Moe => "qwen4moe2_",
+    }
+}
+
+/// Refuse a library without `arch`'s half programs (and `_live` decode twins when `live`).
+pub fn check_programs_for(
+    arch: Qwen4Architecture,
+    kv_format: GqaRowServingLayout,
+    live: bool,
+    contains: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let missing: Vec<_> = programs_for(arch, kv_format, live)
+        .into_iter()
+        .filter(|name| !contains(name))
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "ATTENTION_PLACEMENT=heads needs the half programs {}; rebuild the image with the {} geometry",
+        missing.join(", "),
+        family(arch)
+    );
     Ok(())
 }
 
-/// The half programs a launch needs, by the exporter's `qwen42` family prefix.
-pub fn programs(kv_format: GqaRowServingLayout) -> Vec<String> {
+/// Refuse a library without the Flash Next half programs. `contains` looks a program name up.
+pub fn check_programs(kv_format: GqaRowServingLayout, contains: impl Fn(&str) -> bool) -> Result<()> {
+    check_programs_for(Qwen4Architecture::FlashNext, kv_format, false, contains)
+}
+
+/// The half programs `arch` needs for `kv_format` (plus the six `_live` decode twins when `live`).
+pub fn programs_for(arch: Qwen4Architecture, kv_format: GqaRowServingLayout, live: bool) -> Vec<String> {
+    let pfx = prefix(arch);
     let kv = kv_format.program_suffix();
-    let mut names = vec!["qwen42_gdn_commit".to_string(), "qwen42_shared".into(), format!("qwen42_attn_post_c{kv}")];
+    let mut names = vec![
+        format!("{pfx}gdn_commit"),
+        format!("{pfx}shared"),
+        format!("{pfx}attn_post_c{kv}"),
+    ];
     for cap in ["m64", "m4096"] {
-        names.extend([format!("qwen42_gdn_{cap}"), format!("qwen42_attn_projection_{cap}"),
-            format!("qwen42_sparse_gqa{kv}_{cap}"), format!("qwen42_attn_o_{cap}")]);
+        names.extend([
+            format!("{pfx}gdn_{cap}"),
+            format!("{pfx}attn_projection_{cap}"),
+            format!("{pfx}sparse_gqa{kv}_{cap}"),
+            format!("{pfx}attn_o_{cap}"),
+        ]);
+    }
+    if live {
+        names.extend([
+            format!("{pfx}gdn_m64_live"),
+            format!("{pfx}attn_projection_m64_live"),
+            format!("{pfx}attn_post_c{kv}_live"),
+            format!("{pfx}sparse_gqa{kv}_m64_live"),
+            format!("{pfx}attn_o_m64_live"),
+            format!("{pfx}shared_live"),
+        ]);
     }
     names
+}
+
+/// The Flash Next half programs a launch needs, by the exporter's `qwen42` family prefix.
+pub fn programs(kv_format: GqaRowServingLayout) -> Vec<String> {
+    programs_for(Qwen4Architecture::FlashNext, kv_format, false)
 }
 
 /// The part of one checkpoint tensor a GPU holds: row ranges in storage order, then columns,
@@ -123,8 +228,8 @@ fn matrix(shape: &[usize]) -> (usize, usize) {
 impl Qwen4Config {
     /// One GPU's geometry of the head split.
     pub fn tp2_half(&self) -> Result<Self> {
-        ensure!(self.architecture == Qwen4Architecture::FlashNext,
-            "ATTENTION_PLACEMENT=heads has programs for Qwen 3.8 Flash Next only");
+        ensure!(matches!(self.architecture, Qwen4Architecture::FlashNext | Qwen4Architecture::Moe),
+            "ATTENTION_PLACEMENT=heads has programs for Qwen 3.8 Flash Next and Qwen4 MoE only");
         ensure!(self.kv_heads == RANKS && [self.heads, self.gdn_key_heads, self.gdn_value_heads, self.shared_intermediate]
             .iter().all(|n| n % RANKS == 0), "the head split needs two KV heads and even head and shared-expert counts");
         Ok(Self { heads: self.heads / RANKS, kv_heads: 1, gdn_key_heads: self.gdn_key_heads / RANKS,
@@ -133,7 +238,9 @@ impl Qwen4Config {
     }
 
     /// A geometry [`Self::tp2_half`] made.
-    pub fn is_tp2_half(&self) -> bool { self.architecture == Qwen4Architecture::FlashNext && self.kv_heads == 1 }
+    pub fn is_tp2_half(&self) -> bool {
+        matches!(self.architecture, Qwen4Architecture::FlashNext | Qwen4Architecture::Moe) && self.kv_heads == 1
+    }
 
     /// One KV record. The programs move records 16 bytes at a time, so one FP8 head's 520 bytes take 528.
     pub fn kv_record_bytes(&self, format: GqaRowServingLayout) -> usize {
@@ -211,8 +318,60 @@ mod tests {
             assert_eq!(record(&cfg, format), format.record_bytes(2, 256), "whole {format} records keep their size");
         }
         assert!(half.tp2_half().unwrap_err().to_string().contains("two KV heads"));
-        let moe = Qwen4Config { architecture: Qwen4Architecture::Moe, ..cfg };
-        assert!(moe.tp2_half().unwrap_err().to_string().contains("Flash Next only"));
+        let moe = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap()).unwrap();
+        let moe_half = moe.tp2_half().unwrap();
+        assert_eq!((moe_half.heads, moe_half.kv_heads, moe_half.gdn_key_heads, moe_half.gdn_value_heads, moe_half.shared_intermediate),
+            (8, 1, 8, 16, 256));
+        assert_eq!((moe_half.gdn_conv_width() + moe_half.gdn_value_width() + 2 * moe_half.gdn_value_heads,
+            moe_half.attn_in_width(), moe_half.gdn_value_width()), (6176, 5248, 2048));
+        assert!(moe_half.is_tp2_half() && !moe.is_tp2_half());
+        let shared = super::super::weight_layout::SharedGateUpLayout::new(&moe_half).unwrap();
+        assert_eq!((shared.rows, shared.padding_rows), (513, 0));
+        assert_eq!([GqaRowServingLayout::Fp8, GqaRowServingLayout::Bf16].map(|f| (record(&moe, f), record(&moe_half, f))),
+            [(1040, 528), (2048, 1024)]);
+        assert!(moe_half.tp2_half().unwrap_err().to_string().contains("two KV heads"));
+    }
+
+    #[test]
+    fn qwen4_moe_head_split_program_contract_and_launch_checks() {
+        let moe = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap()).unwrap();
+        assert_eq!((family(Qwen4Architecture::Moe), prefix(Qwen4Architecture::Moe)), ("qwen4moe2", "qwen4moe2_"));
+        let mut union = std::collections::BTreeSet::new();
+        for kv in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8] {
+            let exact = programs_for(Qwen4Architecture::Moe, kv, false);
+            assert_eq!(exact.len(), 11);
+            let live = programs_for(Qwen4Architecture::Moe, kv, true);
+            assert_eq!(live.len(), 17);
+            assert!(check_programs_for(Qwen4Architecture::Moe, kv, true, |name| live.iter().any(|n| n == name)).is_ok());
+            let missing_err = check_programs_for(Qwen4Architecture::Moe, kv, true, |name| name != "qwen4moe2_shared_live")
+                .unwrap_err().to_string();
+            assert!(missing_err.contains("qwen4moe2_shared_live") && missing_err.contains("qwen4moe2"), "{missing_err}");
+            union.extend(live);
+        }
+        assert_eq!(union.len(), 22, "exact 22-stem frozen qwen4moe2 contract");
+        let launch = || MoeLaunch {
+            cfg: &moe,
+            gpus: 2,
+            kv_format: GqaRowServingLayout::Fp8,
+            decode_rows: 64,
+            original_core: true,
+            fitq2: false,
+        };
+        launch().check().unwrap();
+        MoeLaunch { kv_format: GqaRowServingLayout::Bf16, ..launch() }.check().unwrap();
+        for (refused, words) in [
+            (MoeLaunch { gpus: 1, ..launch() }, "two RTX"),
+            (MoeLaunch { fitq2: true, ..launch() }, "Step 2b"),
+            (MoeLaunch { original_core: false, ..launch() }, "Step 2b"),
+            (MoeLaunch { kv_format: GqaRowServingLayout::I4mr, ..launch() }, "Step 2b"),
+            (MoeLaunch { kv_format: GqaRowServingLayout::I8, ..launch() }, "Step 2b"),
+            (MoeLaunch { decode_rows: 128, ..launch() }, "Step 2b"),
+        ] {
+            let error = refused.check().unwrap_err().to_string();
+            assert!(error.contains("ATTENTION_PLACEMENT=heads") && error.contains(words), "{error}");
+        }
     }
 
     #[test]

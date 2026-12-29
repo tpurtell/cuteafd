@@ -166,7 +166,7 @@ pub(super) fn validate_execution(
     let requested_attn = attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
     ensure!(
         requested_attn.is_none() || requested_attn == Some(AttentionPlacement::Layers),
-        "Qwen4 MoE FITQ 2.0 supports whole-layer attention only (ATTENTION_PLACEMENT=auto or layers)"
+        "Qwen4 MoE FITQ 2.0 supports whole-layer attention only (ATTENTION_PLACEMENT=auto or layers; ATTENTION_PLACEMENT=heads on native FITQ 2.0 is deferred to #1595 Step 2b)"
     );
     ensure!(
         args.engram_placement.into_mode() != EngramPlacementMode::Spark,

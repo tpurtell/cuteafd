@@ -293,6 +293,7 @@ pub fn validate_moe_graph_census_args(
             && valid_waves
             && startup.shape.decode_rows == DECODE_ROWS
             && startup.shape.separate_prefill_slot
+            && startup.shape.attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers
             && startup.shape.kv_format == GqaRowServingLayout::Fp8,
         "Qwen4 MoE startup shape violates golden graph-census trial eligibility"
     );
