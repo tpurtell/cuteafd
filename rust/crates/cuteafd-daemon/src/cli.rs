@@ -553,10 +553,11 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3, `#1567`): `off` (default),
-    /// `static`, or `on` (GLM-5.3-Flash and GLM-5.4 FITQ 2.0 1×RTX + Sparks only; `on` requires
-    /// non-speculative decoding until Step 4 residency-independent combine preserves strict
-    /// `spec == decode` bitwise invariance; other families and unknown values fail closed).
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3, `#1567`, `#1570`, `#1572`, `#1574`, `#1576`):
+    /// `off` (default), `static`, or `on` (GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash,
+    /// and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks only; `on` requires non-speculative decoding until
+    /// Step 4 residency-independent combine preserves strict `spec == decode` bitwise invariance; other
+    /// families and unknown values fail closed).
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
     pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Removed whole-layer GPU1 placement flag.
@@ -630,6 +631,10 @@ pub(crate) struct PlanArgs {
     /// and reserves `remote-arena/kv` first per `SPARK_ADMISSION_ORDER`.
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
     pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
+    /// Opt-in `#1521` Landing 1 exclusive whole-page KV tiering (`off`, `spark`, or `host-ddr5`;
+    /// default `off` leaves v10 plans, memory owners, and warnings completely unchanged).
+    #[arg(long, env = "CUTEAFD_KV_TIER", value_enum, default_value_t = crate::shared::prefix::KvTierModeArg::Off)]
+    pub(crate) kv_tier: crate::shared::prefix::KvTierModeArg,
     /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).
     /// `auto` is fit-driven across all Spark topologies (`SPARK_COUNT > 0`) with ABI-supported
     /// 264 B/row FP8/StridedPLE Engram tables: it selects Spark RemoteArena Engram

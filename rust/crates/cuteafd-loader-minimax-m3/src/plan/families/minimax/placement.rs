@@ -104,6 +104,44 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                 "Supply the bundled dspark/config.json and native safetensors headers.");return empty(notes); }
         }
     } else { None };
+    let kv_tier = opts.kv_tier;
+    if kv_tier.is_enabled() {
+        if opts.minimax_kv.bms().is_some() {
+            report.refuse_placement(
+                format!(
+                    "KV_TIER={} is not supported for MiniMax BMS open-page launches; vaulted mark payloads are not yet implemented (#1521)",
+                    kv_tier.label()
+                ),
+                "Use non-BMS GQA_KV_CACHE (fp8/bf16/i8) or set KV_TIER=off.",
+            );
+            return empty(notes);
+        }
+        if opts.minimax_dspark {
+            report.refuse_placement(
+                format!(
+                    "KV_TIER={} on MiniMax requires SPECULATOR=off (dSpark carries positional window marks; #1521)",
+                    kv_tier.label()
+                ),
+                "Set SPECULATOR=off or KV_TIER=off.",
+            );
+            return empty(notes);
+        }
+        if kv_tier.uses_spark() && ranks == 0 {
+            report.refuse_placement(
+                format!(
+                    "KV_TIER={} requires at least one Spark rank for #1519 Spark KV vaults (got 0 Sparks; #1521)",
+                    kv_tier.label()
+                ),
+                "Attach Spark ranks or use KV_TIER=host-ddr5 / off.",
+            );
+            return empty(notes);
+        }
+    }
+    let effective_host_cache_bytes = if kv_tier == cuteafd_core::prefix::KvTierPlanMode::Spark {
+        Some(0)
+    } else {
+        opts.host_cache_bytes
+    };
     let request = FactsRequest { kv_layout: opts.minimax_kv, target_pool_tokens: opts.target_pool_tokens, vision: report.vision, vision_replicas: opts.vision_replicas, media_cache_bytes: opts.media_cache_bytes, spark_rank_bytes: Vec::new(), checkpoint: input.checkpoint(), cfg, catalog, manifest_path: &manifest_path,
         manifest: manifest.clone(), attention: Some(attention), split_wire: opts.minimax_split_wire, physical_devices: &physical_devices,
         coordinator: match &sampled {
@@ -114,7 +152,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             None => Coordinator::Planned { cards: cards.clone() },
         }, spark_ranks: ranks,
         spark_bytes, prefill: shape, decode_rows: opts.decode_rows, context_tokens: opts.context_tokens, pool_tokens: opts.pool_tokens, sequences,
-        host, host_cache_bytes: opts.host_cache_bytes, prefix_entries: opts.prefix_entries("minimax_m3"),
+        host, host_cache_bytes: effective_host_cache_bytes, prefix_entries: opts.prefix_entries("minimax_m3"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes, drafter,
         replies: opts.spark_reply_formats, head: opts.bf16_target_head, decode_graphs: opts.decode_graphs, expert_usage: opts.expert_usage,
         resident_weight_limit: ResidentWeights(opts.weight_budget_bytes) };
@@ -122,6 +160,19 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Ok(inputs) => inputs,
         Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
     };
+    if kv_tier.uses_host_ddr5() && inputs.host_prefix.quota_bytes == 0 {
+        report.refuse_placement(
+            format!(
+                "KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota (resolved to 0 B; #1521)",
+                kv_tier.label()
+            ),
+            "Set HOST_CACHE_BYTES to a positive quota (or use KV_TIER=spark / off).",
+        );
+        return empty(notes);
+    }
+    if kv_tier.uses_spark() {
+        inputs.dmabuf_kv = true;
+    }
     opts.apply_spark_capacities(&mut inputs.budgets);
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("MiniMax RTX onboarding unavailable: {reason}"));
@@ -199,6 +250,44 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         };
         devices.push(DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: opts.spark_capacity(rank),
             worker_budget_bytes: opts.spark_capacity(rank), kv_tokens: 0, items });
+    }
+    if kv_tier.uses_spark() {
+        let components = match inputs.spark_kv_components() {
+            Ok(c) => c,
+            Err(error) => {
+                report.refuse_placement(
+                    format!("MiniMax Spark KV-tier component layout refused: {error}"),
+                    "Check MiniMax GQA KV format and GPU layout.",
+                );
+                return empty(notes);
+            }
+        };
+        let spark_kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            ranks,
+            crate::placement::families::minimax_m3::PAGE_ROWS as u16,
+            &components,
+            opts.target_pool_tokens,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                report.refuse_placement(
+                    format!("MiniMax KV_TIER={} Spark vault admission refused: {error:#}", kv_tier.label()),
+                    "Increase Spark memory headroom, add Spark ranks, or use KV_TIER=host-ddr5 / off.",
+                );
+                return empty(notes);
+            }
+        };
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        notes.push(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, other_bytes=0)",
+            kv_tier.label(),
+            spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
+            spark_kv_plan.cluster_arena_bytes as f64 / GIB,
+            spark_kv_plan.complete_vault_tokens,
+            spark_kv_plan.complete_native_units,
+            spark_kv_plan.per_rank_registration_bytes,
+        ));
     }
     report.spark_rank_share = if model.routed_bytes == 0 { 0.0 } else { widest as f64 / model.routed_bytes as f64 };
     if ranks > 0 {

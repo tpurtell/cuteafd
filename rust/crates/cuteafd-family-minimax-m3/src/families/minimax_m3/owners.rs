@@ -214,7 +214,7 @@ impl<'a> Owners<'a> {
         // Positional marks (drafter windows and/or standalone BMS marks) hold every rank's BMS
         // open-page segments (#493).
         let marks = inputs.bms_marks()?;
-        let requests = RequestState::with_marks(&inputs.cfg, capacity, admitted, streams, u32::try_from(marks)?)?;
+        let requests = RequestState::with_marks_and_dmabuf(&inputs.cfg, capacity, admitted, streams, u32::try_from(marks)?, inputs.dmabuf_kv)?;
         let bms = admitted.kv_layout.bms().map(|_| super::bms::Sealers::bind(programs, &requests.banks(), inputs.heads()))
             .transpose()?;
         let head_rank=inputs.gpus - 1;
@@ -827,7 +827,7 @@ pub(super) mod tests {
             expert_usage: None, resident_weight_limit: None,
             push_required: false,
             mount: match split { Some(split) => split.iter().map(|w| w.mount_load(checkpoint)).collect::<Result<_>>()?,
-                None => targets.iter().map(|target| target.mount_load(checkpoint)).collect::<Result<_>>()? }, targets })
+                None => targets.iter().map(|target| target.mount_load(checkpoint)).collect::<Result<_>>()? }, targets, dmabuf_kv: false })
     }
 
     #[test]

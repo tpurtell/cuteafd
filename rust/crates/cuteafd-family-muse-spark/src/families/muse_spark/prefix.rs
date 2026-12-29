@@ -235,6 +235,19 @@ impl PrefixFamily for MusePrefix<'_, '_> {
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "muse_spark",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "muse_spark carries positional sliding-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
+
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bms, true), page_rows: PAGE_ROWS as usize, pages: self.pages, page_bytes: self.page_bytes(),
             mark_bytes: self.states.iter().map(|s| s.mark_bytes() as usize).sum(), draft_bytes: 0,
@@ -318,6 +331,9 @@ mod tests {
         fn layout(&self) -> FamilyLayout {
             FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: PAGE_ROWS as usize, pages: 84, page_bytes: 64, mark_bytes: 0,
                 draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 }
+        }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("muse_spark_paged_test", PAGE_ROWS as usize, false, false, false)
         }
         fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] { &p.pages }
         fn extend_pages(&self, p: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {

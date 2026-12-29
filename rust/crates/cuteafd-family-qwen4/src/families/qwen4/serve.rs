@@ -591,11 +591,16 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])],
         _pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<crate::shared::token_io::DeviceLogits>> {
-        if !self.block() { return self.engine.verify_device_ungraphed(sequences, false); }
+        if !self.block() {
+            let logits = self.engine.verify_device_ungraphed(sequences, false)?;
+            self.engine.tick_online_expert_cache_guarded()?;
+            return Ok(logits);
+        }
         let appended = sequences.iter().map(|(placement, tokens)|
             Ok((usize::try_from(placement.slot)?, placement.len, tokens.len()))).collect::<Result<Vec<_>>>()?;
         let logits = self.engine.verify_device_ungraphed(sequences, false)?;
         super::dflash::score_rows(self.engine, &appended)?;
+        self.engine.tick_online_expert_cache_guarded()?;
         Ok(logits)
     }
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
@@ -629,8 +634,12 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()> {
-        if self.block() { return super::dflash::accept(self.engine, verified, speculative); }
-        super::speculate::accept(self.engine, verified, speculative)
+        if self.block() {
+            super::dflash::accept(self.engine, verified, speculative)?;
+        } else {
+            super::speculate::accept(self.engine, verified, speculative)?;
+        }
+        self.engine.tick_online_expert_cache_guarded()
     }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()

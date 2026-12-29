@@ -46,6 +46,7 @@ impl Lagged {
 impl PrefixFamily<LagMeta> for Lagged {
     type Placement = Placement;
     fn layout(&self) -> FamilyLayout { self.fake.layout() }
+    fn kv_tier_spec(&self) -> FamilyKvTierSpec { self.fake.kv_tier_spec() }
     fn eviction(&self) -> Eviction { Eviction::FreesPages }
     fn capture_meta(&self, placement: &Placement, len: usize) -> Result<LagMeta, BoxError> {
         Ok(LagMeta { frontier: len, tag: placement.ring as u64 * 1000 + len as u64 })
@@ -334,6 +335,7 @@ fn a_plan_that_claims_exactness_for_a_partial_match_is_refused() {
     impl PrefixFamily<LagMeta> for Liar {
         type Placement = Placement;
         fn layout(&self) -> FamilyLayout { self.0.layout() }
+        fn kv_tier_spec(&self) -> FamilyKvTierSpec { self.0.kv_tier_spec() }
         fn plan_restore(&self, hit: RestoreCandidate<'_>) -> RestorePlan {
             RestorePlan { snapshot_end: hit.snapshot_end, target_end: hit.target_end,
                 lag: LaggedState { source_end: hit.common, replay_start: hit.common }, fidelity: RestoreFidelity::Exact }

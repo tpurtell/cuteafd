@@ -579,7 +579,7 @@ impl Opened {
                 transport.push(RefCell::new(link));
             }
         }
-        Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
+        Ok(engine::HybridExperts { partial: None, local, local_layers: layers, transport, mtp, terminal: None })
     }
 
     /// Qwen4 MoE resident ranks: each coordinator GPU's target prefix (Whole on 1-RTX,
@@ -767,7 +767,7 @@ impl Opened {
                 transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
             }
         }
-        Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
+        Ok(engine::HybridExperts { partial: None, local, local_layers: layers, transport, mtp, terminal: None })
     }
 
     /// Mount Qwen4 MoE native FITQ 2.0 routed experts with ZERO legacy `Exl3Catalog`:
@@ -790,6 +790,7 @@ impl Opened {
         rtx_preflight: &[crate::shared::experts::rtx::exl3::fitq2::RtxRoutedPreflight],
         source: Fitq2Source<'a>,
         mut preloaded_rtx: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>,
+        partial_cache: Option<&cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
     ) -> Result<engine::HybridExperts<'a>> {
         fitq2
             .staging
@@ -824,6 +825,152 @@ impl Opened {
                 (None, weights.map(IntoIterator::into_iter))
             }
         };
+        if let Some(cache) = partial_cache {
+            ensure!(
+                gpus == 1 && fitq2.topology.has_spark_layers() && !cache.partial_layer_ids.is_empty(),
+                "Qwen4 FITQ 2.0 partial expert cache requires 1 RTX GPU, active Sparks, and partial layers"
+            );
+            ensure!(
+                committed.is_none(),
+                "Qwen4 FITQ 2.0 partial expert cache does not use TP2 committed weights"
+            );
+            let partial_prefill = if fitq2.topology.onboard_layers > 0 {
+                fitq2.bank.resolved_prefill.rtx_routed
+            } else {
+                cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact
+            };
+            let partial_policy = fitq2.topology.routed_programs(fitq2.catalog.routed, partial_prefill);
+            let pkg_root = cuteafd_loader_plan::plan::fitq_bank::package_root_beside(
+                &args.manifest,
+                &fitq2.catalog.package_name(),
+            )?;
+            let part0 = fitq2.topology.rtx_partition(&fitq2.catalog.geometry, 0)?;
+            let rtx_pkg = pkg_root.join(&part0.layout_name);
+            let ws0 = usize::try_from(cache.card_workspace[0])?;
+            let ws1 = usize::try_from(cache.card_workspace[1])?;
+            let budget_bytes = cache
+                .arena_layout
+                .bytes()
+                .checked_add(ws0)
+                .and_then(|v| v.checked_add(ws1))
+                .context("Qwen4 FITQ 2.0 partial RTX routed budget overflow")?;
+            let partial_preflight = crate::shared::experts::rtx::exl3::fitq2::RtxRoutedPreflight::check(
+                &fitq2.view,
+                geometry,
+                [0, 1],
+                devices[0].id,
+                rtx_pkg,
+                cache.workspace_rows,
+                partial_policy,
+                fitq2.bank.tile_order,
+                &cache.rtx_layers,
+                budget_bytes,
+            )?;
+            let expected_ws = [
+                usize::try_from(cache.card_workspace[0])?,
+                usize::try_from(cache.card_workspace[1])?,
+            ];
+            ensure!(
+                partial_preflight.arena_bytes == cache.arena_layout.bytes()
+                    && partial_preflight.workspace.requests == expected_ws,
+                "Qwen4 FITQ 2.0 partial RTX preflight (arena {}, ws {:?}) differs from admission (arena {}, ws {:?})",
+                partial_preflight.arena_bytes,
+                partial_preflight.workspace.requests,
+                cache.arena_layout.bytes(),
+                expected_ws
+            );
+            let package = partial_preflight.package()?;
+            tracing::info!(
+                boundary = %cache.plan.boundary,
+                requested = %args.fitq_prefill,
+                resolved = ?partial_policy,
+                package = %package.display(),
+                pinned_layers = local_layers.len(),
+                partial_layers = cache.partial_layer_ids.len(),
+                workspace_rows = cache.workspace_rows,
+                "Qwen4 MoE native FITQ 2.0 RTX routed mount (Whole + partial cache)"
+            );
+            let rank_plans: Vec<(
+                cuteafd_loader_placement::V41Exl3Layer,
+                cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+            )> = cache
+                .rtx_layers
+                .iter()
+                .map(|(layer, staged)| {
+                    (
+                        cuteafd_loader_placement::V41Exl3Layer::Backbone(*layer),
+                        staged.clone(),
+                    )
+                })
+                .collect();
+            let weights = rtx::exl3::Exl3Tp2Weights::load_fitq2(
+                devices[0],
+                geometry,
+                &fitq2.view,
+                package,
+                rtx::RtxShard::Whole,
+                rank_plans,
+                partial_preflight.workspace,
+                partial_preflight.required_budget_bytes,
+            )?;
+            let preloaded_rank = preloaded_rtx.get_mut(0).and_then(Option::take);
+            let exec = weights.execution_with_modules(preloaded_rank)?;
+            let weights_owner = exec.immutable_weights();
+            let mut swap_targets = std::collections::BTreeMap::new();
+            for &layer_id in &cache.partial_layer_ids {
+                if let Some(target) = RtxExpertLayer::fitq2_swap_target(&exec, layer_id)? {
+                    swap_targets.insert(layer_id, target);
+                }
+            }
+            let backend: Box<dyn RtxExpertLayer + 'a> = Box::new(exec);
+            use cuteafd_loader_plan::plan::family::Family;
+            let combine =
+                cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
+            let local = Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(
+                &self.library,
+                devices[0].id,
+                backend,
+                self.cfg.hidden,
+                cache.workspace_rows,
+                combine,
+            )?));
+
+            let peers = parse_peers(args)?;
+            ensure!(
+                peers.len() == fitq2.topology.spark_ranks,
+                "Qwen4 FITQ 2.0 Spark peer count ({}) differs from topology.spark_ranks ({})",
+                peers.len(),
+                fitq2.topology.spark_ranks
+            );
+            // Admit and seal Spark workers (including their FITQ 2.0 export surfaces) strictly
+            // BEFORE starting `OnlineStepDriver` so online pull probes see live exports.
+            if let Some(admission) = spark_admission {
+                admission.start_and_wait(&peers)?;
+            }
+            let partial = super::expert_cache::PartialExpertCache::new(
+                &self.library,
+                devices[0],
+                &self.cfg,
+                decode_rows,
+                cache,
+                &peers,
+                |id| Ok(swap_targets.get(&id).cloned()),
+                vec![Box::new(weights_owner)],
+            )?;
+            let route_observer = partial.observer();
+            let mut transport = Vec::with_capacity(1);
+            transport.push(RefCell::new(devices[0].run(|| {
+                self.spark_link_with_cache(args, &peers, true, route_observer)
+            })?));
+            return Ok(engine::HybridExperts {
+                partial: Some(RefCell::new(partial)),
+                local,
+                local_layers,
+                transport,
+                mtp: None,
+                terminal: None,
+            });
+        }
         let local = if local_layers.is_empty() {
             None
         } else {
@@ -943,6 +1090,7 @@ impl Opened {
         }
 
         Ok(engine::HybridExperts {
+            partial: None,
             local,
             local_layers,
             transport,
@@ -953,6 +1101,16 @@ impl Opened {
 
     fn spark_link<'a>(&'a self, args: &EngineArgs, peers: &[std::net::SocketAddr])
         -> Result<crate::shared::spark_intake::SparkLink<'a>> {
+        self.spark_link_with_cache(args, peers, false, None)
+    }
+
+    fn spark_link_with_cache<'a>(
+        &'a self,
+        args: &EngineArgs,
+        peers: &[std::net::SocketAddr],
+        masked_routes: bool,
+        route_observer: Option<std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>>,
+    ) -> Result<crate::shared::spark_intake::SparkLink<'a>> {
         let shape = args.prefill_shape_for(self.cfg.architecture)?;
         let wave_rows = args.prefill_wave_rows_for(self.cfg.architecture);
         let mut link = crate::shared::spark_intake::SparkLink::new_waves(&self.library,
@@ -962,6 +1120,12 @@ impl Opened {
                 max_frame_bytes: 64 << 20 }, self.cfg.hidden * 2, shape.map_or(1, |shape| shape.waves as usize),
             u32::try_from(rows_for_link(args, shape))?)?;
         link.enable_terminal_ownership(self.library.clone())?;
+        if masked_routes {
+            link.enable_masked_routes()?;
+        }
+        if let Some(observer) = route_observer {
+            link.set_route_observer(observer)?;
+        }
         link.bootstrap(&engine::spark_session_shape(&self.cfg, wave_rows,
             self.spark_bf16())?)?;
         Ok(link)

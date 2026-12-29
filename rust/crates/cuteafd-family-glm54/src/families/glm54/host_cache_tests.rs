@@ -98,6 +98,7 @@ pub(super) struct Forgetful<'p, 'a> {
 impl PrefixFamily for Forgetful<'_, '_> {
     type Placement = Placement;
     fn layout(&self) -> FamilyLayout { self.prefix.layout() }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec { self.prefix.kv_tier_spec() }
     fn record_format(&self) -> PrefixIdentity { self.prefix.record_format() }
     fn capture_reach(&self) -> usize { self.prefix.capture_reach() }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { self.prefix.pages(placement) }

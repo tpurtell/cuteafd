@@ -5,8 +5,8 @@
 use super::{
     draft::Drafter,
     engine::Engine,
-    experts::{self, Checked, OnCards},
-    host::Host,
+    experts::{self, CardExperts, Checked, OnCards},
+    host::{Host, PartialExpertCache},
     options::EngineArgs,
     owners,
     prefill::Limits,
@@ -106,7 +106,12 @@ impl Planned {
         let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
         // A push replaces the reader of the mount, so a pushed launch need not fit with that.
         let inputs = if policy == PushPolicy::Required { inputs.without_reader() } else { inputs };
-        let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
+        let swap = admission::ExpertSwapOptions {
+            boundary: args.expert_swap_boundary,
+            budget_bytes: args.expert_static_budget_bytes,
+            ranking: args.load_expert_static_ranking()?,
+        };
+        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
             Err(error) => error,
         })?;
@@ -142,7 +147,7 @@ impl Planned {
         PrefixArgs { host_cache_bytes: HostBudget::Bytes(self.inputs.host_prefix.quota_bytes), ..args.clone() }
     }
 
-    fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
+    pub(super) fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
         load: impl FnMut(usize, Device<'a>) -> Result<Weights<'a>>) -> Result<Engine<'a>> {
         let (sizes, mut load) = (self.sizes()?, load);
         Engine::open(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, self.taps(), |gpu, device, _| load(gpu, device))
@@ -194,17 +199,60 @@ impl Planned {
     }
 
     /// The link to `peers`, whose experts are loaded, on the first card.
-    fn link<'a>(&self, peers: &[SocketAddr], library: &'a Arc<NativeLibrary>, device: Device<'a>) -> Result<SparkLink<'a>> {
+    fn link<'a>(
+        &self,
+        peers: &[SocketAddr],
+        library: &'a Arc<NativeLibrary>,
+        device: Device<'a>,
+        masked_routes: bool,
+        route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
+    ) -> Result<SparkLink<'a>> {
         let cfg = &self.launch.catalog.cfg;
         let link = self.inputs.links.first().context("Ling-3.3's plan has no link to the Sparks")?.clone();
-        spark_start::link(library, device, peers, link, self.launch.shape.most_rows(), cfg.hidden, cfg.topk)
+        spark_start::link_with_cache(
+            library,
+            device,
+            peers,
+            link,
+            self.launch.shape.most_rows(),
+            cfg.hidden,
+            cfg.topk,
+            masked_routes,
+            route_observer,
+        )
     }
 
     /// The loaded launch, ready for its first step. `experts`: by card what is on it, `link`: to the Sparks with the rest.
+    #[cfg(test)]
     fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, engine: Engine<'a>,
         experts: OnCards<'a>, link: Option<SparkLink<'a>>, still: Option<super::media::StillProcessor>) -> Result<Backend<'a, RequestProcessor, Keep>> {
+        self.backend_with_partial(args, library, programs, engine, experts, None, None, link, still)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backend_with_partial<'a>(
+        &self,
+        args: &EngineArgs,
+        library: &'a NativeLibrary,
+        programs: &'a Programs<'a>,
+        engine: Engine<'a>,
+        experts: OnCards<'a>,
+        explicit_onboard: Option<std::collections::BTreeSet<usize>>,
+        partial: Option<PartialExpertCache<'a>>,
+        link: Option<SparkLink<'a>>,
+        still: Option<super::media::StillProcessor>,
+    ) -> Result<Backend<'a, RequestProcessor, Keep>> {
         let (sizes, cfg) = (self.sizes()?, &self.launch.catalog.cfg);
-        let mut host = Host::new(programs, &engine, &self.launch.dense.cards[0], sizes.prefill.logit_rows, experts, link)?;
+        let mut host = Host::new_with_partial(
+            programs,
+            &engine,
+            &self.launch.dense.cards[0],
+            sizes.prefill.logit_rows,
+            experts,
+            explicit_onboard,
+            partial,
+            link,
+        )?;
         // Card 0 routes for both.
         host.usage = self.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(library, geometry,
             &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
@@ -235,7 +283,13 @@ impl Planned {
         }
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.kv_cache, kda_state = self.launch.kda_state.label(), decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows,
-            prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(), "Ling-3.3 launch");
+            prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(),
+            expert_swap_boundary = %args.expert_swap_boundary,
+            partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
+            "Ling-3.3 launch");
+        if args.expert_swap_boundary.is_enabled() {
+            routed::expert_swap_unqualified_warning(args.expert_swap_boundary, self.inputs.sparks).emit();
+        }
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)
@@ -330,13 +384,55 @@ fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>,
     Ok((engine, experts::adopt(devices, &planned.launch.view, &planned.launch.bank, checked, routed)?))
 }
 
+/// Like [`pushed`] for `#1570` unified whole-pinned + partial-cached experts on single GPU 0.
+fn pushed_partial<'a>(
+    planned: &Planned,
+    receivers: group::Receivers<1>,
+    peers: Peers,
+    programs: &'a Programs<'a>,
+    devices: &[Device<'a>],
+    checked: Checked,
+    workspace_rows: usize,
+) -> Result<(Engine<'a>, OnCards<'a>)> {
+    let Bank::Fitq(bank) = &planned.launch.bank else {
+        anyhow::bail!("Ling-3.3 partial expert cache requires a FITQ 2.0 checkpoint");
+    };
+    let Checked::Fitq(checked) = checked else {
+        anyhow::bail!("Ling-3.3 partial expert cache checked non-FITQ experts");
+    };
+    let (engine, routed) = planned.pushed(receivers, peers, programs, devices.try_into()?)?;
+    let mut arenas = routed.into_iter().flat_map(|card| match card {
+        super::weights_push::Routed::Fitq(sets) => sets,
+        super::weights_push::Routed::Fp8(_) => Vec::new(),
+    });
+    let arena = arenas.next().context("missing pushed partial expert arena on card 0")?;
+    ensure!(arenas.next().is_none(), "unexpected extra pushed partial expert arena");
+    let mut checked = checked.into_iter();
+    let card = checked.next().context("missing checked partial card 0")?;
+    ensure!(checked.next().is_none(), "unexpected extra checked partial card");
+    let lane = experts::adopt_card_partial(devices[0], &planned.launch.view, bank, card, arena, workspace_rows)?;
+    Ok((engine, OnCards::Fitq(vec![lane])))
+}
+
 /// Every refusal that needs no card, before the library is loaded and a card is touched. Returns the Sparks that count,
 /// those that can hold expert layers, with the bytes of each: peers of a launch with every layer on the cards are not started.
 fn check_on_host<'p>(args: &'p EngineArgs, view: &CheckpointView, replies: SparkReplyFormats) -> Result<(&'p [SocketAddr], Vec<u64>)> {
     let cfg = Ling33Config::from_hf(&view.config()?)?;
-    let (_, sparks) = args.onboard(cfg.routed_layers().len());
+    let routed_count = cfg.routed_layers().len();
+    let (onboard, sparks) = args.onboard(routed_count);
     // The vendor's FP8 checkpoint has replies in every format.
     let format = Format::of(view);
+    if args.expert_swap_boundary.is_enabled() {
+        let mode = args.expert_swap_boundary;
+        ensure!(
+            format == Format::Fitq2,
+            "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires a FITQ 2.0 checkpoint"
+        );
+        ensure!(
+            sparks > 0 && onboard != cuteafd_loader_placement::placement::Onboard::Layers(routed_count),
+            "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer"
+        );
+    }
     Bank::check_sparks(format, sparks)?;
     if format == Format::Fitq2 { routed::check_replies(sparks, args.exl3_prefill, replies)?; }
     group::route(view.snapshot(), args.devices().len())?;
@@ -380,9 +476,32 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     reserve::log_plan(&solved, ID);
     planned.record(args, &inventory)?;
 
-    let held = planned.on_cards();
     // Both from headers only: nothing is loaded anywhere before every card and every Spark has been checked.
-    let checked = experts::check(&view, &planned.launch.catalog.cfg, &planned.launch.bank, &held, &ids, &budget::available(&solved, "rtx", ids.len())?)?;
+    let (checked, partial_workspace_rows) = if let Some(cache) = &planned.admitted.partial_expert_cache {
+        let Bank::Fitq(bank) = &planned.launch.bank else {
+            anyhow::bail!("Ling-3.3 partial expert cache requires a FITQ 2.0 checkpoint");
+        };
+        let card = experts::check_card_partial(
+            &view,
+            &planned.launch.catalog.cfg,
+            bank,
+            cache,
+            ids[0],
+            budget::available(&solved, "rtx", 1)?[0],
+        )?;
+        (Checked::Fitq(vec![card]), Some(cache.workspace_rows))
+    } else {
+        let held = planned.on_cards();
+        let checked = experts::check(
+            &view,
+            &planned.launch.catalog.cfg,
+            &planned.launch.bank,
+            &held,
+            &ids,
+            &budget::available(&solved, "rtx", ids.len())?,
+        )?;
+        (checked, None)
+    };
     let admission = planned.admit_sparks(peers)?;
     let remote = admission.is_some();
     if !remote && !peers.is_empty() {
@@ -407,25 +526,92 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, args.max_sequences);
     media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
     media.set_temporal_limit(super::media::VideoPolicy::Flash33.max_frames() / 2);
-    let (engine, experts) = match transfer {
-        Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
-        Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
-        None => mounted_with_sparks(admission, peers, || {
+    let (engine, experts) = match (transfer, partial_workspace_rows) {
+        (Some(group::Transfer::Single(receivers)), Some(ws_rows)) => {
+            pushed_partial(&planned, receivers, to_sparks(admission), &programs, &devices, checked, ws_rows)?
+        }
+        (Some(group::Transfer::Single(receivers)), None) => {
+            pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?
+        }
+        (Some(group::Transfer::Pair(_)), Some(_)) => {
+            anyhow::bail!("Ling-3.3 partial expert cache requires 1 coordinator GPU")
+        }
+        (Some(group::Transfer::Pair(receivers)), None) => {
+            pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?
+        }
+        (None, Some(ws_rows)) => mounted_with_sparks(admission, peers, || {
+            let Bank::Fitq(bank) = &planned.launch.bank else {
+                anyhow::bail!("Ling-3.3 partial expert cache requires a FITQ 2.0 checkpoint");
+            };
+            let Checked::Fitq(checked) = checked else {
+                anyhow::bail!("Ling-3.3 partial expert cache checked non-FITQ experts");
+            };
+            let engine = planned.mounted(&programs, &devices)?;
+            let card = checked.into_iter().next().context("missing checked partial card")?;
+            let lane = experts::mount_card_partial(devices[0], &view, bank, card, ws_rows)?;
+            Ok((engine, OnCards::Fitq(vec![lane])))
+        })?,
+        (None, None) => mounted_with_sparks(admission, peers, || {
             let engine = planned.mounted(&programs, &devices)?;
             Ok((engine, experts::mount(&devices, &view, &planned.launch.bank, checked)?))
         })?,
     };
     let preparer = still.as_ref().map(|processor| processor.preparer());
+    let partial = if let Some(cache) = &planned.admitted.partial_expert_cache {
+        ensure!(
+            cache.online.is_none() || planned.inputs.draft.is_none(),
+            "Ling-3.3 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
+        );
+        let OnCards::Fitq(ref lanes) = experts else {
+            anyhow::bail!("Ling-3.3 partial expert cache requires FITQ 2.0 experts on GPU 0");
+        };
+        let lane = lanes
+            .first()
+            .context("Ling-3.3 partial expert cache requires mounted RTX expert lane on GPU 0")?;
+        let weights_owner = lane.immutable_weights();
+        Some(PartialExpertCache::new(
+            &library,
+            devices[0],
+            &planned.launch.catalog.cfg,
+            planned.launch.shape.decode_rows,
+            cache,
+            peers,
+            |layer_id| {
+                use crate::shared::experts::rtx::RtxExpertLayer as _;
+                lane.fitq2_swap_target(layer_id)
+            },
+            vec![Box::new(weights_owner)],
+        )?)
+    } else {
+        None
+    };
+    let masked_routes = partial.is_some();
+    let route_observer = partial.as_ref().and_then(PartialExpertCache::observer);
     // Its sessions open on workers that have their experts, so it comes after the admission.
-    let link = remote.then(|| planned.link(peers, &library, devices[0])).transpose()?;
-    let backend = planned.backend(args, &library, &programs, engine, experts, link, still)?;
+    let link = remote
+        .then(|| planned.link(peers, &library, devices[0], masked_routes, route_observer))
+        .transpose()?;
+    let explicit_onboard = partial
+        .is_some()
+        .then(|| planned.on_cards().into_iter().collect());
+    let backend = planned.backend_with_partial(
+        args,
+        &library,
+        &programs,
+        engine,
+        experts,
+        explicit_onboard,
+        partial,
+        link,
+        still,
+    )?;
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, media, preparer, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }
 
 #[cfg(test)]
 #[path = "startup_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "startup/memory_tests.rs"]
@@ -441,4 +627,4 @@ mod fp8_tests;
 
 #[cfg(test)]
 #[path = "startup/programs_dev_tests.rs"]
-mod programs_dev_tests;
+pub(super) mod programs_dev_tests;

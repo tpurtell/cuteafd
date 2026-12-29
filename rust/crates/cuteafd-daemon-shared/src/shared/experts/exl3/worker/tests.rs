@@ -35,7 +35,7 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
 
 fn sparse_layout(layer: cuteafd_loader_placement::V41Exl3Layer) -> cuteafd_loader_placement::V41Exl3Residency {
     cuteafd_loader_placement::V41Exl3Residency {
-        layer, world: 4, rank: 3, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
+        layer, world: 4, rank: 3, ep_groups: 1, ep_rank: 0, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
         partial_residency: false, resident_bitset: None,
         ling_slice: None, intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
@@ -138,6 +138,24 @@ fn exl3_route_dump_records_match_the_benchmark_format() -> Result<()> {
 }
 
 #[test]
+fn ungated_rtx_int8_prefill_matches_slot_export_buffers() {
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::fitq_bank::offline_capacity_manifest;
+
+    let geometry = ExpertGeometry::NEMOCHONK_FLASH;
+    let exported = slot_export_manifest(geometry, 2, 1, SlotClass::M, SlotKernel::A8Prefill,
+        ExpertTileOrder::InputMajor, [12, 0], "fp32", 256);
+    let offline = offline_capacity_manifest(geometry, false, geometry.intermediate as usize / 2,
+        geometry.experts as usize, 256, true);
+    for name in ["rotation_gate", "rotation_up", "fc1"] {
+        assert_eq!(offline["buffers"][name]["bytes"], exported["buffers"][name]["bytes"], "{name}");
+    }
+}
+
+#[test]
 fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()> {
     use crate::shared::{experts::rtx::exl3::fitq2::fixture::slot_export_manifest, placement::SparkAdmission};
     use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkExecutions, SparkIngress, SparkRings};
@@ -171,14 +189,11 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
             dirs.push(dir);
         }
         let workspace = quote()?;
-        // The offline manifests describe gated experts only.
-        if geometry.activation.is_gated() {
-            let offline = spark_program_workspace_bound(geometry, &model.executions, programs, |caps| {
-                Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, true,
-                    geometry.intermediate as usize / 2, geometry.experts as usize, cap, false)).collect())
-            })?;
-            assert_eq!(workspace, offline);
-        }
+        let offline = spark_program_workspace_bound(geometry, &model.executions, programs, |caps| {
+            Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, true,
+                geometry.intermediate as usize / 2, geometry.experts as usize, cap, false)).collect())
+        })?;
+        assert_eq!(workspace, offline);
         let mut device = 0;
         for extent in model.executions.owners() {
             let owner = &dirs[..exports.capacities(extent.capacity)?.len()];
@@ -1545,7 +1560,7 @@ fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader_placem
     let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(
         &crate::shared::experts::ling_banks::tests::official(), layer, world, rank).unwrap();
     cuteafd_loader_placement::V41Exl3Residency {
-        layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank,
+        layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank, ep_groups: 1, ep_rank: 0,
         codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
         partial_residency: false, resident_bitset: None,
         ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,

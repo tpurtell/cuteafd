@@ -372,17 +372,27 @@ impl RoutedBank {
     /// What one card's expert programs allocate when binding `classes`: `[scratch, output]`.
     /// Empty `classes` returns `[0, 0]`.
     pub fn card_workspace_for(&self, classes: &[ActivationClass]) -> Result<[usize; 2]> {
+        self.card_workspace_for_rows(classes, self.rows)
+    }
+
+    /// What one card's expert programs allocate when binding `classes` for batches of up to `rows`
+    /// rows: `[scratch, output]`. Empty `classes` returns `[0, 0]`.
+    pub fn card_workspace_for_rows(
+        &self,
+        classes: &[ActivationClass],
+        rows: usize,
+    ) -> Result<[usize; 2]> {
         if classes.is_empty() {
             return Ok([0, 0]);
         }
         let scratch = self
-            .card_scratch_for(classes)?
+            .card_scratch_for_rows(classes, rows)?
             .iter()
             .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
             .context("Ling-3.3-flash expert scratch overflow")?;
         Ok([
             scratch.try_into()?,
-            exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?,
+            exl3_rtx_output_bytes(rows as u64, GEOMETRY.hidden.into())?.try_into()?,
         ])
     }
 
@@ -390,12 +400,27 @@ impl RoutedBank {
     /// (widest class) plus private allocations of every bound class via
     /// [`Exl3WorkspaceLayout::from_packages_with_align`].
     pub fn card_scratch_for(&self, classes: &[ActivationClass]) -> Result<Vec<u64>> {
+        self.card_scratch_for_rows(classes, self.rows)
+    }
+
+    /// Individual scratch allocations on one card when binding `classes` for batches of up to
+    /// `rows` rows.
+    pub fn card_scratch_for_rows(
+        &self,
+        classes: &[ActivationClass],
+        rows: usize,
+    ) -> Result<Vec<u64>> {
         if classes.is_empty() {
             return Ok(Vec::new());
         }
+        ensure!(
+            (1..=self.rows).contains(&rows),
+            "Ling-3.3-flash card expert rows {rows} outside 1..={}",
+            self.rows
+        );
         let capacities = self
             .programs
-            .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
+            .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
         let packages: Vec<Vec<serde_json::Value>> = classes
             .iter()
@@ -403,6 +428,42 @@ impl RoutedBank {
             .collect::<Result<_>>()?;
         let refs: Vec<&[serde_json::Value]> = packages.iter().map(Vec::as_slice).collect();
         Ok(Exl3WorkspaceLayout::from_packages_with_align(&refs, true, Exl3Epilogue::Sum, align)?.requests())
+    }
+
+    /// Balanced `#1520` / `#1570` startup fill across Ling-3.3-flash's non-pinned routed layers
+    /// (`L4..71`, `E = 512`), then staging their exact FITQ 2.0 partial descriptors on card 0.
+    pub fn plan_balanced_partial_fill(
+        &self,
+        view: &CheckpointView,
+        catalog: &Catalog,
+        pinned_whole: &std::collections::BTreeSet<usize>,
+        budget: &cuteafd_core::expert_cache::StartupFillBudget,
+        expert_order: Option<&std::collections::BTreeMap<usize, Vec<usize>>>,
+    ) -> Result<(
+        cuteafd_core::expert_cache::StartupFillPlan,
+        Vec<(usize, RoutedLayerStaging)>,
+        Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+    )> {
+        let specs = startup_fill_specs(view, catalog, pinned_whole, self.cards, 0)?;
+        let fill_plan =
+            cuteafd_core::expert_cache::plan_balanced_static_startup_fill(&specs, budget, expert_order)?;
+        let prefixes: std::collections::BTreeMap<usize, String> = catalog
+            .cfg
+            .routed_layers()
+            .into_iter()
+            .map(|layer| (layer, catalog::routed_prefix(layer)))
+            .collect();
+        let a8 = self.programs.staging_policy().routed();
+        let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
+            view,
+            &fill_plan,
+            &prefixes,
+            self.cards,
+            0,
+            a8,
+            self.tile_order,
+        )?;
+        Ok((fill_plan, staged, specs))
     }
 
     /// Staged routed experts of `layers` on card `rank` (`EP1 x TP{cards}`).
@@ -525,6 +586,49 @@ pub fn check_replies(
 /// Physical routed layers (`4..72`) in onboarding order.
 pub fn onboard_order(catalog: &Catalog) -> Vec<usize> {
     catalog.cfg.routed_layers()
+}
+
+/// Deterministic startup fill specs for Ling-3.3-flash (`#1520` / `#1570`): all 68 routed layers
+/// (`L4..71`, `E = 512`) receive [`PRIORITY_TIER_STANDARD`] in ascending order. Header-only (zero
+/// weight reads).
+pub fn startup_fill_specs(
+    view: &CheckpointView,
+    catalog: &Catalog,
+    pinned_whole: &std::collections::BTreeSet<usize>,
+    world: usize,
+    rank: usize,
+) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
+    use cuteafd_core::expert_cache::PRIORITY_TIER_STANDARD;
+    let layers: Vec<(usize, String, u8, bool)> = catalog
+        .cfg
+        .routed_layers()
+        .into_iter()
+        .map(|layer| {
+            (
+                layer,
+                catalog::routed_prefix(layer),
+                PRIORITY_TIER_STANDARD,
+                pinned_whole.contains(&layer),
+            )
+        })
+        .collect();
+    cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        view, &layers, world, rank,
+    )
+}
+
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// Ling-3.3-flash until `#1571` live GPU qualification clears it.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        crate::plan::ID,
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
+        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is implemented under #1570 and pending live GPU qualification (#1571)",
+    )
 }
 
 /// Installed `exl3/` package directory name for one activation class and slot class.

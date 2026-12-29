@@ -14,7 +14,7 @@ const MIN_AREA: u64 = 16 * 28 * 28;
 impl ProcessorConfig {
     /// Explicit layout discriminator carried by PreparedImage and its cache key.
     /// The same grid with one RGB plane uses the ordinary still processor ID.
-    pub(super) fn glm54_pair_id(&self) -> PreprocessId {
+    pub fn glm54_pair_id(&self) -> PreprocessId {
         let mut hash = Sha256::new();
         hash.update(b"cuteafd-glm54-temporal-pair-v1");
         hash.update(self.id().0);

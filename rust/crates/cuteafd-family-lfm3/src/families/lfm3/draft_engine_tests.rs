@@ -148,3 +148,12 @@ fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout, slots: usize,
     assert_eq!(on_card.len(), 10);
     Ok(in_plan.iter().sum())
 }
+
+/// 64 requests draft in batches of 32: every owner of the drafter is planned and kept with the same bytes, and the rings
+/// are those of 64 slots.
+#[test]
+fn the_engine_keeps_what_the_plan_admitted_at_64_requests() -> Result<()> {
+    let fp8 = cuteafd_core::WindowedPlaneKvLayout::Fp8;
+    assert_eq!(planned_and_kept(fp8, 64, 64)?, planned_and_kept(fp8, 4, 64)? * 16);
+    Ok(())
+}

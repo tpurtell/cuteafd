@@ -325,6 +325,17 @@ impl PrefixFamily for Kept<'_> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.layout }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "ling33",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            true,
+            self.layout.mark_bytes > 0,
+            self.layout.page_owners == PageOwners::Parity,
+            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
+            "ling33 carries positional recurrent, conv-tail, open-block, and optional BMS/draft-ring marks; vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
     fn record_format(&self) -> PrefixIdentity { self.identity }
     /// Units of the same tokens may differ with the calls that computed them, until a card shows otherwise (#1399).
     fn host_pages_by_tokens(&self) -> bool { false }

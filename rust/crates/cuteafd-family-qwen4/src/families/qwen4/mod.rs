@@ -10,9 +10,12 @@ mod head_split_pair_tests;
 mod host_embedding_qualification;
 #[cfg(test)]
 mod fitq2_mtp_qualification;
+#[cfg(test)]
+mod expert_paging_tests;
 mod graph_spanning;
 pub mod elastic;
 pub mod engine;
+pub mod expert_cache;
 mod admission;
 mod engram;
 pub mod fitq2_startup;
@@ -37,6 +40,13 @@ use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families:
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::Instant;
+
+fn parse_expert_swap_boundary(
+    text: &str,
+) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
+    text.parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())
+}
 
 /// What every Qwen 3.8 Flash Next command needs to stand up the engine.
 #[derive(Debug, Clone, clap::Args)]
@@ -78,6 +88,21 @@ pub struct EngineArgs {
     /// (every routed-expert layer of the target model), or an exact N.
     #[arg(long = "rtx-expert-layers", value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub onboard: Option<cuteafd_loader_placement::placement::OnboardSetting>,
+    /// Partial-layer expert cache swap boundary (`#1520` / `#1576`): `off` (default, v10 whole-layer
+    /// placement), `static` (balanced static partial startup fill on Qwen4 MoE native FITQ 2.0
+    /// 1xRTX + Sparks, overlapped with masked Spark decode waves; prefill stays unmasked on Sparks),
+    /// or `on` (step-boundary lossless online expert swapping over `#1518` pull on 1xRTX + 1/2/4
+    /// pure-TP Sparks; non-speculative only until Step 4 residency-independent combine preserves
+    /// strict bitwise `spec == decode` invariance). Unknown values and non-FITQ2 checkpoints fail closed.
+    #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
+    pub expert_static_budget_bytes: Option<u64>,
+    /// Diagnostic test-only JSON map (`{"<layer_id>": [<expert_id>, ...]}`) supplying a per-layer
+    /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
+    pub expert_static_ranking_json: Option<PathBuf>,
     /// Attention ownership; dual Qwen supports whole layers, not head shards.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto", value_parser = ["auto", "heads", "layers", "context"])]
     pub attention_placement: String,
@@ -359,6 +384,31 @@ pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineA
 }
 
 impl EngineArgs {
+    /// Load and validate `#1576` `EXPERT_SWAP_BOUNDARY` options (refusing diagnostic overrides
+    /// when `EXPERT_SWAP_BOUNDARY=off` and duplicate numeric keys in ranking JSON).
+    pub fn expert_swap_options(
+        &self,
+    ) -> Result<cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4ExpertSwapOptions> {
+        if !self.expert_swap_boundary.is_enabled() {
+            ensure!(
+                self.expert_static_budget_bytes.is_none()
+                    && self.expert_static_ranking_json.is_none(),
+                "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
+            );
+            return Ok(Default::default());
+        }
+        let ranking = self
+            .expert_static_ranking_json
+            .as_deref()
+            .map(cuteafd_loader_qwen4::families::qwen4::fitq2::load_expert_static_ranking)
+            .transpose()?;
+        Ok(cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4ExpertSwapOptions {
+            boundary: self.expert_swap_boundary,
+            budget_bytes: self.expert_static_budget_bytes,
+            ranking,
+        })
+    }
+
     fn planned_mark_slots(&self, mark_bytes: u64) -> Result<u64> {
         ensure!(mark_bytes > 0, "Qwen prefix mark stride is empty");
         Ok(match self.planner_mark_rule {
@@ -545,6 +595,13 @@ fn validate_moe_startup_args_for(
     use cuteafd_loader_placement::{placement::attention, placement::AttentionPlacement, placement::Onboard};
     use cuteafd_loader_qwen4::{placement::families::qwen4, placement::families::qwen4::moe_plan};
     ensure!(cfg.architecture == Qwen4Architecture::Moe, "expected Qwen4Architecture::Moe");
+    let _ = args.expert_swap_options()?;
+    ensure!(
+        !args.expert_swap_boundary.is_enabled(),
+        "qwen4_moe: EXPERT_SWAP_BOUNDARY={} requires a native FITQ 2.0 slot-ABI checkpoint \
+         (FP8 and MC EXL3 checkpoints are not supported)",
+        args.expert_swap_boundary
+    );
     let mut devices = vec![args.device];
     if let Some(peer) = args.split_device {
         ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
@@ -1676,6 +1733,14 @@ fn open_for(
         }
     }
     ensure!(native.is_none(), "native FITQ MTP requires a Qwen4 MoE FITQ 2.0 checkpoint");
+    let _ = args.expert_swap_options()?;
+    ensure!(
+        !args.expert_swap_boundary.is_enabled(),
+        "{}: EXPERT_SWAP_BOUNDARY={} requires a Qwen4 MoE native FITQ 2.0 slot-ABI checkpoint \
+         (FlashNext, FP8, and MC EXL3 checkpoints are not supported)",
+        cfg.family_id(),
+        args.expert_swap_boundary
+    );
     let (view, checkpoint) = open_coordinator(args, &cfg)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
@@ -3048,8 +3113,10 @@ impl Opened {
         };
         use cuteafd_loader_qwen4::{
             families::qwen4::fitq2::{
-                verify_program_bank_with_draft, Fitq2DraftAdmission, Fitq2ExternalDraftBank,
-                Fitq2LiveSparkSample, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan,
+                expert_swap_unqualified_warning, validate_qwen4_expert_swap,
+                verify_program_bank_with_draft_and_swap, Fitq2DraftAdmission,
+                Fitq2ExternalDraftBank, Fitq2LiveSparkSample, Qwen4Fitq2MemoryTable,
+                Qwen4Fitq2StagingPlan,
             },
             placement::families::qwen4::moe_plan::{MoeDrafter, MountMode},
         };
@@ -3152,7 +3219,15 @@ impl Opened {
             parsed,
             sequences,
         });
-        let mut bank = verify_program_bank_with_draft(
+        let swap = args.expert_swap_options()?;
+        validate_qwen4_expert_swap(
+            &catalog,
+            &topology,
+            None,
+            draft.is_some() || args.draft.is_some(),
+            &swap,
+        )?;
+        let mut bank = verify_program_bank_with_draft_and_swap(
             &catalog,
             &topology,
             &args.manifest,
@@ -3160,7 +3235,17 @@ impl Opened {
             fitq2.spark_reply,
             &rank_sms,
             external_bank,
+            swap.boundary.is_enabled(),
         )?;
+        if swap.boundary.is_enabled() {
+            validate_qwen4_expert_swap(
+                &catalog,
+                &topology,
+                Some(bank.tile_order),
+                draft.is_some() || args.draft.is_some(),
+                &swap,
+            )?;
+        }
         let draft_rows = topology.bound_rows();
         let draft_experts = draft.map(|d| d.placement(&self.cfg, &fitq2.view, draft_rows)).transpose()?;
         let draft_programs = if let Some(d) = draft {
@@ -3322,6 +3407,33 @@ impl Opened {
                             live_fitq2.bank.tile_order,
                         )?,
                     );
+                } else if rank == 0 && swap.boundary.is_enabled() {
+                    // `verify_program_bank_with_draft_and_swap` above already verified that this
+                    // `rtx-tp1` package exists when `EXPERT_SWAP_BOUNDARY` is enabled. Preloading
+                    // MUST happen here inside `PreWeight` (before `admit_fitq2_live_memory_with_swap`)
+                    // so `inventory` measures the module bytes with zero late loads; if live VRAM
+                    // or host admission later falls back to whole-layer `Off`, `load_fitq2_hybrid`
+                    // drops these preloaded modules unused.
+                    let pkg_root = cuteafd_loader_plan::plan::fitq_bank::package_root_beside(
+                        &args.manifest,
+                        &live_fitq2.catalog.package_name(),
+                    )?;
+                    let part0 = live_fitq2
+                        .topology
+                        .rtx_partition(&live_fitq2.catalog.geometry, 0)?;
+                    preloaded_rtx_exl3[0] = Some(
+                        crate::shared::experts::rtx::exl3::fitq2::preload_fitq2_modules(
+                            devices[0],
+                            cuteafd_core::ExpertGeometry::QWEN4_MOE,
+                            &pkg_root.join(&part0.layout_name),
+                            1,
+                            live_fitq2.topology.decode_rows,
+                            live_fitq2
+                                .topology
+                                .routed_programs(live_fitq2.catalog.routed, Policy::Exact),
+                            live_fitq2.bank.tile_order,
+                        )?,
+                    );
                 }
                 if rank == 0 {
                     if let Some(draft) = draft {
@@ -3337,7 +3449,7 @@ impl Opened {
         //    and preflight RTX routed + SparkAdmission::plan_fitq2 BEFORE any GPU weight mount.
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
         let rtx_live_samples = fitq2_startup::sample_fitq2_rtx_live_memory(&devices, &inventory)?;
-        let (spark_live_samples, spark_avail_budgets, spark_sessions, spark_witnesses) =
+        let (spark_live_samples, mut spark_avail_budgets, spark_sessions, spark_witnesses) =
             if live_fitq2.topology.has_spark_layers() {
                 let peer_list: Vec<String> = args
                     .peers
@@ -3413,32 +3525,31 @@ impl Opened {
         };
         let mut admit_args = args.clone();
         admit_args.max_context = usize::try_from(context.required())?;
-        let (memory_layout, encoder) = fitq2_startup::admit_fitq2_live_memory(
-            &admit_args,
-            &live_fitq2,
-            &table,
-            &rtx_live_samples,
-            spark_live_samples.as_deref(),
-            draft_admission,
-        )?;
-        context_args.serving_encoder = encoder;
-        if let Some((_, requested)) = context_args.fitq2_vision.take() {
-            if context_args.serving_encoder.is_some() {
-                let (prefix, _) = context_args.planner_host_prefix.as_mut().context("FITQ vision needs serving prefix settings")?;
-                let (resolved, bytes) = prefix.with_media_headroom(requested)?;
-                *prefix = resolved;
-                context_args.planner_media_cache_bytes = bytes as u64;
+        let (mut memory_layout, mut encoder, mut partial_expert_cache) =
+            fitq2_startup::admit_fitq2_live_memory_with_swap(
+                &admit_args,
+                &live_fitq2,
+                &table,
+                &rtx_live_samples,
+                spark_live_samples.as_deref(),
+                draft_admission,
+            )?;
+        let apply_vision_context = |base: &EngineArgs, enc: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>| -> Result<EngineArgs> {
+            let mut next = base.clone();
+            next.serving_encoder = enc;
+            if let Some((_, requested)) = next.fitq2_vision.take() {
+                if next.serving_encoder.is_some() {
+                    let (prefix, _) = next
+                        .planner_host_prefix
+                        .as_mut()
+                        .context("FITQ vision needs serving prefix settings")?;
+                    let (resolved, bytes) = prefix.with_media_headroom(requested)?;
+                    *prefix = resolved;
+                    next.planner_media_cache_bytes = bytes as u64;
+                }
             }
-        }
-        let args = &context_args;
-        let pool = usize::try_from(
-            memory_layout
-                .devices
-                .first()
-                .context("FITQ 2.0 solved memory layout missing RTX rank 0")?
-                .kv_tokens,
-        )?;
-        let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+            Ok(next)
+        };
         let host_draft = match (draft, external_drafter.as_ref()) {
             (Some(mtp), None) => Some(fitq2_startup::Fitq2HostDraft::NativeMtp(mtp)),
             (None, Some(drafter)) => Some(fitq2_startup::Fitq2HostDraft::ExternalDflash(drafter)),
@@ -3454,8 +3565,18 @@ impl Opened {
         } else {
             None
         };
-        let admitted_host = fitq2_startup::admit_fitq2_host_memory(
-            args,
+        let mut resolved_args = apply_vision_context(&context_args, encoder.clone())?;
+        let mut pool = usize::try_from(
+            memory_layout
+                .devices
+                .first()
+                .context("FITQ 2.0 solved memory layout missing RTX rank 0")?
+                .kv_tokens,
+        )?;
+        let mut max_context =
+            crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+        let admitted_host = match fitq2_startup::admit_fitq2_host_memory_with_swap(
+            &resolved_args,
             &self.cfg,
             &self.checkpoint,
             &live_fitq2,
@@ -3463,7 +3584,79 @@ impl Opened {
             max_context,
             host_draft,
             startup_push.as_ref(),
-        )?;
+            partial_expert_cache.as_ref(),
+        ) {
+            Ok(admitted) => admitted,
+            Err(err)
+                if partial_expert_cache.is_some()
+                    && cuteafd_loader_qwen4::families::qwen4::fitq2::is_capacity_shortfall(&err) =>
+            {
+                tracing::warn!(
+                    boundary = %swap.boundary,
+                    error = %format!("{err:#}"),
+                    "Qwen4 MoE FITQ 2.0 coordinator host admission could not fit partial/online expert cache staging; falling back to whole-layer placement"
+                );
+                let mut off_admit_args = admit_args.clone();
+                off_admit_args.expert_swap_boundary =
+                    cuteafd_core::expert_cache::ExpertSwapBoundary::Off;
+                off_admit_args.expert_static_budget_bytes = None;
+                off_admit_args.expert_static_ranking_json = None;
+                let (off_layout, off_encoder, _) =
+                    fitq2_startup::admit_fitq2_live_memory_with_swap(
+                        &off_admit_args,
+                        &live_fitq2,
+                        &table,
+                        &rtx_live_samples,
+                        spark_live_samples.as_deref(),
+                        draft_admission,
+                    )?;
+                memory_layout = off_layout;
+                encoder = off_encoder;
+                partial_expert_cache = None;
+                resolved_args = apply_vision_context(&context_args, encoder.clone())?;
+                pool = usize::try_from(
+                    memory_layout
+                        .devices
+                        .first()
+                        .context("FITQ 2.0 whole-layer fallback layout missing RTX rank 0")?
+                        .kv_tokens,
+                )?;
+                max_context =
+                    crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+                fitq2_startup::admit_fitq2_host_memory_with_swap(
+                    &resolved_args,
+                    &self.cfg,
+                    &self.checkpoint,
+                    &live_fitq2,
+                    pool,
+                    max_context,
+                    host_draft,
+                    startup_push.as_ref(),
+                    None,
+                )?
+            }
+            Err(err) => return Err(err),
+        };
+        context_args = resolved_args;
+        let args = &context_args;
+        if let Some(online) = partial_expert_cache.as_ref().and_then(|c| c.online.as_ref()) {
+            let reserve_online = usize::try_from(
+                online
+                    .sizing
+                    .spark_export_arena_bytes
+                    .checked_add(online.sizing.spark_export_reg_bytes)
+                    .context("Qwen4 MoE FITQ 2.0 online Spark export byte overflow")?,
+            )
+            .context("Qwen4 MoE FITQ 2.0 online Spark export budget overflow")?;
+            for (rank, budget) in spark_avail_budgets.iter_mut().enumerate() {
+                *budget = budget.checked_sub(reserve_online).with_context(|| {
+                    format!(
+                        "Qwen4 MoE FITQ 2.0 Spark rank {rank} available budget ({budget} B) \
+                         cannot cover online expert export allocation ({reserve_online} B)"
+                    )
+                })?;
+            }
+        }
 
         let spark_admission = if live_fitq2.topology.has_spark_layers() {
             let admission = fitq2_startup::plan_fitq2_spark_admissions(
@@ -3533,6 +3726,9 @@ impl Opened {
         .unmeasured()
         {
             warning.emit();
+        }
+        if let Some(cache) = partial_expert_cache.as_ref() {
+            expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world).emit();
         }
         if let Some(drafter) = draft_admission {
             crate::shared::draft::report::publish(admission::fitq2_drafter_report(
@@ -3670,6 +3866,7 @@ impl Opened {
             &rtx_preflight,
             source,
             preloaded_rtx_exl3,
+            partial_expert_cache.as_ref(),
         )?;
         if let Some(draft) = draft {
             draft.mount(devices[0], raw_streams[0])?.install_with_modules(
@@ -5110,7 +5307,7 @@ mod preweight_exl3_preload_tests {
 
         let (_, fitq2_rest) = src.split_once("\n    fn with_fitq2_moe_engine_media<T>(").expect("with_fitq2_moe_engine_media");
         let fitq2_measure = fitq2_rest.find("InventoryPhase::PreWeight").expect("fitq2 PreWeight");
-        let fitq2_admit = fitq2_rest.find("admit_fitq2_live_memory(").expect("fitq2 admit");
+        let fitq2_admit = fitq2_rest.find("admit_fitq2_live_memory_with_swap(").expect("fitq2 admit");
         let fitq2_preweight = &fitq2_rest[fitq2_measure..fitq2_admit];
         assert!(fitq2_preweight.contains("live_fitq2.bank.dense_core_programs.iter().any("), "FITQ2 dense_core_programs must preload in PreWeight");
         assert!(fitq2_preweight.contains("preload_fitq2_modules("), "FITQ2 RTX routed EXL3 must preload in PreWeight");

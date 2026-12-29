@@ -338,6 +338,19 @@ pub fn check_backend_frontiers(engine: &RefCell<DenseEngine<'_>>, tokens: &[u32]
 impl PrefixFamily for DensePrefix<'_, '_> {
     type Placement = Placement;
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "qwen3_5",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "qwen3_5 carries positional FP32 GDN recurrent marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+        )
+    }
+
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         match (&self.mtp, &self.drafter) {
             (Some(mtp), _) => mtp.reservation(placement.slot),

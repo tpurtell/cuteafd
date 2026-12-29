@@ -13,8 +13,8 @@ use cuteafd_core::memory_layout::{
 };
 use cuteafd_core::remote_arena::{
     ENGRAM_HY4_FLASH_FP8_ROW_BYTES, EngramPlacementDecision, EngramPlacementMode,
-    OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION, RemoteArenaDecision,
-    ResolvedEngramPlacement, SparkEngramPlan, SparkRemoteArenaPlan,
+    OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION,
+    RemoteArenaDecision, ResolvedEngramPlacement, SparkEngramPlan, SparkRemoteArenaPlan,
 };
 use cuteafd_core::unqualified_work::UnqualifiedWorkWarning;
 use cuteafd_loader_placement::placement::{
@@ -110,7 +110,10 @@ fn hy4_spark_leftover_bytes(
             let resident_experts: u64 = dev
                 .items
                 .iter()
-                .filter(|item| item.category == Category::Experts)
+                .filter(|item| {
+                    item.category == Category::Experts
+                        && item.group != OWNER_REMOTE_ARENA_EXPERT_EXPORT
+                })
                 .map(|item| item.bytes)
                 .sum();
             let typed_driver: u64 = dev
@@ -123,13 +126,15 @@ fn hy4_spark_leftover_bytes(
                 .items
                 .iter()
                 .filter(|item| {
-                    item.category != Category::Experts
+                    (item.category != Category::Experts
+                        || item.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT)
                         && item.group != DRIVER_PAGE_TABLES_GROUP
                         && item.group != SPARK_WORKER_PROCESS_RESIDENT_GROUP
                         && item.group != "SPARK_RESERVE"
                         && item.group != "Spark runtime residual"
                         && item.group != OWNER_REMOTE_ARENA_ENGRAM
-                        && item.group != OWNER_REMOTE_ARENA_REGISTRATION
+                        && !(item.group == OWNER_REMOTE_ARENA_REGISTRATION
+                            && item.basis == Basis::Formula)
                 })
                 .map(|item| item.bytes)
                 .sum();
@@ -275,7 +280,8 @@ fn attach_spark_engram_items(
             devices.last_mut().expect("just pushed table-only Spark layout")
         };
         dev.items.retain(|item| {
-            item.group != OWNER_REMOTE_ARENA_ENGRAM && item.group != OWNER_REMOTE_ARENA_REGISTRATION
+            item.group != OWNER_REMOTE_ARENA_ENGRAM
+                && !(item.group == OWNER_REMOTE_ARENA_REGISTRATION && item.basis == Basis::Formula)
         });
         dev.items.push(Item::new(
             Category::Tables,
@@ -338,6 +344,48 @@ pub(super) fn layout(
     let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
     // Also in a refused plan: the launcher names the numbers of Sparks from it.
     if let Some(catalog) = &model.fitq2 { report.experts = catalog.routed.map(fitq2_experts); }
+    if opts.expert_swap_boundary.is_enabled() {
+        let mode = opts.expert_swap_boundary;
+        if model.fitq2.is_none() {
+            let what = format!(
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires a FITQ 2.0 checkpoint (EXL3 / non-FITQ2 checkpoints are unsupported)"
+            );
+            report.refuse_placement(what.clone(), "Set EXPERT_SWAP_BOUNDARY=off or use a FITQ 2.0 Hy4-flash checkpoint.");
+            return empty(vec![what]);
+        }
+        if opts.rtx_bytes.len() != 1 {
+            let what = format!(
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires 1 coordinator GPU (got {})",
+                opts.rtx_bytes.len()
+            );
+            report.refuse_placement(what.clone(), "Use --rtx 1 or set EXPERT_SWAP_BOUNDARY=off.");
+            return empty(vec![what]);
+        }
+        if all_onboarded {
+            let what = format!(
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS pins all {routed_count} routed layers)"
+            );
+            report.refuse_placement(what.clone(), "Lower RTX_EXPERT_LAYERS or set RTX_EXPERT_LAYERS=auto.");
+            return empty(vec![what]);
+        }
+        if remote_world == 0 || !SPARK_WORLDS.contains(&remote_world) {
+            let what = format!(
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks ({SPARK_WORLDS:?}), got {remote_world}"
+            );
+            report.refuse_placement(what.clone(), "Use 1, 2, or 4 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.");
+            return empty(vec![what]);
+        }
+        if mode.is_online() && opts.hy4_dfly2 {
+            let what = "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (DFly2) until \
+                 Step 4 residency-independent combine preserves strict bitwise spec == decode invariance"
+                .to_string();
+            report.refuse_placement(
+                what.clone(),
+                "Disable DFly2 (--speculator off / SPECULATOR=off) or use EXPERT_SWAP_BOUNDARY=static.",
+            );
+            return empty(vec![what]);
+        }
+    }
     // Without this, the plan below would quietly leave the Sparks out.
     if model.fitq2.is_some() && remote_world > 0 && !SPARK_WORLDS.contains(&remote_world) {
         let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1, 2 or 4 Sparks, not on {remote_world}");
@@ -346,7 +394,7 @@ pub(super) fn layout(
     }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
 
-    if remote_world == 0 || !auto_onboard {
+    if remote_world == 0 || !auto_onboard || opts.expert_swap_boundary.is_enabled() {
         return layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks, &mut false);
     }
 
@@ -529,6 +577,7 @@ fn layout_for_experts(
         (None, None) => unreachable!("a checkpoint is a FITQ 2.0 package or has an expert catalog"),
     };
     let facts_req = FactsRequest {
+        bf16_target_head: opts.bf16_target_head,
         checkpoint: input.checkpoint(),
         experts,
         cfg,
@@ -561,7 +610,7 @@ fn layout_for_experts(
         vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes,
     };
-    let mut inputs = match admission::gather(&facts_req) {
+    let inputs = match admission::gather(&facts_req) {
         Ok(inputs) => inputs,
         Err(refused) => {
             report.refuse_placement(refused.what, refused.how);
@@ -584,18 +633,35 @@ fn layout_for_experts(
         inputs.resident_weight_limit,
         opts.spark_reply_formats,
     );
-    let mut admitted = match inputs.admit(solve_req.clone()) {
-        Ok(admitted) => admitted,
+    let swap = admission::ExpertSwapOptions {
+        boundary: opts.expert_swap_boundary,
+        ..Default::default()
+    };
+    let missing_local = match &inputs.local {
+        LocalPackage::Missing(reason) if ranks == 0 => Some(reason.clone()),
+        _ => None,
+    };
+    let (mut inputs, mut admitted) = match admission::admit_with_boundary(
+        experts,
+        inputs,
+        onboard,
+        opts.pool_tokens,
+        opts.spark_reply_formats,
+        &swap,
+    ) {
+        Ok(solved) => solved,
         Err(error) => {
-            let detail = match &inputs.local {
-                LocalPackage::Missing(reason) if ranks == 0 => {
-                    format!("Hy4-flash 0-Spark placement requires installed RTX expert package: {reason} ({error})")
+            let detail = match missing_local {
+                Some(reason) => {
+                    format!("Hy4-flash 0-Spark placement requires installed RTX expert package: {reason} ({error:#})")
                 }
-                _ => format!("Hy4-flash joint admission refused: {error}"),
+                None => format!("Hy4-flash joint admission refused: {error:#}"),
             };
             report.refuse_placement(
                 detail,
-                if launch.is_some() {
+                if opts.expert_swap_boundary.is_enabled() {
+                    "Use 1×RTX + 1/2/4 Sparks on a FITQ 2.0 checkpoint (without DFly2 for EXPERT_SWAP_BOUNDARY=on), or set EXPERT_SWAP_BOUNDARY=off."
+                } else if launch.is_some() {
                     "Add Spark ranks or a card, or lower POOL_TOKENS, PREFILL_ROWS or DECODE_ROWS."
                 } else {
                     "Install exl3-hy4f-k45-mul1 beside PROGRAMS.json, use a compact core view, or add Spark ranks."
@@ -650,10 +716,7 @@ fn layout_for_experts(
     // Upgrade coordinator host admission to 4 independently 2 MiB THP-rounded RowCaches + 4
     // RegisteredScratchPools ("remote-arena/engram-scratch") whenever Engram resolves to Spark.
     if planned_engram.is_spark() {
-        let upgrade = inputs
-            .with_spark_engram(true)
-            .and_then(|spark_inputs| spark_inputs.admit(solve_req).map(|adm| (spark_inputs, adm)));
-        match upgrade {
+        match admission::re_admit_with_spark_engram(&inputs, &admitted, solve_req) {
             Ok((spark_inputs, spark_admitted)) => {
                 inputs = spark_inputs;
                 admitted = spark_admitted;
@@ -674,6 +737,15 @@ fn layout_for_experts(
                 EngramPlacementMode::Local => {}
             },
         }
+    }
+
+    if opts.expert_swap_boundary.is_enabled() {
+        let warning = crate::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
+            opts.expert_swap_boundary,
+            ranks,
+        );
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning);
     }
 
     if let Some(Ok((_, Some(reason)))) = input.checkpoint().view.as_ref()
@@ -699,7 +771,12 @@ fn layout_for_experts(
     let placed = admitted.placement;
     let onboarded = placed.onboard_layers;
     if let (Some(launch), Some(inventory)) = (&launch, &mut report.fitq2) {
-        match launch.accounting(&inputs.targets[0], onboarded) {
+        let accounting = if let Some(cache) = &admitted.partial_expert_cache {
+            launch.accounting_for(&inputs.targets[0], &cache.rtx_layers)
+        } else {
+            launch.accounting(&inputs.targets[0], onboarded)
+        };
+        match accounting {
             Ok(accounting) => {
                 inventory.expert_tile_order = Some(launch.bank.tile_order);
                 inventory.resident_accounting = Some(accounting);
@@ -714,7 +791,13 @@ fn layout_for_experts(
         "coordinator target arenas".into(),
         inputs.targets.iter().map(|t| t.arena.bytes() as u64).sum(),
     );
-    report.bytes_by_owner.insert("routed expert weights".into(), model.routed_bytes);
+    let routed_total = if let Some(cache) = &admitted.partial_expert_cache {
+        let spark_total: u64 = inputs.spark[onboarded].iter().map(|r| r.experts).sum();
+        cache.arena_layout.bytes() as u64 + spark_total
+    } else {
+        model.routed_bytes
+    };
+    report.bytes_by_owner.insert("routed expert weights".into(), routed_total);
 
     notes.push(format!(
         "Hy4-flash attention {}: pool {} tokens (12 DSA layers paged, 30 SWA-512 fixed per-sequence rings); \
@@ -730,6 +813,43 @@ fn layout_for_experts(
         shape.waves,
         sequences
     ));
+    if let Some(cache) = &admitted.partial_expert_cache {
+        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+            format!(
+                ", pull_area_bytes={}, k_stage={}",
+                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+            )
+        });
+        notes.push(format!(
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            cache.plan.boundary,
+            onboarded,
+            cache.partial_layer_ids.len(),
+            cache.plan.cached_expert_count,
+            cache.arena_layout.bytes(),
+        ));
+    } else if opts.expert_swap_boundary.is_enabled() {
+        let mode = opts.expert_swap_boundary;
+        let note = match &admitted.partial_cache_fallback {
+            Some(hy4_flash::PartialCacheFallback::SparkCapacityShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
+            ),
+            Some(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: insufficient card VRAM above the {} token KV pool ({detail}; off onboard_layers={onboarded}); kept whole-layer placement (set POOL_TOKENS below {} to budget card VRAM for partial experts)",
+                placed.pool_tokens, placed.pool_tokens,
+            ),
+            Some(hy4_flash::PartialCacheFallback::HostOrOtherShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: host/staging capacity could not fit partial cache staging ({detail}); kept whole-layer placement"
+            ),
+            Some(hy4_flash::PartialCacheFallback::AllLayersOnCards) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: all {onboarded} routed layers already live on cards; kept whole-layer placement"
+            ),
+            None => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: fell back to whole-layer placement (off onboard_layers={onboarded})"
+            ),
+        };
+        notes.push(note);
+    }
 
     let mut devices = Vec::new();
     for gpu in 0..gpus {

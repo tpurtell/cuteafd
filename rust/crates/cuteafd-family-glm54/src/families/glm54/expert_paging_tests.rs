@@ -807,6 +807,7 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
     let online_cfg = cuteafd_loader_placement::placement::expert_cache::Fitq2OnlineCacheAdmission {
         sizing: cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing {
             spark_world: 2,
+            routed_tp: 2,
             k_stage: 1,
             staging_slots: 2,
             max_expert_pull_bytes: max_pull,

@@ -259,6 +259,10 @@ impl PrefixFamily for Fake {
     fn layout(&self) -> FamilyLayout {
         Fake::layout(self)
     }
+    fn kv_tier_spec(&self) -> FamilyKvTierSpec {
+        let l = Fake::layout(self);
+        FamilyKvTierSpec::test_only("test_fake", l.page_rows, l.mark_bytes > 0, l.page_owners == PageOwners::Parity, l.draft_bytes > 0 || l.draft_page_bytes > 0)
+    }
     fn discard(&self, placement: &mut Placement) -> Result<(), BoxError> {
         if self.fail_discard.get() { return Err("injected discard failure".into()); }
         if let Some(draft) = self.draft.borrow_mut().as_mut() {
@@ -1438,6 +1442,7 @@ fn family_metadata_survives_host_promotion_and_tail_cow() {
     impl PrefixFamily<Metadata> for Family {
         type Placement = Placement;
         fn layout(&self) -> FamilyLayout { self.fake.layout() }
+        fn kv_tier_spec(&self) -> FamilyKvTierSpec { self.fake.kv_tier_spec() }
         fn record_format(&self) -> cuteafd_core::PrefixIdentity {
             cuteafd_core::PrefixIdentity::new("fake_frontier_metadata_v1", cuteafd_core::KvRecords::Native)
         }

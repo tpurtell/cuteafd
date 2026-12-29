@@ -84,7 +84,62 @@ impl<'a> HostCopyEngine<'a> {
     }
 
     pub fn has_vault(&self) -> bool {
-        matches!(self, Self::Remote(engine) if engine.has_vault())
+        match self {
+            Self::Remote(engine) => engine.has_vault(),
+            Self::Cuda(engine) => engine.is_vault_attached(),
+        }
+    }
+
+    pub fn retain_zero_byte_host_cache(&self) -> bool {
+        match self {
+            Self::Remote(engine) => engine.has_vault() || engine.exclusive_kv_tier_enabled(),
+            Self::Cuda(engine) => {
+                engine.is_vault_attached() || engine.exclusive_vault_quota_bytes().is_some()
+            }
+        }
+    }
+
+    pub fn device_id_for_range(&self, range: DeviceRange) -> Result<i32> {
+        match self {
+            Self::Cuda(engine) => engine.device_id_for_range(range),
+            Self::Remote(engine) => engine.device_id_for_range(range),
+        }
+    }
+
+    /// Prepares the host copy engine for `#1521` exclusive KV tiering by disabling the v10
+    /// non-exclusive `SlabPool` (`config.bytes = 0`) while keeping the underlying copy engine
+    /// retained inside `PrefixCache`:
+    /// - `KV_TIER=host-ddr5` (`ddr5`) on `CudaCopyEngine`: transfers admitted `HOST_CACHE_BYTES`
+    ///   exclusively to `CudaPrefixHostVault` and zeroes `config.bytes`.
+    /// - `KV_TIER=spark` / `spark-ddr5` on `RemoteArenaCopyEngine`: marks
+    ///   `exclusive_kv_tier_enabled(true)` and zeroes `config.bytes` so `SlabPool` never carves
+    ///   Spark arena bytes away from `#1519` KV vaults (preventing dual caching and overlap).
+    ///
+    /// Strictly a zero-overhead no-op when `kv_tier == KvTierModeArg::Off`.
+    pub fn prepare_for_kv_tier(
+        kv_tier: crate::shared::prefix::KvTierModeArg,
+        host: Option<(cuteafd_hostcache::config::Config, Self)>,
+    ) -> Result<Option<(cuteafd_hostcache::config::Config, Self)>> {
+        match kv_tier.into_mode() {
+            crate::shared::kv_paging::KvTierMode::Off => Ok(host),
+            crate::shared::kv_paging::KvTierMode::HostDdr5 => match host {
+                Some((mut config, Self::Cuda(mut engine))) if config.bytes > 0 => {
+                    engine.set_exclusive_vault_quota_bytes(config.bytes)?;
+                    config.bytes = 0;
+                    Ok(Some((config, Self::Cuda(engine))))
+                }
+                other => Ok(other),
+            },
+            crate::shared::kv_paging::KvTierMode::Spark
+            | crate::shared::kv_paging::KvTierMode::SparkDdr5 => match host {
+                Some((mut config, Self::Remote(mut engine))) => {
+                    engine.set_exclusive_kv_tier_enabled(true);
+                    config.bytes = 0;
+                    Ok(Some((config, Self::Remote(engine))))
+                }
+                other => Ok(other),
+            },
+        }
     }
 
     pub fn as_cuda(&self) -> Option<&CudaCopyEngine<'a>> {
@@ -243,6 +298,10 @@ impl CopyEngine for HostCopyEngine<'_> {
 
     fn has_vault(&self) -> bool {
         self.has_vault()
+    }
+
+    fn retain_zero_byte_host_cache(&self) -> bool {
+        self.retain_zero_byte_host_cache()
     }
 
     fn record(&mut self, stream: Stream) -> Result<Event> {

@@ -372,4 +372,20 @@ mod tests {
         assert_eq!([0, 127_983, 127_984].map(|p| drafts_at(p, 16, 128_000)), [15; 3]);
         assert_eq!([127_985, 127_999, 128_000, 262_143, usize::MAX].map(|p| drafts_at(p, 16, 128_000)), [0; 5]);
     }
+
+    /// Every slot keeps its rings; one draft pass takes at most 32 sequences, and the server drafts in such passes.
+    #[test]
+    fn more_than_32_slots_draft_in_batches_of_32() -> Result<()> {
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        for (slots, batch) in [(1, 1), (16, 16), (32, 32), (33, 32), (64, 32)] {
+            let drafter = Drafter::open(&target, &raw, &DraftRequest { context_slots: slots, sequences: batch_sequences(slots),
+                ..request(dir.path(), 1, None) })?;
+            assert_eq!((drafter.capacity.context_slots, drafter.capacity.max_batch_sequences), (slots, batch));
+        }
+        let error = Drafter::open(&target, &raw, &DraftRequest { context_slots: 33, sequences: 33, ..request(dir.path(), 1, None) })
+            .err().map(|error| format!("{error:#}")).unwrap_or_default();
+        assert!(error.contains("exceeds native arena limits"), "{error}");
+        Ok(())
+    }
 }

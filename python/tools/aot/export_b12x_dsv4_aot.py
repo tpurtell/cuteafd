@@ -422,9 +422,9 @@ def native_attention_bf16_shapes():
                      (1024, 6144), (6144, 6144), (6144, 12288)}
 
 
-def draft_bf16_shapes():
+def draft_geometries():
     # hidden, query heads, KV heads, head width, MLP width, tap count
-    families = {
+    return {
         "dspark-qwen": (5120, 40, 8, 128, 10240, 5),
         "dspark-kimi": (7168, 64, 16, 64, 14336, 5),
         "dspark-kimi-k31": (7168, 96, 16, 64, 14336, 5),
@@ -439,15 +439,25 @@ def draft_bf16_shapes():
         "dflash2-muse-radix": (8192, 64, 8, 128, 28672, 5),
         "dflash2-muse-nvidia": (8192, 128, 16, 64, 24576, 5),
     }
+
+
+def draft_body_shapes(geometry, ranks):
+    h, heads, kv, d, inter, taps = geometry
+    heads, kv, inter = heads // ranks, kv // ranks, inter // ranks
+    return ((h * taps, h), (h, (heads + 2 * kv) * d), (h, 2 * kv * d),
+            (heads * d, h), (h, 2 * inter), (inter, h))
+
+
+def draft_bf16_shapes():
+    families = draft_geometries()
+    result = {}
+    for family, geometry in families.items():
+        for shape in draft_body_shapes(geometry, 1):
+            result.setdefault(shape, []).append(family)
     for family in ("dflash-mimo-pro", "dflash-mimo-flash", "dflash2-glmf",
                    "dflash2-muse-radix", "dflash2-muse-nvidia", "dspark-kimi-k31"):
-        h, heads, kv, d, inter, taps = families[family]
-        families[f"{family}-tp2"] = (h, heads // 2, kv // 2, d, inter // 2, taps)
-    result = {}
-    for family, (h, heads, kv, d, inter, taps) in families.items():
-        for k, n in ((h * taps, h), (h, (heads + 2 * kv) * d),
-                     (h, 2 * kv * d), (heads * d, h), (h, 2 * inter), (inter, h)):
-            result.setdefault((k, n), []).append(family)
+        for shape in draft_body_shapes(families[family], 2):
+            result.setdefault(shape, []).append(f"{family}-tp2")
     for h in (2048, 4096, 5120, 6144, 7168, 8192):
         result.setdefault((h, h // 4), []).append("dflash-convolution")
         result.setdefault((h, 256), []).append("dflash-selector")
@@ -462,6 +472,27 @@ def draft_bf16_shapes():
     for shape in native_attention_bf16_shapes():
         result.setdefault(shape, []).append("native-core")
     return result
+
+
+def append_glm_draft_projections(work, geometries):
+    """Complete the shared table only on the coordinators that bind these programs."""
+    shapes = set()
+    if {"glmf", "glmf2"}.intersection(geometries):
+        # RedHatAI dSpark stays whole, even on two cards.
+        shapes.update(draft_body_shapes((4096, 64, 64, 64, 12288, 6), 1))
+    if "glm2" in geometries:
+        shapes.update(draft_body_shapes(draft_geometries()["dflash2-glm"], 2))
+    if {"glm54", "glm54_tp2"}.intersection(geometries):
+        # Both Inferact and RedHatAI keep the whole drafter on one card.
+        shapes.update(draft_body_shapes((6144, 96, 12, 64, 12288, 5), 1))
+    if not shapes:
+        return
+    existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+    for k, n in sorted(shapes):
+        suffix = f"k{k}_n{n}"
+        if suffix not in existing:
+            work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": 2048},
+                         lambda k=k, n=n: compile_draft_bf16_projection(k, n)))
 
 
 def qwen4moe_draft_bf16_shapes():
@@ -4693,6 +4724,8 @@ def build_worklist(args, props):
         work.extend(canonical_work())
     if not args.context_split_only and props.minor == 0 and "dense_trellis_k6" in geometries and "glimmer" in dense_families:
         work.extend(glimmer_bf16_work())
+    if not args.context_split_only and props.minor == 0:
+        append_glm_draft_projections(work, geometries)
     if "ergo_attention" in geometries and props.minor == 0:
         # The coordinator-resident Ergo dSpark drafter takes the shared drafter projections
         # it lacks, then its own shapes, after every existing object: no index moves.

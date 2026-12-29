@@ -292,6 +292,18 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
     fn layout(&self) -> FamilyLayout {
         layout(self.units, self.arena.draft.is_some())
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "deepseek_v41",
+            cuteafd_engine::prefix::KvTierPageKind::CompressedMlaHybrid,
+            false,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "deepseek_v41 uses the custom V4.1 native scheduler with positional SWA/Engram/draft marks, V41Meta, and peer FP4 replicas (use HOST_CACHE_PLACEMENT=spark for retained prefix cache; #1521)",
+        )
+    }
     fn eviction(&self) -> Eviction {
         Eviction::FreesPages
     }

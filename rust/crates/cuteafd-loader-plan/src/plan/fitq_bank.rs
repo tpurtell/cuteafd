@@ -467,6 +467,7 @@ pub fn offline_capacity_manifest(
     let width = width as u64;
     let rows = u64::from(capacity);
     let routes = rows * topk;
+    let gated = geometry.activation.is_gated();
     // Slot packages use 64-row blocks from m256.
     let block = if rows <= 128 { 8 } else { 64 };
     let packed = |n: u64| (n * block).min(n + experts * (block - 1));
@@ -495,9 +496,8 @@ pub fn offline_capacity_manifest(
     add("expert_offsets", (experts + 1) * 4, int, "expert_offsets");
     add("expert_counts", experts * 4, int, "expert_counts");
     if a8 {
-        // Broadcast SUH stores two INT8 projections per token. FC1 holds their metadata and FC2 reduces into
-        // workspace. A Spark slot program shares one FC1 row between the two projections.
-        let rotation = rows * hidden * if spark { 1 } else { 2 };
+        // Spark shares one rotation across projections. Ungated FC1 has only the up projection.
+        let rotation = rows * hidden * if gated && !spark { 2 } else { 1 };
         add("rotation_gate", rotation, half, "rotation_gate");
         add("rotation_up", rotation, half, "rotation_gate");
         add("fc1", rotation / 16, half, "fc1");
@@ -515,11 +515,12 @@ pub fn offline_capacity_manifest(
         // at width 512 from 128 MiB and at width 256 strictly above it (m2752, m4096).
         let in_tile = if spark { rows > 128 } else { 2 * rotation > (128 << 20) - u64::from(width == 512) };
         add("rotation_gate", rotation, half, "rotation_gate");
-        add("rotation_up", rotation, half, if in_tile { "rotation_gate" } else { "rotation_up" });
-        add("fc1", routes * 2 * width * 2, half, "fc1");
+        add("rotation_up", rotation, half, if !gated || in_tile { "rotation_gate" } else { "rotation_up" });
+        let fc1_cols = if gated { 2 * width } else { width };
+        add("fc1", routes * fc1_cols * 2, half, "fc1");
         add("activated", routes * width * 2, half, "activated");
         add("fc2", rotation, half, "rotation_gate");
-        add("fc1_scratch", scratch(2 * width), float, "fc1_scratch");
+        add("fc1_scratch", scratch(fc1_cols), float, "fc1_scratch");
         add("fc2_scratch", scratch(hidden), float, "fc2_scratch");
         add("workspace", (sms * 4 + 2) * 4, int, "workspace");
     }

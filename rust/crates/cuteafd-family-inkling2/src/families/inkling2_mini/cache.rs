@@ -432,6 +432,19 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
         self.bank.layout.prefix_identity(self.draft.as_ref().and_then(|draft| draft.draft_records()))
     }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "inkling2_mini",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "inkling2_mini carries positional SWA-1024 and short-conv marks (and optional pooled draft pages / draft marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+        )
+    }
+
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bank.layout.kv_format.bms_layout().is_some(), true),

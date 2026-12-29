@@ -23,3 +23,6 @@ pub mod startup;
 pub mod tables;
 pub mod weights;
 pub mod weights_push;
+
+#[cfg(test)]
+mod expert_paging_tests;

@@ -315,11 +315,10 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             else if options.drafter_bytes > 0 && options.glmf_drafter_snapshot.is_none() {
                 (options.drafter_bytes, placement::ResidentWeights(options.drafter_bytes), vec![0; ranks], None, None)
             } else {
-            let (config, capacity, _) = draft_config.as_ref().context("resolved Flash drafter config")?;
+            let (config, capacity, path) = draft_config.as_ref().context("resolved Flash drafter config")?;
             let (slots, batch) = (capacity.context_slots, capacity.max_batch_sequences);
             draft_rows = Some(capacity.block_rows);
             if options.tp2_dflash {
-                let (_, _, path) = draft_config.as_ref().context("TP2 drafter snapshot")?;
                 draft_tp2 = glmf::drafter_tp2_inventory(path, *capacity, &draft_sms,
                     options.glmf_draft_representation,
                     options.glmf_draft_fp8_mode, options.draft_kv_cache).with_context(|| format!("drafter {}", path.display()))?;
@@ -338,6 +337,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             (bytes.memory.resident, bytes.resident_weights, scratch, requests, bridge)
             }
         };
+        if let (Some(manifest), Some((config, capacity, _))) = (manifest, draft_config.as_ref()) {
+            use cuteafd_loader_plan::draft_physical::{flash_bf16_projection_shapes, validate_projection_programs};
+            let shapes = flash_bf16_projection_shapes(config, options.glmf_draft_representation, options.tp2_dflash)?;
+            validate_projection_programs(manifest, &shapes, *capacity, usize::try_from(decode_rows)?)?;
+        }
         let core_charge = if native {
             let owners = (attention.mode == placement::AttentionPlacement::Layers).then(|| {
                 let mut next = attention.first_owner as u8;
@@ -708,6 +712,36 @@ mod tests {
     use super::*;
     use cuteafd_core::coordinator_programs::{AttentionReductionPlan, select_core_view_plans, select_card_plans};
     use crate::{serving_capacity::GlmfCoreScratch, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape, serving_capacity::glmf_core_step_scratch, serving_capacity::glmf_manifest_scratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages};
+
+    #[test]
+    fn glm_drafter_package_geometry() -> anyhow::Result<()> {
+        use crate::plan::testing;
+        use cuteafd_loader_plan::{draft_representation::GlmDraftRepresentation, plan::{PlanInput, PlanOptions}};
+        let root = tempfile::tempdir()?;
+        let cfg = testing::glm5_flash_config(2);
+        testing::write_snapshot(root.path(), &cfg, &testing::glm5_flash_tensors(&cfg), None);
+        let manifest = testing::write_glm5_flash_workspaces(root.path());
+        let input = PlanInput::open_with_families(root.path(), crate::FAMILIES)?;
+        let draft = tempfile::tempdir()?;
+        testing::write_dflash2(draft.path(), 154880);
+        let host = testing::SimulatedHost::raptor();
+        // The target-only manifest lacks gate/up, the first BF16 binding. TP2 halves its output width.
+        for (tp2_dflash, missing) in [(false, "draft_bf16_k4096_n24576"), (true, "draft_bf16_k4096_n12288")] {
+            let report = input.plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 4 }, attention_placement: Some(placement::AttentionPlacement::Heads),
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram), rtx_bytes: vec![host.gpu_bytes; 2],
+                    head_split: true, context_tokens: 32768, pool_tokens: Some(32768),
+                    tp2_dflash, glmf_drafter_snapshot: Some(draft.path().into()),
+                    glmf_draft_representation: GlmDraftRepresentation::Bf16Only,
+                    workspace_manifest: Some(manifest.clone()), ..Default::default()
+                }), ..Default::default()
+            })?;
+            assert!(report.solver_placement.is_none());
+            assert!(report.hints.iter().any(|hint| hint.what.contains(missing)), "{:?}", report.hints);
+        }
+        Ok(())
+    }
 
     #[test]
     fn glmf_fp8_verified_slot_holds_intake_once() -> anyhow::Result<()> {

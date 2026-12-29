@@ -930,6 +930,12 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    /// Seal both phases after the coordinator has admitted their covering capacities.
+    pub fn with_routed_programs(mut self, programs: RoutedPrograms) -> Result<Self> {
+        self.selection = self.selection.with_fitq_programs(programs)?;
+        Ok(self)
+    }
+
     /// Seal the resolved routed prefill of an EXL3 checkpoint's Spark ranks: always for FITQ, and int8 for any
     /// other codebook (#898). Every other selection keeps the wire bytes it had before the field existed, and
     /// its workers run exact.
