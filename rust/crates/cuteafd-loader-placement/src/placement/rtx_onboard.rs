@@ -269,6 +269,8 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
         }
         Ok(value)
     }).collect::<Result<Vec<_>>>()?;
+    check_native_rtx_rank(&manifests, geometry, exl3.decoder_tiers())
+        .with_context(|| root.display().to_string())?;
     let mut requests = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests_with_align(
         &manifests,
         !geometry.exl3_bf16_input(),
@@ -284,11 +286,61 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
 }
 
 
+/// Size the same standalone native A16 rank that the reduction plan and
+/// resident slot binder accept. A paired rank may still use MUL1 INT8 decode.
+fn check_native_rtx_rank(manifests: &[serde_json::Value], geometry: cuteafd_core::ExpertGeometry,
+    tiers: &[usize]) -> Result<()> {
+    let Some(book) = crate::plan::fitq_decode::native_a16_package(manifests)? else { return Ok(()) };
+    ensure!(book.accepts_native_tiers(tiers),
+        "native {} RTX slots cannot bind resident tiers {tiers:?}", book.marker());
+    for m in manifests {
+        ensure!(m["compute"] == serde_json::json!([12, 0]) && m["output_dtype"] == "fp32"
+            && m["top_k"] == geometry.topk
+            && m["activation"].as_str().unwrap_or("silu") == geometry.activation().exl3_manifest_name()
+            && m["swiglu_limit"] == serde_json::json!(geometry.swiglu_limit()),
+            "invalid native {} RTX slot geometry at m{}", book.marker(), m["capacity"]);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cuteafd_loader_io::Exl3Codebook;
     use crate::plan::fitq_prefill::Policy;
+
+    #[test]
+    fn native_rtx_rank_requires_one_compatible_menu_across_phases() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+        use serde_json::json;
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+        for (book, tiers) in [(Exl3Codebook::Mul1, [25, 3]), (Exl3Codebook::Mcg, [2, 6])] {
+            let menu = book.native_slot_menu().unwrap();
+            let rank = [SlotKernel::A16Decode, SlotKernel::A16Prefill].map(|kernel| {
+                let prefill = kernel.prefill();
+                json!({
+                    "capacity": if prefill { 256 } else { 16 }, "decode_capacity": !prefill,
+                    "compute": [12, 0], "output_dtype": "fp32", "top_k": geometry.topk,
+                    "swiglu_limit": geometry.swiglu_limit(), "direct": false,
+                    "requires_route_preparation": true, "warp_specialized": prefill,
+                    "route_block": if prefill { 64 } else { 8 },
+                    "bits": menu, "codebook": book.marker(), "native_info_version": 4,
+                    "exl3_slots": {"abi_version": 1, "slot_count": 4, "slot_class": book.marker(),
+                        "menu": menu, "tile_order": "input_major", "path": kernel.path(), "kernel": kernel.kernel()}
+                })
+            });
+            check_native_rtx_rank(&rank, geometry, &tiers)?;
+            assert!(check_native_rtx_rank(&rank, geometry, &[2, 2]).is_err());
+            for (key, bad) in [("compute", json!([12, 1])), ("output_dtype", json!("bf16")),
+                ("top_k", json!(1)), ("activation", json!("situ")), ("swiglu_limit", json!(null)),
+                ("exl3_slots", json!(null))] {
+                let mut invalid = rank.clone();
+                invalid[1][key] = bad;
+                assert!(check_native_rtx_rank(&invalid, geometry, &tiers).is_err(), "{key}");
+            }
+        }
+        Ok(())
+    }
 
     /// Int8 prefill sizes a package's A8 prefill siblings (#587, #898) and nothing else.
     #[test]
