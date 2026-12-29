@@ -93,7 +93,7 @@ foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   endif()
 endforeach()
 set(CUTEAFD_FITQ_DENSE_CODES "" CACHE STRING
-  "Extra FITQ codes (semicolon list of fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, NemoChonk and Muse-Glimmer export besides fq6 and plain8; Qwen4 MoE adds fq4p5, fq5 and fq5p5 when selected; empty adds none")
+  "Extra FITQ codes (semicolon list of fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, Qwen4 MoE, NemoChonk and Muse-Glimmer export besides fq6 and plain8; empty adds none")
 set(fitq_dense_codes fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5)
 foreach(code IN LISTS CUTEAFD_FITQ_DENSE_CODES)
   if(NOT code IN_LIST fitq_dense_codes)

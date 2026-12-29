@@ -916,8 +916,6 @@ def fitq2_native_scope(family, values) -> str:
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
                 if family in _FITQ2_DENSE_CODE_FAMILIES and not routed:
-                    if family == 'qwen4_moe' and code != 'fq6' and code not in registry.QWEN4_MOE_EXTRA_DENSE_CODES:
-                        raise ValueError(f'unsupported Qwen4 MoE core linear code {code!r} for {name} in {manifest_path}')
                     _check_dense_code(family, manifest_path, name, code, dense_codes)
         if not routed:
             continue

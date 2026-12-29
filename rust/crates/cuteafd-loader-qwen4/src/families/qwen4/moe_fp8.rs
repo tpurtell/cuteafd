@@ -54,7 +54,7 @@ pub enum Publication {
     /// original core (`cuteafd-mc.json` selects the core view).
     Exl3,
     /// A native FITQ 2.0 checkpoint (`quant_method: fitq`, `fitq_manifest.json`,
-    /// `tile_order: input_major`, single quantized `fq6` core, `rot_in = rot_out = 128`,
+    /// `tile_order: input_major`, per-projection dense codes, `rot_in = rot_out = 128`,
     /// no MC views; #930).
     Fitq2,
 }

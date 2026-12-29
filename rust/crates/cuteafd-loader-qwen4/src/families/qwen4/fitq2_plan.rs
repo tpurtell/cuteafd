@@ -739,7 +739,7 @@ pub struct Qwen4Fitq2StagingPlan {
     /// Validated host-mapped PLE table byte extent (reported separately from GPU VRAM, matching
     /// host admission's `MappedPlacement`).
     pub host_mapped_ple_bytes: u64,
-    /// Dense keep-list projections (`fq6` / `plain8`, `CoreSplit::Whole`) owned by each RTX rank.
+    /// Dense keep-list projections (individual FITQ codes, `CoreSplit::Whole`) owned by each RTX rank.
     pub rtx_dense: Vec<Vec<DenseProjectionStaging>>,
     /// Onboarded routed MoE layers (`0..onboard_layers`) staged on each RTX rank.
     pub rtx_routed: Vec<Vec<(usize, RoutedLayerStaging)>>,
@@ -1626,7 +1626,7 @@ fn qwen4_fitq2_model_spec(cfg: &Qwen4Config, checkpoint: &Checkpoint) -> ModelSp
         vision: checkpoint.config.get("vision_config").is_some(),
         notes: vec![format!(
             "hyper-connections {} (low rank {}), indexer budget {}; routed experts native FITQ 2.0 \
-             (fitq_manifest.json, single fq6/plain8 core, rot_in=rot_out=128, FP32 row scales)",
+             (fitq_manifest.json, per-projection dense codes, rot_in=rot_out=128, FP32 row scales)",
             cfg.hc_count, cfg.hc_lowrank, cfg.index_budget
         )],
     }
@@ -1683,7 +1683,7 @@ fn qwen4_fitq2_deployment(
 ///   (`fitq_abi = 1` + 7 compact-core stages + `exl3-qwen4moe-k<tag>-fitq`) is
 ///   missing or incompatible (e.g. missing `fitq_abi`), or when launch
 ///   options violate Qwen4 MoE FITQ 2.0 invariants.
-/// - Produces the full solved [`MemoryLayout`] (exact tensors, dense `fq6`/`plain8` core,
+/// - Produces the full solved [`MemoryLayout`] (exact tensors, dense FITQ core,
 ///   routed expert arenas/workspaces, compact stages & trellis projection scratch, GDN/GQA
 ///   step workspaces, GDN/PLE state & marks, CUDA graph reserve, GQA KV pool, and Spark
 ///   arenas/owners/RDMA/process resident, with `other_bytes == 0`) when verified.

@@ -24,7 +24,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
-from _fitq_aot import QWEN4_MOE_EXTRA_DENSE_CODES
 
 # (name, K, N, shard side): side 1 = output units, side 2 = input units.
 # Whole/replicated tensors use output units, as their EXL3 payload is unsliced.
@@ -612,9 +611,6 @@ FITQ_EXTRA_FAMILIES = ("hy4f", *FITQ_DENSE_FAMILIES)
 
 
 def fitq_extra_codes(family):
-    """Qwen4 has three additional target widths. A union build may request other families' codes too."""
-    if family == "qwen4moe":
-        return QWEN4_MOE_EXTRA_DENSE_CODES
     return tuple(FITQ_EXTRA_CODES) if family in FITQ_EXTRA_FAMILIES else ()
 
 

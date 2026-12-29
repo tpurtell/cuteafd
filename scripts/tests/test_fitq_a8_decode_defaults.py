@@ -636,12 +636,6 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
     assert name in dense.FITQ_EXTRA_FAMILIES
     family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
     needs = {name: {**release.fitq_dense_int8_decode(ROOT)[name], "codes": []}}  # None of them is one a release has to have.
-    if name == "qwen4moe":
-        with pytest.raises(ValueError, match="have no program in the dense families qwen4moe"):
-            _build_of(dense, (name,), monkeypatch, codes)
-        codes = tuple(code for code in codes if code in ("fq4p5", "fq5", "fq5p5"))
-        if not codes:
-            return
     header, programs = _build_of(dense, (name,), monkeypatch, codes)
     rows, stacks = header["row_policies"], header["a8_decode_stacks"]
     int8 = [row for row in rows if "a8_decode_program" in row]
@@ -711,7 +705,7 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
     for switch in switches:
         name = f"CUTEAFD_RELEASE_{switch}"
         selected = derived(other, **{name: "ON"})[key]
-        assert selected == ("fq4p5;fq5;fq5p5" if switch == "QWEN4_MOE_AOT" else ";".join(codes))
+        assert selected == ";".join(codes)
         assert derived(other, **{name: "ON", "CUTEAFD_RELEASE_QWEN4_MOE_AOT": "ON"})[key] == selected
         assert derived("explicit", **{name: "ON"})[key] == ""
         assert derived("explicit", **{name: "ON", key: "fq5"})[key] == "fq5"

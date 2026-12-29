@@ -449,9 +449,9 @@ impl Binding<'_> {
 }
 
 #[test]
-fn half_step_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
+fn planar_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
     use cuteafd_loader_io::formats::exl3_storage::{
-        FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+        FITQ_FQ0P75, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
     };
     use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
     use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::{
@@ -459,6 +459,8 @@ fn half_step_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
     };
 
     for (code, marker) in [
+        ("fq0p75", FITQ_FQ0P75),
+        ("fq3p5", FITQ_Q2K3P5),
         ("fq4p5", FITQ_Q3K4P5),
         ("fq5", FITQ_Q3K5),
         ("fq5p5", FITQ_Q3K5P5),

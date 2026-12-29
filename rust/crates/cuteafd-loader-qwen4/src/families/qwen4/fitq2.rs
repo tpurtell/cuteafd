@@ -3,9 +3,8 @@
 //! verification for Qwen4-35B-A3B (`qwen4_moe`, #930).
 //!
 //! Normative contracts enforced fail-closed:
-//! - Single quantized dense core (`fq6` default; `plain8` allowed if present on the
-//!   keep-list), `rot_in = rot_out = 128`, NO MC views (`CORE_VIEW != original` and
-//!   `cuteafd-mc.json` are refused).
+//! - Per-projection dense FITQ codes (`fq0p5` through `fq6` and `plain8`), `rot_in = rot_out = 128`,
+//!   NO MC views (`CORE_VIEW != original` and `cuteafd-mc.json` are refused).
 //! - Exact routed expert pricing per code (flat and mixed checkpoints, including Ask #333
 //!   `fq2p5+fq3p5` (3 bpw), `fq3p5+fq4p5` (4 bpw), `fq3+fq3p5` (3.25), flat `fq3p5` (3.5),
 //!   `fq3p5+fq4` (3.75)). Every checkpoint binds the `#1053` slot-class programs, each layer
@@ -44,7 +43,7 @@ use crate::placement::families::qwen4::moe_plan::{
 };
 use anyhow::{bail, ensure, Context, Result};
 #[cfg(any(test, feature = "test-support"))]
-use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2;
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_Q3K5, FITQ_Q3K5P5};
 use cuteafd_core::{
     memory_layout::{
         spark_arena_driver_overhead_bytes, Basis, Category, Item as MemoryItem, ItemLifetime,
@@ -56,8 +55,8 @@ use cuteafd_core::{
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::{
-        bits_tag, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
-        Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
+        bits_tag, fitq_dense_code, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
+        Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q4K6,
     },
     fitq2::{check_config, check_slice, slots::{SlotClass, SlotKernel, SlotPrograms}, A8Block, Kind, Record},
 };
@@ -103,11 +102,8 @@ pub const FITQ2_SPARK_WORLDS: &[usize] = &[1, 2, 4, 8];
 /// Supported RTX coordinator world sizes.
 pub const FITQ2_RTX_WORLDS: &[usize] = &[1, 2];
 
-/// Dense codes with native Qwen4 programs. Each projection still needs its exact bank entry.
-pub const FITQ2_DENSE_CORE_CODES: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8];
-
-/// Native FITQ target widths for placement, mounted staging and push. Only fq6 uses a different storage marker.
-pub const FITQ2_DENSE_WIDTHS: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, 6, 8];
+/// Program widths used for placement, mounted staging and push.
+pub use cuteafd_loader_io::formats::exl3_storage::FITQ_DENSE_WIDTHS as FITQ2_DENSE_WIDTHS;
 
 /// Decode/verify capacity specializations (strictly A16).
 pub const FITQ2_DECODE_CAPACITIES: &[u32] = &[1, 16, 80, 128];
@@ -190,8 +186,8 @@ impl Qwen4Fitq2CoreProjection {
     pub fn as_trellis_core_projection(&self) -> Result<CoreProjection> {
         let bits = self.marker as usize;
         ensure!(
-            FITQ2_DENSE_CORE_CODES.contains(&bits),
-            "{}: dense core marker {} unsupported; Qwen4 MoE FITQ 2.0 dense storage requires fq4p5, fq5, fq5p5, fq6 or plain8",
+            fitq_dense_code(bits),
+            "{}: dense core marker {} unsupported; Qwen4 MoE FITQ 2.0 dense storage requires fq0p5 through fq6 or plain8",
             self.stem,
             self.marker
         );
@@ -789,9 +785,9 @@ impl Qwen4Fitq2Catalog {
                         );
                         let code = *marker as usize;
                         ensure!(
-                            FITQ2_DENSE_CORE_CODES.contains(&code),
+                            fitq_dense_code(code),
                             "{name}: dense core code marker {code} ({}) unsupported; Qwen4 MoE FITQ 2.0 \
-                             dense storage requires fq4p5, fq5, fq5p5, fq6 or plain8",
+                             dense storage requires fq0p5 through fq6 or plain8",
                             bits_tag(code)
                         );
                         core_codes_present.insert(code);
@@ -2445,7 +2441,7 @@ pub fn verify_program_bank_with_draft(
                 && catalog
                     .core_codes_present
                     .iter()
-                    .all(|code| FITQ2_DENSE_CORE_CODES.contains(code)),
+                    .all(|&code| fitq_dense_code(code)),
             "Qwen4 MoE FITQ 2.0 dense core program verification requires a supported core \
              (found codes {:?})",
             catalog.core_codes_present
@@ -2590,14 +2586,20 @@ pub mod test_fixture {
         }
     }
 
+    fn dense_marker(name: &str) -> Result<usize> {
+        if name == "plain8" {
+            return Ok(8);
+        }
+        cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER.into_iter()
+            .find_map(|(code, marker)| (code == name).then_some(marker))
+            .with_context(|| format!("unsupported fixture core_code {name}"))
+    }
+
     fn dense_spec(name: &str) -> Result<(usize, u32)> {
         if name == "plain8" {
             return Ok((0, 0));
         }
-        let marker = FITQ2_DENSE_CORE_CODES.iter().copied()
-            .find(|&m| cuteafd_loader_io::formats::fitq2::slots::code_kind(m) == Some(name))
-            .with_context(|| format!("unsupported fixture core_code {name}"))?;
-        let (_, words, unit) = code_spec(marker)?;
+        let (_, words, unit) = code_spec(dense_marker(name)?)?;
         Ok((words, unit))
     }
 
@@ -2776,6 +2778,15 @@ pub mod test_fixture {
         dir: &Path,
         spec: &Qwen4Fitq2FixtureSpec,
         draft: Option<(MtpFixtureCore, &[usize])>,
+    ) -> Result<()> {
+        write_snapshot_with_codes(dir, spec, draft, |_| spec.core_code)
+    }
+
+    pub(super) fn write_snapshot_with_codes(
+        dir: &Path,
+        spec: &Qwen4Fitq2FixtureSpec,
+        draft: Option<(MtpFixtureCore, &[usize])>,
+        dense_code: impl Fn(&str) -> &'static str,
     ) -> Result<()> {
         fs::create_dir_all(dir)?;
         let config = qwen4_moe_fitq2_config();
@@ -3118,7 +3129,6 @@ pub mod test_fixture {
         }
 
         // Dense core keep-list (lm_head + 40 layers) and any fq6 draft projections.
-        let (core_w, core_unit) = dense_spec(spec.core_code)?;
         for (name, shape) in keep_list_expected(&cfg).into_iter().chain(draft_dense) {
             let [n, k] = [shape[0], shape[1]];
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
@@ -3133,11 +3143,13 @@ pub mod test_fixture {
                 512 => "signs.inter.512",
                 other => bail!("unexpected dense keep-list K={other}"),
             };
-            if spec.core_code == "plain8" {
+            let code = dense_code(stem);
+            let (core_w, core_unit) = dense_spec(code)?;
+            if code == "plain8" {
                 add_plain8(&mut part_id, shard_idx, name, n, k, layer, "dense_core", sign_in, &mut shards, &mut weight_map, &mut tensors);
             } else {
                 add_packed(
-                    &mut part_id, shard_idx, name, n, k, layer, "dense_core", sign_in, spec.core_code, core_w,
+                    &mut part_id, shard_idx, name, n, k, layer, "dense_core", sign_in, code, core_w,
                     core_unit, &mut shards, &mut weight_map, &mut tensors,
                 );
             }
@@ -3380,14 +3392,9 @@ pub mod test_fixture {
     ) -> Result<PathBuf> {
         fs::create_dir_all(root)?;
         let manifest_path = root.join("PROGRAMS.json");
-        let (core_bits, core_book) = match core_code {
-            "fq4p5" => (10345, "fitq_q3k4p5"),
-            "fq5" => (1035, "fitq_q3k5"),
-            "fq5p5" => (10355, "fitq_q3k5p5"),
-            "fq6" => (6usize, "fitq_q4k6"),
-            "plain8" => (8usize, "fitq_plain8"),
-            other => bail!("unsupported synthetic program bank core_code {other}"),
-        };
+        let marker = dense_marker(core_code)?;
+        let core_bits = cuteafd_loader_io::formats::exl3_storage::core_width(marker);
+        let core_book = Exl3Codebook::FitqF32.native_name(marker);
 
         // Unique (shape_name, K, N, out_dt, is_head) geometries for Qwen4-35B-A3B keep-list.
         let dense_shapes = [
@@ -4530,7 +4537,6 @@ pub mod test_fixture {
 mod tests {
     use super::test_fixture::*;
     use super::*;
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5;
 
     /// The largest trellis read is the widest tile, not the largest marker number (the bug was
     /// `routed_pair[0].max(routed_pair[1])`, which picked fq2p5 = 10325 over fq3p5 = 10235).
@@ -5139,9 +5145,49 @@ mod tests {
         Ok(())
     }
 
-    fn check_half_step_core_banks(fq6_bank: &Path) -> Result<()> {
+    #[test]
+    fn mixed_dense_codes_preserve_native_tiles_and_split_int8_stacks() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ0P75;
+        use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
+        const UP: &str = "model.language_model.layers.5.mlp.shared_expert.up_proj";
+        let dir = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        spec.own_sign = Some(UP);
+        write_snapshot_with_codes(dir.path(), &spec, None, |stem| match stem {
+            UP => "fq0p75",
+            "lm_head" => "fq4",
+            _ => "fq6",
+        })?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        assert_eq!(catalog.core_codes_present, BTreeSet::from([FITQ_FQ0P75, 4, FITQ_Q4K6]));
+        // The up projection has its own signs. Sharing an INT8 launch with its fq6 gate would be invalid.
+        let request = "core:int8".parse::<fitq_decode::Request>().map_err(anyhow::Error::msg)?;
+        let topo = Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
+            .with_decode(&catalog, request.with_auto(Policy::Exact))?;
+        let (all, _) = Qwen4Fitq2StagingPlan::dense_by_owner(&view, &catalog, &topo, None)?;
+        for (stem, transform, bytes) in [
+            (UP, DenseTileTransform::Planar, 24),
+            ("lm_head", DenseTileTransform::Fq4StagedOrder, 128),
+        ] {
+            let projection = all.iter().find(|p| p.stem == stem).context("missing dense projection")?;
+            assert_eq!(projection.tile_transform, transform);
+            assert_eq!(projection.tile_bytes, bytes);
+            assert_eq!(projection.marker, catalog.core_projections[stem].marker);
+        }
+        Ok(())
+    }
+
+    fn check_extra_core_banks(fq6_bank: &Path) -> Result<()> {
         for (code, marker, tile) in [
-            ("fq4p5", FITQ_Q3K4P5, 144usize),
+            ("fq0p5", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ0P5, 16usize),
+            ("fq1p25", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ1P25, 40),
+            ("fq2", FITQ_FQ2, 64),
+            ("fq2p5", FITQ_Q3K2P5, 80),
+            ("fq3", FITQ_FQ3, 96),
+            ("fq3p5", FITQ_Q2K3P5, 112),
+            ("fq4", 4, 128),
+            ("fq4p5", FITQ_Q3K4P5, 144),
             ("fq5", FITQ_Q3K5, 160),
             ("fq5p5", FITQ_Q3K5P5, 176),
         ] {
@@ -5301,7 +5347,7 @@ mod tests {
         assert!((1.9..=2.1).contains(&ratio_4_to_8), "expected ~2x reduction 4->8 Sparks, got {ratio_4_to_8:.3}");
 
         // Use the same verified fq6 bank with identical routed experts.
-        check_half_step_core_banks(&manifest)
+        check_extra_core_banks(&manifest)
     }
 
     #[test]

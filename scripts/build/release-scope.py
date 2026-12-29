@@ -414,8 +414,6 @@ def derive(repo, matrix, scope='all', environ=None):
     active = {switch for switch in FITQ_DENSE_CODE_SWITCHES if result[PREFIX + switch] == 'ON'}
     if scope != 'explicit' and active:
         codes = FITQ_DENSE_CODES
-        if active == {'QWEN4_MOE_AOT'}:
-            codes = scopes_module(repo)._load_fitq_aot_registry().QWEN4_MOE_EXTRA_DENSE_CODES
         unowned = sorted(tokens(result[PREFIX + 'FITQ_DENSE_CODES']) - set(codes))
         if unowned:
             raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the selected release families")
