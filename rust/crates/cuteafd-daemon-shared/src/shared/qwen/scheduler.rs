@@ -126,7 +126,8 @@ pub trait Backend<'a> {
     /// Optional checkpoint/view system fingerprint advertised on `InferenceChunk::Ready`.
     fn system_fingerprint(&self) -> Option<String> { None }
     /// Optional family-specific fields merged into `/v1/stats` when published.
-    /// `idle` is true only when no requests are active, prefilling, or stalled.
+    /// `idle` is true only when the scheduler is idle (no active, prefilling,
+    /// stalled, or in-flight KV restore/tier work).
     fn extend_stats(&self, _stats: &mut serde_json::Value, _idle: bool) {}
     /// Whether this family implements the idle-server `verify_timing` benchmark probe.
     fn supports_verify_timing(&self) -> bool { false }
@@ -194,7 +195,9 @@ pub trait Backend<'a> {
     }
     fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> { None }
     fn packed_table_budget(&self) -> Option<crate::shared::prefill_packing::TableBudget> { None }
-    fn packed_table_entries(&self, _placement: &Self::Placement) -> [usize; 2] { [0; 2] }
+    /// Packed-prefill page-table entries charged when this chunk advances
+    /// `placement` to `end` (`segment.start + segment.rows`).
+    fn packed_table_entries(&self, _placement: &Self::Placement, _end: usize) -> [usize; 2] { [0; 2] }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(None) }
     fn checked_packed_limits(&self) -> Result<Option<crate::shared::prefill_packing::Limits>> {
         let mut limits = self.packed_limits();
@@ -961,7 +964,6 @@ mod verify_tests {
 }
 
 /// Serving statistics for `/v1/stats`.
-#[allow(clippy::too_many_arguments)]
 /// While the scheduler is busy, `/v1/stats` is rebuilt when an admission, retirement or stall
 /// changes its request counts and otherwise at most every [`PUBLISH_INTERVAL`]: building it
 /// (one JSON value with the prefix, media, verify and host-cache stats) cost ~90 us of host
@@ -983,23 +985,24 @@ impl PublishGate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
     cache: &PrefixCache<HostCopyEngine<'_>, M>, media: &MediaAdmission<Prompt, E>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, verify: &VerifyStats, reserve: &Reserve, stalled: usize,
-    kv_tier: Option<&crate::shared::kv_paging::KvTierRuntime<'_, HostCopyEngine<'_>, M>>,
+    kv_tier: Option<&crate::shared::kv_paging::KvTierRuntime<'_, HostCopyEngine<'_>, M>>, idle: bool,
     extend: impl FnOnce(&mut serde_json::Value, bool)) {
-    let idle = active == 0 && prefilling == 0 && stalled == 0;
     if active == 0 && prefilling == 0 { cache.refresh_serving_stats(); }
     let prefix_stats = cache.serving_stats();
+    let mut snapshot = serde_json::json!({ "draft_policy": history::snapshot(),"requests": requests, "generated_tokens": generated, "active": active,
+        "prefilling": prefilling, "prefix_cache": prefix_stats, "verify": verify.snapshot(), "kv_reserve": reserve.snapshot(stalled),
+        "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
+    crate::shared::host_cache_stats::add_host_cache(&mut snapshot, &prefix_stats, cache.host_config());
+    if let Some(tier) = kv_tier {
+        snapshot["kv_tier"] = tier.stats_json();
+    }
+    extend(&mut snapshot, idle);
     if let Ok(mut stats) = stats.lock() {
-        *stats = serde_json::json!({ "draft_policy": history::snapshot(),"requests": requests, "generated_tokens": generated, "active": active,
-            "prefilling": prefilling, "prefix_cache": prefix_stats, "verify": verify.snapshot(), "kv_reserve": reserve.snapshot(stalled),
-            "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
-        crate::shared::host_cache_stats::add_host_cache(&mut stats, &prefix_stats, cache.host_config());
-        if let Some(tier) = kv_tier {
-            stats["kv_tier"] = tier.stats_json();
-        }
-        extend(&mut stats, idle);
+        *stats = snapshot;
     }
     // Sampled once, outside the stats lock, after the first request retires so a
     // settled device is measured rather than a partial decode step. Silent when
@@ -1423,7 +1426,7 @@ fn packed_chunk<P: Placement, D>(p: &Prefill<'_, P, D>) -> Option<(usize, usize)
 fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::prefill_packing::Limits>,
     budget: Option<crate::shared::prefill_packing::TableBudget>, most: usize, bms: bool,
     excluded: &std::cell::Cell<Duration>, shape: impl Fn(&P) -> Option<(usize, usize)>,
-    entries: impl Fn(&P) -> [usize; 2], chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>)
+    entries: impl Fn(&P, usize) -> [usize; 2], chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>)
     -> Vec<(P, Result<()>)> {
     queue.round_packed_excluding(limits.map_or(0, |l| l.rows), most, excluded,
         |p| shape(p).map(|(_, rows)| rows),
@@ -1435,7 +1438,15 @@ fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::pr
             };
             limits.is_some_and(|limits| crate::shared::prefill_packing::plan(&shapes, &limits).is_ok())
                 && (!bms || crate::shared::bms_seal::packable(&shapes))
-                && budget.is_none_or(|budget| budget.fits(group.iter().chain([next]).map(&entries)))
+                && budget.is_none_or(|budget| {
+                    budget.fits(
+                        group
+                            .iter()
+                            .chain([next])
+                            .zip(&shapes)
+                            .map(|(p, &(start, rows))| entries(p, start + rows)),
+                    )
+                })
         },
         chunk)
 }
@@ -1457,7 +1468,7 @@ fn packing_rechecks_a_departure_between_capacity_and_shape_validation() {
                 // While sizing the second member, close either side of the candidate pair.
                 if id == 1 { drop(receiver.take()); }
                 eligible.then_some((0, id + 1))
-            }, |_| [1, 1], |group| {
+            }, |_, _| [1, 1], |group| {
                 seen.push(group.to_vec());
                 group.iter().map(|_| Ok(Chunk::Done)).collect()
             });
@@ -1484,7 +1495,7 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
     let budget = TableBudget([10, 2]);
     for expected in [&[0, 1][..], &[2], &[3, 4]] {
         let finished = round_packed(&mut queue, Some(limits), Some(budget), 8, false, &Default::default(),
-            |_| Some((128, 1)), |&id| entries[id], |group| {
+            |_| Some((128, 1)), |&id, _| entries[id], |group| {
                 assert_eq!(group, expected);
                 assert!(budget.offsets(group.iter().map(|&id| entries[id])).is_ok());
                 group.iter().map(|_| Ok(Chunk::Done)).collect()
@@ -1493,6 +1504,43 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
         assert!(finished.iter().all(|(_, result)| result.is_ok()));
     }
     assert!(queue.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn scheduler_passes_current_chunk_end_to_packed_table_entries() {
+    use crate::shared::prefill_packing::{Limits, TableBudget};
+    // Two 100K-token prompts: full prompts exceed the 2,048-column page table together
+    // (1,563 + 1,563 = 3,126 > 2,048), but their early chunks (end = 2,048 -> 32 pages each)
+    // fit together easily and only split once their active chunks reach the late positions.
+    let limits = Limits { rows: 4096, chunk_rows: 2048, max_context: 131_072, taps: None };
+    let budget = TableBudget([2048, 512]);
+    let glmf_entries = |_id: &usize, end: usize| [end.div_ceil(64), end.div_ceil(256)];
+
+    let mut early = PrefillQueue::new(0.2).one_wave_rounds();
+    early.push(0usize);
+    early.push(1usize);
+    let mut early_groups = Vec::new();
+    let finished = round_packed(&mut early, Some(limits), Some(budget), 8, false, &Default::default(),
+        |_| Some((0, 2048)), glmf_entries, |group| {
+            early_groups.push(group.to_vec());
+            group.iter().map(|_| Ok(Chunk::Done)).collect()
+        });
+    assert_eq!(finished.len(), 2);
+    assert_eq!(early_groups, vec![vec![0, 1]]);
+
+    let mut late = PrefillQueue::new(0.2).one_wave_rounds();
+    late.push(0usize);
+    late.push(1usize);
+    let mut late_groups = Vec::new();
+    while !late.is_empty() {
+        round_packed(&mut late, Some(limits), Some(budget), 8, false, &Default::default(),
+            |_| Some((100_000, 64)), glmf_entries, |group| {
+                late_groups.push(group.to_vec());
+                group.iter().map(|_| Ok(Chunk::Done)).collect()
+            });
+    }
+    assert_eq!(late_groups, vec![vec![0], vec![1]]);
 }
 
 /// Unrestricted packing isolates a BMS resume crossing its page end (60..70)
@@ -1516,7 +1564,7 @@ fn packing_respects_bms_page_boundaries_and_unattested_exact_routes() {
         let mut seen = Vec::new();
         while !queue.is_empty() {
             round_packed(&mut queue, Some(limits), None, 8, bms, &Default::default(), |&id| Some(shapes[id]),
-                |_| [1, 1], |group| {
+                |_, _| [1, 1], |group| {
                     seen.push(group.to_vec());
                     if group.len() > 1 {
                         assert!(!bms || crate::shared::bms_seal::packable(&group.iter().map(|&id| shapes[id]).collect::<Vec<_>>()));
@@ -2526,7 +2574,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         if gate.due(!busy, [requests, generated_total, active.len() as u64, prefills.len() as u64,
                             stalled.len() as u64], Instant::now()) {
                             publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
-                                &reserve, stalled.len(), kv_tier.as_ref(), |s, idle| engine.extend_stats(s, idle));
+                                &reserve, stalled.len(), kv_tier.as_ref(), !busy, |s, idle| engine.extend_stats(s, idle));
                         }
                         let job = if !busy && media.is_empty() {
                             engine.poll_idle()?;
@@ -3140,7 +3188,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.checked_packed_limits()?;
             let finished = round_packed(&mut prefills, limits, engine.packed_table_budget(), max_sequences,
-                engine.bms_pages(), turn.prefill_excluded(), packed_chunk, |p| engine.packed_table_entries(&p.placement),
+                engine.bms_pages(), turn.prefill_excluded(), packed_chunk,
+                |p, end| engine.packed_table_entries(&p.placement, end),
                 |group| {
                     if group.len() > 1 {
                         if let Err(error) = offer() {
@@ -3607,11 +3656,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 sidecar_turn.as_deref(),
             )?;
         }
-        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty();
+        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty()
+            && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
         if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],
             Instant::now()) {
             publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
-                &reserve, stalled.len(), kv_tier.as_ref(), |s, idle| engine.extend_stats(s, idle));
+                &reserve, stalled.len(), kv_tier.as_ref(), idle, |s, idle| engine.extend_stats(s, idle));
         }
         console::gauges(|| console::Gauges::prefix_cache(cache, active.len() + stalled.len(), prefills.len(),
             receive.len() + kv_waiter.len() + followers.len()));
@@ -5356,7 +5406,7 @@ mod probed_decode_tests {
         let mut finished = Vec::new();
         while !queue.is_empty() {
             for (p, outcome) in round_packed(&mut queue, None, None, 8, false, &Default::default(), packed_chunk,
-                |_| [0; 2], |group| {
+                |_, _| [0; 2], |group| {
                     assert_eq!(group.len(), 1, "no packed limits: every prompt runs alone");
                     let p = &mut group[0];
                     let end = p.plan.chunks[p.chunks];
@@ -7791,6 +7841,346 @@ mod probed_decode_tests {
         assert!(snap["memory_ledger"]["first_prefill_boundaries"].is_array());
         assert_eq!(snap["verify"]["verification_rounds"], 2);
         assert_eq!(snap["verify"]["output_tokens"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_uses_caller_idle_and_runs_extend_stats_outside_stats_mutex() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let copies = crate::shared::prefix::PrefixCopies::new(
+            &library,
+            vec![vec![crate::shared::prefix::Reader { device: 0, stream: stream.raw }]],
+        )?;
+        let family = SidecarFixtureFamily {
+            _copies: copies,
+            drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let cache = PrefixCache::<HostCopyEngine<'_>>::new(
+            family.layout(),
+            PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+            None,
+        )?;
+        let media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        let verify = VerifyStats::new(4);
+        let reserve = Reserve::new(PrefixArgs::sidecar_device_only(4).reserve.config(256)?, 64);
+        let stats = Mutex::new(serde_json::json!({"sentinel": "previous"}));
+
+        // Caller marks scheduler non-idle (e.g. an in-flight KV restore) even though
+        // active/prefilling/stalled counters are all zero.
+        let mut seen_idle = None;
+        let mut reader_saw_previous = false;
+        publish(
+            &stats,
+            0,
+            0,
+            0,
+            0,
+            &cache,
+            &media,
+            None,
+            &verify,
+            &reserve,
+            0,
+            None,
+            false,
+            |snapshot, idle| {
+                seen_idle = Some(idle);
+                let prev = stats
+                    .try_lock()
+                    .expect("stats mutex must not be held while extend_stats runs");
+                reader_saw_previous = prev["sentinel"] == "previous";
+                snapshot["hook_idle"] = serde_json::json!(idle);
+            },
+        );
+        assert_eq!(seen_idle, Some(false));
+        assert!(reader_saw_previous);
+        assert_eq!(stats.lock().unwrap()["hook_idle"], serde_json::json!(false));
+
+        // Idle publish also runs extend_stats outside the stats mutex and forwards idle=true.
+        let mut seen_idle_2 = None;
+        let mut reader_saw_busy_snapshot = false;
+        publish(
+            &stats,
+            0,
+            0,
+            0,
+            0,
+            &cache,
+            &media,
+            None,
+            &verify,
+            &reserve,
+            0,
+            None,
+            true,
+            |snapshot, idle| {
+                seen_idle_2 = Some(idle);
+                let prev = stats
+                    .try_lock()
+                    .expect("stats mutex must not be held while extend_stats runs");
+                reader_saw_busy_snapshot = prev["hook_idle"] == serde_json::json!(false);
+                snapshot["hook_idle"] = serde_json::json!(idle);
+            },
+        );
+        assert_eq!(seen_idle_2, Some(true));
+        assert!(reader_saw_busy_snapshot);
+        assert_eq!(stats.lock().unwrap()["hook_idle"], serde_json::json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_prefill_budget_uses_current_chunk_end_for_long_prompts() -> Result<()> {
+        use crate::shared::prefill_packing::{Limits, MemberOutcome, TableBudget};
+
+        struct ChunkedPackedFamily<'a> {
+            _copies: crate::shared::prefix::PrefixCopies<'a>,
+        }
+        impl PrefixFamily for ChunkedPackedFamily<'_> {
+            type Placement = Placed;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 32,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_packed_chunk_end", 64, false, false, false)
+            }
+            fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
+            fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+            fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+        }
+
+        struct ChunkedPackedBackend<'a> {
+            inner: SidecarFixtureBackend<'a>,
+            packed_passes: RefCell<Vec<Vec<(usize, usize)>>>,
+            singleton_passes: RefCell<Vec<(usize, usize)>>,
+            observed_ends: RefCell<Vec<usize>>,
+        }
+        impl<'a> Backend<'a> for ChunkedPackedBackend<'a> {
+            type Placement = Placed;
+            type Draft = Draft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = ChunkedPackedFamily<'a>;
+
+            fn geometry(&self) -> Geometry {
+                Geometry {
+                    family: "glm5_flash",
+                    vocab_size: SIDECAR_VOCAB,
+                    max_context: 512,
+                    slots: 4,
+                    prefill_rows: 64,
+                    decode_rows: 4,
+                }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.inner.library() }
+            fn profile(&self) -> &RefCell<[f64; 2]> { self.inner.profile() }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize)
+                -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
+                let copies = crate::shared::prefix::PrefixCopies::new(
+                    self.inner.library,
+                    vec![vec![crate::shared::prefix::Reader { device: 0, stream: self.inner.stream }]],
+                )?;
+                let family = ChunkedPackedFamily { _copies: copies };
+                let cache = PrefixCache::<HostCopyEngine<'a>>::new(
+                    family.layout(),
+                    PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                self.inner.prepare(job, tokens)
+            }
+            fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &Path) -> Result<()> {
+                self.inner.probe_features(prompt, media, cache, snapshot)
+            }
+            fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<()> {
+                self.inner.coordinates(tokens, job, media)
+            }
+            fn placement(&self, units: Vec<u32>, slot: i32) -> Placed { self.inner.placement(units, slot) }
+            fn bind_request(&self, placement: &mut Placed, coords: (), media: RequestMedia, tokens: &[u32], resume: usize) -> Result<()> {
+                self.inner.bind_request(placement, coords, media, tokens, resume)
+            }
+            fn history(&self, placement: &Placed) { self.inner.history(placement) }
+            fn require_live(&self) -> Result<()> { self.inner.require_live() }
+            fn packed_limits(&self) -> Option<Limits> {
+                Some(Limits { rows: 128, chunk_rows: 64, max_context: 512, taps: None })
+            }
+            fn packed_table_budget(&self) -> Option<TableBudget> {
+                // Holds 6 record pages total: two 256-token prompts (4 pages each at full prompt)
+                // pack together through chunks ending at 64, 128, and 192 (2, 4, 6 pages),
+                // and split only on the final chunk ending at 256 (4 + 4 = 8 > 6 pages).
+                Some(TableBudget([6, 0]))
+            }
+            fn packed_table_entries(&self, _placement: &Placed, end: usize) -> [usize; 2] {
+                self.observed_ends.borrow_mut().push(end);
+                [end.div_ceil(64), 0]
+            }
+            fn prefill_packed(
+                &self,
+                sequences: &mut [PrefillSeq<'_, Placed, Draft>],
+                _pool: &cuteafd_engine::prefix::RefPagePool,
+                on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+            ) -> Result<Vec<Result<()>>> {
+                let shapes: Vec<(usize, usize)> = sequences
+                    .iter()
+                    .map(|s| (s.start, s.tokens.len()))
+                    .collect();
+                self.packed_passes.borrow_mut().push(shapes);
+                let mut outcomes = Vec::with_capacity(sequences.len());
+                for (i, s) in sequences.iter_mut().enumerate() {
+                    s.placement.len += s.tokens.len();
+                    let outcome = if s.next.is_none() {
+                        on_logits(i, self.inner.write_logits(1)?)?
+                    } else {
+                        Ok(())
+                    };
+                    outcomes.push(outcome);
+                }
+                Ok(outcomes)
+            }
+            fn prefill_device(&self, placement: &mut Placed, tokens: &[u32], logit_rows: usize, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.singleton_passes.borrow_mut().push((placement.len, tokens.len()));
+                self.inner.prefill_device(placement, tokens, logit_rows, pool)
+            }
+            fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], speculative: bool, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.verify_device(sequences, speculative, pool)
+            }
+            fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.score_device(sequences, pool)
+            }
+            fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize { self.inner.verify_bucket_rows(rows, speculative) }
+            fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
+                self.inner.verify_attention_trace(contexts, rows)
+            }
+            fn prefill_draft(&self, placement: &Placed, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut Draft) -> Result<()> {
+                self.inner.prefill_draft(placement, start, chunk, next, draft)
+            }
+            fn draft(&self, sequences: &mut [DraftSeq<'_, Placed, Draft>], timing: &mut DraftTiming, selector: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+                self.inner.draft(sequences, timing, selector)
+            }
+            fn accept(&self, verified: &mut [Verified<'_, Placed, Draft, ()>], speculative: bool) -> Result<()> {
+                self.inner.accept(verified, speculative)
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/packed-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&tok_path)?)?;
+        tok_json["pre_tokenizer"] = serde_json::json!({"type": "Whitespace"});
+        std::fs::write(&tok_path, tok_json.to_string())?;
+
+        let backend = ChunkedPackedBackend {
+            inner: SidecarFixtureBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                family_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                on_prefill: Box::new(|| Ok(())),
+                on_decode: Box::new(|| Ok(())),
+                on_poll_idle: None,
+                stop_signal: None,
+            },
+            packed_passes: RefCell::new(Vec::new()),
+            singleton_passes: RefCell::new(Vec::new()),
+            observed_ends: RefCell::new(Vec::new()),
+        };
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let prompt_a = "a ".repeat(256);
+        let prompt_b = "b ".repeat(256);
+        let (req_a, mut ev_a) = make_native_request(&prompt_a, 1);
+        let (req_b, mut ev_b) = make_native_request(&prompt_b, 1);
+        tx.try_send(req_a)?;
+        tx.try_send(req_b)?;
+        drop(tx);
+
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            DraftLength::default(),
+            vec![],
+            DecodeShareArgs { decode_share: 0.2 },
+            &PrefixArgs::sidecar_device_only(4),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )?;
+
+        for ev in [&mut ev_a, &mut ev_b] {
+            let mut finished = false;
+            while let Ok(item) = ev.try_recv() {
+                if matches!(item?, InferenceChunk::Finish { .. }) {
+                    finished = true;
+                }
+            }
+            assert!(finished, "both long prompts must finish cleanly");
+        }
+        assert_eq!(
+            *backend.packed_passes.borrow(),
+            vec![
+                vec![(0, 64), (0, 64)],
+                vec![(64, 64), (64, 64)],
+                vec![(128, 64), (128, 64)],
+            ],
+            "chunks whose combined chunk-end table entries fit the budget must pack together"
+        );
+        assert_eq!(
+            *backend.singleton_passes.borrow(),
+            vec![(192, 64), (192, 64)],
+            "only the final chunk whose combined end entries exceed the budget should split"
+        );
+        assert!(backend.observed_ends.borrow().contains(&64));
+        assert!(backend.observed_ends.borrow().contains(&128));
+        assert!(backend.observed_ends.borrow().contains(&192));
+        assert!(backend.observed_ends.borrow().contains(&256));
         Ok(())
     }
 }

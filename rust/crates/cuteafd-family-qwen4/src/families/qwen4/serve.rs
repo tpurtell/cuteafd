@@ -575,7 +575,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn packed_table_budget(&self) -> Option<crate::shared::prefill_packing::TableBudget> {
         Some(self.engine.packed_table_budget())
     }
-    fn packed_table_entries(&self, placement: &Self::Placement) -> [usize; 2] {
+    fn packed_table_entries(&self, placement: &Self::Placement, _end: usize) -> [usize; 2] {
         placement.packed_table_entries()
     }
     fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Self::Placement, Self::Draft>],

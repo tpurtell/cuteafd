@@ -511,7 +511,7 @@ fn packed_continuations_use_member_state_and_refuse_invalid_groups_before_writes
     let budget = adapter.packed_table_budget().unwrap();
     let mut pool = RefPagePool::new(PAGES, 64);
     let (mut a, mut b) = (adapter.placement(pool.alloc(2)?, 4), adapter.placement(pool.alloc(2)?, 9));
-    let entries = adapter.packed_table_entries(&a);
+    let entries = adapter.packed_table_entries(&a, SHAPE.context);
     assert_eq!(entries, [SHAPE.context.div_ceil(PAGE_ROWS), 0]);
     assert!(budget.fits([entries; SLOTS]));
     assert!(!budget.fits([entries; SLOTS + 1]));

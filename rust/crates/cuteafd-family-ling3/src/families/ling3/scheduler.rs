@@ -490,13 +490,13 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     }
     // Tables::build pads all members to the widest page row. Charge a full
     // row per member, even when members share physical prefix pages.
-    fn packed_table_entries(&self, _: &Placement) -> [usize; 2] { [self.shape.context.div_ceil(PAGE_ROWS), 0] }
+    fn packed_table_entries(&self, _: &Placement, _: usize) -> [usize; 2] { [self.shape.context.div_ceil(PAGE_ROWS), 0] }
     fn prefill_packed(&self, sequences: &mut [common::PrefillSeq<'_, Placement, LingDraft>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
         ensure!(!self.shape.record.is_bms(), "Ling BMS does not support packed prefill");
         let limits = self.packed_limits().context("Ling packed prefill is not admitted")?;
         let budget = self.packed_table_budget().context("Ling packed tables are not admitted")?;
-        ensure!(sequences.len() >= 2 && budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement))),
+        ensure!(sequences.len() >= 2 && budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement, s.start + s.tokens.len()))),
             "Ling packed member count exceeds admitted tables or slots");
         let chunks = sequences.iter().map(|s| (s.start, s.tokens.len())).collect::<Vec<_>>();
         let segments = prefill_packing::plan(&chunks, &limits)?;

@@ -11,7 +11,7 @@
 //! Prefix cache (`cuteafd_engine::prefix` over `super::prefix::GlmfPrefix`): exact
 //! frontier restores (`ReuseRule::EXACT`) carrying KDA positional marks (`Arena` or
 //! `Pool`) and optional host-tier retention.
-use super::engine::{GlmfEngine, GlmfPlacement, PAGE_ROWS, UNIT_ROWS};
+use super::engine::{GlmfEngine, GlmfPlacement, UNIT_ROWS};
 use super::prefix::{GlmfPrefix, PrefixMarks};
 use super::Opened;
 use crate::shared::console;
@@ -838,16 +838,6 @@ impl<'e, 'a> GlmfBackend<'e, 'a> {
         }
         fallback_end
     }
-
-    fn prompt_end(&self, placement: &GlmfPlacement) -> usize {
-        let planned = usize::try_from(placement.slot)
-            .ok()
-            .and_then(|slot| self.draft_plans.borrow().get(slot).map(|(end, _)| *end))
-            .unwrap_or(placement.len);
-        planned
-            .max(placement.len)
-            .min(placement.pages.len().saturating_mul(PAGE_ROWS))
-    }
 }
 
 impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
@@ -1188,9 +1178,8 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         ]))
     }
 
-    fn packed_table_entries(&self, placement: &GlmfPlacement) -> [usize; 2] {
-        let end = self.prompt_end(placement);
-        [end.div_ceil(PAGE_ROWS), end.div_ceil(UNIT_ROWS)]
+    fn packed_table_entries(&self, _placement: &GlmfPlacement, end: usize) -> [usize; 2] {
+        super::packing::table_entries(end)
     }
 
     fn prefill_packed(
@@ -1753,6 +1742,56 @@ mod scheduler_contract_tests {
         assert!(turn.is_scheduler_attached());
         drop(_media);
         assert!(acquire_sidecar_turn(Some(&turn)).is_err());
+    }
+
+    #[test]
+    fn packed_table_entries_charge_current_chunk_end_so_long_prompts_pack_together() {
+        use super::super::packing;
+        use crate::shared::prefill_packing::TableBudget;
+
+        let limits = packing::Limits {
+            rows: 4096,
+            chunk_rows: 2048,
+            table_pages: 2048,
+            table_pool_pages: 512,
+            taps: None,
+            dense_context: 2051,
+            max_context: 131_072,
+        };
+        let budget = TableBudget([limits.table_pages, limits.table_pool_pages]);
+
+        // Two 100K-token prompts whose current chunks end at 2,048 each:
+        // full-prompt charging would require 1,563 * 2 = 3,126 > 2,048 record columns,
+        // forcing separate passes, whereas current-chunk charging matches `packing::plan`
+        // (32 + 32 = 64 <= 2,048 record columns and 8 + 8 = 16 <= 512 pool columns).
+        let early_chunks = [(0usize, 2048usize), (0usize, 2048usize)];
+        let segments = packing::plan(&early_chunks, &limits).expect("early chunks fit one packed pass");
+        let early_entries: Vec<[usize; 2]> = early_chunks
+            .iter()
+            .map(|&(start, rows)| packing::table_entries(start + rows))
+            .collect();
+        assert_eq!(early_entries, vec![[32, 8], [32, 8]]);
+        assert_eq!(
+            early_entries,
+            segments.iter().map(|s| [s.page_columns, s.pool_columns]).collect::<Vec<_>>()
+        );
+        assert!(budget.fits(early_entries));
+
+        // Once both prompts advance to late chunks near 100K, both `TableBudget` and `packing::plan`
+        // agree that their staged tables no longer fit together (1,564 * 2 = 3,128 > 2,048).
+        let late_chunks = [(100_000usize, 64usize), (100_000usize, 64usize)];
+        let late_entries: Vec<[usize; 2]> = late_chunks
+            .iter()
+            .map(|&(start, rows)| packing::table_entries(start + rows))
+            .collect();
+        assert!(!budget.fits(late_entries));
+        assert!(!packing::fits(&late_chunks, &limits));
+
+        // Structural contract: `GlmfBackend::packed_table_entries` delegates directly to
+        // `packing::table_entries(end)` rather than charging full-prompt `prompt_end`.
+        let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(prod.contains("fn packed_table_entries(&self, _placement: &GlmfPlacement, end: usize) -> [usize; 2] {\n        super::packing::table_entries(end)\n    }"));
+        assert!(!prod.contains("fn prompt_end("));
     }
 }
 
