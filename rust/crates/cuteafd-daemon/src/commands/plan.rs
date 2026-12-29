@@ -5733,6 +5733,57 @@ mod tests {
         assert_eq!(draft::auto_without(1, false), None);
     }
 
+    /// #1583: every prefix mark of LFM3 in the plan has room for the drafter's rings in the format of DRAFT_KV_CACHE:
+    /// with a host tier by default, without one if asked, and never without a drafter.
+    #[test]
+    fn lfm3_plan_counts_the_drafters_rings_in_each_mark() {
+        use cuteafd_core::prefix::PrefixDraft;
+        use cuteafd_loader_lfm3::families::lfm3::{programs::synthetic_drafter_manifest, testing};
+        let dir = tempfile::tempdir().unwrap();
+        let (target, drafter, manifest) = (dir.path().join("target"), dir.path().join("drafter"), dir.path().join("PROGRAMS.json"));
+        testing::write_target(&target);
+        testing::write_drafter(&drafter, &cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        std::fs::write(&manifest, serde_json::to_vec(&synthetic_drafter_manifest(128, 4096)).unwrap()).unwrap();
+        // Marks, their bytes on the card, and the pool.
+        let marks = |prefix_draft: &str, host: Option<u64>, kv: &str, rows: u32, drafts: bool| {
+            let mut request = args(&target, 0, true);
+            (request.rtx, request.concurrency) = (1, 16);
+            request.host_cache_bytes = host.map_or(crate::shared::prefix::HostBudget::Auto, crate::shared::prefix::HostBudget::Bytes);
+            request.speculator = if drafts { "dflash2" } else { "off" }.into();
+            request.drafter_snapshot = drafts.then(|| drafter.clone());
+            request.workspace_manifest = Some(manifest.clone());
+            request.requested_draft_kv = Some(kv.parse().unwrap());
+            request.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(rows);
+            let key = [("PREFIX_DRAFT".to_owned(), prefix_draft.to_owned())].into_iter().collect();
+            resolve_config(&mut request, &key).unwrap();
+            resolve_family_config(&mut request, "lfm3", &key).unwrap();
+            assert_eq!(request.prefix_draft, prefix_draft.parse::<PrefixDraft>().unwrap());
+            let report = cuteafd_loader::plan::open(&target).unwrap().plan(&options(&request).unwrap()).unwrap();
+            let layout = report.memory_layout.unwrap_or_else(|| panic!("{:?}", report.hints));
+            let count: u64 = layout.notes.iter().find_map(|note| note.split(" state slots and ").nth(1)?.split(' ').next()?.parse().ok()).unwrap();
+            let bytes: u64 = layout.devices[0].items.iter().filter(|item| item.group == "device prefix marks").map(|item| item.bytes).sum();
+            assert!(count > 0 && bytes % count == 0, "{count} marks in {bytes} bytes");
+            (count, bytes / count, layout.pool_tokens)
+        };
+        let (on_card, tiered) = (Some(0), Some(64u64 << 30));
+        let target_mark = marks("off", on_card, "fp8", 64, true).1;
+        for rows in [64, 128] {
+            for (kv, rings) in [("fp8", 10_813_440), ("bf16", 20_971_520), ("i8", 11_141_120)] {
+                assert_eq!(marks("on", on_card, kv, rows, true).1, target_mark + rings, "{kv}");
+                for tier in [tiered, None] {
+                    let (off, auto) = (marks("off", tier, kv, rows, true), marks("auto", tier, kv, rows, true));
+                    assert_eq!((off.1, auto.1), (target_mark, target_mark + rings), "{kv}");
+                    assert_eq!(auto, marks("on", tier, kv, rows, true));
+                    assert!(auto.0 == off.0 && auto.2 < off.2, "{auto:?} against {off:?}");
+                }
+                assert_eq!(marks("auto", on_card, kv, rows, true), marks("off", on_card, kv, rows, true));
+            }
+        }
+        for tier in [on_card, tiered] {
+            assert_eq!(marks("on", tier, "fp8", 64, false), marks("off", tier, "fp8", 64, false), "no drafter, no rings");
+        }
+    }
+
     /// #1542: LFM3 supports DECODE_ROWS=128 on one RTX with DFlash2 (default stays 64), chunks draft batches at
     /// CONCURRENCY=64, and refuses unsupported combinations (>128, SPECULATOR=off, 2 RTX, BMS, low demand) with
     /// the same reasons across plan and serve-lfm3.

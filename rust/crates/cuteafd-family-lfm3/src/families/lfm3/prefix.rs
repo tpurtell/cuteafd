@@ -1,14 +1,22 @@
 //! Recurrent snapshots occur at the exact committed token frontier on every rank.
+//!
+//! With `--prefix-draft` a mark ends with the DFlash2 drafter's rings of the request, and the snapshot's metadata says
+//! which rows they hold ([`RingSpan`]). They hold none if the drafter has not read up to the mark: the request did not
+//! draft, goes on past the drafter's last position, or has rows that the drafter still has to read. Such a mark leaves
+//! the rings' place as it is, and a request that goes on from it drafts cold.
 use super::storage::{Cache, Plane};
 use crate::shared::{
     bms_kernels::copy_open_page,
+    draft::glm_drafter::GlmDrafter,
     memory::device::Stream,
-    prefix::{view, PrefixCopies, Reader},
+    prefix::{view, HostCopyEngine, PrefixCopies, Reader},
     qwen::scheduler,
+    speculation::dflash::RingSpan,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{
-    BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy,
+    BoxError, FamilyLayout, Mark, MarkSlot, MarkStore, PrefixCache, PrefixFamily, RestoreContext, RestorePlan,
+    ReuseRule, TailCopy,
 };
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_hostcache::copy::DeviceRange;
@@ -39,15 +47,22 @@ impl scheduler::Placement for Placement {
     }
 }
 
+/// Snapshots with what the drafter's rings in their marks hold.
+pub type Snapshots<'a> = PrefixCache<HostCopyEngine<'a>, RingSpan>;
+
 pub struct Prefix<'a> {
     // Fences and streams retire while the allocations they reference are live.
-    copies: PrefixCopies<'a>,
+    pub(super) copies: PrefixCopies<'a>,
+    /// The drafter beside the target. It hears of every slot that changes hands, whether marks hold its rings or not.
+    pub(super) drafter: Option<Rc<GlmDrafter<'a>>>,
     readers: Vec<Vec<Rc<Stream<'a>>>>,
     caches: Vec<Rc<Cache<'a>>>,
     layout: FamilyLayout,
+    identity: cuteafd_core::PrefixIdentity,
 }
 impl<'a> Prefix<'a> {
-    pub fn new(caches: Vec<Rc<Cache<'a>>>, readers: Vec<Vec<Rc<Stream<'a>>>>) -> Result<Self> {
+    pub fn new(caches: Vec<Rc<Cache<'a>>>, readers: Vec<Vec<Rc<Stream<'a>>>>, drafter: Option<Rc<GlmDrafter<'a>>>)
+        -> Result<Self> {
         ensure!(
             matches!(caches.len(), 1 | 2) && caches.len() == readers.len(),
             "invalid LFM3 prefix rank count"
@@ -76,6 +91,19 @@ impl<'a> Prefix<'a> {
                     .collect(),
             );
         }
+        let mut identity = first.layout.identity;
+        if first.layout.mark_rings > 0 {
+            let drafter = drafter.as_ref().context("LFM3 marks reserve rings without a drafter")?;
+            let (planes, stream) = (drafter.gqa_window_planes(0)?, &readers[0][0]);
+            ensure!(
+                caches.len() == 1
+                    && planes.iter().all(|plane| plane.device_id == first.live.device.id)
+                    && planes.iter().map(|plane| plane.bytes).sum::<usize>() == first.layout.mark_rings
+                    && drafter.context_readers()?.iter().all(|r| (r.device, r.stream) == (stream.device.id, stream.raw)),
+                "LFM3 marks differ from the drafter's rings"
+            );
+            identity = identity.with_draft(Some(drafter.draft_records()));
+        }
         let copies = PrefixCopies::new(library, groups)?;
         let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(first.layout.bms.is_some(), true),
             page_rows: PAGE_ROWS as usize,
@@ -90,10 +118,40 @@ impl<'a> Prefix<'a> {
         };
         Ok(Self {
             copies,
+            drafter,
             caches,
             readers,
             layout,
+            identity,
         })
+    }
+
+    /// What the drafter's rings of `p` hold, for a mark of its first `len` rows. `None` where marks hold no rings.
+    pub fn ring_span(&self, p: &Placement, len: usize) -> Result<RingSpan> {
+        match self.drafter.as_ref().filter(|_| self.caches[0].layout.mark_rings > 0) {
+            Some(drafter) => drafter.context_span(p.slot, len),
+            None => Ok(None),
+        }
+    }
+
+    /// `p` goes on at `len` from `mark`, whose rings hold the rows of `span`; without any its drafter starts cold.
+    pub(super) fn restore_mark(&self, mark: Option<MarkSlot>, span: RingSpan, p: &mut Placement, len: usize) -> Result<()> {
+        ensure!(len.div_ceil(self.layout.page_rows) <= p.pages.len(), "LFM3 restore exceeds the admitted page list");
+        ensure!(
+            span.is_none_or(|(first, end)| first < end && end == len && self.caches[0].layout.mark_rings > 0),
+            "LFM3 mark at {len} with drafter rows {span:?}"
+        );
+        let copy = || match mark {
+            Some(slot) => self.move_mark(slot, p, len, span.is_some(), false),
+            None if len == 0 => self.clear_conv(p.slot),
+            None => anyhow::bail!("LFM3 restore requires a recurrent mark"),
+        };
+        match &self.drafter {
+            Some(drafter) => drafter.restore_context(p.slot, span, copy)?,
+            None => copy()?,
+        }
+        p.len = len;
+        Ok(())
     }
 
     fn clear_conv(&self, slot: usize) -> Result<()> {
@@ -133,10 +191,17 @@ impl<'a> Prefix<'a> {
         Ok(())
     }
 
-    fn move_mark(&self, slot: MarkSlot, p: &Placement, len: usize, capture: bool) -> Result<()> {
+    /// Copies the state of `p` at `len` into mark `slot` or back, with the drafter's rings of the request if `rings`.
+    fn move_mark(&self, slot: MarkSlot, p: &Placement, len: usize, rings: bool, capture: bool) -> Result<()> {
         for (rank, cache) in self.caches.iter().enumerate() {
-            let mark = cache.mark(slot.0 as usize)?;
+            let whole = cache.mark(slot.0 as usize)?;
+            let target = cache.layout.mark_bytes - cache.layout.mark_rings;
+            let mark = view(whole, 0, target)?;
             let spans = cache.layout.mark_copies(p.slot, len)?;
+            let planes = match &self.drafter {
+                Some(drafter) if rings => drafter.gqa_window_planes(p.slot)?,
+                _ => Vec::new(),
+            };
             let library = self.readers[rank][0].device.library;
             self.copies.ordered(rank, |stream| {
                 if capture && len < (cache.layout.ring.window as usize) {
@@ -144,15 +209,23 @@ impl<'a> Prefix<'a> {
                     // SAFETY: no reader uses this private destination until publication after drain.
                     unsafe { library.cuda_zero_bytes_async(mark, mark.bytes, stream)? };
                 }
-                for (live, saved) in spans {
-                    let live = view(cache.live.buffer, live.start, live.len())?;
-                    let saved = view(mark, saved.start, saved.len())?;
+                let state = spans.into_iter().map(|(live, saved)| -> Result<(Buffer, Buffer)> {
+                    Ok((view(cache.live.buffer, live.start, live.len())?, view(mark, saved.start, saved.len())?))
+                });
+                let mut at = target;
+                let rings = planes.into_iter().map(|plane| {
+                    at += plane.bytes;
+                    Ok((plane, view(whole, at - plane.bytes, plane.bytes)?))
+                });
+                for pair in state.chain(rings) {
+                    let (live, saved) = pair?;
                     let (source, destination) = if capture {
                         (live, saved)
                     } else {
                         (saved, live)
                     };
-                    // SAFETY: the live and retained backings are separate, bounds-checked and fenced.
+                    // SAFETY: the live and retained backings are separate, bounds-checked and fenced. The drafter's
+                    // rings are written and read on the one reader stream of this rank (`new`).
                     unsafe { library.copy_d2d_async(destination, source, source.bytes, stream)? };
                 }
                 Ok(())
@@ -198,7 +271,7 @@ impl<'a> Prefix<'a> {
     }
 }
 
-impl PrefixFamily for Prefix<'_> {
+impl PrefixFamily<RingSpan> for Prefix<'_> {
     type Placement = Placement;
     fn write_frontier(&self, len: usize) -> usize {
         if self.caches[0].layout.bms.is_some() {
@@ -208,7 +281,7 @@ impl PrefixFamily for Prefix<'_> {
         }
     }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        self.caches[0].layout.identity
+        self.identity
     }
     fn layout(&self) -> FamilyLayout {
         self.layout.clone()
@@ -247,13 +320,19 @@ impl PrefixFamily for Prefix<'_> {
         p.len
     }
     fn bind(&self, p: &mut Placement) -> Result<(), BoxError> {
+        if let Some(drafter) = &self.drafter {
+            drafter.reset_context(p.slot, 0)?;
+        }
         Ok(self.clear_conv(p.slot)?)
+    }
+    fn capture_meta(&self, p: &Placement, len: usize) -> Result<RingSpan, BoxError> {
+        Ok(self.ring_span(p, len)?)
     }
     fn capture(&self, slot: MarkSlot, p: &Placement, len: usize) -> Result<(), BoxError> {
         if p.len != len {
             return Err("LFM3 convolution state requires the exact committed frontier".into());
         }
-        Ok(self.move_mark(slot, p, len, true)?)
+        Ok(self.move_mark(slot, p, len, self.ring_span(p, len)?.is_some(), true)?)
     }
     fn restore(
         &self,
@@ -261,18 +340,22 @@ impl PrefixFamily for Prefix<'_> {
         p: &mut Placement,
         len: usize,
     ) -> Result<(), BoxError> {
-        if len.div_ceil(self.layout.page_rows) > p.pages.len() {
-            return Err("LFM3 restore exceeds the admitted page list".into());
-        }
-        if let Some(slot) = mark {
-            self.move_mark(slot, p, len, false)?
-        } else if len == 0 {
-            self.clear_conv(p.slot)?
-        } else {
-            return Err("LFM3 restore requires a recurrent mark".into());
-        }
-        p.len = len;
-        Ok(())
+        Ok(self.restore_mark(mark, None, p, len)?)
+    }
+    fn restore_with(
+        &self,
+        mark: Option<&Mark>,
+        saved: Option<&RingSpan>,
+        p: &mut Placement,
+        plan: &RestorePlan,
+        _: &RestoreContext<'_>,
+    ) -> Result<(), BoxError> {
+        let slot = match mark {
+            Some(Mark::Slot(slot)) => Some(*slot),
+            None => None,
+            Some(Mark::Pages(_)) => return Err("LFM3 marks live in the device arena".into()),
+        };
+        Ok(self.restore_mark(slot, saved.copied().flatten(), p, plan.resume())?)
     }
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
         let from = self.page_slices(copy.from, copy.rows)?;
@@ -404,7 +487,7 @@ mod kv_tier_tests {
                 caches.push(cache);
                 readers.push(vec![stream]);
             }
-            let family = Prefix::new(caches.clone(), readers)?;
+            let family = Prefix::new(caches.clone(), readers, None)?;
 
             // 1. Declarative FamilyKvTierSpec contract: Host DDR5 ONLY (spark_rdma == false).
             let spec = family.kv_tier_spec();
@@ -432,7 +515,7 @@ mod kv_tier_tests {
             host_cfg.bytes = 64 << 20;
             let host_engine = HostCopyEngine::registered_owned(&library, owners)?;
             let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, host_engine)))?;
-            let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+            let mut cache: Snapshots<'_> = PrefixCache::new(
                 family.layout(),
                 PrefixConfig { entries: 4, mark_slots: 3, keep_logits: true, min_tokens: 1 },
                 host,

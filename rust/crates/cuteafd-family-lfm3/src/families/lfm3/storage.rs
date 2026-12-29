@@ -41,6 +41,8 @@ pub struct CacheLayout {
     pub page_bytes: usize,
     pub active: usize,
     pub mark_bytes: usize,
+    /// The part of `mark_bytes`, at its end, for the drafter's rings of the marked request.
+    pub mark_rings: usize,
     pub identity: PrefixIdentity,
     pub pages: usize,
     pub slots: usize,
@@ -185,11 +187,20 @@ impl CacheLayout {
             page_bytes,
             active,
             mark_bytes,
+            mark_rings: 0,
             identity,
             pages,
             slots,
             bms,
         })
+    }
+
+    /// Every mark ends with `bytes` for the drafter's rings of its request. The target's part stays as it is.
+    pub fn with_mark_rings(mut self, bytes: usize) -> Result<Self> {
+        ensure!(self.mark_rings == 0 && (bytes == 0 || self.bms.is_none()), "LFM3 marks hold no drafter rings here");
+        self.mark_bytes = self.mark_bytes.checked_add(bytes).context("LFM3 mark overflow")?;
+        self.mark_rings = bytes;
+        Ok(self)
     }
 
     /// Private candidate layout from the explicit family-only admission plan.

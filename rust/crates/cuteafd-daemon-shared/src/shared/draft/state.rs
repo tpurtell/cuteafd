@@ -7,7 +7,7 @@ pub struct DraftState {
     pub anchor: Option<u32>,
     /// The context has every row up to the request's end.
     pub ready: bool,
-    /// Its context starts here: it is not part of a snapshot.
+    /// Its context starts here: at a restored row, or before it if the snapshot kept what the drafter had read.
     pub valid_from: usize,
     /// The scores of the last proposal.
     pub confidence: Vec<f32>,

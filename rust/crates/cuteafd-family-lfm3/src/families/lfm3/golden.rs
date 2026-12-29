@@ -63,6 +63,13 @@ pub struct Args {
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
     swa_kv_cache: KvPrecision,
+    /// The DFlash2 drafter's snapshot: `--prefix-check-at` then checks the drafter's rings in the marks instead of the
+    /// target's continuation (#1583).
+    #[arg(long, requires = "prefix_check_at", conflicts_with_all = ["split_device", "sweep_widths", "check_decode_graphs"])]
+    draft: Option<PathBuf>,
+    /// The drafter's ring storage, as for `serve-lfm3`.
+    #[arg(long, default_value = "fp8", requires = "draft")]
+    draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
 }
 #[derive(Deserialize)]
 struct Set {
@@ -234,11 +241,20 @@ pub fn run(args: Args) -> Result<()> {
     } else {
         0
     };
+    let sequences = if args.sweep_widths { 2 + args.head_rows } else if args.prefix_check_at.is_some() { 2 } else { 1 };
+    let drafter = args.draft.as_deref().map(|snapshot| {
+        use cuteafd_loader_lfm3::families::lfm3::draft::{batch_sequences, DraftRequest, Drafter, NO_BMS};
+        ensure!(formats.full.bms_layout().is_none(), "{NO_BMS}");
+        Drafter::open_at(&cuteafd_loader_lfm3::families::lfm3::Config::parse(&checkpoint)?, &args.snapshot, &DraftRequest {
+            snapshot, ranks: devices.len(), context_slots: sequences, sequences: batch_sequences(sequences), fp8: None,
+            kv_cache: args.draft_kv_cache, prefix_rings: true, sms: library.sm_count()? })
+    }).transpose()?;
     let cap = Capacity {
         rows: unit_capacity(chunk, control.as_ref().map_or(0, |c| c.rows()), compiled_rows)?,
         pages: extra + context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
-        sequences: if args.sweep_widths { 2 + args.head_rows } else if args.prefix_check_at.is_some() { 2 } else { 1 },
+        sequences,
         marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
+        mark_rings: drafter.as_ref().map_or(0, |drafter| drafter.mark_rings),
         context,
         head_rows: args.head_rows,
     };
@@ -251,6 +267,7 @@ pub fn run(args: Args) -> Result<()> {
         crate::shared::decode_graph::DecodeGraphState::effective(args.check_decode_graphs, policy.iter().copied()),
         &programs, devices.len(), formats, cap.rows, cap.head_rows)?;
     let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap, live)?;
+    if let Some(drafter) = &drafter { engine.attach_drafter(&programs, drafter, live)?; }
     if args.check_decode_graphs { engine.enable_graphs(&policy)?; }
     let ffn = control.as_ref().map(|c| c.compare(&engine)).transpose()?;
     if let Some(result) = &ffn {
@@ -260,6 +277,9 @@ pub fn run(args: Args) -> Result<()> {
     let prefix_check = args
         .prefix_check_at
         .map(|n| {
+            if drafter.is_some() {
+                return super::prefix_probe::rings::check(&engine, &prefix, &win.tokens[..context], n, chunk);
+            }
             super::prefix_probe::check(
                 &engine,
                 &prefix,
