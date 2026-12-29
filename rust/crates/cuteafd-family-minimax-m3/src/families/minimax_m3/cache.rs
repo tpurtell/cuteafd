@@ -253,6 +253,14 @@ impl<'a> RequestState<'a> {
     pub fn with_marks(cfg: &MiniMaxM3Config, capacity: RequestCapacity,
         admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax,
         streams: Vec<RequestStreams<'a>>, marks: u32) -> Result<Self> {
+        Self::with_marks_and_dmabuf(cfg, capacity, admitted, streams, marks, false)
+    }
+
+    /// Request storage with optional `dmabuf_kv` (true strictly under `KV_TIER=spark|spark-ddr5`
+    /// when `MiniMaxInputs::dmabuf_kv` admitted `+ DMABUF_AFFINE_OVERALLOC_BYTES` per KV plane).
+    pub fn with_marks_and_dmabuf(cfg: &MiniMaxM3Config, capacity: RequestCapacity,
+        admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax,
+        streams: Vec<RequestStreams<'a>>, marks: u32, dmabuf_kv: bool) -> Result<Self> {
         use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         let capacity = checked_capacity(capacity)?;
         let solved = &admitted.solved;
@@ -345,7 +353,7 @@ impl<'a> RequestState<'a> {
                 .chain(readers.prefill.iter().cloned()).collect();
             let bms = MsaBms::new(&layout, layout.layers, capacity.decode.rows, capacity.execution_rows(), marks)?;
             if let Some(bms) = bms { bms_owners_admitted(admitted, rank, bms, cfg.layers, &range)?; }
-            let bank = Rc::new(PageBank::with_bms(all, cfg, capacity, layout, rope, range, bms)?);
+            let bank = Rc::new(PageBank::with_bms_and_dmabuf(all, cfg, capacity, layout, rope, range, bms, dmabuf_kv)?);
             let step_header = Rc::new(StepHeader::new(Rc::clone(&readers.decode))?);
             let decode = Metadata::with_bms(readers.decode, capacity, false, bms.is_some())?;
             let prefill = readers.prefill.into_iter().map(|stream| Metadata::with_bms(stream, capacity, true, bms.is_some()))
@@ -517,6 +525,13 @@ impl<'a> PageBank<'a> {
     /// A bank with the BMS owners `bms` plans for this rank (exactly `layout`'s BMS pages).
     pub fn with_bms(readers: Vec<Rc<Stream<'a>>>, cfg: &MiniMaxM3Config, capacity: RequestCapacity,
         layout: MsaCache, rope: MsaRope, layers: Range<usize>, bms: Option<MsaBms>) -> Result<Self> {
+        Self::with_bms_and_dmabuf(readers, cfg, capacity, layout, rope, layers, bms, false)
+    }
+
+    /// Bank constructor with optional 4 KiB dma-buf exportable KV planes (`dmabuf_kv == true`
+    /// strictly under `KV_TIER=spark|spark-ddr5`, matching `MiniMaxInputs::dmabuf_kv`).
+    pub fn with_bms_and_dmabuf(readers: Vec<Rc<Stream<'a>>>, cfg: &MiniMaxM3Config, capacity: RequestCapacity,
+        layout: MsaCache, rope: MsaRope, layers: Range<usize>, bms: Option<MsaBms>, dmabuf_kv: bool) -> Result<Self> {
         ensure!(bms.map(|bms| bms.layout) == layout.kv_layout.bms() && bms.is_none_or(|bms| bms.layers == layout.layers
             && bms.kv_heads == layout.kv_heads() && bms.slots == layout.requests
             && bms.decode_rows == capacity.decode.rows && bms.launch_rows == capacity.execution_rows()),
@@ -545,9 +560,19 @@ impl<'a> PageBank<'a> {
                 let (layer, plane) = suffix.split_once('.').context("MiniMax cache plane name")?;
                 format!("layer.{}.{}", layers.start + layer.parse::<usize>()?, plane)
             } else { local };
-            let tag = if name.starts_with("layer.") { Tag::kv("minimax/kv") }
+            let is_kv = name.starts_with("layer.");
+            let tag = if is_kv { Tag::kv("minimax/kv") }
                 else { Tag::workspace("minimax/cache") };
-            planes.insert(name, Rc::new(Allocation::new(device, usize::try_from(bytes)?, tag)?));
+            let logical = usize::try_from(bytes)?;
+            let allocation = if dmabuf_kv && is_kv {
+                let raw = logical
+                    .checked_add(cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES)
+                    .context("MiniMax KV dmabuf raw overflow")?;
+                Allocation::dmabuf_exportable_exact_raw(device, logical, raw, tag)?
+            } else {
+                Allocation::new(device, logical, tag)?
+            };
+            planes.insert(name, Rc::new(allocation));
         }
         let cos_sin = Rc::new(Allocation::new(device, usize::try_from(rope.buffers()[0].1)?,
             Tag::workspace("minimax/rope"))?);
@@ -590,6 +615,15 @@ impl<'a> PageBank<'a> {
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.planes.values().cloned().chain([Rc::clone(&self.cos_sin)])
             .chain(self.bms.iter().flat_map(|bms| bms.owners.values().cloned())).collect()
+    }
+    /// Only the per-layer paged KV/index planes (`layer.*`) referenced by `page_segments`
+    /// (4 KiB dma-buf exportable when `dmabuf_kv == true`, excluding non-KV metadata/tables).
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.planes
+            .iter()
+            .filter(|(name, _)| name.starts_with("layer."))
+            .map(|(_, alloc)| Rc::clone(alloc))
+            .collect()
     }
     pub fn plane(&self, name: &str) -> Result<Buffer> {
         self.planes.get(name).map(|owner| owner.buffer)

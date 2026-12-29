@@ -205,6 +205,15 @@ impl<'a> CudaCopyEngine<'a> {
         Ok(())
     }
 
+    /// Returns the unique owning CUDA `device_id` for registered `range`, failing closed if
+    /// unregistered or crossing GPU ownership.
+    pub fn device_id_for_range(&self, range: DeviceRange) -> Result<i32> {
+        match &self.regions {
+            Some(regions) => regions.single_device(range),
+            None => Ok(self.template.device_id),
+        }
+    }
+
     /// Registrations and retained references borrow named device owners; do not charge them twice.
     pub fn allocation_receipts(&self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {

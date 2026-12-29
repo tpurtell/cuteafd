@@ -33,24 +33,36 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
     prefix.kv_tier = args.kv_tier;
     prefix.host_cache_bytes = args.host_cache_bytes;
     prefix.check_kv_tier(caps, canonical, &format!("family {canonical}"))?;
+    if mode.uses_spark() {
+        let effective_sparks = args.spark_ranks.unwrap_or(args.available_sparks);
+        anyhow::ensure!(
+            effective_sparks > 0,
+            "KV_TIER={} for family {canonical} requires at least one Spark rank for #1519 Spark \
+             KV vaults (got 0 Sparks; use --kv-tier host-ddr5 or --kv-tier off)",
+            mode.label()
+        );
+    }
     if canonical == "hy4" && args.kv.mla.is_bms() {
         anyhow::bail!(
-            "KV_TIER=host-ddr5 is not supported for hy4 BMS open-page launches (MLA_KV_CACHE={}); \
+            "KV_TIER={} is not supported for hy4 BMS open-page launches (MLA_KV_CACHE={}); \
              vaulted mark payloads are not yet implemented (#1521)",
+            mode.label(),
             args.kv.mla
         );
     }
     if canonical == "minimax_m3" {
         if args.kv.minimax.bms().is_some() {
             anyhow::bail!(
-                "KV_TIER=host-ddr5 is not supported for minimax_m3 BMS open-page launches; \
-                 vaulted mark payloads are not yet implemented (#1521)"
+                "KV_TIER={} is not supported for minimax_m3 BMS open-page launches; \
+                 vaulted mark payloads are not yet implemented (#1521)",
+                mode.label()
             );
         }
         if !args.no_speculator && args.speculator != "off" {
             anyhow::bail!(
-                "KV_TIER=host-ddr5 on minimax_m3 requires SPECULATOR=off (dSpark drafter carries \
-                 positional window marks; vaulted mark payloads are not yet implemented; #1521)"
+                "KV_TIER={} on minimax_m3 requires SPECULATOR=off (dSpark drafter carries \
+                 positional window marks; vaulted mark payloads are not yet implemented; #1521)",
+                mode.label()
             );
         }
     }
@@ -62,14 +74,17 @@ fn plan_kv_tier_unqualified_warning(
     family: &str,
     attention: cuteafd_loader_placement::placement::AttentionPlacement,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
-    let tier = args.kv_tier.into_mode().backing_tier()?;
+    let mode = args.kv_tier.into_mode();
+    if !mode.is_enabled() {
+        return None;
+    }
     let desc = cuteafd_core::prefix::family_kv_tier_descriptor(family)?;
     let parity = desc.family == "hy4"
         && args.rtx == 2
         && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     Some(cuteafd_core::prefix::kv_tier_unqualified_warning(
         desc.family,
-        tier.label(),
+        mode.label(),
         desc.page_kind,
         parity,
     ))
@@ -161,6 +176,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
                 },
                 host_cache_placement: args.host_cache_placement.into_mode(),
+                kv_tier: args.kv_tier.into_plan_mode(),
                 engram_placement: args.engram_placement.into_mode(),
                 engram_warm: args.engram_warm,
                 media_cache_bytes: args.media_cache_bytes,
@@ -10210,53 +10226,80 @@ mod tests {
             assert!(plan_kv_tier_unqualified_warning(&off, d.family, AttentionPlacement::Heads).is_none());
         }
 
-        // `hy4` non-BMS + `--kv-tier host-ddr5`: succeeds and derives `parity` from resolved
-        // `AttentionPlacement::Context` (NOT raw `--attention-placement auto`).
-        let hy4_ok = parse(&["--kv-tier", "host-ddr5", "--rtx", "2"]);
-        validate_plan_kv_tier(&hy4_ok, "hy4").unwrap();
-        let w_ctx = plan_kv_tier_unqualified_warning(&hy4_ok, "hy4", AttentionPlacement::Context)
-            .expect("unverified warning");
-        assert_eq!(w_ctx.area, "kv_tier");
-        assert_eq!(w_ctx.family, "hy4");
-        assert!(
-            w_ctx.cell.contains("tier=host_ddr5")
-                && w_ctx.cell.contains("parity=true")
-                && w_ctx.cell.contains("tracking=#1521"),
-            "{}",
-            w_ctx.cell
-        );
-        let w_heads = plan_kv_tier_unqualified_warning(&hy4_ok, "hy4", AttentionPlacement::Heads)
-            .expect("unverified warning");
-        assert!(w_heads.cell.contains("parity=false"), "{}", w_heads.cell);
+        // `hy4` non-BMS + `--kv-tier host-ddr5|ddr5|spark|spark-ddr5`: succeeds and derives
+        // `parity` from resolved `AttentionPlacement::Context` (NOT raw `--attention-placement auto`).
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let hy4_ok = parse(&["--kv-tier", mode_flag, "--rtx", "2"]);
+            validate_plan_kv_tier(&hy4_ok, "hy4").unwrap();
+            let w_ctx = plan_kv_tier_unqualified_warning(&hy4_ok, "hy4", AttentionPlacement::Context)
+                .expect("unverified warning");
+            assert_eq!(w_ctx.area, "kv_tier");
+            assert_eq!(w_ctx.family, "hy4");
+            assert!(
+                w_ctx.cell.contains(&format!("tier={expected_label}"))
+                    && w_ctx.cell.contains("parity=true")
+                    && w_ctx.cell.contains("tracking=#1521"),
+                "{}",
+                w_ctx.cell
+            );
+            let w_heads = plan_kv_tier_unqualified_warning(&hy4_ok, "hy4", AttentionPlacement::Heads)
+                .expect("unverified warning");
+            assert!(w_heads.cell.contains("parity=false"), "{}", w_heads.cell);
+        }
 
-        // `hy4` BMS + `--kv-tier host-ddr5`: fails closed.
-        let mut hy4_bms = parse(&["--kv-tier", "host-ddr5"]);
-        hy4_bms.kv.mla = cuteafd_core::MlaKvLayout::I4m;
-        assert!(validate_plan_kv_tier(&hy4_bms, "hy4").is_err());
+        // `hy4` with 0 Sparks fails closed for `spark` and `spark-ddr5`.
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let zero_sparks = parse(&["--kv-tier", spark_mode, "--spark-ranks", "0"]);
+            assert!(
+                validate_plan_kv_tier(&zero_sparks, "hy4").is_err(),
+                "{spark_mode} with 0 Sparks must fail closed"
+            );
+        }
 
-        // `minimax_m3` non-BMS with SPECULATOR=off (including config-resolved off): succeeds;
-        // with dSpark drafter: fails closed.
-        let mut mm_ok = parse(&["--kv-tier", "host-ddr5"]);
-        let mut mm_cfg = std::collections::BTreeMap::new();
-        mm_cfg.insert("SPECULATOR".into(), "off".into());
-        resolve_speculator(&mut mm_ok, std::path::Path::new("."), "minimax_m3", &mm_cfg).unwrap();
-        assert_eq!(mm_ok.speculator, "off");
-        validate_plan_kv_tier(&mm_ok, "minimax_m3").unwrap();
-        assert_eq!(
-            plan_kv_tier_unqualified_warning(&mm_ok, "minimax_m3", AttentionPlacement::Heads)
-                .unwrap()
-                .family,
-            "minimax_m3"
-        );
+        // `hy4` BMS + `--kv-tier host-ddr5|spark|spark-ddr5`: fails closed.
+        for mode_flag in ["host-ddr5", "spark", "spark-ddr5"] {
+            let mut hy4_bms = parse(&["--kv-tier", mode_flag]);
+            hy4_bms.kv.mla = cuteafd_core::MlaKvLayout::I4m;
+            assert!(validate_plan_kv_tier(&hy4_bms, "hy4").is_err());
+        }
 
-        let mut mm_draft = parse(&["--kv-tier", "host-ddr5"]);
-        mm_draft.speculator = "dspark".into();
-        assert!(validate_plan_kv_tier(&mm_draft, "minimax_m3").is_err());
+        // `minimax_m3` non-BMS with SPECULATOR=off (including config-resolved off): succeeds across
+        // host-ddr5/ddr5/spark/spark-ddr5; with dSpark drafter or 0 Sparks: fails closed.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let mut mm_ok = parse(&["--kv-tier", mode_flag]);
+            let mut mm_cfg = std::collections::BTreeMap::new();
+            mm_cfg.insert("SPECULATOR".into(), "off".into());
+            resolve_speculator(&mut mm_ok, std::path::Path::new("."), "minimax_m3", &mm_cfg).unwrap();
+            assert_eq!(mm_ok.speculator, "off");
+            validate_plan_kv_tier(&mm_ok, "minimax_m3").unwrap();
+            let w = plan_kv_tier_unqualified_warning(&mm_ok, "minimax_m3", AttentionPlacement::Heads)
+                .unwrap();
+            assert_eq!(w.family, "minimax_m3");
+            assert!(w.cell.contains(&format!("tier={expected_label}")));
 
-        // Unsupported families and `--kv-tier spark` fail closed.
-        let spark = parse(&["--kv-tier", "spark"]);
-        assert!(validate_plan_kv_tier(&spark, "hy4").is_err());
-        assert!(validate_plan_kv_tier(&hy4_ok, "glm54").is_err());
-        assert!(validate_plan_kv_tier(&hy4_ok, "deepseek_v41").is_err());
+            let mut mm_draft = parse(&["--kv-tier", mode_flag]);
+            mm_draft.speculator = "dspark".into();
+            assert!(validate_plan_kv_tier(&mm_draft, "minimax_m3").is_err());
+        }
+        let mut mm_zero_sparks = parse(&["--kv-tier", "spark", "--spark-ranks", "0"]);
+        mm_zero_sparks.speculator = "off".into();
+        assert!(validate_plan_kv_tier(&mm_zero_sparks, "minimax_m3").is_err());
+
+        // Unsupported families fail closed for ALL enabled KV_TIER modes (including spark & spark-ddr5).
+        for mode_flag in ["host-ddr5", "ddr5", "spark", "spark-ddr5"] {
+            let arg = parse(&["--kv-tier", mode_flag]);
+            assert!(validate_plan_kv_tier(&arg, "glm54").is_err());
+            assert!(validate_plan_kv_tier(&arg, "deepseek_v41").is_err());
+        }
     }
 }

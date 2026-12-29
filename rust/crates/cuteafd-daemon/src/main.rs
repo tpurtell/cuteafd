@@ -277,6 +277,20 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         let context = format!("family {family}");
         prefix.check_spark_placement(caps, &context)?;
         prefix.check_kv_tier(caps, family, &context)?;
+        if prefix.kv_tier.into_mode().uses_spark() {
+            let spark_peers = match command {
+                Commands::ServeHy4(args) => Some(args.peers.len()),
+                Commands::ServeMinimax(args) => Some(args.peers.len()),
+                _ => None,
+            };
+            if let Some(0) = spark_peers {
+                anyhow::bail!(
+                    "KV_TIER={} for {context} requires at least one Spark peer (--peers) for \
+                     #1519 Spark KV vaults (got 0 peers; use --kv-tier host-ddr5 or --kv-tier off)",
+                    prefix.kv_tier.into_mode().label()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -918,26 +932,71 @@ mod media_defaults_tests {
             let off_cmd = super::cli::Cli::try_parse_from(off_argv)?.command;
             super::validate_command_host_cache_placement(&off_cmd)?;
 
-            // Explicit `spark` fails closed on every family until Spark #1519 vault serving is wired.
-            let mut spark_argv = vec![
-                "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
-                "--kv-tier", "spark",
-            ];
-            spark_argv.extend_from_slice(&extra);
-            let spark_cmd = super::cli::Cli::try_parse_from(spark_argv)?.command;
-            let spark_err = super::validate_command_host_cache_placement(&spark_cmd)
-                .expect_err(&format!("{sub} --kv-tier spark must fail closed"));
-            let spark_msg = format!("{spark_err:#}");
-            assert!(
-                spark_msg.contains("supports_kv_tier_serving")
-                    && spark_msg.contains(&format!("family {expected_family}")),
-                "{sub} --kv-tier spark: unexpected error {spark_msg}"
-            );
+            // Explicit `spark` and `spark-ddr5` / `spark_ddr5` match the declarative 23-family
+            // catalog: Spark-capable families pass startup validation with Spark peers (and
+            // positive HOST_CACHE_BYTES for spark-ddr5) while failing closed with 0 Spark peers
+            // or HOST_CACHE_BYTES=0; all other families fail closed at startup!
+            for mode in ["spark", "spark-ddr5", "spark_ddr5"] {
+                let mut spark_argv = vec![
+                    "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                    "--kv-tier", mode,
+                ];
+                spark_argv.extend_from_slice(&extra);
+                let spark_cmd = super::cli::Cli::try_parse_from(spark_argv)?.command;
+                if desc.supports_kv_tier_spark {
+                    // Without --peers, Spark modes MUST fail closed at startup.
+                    let no_peer_err = super::validate_command_host_cache_placement(&spark_cmd)
+                        .expect_err(&format!("{sub} --kv-tier {mode} with 0 peers must fail closed"));
+                    assert!(
+                        format!("{no_peer_err:#}").contains("Spark peer"),
+                        "{sub} --kv-tier {mode}: {no_peer_err:#}"
+                    );
+                    // With Spark peers, succeeds (with positive HOST_CACHE_BYTES for spark-ddr5).
+                    let mut with_peers_argv = vec![
+                        "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                        "--kv-tier", mode, "--peers", "10.55.0.1:19441",
+                    ];
+                    with_peers_argv.extend_from_slice(&extra);
+                    let with_peers_cmd = super::cli::Cli::try_parse_from(with_peers_argv)?.command;
+                    super::validate_command_host_cache_placement(&with_peers_cmd)?;
+                    if mode != "spark" {
+                        let mut zero_argv = vec![
+                            "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                            "--kv-tier", mode, "--peers", "10.55.0.1:19441",
+                            "--host-cache-bytes", "0",
+                        ];
+                        zero_argv.extend_from_slice(&extra);
+                        let zero_cmd = super::cli::Cli::try_parse_from(zero_argv)?.command;
+                        let zero_err = super::validate_command_host_cache_placement(&zero_cmd)
+                            .expect_err(&format!("{sub} --kv-tier {mode} --host-cache-bytes 0 must fail closed"));
+                        assert!(format!("{zero_err:#}").contains("HOST_CACHE_BYTES"), "{zero_err:#}");
+                    } else {
+                        // Pure `--kv-tier spark` accepts `--host-cache-bytes 0`!
+                        let mut zero_argv = vec![
+                            "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                            "--kv-tier", "spark", "--peers", "10.55.0.1:19441",
+                            "--host-cache-bytes", "0",
+                        ];
+                        zero_argv.extend_from_slice(&extra);
+                        let zero_cmd = super::cli::Cli::try_parse_from(zero_argv)?.command;
+                        super::validate_command_host_cache_placement(&zero_cmd)?;
+                    }
+                } else {
+                    let spark_err = super::validate_command_host_cache_placement(&spark_cmd)
+                        .expect_err(&format!("{sub} --kv-tier {mode} must fail closed"));
+                    let spark_msg = format!("{spark_err:#}");
+                    assert!(
+                        spark_msg.contains("supports_kv_tier_serving")
+                            && spark_msg.contains(&format!("family {expected_family}")),
+                        "{sub} --kv-tier {mode}: unexpected error {spark_msg}"
+                    );
+                }
+            }
 
-            // Explicit `host-ddr5` / `host_ddr5` matches the declarative 23-family catalog:
+            // Explicit `host-ddr5` / `host_ddr5` / `ddr5` matches the declarative 23-family catalog:
             // supported mark-free families pass startup check with positive HOST_CACHE_BYTES and
             // fail closed on HOST_CACHE_BYTES=0; all other families fail closed at startup!
-            for mode in ["host-ddr5", "host_ddr5"] {
+            for mode in ["host-ddr5", "host_ddr5", "ddr5"] {
                 let mut argv = vec![
                     "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                     "--kv-tier", mode,

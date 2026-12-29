@@ -283,14 +283,21 @@ pub trait Backend<'a> {
     /// - When `args.kv_tier == Off` (default), the scheduler never calls this hook (zero overhead,
     ///   100% unchanged v10 serving).
     /// - When `args.kv_tier != Off`, returning `Ok(None)` fails closed before readiness so an
-    ///   explicit `--kv-tier spark|host-ddr5` request can never silently degrade to disabled mode.
+    ///   explicit `--kv-tier spark|spark-ddr5|host-ddr5|ddr5` request can never silently degrade
+    ///   to disabled mode.
     fn build_kv_tier_runtime(
         &self,
         args: &PrefixArgs,
         family: &Self::Prefix,
         cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
     ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>> {
-        crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache)
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_for_library(
+            args,
+            self.library(),
+            family,
+            cache,
+            None,
+        )
     }
 }
 

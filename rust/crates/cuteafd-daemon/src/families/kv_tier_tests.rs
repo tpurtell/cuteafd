@@ -112,9 +112,22 @@ fn all_23_families_declare_explicit_kv_tier_spec_and_match_catalog() {
             desc.supports_kv_tier_host_ddr5 || desc.supports_kv_tier_spark,
             "{family}"
         );
+        assert_eq!(caps.supports_kv_tier_spark, desc.supports_kv_tier_spark, "{family}");
 
-        // Supported host_ddr5 families must wire `HostCopyEngine::prepare_for_kv_tier` in backend.rs.
-        if desc.supports_kv_tier_host_ddr5 {
+        // Supported families must wire `HostCopyEngine::prepare_for_kv_tier` in backend.rs and
+        // declare their exact supported tier in PrefixFamily::kv_tier_spec.
+        if desc.supports_kv_tier_spark {
+            let backend_src = source_paths::read_family_source(family, "backend.rs");
+            assert!(
+                backend_src.contains("HostCopyEngine::prepare_for_kv_tier")
+                    && backend_src.contains("build_shared_kv_tier_runtime_with_spark"),
+                "Spark KV-tier family {family}/backend.rs must wire prepare_for_kv_tier + build_shared_kv_tier_runtime_with_spark"
+            );
+            assert!(
+                src.contains("supported_spark_and_host_ddr5("),
+                "Spark KV-tier family {family}/{rel} must return FamilyKvTierSpec::supported_spark_and_host_ddr5 on mark-free configs"
+            );
+        } else if desc.supports_kv_tier_host_ddr5 {
             let backend_src = source_paths::read_family_source(family, "backend.rs");
             assert!(
                 backend_src.contains("HostCopyEngine::prepare_for_kv_tier"),
@@ -126,8 +139,8 @@ fn all_23_families_declare_explicit_kv_tier_spec_and_match_catalog() {
             );
         } else {
             assert!(
-                !src.contains("supported_host_ddr5("),
-                "unsupported family {family}/{rel} must NEVER claim supported_host_ddr5"
+                !src.contains("supported_host_ddr5(") && !src.contains("supported_spark_and_host_ddr5("),
+                "unsupported family {family}/{rel} must NEVER claim supported_host_ddr5 or supported_spark_and_host_ddr5"
             );
         }
     }
@@ -208,13 +221,23 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         let parity = page_owners == PageOwners::Parity;
         let has_draft = draft_bytes > 0 || draft_page_bytes > 0;
         let spec = if expect_supported {
-            FamilyKvTierSpec::supported_host_ddr5(
-                desc.family,
-                desc.page_kind,
-                page_rows as u16,
-                parity,
-                false,
-            )
+            if desc.supports_kv_tier_spark {
+                FamilyKvTierSpec::supported_spark_and_host_ddr5(
+                    desc.family,
+                    desc.page_kind,
+                    page_rows as u16,
+                    parity,
+                    false,
+                )
+            } else {
+                FamilyKvTierSpec::supported_host_ddr5(
+                    desc.family,
+                    desc.page_kind,
+                    page_rows as u16,
+                    parity,
+                    false,
+                )
+            }
         } else {
             FamilyKvTierSpec::unsupported(
                 desc.family,
@@ -240,13 +263,16 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         let off_args = PrefixArgs::sidecar_device_only(2);
         assert!(build_shared_kv_tier_runtime(&off_args, &harness, &mut cache)?.is_none());
 
-        // `KV_TIER=spark` ALWAYS fails closed until Spark #1519 vault staging is wired.
-        let mut spark_args = PrefixArgs::sidecar_device_only(2);
-        spark_args.kv_tier = KvTierModeArg::Spark;
-        assert!(
-            build_shared_kv_tier_runtime(&spark_args, &harness, &mut cache).is_err(),
-            "{family} must fail closed on KV_TIER=spark"
-        );
+        // `KV_TIER=spark` and `KV_TIER=spark-ddr5` fail closed without a connected Spark engine
+        // (and on every unsupported family/config with its actionable #1521 reason).
+        for spark_mode in [KvTierModeArg::Spark, KvTierModeArg::SparkDdr5] {
+            let mut spark_args = PrefixArgs::sidecar_device_only(2);
+            spark_args.kv_tier = spark_mode;
+            assert!(
+                build_shared_kv_tier_runtime(&spark_args, &harness, &mut cache).is_err(),
+                "{family} must fail closed on KV_TIER={spark_mode:?} without Spark transport"
+            );
+        }
 
         // `KV_TIER=host-ddr5` fails closed for every unsupported family/config with actionable reason
         // (and for supported configs without a prepared CudaCopyEngine, fails closed on missing host engine).

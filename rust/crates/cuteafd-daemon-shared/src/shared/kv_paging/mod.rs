@@ -64,11 +64,14 @@ pub use manager::{
     VaultedSnapshot, VaultedUnit,
 };
 pub use serve::{
-    build_shared_kv_tier_runtime, BeginRestoreOutcome, CudaPrefixHostVault, EvictStepResult,
-    KvTierPageMapper, KvTierRuntime, KvTierServingStats, OwnedSparkServingVault,
-    PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant, ServingVault,
-    SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport, SparkPrefixServingVault,
-    StepProgressReport, VaultedPrefixMatch, VaultedSnapshotMeta,
+    build_shared_kv_tier_runtime, build_shared_kv_tier_runtime_for_library,
+    build_shared_kv_tier_runtime_with_spark, build_spark_kv_tier_runtime_with_engine,
+    default_spark_vault_limits, BeginRestoreOutcome, CudaPrefixHostVault, EvictStepResult,
+    KvTierPageMapper, KvTierRuntime, KvTierServingStats, OwnedCudaPrefixHostVault,
+    OwnedSparkServingVault, PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant,
+    ServingVault, SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport,
+    SparkKvTierFactoryConfig, SparkPrefixServingVault, StepProgressReport, VaultedPrefixMatch,
+    VaultedSnapshotMeta,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,
@@ -88,8 +91,11 @@ pub use vault::{
 pub enum KvTierMode {
     #[default]
     Off,
-    /// Spark `#1519` RDMA KV vault (default second home on Spark clusters per `#48274`).
+    /// Spark `#1519` RDMA KV vault only (default second home on Spark clusters per `#48274`).
     Spark,
+    /// Spark `#1519` RDMA KV vault primary with coordinator Host DDR5 pinned fallback within
+    /// `HOST_CACHE_BYTES`.
+    SparkDdr5,
     /// Host DDR5 pinned backing (within existing host allowance or explicit opt-in).
     HostDdr5,
 }
@@ -99,11 +105,44 @@ impl KvTierMode {
         !matches!(self, Self::Off)
     }
 
+    pub const fn uses_spark(self) -> bool {
+        matches!(self, Self::Spark | Self::SparkDdr5)
+    }
+
+    pub const fn uses_host_ddr5(self) -> bool {
+        matches!(self, Self::SparkDdr5 | Self::HostDdr5)
+    }
+
     pub const fn backing_tier(self) -> Option<BackingTier> {
         match self {
             Self::Off => None,
-            Self::Spark => Some(BackingTier::SparkRdma),
+            Self::Spark | Self::SparkDdr5 => Some(BackingTier::SparkRdma),
             Self::HostDdr5 => Some(BackingTier::HostDdr5),
+        }
+    }
+
+    pub const fn fallback_tier(self) -> Option<BackingTier> {
+        match self {
+            Self::SparkDdr5 => Some(BackingTier::HostDdr5),
+            Self::Off | Self::Spark | Self::HostDdr5 => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Spark => "spark",
+            Self::SparkDdr5 => "spark_ddr5",
+            Self::HostDdr5 => "host_ddr5",
+        }
+    }
+
+    pub const fn into_plan_mode(self) -> cuteafd_core::prefix::KvTierPlanMode {
+        match self {
+            Self::Off => cuteafd_core::prefix::KvTierPlanMode::Off,
+            Self::Spark => cuteafd_core::prefix::KvTierPlanMode::Spark,
+            Self::SparkDdr5 => cuteafd_core::prefix::KvTierPlanMode::SparkDdr5,
+            Self::HostDdr5 => cuteafd_core::prefix::KvTierPlanMode::HostDdr5,
         }
     }
 }
