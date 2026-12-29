@@ -406,6 +406,7 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
     };
     let world = SparkWorld::canonical(SPARKS)?;
     let mut served = vec![0; GEOMETRY.experts as usize];
+    let mut splits = 0;
     for rank in 0..SPARKS {
         let modules = ActivationClass::ALL.map(|held| {
             let directory = bank.spark_dir(held, rank);
@@ -451,6 +452,14 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
                 let launches: Vec<_> = modules[held].iter().flat_map(|module| Fixture::take_exl3_launches(module).unwrap()).collect();
                 let routed: Vec<_> = launches.iter().filter(|launch| launch.kind == 'r').collect();
                 assert_eq!(routed.iter().map(|launch| launch.rows).sum::<usize>(), rows as usize, "{case}: {routed:?}");
+                if extent.is_none() && rows == 100 {
+                    // Both launches use the same m64 module, so the fixture records them in execution order.
+                    let [head, tail] = routed.as_slice() else { anyhow::bail!("{case}: expected two launches, got {routed:?}") };
+                    assert_eq!((head.rows, tail.rows), (64, 36), "{case}");
+                    let id_bytes = head.rows * TOPK as usize * std::mem::size_of::<i32>();
+                    assert_eq!(tail.ptrs[0], head.ptrs[0] + id_bytes, "{case}: second launch expert IDs");
+                    splits += 1;
+                }
                 // SAFETY: the stand-in's device memory is host memory; the worker keeps these numbers until its next request.
                 let ids = unsafe { std::slice::from_raw_parts(routed[0].ptrs[0] as *const i32, (rows * TOPK) as usize) };
                 let (_, weights_buf) = worker.census_views().into_iter().find(|(n, _)| n == "input.route_weights")
@@ -472,6 +481,8 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
             }
         }
     }
+    // Decode runs 100 rows as 64 and 36: two calls in two layers on every Spark.
+    assert_eq!(splits, 2 * 2 * SPARKS);
     // Two owners, two layers, the two Sparks of a pair and both kinds of reply: every route was run 16 times.
     let mut asked = vec![0; GEOMETRY.experts as usize];
     for route in 0..64 * TOPK { asked[spread(route) as usize] += 16; }
