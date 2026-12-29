@@ -4678,14 +4678,14 @@ mod media_bypass_tests {
         label: &str,
     ) -> Option<std::result::Result<InferenceChunk, NativeFailure>> {
         loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for event ({label})"
+            );
             match ev.try_recv() {
                 Ok(item) => return Some(item),
                 Err(mpsc::error::TryRecvError::Disconnected) => return None,
                 Err(mpsc::error::TryRecvError::Empty) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "timed out waiting for event ({label})"
-                    );
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
