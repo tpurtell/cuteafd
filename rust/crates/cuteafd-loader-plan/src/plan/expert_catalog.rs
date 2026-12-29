@@ -67,6 +67,9 @@ pub fn read_expert_catalog_with_families(
             }
         }
     }
+    if config.get("model_type").and_then(serde_json::Value::as_str) == Some("bailing_moe_v3_vl") {
+        anyhow::bail!("Ling-3.2-flash is no longer supported; serve inclusionAI/Ling-3.3-flash");
+    }
     if config.get("text_config").is_some() {
         return match checkpoint.filter(|_| is_v41_exl3(config)) {
             Some(checkpoint) => read_v41_exl3_catalog(checkpoint),

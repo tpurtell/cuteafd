@@ -3336,7 +3336,7 @@ mod tests {
                     ReferenceSource::Local { snapshot: Some(dir), digest: "" }).map_err(|e| format!("{e:#}"));
                 check(reference(root, "ling33")).unwrap();
                 assert!(check(reference(root, "ling3")).unwrap_err().contains("family"));
-                assert!(check(reference(crate::fidelity_dataset::LING3_ROOT, "ling33")).unwrap_err().contains("source.repo"));
+                assert!(check(reference("inclusionAI/Ling-3.2-flash", "ling33")).unwrap_err().contains("source.repo"));
             }
             let precision = crate::fidelity_precision::resolve("local/Ling-3.3-flash-FITQ2", Some(dir), &json!([]), root, None).unwrap();
             assert_eq!((precision.expert_bpw, precision.tier.bars()), (bits, limits));

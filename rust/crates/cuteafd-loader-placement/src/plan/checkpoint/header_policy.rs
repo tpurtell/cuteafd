@@ -93,8 +93,6 @@ fn model_type(config: &Value) -> Option<&str> {
 /// The checkpoints that share the `model_type` `bailing_moe_v3_vl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LingModel {
-    /// Ling-3.2-flash.
-    Flash32,
     /// Ling-3.3-flash.
     Flash33,
     /// Ling-3.3-flash-dspark, the drafter of Ling-3.3-flash.
@@ -105,9 +103,9 @@ pub enum LingModel {
 pub const LING33_DRAFTER: &str = "this is Ling-3.3-flash-dspark, the drafter of Ling-3.3-flash and not a model to serve; \
     serve inclusionAI/Ling-3.3-flash";
 
-/// Which Ling checkpoint this is, `None` for any other model. Every place that tells them apart asks here, and
-/// `family_of` in `scripts/lib/checkpoint-family.py` is the same rule. The drafter comes first: it also carries the
-/// whole `text_config` of Ling-3.3-flash.
+/// Which Ling-3.3 checkpoint this is, `None` for any other model (including retired Ling-3.2-flash).
+/// Every place that tells them apart asks here, and `family_of` in `scripts/lib/checkpoint-family.py` is the same rule.
+/// The drafter comes first: it also carries the whole `text_config` of Ling-3.3-flash.
 pub fn ling_model(config: &Value) -> Option<LingModel> {
     if model_type(config) != Some("bailing_moe_v3_vl") {
         return None;
@@ -117,12 +115,12 @@ pub fn ling_model(config: &Value) -> Option<LingModel> {
     }
     let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
     let sparse = text.get("index_compress_ratio").and_then(Value::as_f64).is_some_and(|ratio| ratio > 1.0);
-    Some(if sparse { LingModel::Flash33 } else { LingModel::Flash32 })
+    sparse.then_some(LingModel::Flash33)
 }
 
-/// Whether `family` is one of the two Ling models to serve, which share their routed layers and KDA state.
+/// Whether `family` is the served Ling family (`ling33`).
 pub fn is_ling_family(family: &str) -> bool {
-    matches!(family, "ling3" | "ling33")
+    family == "ling33"
 }
 
 pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
@@ -382,7 +380,7 @@ pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
         || model_type(config) == Some("hy_v4_flash")
         || has_arch(config, "HYV4VLForConditionalGeneration")
         || model_type(config) == Some("hy_v4_vl")
-        || matches!(ling_model(config), Some(LingModel::Flash32 | LingModel::Flash33))
+        || ling_model(config) == Some(LingModel::Flash33)
     {
         return Some(&["lm_head"]);
     }
@@ -507,7 +505,6 @@ pub fn detect_family_id(config: &Value) -> Option<&'static str> {
     }
     if let Some(ling) = ling_model(config) {
         return Some(match ling {
-            LingModel::Flash32 => "ling3",
             LingModel::Flash33 => "ling33",
             LingModel::Drafter33 => "dspark",
         });
@@ -594,53 +591,6 @@ pub fn fp8_routed_activations(checkpoint: &super::Checkpoint) -> anyhow::Result<
         }
         _ => Ok(Vec::new()),
     }
-}
-
-/// Minimal routed geometry metadata of either Ling model derived purely from `config.json`,
-/// matching `Ling3Config::routed_meta()` without depending on Layer-2 `cuteafd-loader-ling3`.
-pub fn ling_routed_meta(config: &Value) -> anyhow::Result<Option<crate::family_options::LingRoutedMeta>> {
-    use anyhow::{ensure, Context};
-    use cuteafd_core::FfnActivation;
-    if !detect_family_id(config).is_some_and(is_ling_family) {
-        return Ok(None);
-    }
-    let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
-    let field = |name: &str| {
-        text.get(name)
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .with_context(|| format!("Ling lacks {name}"))
-    };
-    let layers = field("num_hidden_layers")?;
-    let first_dense = text.get("first_k_dense_replace").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let hidden = field("hidden_size")?;
-    let moe_intermediate = field("moe_intermediate_size")?;
-    let experts = field("num_experts")?;
-    let topk = field("num_experts_per_tok")?;
-    let routed = text["expert_swiglu_limit_list"]
-        .as_array()
-        .context("Ling lacks expert_swiglu_limit_list")?;
-    ensure!(routed.len() == layers, "Ling expert_swiglu_limit_list length mismatch");
-    let layer_activations = (0..layers)
-        .map(|layer| {
-            if layer < first_dense {
-                FfnActivation::SiluFp32Once
-            } else if let Some(limit) = routed[layer].as_f64().filter(|&v| v > 0.0).map(|v| v as f32) {
-                FfnActivation::SiluPostClampFp32Product { limit }
-            } else {
-                FfnActivation::SiluFp32Once
-            }
-        })
-        .collect();
-    Ok(Some(crate::family_options::LingRoutedMeta {
-        layers,
-        first_dense,
-        hidden,
-        moe_intermediate,
-        experts,
-        topk,
-        layer_activations,
-    }))
 }
 
 /// External-drafter GLMs never own the original view's native MTP core.

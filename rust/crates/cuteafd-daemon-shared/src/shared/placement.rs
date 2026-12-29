@@ -181,36 +181,20 @@ impl SparkAdmission {
             // Ergo workers admit the source-locked native registry (see
             // service::validate_topology), not the generic package table,
             // which does not carry Ergo. Expect what the workers load.
-            // Ling ranks hold class banks over each layer's own slice: EXL3 K4
-            // uses BF16 endpoints and official FP8 uses FP8-K32 wire endpoints
-            // with whole 128-row exact LayerShard blocks.
-            let class_banks = cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(catalog);
-            let recipe = if let Some(routed) = class_banks {
-                routed.spark_banks(tp, &working.spark_layers)?;
-                let ingress = routed.format().spark_ingress();
-                ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == ingress),
-                    "Ling {} Spark class banks require {ingress:?} endpoints", routed.format().tag());
-                None
-            } else if geometry.family() == Some("ergo") {
-                Some(cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?)
+            let recipe = if geometry.family() == Some("ergo") {
+                cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?
             } else {
-                Some(cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, &working.spark_layers)?)
+                cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, &working.spark_layers)?
             };
-            let recipe = || recipe.as_ref().context("Spark admission has no package recipe");
             (0..world).map(|rank| {
                 let shard = rank;
                 let layout = if catalog.exl3().is_some() {
                     SparkResidentLayout::Exl3 { world: tp, rank: shard }
                 } else if catalog.fp8().is_some() {
-                    let slicing = if class_banks.is_some() {
-                        cuteafd_loader_placement::formats::fp8_experts::Slicing::Blocks(128)
-                    } else {
-                        recipe()?.slicing
-                    };
-                    SparkResidentLayout::Fp8 { world: tp, rank: shard, slicing }
+                    SparkResidentLayout::Fp8 { world: tp, rank: shard, slicing: recipe.slicing }
                 } else if catalog.nvfp4().is_some() {
                     SparkResidentLayout::Nvfp4 { world: tp, rank: shard,
-                        stored_width: *recipe()?.widths.get(shard).context("Spark recipe has no rank width")? }
+                        stored_width: *recipe.widths.get(shard).context("Spark recipe has no rank width")? }
                 } else { SparkResidentLayout::Native { world: tp, rank: shard } };
                 SparkAssignment::from_catalog(catalog, working, rank, layout, &model.endpoints, model.rings)
                     .with_context(|| format!("Spark admission rank {rank} checkpoint assignment"))

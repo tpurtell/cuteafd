@@ -27,7 +27,6 @@ fn canvas(policy: VideoPolicy, [width, height]: [u32; 2], frames: usize) -> Resu
         "invalid Ling video aspect ratio"
     );
     let (min, total): (f64, f64) = match policy {
-        VideoPolicy::Flash32 => (43_008., 4_718_592.),
         VideoPolicy::Flash33 => (131_072., 33_554_432.),
     };
     // v1_fetch_video uses the temporal budget with a 5% floor. The
@@ -100,12 +99,6 @@ impl super::StillProcessor {
 }
 
 impl SampledClip {
-    /// Use the stream's measured average FPS. Don't substitute a playback
-    /// default, since it would change both sample indices and timestamps.
-    pub fn decode(bytes: Vec<u8>, limits: &MediaLimits, deadline: Instant) -> Result<Self> {
-        Self::decode_for(VideoPolicy::Flash32, bytes, limits, deadline)
-    }
-
     pub fn decode_for(
         policy: VideoPolicy,
         bytes: Vec<u8>,
@@ -117,7 +110,7 @@ impl SampledClip {
             bytes,
             limits,
             deadline,
-            cuteafd_loader_ling3::families::ling3::vision::MAX_MERGED_ROWS,
+            cuteafd_loader_placement::media::ling::MAX_MERGED_ROWS,
         )
     }
 
@@ -238,8 +231,6 @@ impl SampledClip {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
-    use std::{path::Path, process::Command, time::Duration};
 
     #[test]
     fn ling33_refuses_empty_or_oversize_canvas_before_decode() {
@@ -261,92 +252,6 @@ mod tests {
         assert_eq!(canvas(p, [320, 180], 512)?, [512, 288]);
         assert_eq!(canvas(p, [127, 1], 512)?, [4096, 64]);
         assert_eq!(p.video_limits().decoded_bytes, 512 * 4096 * 64 * 3);
-        assert_eq!(
-            VideoPolicy::Flash32.video_limits().decoded_bytes,
-            MediaLimits::default().decoded_bytes
-        );
-        assert_eq!(VideoSampling::new(9000, 30.)?.indices().len(), 32);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "dev-tier: FFmpeg 6.1.1 and pinned Transformers COCO photos"]
-    fn ling_file_clip_matches_v1() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../third_party/transformers/tests/fixtures/tests_samples/COCO");
-        // qualify-glimmer-video.py COCO pans. Reference: independently
-        // decode all RGB24 frames, index in V1 order, resize with OpenCV
-        // 5.1 IPP INTER_CUBIC, hash THWC before temporal padding.
-        for (name, count, indices, digest) in [
-            (
-                "000000004016.png",
-                "8",
-                &[0, 2, 4, 7][..],
-                "c542ea758661130c66e9e326a02803ea875967ad65370a80ec1057a88886ca8d",
-            ),
-            (
-                "000000039769.png",
-                "3",
-                &[0][..],
-                "72f1a794a521aa9ee79f5000360eb53f49d2687decbcd91e1b751aa4f7026994",
-            ),
-            (
-                "apple.jpg",
-                "6",
-                &[0, 2, 5][..],
-                "9625ad2f3600cd9c99748b4ffd2dd705a1b41665dcb6d9f63ead572909234f45",
-            ),
-        ] {
-            let file = tempfile::NamedTempFile::new()?;
-            let status = Command::new("ffmpeg")
-                .args(["-y", "-v", "error", "-loop", "1", "-framerate", "4", "-i"])
-                .arg(root.join(name))
-                .args([
-                    "-vf",
-                    "scale=168:84,crop=112:84:6*n:0",
-                    "-frames:v",
-                    count,
-                    "-c:v",
-                    "mpeg4",
-                    "-f",
-                    "mp4",
-                ])
-                .arg(file.path())
-                .status()?;
-            ensure!(status.success(), "COCO pan generation failed");
-            let bytes = std::fs::read(file.path())?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut limits = MediaLimits::default();
-            let extent = indices.len() * 192 * 256 * 3;
-            // MPEG4 scratch also obeys -max_pixels. A singleton RGB
-            // budget is smaller than that scratch on FFmpeg 6.1.1.
-            if indices.len() > 1 {
-                limits.decoded_bytes = extent;
-            }
-            let sampled = SampledClip::decode(bytes.clone(), &limits, deadline)?;
-            assert_eq!(sampled.sample.indices(), indices);
-            let clip = sampled.clip()?;
-            assert_eq!(clip.frames_hw, [indices.len(), 192, 256]);
-            assert_eq!(clip.timestamps, &[0., 0.5, 1., 1.5][..indices.len()]);
-            assert_eq!(format!("{:x}", Sha256::digest(clip.rgb)), digest, "{name}");
-            if let Some(snapshot) = std::env::var_os("CUTEAFD_LING_VISION_SNAPSHOT") {
-                let root = Path::new(&snapshot);
-                let revision = root.file_name().unwrap().to_str().unwrap();
-                let (processor, _) = super::super::StillProcessor::load(root, revision, 120, 64)?;
-                let template = cuteafd_loader_io::cached_tokenizer(root)?
-                    .encode_ids("<|video_start|><|video_pad|><|video_end|>")?;
-                let (service, reply) = super::super::EncoderService::clip_queue_for_test();
-                let pending = sampled.submit(&processor, &service, &template, 256)?;
-                drop(pending);
-                let (queued, cancelled) = reply(Err(crate::shared::vision::VisionError::Cancelled));
-                assert!(cancelled && std::sync::Arc::ptr_eq(&queued, &sampled.rgb));
-            }
-            limits.decoded_bytes = extent - 1;
-            let refused = SampledClip::decode(bytes, &limits, deadline)
-                .err()
-                .context("over-budget clip accepted")?;
-            assert!(refused.to_string().contains("clip exceeds decode budget"));
-        }
         Ok(())
     }
 }

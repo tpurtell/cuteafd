@@ -1206,7 +1206,7 @@ mod tests {
             !FamilyPrefixCapabilities::for_family("lfm3").supports_spark_kv_vault,
             "lfm3 must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
         );
-        for local_fam in ["glm5", "glm5_flash", "ling3", "step5", "unknown"] {
+        for local_fam in ["glm5", "glm5_flash", "step5", "unknown"] {
             let caps = FamilyPrefixCapabilities::for_family(local_fam);
             assert!(
                 !caps.supports_spark_kv_vault

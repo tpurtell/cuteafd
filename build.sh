@@ -757,7 +757,6 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   -e "CUTEAFD_RELEASE_HY4_AOT=${CUTEAFD_RELEASE_HY4_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_ERNIE55F_AOT=${CUTEAFD_RELEASE_ERNIE55F_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_LFM3_AOT=${CUTEAFD_RELEASE_LFM3_AOT:-ON}" \
-  -e "CUTEAFD_RELEASE_LING3_AOT=${CUTEAFD_RELEASE_LING3_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_ERGO_AOT=${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_QWEN4_MOE_AOT=${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_NEMOCHONK_AOT=${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" \
@@ -976,7 +975,6 @@ docker run --rm --name "$export_container" \
   -e "CUTEAFD_RELEASE_FP8_MOE_BF16_FAMILIES=$bf16_families" \
   -e "CUTEAFD_RELEASE_AUDIO_AOT=$audio_aot" \
   -e "CUTEAFD_RELEASE_VISION_ATTENTION_AOT=${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}" \
-  -e "CUTEAFD_RELEASE_LING3_AOT=${CUTEAFD_RELEASE_LING3_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_ERGO_AOT=${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_QWEN4_MOE_AOT=${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_NEMOCHONK_AOT=${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" \
@@ -1105,17 +1103,8 @@ for host_isa in x86-64-v4; do
 done
 docker cp "$coordinator_container:/opt/cuteafd/lib/exl3" "$repo_root/dist/coordinator/exl3"
 docker cp "$coordinator_container:/opt/cuteafd/lib/fp8" "$repo_root/dist/coordinator/fp8"
-# Ling banks are resolved relative to the role's primary union.
 dist_share=()
 dist_unions=()
-if [[ "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" == ON ]]; then
-  dist_share=(PROGRAMS.json ling3)
-  dist_unions=(coordinator/share/PROGRAMS.json spark-expert/share/PROGRAMS.json)
-  mkdir -p "$repo_root/dist/coordinator/share"
-  for entry in "${dist_share[@]}"; do
-    docker cp "$coordinator_container:/opt/cuteafd/share/$entry" "$repo_root/dist/coordinator/share/$entry"
-  done
-fi
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$repo_root/dist/coordinator/V41_EXPERT_AOT.json"
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$repo_root/dist/coordinator/V41_EXPERT_WORKSPACES"
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json" "$repo_root/dist/coordinator/V41_EXPERT_TP_AOT.json"
@@ -1253,10 +1242,6 @@ for role in coordinator spark-expert; do
 done
 (
   cd "$repo_root/dist"
-  if [[ "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" == ON ]]; then
-    python3 "$repo_root/scripts/build/package-ling3-spark.py" --verify --rtx --manifest coordinator/share/PROGRAMS.json
-    python3 "$repo_root/scripts/build/package-ling3-spark.py" --verify --worlds 2,3,4,6 --manifest spark-expert/share/PROGRAMS.json
-  fi
   sha256sum \
     coordinator/cuteafd coordinator/libcuteafd_native.so coordinator/libcuteafd_kernels.so coordinator/x86-64-v4/cuteafd coordinator/x86-64-v4/libcuteafd_native.so coordinator/V41_EXPERT_AOT.json coordinator/V41_EXPERT_TP_AOT.json coordinator/V41_FP8_AOT.json \
     coordinator/THIRD_PARTY_NOTICES.md \
@@ -1279,10 +1264,6 @@ done
     "${dist_source_manifest[@]}" >SHA256SUMS
   if (( ${#dist_unions[@]} )); then
     sha256sum "${dist_unions[@]}" >>SHA256SUMS
-  fi
-  if [[ "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" == ON ]]; then
-    find coordinator/share/ling3 spark-expert/share/ling3 -type f -print0 |
-      LC_ALL=C sort -z | xargs -0 sha256sum >>SHA256SUMS
   fi
   sha256sum -c SHA256SUMS
 )

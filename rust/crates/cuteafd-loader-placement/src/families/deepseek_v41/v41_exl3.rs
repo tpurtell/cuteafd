@@ -288,19 +288,10 @@ pub struct V41Exl3Manifest {
     pub draft_fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     /// Where the storage layout was read from (always checked against the headers).
     pub storage: Exl3StorageSource,
-    /// Explicit LayerRotation contract, bound only by Ling catalog admission.
-    pub ling3: Option<crate::family_options::LingRoutedMeta>,
     pub resident_bytes: super::v41_exl3_residency::ResidentBytesCache,
 }
 
 impl V41Exl3Manifest {
-    /// The bound Ling routed metadata: its ranks load class banks, not one package ladder.
-    pub fn ling3(&self) -> Option<&crate::family_options::LingRoutedMeta> { self.ling3.as_ref() }
-
-    pub fn set_ling3(&mut self, meta: crate::family_options::LingRoutedMeta) {
-        self.ling3 = Some(meta);
-    }
-
     pub fn codebook(&self) -> cuteafd_loader_io::formats::exl3_storage::Exl3Codebook {
         self.codebook
     }
@@ -902,7 +893,6 @@ fn build_deepseek_v4_manifest(
         draft_fitq2_abi: Default::default(),
         projections,
         storage,
-        ling3: None,
         resident_bytes: Default::default(),
     })
 }

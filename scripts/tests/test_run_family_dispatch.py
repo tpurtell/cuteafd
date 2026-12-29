@@ -4853,195 +4853,6 @@ def test_ling33_refuses_unsupported_settings(tmp_path, setting, message):
     assert "serve-ling33 --snapshot" not in result.stderr
 
 
-LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
-LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
-
-
-def _ling_launch(tmp_path, extra="", *, planned="mtp", base_keys=LING_KEYS, restart=False, physical_gpus=None):
-    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
-    return _family_launch_result(
-        tmp_path, config, LING_MODEL, base_keys + extra, extra_args=("--wip", "ling-test"),
-        extra_env={"STUB_LING_SPECULATOR": planned}, restart=restart, physical_gpus=physical_gpus,
-    )
-
-
-def test_ling_dispatches_with_auto_onboarding_and_sparks(tmp_path):
-    result = _ling_launch(tmp_path, "PREFILL_ROWS=64\nPREFILL_WAVES=3\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    for command in (plan, serve):
-        assert "CUTEAFD_GPU_GRAPH_RESERVE" not in command and "CUTEAFD_GRAPH_TRACE" not in command
-    for flag, value in {"--mla-kv-cache": "fp8", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
-        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
-    assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
-    assert "--rtx-expert-layers" not in plan
-    assert "--speculator mtp" in plan and "--spark-ranks 4" in plan and "--rtx 1" in plan
-    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
-    assert "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" in result.stderr
-    assert _kv_flag(serve, "--peers").count(",") == 3
-    assert "--decode-graphs true" in serve and "--prefix-partial off" in serve
-    # serve-ling3 has no such options on 1 RTX.
-    for flag in ("--embedding-placement", "--attention-precision", "--core-view", "--split-device", "--prefill-packing"):
-        assert flag not in serve, flag
-    assert sum("cuteafd expertd-native" in line for line in lines) == 4
-
-
-def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
-    result = _ling_launch(tmp_path, "SPECULATOR=off\nMLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
-                          "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=12\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    for token in ("--mla-kv-cache i8:i8", "--prefix-cache-mark-mib 256", "--decode-graph-buckets on",
-                  "--rtx-expert-layers 12", "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
-        assert token in serve and token in plan, token
-    assert "--speculator off" in plan and _kv_flag(plan, "--native-mtp-layers") == "0"
-    assert "--draft-policy off" in serve and "--draft-length 2" in serve and "--mtp" not in serve
-
-
-@pytest.mark.parametrize("planned,extra,want_spec,want_depth", [
-    ("mtp", "", "mtp", "3"),
-    ("mtp", "SPECULATOR=auto\n", "mtp", "3"),
-    ("mtp", "SPECULATOR_DEPTH=2\n", "mtp", "2"),
-    ("off", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2"),
-    ("mtp", "SPECULATOR=off\n", "off", "0"),
-    ("mtp", "RTX_GPUS=2\n", "off", "0"),
-    ("mtp", "RTX_GPUS=2\nSPECULATOR=auto\n", "off", "0"),
-    ("mtp", "RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", "mtp", "3"),
-    ("off", "", "off", "0"),
-    ("off", "SPECULATOR=auto\n", "off", "0"),
-])
-def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, planned, extra, want_spec, want_depth):
-    result = _ling_launch(tmp_path, extra, planned=planned)
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    probes = [line for line in lines if "--resolve-settings-only" in line]
-    auto = "SPECULATOR=off" not in extra and "SPECULATOR=mtp" not in extra
-    assert len(probes) == int(auto and "--split-device" not in serve)
-    if probes:
-        probe = probes[0]
-        assert _kv_flag(probe, "--network") == "none"
-        assert _kv_flag(probe, "--checkpoint-model-id") == LING_MODEL
-        assert _kv_flag(probe, "--speculator") == "auto"
-        assert _kv_flag(probe, "--rtx") == _kv_flag(plan, "--rtx") == "1"
-        assert "--config" not in probe and "--deployment" not in probe
-    assert f"--speculator {want_spec}" in plan
-    assert _kv_flag(plan, "--native-mtp-layers") == want_depth
-    if want_spec == "mtp":
-        assert _kv_flag(serve, "--mtp") == want_depth
-    else:
-        assert "--mtp" not in serve
-
-
-@pytest.mark.parametrize("planned,message", [
-    ("auto", "Ling planner did not resolve SPECULATOR=auto"),
-    ("", "Ling could not resolve the checkpoint speculator"),
-])
-def test_ling_refuses_unresolved_auto_before_restart(tmp_path, planned, message):
-    result = _ling_launch(tmp_path, planned=planned, restart=True)
-    assert result.returncode != 0 and message in result.stderr, result.stderr
-    assert "--deployment" not in result.stderr
-    _nothing_stopped(result)
-
-
-def test_ling_unavailable_second_gpu_fails_before_auto_probe(tmp_path):
-    result = _ling_launch(tmp_path, "RTX_GPUS=2\n", physical_gpus=(0,), restart=True)
-    assert result.returncode == 2 and "requires two physical coordinator GPUs" in result.stderr
-    assert "--resolve-settings-only" not in result.stderr and "--deployment" not in result.stderr
-    _nothing_stopped(result)
-
-
-def test_ling_unset_rtx_gpus_on_two_gpu_host_keeps_one_rtx_and_mtp(tmp_path):
-    """Until TP2 is hardware-qualified, leaving RTX_GPUS unset on a 2-GPU host stays on 1 RTX + MTP."""
-    result = _ling_launch(tmp_path, "", base_keys="SPARK_COUNT=4\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "note: ling3 head split is opt-in" in result.stderr
-    assert "--split-device" not in serve
-    assert "--rtx 1" in plan and "--speculator mtp" in plan
-    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
-
-
-@pytest.mark.parametrize("request_key,placement", [
-    ("RTX_GPUS=2", "auto"),
-    ("COORDINATOR_GPUS=1,0", "layers"),
-    ("COORDINATOR_SPLIT=heads", "auto"),
-])
-def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, request_key, placement):
-    result = _ling_launch(tmp_path, f"{request_key}\nATTENTION_PLACEMENT={placement}\nRTX_EXPERT_LAYERS=auto\n",
-                          base_keys="SPARK_COUNT=4\n")
-    assert result.returncode == 0, result.stderr
-    assert "--resolve-settings-only" not in result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "--device 0 --split-device 1" in serve
-    assert "--rtx 2" in plan and "--attention-placement layers" in plan
-    assert "--rtx-expert-layers auto" in serve and "--rtx-expert-layers" not in plan
-    assert "CUTEAFD_ATTENTION_PLACEMENT=layers" in serve
-    assert "--speculator off" in plan and "--mtp" not in serve
-
-
-def test_ling_zero_spark_local_all_onboard_dispatches_without_workers(tmp_path):
-    """Launcher plumbing for zero-Spark local routing (synthetic/tiny checkpoints only; full K4/FP8
-    routed experts ~277/~550 GB exceed 2x96 GB and are refused on memory by the planner)."""
-    result = _ling_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nRTX_EXPERT_LAYERS=all\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "--device 0 --split-device 1" in serve
-    assert "--peers" not in serve
-    assert "--rtx-expert-layers all" in serve and "--rtx-expert-layers all" in plan
-    assert "--spark-ranks 0" in plan and "--rtx 2" in plan
-    assert sum("cuteafd expertd-native" in line for line in lines) == 0
-
-
-@pytest.mark.parametrize("placement", ["auto", "heads"])
-def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
-    result = _ling_launch(tmp_path, f"RTX_GPUS=1\nATTENTION_PLACEMENT={placement}\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "--split-device" not in serve
-    assert "--rtx 1" in plan and f"--attention-placement {placement}" in plan
-
-
-@pytest.mark.parametrize("extra,message", [
-    ("EXPERT_BACKEND=local\n", "conflicts with exact SPARK_COUNT"),
-    ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
-    ("RTX_GPUS=2\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
-    ("COORDINATOR_GPUS=0,1\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
-    ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "ATTENTION_PLACEMENT=heads is unsupported"),
-    ("RTX_GPUS=2\nSPECULATOR=mtp\n", "Ling native MTP requires one coordinator GPU"),
-    ("ATTENTION_PLACEMENT=context\n", "context is not implemented"),
-    ("RTX_EXPERT_LAYERS=bogus\n", "RTX_EXPERT_LAYERS"),
-    ("ATTENTION_PRECISION=fp8\n", "Ling has no FP8 attention tier"),
-    ("MLA_KV_CACHE=i4m\n", "is not a ling3 KV cache format"),
-    ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to ling3"),
-    ("DECODE_LANES=2\n", "Ling supports one decode lane"),
-    ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to ling3"),
-    ("SPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
-    ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
-    ("VISION=spark\n", "Ling has no bundled media execution owner"),
-    ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
-    ("CORE_VIEW=k8-compact\n", "CORE_VIEW=k8-compact is unsupported for ling3"),
-    ("PREFILL_PACKING=exact\n", "PREFILL_PACKING is unsupported for ling3"),
-])
-def test_ling_launch_refuses_unsupported_settings(tmp_path, extra, message):
-    result = _ling_launch(tmp_path, extra)
-    assert result.returncode == 2 and message in result.stderr, result.stderr
-    assert "serve-ling3 --snapshot" not in result.stderr
-
-
 ERGO_FIXTURE_CONFIG = {
     "model_type": "ergo",
     "architectures": ["ErgoForCausalLM"],
@@ -5702,15 +5513,13 @@ def test_v41_exl3_engram_source_on_a_hung_mount_fails_after_one_bound(tmp_path: 
     assert result.stderr.count("hung ") == 1, result.stderr
 
 
-@pytest.mark.parametrize("family", ["ling3", "kimi_k3", "qwen4_moe"])
+@pytest.mark.parametrize("family", ["kimi_k3", "qwen4_moe"])
 def test_graph_reserves_follow_device_owners(tmp_path, family):
     gpu = ["GPU_GRAPH_RESERVE=gpu0=512MiB", "GPU_GRAPH_RESERVE_EXTRA=64MiB",
            "GPU_GRAPH_RESERVE_EXTRA_CAP=128MiB"]
     keys = "\n".join(gpu) + f"\nGRAPH_TRACE={tmp_path}/trace.json\n"
     spark = "SPARK_GRAPH_RESERVE=32MiB"
-    if family == "ling3":
-        result = _ling_launch(tmp_path, keys)
-    elif family == "kimi_k3":
+    if family == "kimi_k3":
         result = _kimi_card_launch(tmp_path, "kimi-k3-bf16-max", keys)
     else:
         result = _family_launch_result(
@@ -5736,16 +5545,13 @@ def test_graph_reserves_follow_device_owners(tmp_path, family):
 
 
 @pytest.mark.parametrize("family,key", [
-    ("ling3", "SPARK_GRAPH_RESERVE"),
     ("kimi_k3", "SPARK_GRAPH_RESERVE"),
     ("ernie55_flash", "GPU_GRAPH_RESERVE_EXTRA"),
     ("ernie55_flash", "GPU_GRAPH_RESERVE_EXTRA_CAP"),
 ])
 def test_unsupported_graph_reserve_refused_before_deployment(tmp_path, family, key):
     setting = f"{key}=32MiB\n"
-    if family == "ling3":
-        result = _ling_launch(tmp_path, setting, restart=True)
-    elif family == "kimi_k3":
+    if family == "kimi_k3":
         result = _kimi_card_launch(tmp_path, "kimi-k3-bf16-max", setting, restart=True)
     else:
         config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
@@ -7521,7 +7327,7 @@ def test_nemochonk_refuses_invalid_speculator_and_depth(tmp_path, extra, message
     assert "serve-nemochonk --snapshot" not in result.stderr
 
 
-@pytest.mark.parametrize("launch,name", [(_ling_launch, "Ling"), (_nemochonk_launch, "NemoChonk"), (_ergo_launch, "Ergo")])
+@pytest.mark.parametrize("launch,name", [(_nemochonk_launch, "NemoChonk"), (_ergo_launch, "Ergo")])
 @pytest.mark.parametrize("setting,message", [
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("PREFILL_WAVES=4", "PREFILL_WAVES must be 1 to 3"),

@@ -184,14 +184,6 @@ pub const LFM3: ExecutorModes = ExecutorModes {
     attention: AttentionPlacement::Heads,
 };
 
-pub const LING3: ExecutorModes = ExecutorModes {
-    family: "ling3",
-    modes: &[WHOLE0, LayerMode::HeadSplit, WHOLE0_SPLIT, WHOLE1_SPLIT],
-    draft_experts: &[ExpertHome::RtxWhole { gpu: 0 }, ExpertHome::RtxWhole { gpu: 1 }],
-    hops: true,
-    attention: AttentionPlacement::Layers,
-};
-
 /// Ling-3.3-flash: 1 RTX owns every layer; 2 RTX splits KDA heads and dense/shared FFNs while
 /// alternating whole sparse-MLA owners across the two cards.
 pub const LING33: ExecutorModes = ExecutorModes {
@@ -213,7 +205,7 @@ pub const NEMOCHONK: ExecutorModes = ExecutorModes {
 };
 
 /// Every serving family's executor set, for lookups by family name.
-pub const EXECUTORS: [ExecutorModes; 24] = [
+pub const EXECUTORS: [ExecutorModes; 23] = [
     DEEPSEEK_V4,
     DEEPSEEK_V41,
     ERGO,
@@ -235,7 +227,6 @@ pub const EXECUTORS: [ExecutorModes; 24] = [
     HY4,
     ERNIE55_FLASH,
     LFM3,
-    LING3,
     LING33,
     NEMOCHONK,
 ];

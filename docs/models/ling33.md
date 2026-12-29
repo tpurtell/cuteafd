@@ -21,7 +21,7 @@ Read from the original's `config.json` and tensor index, revision `dc830a57e4d00
 - The original is an FP8 checkpoint of 566.65 GB. It has no draft layer. The drafter `inclusionAI/Ling-3.3-flash-dspark` is a
   checkpoint of its own, 12.86 GB.
 
-Ling-3.2-flash has the same `model_type`. The two are told apart by `index_compress_ratio`, which only Ling-3.3 sets above 1.
+Ling-3.2-flash (retired) had the same `model_type`. Ling-3.3 is identified by `index_compress_ratio > 1`, and Ling-3.2 configs are refused.
 
 ## Packages
 

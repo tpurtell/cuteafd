@@ -298,12 +298,20 @@ mod tests {
         let mut scalar = official_config();
         *scalar.pointer_mut("/text_config/layer_group_size").unwrap() = json!(8);
         assert_eq!(Ling33Config::from_hf(&scalar).unwrap(), cfg);
-        // Ling-3.2-flash has the same feed-forward layers.
-        let older = cuteafd_loader_ling3::families::ling3::Ling3Config::from_hf(&fixture("Ling-3.2-flash (")).unwrap();
+        // Feed-forward activation schedule: layers 0..4 dense, 4..64 unclamped, 64..72 post-clamp 10.
         for layer in 0..73 {
-            for shared in [false, true] {
-                assert_eq!(cfg.activation(layer, shared), older.activation(layer, shared, false), "{layer} {shared}");
-            }
+            let expected_routed = match layer {
+                4..64 => Some(FfnActivation::SiluFp32Once),
+                64..72 => Some(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }),
+                _ => None,
+            };
+            let expected_shared = match layer {
+                0..64 => Some(FfnActivation::SiluBf16Product { limit: None }),
+                64..72 => Some(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }),
+                _ => None,
+            };
+            assert_eq!(cfg.activation(layer, false), expected_routed, "routed layer {layer}");
+            assert_eq!(cfg.activation(layer, true), expected_shared, "shared layer {layer}");
         }
     }
 

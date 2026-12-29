@@ -66,7 +66,7 @@ pub enum ModelEncoding {
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
     Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
-    /// Ling-3.2-flash: native role template, implicit reasoning close and GLM XML.
+    /// Ling-3.3-flash: native role template, implicit reasoning close and GLM XML.
     Ling3(Arc<ling3::LingEncoding>),
     Ergo(Arc<ergo::ErgoEncoding>),
 }
@@ -1001,7 +1001,7 @@ enum Templated {
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
     Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
-    /// Ling-3.2-flash: native role template, implicit reasoning close and GLM XML.
+    /// Ling-3.3-flash: native role template, implicit reasoning close and GLM XML.
     Ling3(Arc<ling3::LingEncoding>),
     Ergo(Arc<ergo::ErgoEncoding>),
 }

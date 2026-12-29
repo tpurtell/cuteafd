@@ -50,17 +50,6 @@ pub(crate) mod kimi_k3 {
 }
 
 #[cfg(not(test))]
-pub(crate) use cuteafd_family_ling3::families::ling3;
-#[cfg(test)]
-pub(crate) mod ling3 {
-    pub(crate) use cuteafd_family_ling3::families::ling3::*;
-    pub(crate) mod golden {
-        pub(crate) use cuteafd_family_ling3::families::ling3::golden::*;
-        mod tests;
-    }
-}
-
-#[cfg(not(test))]
 pub(crate) use cuteafd_family_qwen3_5::families::qwen3_5;
 #[cfg(test)]
 pub(crate) mod qwen3_5 {

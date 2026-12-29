@@ -10,7 +10,7 @@ use std::str::FromStr;
 use thiserror::Error;
 
 pub const SUPPORTED_FAMILIES: &[&str] = &[
-    "glm54", "ergo", "lfm3", "ling3", "ling33", "nemochonk", "inkling2", "inkling2_mini", "minimax_m3",
+    "glm54", "ergo", "lfm3", "ling33", "nemochonk", "inkling2", "inkling2_mini", "minimax_m3",
 ];
 
 /// Families whose server logs the program code it has yet to load. Their plan charges it, so a sample without it is refused.

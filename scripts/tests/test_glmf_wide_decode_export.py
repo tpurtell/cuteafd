@@ -1958,13 +1958,9 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
         # lfm3 (#651) reaches the LFM3 export alone and no other family's.
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", default, "OFF", "glmf"),
         ("set(CUTEAFD_ENABLE_LFM3_AOT ON)", default, "OFF", "lfm3"),
-        # ling3 (#506) exports its twins only when a build names the namespace.
-        ("set(CUTEAFD_ENABLE_LING3_AOT ON)", default, "OFF", None),
-        ("set(CUTEAFD_ENABLE_LING3_AOT ON)", default + ";ling3", "OFF", "ling3"),
         ("set(CUTEAFD_ENABLE_LING33_AOT ON)", default, "OFF", "ling33"),
         ("set(CUTEAFD_ENABLE_LING33_AOT ON)", "all", "OFF", "all"),
         ("set(CUTEAFD_ENABLE_LING33_AOT ON)", "ling3,ling33", "OFF", "ling33"),
-        ("set(CUTEAFD_ENABLE_LING3_AOT ON)", "ling3,ling33", "OFF", "ling3"),
         ("set(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", default, "OFF", "ernie55f"),
         # ergo (#651) reaches the Ergo coordinator export alone.
         ("set(CUTEAFD_ENABLE_ERGO_AOT ON)", default, "OFF", "ergo"),

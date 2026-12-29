@@ -61,10 +61,6 @@ fi
   cd "$build_output"
   sha256sum -c ARTIFACT_SHA256SUMS
 )
-if [[ "$role" == spark-expert && -n "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" ]]; then
-  python3 "$source_dir/scripts/lib/wip_aot_scopes.py" --family ling3 --role spark \
-    --check-programs "$build_output/PROGRAMS.json"
-fi
 if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
   qwen4_moe_verify_args=()
   [[ "$role" != coordinator || "$qwen4_moe_require_spark" != ON ]] || qwen4_moe_verify_args+=(--require-spark)
@@ -122,9 +118,6 @@ done
 install -m 0644 "$build_output/PROGRAMS.json" "$incoming/workspace/.cuteafd-wip/PROGRAMS.json"
 if [[ -d "$build_output/qwen4moe" ]]; then
   cp -a "$build_output/qwen4moe" "$incoming/workspace/.cuteafd-wip/qwen4moe"
-fi
-if [[ -d "$build_output/ling3" ]]; then
-  cp -a "$build_output/ling3" "$incoming/workspace/.cuteafd-wip/ling3"
 fi
 if [[ -d "$build_output/exl3" ]]; then
   mkdir -p "$incoming/workspace/.cuteafd-wip"

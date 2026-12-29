@@ -41,7 +41,6 @@ const FAMILY_PREFIX_SOURCES: &[(&str, &str)] = &[
     ("inkling2_mini", "cache.rs"),
     ("kimi_k3", "prefix.rs"),
     ("lfm3", "prefix.rs"),
-    ("ling3", "prefix.rs"),
     ("ling33", "prefix.rs"),
     ("mimo_v2", "prefix.rs"),
     ("minimax_m3", "prefix.rs"),
@@ -79,14 +78,14 @@ fn all_23_families_declare_explicit_kv_tier_spec_and_match_catalog() {
         .collect();
     let source_families: BTreeSet<&str> = FAMILY_PREFIX_SOURCES.iter().map(|&(f, _)| f).collect();
 
-    assert_eq!(crate_families.len(), 23, "expected 23 model families across 21 crates");
+    assert_eq!(crate_families.len(), 22, "expected 22 model families across 20 crates");
     assert_eq!(
         catalog_families, crate_families,
-        "ALL_FAMILY_KV_TIER_DESCRIPTORS must cover all 23 model families 1-to-1"
+        "ALL_FAMILY_KV_TIER_DESCRIPTORS must cover all 22 model families 1-to-1"
     );
     assert_eq!(
         source_families, crate_families,
-        "FAMILY_PREFIX_SOURCES must cover all 23 model families 1-to-1"
+        "FAMILY_PREFIX_SOURCES must cover all 22 model families 1-to-1"
     );
 
     // 2. Every family's production PrefixFamily source explicitly implements `fn kv_tier_spec`
@@ -209,7 +208,6 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("kimi_k3", 64, 4096, PageOwners::Parity, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("lfm3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
         ("lfm3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
-        ("ling3", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("ling33", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
         ("ling33", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
         ("mimo_v2", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
@@ -341,7 +339,7 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
             assert!(w.cell.contains("tracking=#1521"));
         }
     }
-    assert_eq!(covered.len(), 23, "all 23 families must be exercised");
+    assert_eq!(covered.len(), 22, "all 22 families must be exercised");
 
     // Verify `validate_family_kv_tier_spec` catches illegal `Supported` declarations on
     // non-shared schedulers, BMS open-page rows, pool-backed marks, and draft state!

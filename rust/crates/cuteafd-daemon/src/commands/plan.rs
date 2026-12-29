@@ -1189,7 +1189,7 @@ const DRAFT_KV_CACHE: &str = "DRAFT_KV_CACHE";
 fn kv_cache_keys(family: &str) -> &'static [&'static str] {
     match family {
         "glm5" | "glm5_flash" | "glm54" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
-        "hy4" | "ling3" => &[MLA_KV_CACHE],
+        "hy4" => &[MLA_KV_CACHE],
         "ling33" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
@@ -1345,9 +1345,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 let layout = set.mla_with_bms(kv.mla)?;
                 kv.mla = if layout.is_bms() && serving.hy4 { layout.hy4()? } else { layout.k2_int_with(family, serving.hy4)? };
             }
-            // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
-            "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
-            // The same records, and BMS pages.
+            // Ling-3.3's MLA layers store FP8 records by default, BF16, K1 integer records, or BMS pages.
             "ling33" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
@@ -3344,57 +3342,6 @@ mod tests {
         assert_eq!((default.prefill_lanes, default.prefill_waves, default.prefill_span_rows), (0, 1, None));
     }
 
-    /// #530 (TJ #210): Ergo drafts with its dSpark by default; auto resolves to dspark, off
-    /// Ling-3.2-flash defaults to native MTP (depth 3) when layer-N NextN weights exist, falls
-    /// back to off when absent, honors explicit off and SPECULATOR_DEPTH overrides, and refuses
-    /// unsupported drafter kinds (#516).
-    #[test]
-    fn ling3_speculator_defaults_to_mtp_when_weights_present() {
-        let with_index = tempfile::tempdir().unwrap();
-        std::fs::write(with_index.path().join("config.json"), r#"{"text_config":{"num_hidden_layers":72}}"#).unwrap();
-        std::fs::write(
-            with_index.path().join("model.safetensors.index.json"),
-            r#"{"weight_map":{"model.layers.72.eh_proj.weight":"model-00054-of-00054.safetensors"}}"#,
-        ).unwrap();
-        let without_mtp = tempfile::tempdir().unwrap();
-        std::fs::write(without_mtp.path().join("config.json"), r#"{"text_config":{"num_hidden_layers":72}}"#).unwrap();
-        std::fs::write(
-            without_mtp.path().join("model.safetensors.index.json"),
-            r#"{"weight_map":{"model.layers.71.attention.dense.weight":"model-00053-of-00053.safetensors"}}"#,
-        ).unwrap();
-        let with_single = tempfile::tempdir().unwrap();
-        std::fs::write(with_single.path().join("config.json"), r#"{"text_config":{"num_hidden_layers":8}}"#).unwrap();
-        let hdr = br#"{"model.layers.8.eh_proj.weight":{"dtype":"BF16","shape":[256,512],"data_offsets":[0,0]}}"#;
-        let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
-        raw.extend_from_slice(hdr);
-        std::fs::write(with_single.path().join("model.safetensors"), raw).unwrap();
-
-        let empty = std::collections::BTreeMap::new();
-        for (dir, selected, cfg, want_spec, want_depth) in [
-            (with_index.path(), "auto", empty.clone(), Ok("mtp"), 3usize),
-            (with_single.path(), "auto", empty.clone(), Ok("mtp"), 3usize),
-            (with_index.path(), "auto", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "2".into())]), Ok("mtp"), 2usize),
-            (with_index.path(), "off", empty.clone(), Ok("off"), 0usize),
-            (with_index.path(), "auto", std::collections::BTreeMap::from([("SPECULATOR".into(), "off".into())]), Ok("off"), 0usize),
-            (without_mtp.path(), "auto", empty.clone(), Ok("off"), 0usize),
-            (with_index.path(), "dspark", empty.clone(), Err("SPECULATOR=dspark does not apply to ling3"), 0usize),
-            (with_index.path(), "mtp", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "4".into())]), Err("Ling SPECULATOR_DEPTH must be 1 to 3"), 0usize),
-        ] {
-            let mut request = args(dir, 4, false);
-            request.speculator = selected.into();
-            let resolved = resolve_speculator(&mut request, dir, "ling3", &cfg)
-                .map(|()| (request.speculator.clone(), request.native_mtp_layers));
-            match (resolved, want_spec) {
-                (Ok((spec, depth)), Ok(want)) => {
-                    assert_eq!(spec, want, "{selected} {cfg:?}");
-                    assert_eq!(depth, want_depth, "{selected} {cfg:?}");
-                }
-                (Err(err), Err(want)) => assert!(err.to_string().contains(want), "{selected}: {err}"),
-                (got, want) => panic!("{selected} {cfg:?}: {got:?} vs {want:?}"),
-            }
-        }
-    }
-
     #[test]
     fn online_expert_swaps_disable_only_automatic_drafting() {
         use cuteafd_core::expert_cache::ExpertSwapBoundary::{Off, On, Static};
@@ -4277,7 +4224,7 @@ mod tests {
             resolve_family_config(&mut request, family, &cfg)?;
             Ok(request.decode_graphs)
         };
-        for (family, graphs) in [("glm54", "off"), ("ling33", "off"), ("ling3", "on"), ("glm5", "on")] {
+        for (family, graphs) in [("glm54", "off"), ("ling33", "off"), ("glm5", "on")] {
             assert_eq!(planned(family, &[]).unwrap(), graphs, "{family}");
             for asked in ["on", "off"] {
                 assert_eq!(planned(family, &[("DECODE_GRAPHS", asked)]).unwrap(), asked, "{family}");

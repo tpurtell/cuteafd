@@ -823,9 +823,6 @@ impl Manifest {
     }
     fn tier_binding(&self, layout: &cuteafd_loader_placement::V41Exl3Residency, tier: usize)
         -> Result<(usize, usize, [usize; 3])> {
-        if layout.ling_slice.is_some() && tier == 1 {
-            return Ok((0, 0, [0; 3]));
-        }
         Ok((tier, self.experts, *layout.projection_counts.get(tier).context("missing EXL3 projection counts")?))
     }
 
@@ -917,11 +914,7 @@ impl Manifest {
             "EXL3 compact storage/native contract mismatch");
         let descriptor = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map")
             .context("EXL3 residency lacks descriptor map")?;
-        if layout.ling_slice.is_some() {
-            ensure!(self.bits == [4, 5] && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
-                && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
-                "Ling K45 banks require exactly one resident K4 MUL1 tier");
-        } else if self.exl3_slots.is_some() {
+        if self.exl3_slots.is_some() {
             ensure!(geometry.family() == Some("v41") && !layout.partial_residency
                 && layout.tiers.len() == 2 && layout.tiers[0] != layout.tiers[1]
                 && layout.tiers.iter().all(|code| self.bits.contains(code)),
@@ -1211,16 +1204,6 @@ impl<'a> Exl3Workspace<'a> {
                 align,
             )?,
         )?)
-    }
-
-    /// Class banks over one arena: every shared buffer once at its widest bank's bytes, plus each bank's private
-    /// storage ([`Exl3WorkspaceLayout::from_packages_with_align`], each bank a package of one capacity).
-    ///
-    /// [`Exl3WorkspaceLayout::from_packages_with_align`]: cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align
-    pub fn plan_banks(banks: &[serde_json::Value], format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<usize> {
-        let packages: Vec<&[serde_json::Value]> = banks.iter().map(std::slice::from_ref).collect();
-        Ok(usize::try_from(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align(
-            &packages, format == Exl3InputFormat::Fp8K32, epilogue, Exl3WorkspaceAlign::Standard)?.bytes()?)?)
     }
 
     pub fn new(library: &'a NativeLibrary, directories: &[PathBuf],
@@ -3246,7 +3229,7 @@ mod tests {
         let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
             codebook, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
             partial_residency: false, resident_bitset: None,
-            ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
+            intermediate_start: 0, experts, intermediate: 1024,
             tiers: vec![4, 5], projection_counts: vec![], loads: vec![], unit_map: None,
             buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 3 * experts * 2 * 4,
                 initial_words: vec![0; 3 * experts * 2] }],
@@ -3307,7 +3290,7 @@ mod tests {
             let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0, ep_groups: 1, ep_rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
                 partial_residency: false, resident_bitset: None,
-                ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
+                intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
                     geometry.experts as usize, geometry.intermediate as usize, 128, 3, 6, 0)).transpose()?,
@@ -3477,7 +3460,7 @@ mod tests {
             ep_rank: 0,
             codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
             partial_residency: false, resident_bitset: None,
-            ling_slice: None, intermediate_start: 0,
+            intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
             tiers: tiers.to_vec(),
@@ -3761,28 +3744,6 @@ mod tests {
         assert_eq!(sum.get("scratch"), partial.get("scratch"));
         assert_eq!(Exl3Workspace::plan(&directories, Exl3InputFormat::Bf16, Exl3Epilogue::PartialReplies)? + 16 * 64,
             Exl3Workspace::plan(&directories, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?);
-        Ok(())
-    }
-
-    /// Ling class banks share one m80 arena: the scratch is planned once and
-    /// each bank adds only its private LUT.
-    #[test]
-    fn same_capacity_class_banks_plan_one_arena_and_each_banks_lut() -> Result<()> {
-        let bank = |activation: &str| serde_json::json!({
-            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "activation": activation,
-            "sparkinfer_revision": "test", "hidden": 8, "intermediate": 16,
-            "experts": 1, "capacity": 80, "top_k": 1, "bits": [4, 5],
-            "swiglu_limit": serde_json::Value::Null, "direct": false, "sms": 48,
-            "blocks_per_sm": 1, "objects": [],
-            "trellis_lut": {"file": "lut", "bytes": 32, "sha256": "test"},
-            "buffers": {
-                "scratch": {"bytes": 4096, "allocation": "scratch", "dtype": "f16", "zero_on_create": false},
-                "output": {"bytes": 1280, "allocation": "output", "dtype": "bf16", "zero_on_create": false}}});
-        let banks = [bank("silu"), bank("silu_post_clamp")];
-        let one = Exl3Workspace::plan_manifests(&banks[..1], Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
-        assert_eq!(one, 4096 + 1280 + 32);
-        assert_eq!(Exl3Workspace::plan_banks(&banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
-            one + 32);
         Ok(())
     }
 
@@ -4127,51 +4088,6 @@ mod tests {
     }
 
     #[test]
-    fn ling_class_banks_validate_their_own_activation_not_the_process_geometry() -> Result<()> {
-        let cfg = crate::shared::experts::ling_banks::tests::official();
-        let once0 = cuteafd_core::ExpertGeometry::ling3("once0-v1").unwrap();
-        let post10 = cuteafd_core::ExpertGeometry::ling3("post10-v1").unwrap();
-        // The pre-SiLU clamp-10 contract a process-global geometry could carry.
-        let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
-        let layout = |layer: usize| {
-            let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
-            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
-                partial_residency: false, resident_bitset: None,
-                ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
-                tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],
-                buffers: vec![cuteafd_loader_placement::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
-                    bytes: 3 * 512 * 4, initial_words: vec![0; 3 * 512] }] }
-        };
-        let manifest = |activation: &str, limit: Option<f32>| -> Result<Manifest> {
-            Ok(serde_json::from_value(serde_json::json!({
-                "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
-                "hidden": 4096, "intermediate": 640, "experts": 512, "capacity": 80, "top_k": 8, "bits": [4, 5],
-                "codebook": "mul1", "swiglu_limit": limit, "activation": activation, "direct": false, "sms": 48,
-                "blocks_per_sm": 1, "buffers": {}, "objects": [],
-                "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}
-            }))?)
-        };
-        let (once, post) = (manifest("silu", None)?, manifest("silu_post_clamp", Some(10.0))?);
-        once.validate_residency(&layout(63), once0)?;
-        assert_eq!(once.tier_binding(&layout(63), 0)?, (0, 512, [512; 3]));
-        assert_eq!(once.tier_binding(&layout(63), 1)?, (0, 0, [0; 3]));
-        let mut wrong = layout(63);
-        wrong.tiers.push(5);
-        assert!(once.validate_residency(&wrong, once0).is_err());
-        post.validate_residency(&layout(64), post10)?;
-        // Swapped classes and a plain-SiLU geometry refuse post10.
-        assert!(once.validate_residency(&layout(63), post10).is_err());
-        assert!(post.validate_residency(&layout(64), once0).is_err());
-        assert!(post.validate_residency(&layout(64), plain).is_err());
-        // A width alias (TP4's narrower window) is refused by the bank's export width.
-        let mut narrow = layout(63);
-        narrow.intermediate = 384;
-        assert!(once.validate_residency(&narrow, once0).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn ungated_relu2_exl3_residency_and_execution_bind_without_gate_suh() -> Result<()> {
         use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
         use cuteafd_loader_placement::V41Exl3Layer;
@@ -4466,7 +4382,7 @@ mod tests {
                     ep_groups: 1, ep_rank: 0,
                     codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false,
                     ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
-                    resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,
+                    resident_bitset: None, intermediate_start: 0, experts,
                     intermediate: meta.intermediate, tiers: vec![25, 3],
                     projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
                     buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,

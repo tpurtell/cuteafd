@@ -29,7 +29,7 @@ pub struct ConcurrencyError {
 pub fn validate(family: &str, concurrency: u64) -> Result<(), ConcurrencyError> {
     let (capacity, cause) = match family {
         "deepseek_v41" => (MAX_CONCURRENCY, "native request/descriptor program"),
-        "deepseek_v4" | "glm5" | "glm5_flash" | "glm54" | "mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "kimi_k3" | "step5" | "muse_glimmer" | "muse_spark" | "mistral_large4" | "minimax_m3" | "hy4_flash" | "hy4" | "ergo" | "ernie55_flash" | "ling3" | "ling33" | "nemochonk" =>
+        "deepseek_v4" | "glm5" | "glm5_flash" | "glm54" | "mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "kimi_k3" | "step5" | "muse_glimmer" | "muse_spark" | "mistral_large4" | "minimax_m3" | "hy4_flash" | "hy4" | "ergo" | "ernie55_flash" | "ling33" | "nemochonk" =>
             (64, "decode program"),
         _ => (MAX_CONCURRENCY, "boot-time concurrency"),
     };
@@ -78,15 +78,15 @@ mod tests {
             assert_eq!((error.requested, error.capacity, error.cause), (c, 64, "decode program"));
         }
     }
-    /// Review #1483 R1 #6: Ling's KDA state slots hold CONCURRENCY 64 exactly.
+    /// Ling-3.3 KDA state slots hold CONCURRENCY 64 exactly.
     #[test]
-    fn ling3_concurrency_capacity_is_64() {
+    fn ling33_concurrency_capacity_is_64() {
         for c in [1, 16, 32, 64] {
-            validate("ling3", c).unwrap();
+            validate("ling33", c).unwrap();
         }
-        let error = validate("ling3", 65).unwrap_err();
+        let error = validate("ling33", 65).unwrap_err();
         assert_eq!((error.requested, error.capacity), (65, 64));
-        assert!(error.to_string().contains("ling3"));
+        assert!(error.to_string().contains("ling33"));
     }
     /// NemoChonk GDP state slots hold CONCURRENCY 1..=64 (default 16, #962).
     #[test]
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn every_family_has_explicit_capacity_at_all_concurrencies() {
         for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5",
-            "kimi_k3", "step5", "muse_glimmer", "muse_spark", "mistral_large4", "minimax_m3", "ergo", "ernie55_flash", "ling3", "ling33", "nemochonk"] {
+            "kimi_k3", "step5", "muse_glimmer", "muse_spark", "mistral_large4", "minimax_m3", "ergo", "ernie55_flash", "ling33", "nemochonk"] {
             for c in [1, 4, 16, 17, 32, 64, 65, 128] {
                 assert_eq!(state_slots(c), c);
                 assert_eq!(prefix_entries(c), 20.max((c * 5).div_ceil(4)));

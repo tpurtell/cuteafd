@@ -26,7 +26,7 @@ encodings!(DeepseekV4, DeepseekV41, Glm, Qwen, Lfm3, Qwen4Moe, Kimi, Step5, Muse
     Inkling, Hy4Flash, Ernie55Flash, Ling3, Ergo);
 
 /// Installed checkpoints whose example config is missing or names one that is not installed.
-const FURTHER: &[&str] = &["zai-org/GLM-5.4-BF16", "inclusionAI/Ling-3.2-flash", "baidu/ERNIE-5.5-Flash-Preview-BF16", "tencent/Hy4"];
+const FURTHER: &[&str] = &["zai-org/GLM-5.4-BF16", "inclusionAI/Ling-3.3-flash", "baidu/ERNIE-5.5-Flash-Preview-BF16", "tencent/Hy4"];
 
 /// Checkpoints whose template writes `None`, `True` and `False`.
 const PYTHON_WORDS: &[&str] = &["Qwen/Qwen3.5-9B", "stepfun-ai/Step-5-Preview"];

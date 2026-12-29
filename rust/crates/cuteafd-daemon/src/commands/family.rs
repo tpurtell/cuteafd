@@ -16,7 +16,7 @@ use crate::cli::Commands;
 #[derive(Debug, clap::Args)]
 #[command(disable_help_flag = true)]
 pub(crate) struct FamilyArgs {
-    /// Family id: deepseek_v41, deepseek_v4, glm5, glm5_flash, glm54, mimo_v2, qwen4, qwen4_moe, qwen3_5, kimi_k3, step5, muse_glimmer, muse_spark, minimax_m3, inkling2, ernie55_flash, ergo, ling3, ling33 or lfm3.
+    /// Family id: deepseek_v41, deepseek_v4, glm5, glm5_flash, glm54, mimo_v2, qwen4, qwen4_moe, qwen3_5, kimi_k3, step5, muse_glimmer, muse_spark, minimax_m3, inkling2, ernie55_flash, ergo, ling33 or lfm3.
     /// Detected from --snapshot's config.json when omitted.
     #[arg(long)]
     pub(crate) family: Option<String>,

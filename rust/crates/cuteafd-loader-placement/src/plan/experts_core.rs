@@ -172,24 +172,12 @@ impl UnitLookupRecipe {
 pub enum SparkPackageRecipe {
     FixedWidth(SparkRecipe),
     UnitLookup(UnitLookupRecipe),
-    /// Exact-width EXL3 K4 or official FP8 activation classes indexed by the Spark union.
-    LingBanks { widest: usize },
 }
 
 /// Resolve the registered storage kind before trying the generic package layouts.
 pub fn spark_package_recipe(package: &str, intermediate: usize, world: usize)
     -> Result<SparkPackageRecipe, SparkRecipeRefusal> {
     let key = package.split_whitespace().next().unwrap_or(package);
-    if !package.contains(" + ")
-        && matches!(key, crate::placement::shared_helpers::LING3_EXL3_PACKAGE
-            | crate::placement::shared_helpers::LING3_FP8_PACKAGE) {
-        // Ling's 1280-row intermediate in 128-row LayerShard blocks (EXL3 K4 or official FP8).
-        const BLOCK: usize = 128;
-        if intermediate != 1280 || !TRANSPORT_WORLDS.contains(&world) {
-            return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block: BLOCK });
-        }
-        return Ok(SparkPackageRecipe::LingBanks { widest: (intermediate / BLOCK).div_ceil(world) * BLOCK });
-    }
     if !package.contains(" + ") && key == crate::placement::shared_helpers::QWEN4_MOE_FP8_PACKAGE {
         return qwen4moe_recipe(intermediate, world).map(SparkPackageRecipe::UnitLookup);
     }

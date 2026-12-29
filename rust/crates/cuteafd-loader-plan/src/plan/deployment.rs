@@ -314,8 +314,7 @@ impl<'a> DeploymentSpec<'a> {
                 // Union-backed packages carry no generic fp8/ or exl3/ layouts.
                 let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(package, intermediate, topology.tp)? {
                     cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe) => recipe,
-                    cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(_)
-                    | cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { .. } => continue,
+                    cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(_) => continue,
                 };
                 if !recipe.native_artifacts.is_empty() { continue; }
                 let (family, format) = package.split_once(':').context("expert package format")?;

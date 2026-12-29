@@ -229,8 +229,6 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeMuse(args) => Some(("muse_spark", &args.prefix)),
         Commands::MuseGolden(args) => Some(("muse_spark", &args.engine.prefix)),
         Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
-        Commands::ServeLing3(args) => Some(("ling3", &args.engine.prefix)),
-        Commands::Ling3Golden(args) => Some(("ling3", &args.serve.engine.prefix)),
         Commands::ServeNemoChonk(args) => Some(("nemochonk", &args.engine.prefix)),
         Commands::NemoChonkGolden(args) => Some(("nemochonk", &args.serve.engine.prefix)),
         Commands::ServeErnie55f(args) => Some(("ernie55_flash", &args.prefix)),
@@ -389,7 +387,6 @@ fn command_api_args(
         Commands::ServeMuseGlimmer(args) => Some((&args.api, "muse_glimmer", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeMuse(args) => Some((&args.api, "muse_spark", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeErgo(args) => Some((&args.api, "ergo", args.prefix.host_cache_placement.into_mode())),
-        Commands::ServeLing3(args) => Some((&args.api, "ling3", args.engine.prefix.host_cache_placement.into_mode())),
         Commands::ServeNemoChonk(args) => Some((&args.api, "nemochonk", args.engine.prefix.host_cache_placement.into_mode())),
         Commands::ServeErnie55f(args) => Some((&args.api, "ernie55_flash", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeInkling2(args) => Some((&args.api, "inkling2", args.prefix.host_cache_placement.into_mode())),
@@ -423,7 +420,6 @@ fn command_api_args(
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
-        | Commands::Ling3Golden(_)
         | Commands::NemoChonkGolden(_)
         | Commands::MuseGlimmerGolden(_)
         | Commands::MuseGolden(_)
@@ -457,7 +453,6 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         Commands::ServeMuseGlimmer(args) => args.split_device.is_some(),
         Commands::ServeMuse(args) => args.split_device.is_some(),
         Commands::ServeErgo(args) => args.split_device.is_some(),
-        Commands::ServeLing3(args) => args.engine.split_device.is_some(),
         Commands::ServeNemoChonk(args) => args.engine.split_device.is_some(),
         Commands::ServeErnie55f(args) => args.split_device.is_some(),
         Commands::ServeInkling2(args) => args.split_device.is_some(),
@@ -491,7 +486,6 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
-        | Commands::Ling3Golden(_)
         | Commands::NemoChonkGolden(_)
         | Commands::MuseGlimmerGolden(_)
         | Commands::MuseGolden(_)
@@ -998,7 +992,6 @@ mod media_defaults_tests {
             ("serve-inkling2-mini", "inkling2_mini", vec![]),
             ("serve-kimi", "kimi_k3", vec![]),
             ("serve-lfm3", "lfm3", vec![]),
-            ("serve-ling3", "ling3", vec![]),
             ("serve-ling33", "ling33", vec![]),
             ("serve-mimo", "mimo_v2", vec![]),
             ("serve-minimax", "minimax_m3", vec![]),
@@ -1332,7 +1325,6 @@ mod media_defaults_tests {
             "serve-muse-glimmer",
             "serve-muse",
             "serve-ergo",
-            "serve-ling3",
             "serve-nemochonk",
             "serve-ernie55f",
             "serve-inkling2",
@@ -1739,7 +1731,6 @@ mod media_defaults_tests {
         );
         let shared_delegates = [
             ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
-            ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
             ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
             ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
             ("cuteafd-family-ling33/src/families/ling33/serve.rs", "schedule(backend,"),
@@ -1888,7 +1879,6 @@ mod media_defaults_tests {
             ("serve-muse-glimmer", vec!["--split-device", "1"]),
             ("serve-muse", vec!["--split-device", "1"]),
             ("serve-ergo", vec!["--split-device", "1"]),
-            ("serve-ling3", vec!["--split-device", "1"]),
             ("serve-nemochonk", vec!["--split-device", "1"]),
             ("serve-ernie55f", vec!["--split-device", "1"]),
             ("serve-inkling2", vec!["--split-device", "1"]),
@@ -3084,7 +3074,6 @@ fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
         | Commands::ServeMuseGlimmer(_)
         | Commands::ServeMuse(_)
         | Commands::ServeErgo(_)
-        | Commands::ServeLing3(_)
         | Commands::ServeNemoChonk(_)
         | Commands::ServeErnie55f(_)
         | Commands::ServeInkling2(_)
@@ -3118,7 +3107,6 @@ fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
-        | Commands::Ling3Golden(_)
         | Commands::NemoChonkGolden(_)
         | Commands::MuseGlimmerGolden(_)
         | Commands::MuseGolden(_)
@@ -3333,9 +3321,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         policy.unsampled_cards = args.card_memory_sample.is_none();
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Ling33Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Ling33Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -3361,7 +3349,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -3549,8 +3537,6 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
         Commands::ServeHy4(args) => families::hy4::serve::run(args, loading()?).await,
         Commands::ServeErgo(args) => families::ergo::serve::run(args, loading()?).await,
-        Commands::ServeLing3(args) => families::ling3::serve::run(args, loading()?).await,
-        Commands::Ling3Golden(args) => families::ling3::golden::run_golden(args).await,
         Commands::ServeNemoChonk(args) => families::nemochonk::serve::run(args, loading()?).await,
         Commands::NemoChonkGolden(args) => families::nemochonk::golden::run_golden(args).await,
         Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,

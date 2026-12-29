@@ -28,8 +28,8 @@ pub mod pcm_audio;
 pub mod push;
 
 use cuteafd_core::DType;
-use cuteafd_loader_ling3::families::ling3::vision::LING_STILL;
 use cuteafd_ffi::vision::{NativeVision, VisionBlock, VisionLedger, VisionSpec, NO_VISION_OFFSET};
+use cuteafd_loader_placement::media::ling::LING_STILL;
 use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
 use serde::Deserialize;
 use std::{

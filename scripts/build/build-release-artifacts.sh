@@ -66,8 +66,6 @@ fi
 case "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LFM3_AOT must be ON or OFF" >&2; exit 2 ;; esac
 ling33_aot="${CUTEAFD_RELEASE_LING33_AOT:-OFF}"
 case "$ling33_aot" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LING33_AOT must be ON or OFF" >&2; exit 2 ;; esac
-ling3_aot="${CUTEAFD_RELEASE_LING3_AOT:-OFF}"
-case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LING3_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_ERGO_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_QWEN4_MOE_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_SERIALIZE_HOST_ISA:-0}" in 0|1) ;; *) echo "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA must be 0 or 1" >&2; exit 2 ;; esac
@@ -307,8 +305,6 @@ cmake \
   -DCUTEAFD_ENABLE_HY4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_HY4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_ERNIE55F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" || echo OFF)" \
-  -DCUTEAFD_ENABLE_LING3_AOT="$( [[ "$role" == coordinator ]] && echo "$ling3_aot" || echo OFF)" \
-  -DCUTEAFD_ENABLE_LING3_SPARK_AOT="$( [[ "$role" == expert ]] && echo "$ling3_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERGO_AOT="${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" \
   -DCUTEAFD_ENABLE_NEMOCHONK_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" || echo OFF)" \
@@ -461,15 +457,6 @@ if [[ "$role" == expert || -s "$build_root/native/dsv4_programs/dsv4_programs.js
   install -m 0644 "$build_root/native/dsv4_programs/dsv4_programs.json" "$output_dir/PROGRAMS.json"
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
-fi
-# The class DSOs have a separate ABI. Bind them before consumers hash the union.
-rm -rf "${output_dir:?}/ling3"
-if [[ "$ling3_aot" == ON ]]; then
-  if [[ "$role" == expert ]]; then ling3_banks=(--worlds 2,3,4,6); else ling3_banks=(--rtx); fi
-  python3 "$source_dir/scripts/build/package-ling3-spark.py" "${ling3_banks[@]}" \
-    --build-dir "$build_root/native" --manifest "$output_dir/PROGRAMS.json"
-else
-  mkdir "$output_dir/ling3"
 fi
 # Dockerfile.release copies this directory, so it exists, empty, without the switch too.
 rm -rf "${output_dir:?}/qwen4moe"

@@ -961,7 +961,6 @@ impl Fitq2Catalog {
             fitq2_abi: Fitq2RoutedAbi::Slots,
             draft_fitq2_abi: Fitq2RoutedAbi::Slots,
             storage: Exl3StorageSource::Headers,
-            ling3: None,
             resident_bytes: Default::default(),
         };
 

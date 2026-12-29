@@ -379,7 +379,6 @@ pub fn residency_for_fitq2_layer(
         ep_rank: plan.ep_rank,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
-        ling_slice: None,
         ergo_spark_grouped: false,
         fitq2_abi: Fitq2RoutedAbi::Slots,
         partial_residency: plan.is_partial_residency(),

@@ -171,7 +171,6 @@ mod policy_lockstep_tests {
             ("inkling2", "Inkling2ForConditionalGeneration"),
             ("inkling2_loop", "Inkling2LoopForConditionalGeneration"),
             ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
-            ("bailing_moe_v3_vl", "BailingMoeV3VlForConditionalGeneration"),
             ("lfm3", "Lfm3ForCausalLM"),
         ] {
             let cfg = serde_json::json!({"model_type": model_type, "architectures": [architecture]});
@@ -222,6 +221,27 @@ mod policy_lockstep_tests {
         assert_eq!(header_policy::detect_family_id(&nemochonk_cfg), Some("nemochonk"));
         assert_eq!(header_policy::lm_head_stems(&nemochonk_cfg), Some(&["output"][..]));
         assert_eq!(header_policy::eager_native_core_headers(&nemochonk_cfg), nemochonk.eager_native_core_headers());
+        // Ling-3.3-flash detection requires index_compress_ratio > 1 alongside bailing_moe_v3_vl.
+        let ling33_cfg = serde_json::json!({
+            "model_type": "bailing_moe_v3_vl",
+            "architectures": ["BailingMoeV3VlForConditionalGeneration"],
+            "text_config": {"index_compress_ratio": 4}
+        });
+        let ling33_cp = cuteafd_loader_placement::plan::checkpoint::Checkpoint {
+            view: None,
+            snapshot: std::path::PathBuf::new(),
+            config: ling33_cfg.clone(),
+            quantize_config: None,
+            weight_map: std::collections::BTreeMap::new(),
+            tensors: Vec::new(),
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let ling33 = family_registry::detect(&ling33_cp).expect("registry did not detect Ling-3.3-flash");
+        assert_eq!(ling33.id(), "ling33");
+        assert_eq!(header_policy::detect_family_id(&ling33_cfg), Some("ling33"));
+        assert_eq!(header_policy::lm_head_stems(&ling33_cfg), Some(&["lm_head"][..]));
+        assert_eq!(header_policy::eager_native_core_headers(&ling33_cfg), ling33.eager_native_core_headers());
     }
 
     #[test]
@@ -241,17 +261,17 @@ mod policy_lockstep_tests {
         }
     }
 
-    /// Three checkpoints share one `model_type`. Every place that tells them apart must agree on each.
+    /// Three checkpoints share one `model_type`. Every place that tells them apart must agree on each,
+    /// accepting Ling-3.3-flash and refusing retired Ling-3.2-flash and the drafter.
     #[test]
     fn every_detection_site_tells_the_ling_models_apart() {
-        use cuteafd_loader_ling3::families::ling3::Ling3Config;
         use cuteafd_loader_ling33::families::ling33::{testing::fixture, Ling33Config};
         use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel, LING33_DRAFTER};
         use cuteafd_loader_plan::plan::expert_catalog;
         for (name, model, id, served) in [
-            ("Ling-3.2-flash (", LingModel::Flash32, "ling3", true),
-            ("Ling-3.3-flash @", LingModel::Flash33, "ling33", true),
-            ("Ling-3.3-flash-dspark @", LingModel::Drafter33, "dspark", false),
+            ("Ling-3.2-flash (", None, None, false),
+            ("Ling-3.3-flash @", Some(LingModel::Flash33), Some("ling33"), true),
+            ("Ling-3.3-flash-dspark @", Some(LingModel::Drafter33), Some("dspark"), false),
         ] {
             let config = fixture(name);
             let checkpoint = cuteafd_loader_placement::plan::checkpoint::Checkpoint {
@@ -264,53 +284,53 @@ mod policy_lockstep_tests {
                 missing_shards: Vec::new(),
                 shard_bytes: 0,
             };
-            assert_eq!(ling_model(&config), Some(model), "{name}");
-            assert_eq!(header_policy::detect_family_id(&config), Some(id), "{name}");
-            assert_eq!(header_policy::is_ling_family(id), served, "{name}");
+            assert_eq!(ling_model(&config), model, "{name}");
+            assert_eq!(header_policy::detect_family_id(&config), id, "{name}");
+            assert_eq!(id.is_some_and(header_policy::is_ling_family), served, "{name}");
             assert_eq!(header_policy::lm_head_stems(&config), served.then_some(&["lm_head"][..]), "{name}");
             assert_eq!(header_policy::detect_header_family(&config),
-                (id == "ling33").then_some(header_policy::HeaderFamily::Ling33), "{name}");
-            assert_eq!(header_policy::fitq2_forms(&config).input_rotated_head, id == "ling33", "{name}");
-            assert_eq!([Ling3Config::detect(&config), Ling33Config::detect(&config)], [id == "ling3", id == "ling33"], "{name}");
-            assert_eq!([Ling3Config::from_hf(&config).is_ok(), Ling33Config::from_hf(&config).is_ok()],
-                [id == "ling3", id == "ling33"], "{name}");
+                served.then_some(header_policy::HeaderFamily::Ling33), "{name}");
+            assert_eq!(header_policy::fitq2_forms(&config).input_rotated_head, served, "{name}");
+            assert_eq!(Ling33Config::detect(&config), served, "{name}");
+            assert_eq!(Ling33Config::from_hf(&config).is_ok(), served, "{name}");
             let detected = family_registry::registry().iter().filter(|family| family.detect(&checkpoint))
                 .map(|family| family.id()).collect::<Vec<_>>();
-            assert_eq!(detected, [id], "{name}");
+            assert_eq!(detected, id.into_iter().collect::<Vec<_>>(), "{name}");
             // DeepSeek V4.1 takes any `text_config`, after every other family was asked.
             let catalog_owners = family_registry::registry().iter().map(|family| (family.id(), family))
                 .filter(|(owner, family)| *owner != "deepseek_v41" && family.matches_expert_catalog_config(&config))
                 .map(|(owner, _)| owner).collect::<Vec<_>>();
-            assert_eq!(catalog_owners, [id], "{name}");
+            assert_eq!(catalog_owners, id.into_iter().collect::<Vec<_>>(), "{name}");
 
             let activations = header_policy::fp8_routed_activations(&checkpoint).unwrap();
-            let routed = header_policy::ling_routed_meta(&config).unwrap();
-            assert_eq!((activations.len(), routed.is_some()), if served { (72, true) } else { (0, false) }, "{name}");
-            if id == "ling33" {
+            assert_eq!(activations.len(), if served { 72 } else { 0 }, "{name}");
+            if served {
                 let cfg = Ling33Config::from_hf(&config).unwrap();
                 for layer in cfg.first_dense..cfg.layers {
                     assert_eq!(Some(activations[layer]), cfg.activation(layer, false), "layer {layer}");
                 }
             }
 
-            // Only a Ling model to serve stops at a header that failed its check.
             let failed = expert_catalog::expert_catalog_from_checkpoint_with_families(
                 &checkpoint, &Err("bad header".into()), family_registry::registry()).err().unwrap().to_string();
-            assert_eq!(failed, if served { "bad header" } else { LING33_DRAFTER }, "{name}");
-
             let line = launch::describe(&config).map(|line| line.family);
-            let opened = family_registry::detect(&checkpoint).unwrap().open(&checkpoint).err().map(|error| error.0);
             match model {
-                LingModel::Flash32 => assert_eq!(line.unwrap(), "ling3"),
-                LingModel::Flash33 => {
-                    assert_eq!(line.unwrap(), "ling33");
-                    // The vendor's checkpoint is served, so what stops this one is that it has no headers.
-                    let error = opened.unwrap();
-                    assert!(error.starts_with("the checkpoint lacks "), "{error}");
+                None => {
+                    assert!(family_registry::detect(&checkpoint).is_none(), "{name}");
+                    assert!(line.unwrap_err().to_string().contains("Ling-3.2-flash is no longer supported"), "{name}");
+                    assert!(failed.contains("Ling-3.2-flash is no longer supported"), "{failed}");
                 }
-                LingModel::Drafter33 => {
+                Some(LingModel::Flash33) => {
+                    assert_eq!(failed, "bad header");
+                    assert_eq!(line.unwrap(), "ling33");
+                    let opened = family_registry::detect(&checkpoint).unwrap().open(&checkpoint).err().map(|error| error.0).unwrap();
+                    assert!(opened.starts_with("the checkpoint lacks "), "{opened}");
+                }
+                Some(LingModel::Drafter33) => {
+                    assert_eq!(failed, LING33_DRAFTER);
                     assert_eq!(line.unwrap_err().to_string(), LING33_DRAFTER);
-                    assert_eq!(opened.unwrap(), LING33_DRAFTER);
+                    let opened = family_registry::detect(&checkpoint).unwrap().open(&checkpoint).err().map(|error| error.0).unwrap();
+                    assert_eq!(opened, LING33_DRAFTER);
                 }
             }
         }

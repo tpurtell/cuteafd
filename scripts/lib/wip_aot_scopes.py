@@ -50,7 +50,7 @@ PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm54='GLM54', glm5_flas
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', muse_glimmer='MUSE_GLIMMER', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ling33='LING33', ergo='ERGO',
+                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling33='LING33', ergo='ERGO',
                         nemochonk='NEMOCHONK')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
@@ -1080,7 +1080,6 @@ def family_scopes(cards, config_reader):
     # coordinator scopes, and a Spark card's TP count is keyed to its own family
     # (FAMILY=COUNT, read by native/cmake/shared/{exl3,fp8_moe}.cmake), so one
     # card's geometry is never exported at another card's TP.
-    ling_worlds = set()
     scopes, spark_scopes, roles, counts, env = set(), set(), set(), set(), {}
     for card in cards:
         family = card.get('family')
@@ -1112,12 +1111,6 @@ def family_scopes(cards, config_reader):
                 raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
             _validate_dense_fitq2(family, values)
-        if family == 'ling3':
-            env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
-            if not 0 <= count <= 8:
-                raise ValueError(f'invalid Ling Spark TP {count}')
-            if count:
-                ling_worlds.add(count)
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
@@ -1435,8 +1428,6 @@ def family_scopes(cards, config_reader):
         card_scopes, scopes = scopes, scopes_before | scopes
         if count:
             spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:', 'v41_dspark:'))}
-    if ling_worlds:
-        env['CUTEAFD_WIP_LING3_SPARK_WORLDS'] = ','.join(map(str, sorted(ling_worlds)))
     env.update(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=';'.join(sorted(scopes)),
                CUTEAFD_WIP_GENERIC_SPARK_COUNTS=';'.join(sorted(counts)),
                CUTEAFD_WIP_EXPERT_FAMILIES=';'.join(sorted(spark_scopes)),
@@ -1989,20 +1980,6 @@ def check_programs(family, path, role='coordinator', *,
     except (OSError, ValueError, AttributeError):
         programs = None
     slot_label = 'Spark expert' if role in ('spark', 'expert', 'spark-expert') else 'coordinator'
-    if family == 'ling3' and slot_label == 'Spark expert':
-        # A Ling-only Spark union can have an empty native program table.
-        if not isinstance(programs, list):
-            raise ValueError(f'cannot seal Ling Spark slot: invalid manifest {path}')
-        try:
-            worlds = os.environ.get('CUTEAFD_WIP_LING3_SPARK_WORLDS')
-            if not worlds:
-                worlds = ','.join(sorted({str(b['key']['world']) for b in manifest['ling3_spark']['banks']}))
-            tool = Path(__file__).resolve().parents[1] / 'build/package-ling3-spark.py'
-            subprocess.run([sys.executable, str(tool), '--verify', '--worlds', worlds,
-                            '--manifest', str(path)], check=True)
-        except (KeyError, TypeError, subprocess.CalledProcessError) as error:
-            raise ValueError(f'cannot seal Ling Spark slot: missing or invalid banks in {path}') from error
-        return
     if not isinstance(programs, list) or not programs:
         raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} has no programs; '
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
@@ -2033,17 +2010,6 @@ def check_programs(family, path, role='coordinator', *,
         missing = ling33_missing_fp8_programs(manifest)
         if missing:
             raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks FP8 programs {missing}')
-    if family == 'ling3':
-        present = {p.get('family') for p in programs if isinstance(p, dict)}
-        missing = {'ling3', 'ling32'} - present
-        if missing:
-            raise ValueError(
-                f'cannot seal coordinator slot for {family}: {path} lacks Ling-3.2-flash program families '
-                f'{sorted(missing)}; enable CUTEAFD_WIP_LING3_AOT=ON and rebuild'
-            )
-        tool = Path(__file__).resolve().parents[1] / 'build/package-ling3-spark.py'
-        if subprocess.run([sys.executable, str(tool), '--verify', '--rtx', '--manifest', str(path)]).returncode:
-            raise ValueError(f'cannot seal coordinator slot for {family}: missing or invalid RTX kit beside {path}')
     if family == 'ergo':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'} - present

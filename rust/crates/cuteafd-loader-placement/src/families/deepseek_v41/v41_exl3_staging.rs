@@ -217,7 +217,6 @@ impl OfficialV41Catalog {
     pub fn exl3_tensor_gather_metadata(&self, tensor: &cuteafd_loader_io::SafetensorsTensorMetadata,
         map: &cuteafd_core::tp_units::RankUnits, expert: usize) -> Result<V41Exl3TensorGather> {
         let manifest = self.exl3().context("checkpoint is not routed EXL3")?;
-        ensure!(manifest.ling3.is_none(), "Ling EXL3 requires exact layer slices, not per-expert compact gathers");
         let (prefix, suffix) = tensor.name.rsplit_once('.').context("missing EXL3 suffix")?;
         let projection = manifest.projections.get(prefix).context("unknown EXL3 projection")?;
         projection.validate_tensor(tensor)?;
@@ -247,35 +246,8 @@ impl OfficialV41Catalog {
     pub fn exl3_tensor_slice_metadata(&self, tensor: &cuteafd_loader_io::SafetensorsTensorMetadata,
         world: usize, rank: usize) -> Result<V41Exl3TensorSlice> {
         let manifest = self.exl3().context("checkpoint is not routed EXL3")?;
-        ensure!(manifest.ling3.is_none(),
-            "Ling EXL3 requires a bound LingLayerSlice; legacy (world, rank) access is refused");
         let (projection, suffix) = validated_projection(manifest, tensor)?;
         tensor_slice(projection, suffix, world, rank)
-    }
-
-    /// Bind a resident Ling slice to the same catalog layer and class before any read.
-    pub fn exl3_tensor_slice_for_ling(&self, name: &str,
-        slice: crate::family_options::LingLayerSlice) -> Result<V41Exl3TensorSlice> {
-        self.exl3_tensor_slice_for_ling_metadata(&self.tensor(name)?.metadata, slice)
-    }
-
-    pub fn exl3_tensor_slice_for_ling_metadata(&self, tensor: &cuteafd_loader_io::SafetensorsTensorMetadata,
-        slice: crate::family_options::LingLayerSlice) -> Result<V41Exl3TensorSlice> {
-        let manifest = self.exl3().context("missing Ling EXL3 manifest")?;
-        let cfg = manifest.ling3.as_ref().context("not a Ling EXL3 catalog")?;
-        ensure!(manifest.ling_slice(crate::V41Exl3Layer::Backbone(slice.layer),
-            slice.world, slice.rank)? == Some(slice), "Ling EXL3 source slice/class mismatch");
-        ensure!(matches!(cfg.routed_layer_expert(&tensor.name), Some((layer, expert))
-            if layer == slice.layer && expert < cfg.experts), "Ling EXL3 source layer mismatch");
-        let (projection, suffix) = validated_projection(manifest, tensor)?;
-        tensor_slice_range(projection, suffix, slice.range())
-    }
-
-    pub fn read_exl3_tensor_into_slice(&self, name: &str,
-        slice: crate::family_options::LingLayerSlice,
-        dst: &mut [u8], scratch: &mut [u8]) -> Result<usize> {
-        let source = self.exl3_tensor_slice_for_ling(name, slice)?;
-        self.read_exl3_source(name, source, dst, scratch)
     }
 
     pub fn exl3_tensor_bytes(&self, name: &str, world: usize, rank: usize) -> Result<u64> {
