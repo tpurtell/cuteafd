@@ -59,6 +59,7 @@ mod heads;
 #[path = "engine_speculation.rs"]
 mod speculation;
 pub use heads::HeadSplit;
+pub(crate) use heads::head_split_needs_copy_streams;
 
 pub const PAGE_ROWS: usize = 64;
 /// Views are 256-byte aligned; `PAGE_ROWS` rows of every supported record size
@@ -185,16 +186,16 @@ pub enum LocalRouted<'a> {
 impl LocalRouted<'_> {
     pub fn layers(&self) -> Vec<usize> {
         match self { Self::Whole(whole) => whole.layers.clone(),
-            Self::Tp2(pair) => pair.borrow().experts[0].layers().to_vec(), Self::Heads(split) => split.pair.layers.clone() }
+            Self::Tp2(pair) => pair.borrow().experts[0].layers().to_vec(), Self::Heads(split) => split.layers() }
     }
     fn wire(&self) -> bool {
         match self { Self::Whole(whole) => whole.uses_fp8_input(), Self::Tp2(pair) => pair.borrow().wire,
-            Self::Heads(split) => split.pair.uses_fp8_input() }
+            Self::Heads(split) => split.uses_fp8_input() }
     }
     fn group_rows(&self, rows: usize) -> Result<usize> {
         match self {
             Self::Whole(whole) => whole.group_rows(rows),
-            Self::Heads(split) => split.pair.group_rows(rows),
+            Self::Heads(split) => split.group_rows(rows),
             Self::Tp2(pair) => {
                 let pair = pair.borrow();
                 let group = pair.experts[0].group_rows(rows)?;
@@ -207,7 +208,7 @@ impl LocalRouted<'_> {
         match self { Self::Whole(whole) => whole.weight_read_bytes(),
             Self::Tp2(pair) => pair.borrow().experts.iter().map(|rank| rank.weight_read_bytes())
                 .collect::<Result<Vec<_>>>()?.into_iter().max().context("Qwen TP2 ranks missing"),
-            Self::Heads(split) => split.pair.weight_read_bytes() }
+            Self::Heads(split) => split.weight_read_bytes() }
     }
 }
 
@@ -238,7 +239,11 @@ impl HybridExperts<'_> {
     /// abort publication, and terminal completion.
     fn for_each_peer(&self, mut body: impl FnMut(&crate::shared::peer_split::PeerExchange<'_>) -> Result<()>) -> Result<()> {
         self.with_peer(&mut body)?;
-        if let Some(LocalRouted::Heads(split)) = &self.local { body(&split.pair.routes)?; }
+        if let Some(LocalRouted::Heads(split)) = &self.local {
+            if let Some(pair) = &split.pair {
+                body(&pair.routes)?;
+            }
+        }
         if let Some(MtpExperts::Tp2(pair)) = &self.mtp {
             body(&pair.borrow().exchange)?;
         }
@@ -1809,6 +1814,9 @@ pub struct Qwen4Engine<'a> {
     pub(super) census_owners: Vec<super::graph_census::CensusOwner>,
     /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
     pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader_placement::placement::graph_reserve::Resolved>>,
+    /// Test-only override for BF16 target head mode on CPU fixtures that omit `launch_tensor_invariant`.
+    #[cfg(test)]
+    pub(super) target_head_override: Option<crate::shared::target_head::TargetHead>,
     /// The bounded graph cache is configured for this launch: lazy exact-row
     /// capture and miss accounting are on. Cleared only by `--decode-graphs false`.
     graph_capture: Cell<bool>,
@@ -1897,10 +1905,11 @@ impl GraphKey {
     /// `part` of head-split layer `index`, whose `attention` is None after the last layer. Only the attention part
     /// reads the attention tables.
     fn heads(part: Part, index: usize, rows: usize, attention: Option<Qwen4Attention>, tables: &StepTables) -> Self {
+        let bucket = tables.header.map(|header| header.bucket_rows as usize);
         let key = match part {
             Part::Whole | Part::Attention => Self::new(index, rows, attention, tables),
-            Part::Ffn => Self::for_segment(index, Some(Qwen4Attention::Gdn), rows, None, false, false, [0; 3]),
-            Part::Finish => Self::for_segment(index, attention.map(|_| Qwen4Attention::Gdn), rows, None, tables.spec, false, [0; 3]),
+            Part::Ffn => Self::for_segment(index, Some(Qwen4Attention::Gdn), rows, bucket, false, false, [0; 3]),
+            Part::Finish => Self::for_segment(index, attention.map(|_| Qwen4Attention::Gdn), rows, bucket, tables.spec, false, [0; 3]),
         };
         Self { part, ..key }
     }
@@ -2005,13 +2014,54 @@ impl<'a> Qwen4Engine<'a> {
         let graphs = self.moe_graph_reserves.as_ref().map_or_else(|| self.use_graphs.into(),
             |reserves| DecodeGraphState::effective(self.use_graphs, reserves.iter().copied()));
         let ple = self.cfg.ple_layers.iter().any(|&index| index < self.weights.layers.len());
+        let arch = self.cfg.architecture;
+        let kv = self.kv_format;
+        let cap = self.decode_cap().to_owned();
+        let half = self.half.is_some();
+        let has_full = self.weights.layers.iter().any(|layer| layer.attention == Qwen4Attention::Full);
+        let has_gdn = self.weights.layers.iter().any(|layer| layer.attention == Qwen4Attention::Gdn);
+        let ple_fp8 = self.ple.as_ref().is_some_and(|p| p.fp8);
         self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, graphs,
             cuteafd_loader_qwen4::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected, reason,
-            || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
-                self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
-                    owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),
-                    ple_fp8: self.cfg.ple_layers.contains(&index).then(|| self.ple.as_ref().is_some_and(|p| p.fp8)),
-                })), |rank, name| self.gdn_banks[rank].programs.contains(name))?;
+            || {
+                if half {
+                    let mut req = std::collections::BTreeSet::new();
+                    let pfx = heads::prefix(arch);
+                    let suffix = kv.program_suffix();
+                    for rank in 0..2 {
+                        for op in [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::HcPost] {
+                            req.insert((rank, format!("{}_live", op.name(arch))));
+                        }
+                        if rank == 0 && ple {
+                            let ple_name = if arch == Qwen4Architecture::FlashNext {
+                                cuteafd_loader_qwen4::families::qwen4::flash_ple_program(ple_fp8, true)
+                            } else {
+                                FixedProgram::PleFp8.name(arch)
+                            };
+                            req.insert((0, format!("{ple_name}_live")));
+                        }
+                        if has_gdn {
+                            req.insert((rank, format!("{pfx}gdn_{cap}_live")));
+                        }
+                        if has_full {
+                            req.insert((rank, format!("{pfx}attn_projection_{cap}_live")));
+                            req.insert((rank, format!("{pfx}attn_post_c{suffix}_live")));
+                            req.insert((rank, format!("{}index_topk_{cap}_live", prefix(arch))));
+                            req.insert((rank, format!("{}_live", FixedProgram::IndexExpand.name(arch))));
+                            req.insert((rank, format!("{pfx}sparse_gqa{suffix}_{cap}_live")));
+                            req.insert((rank, format!("{pfx}attn_o_{cap}_live")));
+                        }
+                        req.insert((rank, format!("{}_live", heads::shared(arch))));
+                    }
+                    req
+                } else {
+                    required_live_programs(arch, kv, &cap,
+                        self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
+                            owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),
+                            ple_fp8: self.cfg.ple_layers.contains(&index).then_some(ple_fp8),
+                        }))
+                }
+            }, |rank, name| self.gdn_banks[rank].programs.contains(name))?;
         Ok(())
     }
 
@@ -2162,7 +2212,7 @@ impl<'a> Qwen4Engine<'a> {
         }
         let decode_cap = decode_cap_for(decode_rows);
         let gdn_commit = if decode_rows <= DECODE_ROWS { FixedProgram::GdnCommit } else { FixedProgram::GdnCommit128 };
-        let gdn_commit_program = if weights.peer_layers.is_empty() { gdn_commit.name(cfg.architecture) } else { heads::GDN_COMMIT };
+        let gdn_commit_program = if weights.peer_layers.is_empty() { gdn_commit.name(cfg.architecture) } else { heads::gdn_commit(cfg.architecture) };
         let index_commit_program = index_commit(decode_rows).name(cfg.architecture);
         ensure!(!ranks.is_empty() && ranks.len() <= 2, "Qwen supports one or two attention owners");
         ensure!(ranks.iter().all(|(device, _, _)| std::ptr::eq(device.library, library)),
@@ -2173,7 +2223,7 @@ impl<'a> Qwen4Engine<'a> {
         let _home_scope = home.enter()?;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
         let kinds: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
-        let half = (!weights.peer_layers.is_empty()).then(|| heads::geometry(&cfg, &weights, owners, ranks, decode_rows, kv_format))
+        let half = (!weights.peer_layers.is_empty()).then(|| heads::geometry(&cfg, &weights, owners, ranks, max_context, decode_rows, kv_format))
             .transpose()?;
         // With the head split GPU 0 is the entry owner of every layer.
         let entry = vec![0; weights.layers.len()];
@@ -2519,6 +2569,8 @@ impl<'a> Qwen4Engine<'a> {
             graphs: RefCell::new(graphs),
             use_graphs: true, bucketed: false, last_verify: LastVerify::default(), live_rows_ptr: Cell::new(std::ptr::null_mut()),
             census_owners: Vec::new(), moe_graph_reserves: None,
+            #[cfg(test)]
+            target_head_override: None,
             graph_capture: Cell::new(false),
             graph_cycles: RefCell::new(None),
             graph_warmed: Cell::new(false),
@@ -2553,10 +2605,7 @@ impl<'a> Qwen4Engine<'a> {
         let shape = self.graph_shape();
         let mut reserves = Vec::new();
         for (owner, bank) in self.graphs.borrow_mut().iter_mut().enumerate() {
-            let resolved = if self.half.is_some() {
-                if self.use_graphs { cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_heads_resolve_reserve(owner).map_err(anyhow::Error::msg)? }
-                else { cuteafd_loader_placement::placement::graph_reserve::disabled(owner) }
-            } else if self.cfg.architecture == Qwen4Architecture::Moe {
+            let resolved = if self.cfg.architecture == Qwen4Architecture::Moe {
                 if !self.use_graphs {
                     cuteafd_loader_placement::placement::graph_reserve::disabled(owner)
                 } else {
@@ -2565,6 +2614,9 @@ impl<'a> Qwen4Engine<'a> {
                     )?;
                     *admitted.get(owner).context("Qwen4 MoE graph reserve missing for attention owner")?
                 }
+            } else if self.half.is_some() {
+                if self.use_graphs { cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_heads_resolve_reserve(owner).map_err(anyhow::Error::msg)? }
+                else { cuteafd_loader_placement::placement::graph_reserve::disabled(owner) }
             } else {
                 cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
                     .map_err(anyhow::Error::msg)?
@@ -2879,8 +2931,11 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(matches!(&experts.local, Some(LocalRouted::Heads(_))) == self.half.is_some(),
             "Qwen head-split weights and experts come together");
         if self.half.is_some() {
-            ensure!(placement.layers.iter().all(|layer| layer.mode == cuteafd_loader_placement::placement::LayerMode::HeadSplit)
-                && experts.transport.is_empty(), "Qwen head split differs from admission");
+            ensure!(
+                placement.layers.iter().all(|layer| layer.mode == cuteafd_loader_placement::placement::LayerMode::HeadSplit)
+                    && (self.cfg.architecture == Qwen4Architecture::Moe || experts.transport.is_empty()),
+                "Qwen head split differs from admission"
+            );
             ensure!(experts.mtp.is_some() == self.weights.mtp.is_some(), "the Qwen MTP layer's weights and experts come together");
         } else if self.gdn_banks.len() == 2 {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
@@ -4510,7 +4565,7 @@ impl<'a> Qwen4Engine<'a> {
     /// Installs the external drafter once the target and its workspaces are resident.
     pub(super) fn install_dflash(&self, draft: super::dflash::Qwen4Dflash<'a>) -> Result<()> {
         ensure!(self.weights.mtp.is_none()
-            && (self.gdn_banks.len() == 1 || self.gdn_banks.len() == 2 && self.hops.is_some()),
+            && (self.gdn_banks.len() == 1 || self.gdn_banks.len() == 2 && (self.hops.is_some() || self.half.is_some())),
             "Qwen4 DFlash2 needs one or two RTX coordinators without native MTP");
         ensure!(draft.tapped_layers().all(|layer| layer + 1 < self.weights.layers.len()
             && !self.cfg.ple_layers.contains(&(layer + 1))),
@@ -5390,10 +5445,21 @@ impl<'a> Qwen4Engine<'a> {
         let cap = if tables.decode { self.decode_cap() } else { "m4096" };
         if self.half.is_some() {
             let head = graphed && logit_rows == t && self.weights.layers.len() == self.cfg.layers;
-            let cur = self.heads_layers(work, tables, t, 0, graphed, head, on_layer, forced)?;
+            let live = tables.header.is_some();
+            let cur = if self.has_sparks() {
+                let mut link = self.spark_link(0).context("Qwen head split missing Spark link")?.borrow_mut();
+                let exchange = link.exchange()?;
+                self.heads_layers(work, tables, t, 0, graphed, head, on_layer, forced, Some(exchange), None)?
+            } else {
+                self.heads_layers(work, tables, t, 0, graphed, head, on_layer, forced, None, None)?
+            };
             return self.on_owner(0, || {
                 if !head { return self.placed_logits(work[0], tables.decode, cur, t, logit_rows); }
                 self.last_streams.set((true, cur));
+                if live {
+                    self.head(work[0], &work[0].streams[cur], t, rows, t)?;
+                    self.select_greedy(work[0], t)?;
+                }
                 Ok(Some(self.device_logits(work[0], logit_rows, true)))
             });
         }
@@ -5615,7 +5681,11 @@ impl<'a> Qwen4Engine<'a> {
         match &self.weights.head {
             // SAFETY: `x` holds `rows` head inputs; the head and the logits rows are live buffers of these shapes.
             Qwen4Head::Bf16(head) => unsafe {
-                crate::shared::target_head::launch(crate::shared::target_head::TargetHead::configured(), w.head.as_ref().context("BF16 head not constructed")?,
+                #[cfg(test)]
+                let mode = self.target_head_override.unwrap_or_else(crate::shared::target_head::TargetHead::configured);
+                #[cfg(not(test))]
+                let mode = crate::shared::target_head::TargetHead::configured();
+                crate::shared::target_head::launch(mode, w.head.as_ref().context("BF16 head not constructed")?,
                     x.cast_const(), head.buffer.ptr.cast_const(), Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4).ptr.cast(), rows, self.execution_stream())
             },
             Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => self.compact_logits(w, x, rows),
@@ -6128,7 +6198,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// `stem` over `layer`'s K/V records: the half programs for one GPU's half.
     fn layer_kv_program(&self, layer: &Qwen4Layer<'_>, stem: &str) -> String {
-        if layer.half { format!("{}{stem}{}", heads::PREFIX, self.kv_format.program_suffix()) } else { self.kv_program(stem) }
+        if layer.half { format!("{}{stem}{}", heads::prefix(self.cfg.architecture), self.kv_format.program_suffix()) } else { self.kv_program(stem) }
     }
 
     /// Where `layer`'s attention leaves its output: BF16 `delta`, or a half's FP32 partial.
@@ -6137,7 +6207,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn program(&self, layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
-        if layer.half { return format!("{}{stem}_{cap}", heads::PREFIX); }
+        if layer.half { return format!("{}{stem}_{cap}", heads::prefix(self.cfg.architecture)); }
         layer_program_name(self.cfg.architecture, Self::w8(layer), stem, cap)
     }
 
@@ -6306,13 +6376,8 @@ impl<'a> Qwen4Engine<'a> {
         self.moe_experts(w, index, t, rows, decode)
     }
 
-    /// Router logits, the softmax top-10, the shared expert (into `shared`)
-    /// and, for wire-fed experts, the FP8 K32 wire rows. No host sync.
-    fn moe_front(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, t: usize, rows: Scalar)
-        -> Result<()> {
-        let h = self.cfg.hidden;
-        let experts = self.experts.as_ref().with_context(|| format!(
-            "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
+    /// Router logits and softmax top-k selection (without running the shared expert or FP8 wire quant).
+    fn moe_router(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, t: usize, rows: Scalar) -> Result<()> {
         let scores = [("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
             ("logits", w.router_logits.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
         // Decode/verify workspaces (64- or 128-row extents): the split-K router parts alone, then
@@ -6339,6 +6404,17 @@ impl<'a> Qwen4Engine<'a> {
                     w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
             }
         }
+        Ok(())
+    }
+
+    /// Router logits, the softmax top-10, the shared expert (into `shared`)
+    /// and, for wire-fed experts, the FP8 K32 wire rows. No host sync.
+    fn moe_front(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, t: usize, rows: Scalar)
+        -> Result<()> {
+        let h = self.cfg.hidden;
+        let experts = self.experts.as_ref().with_context(|| format!(
+            "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
+        self.moe_router(w, layer, t, rows)?;
         if !self.spark_layer(index) { self.shared(w, layer, rows)?; }
         let wire = match experts {
             Experts::Hybrid(experts) if index < self.cfg.layers && experts.local_layer(index) =>
@@ -6367,7 +6443,7 @@ impl<'a> Qwen4Engine<'a> {
 
     fn shared(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, rows: Scalar) -> Result<()> {
         if layer.compact() { return self.compact_shared(w, layer, rows); }
-        let (name, width) = if layer.half { (heads::SHARED, 4) } else { (FixedProgram::Shared.name(self.cfg.architecture), 2) };
+        let (name, width) = if layer.half { (heads::shared(self.cfg.architecture), 4) } else { (FixedProgram::Shared.name(self.cfg.architecture), 2) };
         self.run(name, &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w_gate_up", layer.ptr("shared.w_gate_up")?),
             ("w_down", layer.ptr("shared.w_down")?), ("out", w.live(&w.shared, self.cfg.hidden * width)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])
@@ -6549,12 +6625,9 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
-    /// A wave on the link's exchange: router outputs and wire rows copy into
-    /// the wave slot's pinned staging, the shared expert (and in a decode
-    /// step the L2 prefetch) queues behind them, and the worker builds and
-    /// posts the request once the copies complete. This thread does not wait
-    /// for the GPU. Complete with [`Self::wave_land`].
-    fn wave_send(&self, w: &Workspace<'_>, index: usize, t: usize, rows: Scalar, decode: bool,
+    /// Launches the non-blocking Spark RDMA wave without running the shared expert
+    /// (used directly by `heads_layers` so both GPUs run their shared halves in parallel).
+    fn wave_send_only(&self, w: &Workspace<'_>, index: usize, t: usize, decode: bool,
         exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
         let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
         let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
@@ -6569,7 +6642,7 @@ impl<'a> Qwen4Engine<'a> {
         // stream order; the copies read them before later stream work.
         let combined_reply = origins.as_ref().map_or_else(|| crate::shared::spark_waves::single_reply_eligible(t, kind),
             crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible);
-        let ticket = unsafe {
+        unsafe {
             exchange.send(t, exchange.compact_payload(t), layout, [sized(w.route_ids.buffer, layout.route_bytes),
                 sized(w.route_weights.buffer, layout.route_bytes), sized(input, layout.wire_bytes)],
                 self.execution_stream(), combined_reply, Box::new(move |routes, wire| {
@@ -6584,8 +6657,18 @@ impl<'a> Qwen4Engine<'a> {
                     if let Some(origins) = origins { origins.apply(&mut request)?; }
                     request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
                     Ok(request)
-                }))?
-        };
+                }))
+        }
+    }
+
+    /// A wave on the link's exchange: router outputs and wire rows copy into
+    /// the wave slot's pinned staging, the shared expert (and in a decode
+    /// step the L2 prefetch) queues behind them, and the worker builds and
+    /// posts the request once the copies complete. This thread does not wait
+    /// for the GPU. Complete with [`Self::wave_land`].
+    fn wave_send(&self, w: &Workspace<'_>, index: usize, t: usize, rows: Scalar, decode: bool,
+        exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
+        let ticket = self.wave_send_only(w, index, t, decode, exchange, origins)?;
         // The shared expert runs during the exchange (the L2 prefetch behind it).
         if self.state_map.layers[index].owner == self.active_owner.get() {
             self.shared(w, &self.weights.layers[index], rows)?;
@@ -8541,7 +8624,7 @@ mod owner_state_tests {
         assert!(dispatch.contains("LocalRouted::Whole(whole) => whole.enqueue_phase(phase,"));
         assert!(dispatch.contains("if decode { pair.enqueue(owner, index, t, ptr, routes, shared, out) }\n                        \
             else { pair.enqueue_prefill(owner, index, t, ptr, routes, shared, out) }"));
-        assert!(include_str!("engine_heads.rs").contains("else { split.pair.enqueue_prefill("));
+        assert!(include_str!("engine_heads.rs").contains("else { pair.enqueue_prefill("));
         // Whole MTP must select BF16 vs FP8 from uses_fp8_input(), never hardcoding Fp8K32.
         let whole_arm = dispatch.split_once("MtpExperts::Whole(whole) =>").unwrap().1
             .split_once("MtpExperts::Tp2(pair) =>").unwrap().0;
@@ -8866,7 +8949,7 @@ mod verify_invariance_tests {
         assert!(replay_tail.contains("self.replay_layer(w, GraphKey::tail_for(1, t, tables), || (1..=layers.len())")
             && replay_tail.contains("self.decode_segment(w, tables, t, rows, index, start, head, gather)"));
         // The router select kernel follows the workspace phase, not the batch row count.
-        let front = body.split_once("    fn moe_front(").unwrap().1
+        let front = body.split_once("    fn moe_router(").unwrap().1
             .split_once("    fn shared(").unwrap().0;
         assert!(front.contains("if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {"));
         assert_eq!(front.matches("router_fold_select_softmax(").count(), 1);

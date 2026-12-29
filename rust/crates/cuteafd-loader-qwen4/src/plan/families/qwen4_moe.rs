@@ -341,6 +341,10 @@ impl FamilyModel for Model {
                     what: if error.to_string().contains("kv") { "unsupported Qwen4 MoE KV format" } else { "invalid Qwen4 MoE cache geometry" },
                 })
                 .map(Some)
+        } else if options.attention_placement == Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads) {
+            crate::serving_capacity::qwen_cache_geometry_heads_rows(
+                &self.cfg, self.cfg.layers, mtp, options.qwen_kv, 64,
+            ).map(Some)
         } else {
             // Illustrative balanced midpoint split for budget-free shape reporting;
             // the placement solver searches all contiguous cuts `1..self.cfg.layers`.

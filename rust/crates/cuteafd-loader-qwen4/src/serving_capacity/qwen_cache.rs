@@ -1,5 +1,5 @@
 //! Qwen4 persistent cache geometry.
-use cuteafd_loader_placement::{serving_capacity::product, serving_capacity::index_tail_bytes, serving_capacity::selected, serving_capacity::sum, serving_capacity::CacheGeometryError, serving_capacity::CacheOptions, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
+use cuteafd_loader_placement::{serving_capacity::product, serving_capacity::index_tail_bytes, serving_capacity::selected, serving_capacity::sum, serving_capacity::CacheGeometryError, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
 use crate::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
 use cuteafd_core::GqaRowServingLayout;
 
@@ -77,7 +77,7 @@ pub fn qwen_cache_geometry_heads_rows(
     kv_format: GqaRowServingLayout,
     decode_rows: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
-    let unsupported = |what| CacheGeometryError::Unsupported { family: "qwen4", what };
+    let unsupported = |what| CacheGeometryError::Unsupported { family: cfg.family_id(), what };
     if !matches!(kv_format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8) {
         return Err(unsupported("integer or BMS KV cache with ATTENTION_PLACEMENT=heads (use fp8 or bf16)"));
     }
@@ -296,6 +296,7 @@ fn qwen_cache_geometry_rows_inner(
 mod tests {
     use super::*;
     use crate::plan::testing::qwen4_config;
+    use cuteafd_loader_placement::serving_capacity::CacheOptions;
     use serde_json::json;
 
     #[test]
@@ -413,6 +414,50 @@ mod tests {
         }
         assert!(qwen_cache_geometry_heads_rows(&cfg, 48, false, GqaRowServingLayout::Fp8, 128).unwrap_err()
             .to_string().contains("DECODE_ROWS above 64"));
+    }
+
+    #[test]
+    fn qwen4_moe_head_split_halves_kv_to_1_head_and_keeps_ple_and_mtp_on_gpu0() {
+        let hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))
+        .unwrap();
+        let cfg = Qwen4Config::from_moe_hf(&hf).unwrap();
+        assert_eq!((cfg.layers, cfg.kv_heads, cfg.head_dim), (40, 2, 256));
+        assert_eq!(cfg.ple_layers, [1]);
+        // 10 full-attention layers + 30 GDN layers; both GPUs keep all pooled block keys (64 per unit).
+        let (index, tails) = (10 * 64 * 256, 10 * QWEN_INDEX_TAIL_BYTES);
+        for (format, half_rec, whole_rec) in [(GqaRowServingLayout::Fp8, 528u64, 1040u64), (GqaRowServingLayout::Bf16, 1024, 2048)] {
+            let one = qwen_cache_geometry(&cfg, 40, false, format).unwrap().ranks[0];
+            let split = qwen_cache_geometry_heads_rows(&cfg, 40, false, format, 64).unwrap();
+            assert_eq!(split.placement, KvPlacement::PartitionedHeads);
+            let [entry, peer] = split.ranks[..] else { panic!("two ranks") };
+            assert_eq!([entry, peer].map(|r| r.persistent_unit_bytes), [10 * 256 * half_rec + index; 2]);
+            let ple = 9 * cfg.hc_width() as u64 * 2;
+            assert_eq!(entry.active_state_per_sequence_bytes, peer.active_state_per_sequence_bytes + ple);
+            assert_eq!(2 * peer.active_state_per_sequence_bytes + ple, one.active_state_per_sequence_bytes + tails);
+            assert_eq!(entry.speculative_replay_bytes - peer.speculative_replay_bytes, 64 * cfg.hc_width() as u64 * 2);
+
+            let mtp = qwen_cache_geometry_heads_rows(&cfg, 40, true, format, 64).unwrap();
+            assert_eq!(mtp.ranks[1], peer, "MTP stays on GPU 0");
+            assert_eq!(mtp.ranks[0].persistent_unit_bytes - entry.persistent_unit_bytes, 256 * (whole_rec + 64));
+            assert_eq!(mtp.ranks[0].fixed_state_bytes - entry.fixed_state_bytes, 64 * 64 * 4);
+        }
+        for format in [
+            GqaRowServingLayout::I8,
+            GqaRowServingLayout::I8I4,
+            GqaRowServingLayout::I4,
+            GqaRowServingLayout::I4m,
+            GqaRowServingLayout::I4mr,
+        ] {
+            let err = qwen_cache_geometry_heads_rows(&cfg, 40, false, format, 64).unwrap_err();
+            assert!(
+                matches!(err, CacheGeometryError::Unsupported { family: "qwen4_moe", .. }),
+                "expected qwen4_moe refusal for {format:?}, got {err:?}"
+            );
+        }
+        let err128 = qwen_cache_geometry_heads_rows(&cfg, 40, false, GqaRowServingLayout::Fp8, 128).unwrap_err();
+        assert!(matches!(err128, CacheGeometryError::Unsupported { family: "qwen4_moe", .. }));
     }
 
     #[test]

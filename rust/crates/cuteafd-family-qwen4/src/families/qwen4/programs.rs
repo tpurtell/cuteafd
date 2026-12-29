@@ -50,6 +50,49 @@ pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core
     })
 }
 
+pub(super) fn validate_head_split(
+    cfg: &Qwen4Config,
+    programs: &Programs<'_>,
+    context: usize,
+    layout: cuteafd_core::GqaRowServingLayout,
+    live: bool,
+) -> Result<()> {
+    use cuteafd_loader_qwen4::families::qwen4::head_split;
+    let half = cfg.tp2_half()?;
+    head_split::check_programs_for(cfg.architecture, layout, live, |name| programs.contains(name))?;
+    let required = head_split::programs_for(cfg.architecture, layout, live);
+    validate_head_split_inventory(&half, context, required.iter().map(String::as_str), |name| programs.spec(name))
+}
+
+pub(super) fn validate_head_split_inventory<'a, 'b>(
+    half: &Qwen4Config,
+    context: usize,
+    names: impl IntoIterator<Item = &'a str>,
+    spec: impl Fn(&str) -> Result<&'b ProgramSpec>,
+) -> Result<()> {
+    ensure!(half.is_tp2_half(), "head-split validation requires half geometry");
+    for name in names {
+        if let Some(base) = name.strip_suffix("_live") {
+            let exact = spec(base)?;
+            let live = spec(name)?;
+            ensure!(
+                live.geometry["live_rows"] == true
+                    && live.pointers.last().is_some_and(|p| p == "live_rows_ptr")
+                    && live.pointers[..live.pointers.len() - 1] == exact.pointers
+                    && live.scalar_kinds == exact.scalar_kinds
+                    && live.capacity_rows == exact.capacity_rows,
+                "{name}: live ABI differs from {base} plus live_rows_ptr"
+            );
+            ensure!(
+                live.scratch.iter().all(|(key, bytes)| exact.scratch.get(key).is_some_and(|cap| bytes <= cap)),
+                "{name}: live scratch exceeds the admitted {base} workspace"
+            );
+        }
+        validate(half, context, spec(name)?)?;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_selected(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout,
     selected: impl Fn(&str) -> bool) -> Result<()> {
     let names = programs.names().filter(|name| selected(name));
@@ -161,8 +204,16 @@ pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
     if ple { cap.min(cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS) } else { cap }
 }
 
+fn namespace_prefix(cfg: &Qwen4Config) -> &'static str {
+    if cfg.is_tp2_half() {
+        cuteafd_loader_qwen4::families::qwen4::head_split::prefix(cfg.architecture)
+    } else {
+        prefix(cfg.architecture)
+    }
+}
+
 fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
-    let prefix = prefix(cfg.architecture);
+    let prefix = namespace_prefix(cfg);
     let op = name.strip_prefix(prefix).ok_or_else(|| anyhow::anyhow!("{name}: expected {prefix} program namespace"))?;
     let (stem, rows) = match op.rsplit_once("_m") {
         Some((stem, rows)) => (stem, Some(rows.parse::<usize>()?)),
@@ -288,7 +339,11 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
     if matches!(stem, "attn_post_c" | "sparse_gqa") {
         let layout = record.ok_or_else(|| anyhow::anyhow!("{name}: invalid Qwen record name"))?;
         geometry["kv_format"] = json!(layout.label());
-        geometry["record_bytes"] = json!(layout.record_bytes(cfg.kv_heads, cfg.head_dim));
+        geometry["record_bytes"] = json!(if cfg.is_tp2_half() {
+            cfg.kv_record_bytes(layout)
+        } else {
+            layout.record_bytes(cfg.kv_heads, cfg.head_dim)
+        });
         if let Some(bms) = layout.bms_layout() {
             ensure!(
                 bms != cuteafd_core::GqaBmsKvLayout::I8I4mr,
@@ -324,6 +379,9 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             _ => {}
         }
     }
+    if cfg.is_tp2_half() && matches!(stem, "gdn" | "attn_o" | "shared") {
+        geometry["output_dtype"] = json!("float32");
+    }
     if decode_ple { geometry["decode_projection"] = json!("singleton_simt"); }
     Ok(geometry)
 }
@@ -331,7 +389,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
 fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()> {
     let base = spec.name.strip_suffix("_live").unwrap_or(&spec.name);
     let expected = expected(cfg, base)?;
-    let op = base.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace");
+    let op = base.strip_prefix(namespace_prefix(cfg)).expect("validated program namespace");
     if cfg.architecture == Qwen4Architecture::Moe {
         moe::validate_abi(op, spec)?;
     }

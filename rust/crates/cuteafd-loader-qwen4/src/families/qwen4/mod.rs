@@ -585,9 +585,12 @@ pub fn workspace_scratch_programs(
     }
     if layers != WorkspaceStepLayers::Whole {
         names.extend(
-            head_split::programs(kv_format)
+            head_split::programs_for(arch, kv_format, false)
                 .into_iter()
-                .filter(|name| !name.ends_with(if decode { "_m4096" } else { "_m64" })),
+                .filter(|name| {
+                    !name.ends_with("_gdn_commit")
+                        && !name.ends_with(if decode { "_m4096" } else { "_m64" })
+                }),
         );
     }
     if layers == WorkspaceStepLayers::Half {

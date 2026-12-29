@@ -140,6 +140,8 @@ esac
 case "$ergo_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_ERGO_AOT must be ON or OFF, got: $ergo_aot" >&2; exit 2 ;; esac
 qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"
 case "$qwen4_moe_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_AOT must be ON or OFF, got: $qwen4_moe_aot" >&2; exit 2 ;; esac
+qwen4_moe_head_split_aot="${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}"
+case "$qwen4_moe_head_split_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT must be ON or OFF, got: $qwen4_moe_head_split_aot" >&2; exit 2 ;; esac
 qwen4_moe_spark_role_receipt="${CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT:-}"
 if [[ -n "$qwen4_moe_spark_role_receipt" ]]; then
   [[ "$role" == coordinator ]] ||
@@ -518,6 +520,7 @@ cmake \
   -DCUTEAFD_ENABLE_ERGO_AOT="$ergo_aot" \
   -DCUTEAFD_WIP_ERGO_BMS="${CUTEAFD_WIP_ERGO_BMS:-OFF}" \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot" \
+  -DCUTEAFD_ENABLE_QWEN4_MOE_HEAD_SPLIT_AOT="$( [[ "$role" == coordinator ]] && echo "$qwen4_moe_head_split_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_NEMOCHONK_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_V41_ATTENTION_AOT="$v41_coordinator_aot" \

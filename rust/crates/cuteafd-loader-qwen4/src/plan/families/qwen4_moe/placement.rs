@@ -107,9 +107,11 @@ pub(super) fn build_shape(
     ranks: usize,
     prefill_rows: usize,
     prefill_waves: usize,
+    attention: AttentionPlacement,
 ) -> Shape {
     Shape {
         embedding_home: crate::placement::families::qwen4::moe_plan::embedding_home(opts.host_embedding),
+        attention,
         rtx: opts.rtx_bytes.len(),
         sparks: ranks,
         onboard: match opts.resolve_onboard(cfg.layers) {
@@ -122,7 +124,7 @@ pub(super) fn build_shape(
         live_core: opts.decode_graph_buckets == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::On,
         prefill_rows,
         prefill_waves,
-        decode_rows: DECODE_ROWS,
+        decode_rows: crate::families::qwen4::decode_capacity(opts.decode_rows as usize),
         separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
         sequences: u32::try_from(opts.resolved_state_slots(cfg.family_id())).unwrap_or(u32::MAX),
@@ -234,11 +236,30 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         crate::placement::families::qwen4::moe_plan::embedding_home(opts.host_embedding)) {
         return refused(report, error.to_string(), "Use --embedding-placement gpu.");
     }
-    match report.requested_attention {
-        None | Some(AttentionPlacement::Layers) => report.attention_placement = AttentionPlacement::Layers,
-        Some(other) => return refused(report, format!("Qwen4 MoE attention placement {other} is not planned: the \
-            recipe owns whole contiguous layers"), "Use ATTENTION_PLACEMENT=auto or layers."),
-    }
+    let attention = match report.requested_attention {
+        None | Some(AttentionPlacement::Layers) => AttentionPlacement::Layers,
+        Some(AttentionPlacement::Heads) => {
+            let launch = crate::families::qwen4::head_split::MoeLaunch {
+                cfg,
+                gpus,
+                kv_format: opts.qwen_kv,
+                decode_rows: usize::try_from(opts.decode_rows).unwrap_or(DECODE_ROWS),
+                original_core: input.checkpoint().core_view()
+                    == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+                fitq2: false,
+            };
+            if let Err(error) = launch.check() {
+                return refused(
+                    report,
+                    error.to_string(),
+                    "Use ATTENTION_PLACEMENT=auto or layers, or 2 RTX with CORE_VIEW=original, GQA_KV_CACHE=fp8 or bf16, and DECODE_ROWS <= 64.",
+                );
+            }
+            AttentionPlacement::Heads
+        }
+        Some(other) => return refused(report, format!("Qwen4 MoE attention placement {other} is not planned: supported modes are layers (default) or heads on 2 RTX"), "Use ATTENTION_PLACEMENT=auto, layers, or heads."),
+    };
+    report.attention_placement = attention;
     let limits = super::prefill_limits(ranks == 0);
     let prefill = match cuteafd_loader_plan::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
@@ -282,6 +303,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         ranks,
         prefill.unit_rows as usize,
         prefill.waves as usize,
+        attention,
     );
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     budgets[0].headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
@@ -346,19 +368,34 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         use crate::families::qwen4::draft_prefix::ParsedDrafter;
         // One validated descriptor serves program selection and owner geometry.
         let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(ParsedDrafter::read).transpose()?;
-        let cache_geom = crate::serving_capacity::qwen_cache_geometry_rows_for_moe_rht128(
-            cfg, cfg.layers, shape.mtp, shape.kv_format, shape.decode_rows, shape.rtx, shape.sparks,
-        )?;
         shape.mark_ring_bytes = drafter_config.as_ref().filter(|_| opts.keeps_draft(cfg.family_id()))
             .map_or(0, |drafter| drafter.config().ring_bytes(opts.draft_kv_cache));
-        let mark = cache_geom.ranks[0].retained_mark_bytes.checked_add(shape.mark_ring_bytes)
-            .context("Qwen4 MoE prefix mark overflow")?;
-        let host_geom = cuteafd_core::prefix::HostCacheGeometry {
-            unit_rows: cache_geom.logical_unit_rows,
-            page_bytes: cache_geom.ranks[0].persistent_unit_bytes,
-            mark_bytes: mark,
-            draft_bytes: 0,
-            draft_page_bytes: 0,
+        let (mark, host_geom) = if shape.attention == AttentionPlacement::Heads {
+            let cache_geom = crate::serving_capacity::qwen_cache_geometry_heads_rows(
+                cfg, cfg.layers, shape.mtp, shape.kv_format, shape.decode_rows,
+            )?;
+            let mark = cache_geom.ranks[0].retained_mark_bytes.checked_add(shape.mark_ring_bytes)
+                .context("Qwen4 MoE prefix mark overflow")?;
+            let mut host_geom = crate::placement::families::qwen4::host::prefix_geometry_heads(
+                cfg, cfg.layers, shape.mtp, shape.kv_format, shape.decode_rows,
+            )?;
+            host_geom.mark_bytes = host_geom.mark_bytes.checked_add(shape.mark_ring_bytes)
+                .context("Qwen4 MoE host prefix mark overflow")?;
+            (mark, host_geom)
+        } else {
+            let cache_geom = crate::serving_capacity::qwen_cache_geometry_rows_for_moe_rht128(
+                cfg, cfg.layers, shape.mtp, shape.kv_format, shape.decode_rows, shape.rtx, shape.sparks,
+            )?;
+            let mark = cache_geom.ranks[0].retained_mark_bytes.checked_add(shape.mark_ring_bytes)
+                .context("Qwen4 MoE prefix mark overflow")?;
+            let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: cache_geom.logical_unit_rows,
+                page_bytes: cache_geom.ranks[0].persistent_unit_bytes,
+                mark_bytes: mark,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            };
+            (mark, host_geom)
         };
         let entries = opts.prefix_entries(cfg.family_id());
         let host_active = entries > 0
@@ -532,7 +569,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
             cfg,
             &exec.owners,
-            false,
+            shape.attention == AttentionPlacement::Heads,
             opts.qwen_kv,
         ) {
             Ok(components) => components,
@@ -603,7 +640,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                             let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
                                 cfg,
                                 &exec2.owners,
-                                false,
+                                shape.attention == AttentionPlacement::Heads,
                                 opts.qwen_kv,
                             ) {
                                 Ok(components) => components,

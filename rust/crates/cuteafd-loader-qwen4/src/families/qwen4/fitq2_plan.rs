@@ -2025,7 +2025,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             .unwrap_or(ctx.attention_placement);
         return refusal_plan(
             format!(
-                "Qwen4 MoE native FITQ 2.0 requires whole-layer attention (got {bad})"
+                "Qwen4 MoE native FITQ 2.0 requires whole-layer attention (got {bad}; ATTENTION_PLACEMENT=heads does not support native FITQ 2.0)"
             ),
             "Use ATTENTION_PLACEMENT=auto or layers.".into(),
         );
@@ -8685,6 +8685,7 @@ mod tests {
             policy.scoped(|| {
                 let shape = MoeShape {
                     embedding_home: EmbeddingHome::Device(0),
+                    attention: AttentionPlacement::Layers,
                     rtx: 1,
                     sparks: 0,
                     onboard: Some(moe_cfg.layers),
