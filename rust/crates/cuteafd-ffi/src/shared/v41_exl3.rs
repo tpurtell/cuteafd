@@ -25,6 +25,10 @@ pub struct V41Exl3Info {
     /// A trellis slot-class binary (`native_info_version` 4, #1053): no concrete tiers
     /// (`tier_count` 0), its class menu and tile order instead.
     pub slots: Option<V41Exl3SlotInfo>,
+    /// Ragged per-expert intermediate widths (#1537): true iff this FITQ 2.0 slot binary
+    /// appends `ragged_map_ptr` (`core_pointers` is `SLOT_CORE_POINTERS + 1` or
+    /// `SLOT_A8_PREFILL_CORE_POINTERS + 1`). Always `false` for non-ragged and legacy binaries.
+    pub ragged: bool,
 }
 
 /// Bridge info words 6 and 11..15 of a trellis slot-class binary.
@@ -52,6 +56,18 @@ impl V41Exl3SlotInfo {
 pub const SLOT_NATIVE_INFO_VERSION: u32 = 4;
 /// Codes a slot menu has bits for (word 12).
 pub const SLOT_MENU_CODES: usize = 15;
+/// Core pointer and scalar counts of a non-ragged standard (decode / A16 prefill) slot binary.
+pub const SLOT_CORE_POINTERS: usize = 44;
+pub const SLOT_CORE_SCALARS: usize = 20;
+/// Core pointer and scalar counts of a non-ragged FITQ WS A8 prefill slot binary.
+pub const SLOT_A8_PREFILL_CORE_POINTERS: usize = 46;
+pub const SLOT_A8_PREFILL_CORE_SCALARS: usize = 21;
+/// Separate weighted top-k sum pointer and scalar counts of slot binaries.
+pub const SLOT_SUM_POINTERS: usize = 6;
+pub const SLOT_SUM_SCALARS: usize = 3;
+pub const SLOT_A8_PREFILL_SUM_SCALARS: usize = 4;
+/// Extra core pointer slot (`ragged_map_ptr`) carried by a ragged FITQ 2.0 slot binary (#1537).
+pub const SLOT_RAGGED_EXTRA_POINTERS: usize = 1;
 
 /// Whether a binary's class (word 11: M is 2, X is 4) can have this code menu (word 12): only class X decodes fq5p5.
 /// The loader's class tables are tested against this rule, and the engine compares the exact menu with the manifest.
@@ -131,6 +147,7 @@ impl V41Exl3Info {
             sum_pointers: words[9] as usize,
             sum_scalars: words[10] as usize,
             slots: None,
+            ragged: false,
         })
     }
 
@@ -153,22 +170,45 @@ impl V41Exl3Info {
             tile_order: words[13],
             abi_version: words[14],
         };
+        let is_fitq = slot_class_fits_menu(words[11], words[12]);
         // The bridge ABI is shared across families. Serving checks the package
         // codebook, path and geometry before binding weights to this binary.
         ensure!(
             words[6] == 4
-                && (slot_class_fits_menu(words[11], words[12])
-                    || matches!(slots, V41Exl3SlotInfo::MUL1 | V41Exl3SlotInfo::MCG))
+                && (is_fitq || matches!(slots, V41Exl3SlotInfo::MUL1 | V41Exl3SlotInfo::MCG))
                 && words[13] <= 1
                 && words[14] == 1,
             "invalid EXL3 slot native header (slots {}, class {}, menu {:#x}, tile order {}, ABI {}): {words:?}",
             words[6], words[11], words[12], words[13], words[14]
         );
-        ensure!(
-            words[7..9].iter().all(|count| *count > 0 && *count <= 64)
-                && words[9..11].iter().all(|count| *count > 0 && *count <= 64),
-            "invalid EXL3 slot pointer/scalar ABI"
-        );
+        // Slot binaries have two exact argument shapes (`fitq_slot_arguments`):
+        // - standard (decode / A16 prefill): 44 core ptrs, 20 core scalars, 6 sum ptrs, 3 sum scalars
+        // - FITQ WS A8 prefill:              46 core ptrs, 21 core scalars, 6 sum ptrs, 4 sum scalars
+        // Ragged FITQ slot binaries (#1537) append one extra core pointer (`ragged_map_ptr`):
+        // 45 (standard) or 47 (WS A8 prefill). Any other count or ragged on native EXL3 fails closed.
+        let ragged = match (words[7] as usize, words[8] as usize, words[9] as usize, words[10] as usize) {
+            (SLOT_CORE_POINTERS, SLOT_CORE_SCALARS, SLOT_SUM_POINTERS, SLOT_SUM_SCALARS) => false,
+            (
+                SLOT_A8_PREFILL_CORE_POINTERS,
+                SLOT_A8_PREFILL_CORE_SCALARS,
+                SLOT_SUM_POINTERS,
+                SLOT_A8_PREFILL_SUM_SCALARS,
+            ) if is_fitq => false,
+            (p, SLOT_CORE_SCALARS, SLOT_SUM_POINTERS, SLOT_SUM_SCALARS)
+                if is_fitq && p == SLOT_CORE_POINTERS + SLOT_RAGGED_EXTRA_POINTERS =>
+            {
+                true
+            }
+            (p, SLOT_A8_PREFILL_CORE_SCALARS, SLOT_SUM_POINTERS, SLOT_A8_PREFILL_SUM_SCALARS)
+                if is_fitq && p == SLOT_A8_PREFILL_CORE_POINTERS + SLOT_RAGGED_EXTRA_POINTERS =>
+            {
+                true
+            }
+            _ => anyhow::bail!(
+                "invalid EXL3 slot pointer/scalar ABI (core ptrs {}, scalars {}, sum ptrs {}, scalars {})",
+                words[7], words[8], words[9], words[10]
+            ),
+        };
         Ok(Self {
             version: words[0],
             output_element_bytes: words[15] as usize,
@@ -184,7 +224,100 @@ impl V41Exl3Info {
             sum_pointers: words[9] as usize,
             sum_scalars: words[10] as usize,
             slots: Some(slots),
+            ragged,
         })
+    }
+
+    /// Parse the optional `"ragged"` boolean from an EXL3 export manifest (`v41_exl3.json`).
+    /// Omitted defaults to `false` for backward compatibility with existing non-ragged manifests;
+    /// any non-boolean value fails closed.
+    pub fn parse_manifest_ragged(manifest: &serde_json::Value) -> Result<bool> {
+        match manifest.get("ragged") {
+            None => Ok(false),
+            Some(serde_json::Value::Bool(value)) => Ok(*value),
+            Some(other) => anyhow::bail!("EXL3 manifest \"ragged\" must be a boolean, got {other}"),
+        }
+    }
+
+    /// Validate a manifest's `"ragged"` flag and object pointer/scalar slot counts against this
+    /// binary's native info header (#1537). Fails closed on any mismatch between `"ragged"`,
+    /// `core_pointers`, or `ragged_map_ptr`.
+    pub fn validate_manifest_ragged(&self, manifest: &serde_json::Value) -> Result<bool> {
+        let manifest_ragged = Self::parse_manifest_ragged(manifest)?;
+        ensure!(
+            manifest_ragged == self.ragged,
+            "EXL3 binary/manifest ragged mismatch (binary ragged={}, manifest ragged={manifest_ragged})",
+            self.ragged
+        );
+        if let Some(slots) = self.slots {
+            let is_fitq = slot_class_fits_menu(slots.class_id, slots.menu_mask);
+            ensure!(
+                !manifest_ragged || is_fitq,
+                "EXL3 ragged slot contract requires a FITQ 2.0 slot class (class_id={})",
+                slots.class_id
+            );
+            let base_core_pointers = if self.core_scalars == SLOT_A8_PREFILL_CORE_SCALARS {
+                SLOT_A8_PREFILL_CORE_POINTERS
+            } else {
+                SLOT_CORE_POINTERS
+            };
+            let expected_core_pointers =
+                base_core_pointers + usize::from(manifest_ragged) * SLOT_RAGGED_EXTRA_POINTERS;
+            ensure!(
+                self.core_pointers == expected_core_pointers,
+                "EXL3 slot binary core_pointers {} differs from expected {expected_core_pointers} (ragged={manifest_ragged})",
+                self.core_pointers
+            );
+            if let Some(objects) = manifest.get("objects").and_then(serde_json::Value::as_array) {
+                ensure!(
+                    objects.len() == 2,
+                    "EXL3 slot manifest must declare core and sum objects, got {}",
+                    objects.len()
+                );
+                let core_ptrs = objects[0]
+                    .get("pointer_slots")
+                    .and_then(serde_json::Value::as_array)
+                    .context("EXL3 slot manifest core lacks pointer_slots")?;
+                let core_scalars = objects[0]
+                    .get("scalar_slots")
+                    .and_then(serde_json::Value::as_array)
+                    .context("EXL3 slot manifest core lacks scalar_slots")?;
+                let sum_ptrs = objects[1]
+                    .get("pointer_slots")
+                    .and_then(serde_json::Value::as_array)
+                    .context("EXL3 slot manifest sum lacks pointer_slots")?;
+                let sum_scalars = objects[1]
+                    .get("scalar_slots")
+                    .and_then(serde_json::Value::as_array)
+                    .context("EXL3 slot manifest sum lacks scalar_slots")?;
+                ensure!(
+                    core_ptrs.len() == expected_core_pointers
+                        && core_scalars.len() == self.core_scalars
+                        && sum_ptrs.len() == self.sum_pointers
+                        && sum_scalars.len() == self.sum_scalars,
+                    "EXL3 slot manifest argument counts (core {}/{}, sum {}/{}) disagree with binary ({}/{}, {}/{})",
+                    core_ptrs.len(), core_scalars.len(), sum_ptrs.len(), sum_scalars.len(),
+                    expected_core_pointers, self.core_scalars, self.sum_pointers, self.sum_scalars
+                );
+                let ragged_slots = core_ptrs
+                    .iter()
+                    .filter(|slot| slot.as_str() == Some("ragged_map_ptr"))
+                    .count();
+                if manifest_ragged {
+                    ensure!(
+                        ragged_slots == 1
+                            && core_ptrs.last().and_then(serde_json::Value::as_str) == Some("ragged_map_ptr"),
+                        "EXL3 ragged slot manifest must place ragged_map_ptr once as the final core pointer slot"
+                    );
+                } else {
+                    ensure!(
+                        ragged_slots == 0,
+                        "EXL3 non-ragged slot manifest unexpectedly declares ragged_map_ptr"
+                    );
+                }
+            }
+        }
+        Ok(manifest_ragged)
     }
 }
 
@@ -859,6 +992,114 @@ mod info_tests {
         for bad in [[3u32, 25], [25, 26], [25, 4]] {
             let words = [2, 5120, 1152, 384, 16, 6, 2, 44, 18, 7, 3, bad[0], bad[1], 0, 0, 2];
             assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn slot_native_info_tracks_ragged_pointer_counts_and_manifest_contract() {
+        let geometry = cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH;
+        let parse = |words| V41Exl3Info::from_words_for_geometry(words, geometry);
+
+        // Non-ragged standard (44/20/6/3) and WS A8 prefill (46/21/6/4) on class M and X.
+        for (class_id, mask) in [(2u32, 0x3ffu32), (4u32, 0x7fffu32)] {
+            let std_uniform = [4, 1536, 3584, 512, 16, 10, 4, 44, 20, 6, 3, class_id, mask, 0, 1, 4];
+            let info = parse(std_uniform).unwrap();
+            assert!(!info.ragged);
+            assert_eq!(info.core_pointers, SLOT_CORE_POINTERS);
+
+            let a8p_uniform = [4, 1536, 3584, 512, 256, 10, 4, 46, 21, 6, 4, class_id, mask, 0, 1, 4];
+            let info_a8p = parse(a8p_uniform).unwrap();
+            assert!(!info_a8p.ragged);
+            assert_eq!(info_a8p.core_pointers, SLOT_A8_PREFILL_CORE_POINTERS);
+
+            // Ragged (+1 core pointer for ragged_map_ptr): 45/20/6/3 and 47/21/6/4.
+            let std_ragged = [4, 1536, 3584, 512, 16, 10, 4, 45, 20, 6, 3, class_id, mask, 0, 1, 4];
+            let r_info = parse(std_ragged).unwrap();
+            assert!(r_info.ragged);
+            assert_eq!(r_info.core_pointers, SLOT_CORE_POINTERS + SLOT_RAGGED_EXTRA_POINTERS);
+
+            let a8p_ragged = [4, 1536, 3584, 512, 256, 10, 4, 47, 21, 6, 4, class_id, mask, 1, 1, 2];
+            let r_info_a8p = parse(a8p_ragged).unwrap();
+            assert!(r_info_a8p.ragged);
+            assert_eq!(r_info_a8p.core_pointers, SLOT_A8_PREFILL_CORE_POINTERS + SLOT_RAGGED_EXTRA_POINTERS);
+
+            // Manifest validation helper: omitted -> false, explicit false/true, and mismatch refusals.
+            let make_manifest = |ragged: Option<serde_json::Value>, core_ptrs: Vec<&str>, core_scalars: usize, sum_scalars: usize| {
+                let mut doc = serde_json::json!({
+                    "objects": [
+                        {"label": "v41_exl3_core", "pointer_slots": core_ptrs, "scalar_slots": vec!["s"; core_scalars]},
+                        {"label": "v41_exl3_sum", "pointer_slots": vec!["p"; 6], "scalar_slots": vec!["s"; sum_scalars]}
+                    ]
+                });
+                if let Some(value) = ragged {
+                    doc["ragged"] = value;
+                }
+                doc
+            };
+            let base44 = vec!["p"; 44];
+            let mut ragged45 = base44.clone();
+            ragged45.push("ragged_map_ptr");
+            let base46 = vec!["p"; 46];
+            let mut ragged47 = base46.clone();
+            ragged47.push("ragged_map_ptr");
+
+            // Omitted defaults to false; explicit false matches non-ragged.
+            assert!(!info.validate_manifest_ragged(&make_manifest(None, base44.clone(), 20, 3)).unwrap());
+            assert!(!info.validate_manifest_ragged(&make_manifest(Some(false.into()), base44.clone(), 20, 3)).unwrap());
+            assert!(!info_a8p.validate_manifest_ragged(&make_manifest(None, base46.clone(), 21, 4)).unwrap());
+            // Explicit true matches ragged with ragged_map_ptr at the final slot.
+            assert!(r_info.validate_manifest_ragged(&make_manifest(Some(true.into()), ragged45.clone(), 20, 3)).unwrap());
+            assert!(r_info_a8p.validate_manifest_ragged(&make_manifest(Some(true.into()), ragged47.clone(), 21, 4)).unwrap());
+
+            // Fail closed on binary/manifest ragged mismatch, bad types, wrong count, or misplaced ragged_map_ptr.
+            assert!(info.validate_manifest_ragged(&make_manifest(Some(true.into()), ragged45.clone(), 20, 3)).is_err());
+            assert!(r_info.validate_manifest_ragged(&make_manifest(None, ragged45.clone(), 20, 3)).is_err());
+            assert!(r_info.validate_manifest_ragged(&make_manifest(Some(false.into()), ragged45.clone(), 20, 3)).is_err());
+            assert!(r_info.validate_manifest_ragged(&make_manifest(Some(true.into()), base44.clone(), 20, 3)).is_err());
+            assert!(r_info.validate_manifest_ragged(&make_manifest(Some("true".into()), ragged45.clone(), 20, 3)).is_err());
+            assert!(info.validate_manifest_ragged(&make_manifest(None, vec!["ragged_map_ptr"; 44], 20, 3)).is_err());
+            let mut misplaced = vec!["p"; 45];
+            misplaced[0] = "ragged_map_ptr";
+            assert!(r_info.validate_manifest_ragged(&make_manifest(Some(true.into()), misplaced, 20, 3)).is_err());
+            let mut duplicate = ragged45.clone();
+            duplicate[0] = "ragged_map_ptr";
+            assert!(r_info.validate_manifest_ragged(&make_manifest(Some(true.into()), duplicate, 20, 3)).is_err());
+        }
+
+        // Native EXL3 (MUL1/MCG) rejects ragged (45/47) and FITQ WS A8 prefill (46).
+        for class_id in [5u32, 6u32] {
+            for (cp, cs, sp, ss) in [(45, 20, 6, 3), (46, 21, 6, 4), (47, 21, 6, 4)] {
+                let words = [4, 5120, 2304, 384, 16, 6, 4, cp, cs, sp, ss, class_id, 0, 0, 1, 4];
+                assert!(
+                    V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::DEEPSEEK_V41).is_err(),
+                    "class {class_id} ({cp}/{cs}/{sp}/{ss})"
+                );
+            }
+        }
+
+        // Invalid slot pointer/scalar combinations fail closed.
+        for bad in [
+            (43, 20, 6, 3),
+            (48, 21, 6, 4),
+            (45, 21, 6, 4),
+            (46, 20, 6, 3),
+            (47, 20, 6, 3),
+            (44, 21, 6, 4),
+            (45, 20, 6, 4),
+            (44, 20, 5, 3),
+        ] {
+            let words = [4, 1536, 3584, 512, 16, 10, 4, bad.0, bad.1, bad.2, bad.3, 2, 0x3ff, 0, 1, 4];
+            assert!(parse(words).is_err(), "{bad:?}");
+        }
+
+        // Legacy v2/v3 binaries always report ragged=false.
+        let legacy = V41Exl3Info::from_words([2, 5120, 1152, 384, 16, 6, 2, 44, 18, 7, 3, 3, 4, 0, 0, 2]).unwrap();
+        assert!(!legacy.ragged);
+        assert!(!V41Exl3Info::parse_manifest_ragged(&serde_json::json!({})).unwrap());
+        assert!(!V41Exl3Info::parse_manifest_ragged(&serde_json::json!({"ragged": false})).unwrap());
+        assert!(V41Exl3Info::parse_manifest_ragged(&serde_json::json!({"ragged": true})).unwrap());
+        for bad in [serde_json::json!(1), serde_json::json!("true"), serde_json::Value::Null] {
+            assert!(V41Exl3Info::parse_manifest_ragged(&serde_json::json!({"ragged": bad})).is_err());
         }
     }
 }
