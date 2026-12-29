@@ -50,6 +50,15 @@ pub fn replay_capacity(decode_rows: usize) -> usize {
 }
 
 impl UnitLayout {
+    /// Keep the page-rounded RDMA registration of the wire plane inside
+    /// the allocation by placing the output plane immediately after it.
+    pub fn expert_pair(&self, decode: bool) -> Option<(usize, usize)> {
+        use cuteafd_loader_placement::serving_capacity::spark_waves::IN_PLACE_MIN_BYTES;
+        let wire = *self.buffers.get("expert_wire")?;
+        let output = *self.buffers.get("expert_output")?;
+        (!decode && wire >= IN_PLACE_MIN_BYTES && wire % 256 == 0).then_some((wire, output))
+    }
+
     pub fn new(cfg: &Inkling2Config, rows: usize, context: usize) -> Result<Self> {
         Self::with_format(cfg, rows, context, GqaRowServingLayout::Bf16)
     }

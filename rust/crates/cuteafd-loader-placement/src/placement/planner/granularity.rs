@@ -38,6 +38,9 @@ pub enum GranularityEvidence {
     ///
     /// [`Forecast`]: Self::Forecast
     IndependentLarge,
+    /// Several logical payloads share one contiguous device request. Each
+    /// backing lists its own contribution so receipt validation stays exact.
+    Contiguous { bytes: u64 },
 }
 
 /// Qualified only for discrete SM120 direct cudaMalloc, driver/runtime 13020,
@@ -113,6 +116,9 @@ pub fn independent_backing_slack(requests: impl IntoIterator<Item = u64>) -> Res
 
 impl AllocationGranularity {
     pub fn requests(&self) -> Vec<u64> {
+        if let GranularityEvidence::Contiguous { bytes } = self.evidence {
+            return vec![bytes];
+        }
         self.backings.iter().flat_map(|owner| owner.requests.iter().copied()).collect()
     }
 
@@ -124,6 +130,13 @@ impl AllocationGranularity {
         match self.evidence {
             GranularityEvidence::Forecast => allocation_granularity_forecast(&self.requests()),
             GranularityEvidence::IndependentLarge => independent_backing_slack(self.requests()),
+            GranularityEvidence::Contiguous { bytes } => {
+                let parts = self.backings.iter().flat_map(|part| part.requests.iter().copied());
+                if !independent_request(bytes) || sum_requests(parts)? != bytes {
+                    return Err(Refusal::InvalidFact("invalid contiguous independent cudaMalloc extent".into()));
+                }
+                allocation_granularity_forecast(&[bytes])
+            }
         }
     }
 
@@ -132,6 +145,7 @@ impl AllocationGranularity {
     pub fn source(&self) -> String {
         let model = match self.evidence {
             GranularityEvidence::Forecast => "sizes-only forecast",
+            GranularityEvidence::Contiguous { .. } => "single contiguous request",
             GranularityEvidence::IndependentLarge => "exact request list, large requests only",
         };
         format!("{} (SM120 direct cudaMalloc, driver/runtime13020 LAZY, #1454 2026-11-08, {model})", self.id)

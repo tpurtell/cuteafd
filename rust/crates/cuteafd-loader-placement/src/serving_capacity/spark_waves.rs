@@ -3,6 +3,9 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, OwnerExtent};
 use cuteafd_ffi::programs::ProgramSpec;
 
+/// Minimum expert input eligible for in-place Spark wave transmission.
+pub const IN_PLACE_MIN_BYTES: usize = 1 << 20;
+
 pub const NATIVE_PLANES: [&str; 7] = ["meta", "pair_row", "pair_pos", "act", "grouped_routing", "grouped_route", "partial"];
 
 pub fn native_segment_layout(spec: &ProgramSpec, geometry: ExpertGeometry, width: usize)

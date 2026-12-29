@@ -107,7 +107,7 @@ pub type BuildRequest = Box<dyn FnOnce(Vec<ExpertProtocolV2RouteEntry>, bytes::B
 /// The smallest expert input a wave sends in place ([`Waves::send_from`]).
 /// Decode-sized requests stay staged: reading them from the host costs
 /// nothing measurable, and a staged request leaves its plane free at once.
-pub const IN_PLACE_MIN_BYTES: usize = 1 << 20;
+pub use cuteafd_loader_placement::serving_capacity::spark_waves::IN_PLACE_MIN_BYTES;
 
 /// Host page size (power-of-two bytes), used for dma-buf registration page bounds.
 pub fn host_page_size() -> Result<usize> {
