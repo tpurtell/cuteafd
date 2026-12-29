@@ -401,6 +401,12 @@ pub(super) fn validate_seal_request(
     Ok(bytes)
 }
 
+#[derive(Debug, Default)]
+struct FetchValidation {
+    seen: Vec<bool>,
+    spans: Vec<(u64, u64)>,
+}
+
 /// Validates a fetch request against slot bounds, live reservation, exact generation, EXACT
 /// one-to-one coverage of every bank `0..group_banks` (rejecting missing, out-of-range, and
 /// duplicate banks), per-bank page size, and pairwise-disjoint destination ranges BEFORE
@@ -411,6 +417,16 @@ pub(super) fn validate_fetch_request(
     slots: &SlotPool,
     req: &VaultFetchReq,
 ) -> Result<u64, KvPagingError> {
+    validate_fetch_with(vault_id, layout, slots, req, &mut FetchValidation::default())
+}
+
+fn validate_fetch_with(
+    vault_id: u32,
+    layout: KvVaultLayout,
+    slots: &SlotPool,
+    req: &VaultFetchReq,
+    scratch: &mut FetchValidation,
+) -> Result<u64, KvPagingError> {
     slots.validate_reserved(vault_id, req.slot, req.generation)?;
     let expected_banks = layout.group_banks() as usize;
     if req.dst_ranges.len() != expected_banks {
@@ -420,8 +436,10 @@ pub(super) fn validate_fetch_request(
         )));
     }
     let page_bytes = layout.page().page_bytes;
-    let mut seen = vec![false; expected_banks];
-    let mut spans = Vec::with_capacity(expected_banks);
+    let FetchValidation { seen, spans } = scratch;
+    seen.clear();
+    seen.resize(expected_banks, false);
+    spans.clear();
     let mut bytes = 0u64;
     for &(bank, range) in &req.dst_ranges {
         let bank_idx = bank as usize;
@@ -471,6 +489,10 @@ pub struct SparkVaultRegistry {
     layouts: Vec<KvVaultLayout>,
     geometries: Vec<VaultComponentGeometry>,
     slots: Vec<SlotPool>,
+    // Shared by all components. The transport copies each plan into its ticket
+    // before submit_fetch returns, including when several tickets overlap.
+    validation: FetchValidation,
+    fetches: Vec<VaultPageFetch>,
     health: TierHealth,
 }
 
@@ -531,12 +553,23 @@ impl SparkVaultRegistry {
             slots.push(build_slot_pool(idx, cap)?);
             owned_layouts.push(layout);
         }
+        let banks = layouts.iter().map(|l| l.group_banks() as usize).max().unwrap_or(0);
+        let mut validation = FetchValidation::default();
+        validation.seen.try_reserve_exact(banks)
+            .map_err(|_| KvPagingError::Overflow("spark_vault_seen"))?;
+        validation.spans.try_reserve_exact(banks)
+            .map_err(|_| KvPagingError::Overflow("spark_vault_spans"))?;
+        let mut fetches = Vec::new();
+        fetches.try_reserve_exact(banks)
+            .map_err(|_| KvPagingError::Overflow("spark_vault_fetches"))?;
         let handles = engine
             .reserve_vaults(layouts, limits)
             .map_err(|e| KvPagingError::Rejected(format!("reserve_vaults failed: {e:#}")))?;
         Ok(Self {
             handles,
             layouts: owned_layouts,
+            validation,
+            fetches,
             geometries,
             slots,
             health: TierHealth::Active,
@@ -903,8 +936,9 @@ impl<B: RemoteArenaBackend> BackingVault for SparkRdmaVault<'_, '_, B> {
             .ok_or(KvPagingError::UnknownVault {
                 vault_id: req.vault_id,
             })?;
-        validate_fetch_request(req.vault_id, layout, pool, req)?;
-        let mut fetches = Vec::with_capacity(req.dst_ranges.len());
+        validate_fetch_with(req.vault_id, layout, pool, req, &mut self.registry.validation)?;
+        let fetches = &mut self.registry.fetches;
+        fetches.clear();
         for &(bank, dst) in &req.dst_ranges {
             fetches.push(VaultPageFetch {
                 slot: u64::from(req.slot),
@@ -913,7 +947,7 @@ impl<B: RemoteArenaBackend> BackingVault for SparkRdmaVault<'_, '_, B> {
                 dst,
             });
         }
-        match self.engine.vault_transport().fetch_pages(handle, &fetches) {
+        match self.engine.vault_transport().fetch_pages(handle, fetches) {
             Ok(ticket) => Ok(BackingTicket::Spark(ticket)),
             Err(VaultError::Rejected(msg)) => Err(KvPagingError::Rejected(msg)),
             Err(VaultError::Transport { quiescent, reason }) => {

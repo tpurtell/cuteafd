@@ -342,6 +342,18 @@ pub(super) fn layout(
     let all_onboarded = routed_count > 0 && onboard_setting == Some(Onboard::Layers(routed_count));
     let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
     let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+    if opts.kv_tier.uses_spark() && remote_world == 0 {
+        let what = format!(
+            "Hy4-flash KV_TIER={} requires at least one Spark rank (got 0{}; #1521)",
+            opts.kv_tier.label(),
+            if all_onboarded { "; RTX_EXPERT_LAYERS=all disables Spark peers" } else { "" }
+        );
+        report.refuse_placement(
+            what.clone(),
+            "Supply Spark ranks (SPARK_COUNT > 0 with RTX_EXPERT_LAYERS=auto), or use KV_TIER=host-ddr5 or KV_TIER=off.",
+        );
+        return empty(vec![what]);
+    }
     // Also in a refused plan: the launcher names the numbers of Sparks from it.
     if let Some(catalog) = &model.fitq2 { report.experts = catalog.routed.map(fitq2_experts); }
     if opts.expert_swap_boundary.is_enabled() {
@@ -394,7 +406,7 @@ pub(super) fn layout(
     }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
 
-    if remote_world == 0 || !auto_onboard || opts.expert_swap_boundary.is_enabled() {
+    if remote_world == 0 || !auto_onboard || opts.expert_swap_boundary.is_enabled() || opts.kv_tier.uses_spark() {
         return layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks, &mut false);
     }
 
@@ -609,6 +621,7 @@ fn layout_for_experts(
         vision: report.vision,
         vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes,
+        kv_tier: opts.kv_tier,
     };
     let inputs = match admission::gather(&facts_req) {
         Ok(inputs) => inputs,
@@ -671,6 +684,39 @@ fn layout_for_experts(
         }
     };
 
+    // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV-tier vaults
+    // before evaluating Spark Remote Engram so both owners never double-allocate Spark leftovers.
+    let mut spark_kv_plan = if opts.kv_tier.uses_spark() {
+        let components = match inputs.spark_kv_components() {
+            Ok(components) => components,
+            Err(error) => {
+                report.refuse_placement(
+                    format!("Hy4-flash Spark KV-tier component layout refused: {error}"),
+                    "Use a supported Hy4-flash KV format/layout or set KV_TIER=off.",
+                );
+                return empty(notes);
+            }
+        };
+        match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            ranks,
+            crate::families::hy4_flash::execution::PAGE_ROWS as u16,
+            &components,
+            opts.target_pool_tokens,
+        ) {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                report.refuse_placement(
+                    format!("Hy4-flash KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
+                    "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                );
+                return empty(notes);
+            }
+        }
+    } else {
+        None
+    };
+
     // Build baseline Spark DeviceLayouts to compute exact per-rank Spark leftovers across all
     // configured Spark ranks (`available_spark_ranks`, including table-only ranks when `ranks == 0`).
     let mut baseline_sparks = Vec::with_capacity(ranks);
@@ -692,7 +738,16 @@ fn layout_for_experts(
             items,
         });
     }
-    let spark_leftovers = hy4_spark_leftover_bytes(opts, &baseline_sparks, available_spark_ranks);
+    let mut spark_leftovers = hy4_spark_leftover_bytes(opts, &baseline_sparks, available_spark_ranks);
+    if let Some(kv_plan) = &spark_kv_plan {
+        let kv_deduct = kv_plan
+            .per_rank_arena_bytes
+            .saturating_add(kv_plan.per_rank_registration_bytes)
+            .saturating_add(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
+        for leftover in &mut spark_leftovers {
+            *leftover = leftover.saturating_sub(kv_deduct);
+        }
+    }
     let mut planned_engram = match evaluate_hy4_engram_plan(
         input.checkpoint(),
         cfg,
@@ -720,6 +775,34 @@ fn layout_for_experts(
             Ok((spark_inputs, spark_admitted)) => {
                 inputs = spark_inputs;
                 admitted = spark_admitted;
+                if opts.kv_tier.uses_spark() {
+                    let components = match inputs.spark_kv_components() {
+                        Ok(components) => components,
+                        Err(error) => {
+                            report.refuse_placement(
+                                format!("Hy4-flash Spark KV-tier component layout refused: {error}"),
+                                "Use a supported Hy4-flash KV format/layout or set KV_TIER=off.",
+                            );
+                            return empty(notes);
+                        }
+                    };
+                    spark_kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                        &admitted.solved,
+                        ranks,
+                        crate::families::hy4_flash::execution::PAGE_ROWS as u16,
+                        &components,
+                        opts.target_pool_tokens,
+                    ) {
+                        Ok(plan) => Some(plan),
+                        Err(error) => {
+                            report.refuse_placement(
+                                format!("Hy4-flash KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
+                                "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                            );
+                            return empty(notes);
+                        }
+                    };
+                }
             }
             Err(error) => match opts.engram_placement {
                 EngramPlacementMode::Auto => {
@@ -891,6 +974,19 @@ fn layout_for_experts(
         });
     }
     attach_spark_engram_items(&mut devices, opts, &planned_engram);
+    if let Some(kv_plan) = &spark_kv_plan {
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, kv_plan);
+        notes.push(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            opts.kv_tier.label(),
+            kv_plan.per_rank_arena_bytes as f64 / GIB,
+            kv_plan.cluster_arena_bytes as f64 / GIB,
+            kv_plan.complete_vault_tokens,
+            kv_plan.complete_native_units,
+            kv_plan.per_rank_registration_bytes,
+            host_quota as f64 / GIB,
+        ));
+    }
     publish_hy4_engram_report(report, &mut notes, &planned_engram);
 
     report.spark_rank_share = if model.routed_bytes == 0 {

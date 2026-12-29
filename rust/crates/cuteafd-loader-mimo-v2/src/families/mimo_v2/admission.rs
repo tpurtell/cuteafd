@@ -507,34 +507,19 @@ pub fn mimo_mark_arena_split(target_mark: u64, draft_mark: u64, slots: u64) -> R
     Ok((target_only, draft_share))
 }
 
-pub fn draft_prefix_reservations(
-    enabled: bool,
-    target_mark: u64,
-    draft_mark: u64,
-    slots: u64,
-    rings: u64,
-) -> Result<Vec<MemoryReservation>> {
-    if !enabled { return Ok(Vec::new()); }
-    // Draft marks live inside the per-rank `dmabuf_exportable` mark arena (`mimo/prefix-marks`);
-    // charge the combined arena once and attribute its exact marginal bytes above the target-only
-    // base to `prefix.dflash_context_marks` so `exact_mark_arena + dflash_context_marks` equals
-    // `dmabuf_overalloc_bytes((slots * (target + draft)).max(256), 4096)` for every geometry.
-    let (_, marks_bytes) = mimo_mark_arena_split(target_mark, draft_mark, slots)?;
-    let floors_logical = rings.checked_mul(8).context("DFlash ring metadata overflow")?;
-    // `mimo/prefix-draft-floors` is its own `Allocation::dmabuf_exportable` on rank 0 (`rings > 0`).
-    let floors_bytes = if floors_logical == 0 {
-        0
-    } else {
-        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-            usize::try_from(floors_logical).context("DFlash ring metadata exceeds usize")?,
-            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-        )
-        .context("DFlash ring metadata dma-buf alignment failed")? as u64
-    };
-    Ok(vec![
-        MemoryReservation { name: "prefix.dflash_context_marks".into(), bytes: marks_bytes },
-        MemoryReservation { name: "prefix.dflash_valid_floor_transfer".into(), bytes: floors_bytes },
-    ])
+/// The size of a prefix mark over all cards: `target` of each card, and `ring_bytes` on each of the `draft_ranks` that the
+/// drafter is on.
+pub fn mark_bytes(target: impl IntoIterator<Item = u64>, ring_bytes: u64, draft_ranks: u64) -> Result<u64> {
+    let rings = ring_bytes.checked_mul(draft_ranks).context("MiMo DFlash mark size overflow")?;
+    target.into_iter().try_fold(rings, u64::checked_add).context("MiMo mark size overflow")
+}
+
+/// What `slots` prefix marks take more on a card because each also holds `ring_bytes` of the drafter's rings. They are in
+/// the card's one mark arena (`mimo/prefix-marks`), beside `target_mark` bytes of the target.
+pub fn ring_mark_reservation(target_mark: u64, ring_bytes: u64, slots: u64) -> Result<Option<MemoryReservation>> {
+    if ring_bytes == 0 { return Ok(None); }
+    let (_, bytes) = mimo_mark_arena_split(target_mark, ring_bytes, slots)?;
+    Ok(Some(MemoryReservation { name: "prefix.dflash_context_marks".into(), bytes }))
 }
 
 /// Pure counterparts of the handwritten draft kernels' workspace queries.
@@ -742,7 +727,7 @@ mod tests {
             (1, 3000, 2000),
             (3, 5000, 2000),
             (7, 1777, 1333),
-            // Exact 4 KiB target + unaligned draft (e.g. DFlash 8-byte floor word)
+            // Exact 4 KiB target + unaligned draft
             (42, 256 << 20, (20 << 20) + 8),
             // Zero target with nonzero draft, and nonzero target with zero draft
             (3, 0, 100),
@@ -752,9 +737,7 @@ mod tests {
         ];
         for &(slots, target, draft) in cases {
             let (exact_marks, draft_marks) = mimo_mark_arena_split(target, draft, slots).unwrap();
-            let reservations = draft_prefix_reservations(true, target, draft, slots, 16).unwrap();
-            assert_eq!(reservations[0].name, "prefix.dflash_context_marks");
-            assert_eq!(reservations[0].bytes, draft_marks);
+            assert_eq!(ring_mark_reservation(target, draft, slots).unwrap().map_or(0, |marks| marks.bytes), draft_marks);
             let expected_combined = if slots == 0 || (target == 0 && draft == 0) {
                 0
             } else {
@@ -783,6 +766,10 @@ mod tests {
         // Overflow refuses cleanly.
         assert!(mimo_mark_arena_split(u64::MAX, 1, 1).is_err());
         assert!(mimo_mark_arena_split(1024, 1024, u64::MAX).is_err());
-        assert!(draft_prefix_reservations(true, 1024, 1024, u64::MAX, 16).is_err());
+        assert!(ring_mark_reservation(1024, 1024, u64::MAX).is_err());
+        assert_eq!(mark_bytes([5, 7], 10, 2).unwrap(), 32);
+        for (target, rings) in [(1, u64::MAX / 2 + 1), (2, u64::MAX / 2), (u64::MAX, 1)] {
+            assert!(mark_bytes([target], rings, 2).is_err(), "{target} {rings}");
+        }
     }
 }

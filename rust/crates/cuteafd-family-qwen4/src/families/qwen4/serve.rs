@@ -55,9 +55,6 @@ pub struct ServeArgs {
     pub decode_share: DecodeShareArgs,
     #[command(flatten)]
     pub prefix: PrefixArgs,
-    /// Experimental exact retained DFlash2 ring marks (off by default).
-    #[arg(long)]
-    pub qwen4_moe_prefix_draft: bool,
     #[command(flatten)]
     pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
     #[command(flatten)]
@@ -114,13 +111,6 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let cfg = Qwen4Config::read(&snapshot)?;
     let family = cfg.family_id();
-    if args.qwen4_moe_prefix_draft {
-        super::check_draft_target(cfg.architecture, &args.engine)?;
-        anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.draft.is_some()
-            && args.engine.kv_format.bms_layout().is_none()
-            && !args.engine.mtp_fp8_head && args.prefix.prefix_partial == Toggle::Off,
-            "--qwen4-moe-prefix-draft requires the Qwen4 MoE external DFlash2 non-BMS exact-prefix route");
-    }
     let block_drafts = if let Some(snapshot) = &args.engine.draft {
         super::check_draft_target(cfg.architecture, &args.engine)?;
         let parsed = cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
@@ -137,6 +127,46 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     }
     cuteafd_core::concurrency::validate(family, args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
+    args.prefix.check_kv_tier(
+        crate::shared::prefix::FamilyPrefixCapabilities::for_family("qwen4"),
+        "qwen4",
+        "Qwen4",
+    )?;
+    let kv_tier_mode = args.prefix.kv_tier.into_mode();
+    if kv_tier_mode.is_enabled() {
+        anyhow::ensure!(
+            args.engine.mtp == 0,
+            "{family} KV_TIER={} does not support native MTP (--mtp > 0; set SPECULATOR=off or dflash2; #1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            !args.api.sidecar.elastic_vmm_config().enabled,
+            "{family} KV_TIER={} cannot combine with ELASTIC_VMM=on (use ELASTIC_VMM=off or KV_TIER=off; #1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            args.prefix.prefix_cache_entries > 0,
+            "{family} KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            kv_tier_mode.label()
+        );
+        anyhow::ensure!(
+            args.prefix.host_cache_bytes.enabled(),
+            "{family} KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
+            kv_tier_mode.label()
+        );
+        if kv_tier_mode.uses_spark() {
+            let peer_count = args
+                .engine
+                .peers
+                .as_deref()
+                .map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+            anyhow::ensure!(
+                !args.engine.local_experts && !args.engine.shared_only && peer_count > 0,
+                "{family} KV_TIER={} requires at least one Spark peer (--peers without --local-experts/--shared-only; use KV_TIER=host-ddr5 or KV_TIER=off; #1521)",
+                kv_tier_mode.label()
+            );
+        }
+    }
     let api = args.api.load()?;
     let (model_encoding, eos) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {
@@ -161,6 +191,15 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
     engine_args.elastic_vmm_config = args.api.sidecar.elastic_vmm_config();
+    if args.prefix.keeps_draft() { engine_args.keep_rings()?; }
+    if kv_tier_mode.is_enabled() {
+        anyhow::ensure!(
+            engine_args.mark_ring_bytes == 0,
+            "{family} KV_TIER={} does not support warm DFlash2 prefix rings (PREFIX_DRAFT=on; use PREFIX_DRAFT=off or KV_TIER=off; #1521)",
+            kv_tier_mode.label()
+        );
+    }
+    cuteafd_bench::context::set_resolved("prefix-draft", if engine_args.mark_ring_bytes > 0 { "on" } else { "off" });
     engine_args.elastic_host_cache_placement = args.prefix.host_cache_placement.into_mode();
     let decode_rows = engine_args.resolved_decode_rows_for(family, args.max_sequences as u64)?;
     cuteafd_bench::context::set_resolved("slots", &engine_args.slots.to_string());
@@ -179,7 +218,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     let media_cache_bytes = args.media_cache_bytes;
     let worker = tokio::task::spawn_blocking(move ||
         serve_loop(engine_args, receive, ready_tx, worker_stats, max_sequences, drafts, args.draft_length, eos, decode_share, prefix,
-            vision, media_cache_bytes, remote, args.loop_abort.config(), args.qwen4_moe_prefix_draft));
+            vision, media_cache_bytes, remote, args.loop_abort.config()));
     let (max_context, media) = ready_rx.await.context("engine failed before it was ready")??;
     let limits = args.prefix.reserve.limits(max_context)?;
     if let Some((preparer, health)) = media {
@@ -272,7 +311,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     draft: Drafts,
     length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: PrefixArgs,
     vision: cuteafd_loader_plan::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
-    loop_abort: crate::shared::loop_abort::LoopAbortConfig, warm_prefix: bool) -> Result<()> {
+    loop_abort: crate::shared::loop_abort::LoopAbortConfig) -> Result<()> {
     let opened = match open(&args) {
         Ok(opened) => opened,
         Err(error) => {
@@ -325,37 +364,14 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         &opened.cfg, opened.cfg.layers, args.mtp > 0, args.kv_format,
     ).ok();
     let effective_rule = match qwen_host_geom {
-        Some(geom) => prefix.mark_rule_for_host(max_sequences, geom, host_total),
+        Some(geom) => prefix.mark_rule_for_host(max_sequences, cuteafd_core::prefix::HostCacheGeometry {
+            mark_bytes: geom.mark_bytes.checked_add(args.mark_ring_bytes).context("Qwen4 host prefix mark overflow")?, ..geom }, host_total),
         None => prefix.mark_rule(max_sequences),
     };
     if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
         args.planner_mark_rule = Some(effective_rule);
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
-    if warm_prefix {
-        if opened.fitq2.is_some() {
-            let _ = ready.send(Err(anyhow::anyhow!(
-                "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
-            )));
-            return Ok(());
-        }
-        use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmMarkRule};
-        let rule = effective_rule;
-        let warm = args.parsed_drafter.as_ref().context("warm DFlash2 requires a validated drafter")
-            .and_then(|parsed| cuteafd_loader_qwen4::families::qwen4::draft_prefix::resolve_warm_admission(parsed, &opened.checkpoint, &cuteafd_loader_io::default_hf_home(),
-                &opened.cfg, args.kv_format, args.draft_kv_cache, WarmMarkRule {
-                    lanes: rule.lanes as u64, entries: rule.entries as u64, budget_bytes: rule.budget_bytes,
-                    host: rule.host, explicit_slots: None,
-                }));
-        match warm {
-            Ok(witness) => {
-                tracing::info!(mark_bytes = witness.marks.mark_bytes, slots = witness.marks.slots,
-                    owner_bytes = witness.marks.owner_bytes, "Qwen4 exact warm DFlash2 prefix opt-in");
-                args.warm_prefix = Some(witness);
-            }
-            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
-        }
-    }
     let prepared = std::cell::RefCell::new(None);
     let mut ready = Some(ready);
     let observe = opened.fitq2.as_ref().is_some_and(|fitq2| fitq2.topology.rtx_ranks == 2)
@@ -449,10 +465,43 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
     };
     anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
     let family = Qwen4Prefix::new(engine, |mark| args.mark_rule_with_host(lanes, engine.host_prefix_config.is_some()).slots(mark))?;
-    let host = engine.host_prefix_config.clone().map(|config|
-        HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
-        .transpose()?;
-    let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+    let kv_tier_mode = args.kv_tier.into_mode();
+    let (host, host_bytes) = if kv_tier_mode.uses_spark() {
+        let spark_spec = engine
+            .spark_kv_tier
+            .borrow_mut()
+            .take_for_prefix_cache(label)?;
+        let cluster_bytes = spark_spec
+            .per_rank_arena_bytes
+            .saturating_mul(spark_spec.peers.len()) as u64;
+        cuteafd_bench::context::ResolvedSettings::default()
+            .value("spark-kv-tier-bytes", cluster_bytes)
+            .publish();
+        // SAFETY: `family.kv_owners()` holds strong `Rc<Allocation>` references to the root
+        // 4 KiB-aligned dma-buf KV arenas retained by `RemoteArenaCopyEngine` through drop/quarantine.
+        let copy = unsafe {
+            crate::shared::prefix::HostTier::build(
+                cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                engine.library,
+                &[],
+                family.kv_owners(),
+                vec![],
+                Some(spark_spec),
+            )?
+        };
+        let mut host_cfg = cuteafd_hostcache::config::Config::default();
+        host_cfg.bytes = 0;
+        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, copy)))?;
+        let quota = engine.host_prefix_config.as_ref().map_or(0, |c| c.bytes);
+        (prepared, quota)
+    } else {
+        let host = engine.host_prefix_config.clone().map(|config|
+            HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
+            .transpose()?;
+        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+        (host, host_bytes)
+    };
     let layout = family.layout();
     let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens };
@@ -507,7 +556,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         (self.engine.cfg.architecture == Qwen4Architecture::Moe).then_some(crate::shared::prefix::CHATML_USER)
     }
     fn shared_start_by_default(&self) -> bool { true }
-    // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
+    // A block drafter's context is complete after every chunk; the MTP must take its open row first.
     fn open_draft_at_points(&self) -> bool { !self.block() }
     fn needs_snapshot_filter(&self, neural: bool) -> bool { neural && !self.block() }
     fn snapshot_compatible(&self, saved: &Self::Meta, frontier: usize, neural: bool) -> bool {
@@ -524,6 +573,58 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
         prefix_cache(self.engine, args, lanes)
     }
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>>
+    {
+        let mode = args.kv_tier.into_mode();
+        if !mode.uses_spark() {
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+        }
+        let host_quota_bytes = self.engine.host_prefix_config.as_ref().map_or(0, |c| c.bytes);
+        anyhow::ensure!(
+            host_quota_bytes > 0,
+            "Qwen4 KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota for vaulted positional marks (#1521)",
+            mode.label()
+        );
+        let (fallback_ddr5, mark_host_ddr5) = match mode {
+            crate::shared::kv_paging::KvTierMode::SparkDdr5 => {
+                // Single shared CudaCopyEngine registering BOTH KV/index arenas AND mark arenas.
+                let fb_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.engine.library,
+                    family.snapshot_owners(),
+                )?;
+                (Some((fb_cuda, host_quota_bytes)), None)
+            }
+            crate::shared::kv_paging::KvTierMode::Spark => {
+                // Dedicated CudaCopyEngine registering ONLY mark arenas (KV stays on Spark).
+                let mark_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.engine.library,
+                    family.mark_owners(),
+                )?;
+                (None, Some((mark_cuda, host_quota_bytes)))
+            }
+            _ => (None, None),
+        };
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_spark(
+            args,
+            family,
+            cache,
+            crate::shared::kv_paging::SparkKvTierFactoryConfig {
+                library: self.engine.library,
+                fallback_ddr5,
+                mark_host_ddr5,
+                reserved_vault_slots: 0,
+                kv_min_tokens: 0,
+                vault_limits: None,
+                topology: self.engine.spark_kv_topology.borrow().clone(),
+                kv_format: self.engine.kv_format.label(),
+            },
+        )
+    }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>)
         -> Result<(scheduler::Prompt, cuteafd_engine::media::RequestMedia, Vec<cuteafd_engine::media::EncodeJob>)> {
         super::media::prepare(job, tokens, &self.opened.checkpoint.config,
@@ -538,9 +639,6 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         super::media::rope_positions(tokens, job, media, &self.opened.checkpoint.config)
     }
     fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement {
-        // The placement factory runs before either exact cache restore or a
-        // cold bind, including neural-off requests that skip restore_draft.
-        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(slot); }
         Self::Placement::new(units, slot, super::engine::history_of(&self.engine.cfg, &[]))
     }
     fn bind_request(&self, placement: &mut Self::Placement, coordinates: Self::Coordinates,

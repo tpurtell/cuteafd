@@ -77,11 +77,13 @@ pub struct Launch {
     pub drafter: bool,
 }
 
-/// TP1 with the drafter: each step graph also holds the five tap copies, and the single-request steps of 4, 8 and 16
-/// rows are captured at start beside the 29 of the target alone. A forecast from those counts (32 graphs of about
-/// 3 % more launches); the census on the card replaces it.
-fn drafter_working_set() -> WorkingSet {
-    WorkingSet { w1: 22 * MIB, step_growth: 4 * MIB, capture_growth: 4 * MIB }
+/// TP1 with the drafter: each step graph also holds the five tap copies, and the single-request steps of 4 and 16
+/// rows are captured at start beside the 22 of the target alone (24 graphs at `DECODE_ROWS <= 64`; plus 7 stride
+/// graphs at 128 rows = 31 graphs at `DECODE_ROWS > 64`, censused on RTX PRO 6000 SM120 at `W1 = 26 MiB`,
+/// `max_step_delta = 2 MiB`, 0 late captures).
+fn drafter_working_set(decode_rows: usize) -> WorkingSet {
+    let w1 = if decode_rows > MEASURED_DECODE_ROWS { 26 * MIB } else { 22 * MIB };
+    WorkingSet { w1, step_growth: 4 * MIB, capture_growth: 4 * MIB }
 }
 
 pub struct Selection {
@@ -278,7 +280,7 @@ fn padded(launch: &Launch) -> Result<Selection> {
     let reserves = (0..launch.ranks)
         .map(|rank| {
             if launch.drafter && launch.decode_graphs && launch.ranks == 1 {
-                graph_reserve::current_working_set(rank, drafter_working_set())
+                graph_reserve::current_working_set(rank, drafter_working_set(launch.decode_rows))
             } else {
                 policy(launch.ranks, rank, launch.decode_graphs)
             }
@@ -360,9 +362,16 @@ mod tests {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
             let alone = Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) };
             let drafting = Launch { drafter: true, ..Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) } };
+            let drafting_wide = Launch { decode_rows: 128, ..drafting };
             let bytes = |launch: &Launch| select(launch, Path::new(""), &Value::Null).unwrap().reserves[0].bytes;
             assert_eq!(bytes(&alone), policy(1, 0, true).unwrap().bytes, "the target alone keeps its census");
             assert!(bytes(&drafting) >= bytes(&alone) + 4 * MIB, "{} against {}", bytes(&drafting), bytes(&alone));
+            assert!(
+                bytes(&drafting_wide) >= bytes(&drafting) + 4 * MIB,
+                "{} against {}",
+                bytes(&drafting_wide),
+                bytes(&drafting)
+            );
             let off = Launch { decode_graphs: false, ..drafting };
             assert_eq!(bytes(&off), 0, "no graphs, no reserve");
         });

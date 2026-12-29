@@ -35,14 +35,21 @@ pub(super) fn layout(
         !opts.host_embedding && opts.drafter_bytes == 0 && opts.native_mtp_layers == 0,
         "LFM3 uses a tied device embedding/head and has no bundled drafter"
     );
+    if opts.kv_tier.uses_spark() {
+        anyhow::bail!(
+            "LFM3 KV_TIER={} is not supported (LFM3 is RTX-only with 0 Spark peers; use KV_TIER=host-ddr5 or KV_TIER=off; #1521)",
+            opts.kv_tier.label()
+        );
+    }
     let manifest = input.manifest(
         opts.workspace_manifest
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")),
     )?;
-    // Before the programs of a BMS layout are asked for: the reason is the drafter, not a missing program.
+    // Before the programs of a BMS layout are asked for: the reason is the drafter or BMS width cap, not a missing program.
     ensure!(opts.lfm3_drafter_snapshot.is_none() || opts.lfm3_kv.full.bms_layout().is_none(),
         "{}", crate::families::lfm3::draft::NO_BMS);
+    crate::families::lfm3::validate_bms_decode_rows(opts.lfm3_kv.full, Some(opts.decode_rows))?;
     let programs::Inventory {
         rows,
         head_rows: heads,
@@ -122,13 +129,33 @@ pub(super) fn layout(
             .context("LFM3 host prefix quota")?;
         (quota > 0).then(|| (quota, chunk.min(quota)))
     };
+    if opts.kv_tier.is_enabled() {
+        ensure!(
+            entries > 0,
+            "LFM3 KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            opts.kv_tier.label()
+        );
+        ensure!(
+            host_prefix.is_some(),
+            "LFM3 KV_TIER={} requires positive HOST_CACHE_BYTES for Host DDR5 KV pages and vaulted positional marks (#1521)",
+            opts.kv_tier.label()
+        );
+    }
+    let host_stages_marks = host_prefix.is_some() && !opts.kv_tier.is_enabled();
     let marks = cuteafd_core::prefix::mark_slots_with_host(
         slots as u64,
         entries,
         host_geom.mark_bytes,
         opts.mimo_prefix_mark_bytes,
-        host_prefix.is_some(),
+        host_stages_marks,
     );
+    if opts.kv_tier.is_enabled() {
+        ensure!(
+            marks > 0,
+            "LFM3 KV_TIER={} requires at least 1 device mark slot (got 0; #1521)",
+            opts.kv_tier.label()
+        );
+    }
     let sampled = opts.measured_cards("lfm3")?;
     let host_headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
     let (_, (plan, baseline)) = graph_selection.solve(&launch, |selection| {
@@ -249,10 +276,21 @@ pub(super) fn layout(
         "LFM3 private RTX target with {} token request context, {slots} state slots and {marks} positional marks.",
         plan.served_context()
     );
+    let mut notes = vec![
+        extent,
+        "CUDA context and module occupancy are forecast. Startup samples these owners before mounting the target.".into(),
+    ];
+    if opts.kv_tier.is_enabled() {
+        notes.push(format!(
+            "KV_TIER={}: Host DDR5 KV pages + vaulted positional marks within HOST_CACHE_BYTES={:.2} GiB ({marks} device mark slots, other_bytes=0)",
+            opts.kv_tier.label(),
+            quota as f64 / (1u64 << 30) as f64,
+        ));
+    }
     Ok(MemoryLayout {
         devices,
         pool_tokens: plan.pool_tokens,
         waste: vec![],
-        notes: vec![extent, "CUDA context and module occupancy are forecast. Startup samples these owners before mounting the target.".into()],
+        notes,
     })
 }

@@ -191,6 +191,18 @@ fn a_layout_without_room_or_programs_is_refused_by_name() -> Result<()> {
     assert_eq!(fixture.planned()?.on_cards().len(), 9);
     let more = Machine { sparks: vec![120 << 30; 4], ..machine(&fixture.args) };
     assert!(fixture.planned_on(more)?.launch.bank.fp8().is_some());
+
+    // The default drafter doesn't fit beside it, and the start names the way out (#1396). From the mount there is none.
+    let drafter = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(drafter.path())?;
+    let fixture = Fixture::official(1, &["--peers", &peers(4).0, "--draft", &drafter.path().display().to_string()])?;
+    fixture.list_drafter()?;
+    let refused = || -> Result<String> { Ok(format!("{:#}", fixture.planned().err().context("one card with four Sparks and the drafter")?)) };
+    let error = refused()?;
+    assert!(error.contains("Ling-3.3 does not fit") && !error.contains("SPECULATOR"), "{error}");
+    fixture.in_sparknest(true)?;
+    let error = refused()?;
+    assert!(error.contains("Ling-3.3 does not fit") && error.contains("It fits without the drafter: SPECULATOR=off serves without it."), "{error}");
     Ok(())
 }
 

@@ -312,6 +312,21 @@ impl<'a> Drafter<'a> {
         crate::shared::speculation::retain_context_chunk(window, positions, end)
     }
 
+    /// The drafter whose rings a prefix mark can hold: DFlash2 on the target's cards.
+    pub fn kept_rings(&self) -> Option<&crate::shared::speculation::dflash::DflashDrafter<'a>> {
+        match self { Self::Dflash2(d) => Some(d), _ => None }
+    }
+
+    /// A new sequence takes the rings `slot`.
+    pub fn reset_context(&self, slot: usize) -> Result<()> {
+        self.kept_rings().map_or(Ok(()), |drafter| drafter.reset_context(slot, 0))
+    }
+
+    /// From which of a sequence's first `len` rows on the rings `slot` hold them all.
+    pub fn context_start(&self, slot: usize, len: usize) -> Result<Option<usize>> {
+        Ok(self.kept_rings().map_or(Ok(None), |drafter| drafter.context_span(slot, len))?.map(|(first, _)| first))
+    }
+
     pub fn update(&self, rows: &[ContextRow]) -> Result<()> {
         match self {
             Self::Dflash2(d) => d.update(rows),

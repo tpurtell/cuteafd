@@ -215,14 +215,25 @@ impl PrefixFamily for Prefix<'_> {
     }
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+        let has_parity = layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity;
+        let has_draft = layout.draft_bytes > 0 || layout.draft_page_bytes > 0;
+        if layout.mark_bytes == 0 || has_draft {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "lfm3",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                has_draft,
+                cuteafd_engine::prefix::family_kv_tier_summary_reason("lfm3"),
+            );
+        }
+        cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_host_ddr5(
             "lfm3",
             cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
-            true,
-            layout.mark_bytes > 0,
-            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
-            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            cuteafd_engine::prefix::family_kv_tier_summary_reason("lfm3"),
+            PAGE_ROWS as u16,
+            has_parity,
+            false,
         )
     }
     fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] {
@@ -300,5 +311,383 @@ impl PrefixFamily for Prefix<'_> {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod kv_tier_tests {
+    use super::*;
+    use crate::families::lfm3::storage::CacheLayout;
+    use crate::shared::kv_paging::{
+        build_shared_kv_tier_runtime, BeginRestoreOutcome, EvictStepResult, InMemoryMarkSideVault,
+        KvPagingError, MarkSideVault, MarkVaultFault, RestoreCompletion, TierHealth,
+    };
+    use crate::shared::memory::device::Device;
+    use crate::shared::prefix::{HostCopyEngine, KvTierModeArg, PrefixArgs};
+    use cuteafd_core::prefix::{KvTierEligibility, KvTierPageKind};
+    use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+    use cuteafd_core::{GqaKvFormat, KvPrecision};
+    use cuteafd_engine::reserve::{KvReserve, ReserveConfig};
+    use cuteafd_engine::prefix::{
+        validate_family_kv_tier_spec, After, PrefixCache, PrefixConfig, RestoreCandidate,
+        RestoreContext, RestorePlan, SnapshotKind,
+    };
+    use cuteafd_loader_lfm3::families::lfm3::cache::KvFormats;
+    use cuteafd_loader_lfm3::families::lfm3::Config;
+    use std::sync::{Arc, Mutex};
+
+    fn synthetic_lfm3_config() -> Result<Config> {
+        let json = serde_json::json!({
+            "architectures": ["Lfm3ForCausalLM"],
+            "model_type": "lfm3",
+            "vocab_size": 128000,
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "conv_L_cache": 7,
+            "conv_bias": false,
+            "use_sandwich_norm": true,
+            "norm_eps": 1e-5,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 8192,
+            "sliding_window": 256,
+            "layer_types": ["conv", "sliding_attention", "full_attention", "conv"],
+            "rope_parameters": {
+                "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5, "rope_type": "default"},
+                "sliding_attention": {"rope_theta": 100000.0, "partial_rotary_factor": 1.0, "rope_type": "default"}
+            }
+        });
+        Ok(serde_json::from_value(json)?)
+    }
+
+    #[test]
+    fn lfm3_kv_tier_host_ddr5_vaulted_marks_round_trip_and_corruption_fail_closed() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let cfg = synthetic_lfm3_config()?;
+
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == UNQUALIFIED_WORK_TARGET {
+                    self.0.lock().unwrap().push(format!("{event:?}"));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        // Test both 1-GPU and 2-GPU, and both non-BMS (fp8) and BMS (i4m)!
+        for (ranks, full, swa) in [
+            (1usize, "fp8", KvPrecision::Fp8),
+            (1usize, "i4m", KvPrecision::I8),
+            (2usize, "fp8", KvPrecision::Fp8),
+            (2usize, "i4m", KvPrecision::I8),
+        ] {
+            let full_fmt: GqaKvFormat = full.parse()?;
+            let formats = KvFormats::resolve(Some(full_fmt), Some(swa))?;
+            let mut caches = Vec::with_capacity(ranks);
+            let mut readers = Vec::with_capacity(ranks);
+            for _ in 0..ranks {
+                let dev = Device { library: &library, id: 0 };
+                let stream = Rc::new(Stream::new(dev)?);
+                let layout = CacheLayout::new(&cfg, formats, ranks, 64, 6, 2)?;
+                let cache = Rc::new(Cache::new(dev, layout, 3)?);
+                caches.push(cache);
+                readers.push(vec![stream]);
+            }
+            let family = Prefix::new(caches.clone(), readers)?;
+
+            // 1. Declarative FamilyKvTierSpec contract: Host DDR5 ONLY (spark_rdma == false).
+            let spec = family.kv_tier_spec();
+            assert_eq!(spec.family, "lfm3");
+            assert_eq!(spec.page_kind, KvTierPageKind::GqaHybridWithMarks);
+            assert!(matches!(
+                spec.eligibility,
+                KvTierEligibility::Supported {
+                    backing: cuteafd_core::prefix::KvTierBackingSupport::HOST_DDR5_ONLY,
+                    hardware_verified: false,
+                    ..
+                }
+            ));
+            validate_family_kv_tier_spec(&spec, family.layout())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            // 2. HostCopyEngine + PrefixCache + KvTierRuntime setup.
+            let owners = caches
+                .iter()
+                .flat_map(|c| std::iter::once(c.paged.clone()).chain(c.marks.iter().map(Rc::clone)))
+                .collect();
+            let mut args = PrefixArgs::sidecar_device_only(1);
+            args.kv_tier = KvTierModeArg::HostDdr5;
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 64 << 20;
+            let host_engine = HostCopyEngine::registered_owned(&library, owners)?;
+            let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, host_engine)))?;
+            let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+                family.layout(),
+                PrefixConfig { entries: 4, mark_slots: 3, keep_logits: true, min_tokens: 1 },
+                host,
+            )?;
+
+            // Off emits 0 warnings; spark/spark-ddr5 fail closed; host-ddr5 emits 1 [UNQUALIFIED_WORK].
+            let mut off_args = PrefixArgs::sidecar_device_only(1);
+            off_args.kv_tier = KvTierModeArg::Off;
+            let off_events = Arc::new(Mutex::new(Vec::new()));
+            let off_rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&off_events)), || {
+                build_shared_kv_tier_runtime(&off_args, &family, &mut cache)
+            })?;
+            assert!(off_rt.is_none() && off_events.lock().unwrap().is_empty());
+
+            for bad_mode in [KvTierModeArg::Spark, KvTierModeArg::SparkDdr5] {
+                let mut bad_args = PrefixArgs::sidecar_device_only(1);
+                bad_args.kv_tier = bad_mode;
+                assert!(build_shared_kv_tier_runtime(&bad_args, &family, &mut cache).is_err());
+            }
+
+            let on_events = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&on_events)), || {
+                build_shared_kv_tier_runtime(&args, &family, &mut cache)
+            })?
+            .expect("LFM3 HostDdr5 KvTierRuntime");
+            assert_eq!(on_events.lock().unwrap().len(), 1);
+            assert!(on_events.lock().unwrap()[0].contains(UNQUALIFIED_WORK_MARKER));
+
+            // 3. End-to-end vaulted round-trip: populate 75 tokens (1 full 64-row page + 11 open rows)
+            //    covering full-attention KV, short-conv states, SWA rings, AND BMS open-page staging!
+            let len = PAGE_ROWS as usize + 11;
+            let tokens: Vec<u32> = (1000..1000 + len as u32).collect();
+            let src = cache
+                .admit_cold(&family, len, 256, |pages| Placement { pages, slot: 0, len })?
+                .placement;
+            let mut expected_paged = Vec::new();
+            let mut expected_live = Vec::new();
+            let mut expected_bms = Vec::new();
+            let causal_rows = family.write_frontier(len);
+            for (rank, c) in caches.iter().enumerate() {
+                for (pi, &pg) in src.pages.iter().enumerate() {
+                    let rows = causal_rows
+                        .saturating_sub(pi * PAGE_ROWS as usize)
+                        .min(PAGE_ROWS as usize);
+                    if rows == 0 {
+                        continue;
+                    }
+                    for (layer, plane) in c.layout.layers.iter().enumerate() {
+                        if matches!(plane, Plane::Paged { .. }) {
+                            for range in c.layout.page_ranges(layer, pg as usize, rows)? {
+                                let data: Vec<u8> = (0..range.len())
+                                    .map(|i| ((i * 3 + rank * 19 + pi * 7 + layer * 11) % 251) as u8 + 1)
+                                    .collect();
+                                library.copy_h2d(view(c.paged.buffer, range.start, range.len())?, &data)?;
+                                expected_paged.push(data);
+                            }
+                        }
+                    }
+                }
+                let spans = c.layout.mark_copies(0, len)?;
+                let mut rank_live = Vec::new();
+                for (si, (live_r, _)) in spans.iter().enumerate() {
+                    let data: Vec<u8> = (0..live_r.len())
+                        .map(|i| ((i * 5 + rank * 13 + si * 17) % 251) as u8 + 1)
+                        .collect();
+                    library.copy_h2d(view(c.live.buffer, live_r.start, live_r.len())?, &data)?;
+                    rank_live.push(data);
+                }
+                expected_live.push(rank_live);
+                if let (Some(plan), Some(bms)) = (&c.layout.bms, &c.bms) {
+                    let (live_r, _) = plan.mark_copy(0)?;
+                    let data: Vec<u8> = (0..live_r.len())
+                        .map(|i| ((i * 7 + rank * 23 + 3) % 251) as u8 + 1)
+                        .collect();
+                    library.copy_h2d(view(bms.staging.buffer, live_r.start, live_r.len())?, &data)?;
+                    expected_bms.push(Some(data));
+                } else {
+                    expected_bms.push(None);
+                }
+            }
+            assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+            cache.release(&family, &src.pages)?;
+
+            // Evict ALL 6 GPU pages -> snapshot + short-conv/SWA/BMS mark vaulted to Host DDR5!
+            assert_eq!(rt.ensure_free_pages(&mut cache, &family, 6, None)?, EvictStepResult::Sufficient);
+            assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
+            assert_eq!(cache.stats().entries_prompt + cache.stats().entries_turn, 0);
+
+            // Poison ALL GPU buffers (paged KV, live conv+SWA, BMS staging, mark arenas).
+            for c in &caches {
+                library.copy_h2d(c.paged.buffer, &vec![0xAAu8; c.paged.buffer.bytes])?;
+                library.copy_h2d(c.live.buffer, &vec![0xBBu8; c.live.buffer.bytes])?;
+                if let Some(bms) = &c.bms {
+                    library.copy_h2d(bms.staging.buffer, &vec![0xCCu8; bms.staging.buffer.bytes])?;
+                }
+                if let Some(marks) = &c.marks {
+                    library.copy_h2d(marks.buffer, &vec![0xDDu8; marks.buffer.bytes])?;
+                }
+            }
+
+            // Restore from Host DDR5 vault into slot 1 -> verify bit-identical causal state & BMS open page!
+            let mut query = tokens.clone();
+            query.push(42);
+            let hit = rt
+                .match_vaulted_prefix(&query, &[], true, &family.record_format(), None)
+                .expect("LFM3 vaulted snapshot match");
+            let mut reserve = KvReserve::new(ReserveConfig::new(PAGE_ROWS as usize, 0, -1, 256).unwrap(), PAGE_ROWS as usize);
+            let lease = reserve.lease(query.len(), 16, 1, 256).unwrap();
+            let BeginRestoreOutcome::Admitted {
+                conversation_id,
+                mut placement,
+                ..
+            } = rt.begin_vaulted_restore(
+                &mut cache,
+                &family,
+                &mut reserve,
+                &[],
+                &lease,
+                None,
+                false,
+                hit.snapshot_id,
+                |card_pages| Placement { pages: card_pages, slot: 1, len: 0 },
+            )?
+            else {
+                anyhow::bail!("expected Admitted restore");
+            };
+            let mut ready = None;
+            for _ in 0..8 {
+                let rep = rt.poll_and_step(&mut cache, &family)?;
+                if let Some(c) = rep.completions.into_iter().next() {
+                    ready = Some(c);
+                    break;
+                }
+            }
+            let Some(RestoreCompletion::Ready { conversation_id: done_id, resume, meta, .. }) = ready
+            else {
+                anyhow::bail!("expected Ready completion");
+            };
+            assert_eq!((done_id, resume), (conversation_id, len));
+            let plan = RestorePlan::under(
+                cache.layout().reuse(),
+                RestoreCandidate {
+                    common: resume,
+                    snapshot_end: resume,
+                    target_end: query.len(),
+                    resume,
+                    media: &[],
+                    saved_media: &[],
+                },
+            );
+            let ctx = RestoreContext {
+                native_tokens: &query,
+                media: &[],
+                approximate_from: None,
+            };
+            rt.apply_ready_restore(
+                conversation_id,
+                &mut cache,
+                &family,
+                &mut placement,
+                meta.as_ref(),
+                &plan,
+                &ctx,
+            )?;
+            let dst = placement;
+            assert_eq!((resume, dst.len), (len, len));
+
+            let mut paged_idx = 0usize;
+            for (rank, c) in caches.iter().enumerate() {
+                for (pi, &pg) in dst.pages.iter().enumerate() {
+                    let rows = causal_rows
+                        .saturating_sub(pi * PAGE_ROWS as usize)
+                        .min(PAGE_ROWS as usize);
+                    if rows == 0 {
+                        continue;
+                    }
+                    for (layer, plane) in c.layout.layers.iter().enumerate() {
+                        if matches!(plane, Plane::Paged { .. }) {
+                            for range in c.layout.page_ranges(layer, pg as usize, rows)? {
+                                let mut got = vec![0u8; range.len()];
+                                library.copy_d2h_quiescent(&mut got, view(c.paged.buffer, range.start, range.len())?)?;
+                                assert_eq!(got, expected_paged[paged_idx], "ranks={ranks} full={full:?}: paged KV mismatch");
+                                paged_idx += 1;
+                            }
+                        }
+                    }
+                }
+                let spans = c.layout.mark_copies(1, len)?;
+                for ((live_r, _), expected) in spans.iter().zip(&expected_live[rank]) {
+                    let mut got = vec![0u8; live_r.len()];
+                    library.copy_d2h_quiescent(&mut got, view(c.live.buffer, live_r.start, live_r.len())?)?;
+                    assert_eq!(&got, expected, "ranks={ranks} full={full:?}: conv/SWA mark mismatch");
+                }
+                if let (Some(plan), Some(bms), Some(expected)) = (&c.layout.bms, &c.bms, &expected_bms[rank]) {
+                    let (live_r, _) = plan.mark_copy(1)?;
+                    let mut got = vec![0u8; live_r.len()];
+                    library.copy_d2h_quiescent(&mut got, view(bms.staging.buffer, live_r.start, live_r.len())?)?;
+                    let seg = plan.staging().mark_segment();
+                    let live_rows = len % (PAGE_ROWS as usize);
+                    let row_bytes = seg.channels * 2;
+                    let layer_stride = (PAGE_ROWS as usize) * row_bytes;
+                    for layer in 0..seg.layers {
+                        let base = layer * layer_stride;
+                        assert_eq!(
+                            &got[base..base + live_rows * row_bytes],
+                            &expected[base..base + live_rows * row_bytes],
+                            "ranks={ranks} full={full:?} layer={layer}: BMS open-page live rows mismatch"
+                        );
+                    }
+                }
+            }
+            cache.release(&family, &dst.pages)?;
+
+            // 4. Corruption / truncation / length-mismatch / non-quiescent fault fail-closed checks
+            //    on `InMemoryMarkSideVault` over LFM3's real `mark_segments`.
+            let segs = family.mark_segments(MarkSlot(0));
+            let mark_bytes = family.layout().mark_bytes;
+            let mut vault = InMemoryMarkSideVault::new(
+                mark_bytes,
+                (mark_bytes * 2) as u64,
+                |r| Ok(vec![0x3Cu8; r.bytes]),
+                |_, _| Ok(()),
+            )?;
+            let handle = vault.capture_mark(&mut cache, &segs)?;
+            assert!(matches!(vault.capture_mark(&mut cache, &[]), Err(KvPagingError::Rejected(_))));
+            let mut trunc = segs.clone();
+            trunc[0].bytes -= 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &trunc), Err(KvPagingError::Rejected(_))));
+            let mut over = segs.clone();
+            over[0].bytes += 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &over), Err(KvPagingError::Rejected(_))));
+            let mut bad_len = handle;
+            bad_len.bytes -= 1;
+            assert!(matches!(vault.restore_mark(&mut cache, bad_len, &segs), Err(KvPagingError::Rejected(_))));
+            let mut stale = handle;
+            stale.generation = stale.generation.wrapping_add(1);
+            assert!(matches!(vault.restore_mark(&mut cache, stale, &segs), Err(KvPagingError::Rejected(_))));
+            assert!(matches!(vault.restore_mark(&mut cache, handle, &trunc), Err(KvPagingError::Rejected(_))));
+            *vault.fault_handle().lock().unwrap() = Some(MarkVaultFault::FailNextRestore {
+                quiescent: false,
+                reason: "injected LFM3 mark DMA fault".into(),
+            });
+            assert!(matches!(
+                vault.restore_mark(&mut cache, handle, &segs),
+                Err(KvPagingError::Transport { quiescent: false, .. })
+            ));
+            assert!(matches!(
+                <InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::health(&vault),
+                TierHealth::Down { quiescent: false, .. }
+            ));
+            assert_eq!(
+                <InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::stats(&vault).quarantined_slots,
+                1
+            );
+        }
+        Ok(())
     }
 }

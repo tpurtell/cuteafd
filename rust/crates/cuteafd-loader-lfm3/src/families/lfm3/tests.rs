@@ -199,12 +199,83 @@ fn public_plan_prices_the_resolved_width_and_keeps_the_shipping_cap() -> Result<
             layout.notes
         );
         for rows in [65, 128] {
-            assert!(matches!(
-                plan(Some(rows), 128),
-                Err(plan::PlanError::UnsupportedDecodeRows { capacity: 64, .. })
-            ));
+            let err = plan(Some(rows), 128).unwrap_err();
+            if world == 2 {
+                assert!(
+                    matches!(err, plan::PlanError::UnsupportedDecodeRows { capacity: 64, .. }),
+                    "world={world} rows={rows}: {err}"
+                );
+            } else {
+                assert!(
+                    matches!(err, plan::PlanError::InvalidOption { option: "--decode-rows", .. }),
+                    "world={world} rows={rows}: {err}"
+                );
+            }
+        }
+        assert!(matches!(
+            plan(Some(129), 128),
+            Err(plan::PlanError::UnsupportedDecodeRows { capacity, .. })
+                if capacity == if world == 1 { 128 } else { 64 }
+        ));
+    }
+    // With the DFlash2 drafter on one RTX, DECODE_ROWS=128 is admitted and priced (default stays 64).
+    let drafter_dir = dir.path().join("drafter");
+    testing::write_drafter(&drafter_dir, &cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+    let target_dir = dir.path().join("target");
+    testing::write_target(&target_dir);
+    let target_input = BudgetedPlanInput::from_checkpoint_with_families(
+        cuteafd_loader_placement::plan::Checkpoint::open(&target_dir)?,
+        crate::FAMILIES,
+    );
+    let draft_plan = |heads, capacity, concurrency| {
+        let path = dir.path().join(format!("D{capacity}.json"));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&programs::synthetic_drafter_manifest(capacity, 4096)).unwrap(),
+        )
+        .unwrap();
+        target_input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            decode_rows: heads,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![96 << 30],
+                head_split: false,
+                host_memory: Some((128 << 30, 96 << 30)),
+                concurrency,
+                pool_tokens: Some(32768),
+                context_tokens: 8192,
+                workspace_manifest: Some(path),
+                lfm3_drafter_snapshot: Some(drafter_dir.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let default_draft = draft_plan(None, 128, 16)?.phase_ledger.unwrap().phases;
+    let explicit_64 = draft_plan(Some(64), 128, 16)?.phase_ledger.unwrap().phases;
+    assert_eq!(default_draft, explicit_64);
+    for concurrency in [8, 16, 64] {
+        let wide = draft_plan(Some(128), 128, concurrency)?;
+        assert_eq!(wide.decode_rows, 128);
+        assert!(wide.phase_ledger.is_some());
+        if concurrency == 16 {
+            assert_ne!(wide.phase_ledger.unwrap().phases, default_draft);
         }
     }
+    let narrow_manifest = draft_plan(Some(128), 64, 16)?;
+    assert!(narrow_manifest.phase_ledger.is_none());
+    assert!(
+        narrow_manifest
+            .memory_layout
+            .unwrap()
+            .notes
+            .iter()
+            .any(|note| note.contains("decode rows exceed the private program manifest"))
+    );
+    assert!(matches!(
+        draft_plan(Some(129), 128, 64),
+        Err(plan::PlanError::UnsupportedDecodeRows { capacity: 128, .. })
+    ));
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use crate::shared::bms_kernels::WRITER_POINTERS;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::KV_BMS_MLA_CHANNELS;
 use cuteafd_loader_glm54::families::glm54::{cache::bms_banks, window::PAGE_ROWS, GlmLoopConfig, KvBank, LayerPlan, LogicalLayer, TopK};
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 /// A weight matrix that a row plane is multiplied with, in whatever form the package stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -21,8 +21,12 @@ pub enum Matrix {
     O,
     /// The indexer's query projection.
     IndexQ,
-    /// The indexer's key projection and head weights, one behind the other: 128 + 32 outputs.
+    /// The indexer's key projection and head weights, joined in BF16: 128 + 32 outputs.
     IndexKw,
+    /// The indexer's key projection alone, when stored as a native FITQ matrix (`[128, 6144]`).
+    IndexK,
+    /// The indexer's head weights alone (`[32, 6144]` BF16), paired with an encoded [`Self::IndexK`].
+    IndexWeights,
     Gate,
     Up,
     Down,
@@ -238,8 +242,8 @@ pub enum Op {
     Project { layer: usize, matrix: Matrix, input: Buf, output: Buf },
     /// Two matrices over one input, which one launch may do.
     ProjectPair { layer: usize, matrices: [Matrix; 2], input: Buf, outputs: [Buf; 2] },
-    /// The rows of `Stage` into columns `columns` of `RankRows`.
-    PackRows { columns: Range<usize> },
+    /// The rows of `Stage` into columns `columns` of `target` (`RankRows` or `IndexKw`).
+    PackRows { target: Buf, columns: Range<usize> },
     /// Top experts and their weights from the router's logits.
     SelectRoutes { layer: usize },
     /// Starts the routed experts on `Wire`: a request to the Sparks, or nothing on an RTX. The experts are those of
@@ -377,6 +381,8 @@ struct Builder<'c> {
     phase: Option<Phase>,
     /// The list seals the pages of BMS records.
     seals: bool,
+    /// Physical layers whose `indexer.wk` is natively FITQ-encoded (run separately from `weights_proj`).
+    encoded_index_k: &'c BTreeSet<usize>,
     ops: Vec<Op>,
     /// Logical layers whose selection a later cycle uses, in order.
     kept: Vec<usize>,
@@ -422,9 +428,9 @@ impl Builder<'_> {
         if staged { self.ops.push(Op::Gather { bank, keys: indexer, second }); }
         let q = self.cfg.q_lora_rank;
         self.project(p, Matrix::QA, Buf::Input, Buf::Stage);
-        self.ops.push(Op::PackRows { columns: 0..q });
+        self.ops.push(Op::PackRows { target: Buf::RankRows, columns: 0..q });
         self.project(p, Matrix::KvA, Buf::Input, Buf::Stage);
-        self.ops.push(Op::PackRows { columns: q..q + self.cfg.kv_lora_rank + self.cfg.qk_rope_head_dim });
+        self.ops.push(Op::PackRows { target: Buf::RankRows, columns: q..q + self.cfg.kv_lora_rank + self.cfg.qk_rope_head_dim });
         let mut writer = program(Kernel::RankPack, &[("qkv", Buf::RankRows), ("q_norm", weight(Weight::QNorm)),
             ("kv_norm", weight(Weight::KvNorm)), rope[0], ("slots", slots), rope[1], ("q_resid", Buf::QueryResidual),
             ("cache", records)], &[Value::Rows]);
@@ -442,7 +448,15 @@ impl Builder<'_> {
         if let Some(bank) = indexer {
             let keys = if staged { Buf::StagedKeys } else { Buf::IndexKeys(bank) };
             self.project(p, Matrix::IndexQ, Buf::QueryResidual, Buf::IndexQuery);
-            self.project(p, Matrix::IndexKw, Buf::Input, Buf::IndexKw);
+            if self.encoded_index_k.contains(&p) {
+                let k_dim = self.cfg.index_head_dim;
+                self.project(p, Matrix::IndexK, Buf::Input, Buf::Stage);
+                self.ops.push(Op::PackRows { target: Buf::IndexKw, columns: 0..k_dim });
+                self.project(p, Matrix::IndexWeights, Buf::Input, Buf::Stage);
+                self.ops.push(Op::PackRows { target: Buf::IndexKw, columns: k_dim..k_dim + self.cfg.index_heads });
+            } else {
+                self.project(p, Matrix::IndexKw, Buf::Input, Buf::IndexKw);
+            }
             self.ops.push(program(Kernel::IndexPost, &[("iq", Buf::IndexQuery), ("kw", Buf::IndexKw), rope[0],
                 ("slots", Buf::HistorySlots), rope[1], ("k_weight", weight(Weight::IndexNorm)),
                 ("k_bias", weight(Weight::IndexNormBias)), ("q_fp8", Buf::IndexFp8), ("head_weights", Buf::IndexWeights),
@@ -524,23 +538,41 @@ impl Builder<'_> {
 impl Schedule {
     /// The one list of a single GPU. `taps`: the boundaries whose hidden states a drafter reads, as numbers of logical
     /// layers.
-    pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self { Self::build(cfg, plan, taps, None, false) }
+    pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self {
+        Self::new_with_encoded_index_k(cfg, plan, taps, &BTreeSet::new())
+    }
+
+    pub fn new_with_encoded_index_k(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], encoded_index_k: &BTreeSet<usize>) -> Self {
+        Self::build(cfg, plan, taps, None, false, encoded_index_k)
+    }
 
     /// The same for prefill: with BMS records it also seals the pages that a unit completes. Decode steps seal theirs after the
     /// rows are accepted, see [`super::bms::Bms::seal_committed`].
-    pub fn prefill(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self { Self::build(cfg, plan, taps, None, cfg.kv_cache.is_bms()) }
+    pub fn prefill(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self {
+        Self::prefill_with_encoded_index_k(cfg, plan, taps, &BTreeSet::new())
+    }
+
+    pub fn prefill_with_encoded_index_k(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], encoded_index_k: &BTreeSet<usize>) -> Self {
+        Self::build(cfg, plan, taps, None, cfg.kv_cache.is_bms(), encoded_index_k)
+    }
 
     /// The list that both of two GPUs run in `phase`.
-    pub fn pair(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Phase) -> Self { Self::build(cfg, plan, taps, Some(phase), false) }
+    pub fn pair(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Phase) -> Self {
+        Self::pair_with_encoded_index_k(cfg, plan, taps, phase, &BTreeSet::new())
+    }
 
-    fn build(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Option<Phase>, seals: bool) -> Self {
+    pub fn pair_with_encoded_index_k(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Phase, encoded_index_k: &BTreeSet<usize>) -> Self {
+        Self::build(cfg, plan, taps, Some(phase), false, encoded_index_k)
+    }
+
+    fn build(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Option<Phase>, seals: bool, encoded_index_k: &BTreeSet<usize>) -> Self {
         let mut kept = plan.layers.iter().filter(|layer| matches!(layer.kv, KvBank::Window { .. }))
             .filter_map(|layer| match layer.topk { TopK::From { logical } => Some(logical), TopK::Indexer { .. } => None })
             .collect::<Vec<_>>();
         kept.sort_unstable();
         kept.dedup();
         let reread = plan.layers.iter().filter_map(|layer| match layer.kv { KvBank::Window { history, .. } => Some(history), KvBank::History { .. } => None }).collect();
-        let mut b = Builder { cfg, phase, seals, ops: Vec::new(), kept, histories: plan.history_banks, reread };
+        let mut b = Builder { cfg, phase, seals, encoded_index_k, ops: Vec::new(), kept, histories: plan.history_banks, reread };
         b.ops.push(Op::Embed);
         if phase.is_some() { b.ops.push(Op::Share); }
         b.ops.push(program(Kernel::RopeRows, &[("rope_positions", Buf::RopePositions), ("axes", Buf::Axes),

@@ -9,7 +9,7 @@ use std::{collections::VecDeque, rc::Rc};
 const STAGING: usize = 16;
 
 /// Stands for an op that is left out.
-const NOTHING: Op = Op::PackRows { columns: 0..0 };
+const NOTHING: Op = Op::PackRows { target: Buf::RankRows, columns: 0..0 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Flag { Direct, Swap(Swap, usize), Join(usize) }

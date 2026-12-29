@@ -117,8 +117,12 @@ def test_every_decode_program_has_a_live_twin(exporter):
                     if name.startswith("glm54") and not name.endswith("_live") and not graphless.search(name)}
     for name in live:
         assert entries[name] == {**entries[name.removesuffix("_live")], "live_rows": True}
-    for shape in ("k6144_n576", "k2048_n4096", "k6144_n160", "k6144_n2048", "k8192_n6144_f32"):
+    for shape in ("k6144_n576", "k2048_n4096", "k6144_n160", "k6144_n32", "k6144_n2048",
+                  "k2048_n6144", "k6144_n1024", "k1024_n6144", "k12288_n6144", "k6144_n6144",
+                  "k8192_n6144", "k8192_n6144_f32"):
         assert f"draft_bf16_{shape}" in entries and f"draft_bf16_{shape}_live" in entries, shape
+        assert entries[f"draft_bf16_{shape}"]["max_rows"] == 4096, shape
+        assert entries[f"draft_bf16_{shape}_live"]["max_rows"] == 4096, shape
 
 
 def test_the_build_has_every_core_program_without_glm53(exporter):
@@ -132,7 +136,7 @@ def test_the_build_has_every_core_program_without_glm53(exporter):
     assert not [name for name in entries if re.match(r"glm_|glm2_|glmf", name)]
     # Whole, a shared gate or up has the shape of q_a and runs its programs.
     halves = {"q_b", "o", "dense_gate_up", "dense_down", "shared_down"}
-    for shape in {"q_a", "shared_gate_up_tp2"} | halves | {f"{shape}_tp2" for shape in halves}:
+    for shape in {"q_a", "shared_gate_up_tp2", "index_q", "index_k"} | halves | {f"{shape}_tp2" for shape in halves}:
         for code in ("fitq_q4k6", "fitq_plain8_k8"):
             assert {f"glm54_{shape}_{code}{form}" for form in ("", "_a8", "_a8_decode", "_a8_decode_live")} <= core, shape
     for code in ("fitq_q4k6", "fitq_plain8_k8"):
@@ -145,7 +149,7 @@ def test_the_build_has_every_core_program_without_glm53(exporter):
     outputs = {name for name in params if re.fullmatch(r"dense_trellis_k6_trellis_output_n\d+_(bf16|f32)", name)}
     assert {name for name in outputs if f"{name}_live" not in params} == {"dense_trellis_k6_trellis_output_n154880_f32"}
     assert {int(re.search(r"_n(\d+)_bf16", name)[1]) for name in outputs if name.endswith("bf16")} == {
-        1024, 2048, 6144, 8192, 12288, 16384}
+        128, 1024, 2048, 4096, 6144, 8192, 12288, 16384}
     for name in outputs - {"dense_trellis_k6_trellis_output_n154880_f32"}:
         assert params[f"{name}_live"] == {**params[name], "live_rows": True}
 
@@ -165,11 +169,26 @@ def test_other_families_neither_gain_nor_lose_programs(exporter):
                              if not family.startswith("glm54")]
     assert not names(alone, "glm54", "glm54_tp2")
     before, after = describe(alone), describe(both)
-    # GLM 5.4 adds only BF16 projections the shared list lacks, among them [wk | weights_proj].
-    assert [item for item in after if item in before] == before
-    added = [item for item in after if item not in before]
-    assert "k6144_n160" in {suffix for _, suffix, *_ in added}
-    assert all(family == "draft_bf16" and params["max_rows"] == 4096 for family, _, _, params in added)
+    # GLM 5.4 keeps every other family's table order and program set, raising draft-only
+    # max_rows=2048 ceilings to 4096 on the shared BF16 core shapes it runs in prefill and
+    # appending only the BF16 projections the shared list lacks (including [wk|weights_proj] and weights_proj).
+    before_keys = [(f, s, op) for f, s, op, _ in before]
+    after_by_key = {(f, s, op): params for f, s, op, params in after}
+    assert [(f, s, op) for f, s, op, _ in after if (f, s, op) in set(before_keys)] == before_keys
+    raised = set()
+    for f, s, op, b_params in before:
+        a_params = after_by_key[(f, s, op)]
+        if a_params != b_params:
+            assert f == "draft_bf16" and b_params.get("max_rows") == 2048 and a_params == {**b_params, "max_rows": 4096}, (f, s)
+            raised.add(s)
+    assert raised == {f"{s}{t}" for s in ("k6144_n2048", "k2048_n6144", "k6144_n1024", "k12288_n6144") for t in ("", "_live")}
+    added = [item for item in after if item[:3] not in set(before_keys)]
+    assert {suffix: params["max_rows"] for family, suffix, _, params in added if family == "draft_bf16"} == {
+        "k6144_n160": 4096,
+        "k6144_n32": 4096,
+        "k6144_n7680": 2048,
+    }
+    assert all(family == "draft_bf16" for family, *_ in added)
 
 
 def test_other_decode_capacities_are_refused_by_name(exporter):

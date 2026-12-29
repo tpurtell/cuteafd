@@ -295,6 +295,9 @@ pub struct GlmfInputs<'a> {
     pub decode_graphs: bool,
     pub state_slots: u64,
     pub mark_slots: u64,
+    /// What every mark holds of the drafter's rings on each GPU
+    /// ([`cuteafd_loader_plan::draft_physical::prefix_ring_bytes`]).
+    pub mark_rings: [u64; 2],
     pub pool_marks: bool,
     pub index: cuteafd_loader_placement::serving_capacity::GlmfIndexCache,
     pub kda_state_bytes: u64,
@@ -567,7 +570,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, category, owner, bytes, Basis::Formula));
         }
         if !i.pool_marks {
-            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "marks", mul(g.retained_mark_bytes, i.mark_slots)?, Basis::Formula));
+            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "marks", mul(g.retained_mark_bytes.checked_add(i.mark_rings[rank]).ok_or(PlacementError::Overflow("GLM Flash prefix mark"))?, i.mark_slots)?, Basis::Formula));
         } else {
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "reserved units",
                 (g.persistent_unit_bytes + g.pool_metadata_unit_bytes
@@ -2518,6 +2521,24 @@ pub mod tests {
     }
 
     #[test]
+    fn marks_and_host_copies_are_planned_with_the_drafters_rings() {
+        let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(2)).unwrap();
+        for (ranks, rings) in [(1, [21_626_880, 0]), (2, [21_626_880, 0]), (2, [10_813_440; 2])] {
+            let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
+            let planned = |input: &GlmfInputs<'_>| {
+                let marks = facts(input).unwrap().fixed.iter().filter(|demand| demand.demand.group == "marks")
+                    .map(|demand| demand.demand.bytes).collect::<Vec<_>>();
+                (marks, admission::host_geometry_before_weights(input).unwrap().mark_bytes)
+            };
+            let (without, host) = planned(&input);
+            input.mark_rings = rings;
+            let (with, hosted) = planned(&input);
+            for rank in 0..ranks { assert_eq!(with[rank] - without[rank], input.mark_slots * rings[rank], "{ranks} GPUs, GPU {rank}"); }
+            assert_eq!(hosted - host, rings.iter().sum::<u64>());
+        }
+    }
+
+    #[test]
     fn glm5_flash_split_without_tp2_cannot_place_whole_experts() {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(2)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
@@ -2548,7 +2569,7 @@ pub mod fixture {
                     rank as u8, ArchContext::for_device("sm_120", capacity), None).bytes,
                 loaded_bytes: 0 })).collect(), pending_code: vec![0; ranks], local_tp2_exl3: false, headroom_bytes: 1 << 30,
             spark_ranks: 4, prefill_lanes: 2, prefill_rows: 4096, decode_rows: 64, partial_bytes: 2,
-            max_context: 262_144, sequences: 8, speculation: true, state_slots: 8, mark_slots: 16, pool_marks: false,
+            max_context: 262_144, sequences: 8, speculation: true, state_slots: 8, mark_slots: 16, mark_rings: [0; 2], pool_marks: false,
             index: cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys, kda_state_bytes: 4, shared_replay: false,
             representation: GlmfRepresentation::default(), blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
             resident: (0..ranks).map(|rank| GlmfResidentRank {

@@ -52,6 +52,7 @@ pub use group::register_push_planner;
 use group::{Pushed, Transfer};
 
 /// What the plan needs to know of the machine, measured before the first weight.
+#[derive(Clone)]
 pub struct Machine {
     pub cards: Cards,
     /// Bytes of each Spark.
@@ -91,6 +92,25 @@ impl Planned {
     /// Admits the launch on `machine`. A snapshot that SparkNest pushes is admitted with the receivers of the push, and an
     /// error on that way ends the start: nothing falls back to the mount.
     pub fn solve(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
+        let without_drafter = args.draft.is_some().then(|| (launch.view.clone(), machine.clone()));
+        Self::settle(args, launch, prefill, machine, replies).map_err(|error| {
+            let error = admission::name_the_way_out(error, ||
+                without_drafter.is_some_and(|(view, machine)| Self::without_drafter(args, &view, machine, replies).is_ok()));
+            match error.downcast::<TooSmall>() {
+                Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// The launch as `SPECULATOR=off` plans it. The cards were measured with the drafter's programs on them, which take a little.
+    fn without_drafter(args: &EngineArgs, view: &CheckpointView, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
+        let args = EngineArgs { draft: None, ..args.clone() };
+        let (launch, prefill) = open(&args, view, &machine.sms)?;
+        Self::settle(&args, launch, prefill, machine, replies)
+    }
+
+    fn settle(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, vision: args.media.vision,
@@ -101,7 +121,8 @@ impl Planned {
             resident_weight_limit: Some(budget::resident_weight_limit()),
             // Only a launch that names a drafter has one in its plan.
             draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms,
-                programs: &args.manifest })  })?;
+                programs: &args.manifest }),
+            kv_tier: args.prefix.kv_tier.into_plan_mode() })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
         // A push replaces the reader of the mount, so a pushed launch need not fit with that.
@@ -111,10 +132,7 @@ impl Planned {
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
         };
-        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
-            Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
-            Err(error) => error,
-        })?;
+        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap)?;
         let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
             Some(Pushed { inputs, admitted, transfer }) => (inputs, admitted, Some(transfer)),
             None => (inputs, admitted, None),
@@ -150,7 +168,7 @@ impl Planned {
     pub(super) fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
         load: impl FnMut(usize, Device<'a>) -> Result<Weights<'a>>) -> Result<Engine<'a>> {
         let (sizes, mut load) = (self.sizes()?, load);
-        Engine::open(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, self.taps(), |gpu, device, _| load(gpu, device))
+        Engine::open_with_dmabuf(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, self.taps(), self.inputs.dmabuf_kv, |gpu, device, _| load(gpu, device))
     }
 
     /// The engine as planned on `devices`, with the dense weights read through the mount.
@@ -429,6 +447,19 @@ fn check_on_host<'p>(args: &'p EngineArgs, view: &CheckpointView, replies: Spark
     let cfg = Ling33Config::from_hf(&view.config()?)?;
     let routed_count = cfg.routed_layers().len();
     let (onboard, sparks) = args.onboard(routed_count);
+    args.prefix.check_kv_tier(
+        crate::shared::prefix::FamilyPrefixCapabilities::for_family("ling33"),
+        "ling33",
+        "Ling-3.3-flash",
+    )?;
+    let kv_tier = args.prefix.kv_tier.into_mode();
+    if kv_tier.uses_spark() {
+        ensure!(
+            sparks > 0,
+            "Ling-3.3-flash KV_TIER={} requires active Spark peers (got 0; check --peers and RTX_EXPERT_LAYERS; #1521)",
+            kv_tier.label()
+        );
+    }
     // The vendor's FP8 checkpoint has replies in every format.
     let format = Format::of(view);
     if args.expert_swap_boundary.is_enabled() {
@@ -603,7 +634,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let explicit_onboard = partial
         .is_some()
         .then(|| planned.on_cards().into_iter().collect());
-    let backend = planned.backend_with_partial(
+    let mut backend = planned.backend_with_partial(
         args,
         &library,
         &programs,
@@ -614,6 +645,30 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         link,
         still,
     )?;
+    if args.prefix.kv_tier.into_mode().uses_spark() {
+        let components = planned.inputs.spark_kv_components()?;
+        let unit_rows = (cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS
+            * cuteafd_loader_ling33::families::ling33::cache::INDEX_RATIO) as u16;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &solved,
+            peers.len(),
+            unit_rows,
+            &components,
+            None,
+        )?;
+        backend = backend.with_spark_kv_tier(
+            crate::shared::prefix::SparkKvTierSpec {
+                library: Arc::clone(&library),
+                peers: peers.to_vec(),
+                per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+                gpu_ids: ids.clone(),
+                shared_ctx: None,
+                timeout: std::time::Duration::from_secs(30),
+            },
+            format!("{}xRTX+{}xSpark", ids.len(), peers.len()),
+            planned.inputs.host_prefix.quota_bytes,
+        );
+    }
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, media, preparer, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }

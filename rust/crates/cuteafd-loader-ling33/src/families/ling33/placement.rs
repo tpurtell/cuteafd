@@ -45,10 +45,95 @@ use std::collections::BTreeMap;
 /// Ling-3.3-flash decodes on one lane.
 pub const LANES: u64 = 1;
 
-/// What the driver takes on each card after the sample: GLM-5.4's measured figures (#1212) until Ling-3.3 has its own. With
-/// `graphs` one card takes what two do: GLM-5.4's runs with graphs measured 14 to 18 MiB. A start whose cards use more than the
-/// plan is refused.
-fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 12 << 20 } else { 20 << 20 } }
+/// What the driver takes on each card after the sample: the largest measured value plus the measured spread. A start whose cards
+/// use more than the plan is refused. Measured at Ready in the 137 starts of 26 to 29 December 2026 that can be used (#1396),
+/// as what a card uses beyond every other charge, with the cuBLAS handles it has: 0 to 8 MiB on one card (58 starts without
+/// graphs), -4 to 22 MiB on two (53 without graphs) and 16 to 24 MiB on two with graphs (26). It changes with the layout by that
+/// much, and by 2 MiB between equal starts. One card with `graphs` was not measured and takes what two do.
+fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 16 << 20 } else { 52 << 20 } }
+
+/// The card of the target's head. The drafter's vocabulary step makes a cuBLAS handle there, wherever the drafter itself is,
+/// for a head in BF16. An encoded head has programs of its own.
+const HEAD_CARD: usize = 0;
+
+/// A cuBLAS handle beside another one on its card, as measured for [`serving::blas_components`]. Every thread has its own.
+const NEXT_CUBLAS_HANDLE: u64 = 64 << 20;
+
+/// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`) for
+/// Ling-3.3-flash per-GPU [`CacheLayout`]s, matching `PrefixFamilyPageMapper::from_family_with_devices`
+/// 1:1 on both 1-GPU (`Whole`) and 2-GPU (`Layers` Uniform, including asymmetric `MlaOwners`)
+/// launches, for both non-BMS and BMS (`I4m`, `I4mRopeI8`) KV formats.
+///
+/// Each native prefix unit is `UNIT_ROWS = INDEX_RATIO * PAGE_ROWS = 256` rows: per owned MLA layer,
+/// 4 contiguous record pages (`4 * page_bytes`) + 1 CSA index page (`index_page_bytes = 8448`).
+pub fn spark_kv_components_for_caches(
+    caches: &[CacheLayout],
+) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+    let ratio = super::cache::INDEX_RATIO;
+    let unit_rows = PAGE_ROWS
+        .checked_mul(ratio)
+        .ok_or_else(|| anyhow::anyhow!("Ling-3.3 unit_rows overflow"))?;
+    let mut groups: Vec<(usize, cuteafd_core::remote_arena::KvBankPage, u32)> = Vec::new();
+    let mut push_group = |gpu: usize,
+                          page: cuteafd_core::remote_arena::KvBankPage,
+                          banks: usize|
+     -> anyhow::Result<()> {
+        if banks == 0 {
+            return Ok(());
+        }
+        let banks_u32 = u32::try_from(banks)?;
+        if let Some((_, _, existing)) = groups
+            .iter_mut()
+            .find(|(g, p, _)| *g == gpu && p.page_bytes == page.page_bytes)
+        {
+            *existing = existing
+                .checked_add(banks_u32)
+                .ok_or_else(|| anyhow::anyhow!("Ling-3.3 Spark KV bank count overflow"))?;
+        } else {
+            groups.push((gpu, page, banks_u32));
+        }
+        Ok(())
+    };
+    for (gpu, layout) in caches.iter().enumerate() {
+        if layout.banks == 0 {
+            continue;
+        }
+        let kv_unit_bytes = layout
+            .page_bytes
+            .checked_mul(ratio)
+            .ok_or_else(|| anyhow::anyhow!("Ling-3.3 KV unit bytes overflow"))?;
+        anyhow::ensure!(
+            kv_unit_bytes > 0 && kv_unit_bytes % unit_rows == 0,
+            "invalid Ling-3.3 KV unit page bytes ({kv_unit_bytes}) for {unit_rows} rows"
+        );
+        anyhow::ensure!(
+            layout.index_page_bytes > 0 && layout.index_page_bytes % unit_rows == 0,
+            "invalid Ling-3.3 CSA index page bytes ({}) for {unit_rows} rows",
+            layout.index_page_bytes
+        );
+        let kv_page = cuteafd_core::remote_arena::KvBankPage {
+            page_bytes: kv_unit_bytes as u64,
+            records_per_page: unit_rows as u64,
+            record_bytes: (kv_unit_bytes / unit_rows) as u64,
+            format_version: 1,
+            bms: None,
+        };
+        let idx_page = cuteafd_core::remote_arena::KvBankPage {
+            page_bytes: layout.index_page_bytes as u64,
+            records_per_page: unit_rows as u64,
+            record_bytes: (layout.index_page_bytes / unit_rows) as u64,
+            format_version: 1,
+            bms: None,
+        };
+        push_group(gpu, kv_page, layout.banks)?;
+        push_group(gpu, idx_page, layout.banks)?;
+    }
+    anyhow::ensure!(!groups.is_empty(), "Ling-3.3 Spark KV layout has no MLA banks");
+    Ok(groups
+        .into_iter()
+        .map(|(_, page, banks)| (banks, page))
+        .collect())
+}
 
 /// Bundled `qwen3_moe_vit` + `linear_proj` still/video vision tower for the joint solver
 /// (Spark-first under `VISION=auto`, RTX fallback, or Off).
@@ -454,6 +539,10 @@ pub struct Ling33Inputs {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Opt-in `#1570` unified partial/online expert cache contract (`None` by default when `EXPERT_SWAP_BOUNDARY=off`).
     pub partial_expert_cache: Option<PartialCacheContract>,
+    /// When true (`KV_TIER=spark|spark-ddr5`), MLA KV and CSA index backings are allocated as
+    /// 4 KiB-aligned dma-buf exportable allocations (`+ DMABUF_AFFINE_OVERALLOC_BYTES` before
+    /// SM120 granularity rounding).
+    pub dmabuf_kv: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -607,6 +696,15 @@ impl Ling33Inputs {
     /// Cache layout of card `gpu` for `pages` pool pages.
     pub fn cache(&self, gpu: usize, pages: usize) -> anyhow::Result<CacheLayout> {
         CacheLayout::new(&self.cfg, self.gpus(), self.shape.owners, gpu, self.kv_cache, pages, self.shape.sequences)
+    }
+
+    /// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`)
+    /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1:1.
+    pub fn spark_kv_components(&self) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+        let caches: Vec<CacheLayout> = (0..self.gpus())
+            .map(|gpu| self.cache(gpu, super::cache::INDEX_RATIO))
+            .collect::<anyhow::Result<_>>()?;
+        spark_kv_components_for_caches(&caches)
     }
 
     fn hop_spec(&self) -> HopSpec {
@@ -1043,15 +1141,26 @@ impl Ling33Inputs {
         let eight = self.cache(gpu, 2 * ratio).map_err(refusal)?;
         let span = (ratio - 1) as u64;
 
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         let kv_4 = four.bytes().map_err(refusal)? as u64;
         let kv_8 = eight.bytes().map_err(refusal)? as u64;
         let kv_step = (kv_8 - kv_4) / ratio as u64;
-        let kv_first = kv_4.checked_sub(kv_step * span).ok_or_else(|| invalid("MLA KV curve intercept"))?;
+        let kv_first = kv_4
+            .checked_sub(kv_step * span)
+            .and_then(|v| v.checked_add(dmabuf_pad))
+            .ok_or_else(|| invalid("MLA KV curve intercept"))?;
 
         let idx_4 = four.index_bytes().map_err(refusal)? as u64;
         let idx_8 = eight.index_bytes().map_err(refusal)? as u64;
         let idx_step = (idx_8 - idx_4) / ratio as u64;
-        let idx_first = idx_4.checked_sub(idx_step * span).ok_or_else(|| invalid("CSA index curve intercept"))?;
+        let idx_first = idx_4
+            .checked_sub(idx_step * span)
+            .and_then(|v| v.checked_add(dmabuf_pad))
+            .ok_or_else(|| invalid("CSA index curve intercept"))?;
 
         let map_4 = four.pool_logical_bytes().map_err(refusal)? as u64;
         let map_8 = eight.pool_logical_bytes().map_err(refusal)? as u64;
@@ -1514,6 +1623,15 @@ impl Recipe for Ling33Inputs {
             encoder = Some(variables.len());
             vision.extend(&mut variables, &mut components, maximum, self.push.is_none())?;
             vision.require_spark_worker(&variables, &mut requires);
+            // The code of every card has one handle in it, for the drafter's thread or for the tower's. With both on a card
+            // there are two (#1396).
+            let drafts_with_blas = self.draft.is_some() && self.dense.cards[HEAD_CARD].head_scratch.is_none();
+            for (option, home) in vision.candidates.iter().enumerate() {
+                if drafts_with_blas && home.kind == (EncoderKind::Rtx { gpu: HEAD_CARD }) {
+                    components.extend(when(physical_allowance(Location::coordinator(HEAD_CARD as u8), NEXT_CUBLAS_HANDLE,
+                        format!("ling33/second-cublas-handle/gpu{HEAD_CARD}"), false, maximum), &Activation::choice(variables.len() - 1, option)));
+                }
+            }
         }
         if let Some(push) = &self.push {
             components.extend(self.push_load(push, onboard, encoder, maximum));

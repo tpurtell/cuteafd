@@ -403,7 +403,7 @@ mod tests {
     }
 
     fn placement(len: usize, pages: usize) -> MimoPlacement {
-        MimoPlacement { pages: (0..pages as u32).map(|page| 100 + page).collect(), ring: 3, len }
+        MimoPlacement { pages: (0..pages as u32).map(|page| 100 + page).collect(), ring: 3, context: None, len }
     }
 
     /// The seal launches of one prefill call of `span` rows at `start`, `layers` BMS layers,

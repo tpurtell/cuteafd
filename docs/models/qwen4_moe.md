@@ -62,7 +62,7 @@ and individual E4M3 FP8 routed expert projections with FP32 128×128 block scale
   serving `off`) and resolves to `off` on Spark-expert layouts (`1..=8` Sparks)
   until qualified on hardware, while explicit `SPECULATOR=dflash2` or `off` is
   accepted across `1..=2` RTX and `0..=8` Sparks (native MTP stays refused on
-  BMS per RFC #402 C2; `QWEN4_MOE_PREFIX_DRAFT=on` stays non-BMS; MC quants and
+  BMS per RFC #402 C2; MC quants and
   compact views are accepted, unmeasured). On
   `Qwen/Qwen4-35B-A3B-FP8` (`1× RTX`, `0 Sparks`, `SPECULATOR=off`,
   qualification commit `f5af44a49d` / SparkInfer `eb9e8c7d`), Standard-v2
@@ -154,10 +154,10 @@ BMS pages, with post-accept seal and rejected-draft rollback) through
 the target's embedding and BF16 head; the target verifies every token. On 2×
 RTX the drafter lives beside the head on rank 0, and rank 1 layers write their
 taps over peer access ordered by the exit hop. A
-restored prefix starts the drafter's context empty at the restored
-frontier unless the experimental `QWEN4_MOE_PREFIX_DRAFT=on` keeps its
-ring marks; that opt-in follows the resolved speculator and stays restricted to
-1× RTX non-BMS exact-prefix launches. Native MTP stays refused alongside
+restored prefix goes on with the drafter's context that its snapshot was taken
+with (`PREFIX_DRAFT=auto`, on with the host tier; a mark grows by 5,570,560 B
+with `fp8` or `i8`, 10,485,760 B with `bf16`). Without it the drafter starts
+empty at the restored frontier. Native MTP stays refused alongside
 DFlash2 and on BMS KV (RFC #402 C2); on BMS (`i4m`, `i8:i4m`, `i4mr`),
 `SPECULATOR=auto` resolves to `dflash2` on `1..=2` RTX with `0` Sparks (a
 missing drafter checkpoint fails launch with its download command rather than
@@ -192,8 +192,7 @@ core serves at `CORE_VIEW=original`. The routed packages are
 The `original` view keeps the MTP module in source BF16, its routed experts as two
 fused stacks (`mtp.layers.0.mlp.experts.gate_up_proj` and `down_proj`), which have
 no engine path: native MTP is refused by name, so use the default external
-DFlash2 drafter or `SPECULATOR=off` (#615). `QWEN4_MOE_PREFIX_DRAFT=on` keeps the
-drafter's ring marks on MC quants too, at every served view (#616). `k8-compact` and `k6-compact` store the
+DFlash2 drafter or `SPECULATOR=off` (#615). `k8-compact` and `k6-compact` store the
 whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
 attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
 as K8 or K6 trellis in the experts' codebook. Both views serve on 1 and 2 RTX

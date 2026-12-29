@@ -1188,7 +1188,6 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           extra_args: tuple[str, ...] = (), with_nest: bool = True,
                           extra_env: dict[str, str] | None = None,
                           program_manifest: dict | None = None,
-                          launcher_source: Path | None = None,
                           deployment_overrides: dict | None = None,
                           probe_fails: bool = False, root_launcher: bool = False,
                           checkpoint_source: Path | None = None,
@@ -1209,7 +1208,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     (repo / "scripts" / "launch").mkdir(parents=True)
     if root_launcher:
         copy_input(ROOT / "run.sh", repo / "run.sh")
-    copy_input(launcher_source or ROOT / "scripts" / "launch" / "run-family.sh", repo / "scripts" / "launch")
+    copy_input(ROOT / "scripts" / "launch" / "run-family.sh", repo / "scripts" / "launch")
     copy_input(ROOT / "scripts" / "launch" / "preflight-native-media.py", repo / "scripts" / "launch")
     copy_input(ROOT / "scripts" / "launch" / "preflight-fp8-bf16.py", repo / "scripts" / "launch")
     copy_input(ROOT / "scripts" / "launch" / "spark-memory-probe.py", repo / "scripts" / "launch")
@@ -4621,11 +4620,12 @@ def _ling33_config(suffix=""):
 
 
 @pytest.mark.parametrize("rtx,sparks,spec", [
-    (1, 4, "SPECULATOR=dspark\n"), (2, 0, "SPECULATOR=off\n"), (1, 4, ""), (1, 4, "SPECULATOR=auto\n"),
+    (1, 4, ""), (1, 0, ""), (2, 4, "SPECULATOR=auto\n"), (2, 0, ""), (1, 4, "SPECULATOR=dspark\n"),
+    (1, 4, "SPECULATOR=off\n"), (2, 0, "SPECULATOR=off\n"),
 ])
 def test_ling33_launch(tmp_path, rtx, sparks, spec):
-    # Until a run on the cards has shown what the drafter gains (#1396), only an explicit SPECULATOR=dspark selects it.
-    drafts = "dspark" in spec
+    # The dSpark drafter is the default on every layout (#1396); only SPECULATOR=off serves without it.
+    drafts = "off" not in spec
     result = _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
         f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
@@ -4634,7 +4634,7 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     )
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
-    assert ("note: Ling-3.3 serves without a drafter" in result.stderr) == (spec in ("", "SPECULATOR=auto\n"))
+    assert ("note: Ling-3.3 drafts with dSpark" in result.stderr) == (spec in ("", "SPECULATOR=auto\n"))
     serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
@@ -4652,21 +4652,6 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     else:
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
         assert "--draft-kv-cache" not in plan and "--draft-kv-cache" not in serve
-
-
-def test_ling33_default_speculator_is_one_line(tmp_path):
-    # The switch for after the card test: with this one line changed, a launch that names no SPECULATOR drafts.
-    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert launcher.count("ling33_auto_speculator=off\n") == 1
-    switched = tmp_path / "run-family.sh"
-    switched.write_text(launcher.replace("ling33_auto_speculator=off\n", "ling33_auto_speculator=dspark\n"))
-    result = _ling33_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nVISION=off\n", stage_ling33_dspark=True, launcher_source=switched)
-    assert result.returncode == 0, result.stderr
-    assert "note: Ling-3.3 drafts with dSpark" in result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert _kv_flag(plan, "--speculator") == "dspark" and _kv_flag(plan, "--drafter-snapshot") == _kv_flag(serve, "--draft")
 
 
 @pytest.mark.parametrize("spec,ring,planned", [
@@ -4761,9 +4746,10 @@ def test_ling33_drafter_as_primary_refused(tmp_path):
     ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
 ])
 def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
-    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=dspark\n" + override)
+    # The default drafter is required like a named one: no quiet start without it.
+    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\n" + override)
     assert result.returncode != 0, result.stderr
-    assert f"hf download {model} --revision {revision}" in result.stderr
+    assert f"hf download {model} --revision {revision}) or set SPECULATOR=off" in result.stderr
     assert "serve-ling33 --snapshot" not in result.stderr
 
 
@@ -4775,7 +4761,7 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     config["quantization_config"] = json.loads(writer.read_text())["quantization_config"]
     result = _family_launch_result(
         tmp_path, config, "test/ling33-fitq2", f"RTX_GPUS=2\nSPARK_COUNT={sparks}\nATTENTION_PLACEMENT=auto\n"
-        "SPECULATOR=dspark\nSPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
+        "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
         f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
         "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
         "DECODE_GRAPH_BUCKETS=auto\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
@@ -5941,6 +5927,22 @@ def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: P
     assert normal_line not in generic_warn.stderr
 
 
+def test_v41_release_identity_includes_resolved_decode_lanes(tmp_path: Path) -> None:
+    def identity(name: str, lanes: str) -> str:
+        res = _family_launch_result(
+            tmp_path / name, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+            "RTX_GPUS=2\nSPARK_COUNT=2\nVISION=off\nCONCURRENCY=16\nDECODE_ROWS=64\n" + lanes,
+            physical_gpus=(0, 1), extra_args=("--wip", "v41-lanes"),
+        )
+        assert res.returncode == 0, res.stderr
+        serve = next(line for line in res.stderr.splitlines() if "serve-native " in line)
+        return next(t for t in shlex.split(serve) if t.startswith("CUTEAFD_RELEASE_CONFIG_SHA256="))
+
+    default = identity("default", "")
+    assert default == identity("two", "DECODE_LANES=2\n")
+    assert default != identity("one", "DECODE_LANES=1\n")
+
+
 def test_v41_host_cache_placement_rejects_invalid_and_changes_fingerprint(tmp_path: Path) -> None:
     bad = _family_launch_result(
         tmp_path / "bad",
@@ -6226,7 +6228,6 @@ def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
     assert _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
     assert _kv_flag(serve, "--draft").endswith(pinned)
     assert _kv_flag(serve, "--mtp") in (None, "0")
-    assert "--qwen4-moe-prefix-draft" not in serve and "--qwen4-moe-prefix-draft" not in plan
     assert _kv_flag(plan, "--draft-kv-cache") == "fp8" and _kv_flag(serve, "--draft-kv-cache") == "fp8"
     # 2 RTX serves explicit DFlash2 beside the head on the first card (#551), with the same
     # pinned drafter and ring record on plan and serve.
@@ -6281,85 +6282,27 @@ def test_qwen_moe_cold_dflash2_forwards_draft_kv_cache_and_validates_it_off(tmp_
     assert bad.returncode != 0 and "DRAFT_KV_CACHE" in bad.stderr
 
 
-@pytest.mark.parametrize("kv", ["fp8", "i8", "bf16"])
-def test_qwen_moe_warm_prefix_forwards_same_mark_rule_to_plan_and_serve(tmp_path, kv):
-    keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
-            "SPECULATOR=dflash2\nQWEN4_MOE_PREFIX_DRAFT=on\nPREFIX_CACHE_ENTRIES=32\n"
-            f"PREFIX_CACHE_MARK_MIB=1024\nDRAFT_KV_CACHE={kv}\n")
-    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                   keys, root_launcher=True)
-    assert result.returncode == 0, result.stderr
-    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
-    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
-    for command in (plan, serve):
-        assert "--qwen4-moe-prefix-draft" in command
-        assert _kv_flag(command, "--draft-kv-cache") == kv
-        assert _kv_flag(command, "--prefix-cache-entries") == "32"
-        assert _kv_flag(command, "--prefix-cache-mark-mib") == "1024"
-
-
-def test_qwen_moe_warm_prefix_refuses_no_drafter(tmp_path):
-    keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
-            "SPECULATOR=off\nQWEN4_MOE_PREFIX_DRAFT=on\n")
-    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                   keys, root_launcher=True)
-    assert result.returncode != 0
-    assert "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2" in result.stderr
-
-
-def test_qwen_moe_warm_prefix_follows_the_resolved_default_speculator(tmp_path):
-    # The rule reads the speculator the launch resolved, not the configured key: the 1 RTX
-    # default is DFlash2 (#551), so the opt-in forwards with SPECULATOR unset or auto.
-    one_rtx = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
-    for name, configured in (("unset", ""), ("auto", "SPECULATOR=auto\n")):
-        result = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                       one_rtx + configured + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True)
+@pytest.mark.parametrize("family", ["glm5_flash", "mimo_flash", "qwen4_moe"])
+def test_plan_and_server_get_the_same_prefix_draft(tmp_path, family):
+    config = _qwen4_moe_config() if family == "qwen4_moe" else SPLIT_CONFIGS[family]
+    for value in (None, "auto", "on", "off"):
+        keys = "SPARK_COUNT=2\nVISION=off\n" + (f"PREFIX_DRAFT={value}\n" if value else "")
+        result = _family_launch_result(tmp_path / str(value), config, f"test/{family}", keys)
         assert result.returncode == 0, result.stderr
-        plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
-        serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
-        for command in (plan, serve):
-            assert "--qwen4-moe-prefix-draft" in command, command
-        assert _kv_flag(serve, "--draft").endswith(QWEN_MOE_DFLASH2)
-        assert _kv_flag(plan, "--drafter-snapshot").endswith(QWEN_MOE_DFLASH2)
-        # Unset warm prefix stays off under the default drafter.
-        plain = _family_launch_result(tmp_path / (name + "-plain"), _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                      one_rtx + configured, root_launcher=True)
-        assert plain.returncode == 0, plain.stderr
-        assert "--qwen4-moe-prefix-draft" not in plain.stderr
-    # Where the resolved speculator is not DFlash2 (explicit MTP, or Spark-expert BMS auto->off)
-    # there is no drafter ring to restore: refused before launch.
-    for name, base_keys in (
-        ("mtp", one_rtx + "SPECULATOR=mtp\n"),
-        ("bms-sparks-auto", QWEN_MOE_1RTX_SPARKS + "VISION=off\nGQA_KV_CACHE=i4m\n"),
-    ):
-        refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                        base_keys + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True)
-        assert refused.returncode != 0, name
-        assert "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2" in refused.stderr, refused.stderr
-    # With BMS KV + DFlash2 (via auto default or explicit SPECULATOR=dflash2), warm prefix marks
-    # still require non-BMS target KV (#788).
-    for kv in ("i4m", "i8:i4m", "i4mr"):
-        for mode, extra in (("auto", ""), ("explicit", "SPECULATOR=dflash2\n")):
-            refused = _family_launch_result(tmp_path / f"bms-{mode}-{kv.replace(':', '_')}", _qwen4_moe_config(),
-                                            "Qwen/Qwen4-35B-A3B-FP8",
-                                            one_rtx + extra + f"GQA_KV_CACHE={kv}\nQWEN4_MOE_PREFIX_DRAFT=on\n",
-                                            root_launcher=True)
-            assert refused.returncode != 0, (mode, kv)
-            assert "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE" in refused.stderr, refused.stderr
-    # 2 RTX drafts with DFlash2 by default, but the exact warm ring is one-RTX only.
-    for name, configured in (("dual", ""), ("dual-explicit", "SPECULATOR=dflash2\n")):
-        refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                        QWEN_MOE_2RTX_LOCAL + "VISION=off\n" + configured + "QWEN4_MOE_PREFIX_DRAFT=on\n",
-                                        root_launcher=True, physical_gpus=(0, 1))
-        assert refused.returncode != 0, name
-        assert "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator" in refused.stderr, refused.stderr
+        commands = [line for line in result.stderr.splitlines()
+                    if " serve-" in line or "cuteafd plan" in line and "--deployment" in line]
+        assert len(commands) == 2, commands
+        for command in commands:
+            assert _kv_flag(command, "--prefix-draft") == (value if value in ("on", "off") else None), command
+    refused = _family_launch_result(tmp_path / "bad", config, f"test/{family}", "SPARK_COUNT=2\nPREFIX_DRAFT=yes\n")
+    assert refused.returncode != 0 and "PREFIX_DRAFT must be auto, on or off" in refused.stderr
 
 
 def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
     """Two resolved cards with COORDINATOR_SPLIT=off serve from the first alone: the DFlash2
-    default and the one-RTX warm-prefix rule read that serving count, not the resolved cards."""
+    default reads that serving count, not the resolved cards."""
     split_off = "COORDINATOR_GPUS=0,1\nCOORDINATOR_SPLIT=off\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
-    for name, extra in (("default", ""), ("warm", "QWEN4_MOE_PREFIX_DRAFT=on\n")):
+    for name, extra in (("default", ""), ("rings", "PREFIX_DRAFT=on\n")):
         result = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
                                        split_off + extra, physical_gpus=(0, 1), root_launcher=True)
         assert result.returncode == 0, result.stderr
@@ -6370,7 +6313,7 @@ def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
         assert _kv_flag(serve, "--draft").endswith(QWEN_MOE_DFLASH2)
         assert _kv_flag(plan, "--drafter-snapshot").endswith(QWEN_MOE_DFLASH2)
         for command in (plan, serve):
-            assert ("--qwen4-moe-prefix-draft" in command) == bool(extra), command
+            assert _kv_flag(command, "--prefix-draft") == ("on" if extra else None), command
     # Auto selects both visible cards for Qwen4 MoE, even without an explicit pair.
     auto = _family_launch_result(tmp_path / "auto", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
                                  "SPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n",
@@ -6379,11 +6322,6 @@ def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
     assert "note: Qwen4 MoE on 2 RTX with no Spark experts drafts with DFlash2" in auto.stderr
     serve = next(line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
     assert _kv_flag(serve, "--split-device") == "1"
-    # The same two cards serving as two whole-layer owners refuse the warm ring.
-    dual = _family_launch_result(tmp_path / "dual", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                 "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
-                                 "QWEN4_MOE_PREFIX_DRAFT=on\n", physical_gpus=(0, 1), root_launcher=True)
-    assert dual.returncode != 0 and "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator" in dual.stderr
 
 
 @pytest.mark.parametrize("bucket_mode", ["auto", None, "off"])

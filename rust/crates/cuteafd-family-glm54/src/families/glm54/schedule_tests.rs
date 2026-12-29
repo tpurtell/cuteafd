@@ -123,6 +123,8 @@ struct Planes {
     rows: HashMap<Buf, Vec<u64>>,
     /// The halves of `RankRows`.
     ranks: [Vec<u64>; 2],
+    /// The halves of `IndexKw` when `indexer.wk` is encoded separately from `weights_proj`.
+    index_kw_halves: [Vec<u64>; 2],
     lists: HashMap<Buf, Vec<Vec<i64>>>,
     lengths: HashMap<Buf, Vec<i32>>,
     /// The expert call that is out.
@@ -172,8 +174,24 @@ impl Planes {
                 for n in 0..2 { self.map(outputs[n], &[input], |x| project(gpu, layer, matrices[n], x[0]))?; }
                 return Ok(());
             }
-            Op::PackRows { columns } => {
-                self.ranks[usize::from(columns.start > 0)] = self.get(Buf::Stage)?.clone();
+            Op::PackRows { target, columns } => {
+                let slot = usize::from(columns.start > 0);
+                let src = self.get(Buf::Stage)?.clone();
+                match target {
+                    Buf::RankRows => self.ranks[slot] = src,
+                    Buf::IndexKw => {
+                        self.index_kw_halves[slot] = src;
+                        if slot == 1 {
+                            let joined = self.index_kw_halves[0]
+                                .iter()
+                                .zip(&self.index_kw_halves[1])
+                                .map(|(k, w)| mix(("kw_pack", k, w)))
+                                .collect();
+                            self.rows.insert(Buf::IndexKw, joined);
+                        }
+                    }
+                    other => anyhow::bail!("unexpected PackRows target {other:?}"),
+                }
                 return Ok(());
             }
             Op::SelectRoutes { .. } => return self.map(Buf::RouteIds, &[Buf::RouterLogits], |x| mix(("routes", x[0]))),
@@ -765,4 +783,33 @@ fn rows_past_the_narrowest_page_table_need_the_wider_one() -> Result<()> {
     let same = (0..8).map(|row| right.row(row) == wrong.row(row)).collect::<Vec<_>>();
     ensure!(same[0] && [1, 3, 5, 7].iter().all(|&row| !same[row]), "the same results by row: {same:?}");
     Ok(())
+}
+
+/// Looped-region layers with native FITQ `indexer.wk` project `wk` (`[rows, 128]`) and standalone
+/// BF16 `weights_proj` (`[rows, 32]`) through `Buf::Stage` and pack them into `Buf::IndexKw`,
+/// while BF16 `indexer.wk` layers keep the single joined `Matrix::IndexKw` projection.
+#[test]
+fn encoded_index_k_projects_wk_and_weights_proj_into_index_kw_with_pack_rows() {
+    let c = cfg();
+    let plan = LayerPlan::new(&c);
+    let encoded = std::collections::BTreeSet::from([26usize, 30, 34, 38, 42, 46, 50]);
+    for sched in [
+        Schedule::new_with_encoded_index_k(&c, &plan, &TAPS, &encoded),
+        Schedule::prefill_with_encoded_index_k(&c, &plan, &TAPS, &encoded),
+        Schedule::pair_with_encoded_index_k(&c, &plan, &TAPS, Phase::Decode, &encoded),
+        Schedule::pair_with_encoded_index_k(&c, &plan, &TAPS, Phase::Prefill, &encoded),
+    ] {
+        let has = |op: Op| sched.ops.iter().any(|candidate| *candidate == op);
+        // Layer 0 (BF16 wk): single joined IndexKw projection, no IndexK/IndexWeights split.
+        assert!(has(Op::Project { layer: 0, matrix: Matrix::IndexKw, input: Buf::Input, output: Buf::IndexKw }));
+        assert!(!has(Op::Project { layer: 0, matrix: Matrix::IndexK, input: Buf::Input, output: Buf::Stage }));
+        // Layer 26 (encoded wk): split IndexK + IndexWeights packed into columns 0..128 and 128..160 of IndexKw.
+        assert!(!has(Op::Project { layer: 26, matrix: Matrix::IndexKw, input: Buf::Input, output: Buf::IndexKw }));
+        let idx = sched.ops.iter().position(|op| {
+            *op == Op::Project { layer: 26, matrix: Matrix::IndexK, input: Buf::Input, output: Buf::Stage }
+        }).expect("layer 26 IndexK project");
+        assert_eq!(sched.ops[idx + 1], Op::PackRows { target: Buf::IndexKw, columns: 0..128 });
+        assert_eq!(sched.ops[idx + 2], Op::Project { layer: 26, matrix: Matrix::IndexWeights, input: Buf::Input, output: Buf::Stage });
+        assert_eq!(sched.ops[idx + 3], Op::PackRows { target: Buf::IndexKw, columns: 128..160 });
+    }
 }

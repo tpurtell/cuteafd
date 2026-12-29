@@ -211,7 +211,7 @@ fn price<const N: usize>(
                     "what the vision tower's push takes beyond the engine's",
                 ));
             }
-            vision.inventory.decoded_host_bytes = 0;
+            vision.rtx_mount_decode = false;
         }
     }
     let mut admitted = inputs.admit(prior.solved.request.clone()).context(
@@ -233,10 +233,12 @@ fn check_placement(prior: &Admitted, admitted: &Admitted) -> Result<()> {
     ensure!(
         admitted.solved.decisions == prior.solved.decisions
             && admitted.solved.pool_tokens == prior.solved.pool_tokens,
-        "GLM-5.4 push staging changed placement (RTX expert layers {} -> {}, pool tokens {} -> {}). \
+        "GLM-5.4 push staging changed placement (RTX expert layers {} -> {}, encoder {:?} -> {:?}, pool tokens {} -> {}). \
          Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES, then rerun the plan before loading",
         prior.placement.onboard_layers,
         admitted.placement.onboard_layers,
+        prior.solved.decisions.encoder,
+        admitted.solved.decisions.encoder,
         prior.solved.pool_tokens,
         admitted.solved.pool_tokens
     );
@@ -426,6 +428,42 @@ fn check_forecast(forecast: &Admitted, planned: &Planned) {
             planned.admitted.solved.remaining(&budget.id, Phase::Load)
         );
     }
+}
+
+#[cfg(test)]
+fn assert_push_host_load_shortfall(err: &anyhow::Error, host_budget_id: &str) {
+    use cuteafd_loader_placement::placement::planner::Refusal;
+
+    let outer = err.to_string();
+    assert!(
+        outer.contains("GLM-5.4 push staging does not fit"),
+        "expected push-staging admission refusal, got: {err:#}"
+    );
+    assert!(
+        !outer.contains("changed placement"),
+        "expected push-staging admission refusal, not check_placement: {err:#}"
+    );
+    let refusal = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Refusal>())
+        .unwrap_or_else(|| panic!("expected planner Refusal cause, got: {err:#}"));
+    let limiting = match refusal {
+        Refusal::FullContextShortfall { limiting, .. } => limiting.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(
+            limiting,
+            Refusal::Capacity {
+                budget,
+                phase: Phase::Load,
+                required,
+                available,
+                ..
+            } if budget == host_budget_id && *required == available.saturating_add(1)
+        ),
+        "expected 1-byte '{host_budget_id}' Load capacity shortfall, got {refusal:?} ({err:#})"
+    );
 }
 
 #[test]
@@ -622,11 +660,17 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
         remaining(&planned.admitted) + total(load)
     );
     // One byte short at load. The failed replay must not publish the new owners.
+    let host_id = budget.id.clone();
     budget.headroom += remaining(&planned.admitted) + 1;
-    assert!(admission::plan_transfer(&planned.launch, &constrained, prior.clone()).is_err());
+    let forecast_err =
+        admission::plan_transfer(&planned.launch, &constrained, prior.clone()).unwrap_err();
+    assert_push_host_load_shortfall(&forecast_err, &host_id);
     planned.inputs = constrained;
     planned.admitted = prior;
-    assert!(planned.admit_transfer([0, 1]).is_err());
+    let Err(transfer_err) = planned.admit_transfer([0, 1]) else {
+        panic!("expected admit_transfer to reject 1-byte host Load shortfall");
+    };
+    assert_push_host_load_shortfall(&transfer_err, &host_id);
     assert!(
         planned
             .inputs
@@ -697,17 +741,215 @@ fn stock_fitq2_vision_push_pricing_handles_rtx_and_spark_placement() -> Result<(
         check_forecast(&forecast, planned);
 
         let pushed_decode = decode_allocs(&planned.admitted.solved);
+        let vision = planned.inputs.vision.as_ref().unwrap();
+        assert!(
+            vision.inventory.decoded_host_bytes > 0,
+            "immutable vision inventory decode peak must stay intact for Spark candidates"
+        );
         match expected_kind {
             EncoderKind::Rtx { .. } => {
-                assert_eq!(planned.inputs.vision.as_ref().unwrap().inventory.decoded_host_bytes, 0);
+                assert!(!vision.rtx_mount_decode, "RTX push must disable coordinator mount decode");
                 assert!(pushed_decode.is_empty(), "RTX push must drop mounted host vision decode");
             }
             EncoderKind::Spark { rank } => {
-                assert!(planned.inputs.vision.as_ref().unwrap().inventory.decoded_host_bytes > 0);
+                assert!(vision.rtx_mount_decode);
                 assert_eq!(pushed_decode, vec![(spark_location(rank), mounted_decode[0].1)]);
             }
             _ => unreachable!(),
         }
+    }
+    Ok(())
+}
+
+/// Regression for #1601: on tight 2-Spark layouts (`1x2` and `2x2`) where `VISION=auto` places the
+/// `fq6` vision tower on RTX because Spark `Phase::Load` headroom fits `arena + scratch` but NOT
+/// `arena + scratch + decoded_host_bytes`, SparkNest push replay must drop ONLY the RTX coordinator
+/// host mount decode while keeping Spark-side `decoded_host_bytes` intact.
+#[test]
+fn stock_fitq2_auto_vision_push_replay_preserves_spark_decode_charge_under_tight_sparks() -> Result<()> {
+    use crate::families::glm54::fixture_tests::Deployment;
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
+    use cuteafd_loader_placement::placement::{planner::evaluate, Onboard};
+    use cuteafd_loader_plan::plan::MediaMode;
+    use rustix::fs::{XattrFlags, setxattr};
+
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(register_push_planner);
+    crate::shared::memory::push_fitq2::register_spark_receiver();
+
+    for (gpus, expected_rtx_gpu) in [(1usize, 0usize), (2usize, 1usize)] {
+        let mut deployment = Deployment::stock_fitq2(
+            gpus,
+            MediaMode::Auto,
+            &[
+                "--vision",
+                "auto",
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--rtx-expert-layers",
+                "1",
+                "--pool-tokens",
+                "0",
+            ],
+            true,
+        )?;
+        let planned = &mut deployment.planned;
+        let snapshot = planned.launch.view.snapshot();
+        setxattr(snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        setxattr(snapshot.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+        let bank = &planned.launch.bank;
+        write_slot_programs(
+            &bank.card_dir(),
+            routed::GEOMETRY,
+            bank.cards,
+            bank.routed.class,
+            bank.tile_order,
+            routed::PROGRAMS,
+            false,
+            bank.rows,
+        )?;
+
+        // Refresh Spark charges for the push snapshot before solving `prior`, matching production
+        // `cuteafd plan --layout` and `serve` on a SparkNest snapshot.
+        planned.inputs.spark_experts = planned.launch.spark_charges()?;
+        let decode_bytes = planned
+            .inputs
+            .vision
+            .as_ref()
+            .context("missing vision")?
+            .inventory
+            .decoded_host_bytes;
+        assert!(decode_bytes > 0);
+
+        // Measure each Spark's exact `Phase::Load` slack when vision is pinned to that Spark, then
+        // tighten both Sparks by `slack + decode_bytes / 2`: enough for `vision.arena + scratch`,
+        // NOT enough for `vision.arena + scratch + decoded_host_bytes` during `Phase::Load`.
+        let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+        let mut tight_inputs = planned.inputs.clone();
+        for rank in 0..2 {
+            let mut probe = planned.inputs.clone();
+            probe
+                .vision
+                .as_mut()
+                .unwrap()
+                .candidates
+                .retain(|home| home.kind == EncoderKind::Spark { rank });
+            let with_spark_vision = admission::admit(&planned.launch, &probe, Onboard::Layers(1), replies)?;
+            let slack = with_spark_vision
+                .solved
+                .remaining(&format!("spark{rank}"), Phase::Load)
+                .unwrap();
+            let budget = tight_inputs
+                .budgets
+                .iter_mut()
+                .find(|b| b.id == format!("spark{rank}"))
+                .unwrap();
+            budget.headroom += slack + decode_bytes / 2;
+        }
+
+        // Solve `prior` under tight Sparks: `VISION=auto` must fall back to RTX because neither
+        // Spark fits `vision + decoded_host_bytes` during `Phase::Load`.
+        let prior = admission::admit(&planned.launch, &tight_inputs, Onboard::Layers(1), replies)?;
+        let prior_encoder = tight_inputs
+            .vision
+            .as_ref()
+            .unwrap()
+            .admitted(&prior.solved)
+            .context("missing prior encoder")?;
+        assert_eq!(
+            prior_encoder.kind,
+            EncoderKind::Rtx { gpu: expected_rtx_gpu },
+            "gpus={gpus}: tight Sparks must place auto vision on RTX"
+        );
+        planned.inputs = tight_inputs.clone();
+        planned.admitted = prior.clone();
+
+        // Both standalone `plan_transfer` (`cuteafd plan --layout`) and runtime `admit_transfer`
+        // (`serve`) must keep the exact placement (`onboard_layers`, `encoder`, `pool_tokens`).
+        let forecast = admission::plan_transfer(&planned.launch, &planned.inputs, planned.admitted.clone())?;
+        let _transfer = match gpus {
+            1 => {
+                let _ = planned.admit_transfer([0])?;
+            }
+            _ => {
+                let _ = planned.admit_transfer([0, 1])?;
+            }
+        };
+        assert_eq!(forecast.solved.decisions, prior.solved.decisions, "gpus={gpus}");
+        assert_eq!(forecast.solved.pool_tokens, prior.solved.pool_tokens, "gpus={gpus}");
+        assert_eq!(planned.admitted.solved.decisions, prior.solved.decisions, "gpus={gpus}");
+        assert_eq!(planned.admitted.solved.pool_tokens, prior.solved.pool_tokens, "gpus={gpus}");
+        check_forecast(&forecast, planned);
+
+        // Exact accounting invariants: Spark decode peak preserved in inventory, RTX mount decode
+        // disabled and absent from solved allocations, mount staging replaced by push receivers,
+        // and phase evaluator reproduces exact admitted phases.
+        let vision = planned.inputs.vision.as_ref().unwrap();
+        assert_eq!(vision.inventory.decoded_host_bytes, decode_bytes);
+        assert!(!vision.rtx_mount_decode);
+        assert!(
+            planned
+                .admitted
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .all(|a| !a.id.starts_with("glm54.mount.") && a.group != "vision Bf16Rows host decode"),
+            "gpus={gpus}: push replay must drop mount staging and RTX mount vision decode"
+        );
+        assert!(
+            planned
+                .admitted
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .any(|a| a.id == "glm54.push.0.pinned_peak"),
+            "gpus={gpus}: push replay must charge push receivers"
+        );
+        assert_eq!(
+            evaluate(&planned.admitted.solved.facts, &planned.admitted.solved.budgets)?,
+            planned.admitted.solved.phases
+        );
+
+        // Genuine placement divergences and host shortfalls must still fail closed.
+        let mut flipped_encoder = forecast.clone();
+        flipped_encoder.solved.decisions.encoder = Some(0);
+        assert_ne!(flipped_encoder.solved.decisions.encoder, prior.solved.decisions.encoder);
+        let encoder_err = check_placement(&prior, &flipped_encoder).unwrap_err().to_string();
+        assert!(
+            encoder_err.contains("GLM-5.4 push staging changed placement")
+                && encoder_err.contains(&format!(
+                    "encoder {:?} -> Some(0)",
+                    prior.solved.decisions.encoder
+                )),
+            "{encoder_err}"
+        );
+
+        let mut shrunk_pool = forecast.clone();
+        shrunk_pool.solved.pool_tokens -= shrunk_pool.solved.pool_page_rows;
+        let pool_err = check_placement(&prior, &shrunk_pool).unwrap_err().to_string();
+        assert!(
+            pool_err.contains("GLM-5.4 push staging changed placement")
+                && pool_err.contains(&format!(
+                    "pool tokens {} -> {}",
+                    prior.solved.pool_tokens, shrunk_pool.solved.pool_tokens
+                )),
+            "{pool_err}"
+        );
+
+        let mut host_short = tight_inputs;
+        let host = host_short
+            .budgets
+            .iter_mut()
+            .find(|b| b.locations.contains(&Location::HOST))
+            .unwrap();
+        let host_id = host.id.clone();
+        let host_rem = planned.admitted.solved.remaining(&host_id, Phase::Load).unwrap();
+        host.headroom += host_rem + 1;
+        let host_err =
+            admission::plan_transfer(&planned.launch, &host_short, prior.clone()).unwrap_err();
+        assert_push_host_load_shortfall(&host_err, &host_id);
     }
     Ok(())
 }

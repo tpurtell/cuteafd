@@ -1540,6 +1540,7 @@ mod tests {
                 pool_tokens,
                 8,
                 false,
+                0,
             )?;
             let mut facts = Facts {
                 phase_order: PhaseOrder::TARGET_THEN_DRAFT,

@@ -177,6 +177,96 @@ fn owner(id: impl Into<String>, location: Location, bytes: u64, category: Catego
         ByteCurve::fixed(bytes, maximum), false, maximum)
 }
 
+/// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`) for
+/// Qwen4 / Qwen4 MoE across 1-GPU Whole, 2-GPU Layers (`Uniform`), and 2-GPU Heads (`Uniform`),
+/// for both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`) KV formats, matching
+/// `PrefixFamilyPageMapper::from_family_with_devices` 1-to-1.
+///
+/// Each native 256-row allocation unit holds 4 KV pages (`4 * kv_page_bytes`) + 1 pooled
+/// block-key page (`64 * 128 * 2 = 16,384 B`) per full-attention layer (in global layer order,
+/// followed by peer rank-1 layers under head-split).
+pub fn qwen4_spark_kv_components(
+    cfg: &crate::families::qwen4::Qwen4Config,
+    owners: &[usize],
+    heads: bool,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+    const UNIT_ROWS: u64 = QWEN_UNIT_ROWS as u64;
+    const POOL_PAGE_BYTES: u64 = 64 * 128 * 2;
+    let rank_cfg = if heads { cfg.tp2_half()? } else { cfg.clone() };
+    let kv_unit_bytes = 4u64
+        .checked_mul(rank_cfg.kv_page_bytes(kv_format) as u64)
+        .ok_or_else(|| anyhow::anyhow!("Qwen4 Spark KV unit bytes overflow"))?;
+    anyhow::ensure!(
+        kv_unit_bytes > 0 && kv_unit_bytes % UNIT_ROWS == 0,
+        "invalid Qwen4 KV unit bytes ({kv_unit_bytes}) for {UNIT_ROWS} rows"
+    );
+    let kv_page = cuteafd_core::remote_arena::KvBankPage {
+        page_bytes: kv_unit_bytes,
+        records_per_page: UNIT_ROWS,
+        record_bytes: kv_unit_bytes / UNIT_ROWS,
+        format_version: 1,
+        bms: None,
+    };
+    let pool_page = cuteafd_core::remote_arena::KvBankPage {
+        page_bytes: POOL_PAGE_BYTES,
+        records_per_page: UNIT_ROWS,
+        record_bytes: POOL_PAGE_BYTES / UNIT_ROWS,
+        format_version: 1,
+        bms: None,
+    };
+    let mut groups: Vec<(usize, cuteafd_core::remote_arena::KvBankPage, u32)> = Vec::new();
+    let mut push_group = |gpu: usize,
+                          page: cuteafd_core::remote_arena::KvBankPage,
+                          banks: u32|
+     -> anyhow::Result<()> {
+        if banks == 0 {
+            return Ok(());
+        }
+        if let Some((_, _, existing)) = groups
+            .iter_mut()
+            .find(|(g, p, _)| *g == gpu && p.page_bytes == page.page_bytes)
+        {
+            *existing = existing
+                .checked_add(banks)
+                .ok_or_else(|| anyhow::anyhow!("Qwen4 Spark KV bank count overflow"))?;
+        } else {
+            groups.push((gpu, page, banks));
+        }
+        Ok(())
+    };
+    let layer_count = if heads { cfg.layers } else { owners.len() };
+    anyhow::ensure!(
+        layer_count <= cfg.attention.len(),
+        "Qwen4 Spark KV layer count {layer_count} exceeds config layers {}",
+        cfg.attention.len()
+    );
+    if heads {
+        let full_count = u32::try_from(
+            cfg.attention[..layer_count]
+                .iter()
+                .filter(|&&a| a == crate::families::qwen4::Qwen4Attention::Full)
+                .count(),
+        )?;
+        for gpu in 0..2 {
+            push_group(gpu, kv_page, full_count)?;
+            push_group(gpu, pool_page, full_count)?;
+        }
+    } else {
+        for (layer, &gpu) in owners.iter().enumerate() {
+            if cfg.attention[layer] == crate::families::qwen4::Qwen4Attention::Full {
+                push_group(gpu, kv_page, 1)?;
+                push_group(gpu, pool_page, 1)?;
+            }
+        }
+    }
+    anyhow::ensure!(!groups.is_empty(), "Qwen4 Spark KV layout has no full-attention layers");
+    Ok(groups
+        .into_iter()
+        .map(|(_, page, banks)| (banks, page))
+        .collect())
+}
+
 /// A pooled record set whose charge is its physical cudaMalloc. The engine
 /// holds one arena per pooled record set (records, token keys and pool keys at
 /// aligned offsets of one block, `Qwen4Engine::new_placed`), so the set rounds
@@ -184,9 +274,15 @@ fn owner(id: impl Into<String>, location: Location, bytes: u64, category: Catego
 /// unaligned; the solver keeps the last affordable page.
 fn pooled_backing(id: impl Into<String>, location: Location, per_unit: u64, category: Category,
     group: &str, maximum: u64) -> Result<Component, Refusal> {
-    let curve = ByteCurve(vec![BytePiece { first: 1, last: maximum, bytes_at_first: per_unit,
+    pooled_backing_with_dmabuf(id, location, per_unit, 0, category, group, maximum)
+}
+
+fn pooled_backing_with_dmabuf(id: impl Into<String>, location: Location, per_unit: u64, dmabuf_pad: u64,
+    category: Category, group: &str, maximum: u64) -> Result<Component, Refusal> {
+    let first = per_unit.checked_add(dmabuf_pad).ok_or(Refusal::Overflow("Qwen dmabuf KV backing"))?;
+    let curve = ByteCurve(vec![BytePiece { first: 1, last: maximum, bytes_at_first: first,
         bytes_per_page: per_unit, granularity: SM120_ALLOCATION_GRANULARITY_BYTES, backings: 1 }]);
-    let mut component = Component::allocation(Allocation::buffer(id, location, per_unit,
+    let mut component = Component::allocation(Allocation::buffer(id, location, first,
         PlanLifetime::TARGET, category, group), curve.clone(), false, maximum);
     component.byte_extent(curve)?;
     Ok(component)
@@ -235,6 +331,7 @@ pub struct QwenSingle<'a> {
     context: u64,
     maximum_pages: u64,
     allow_rotated_i4mr: bool,
+    dmabuf_kv: bool,
 }
 
 impl<'a> QwenSingle<'a> {
@@ -298,7 +395,7 @@ impl<'a> QwenSingle<'a> {
         if pool.floor() == 0 || maximum_pages == 0 || maximum_pages == u64::MAX {
             return Err(Refusal::InvalidFact("invalid Qwen single-owner pool extent".into()));
         }
-        Ok(Self { inputs, admission, pool, context, maximum_pages, allow_rotated_i4mr })
+        Ok(Self { inputs, admission, pool, context, maximum_pages, allow_rotated_i4mr, dmabuf_kv: false })
     }
 
     pub fn request(&self) -> Result<Request, Refusal> {
@@ -437,12 +534,18 @@ impl Recipe for QwenSingle<'_> {
         };
         let mut components = Vec::new();
         let mut previous = 0u64;
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         for layer in 0..a.layers {
             let current = compute(layer + 1, false)?.ranks[0].persistent_unit_bytes;
             let unit = current.checked_sub(previous)
                 .ok_or_else(|| Refusal::InvalidFact("Qwen per-layer records shrink".into()))?;
             previous = current;
-            components.push(pooled_backing(format!("qwen.records.{layer}"), gpu, unit, Category::Kv,
+            let pad = if unit > 0 { dmabuf_pad } else { 0 };
+            components.push(pooled_backing_with_dmabuf(format!("qwen.records.{layer}"), gpu, unit, pad, Category::Kv,
                 "records", self.maximum_pages)?);
         }
         // The MTP layer is its own record arena on owner zero; the rest of the
@@ -626,7 +729,14 @@ pub fn placement(inputs: &QwenInputs<'_>) -> anyhow::Result<Placement> {
 
 /// The placement with its solved plan (phase ledger and host owners).
 pub fn admitted(inputs: &QwenInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
-    let recipe = QwenSingle::new(inputs)?;
+    admitted_with_dmabuf(inputs, false)
+}
+
+/// As [`admitted`], pricing `+ DMABUF_AFFINE_OVERALLOC_BYTES` per full-attention KV arena
+/// when `dmabuf_kv` is `true` (`KV_TIER=spark|spark-ddr5`; `#1521`).
+pub fn admitted_with_dmabuf(inputs: &QwenInputs<'_>, dmabuf_kv: bool) -> anyhow::Result<(Placement, ResolvedPlan)> {
+    let mut recipe = QwenSingle::new(inputs)?;
+    recipe.dmabuf_kv = dmabuf_kv;
     let solved = recipe.admit()?;
     Ok((recipe.execution(&solved)?, solved))
 }
@@ -1131,6 +1241,7 @@ pub struct QwenDual<'a> {
     /// The layer split's residual receive slots; the head split has none.
     hop_layout: Option<HopLinkLayout>,
     allow_rotated_i4mr: bool,
+    dmabuf_kv: bool,
 }
 
 impl<'a> QwenDual<'a> {
@@ -1264,7 +1375,7 @@ impl<'a> QwenDual<'a> {
             return Err(Refusal::InvalidFact("invalid Qwen dual pool extent".into()));
         }
         Ok(Self { inputs, owners, pool: policy, context: policy.compiled_context(), maximum_pages, arena, resident,
-            hop_spec, hop_layout, allow_rotated_i4mr })
+            hop_spec, hop_layout, allow_rotated_i4mr, dmabuf_kv: false })
     }
 
     pub fn request(&self) -> Result<Request, Refusal> {
@@ -1365,6 +1476,11 @@ impl Recipe for QwenDual<'_> {
         let heads = self.owners.is_empty();
         let cache = DualCache { admission: a, owners: (!heads).then_some(&self.owners[..]), allow_rotated_i4mr: self.allow_rotated_i4mr };
         let mut components = Vec::new();
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         for layer in 0..a.layers {
             let homes = cache.layer(layer)?;
             for &(gpu, added) in &homes {
@@ -1376,8 +1492,9 @@ impl Recipe for QwenDual<'_> {
                 let id = if heads { format!("qwen.layer.{layer}.half{gpu}") } else { format!("qwen.layer.{layer}") };
                 components.push(owner(format!("{id}.state"), location, state,
                     Category::Kv, "layer state and marks", PlanLifetime::RESIDENT, self.maximum_pages));
-                components.push(pooled_backing(format!("{id}.records"), location, added.persistent_unit_bytes,
-                    Category::Kv, "records", self.maximum_pages)?);
+                let pad = if added.persistent_unit_bytes > 0 { dmabuf_pad } else { 0 };
+                components.push(pooled_backing_with_dmabuf(format!("{id}.records"), location, added.persistent_unit_bytes,
+                    pad, Category::Kv, "records", self.maximum_pages)?);
             }
             // PLE, the only layer extra, is GPU 0's with the head split.
             let location = Location::coordinator(homes[0].0 as u8);
@@ -1622,7 +1739,14 @@ pub fn dual_placement(inputs: &QwenDualInputs<'_>) -> anyhow::Result<Placement> 
 
 /// The placement with its solved plan (phase ledger and host owners).
 pub fn dual_admitted(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, ResolvedPlan)> {
-    let recipe = QwenDual::new(inputs)?;
+    dual_admitted_with_dmabuf(inputs, false)
+}
+
+/// As [`dual_admitted`], pricing `+ DMABUF_AFFINE_OVERALLOC_BYTES` per full-attention KV arena
+/// when `dmabuf_kv` is `true` (`KV_TIER=spark|spark-ddr5`; `#1521`).
+pub fn dual_admitted_with_dmabuf(inputs: &QwenDualInputs<'_>, dmabuf_kv: bool) -> anyhow::Result<(Placement, ResolvedPlan)> {
+    let mut recipe = QwenDual::new(inputs)?;
+    recipe.dmabuf_kv = dmabuf_kv;
     let solved = recipe.admit()?;
     Ok((recipe.execution(&solved)?, solved))
 }
@@ -3508,5 +3632,128 @@ mod tests {
             .find(|g| g.id == "qwen.owner0.mtp.pending.tail")
             .expect("MTP-on QwenDual 128-row mtp.pending.tail");
         assert_eq!(mtp_pending_tail.requests(), vec![expected_seq_pending, expected_tails, expected_drafts]);
+    }
+
+    #[test]
+    fn qwen4_spark_kv_components_and_dmabuf_admission_stay_exact() -> anyhow::Result<()> {
+        use cuteafd_core::remote_arena::{
+            plan_spark_kv_tier_vaults, DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN,
+        };
+        use cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES as PAGE;
+
+        let config = crate::plan::testing::qwen4_config(4);
+        let cfg = Qwen4Config::from_hf(&config)?;
+        let full_layers: usize = cfg
+            .attention
+            .iter()
+            .filter(|&&a| a == crate::families::qwen4::Qwen4Attention::Full)
+            .count();
+        assert!(full_layers > 0);
+
+        // 1. `qwen4_spark_kv_components` across 1-GPU Whole, 2-GPU Layers, and 2-GPU Heads
+        //    for non-BMS (Fp8, Bf16) and BMS (I4m, I8I4m), plus zero-slack Spark vault sizing.
+        for kv_format in [
+            GqaRowServingLayout::Fp8,
+            GqaRowServingLayout::Bf16,
+            GqaRowServingLayout::I4m,
+            GqaRowServingLayout::I8I4m,
+        ] {
+            let single = qwen4_spark_kv_components(&cfg, &vec![0; cfg.layers], false, kv_format)?;
+            assert_eq!(single.len(), 2);
+            assert_eq!(single[0].0 as usize, full_layers);
+            assert_eq!(single[0].1.page_bytes, 4 * cfg.kv_page_bytes(kv_format) as u64);
+            assert_eq!(single[0].1.records_per_page, QWEN_UNIT_ROWS as u64);
+            assert_eq!(single[1].0 as usize, full_layers);
+            assert_eq!(single[1].1.page_bytes, 64 * 128 * 2);
+
+            let dual_layers =
+                qwen4_spark_kv_components(&cfg, &dual_owners(cfg.layers), false, kv_format)?;
+            let total_kv_banks: u32 = dual_layers
+                .iter()
+                .filter(|(_, p)| p.page_bytes == single[0].1.page_bytes)
+                .map(|(b, _)| *b)
+                .sum();
+            let total_pool_banks: u32 = dual_layers
+                .iter()
+                .filter(|(_, p)| p.page_bytes == 64 * 128 * 2)
+                .map(|(b, _)| *b)
+                .sum();
+            assert_eq!(total_kv_banks as usize, full_layers);
+            assert_eq!(total_pool_banks as usize, full_layers);
+
+            let dual_heads =
+                qwen4_spark_kv_components(&cfg, &vec![0; cfg.layers], true, kv_format)?;
+            let half_cfg = cfg.tp2_half()?;
+            assert_eq!(dual_heads.len(), 4);
+            assert_eq!(dual_heads[0].0 as usize, full_layers);
+            assert_eq!(dual_heads[0].1.page_bytes, 4 * half_cfg.kv_page_bytes(kv_format) as u64);
+            assert_eq!(dual_heads[2].0 as usize, full_layers);
+
+            let leftovers = vec![16u64 << 30; 2];
+            let plan = plan_spark_kv_tier_vaults(
+                &leftovers,
+                None,
+                REMOTE_ARENA_DMABUF_ALIGN as u64,
+                QWEN_UNIT_ROWS as u16,
+                &single,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert!(plan.per_rank_arena_bytes > 0 && plan.complete_vault_tokens > 0);
+            assert_eq!(plan.per_rank_arena_bytes % (2 << 20), 0);
+        }
+
+        // 2. `admitted_with_dmabuf` on `QwenSingle` charges exact `+ DMABUF_AFFINE_OVERALLOC_BYTES`
+        //    per full-attention KV arena before SM120 2 MiB rounding while default `dmabuf_kv=false`
+        //    matches `admitted` bit-for-bit.
+        let s_inputs = single_inputs(
+            &cfg,
+            Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
+            2,
+            Some(131_072),
+            ResidentWeights(0),
+            None,
+        );
+        let (p_off, s_off) = admitted(&s_inputs)?;
+        let (p_off2, s_off2) = admitted_with_dmabuf(&s_inputs, false)?;
+        assert_eq!(p_off.pool_tokens, p_off2.pool_tokens);
+        assert_eq!(s_off.facts.allocations, s_off2.facts.allocations);
+
+        let (p_on, s_on) = admitted_with_dmabuf(&s_inputs, true)?;
+        assert_eq!(p_on.pool_tokens, p_off.pool_tokens);
+        let kv_off: Vec<&Allocation> = s_off
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.id.starts_with("qwen.records.")
+                    && a.id != "qwen.records.metadata"
+                    && a.bytes > 0
+                    && a.view.is_none()
+            })
+            .collect();
+        let kv_on: Vec<&Allocation> = s_on
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.id.starts_with("qwen.records.")
+                    && a.id != "qwen.records.metadata"
+                    && a.bytes > 0
+                    && a.view.is_none()
+            })
+            .collect();
+        assert_eq!(kv_off.len(), full_layers);
+        assert_eq!(kv_on.len(), full_layers);
+        for (a_off, a_on) in kv_off.iter().zip(&kv_on) {
+            assert_eq!(a_off.id, a_on.id);
+            let units = p_off.pool_tokens / QWEN_UNIT_ROWS as u64;
+            let raw_unit = 4 * cfg.kv_page_bytes(s_inputs.admission.kv_format) as u64 + 64 * 128 * 2;
+            let expected_off = (units * raw_unit).div_ceil(PAGE) * PAGE;
+            let expected_on =
+                (units * raw_unit + DMABUF_AFFINE_OVERALLOC_BYTES as u64).div_ceil(PAGE) * PAGE;
+            assert_eq!(a_off.bytes, expected_off);
+            assert_eq!(a_on.bytes, expected_on);
+        }
+        Ok(())
     }
 }

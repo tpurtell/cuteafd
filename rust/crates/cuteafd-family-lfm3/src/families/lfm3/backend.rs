@@ -834,11 +834,7 @@ impl<'a> Runtime<'a> {
         host: Option<cuteafd_hostcache::config::Config>,
         packing: PackingMode,
     ) -> Result<Self> {
-        ensure!(
-            !engine.bms() || decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
-            "BMS KV pages need DECODE_ROWS of at most {} (got {decode_rows})",
-            cuteafd_core::KV_BMS_SEAL_ROWS
-        );
+        super::validate_bms_decode_rows(engine.full_kv_layout(), Some(u32::try_from(decode_rows)?))?;
         ensure!(
             decode_rows > 0
                 && engine
@@ -1330,6 +1326,13 @@ impl<'a> Backend<'a> for Runtime<'a> {
             args.prefix_partial == Toggle::Off,
             "LFM3 convolution requires exact prefix marks"
         );
+        if args.kv_tier.into_mode().is_enabled() {
+            ensure!(
+                self.elastic.is_none(),
+                "LFM3 elastic VMM sidecar does not support KV_TIER={} (use KV_TIER=off; #1521)",
+                args.kv_tier.into_mode().label()
+            );
+        }
         let family = self.engine.prefix()?;
         let layout = family.layout();
         let host = self
@@ -1349,6 +1352,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
             })
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
         let conf = PrefixConfig {
             entries: args.prefix_cache_entries,
             mark_slots: self.engine.ranks[0].cache.mark_slots,
@@ -1366,6 +1370,28 @@ impl<'a> Backend<'a> for Runtime<'a> {
             );
         }
         Ok((family, cache))
+    }
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>>
+    {
+        let mode = args.kv_tier.into_mode();
+        if mode.is_enabled() {
+            ensure!(
+                self.elastic.is_none(),
+                "LFM3 elastic VMM sidecar does not support KV_TIER={} (use KV_TIER=off; #1521)",
+                mode.label()
+            );
+            ensure!(
+                !mode.uses_spark(),
+                "LFM3 KV_TIER={} is not supported (LFM3 is RTX-only with 0 Spark peers; use KV_TIER=host-ddr5 or KV_TIER=off; #1521)",
+                mode.label()
+            );
+        }
+        crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache)
     }
     fn prepare(
         &self,

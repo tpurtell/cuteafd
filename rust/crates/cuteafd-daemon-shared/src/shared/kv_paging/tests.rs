@@ -2138,6 +2138,31 @@ fn vault_seal_and_fetch_validate_slot_bounds_reservation_generation_and_exact_ba
         }),
         Err(KvPagingError::Rejected(_))
     ));
+    // A partially validated request must not poison the next plan. Reuse the
+    // same scratch for a second fetch while the first ticket is still queued.
+    let fetch = |addr| VaultFetchReq {
+        vault_id: 0,
+        slot: sp_slot,
+        generation: sp_gen,
+        dst_ranges: vec![
+            (1, DeviceRange { addr: addr + 4096, bytes: 4096 }),
+            (0, DeviceRange { addr, bytes: 4096 }),
+        ],
+        device_id: 0,
+    };
+    let first = spark.submit_fetch(&fetch(DST_BASE))?;
+    let second = spark.submit_fetch(&fetch(DST_BASE + 8192))?;
+    for ticket in [first, second] {
+        let mut status = VaultStatus::Pending;
+        for _ in 0..32 {
+            spark.drive()?;
+            status = spark.poll_ticket(ticket);
+            if status != VaultStatus::Pending {
+                break;
+            }
+        }
+        assert_eq!(status, VaultStatus::CompleteGpuVisible);
+    }
     Ok(())
 }
 

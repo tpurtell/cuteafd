@@ -12,6 +12,20 @@ use std::path::Path;
 pub const RING: usize = 2048;
 /// Tapped rows one target step keeps (a prefill chunk's tail, or a verify step).
 pub const TAP_ROWS: usize = RING;
+
+/// Bytes of one request's ring in one K or V plane of a layer, of which a card has `kv_heads` heads.
+pub fn ring_plane_bytes(kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>, kv_heads: usize, head_dim: usize) -> usize {
+    RING * kv.into().plane_record_bytes(kv_heads, head_dim)
+}
+
+/// Bytes that the rings of the DFlash2 drafter of `config` take in a prefix mark, on each of the `cards` that it is
+/// split over (its lead card first). None for a drafter whose context no mark keeps.
+pub fn prefix_ring_bytes(config: &serde_json::Value, kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>, cards: usize)
+    -> Result<[u64; 2]> {
+    if crate::draft_representation::is_dspark(config) { return Ok([0; 2]); }
+    let bytes = GlmDflashConfig::from_value(config)?.for_tp(cards)?.ring_bytes(kv);
+    Ok(if cards == 2 { [bytes; 2] } else { [bytes, 0] })
+}
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RawConfig {
     hidden_size: usize,
@@ -137,6 +151,11 @@ pub fn flash_bf16_projection_shapes(config: &serde_json::Value, representation: 
 }
 
 impl GlmDflashConfig {
+    /// Bytes of one request's rings: K and V of every layer.
+    pub fn ring_bytes(&self, kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>) -> u64 {
+        (2 * self.layers * ring_plane_bytes(kv, self.kv_heads, self.head_dim)) as u64
+    }
+
     /// GQA heads, retained KV and MLP neurons are independent rank-local owners.
     pub fn for_tp(&self, ranks: usize) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && self.heads % ranks == 0
@@ -161,6 +180,11 @@ impl GlmDflashConfig {
             && (raw.num_attention_heads / raw.num_key_value_heads).checked_mul(d.block_size).is_some_and(|rows| rows <= 64),
             "DFlash2 kernels take 128- or 64-wide heads and at most 64 queries per kv head and block \
              (got {} heads, {} kv, block {})", raw.num_attention_heads, raw.num_key_value_heads, d.block_size);
+        ensure!(raw.num_hidden_layers > 0, "DFlash2 must have at least one layer");
+        // No record takes more than 4 bytes a value, so the sizes of the rings ([`Self::ring_bytes`]) cannot overflow.
+        ensure!([raw.num_key_value_heads, raw.head_dim, 2 * 4 * RING].into_iter()
+            .try_fold(raw.num_hidden_layers, usize::checked_mul).is_some(),
+            "the ring sizes of {} DFlash2 layers with {} kv heads overflow", raw.num_hidden_layers, raw.num_key_value_heads);
         ensure!(d.conv_kernel_size == 2 && d.selector_rank == 256 && d.selector_top_k == 16,
             "DFlash2 kernels take two-tap convolutions and a rank-256 top-16 selector");
         ensure!(raw.sliding_window == RING, "DFlash2 window {} (the ring holds {RING})", raw.sliding_window);
@@ -938,6 +962,29 @@ mod draft_exports;
 #[cfg(test)]
 mod arena_tests {
     use super::*;
+
+    #[test]
+    fn a_mark_holds_the_rings_that_the_drafter_allocates_per_request() {
+        // GLM 5.3 Flash's drafter: 5 layers, 8 K/V heads of 128 dims.
+        let config = serde_json::json!({"hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-6,
+            "sliding_window": 2048, "vocab_size": 1024, "rope_theta": 10000.0, "dflash_config": {"block_size": 8,
+            "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 1, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [0, 1]}});
+        for (kv, whole) in [(cuteafd_core::GqaPlaneKvLayout::Fp8, 21_626_880), (cuteafd_core::GqaPlaneKvLayout::Bf16, 41_943_040)] {
+            assert_eq!(prefix_ring_bytes(&config, kv, 1).unwrap(), [whole, 0]);
+            assert_eq!(prefix_ring_bytes(&config, kv, 2).unwrap(), [whole / 2; 2]);
+        }
+        for (layers, refusal) in [(usize::MAX / (1 << 23), "overflow"), (usize::MAX, "overflow"), (0, "at least one layer")] {
+            let mut wrong = config.clone();
+            wrong["num_hidden_layers"] = layers.into();
+            let error = prefix_ring_bytes(&wrong, cuteafd_core::GqaPlaneKvLayout::Fp8, 1).unwrap_err();
+            assert!(format!("{error:#}").contains(refusal), "{error:#}");
+        }
+        let mut other = config.clone();
+        other["architectures"] = serde_json::json!(["DSparkDraftModel"]);
+        assert_eq!(prefix_ring_bytes(&other, cuteafd_core::GqaPlaneKvLayout::Fp8, 1).unwrap(), [0; 2]);
+    }
 
     #[test]
     fn glm_body_fp8_recipe_and_shared_roles_agree_for_every_operand() -> Result<()> {

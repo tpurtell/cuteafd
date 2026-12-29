@@ -3,13 +3,14 @@ use super::{engine::MimoEngine, prefix::MimoPrefix};
 use crate::shared::prefix::HostCopyEngine;
 use crate::shared::token_io::TokenSelector;
 use anyhow::Result;
-use cuteafd_engine::prefix::{PrefixCache, PrefixFamily};
+use super::serve::MimoCache;
+use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_hostcache::copy::Stream;
 
 /// Unlike request/grammar metadata, these owners contain CUDA allocations or
 /// pinned storage addressed by asynchronous compute and host-copy queues.
 struct Buffers<'e, 'a> {
-    prefix: Option<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)>,
+    prefix: Option<(MimoPrefix<'e, 'a>, MimoCache<'a>)>,
     selector: Option<TokenSelector<'a>>,
 }
 
@@ -25,7 +26,7 @@ impl<'e, 'a> ServingOwners<'e, 'a> {
         Self { engine, buffers: Some(Buffers { prefix: None, selector: None }) }
     }
 
-    pub(super) fn prefix(&mut self, family: MimoPrefix<'e, 'a>, cache: PrefixCache<HostCopyEngine<'a>>) {
+    pub(super) fn prefix(&mut self, family: MimoPrefix<'e, 'a>, cache: MimoCache<'a>) {
         self.buffers.as_mut().expect("live serving owners").prefix = Some((family, cache));
     }
 
@@ -33,7 +34,7 @@ impl<'e, 'a> ServingOwners<'e, 'a> {
         self.buffers.as_mut().expect("live serving owners").selector = Some(selector);
     }
 
-    pub(super) fn parts(&mut self) -> (&MimoPrefix<'e, 'a>, &mut PrefixCache<HostCopyEngine<'a>>, &mut TokenSelector<'a>) {
+    pub(super) fn parts(&mut self) -> (&MimoPrefix<'e, 'a>, &mut MimoCache<'a>, &mut TokenSelector<'a>) {
         let buffers = self.buffers.as_mut().expect("live serving owners");
         let (family, cache) = buffers.prefix.as_mut().expect("initialized serving prefix");
         let selector = buffers.selector.as_mut().expect("initialized serving selector");

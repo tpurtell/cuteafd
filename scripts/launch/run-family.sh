@@ -2513,7 +2513,7 @@ if [[ -n "$sidecar_spark_asr_rank" || -n "$sidecar_spark_tts_rank" ]]; then
       release_die "$v41_sc_host lacks Spark sidecar native runtime symbols (${v41_sc_caps[*]}) before startup"
   done
 fi
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
 if ((dry_run)); then
   echo "Dry-run checks passed for native V4.1; no services changed."
@@ -3694,17 +3694,11 @@ fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
-# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. Until a run on the cards has shown what it gains
-# (#1396), only SPECULATOR=dspark selects it. This line is the default, and the plan's is checked against it
-# (AUTO_SPECULATOR in rust/crates/cuteafd-loader-ling33/src/families/ling33/draft.rs).
-ling33_auto_speculator=off
+# Ling-3.3 drafts with its own pinned dSpark checkpoint on every layout (#1396). The plan resolves auto the same way
+# (resolve_speculator in rust/crates/cuteafd-daemon/src/commands/plan.rs).
 if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
-  speculator="$ling33_auto_speculator"
-  if [[ "$speculator" == off ]]; then
-    echo "note: Ling-3.3 serves without a drafter; SPECULATOR=dspark drafts with inclusionAI/Ling-3.3-flash-dspark" >&2
-  else
-    echo "note: Ling-3.3 drafts with dSpark (inclusionAI/Ling-3.3-flash-dspark); SPECULATOR=off disables it" >&2
-  fi
+  speculator=dspark
+  echo "note: Ling-3.3 drafts with dSpark (inclusionAI/Ling-3.3-flash-dspark); SPECULATOR=off disables it" >&2
 fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
@@ -4153,20 +4147,6 @@ case "$speculator" in
   mtp)
     [[ "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == nemochonk ]] || family_args+=(--mtp "$(get SPECULATOR_DEPTH "$mtp_depth")") ;;
 esac
-qwen4_warm_prefix=off
-if [[ "$family" == qwen4_moe ]]; then
-  qwen4_warm_prefix="$(get QWEN4_MOE_PREFIX_DRAFT off)"
-  case "$qwen4_warm_prefix" in
-    on)
-      [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
-      [[ "$plan_rtx" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
-      [[ "$kv_cache" != *i4m* ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE"
-      family_args+=(--qwen4-moe-prefix-draft)
-      ;;
-    off) ;;
-    *) release_die "QWEN4_MOE_PREFIX_DRAFT must be on or off" ;;
-  esac
-fi
 draft_model_args=${#draft_args[@]}
 draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"
 [[ "$draft_context_window" =~ ^[0-9]+$ ]] || release_die "DRAFT_CONTEXT_WINDOW must be a nonnegative integer"
@@ -4235,6 +4215,14 @@ case $family in
     fi
     [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac
+# PREFIX_DRAFT: whether prefix marks hold the DFlash2 drafter's context (auto: with a host tier).
+prefix_draft_args=()
+case "$(get PREFIX_DRAFT auto)" in
+  auto) ;;
+  on|off) prefix_draft_args=(--prefix-draft "$(get PREFIX_DRAFT)") ;;
+  *) release_die "PREFIX_DRAFT must be auto, on or off" ;;
+esac
+family_args+=("${prefix_draft_args[@]}")
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
   minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk|qwen4_moe|glm54)
@@ -4291,7 +4279,6 @@ if [[ ( $family == mimo_v2 || $family == qwen4 || $family == qwen4_moe || $famil
   [[ -z "$(get MEDIA_CACHE_BYTES)" ]] || family_args+=(--media-cache-bytes "$(get MEDIA_CACHE_BYTES)")
 fi
 if [[ $family == mimo_v2 ]]; then
-  [[ "$(get MIMO_PREFIX_DRAFT off)" != on ]] || family_args+=(--mimo-prefix-draft)
   [[ "$(get MIMO_SNAPSHOT_WAIT off)" != on ]] || family_args+=(--mimo-snapshot-wait)
   [[ -z "$(get MIMO_PREFILL_CHUNK_S)" ]] || family_args+=(--prefill-chunk-s "$(get MIMO_PREFILL_CHUNK_S)")
   # POOL_TOKENS=auto: the largest pool every GPU admits after all fixed costs (up to 2M tokens).
@@ -5026,7 +5013,6 @@ audio_encoder_hash=""
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
-    [[ "$qwen4_warm_prefix" != on ]] || plan_draft_args+=(--qwen4-moe-prefix-draft)
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 || "$family:$speculator" == qwen4_moe:auto ]]; then
     plan_draft_args+=(--draft-kv-cache "$qwen4_draft_kv")
@@ -5042,7 +5028,7 @@ audio_encoder_hash=""
       plan_draft_args+=("${family_args[i]}" "${family_args[i+1]}")
     fi
   done
-  plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
+  plan_draft_args+=(--host-cache-bytes "$plan_host_cache" "${prefix_draft_args[@]}")
   if [[ "$family" != ernie55_flash ]]; then
     case "$(get EXPERT_USAGE on)" in
       on) plan_draft_args+=(--expert-usage) ;;
@@ -5066,9 +5052,6 @@ audio_encoder_hash=""
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get DRAFT_CONTEXT_SLOTS)" ]] || plan_draft_args+=(--draft-context-slots "$(get DRAFT_CONTEXT_SLOTS)")
     [[ -z "$(get DRAFT_SEQUENCES)" ]] || plan_draft_args+=(--draft-sequences "$(get DRAFT_SEQUENCES)")
-    if [[ "$(get MIMO_PREFIX_DRAFT off)" == on ]]; then
-      plan_draft_args+=(--mimo-prefix-draft)
-    fi
   fi
   # Rust resolves recurrent storage and prefix defaults from the same concurrency.
   if [[ "$family" == glm5_flash ]]; then

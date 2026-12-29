@@ -66,12 +66,41 @@ pub struct Cache<'a> {
 
 impl<'a> Cache<'a> {
     pub fn new(device: Device<'a>, layout: CacheLayout) -> Result<Self> {
+        Self::new_with_dmabuf(device, layout, false)
+    }
+
+    /// Allocates MLA KV records, CSA index keys, and logical page map. When `dmabuf` is `true`
+    /// (strictly under `KV_TIER=spark|spark-ddr5`), allocates `records` and `keys` with
+    /// `Allocation::dmabuf_exportable_exact_raw` (`rounded(logical + DMABUF_AFFINE_OVERALLOC_BYTES)`)
+    /// so both pools are 4 KiB-aligned for GPUDirect RDMA while reconciling byte-for-byte with
+    /// `Ling33Inputs::dmabuf_kv == true` (`other_bytes == 0`).
+    pub fn new_with_dmabuf(device: Device<'a>, layout: CacheLayout, dmabuf: bool) -> Result<Self> {
         // Whole units of the driver, which the plan counts.
         let rounded = |bytes: usize| bytes.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
         let logical = (layout.index_history_pages + 1) * 4;
-        Ok(Self { records: Rc::new(Allocation::new(device, rounded(layout.bytes()?), Tag::kv("ling33/records"))?),
-            keys: Rc::new(Allocation::new(device, rounded(layout.index_bytes()?), Tag::kv("ling33/index-keys"))?),
-            logical: Rc::new(Allocation::new(device, logical, Tag::kv("ling33/index-pages"))?), layout, open: None })
+        let (records, keys) = if dmabuf {
+            let pad = cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+            let rec_logical = layout.bytes()?;
+            let idx_logical = layout.index_bytes()?;
+            let rec_raw = rounded(rec_logical.checked_add(pad).context("Ling-3.3 KV dmabuf raw overflow")?);
+            let idx_raw = rounded(idx_logical.checked_add(pad).context("Ling-3.3 CSA index dmabuf raw overflow")?);
+            (
+                Rc::new(Allocation::dmabuf_exportable_exact_raw(device, rec_logical, rec_raw, Tag::kv("ling33/records"))?),
+                Rc::new(Allocation::dmabuf_exportable_exact_raw(device, idx_logical, idx_raw, Tag::kv("ling33/index-keys"))?),
+            )
+        } else {
+            (
+                Rc::new(Allocation::new(device, rounded(layout.bytes()?), Tag::kv("ling33/records"))?),
+                Rc::new(Allocation::new(device, rounded(layout.index_bytes()?), Tag::kv("ling33/index-keys"))?),
+            )
+        };
+        Ok(Self {
+            records,
+            keys,
+            logical: Rc::new(Allocation::new(device, logical, Tag::kv("ling33/index-pages"))?),
+            layout,
+            open: None,
+        })
     }
 
     pub fn records(&self) -> Buffer { self.records.buffer }
@@ -254,7 +283,15 @@ impl<'a> Engine<'a> {
     /// The engine of `launch`, with `pages` record pages of every MLA layer and `slots` sequences. `load` gives the dense
     /// weights of each GPU, mounted or pushed. `marks` only sizes the plan's states; the prefix cache holds them.
     pub fn open(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, slots: usize, marks: usize, taps: &[usize],
-        mut load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
+        load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
+        Self::open_with_dmabuf(programs, devices, launch, pages, slots, marks, taps, false, load)
+    }
+
+    /// As [`Self::open`], allocating 4 KiB-aligned dma-buf exportable MLA KV + CSA index pools when
+    /// `dmabuf_kv` is `true` (strictly under `KV_TIER=spark|spark-ddr5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_dmabuf(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, slots: usize, marks: usize, taps: &[usize],
+        dmabuf_kv: bool, mut load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
         let (cfg, shape, gpus) = (&launch.catalog.cfg, &launch.shape, launch.shape.gpus);
         ensure!(devices.len() == gpus, "Ling-3.3 was planned for {gpus} GPUs, not {}", devices.len());
         // `programs` has the variants for one kind of card.
@@ -266,10 +303,14 @@ impl<'a> Engine<'a> {
         }).collect::<Result<_>>()?;
         let plan = Plan { precision: launch.precision, programs: &launch.steps, kda_state: launch.kda_state, decode_rows: shape.decode_rows,
             prefill_rows: shape.prefill_rows, logit_rows: shape.logit_rows(), context: shape.context };
-        Self::new(programs, cfg.clone(), parts, plan, taps)
+        Self::new_with_dmabuf(programs, cfg.clone(), parts, plan, taps, dmabuf_kv)
     }
 
     pub fn new(programs: &'a Programs<'a>, cfg: Ling33Config, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize]) -> Result<Self> {
+        Self::new_with_dmabuf(programs, cfg, parts, plan, taps, false)
+    }
+
+    pub fn new_with_dmabuf(programs: &'a Programs<'a>, cfg: Ling33Config, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize], dmabuf_kv: bool) -> Result<Self> {
         let gpus = parts.len();
         ensure!(matches!(gpus, 1 | 2), "Ling-3.3 on {gpus} GPUs");
         let decode_route = Route::decode(plan.decode_rows)?;
@@ -288,7 +329,7 @@ impl<'a> Engine<'a> {
             decode_rows: plan.decode_rows };
         let gpus = parts.into_iter().enumerate().map(|(gpu, part)| {
             let rank = Rank { gpus, gpu, kv: part.cache.kv_cache, state: state_dtype(plan.kda_state) };
-            Gpu::new(programs, &cfg, &list, rank, decode_route, part, &plan, rows)
+            Gpu::new(programs, &cfg, &list, rank, decode_route, part, &plan, rows, dmabuf_kv)
         }).collect::<Result<Vec<_>>>()?;
         let halves = (gpus.len() == 2).then(|| {
             let library = gpus[0].stream.device.library;
@@ -721,7 +762,7 @@ impl<'a> Engine<'a> {
 impl<'a> Gpu<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(programs: &'a Programs<'a>, cfg: &Ling33Config, list: &Schedule, rank: Rank, decode_route: Route, part: Part<'a, '_>, plan: &Plan<'_>,
-        rows: usize) -> Result<Self> {
+        rows: usize, dmabuf_kv: bool) -> Result<Self> {
         let Part { device, weights, card, step, cache, states } = part;
         let projections = Projections::load(device, programs, cfg, list, &weights, [rank.gpu, rank.gpus], card, plan.precision, rows,
             &effective_zero_waste_row_buckets(plan.decode_rows))?;
@@ -748,7 +789,7 @@ impl<'a> Gpu<'a> {
             step: arena(step.step)?,
             waves, live,
             scratch: Allocation::new(device, scratch.max(16), Tag::workspace("ling33/scratch"))?,
-            cache: Cache::new(device, cache)?,
+            cache: Cache::new_with_dmabuf(device, cache, dmabuf_kv)?,
             states: States::new(device, states)?,
             stream: Rc::new(Stream::new(device)?),
             turns: Turns::default(),

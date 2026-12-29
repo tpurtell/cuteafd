@@ -181,27 +181,8 @@ impl Family for MiMo {
         options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
         _context: u64,
     ) -> anyhow::Result<u64> {
-        let Some(dir) = options.mimo_prefix_draft
-            .then(|| crate::plan::layout::mimo::mimo_dflash_dir(checkpoint, options))
-            .flatten()
-        else {
-            return Ok(0);
-        };
-        if dir.join("dflash_draft_model.safetensors").is_file() {
-            let cfg = crate::families::mimo_v2::draft_config::DflashConfig::read(&dir)?;
-            cfg.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.mimo_draft_format())
-        } else if dir.join("config.json").is_file() {
-            let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            Ok(cuteafd_loader_plan::plan::layout::mimo_draft_prefix_bytes_tp(
-                &config,
-                1,
-                options.mimo_rings(),
-                options.mimo_draft_format(),
-                if options.tp2_dflash { 2 } else { 1 },
-            ).map_err(anyhow::Error::msg)?.0)
-        } else {
-            Ok(0)
-        }
+        crate::families::mimo_v2::admission::mark_bytes([], crate::plan::layout::mimo::mark_ring_bytes(checkpoint, options)?,
+            if options.tp2_dflash { 2 } else { 1 })
     }
 
     fn optional(&self, component: Component) -> bool {

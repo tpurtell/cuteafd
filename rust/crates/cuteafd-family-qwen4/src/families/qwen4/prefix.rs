@@ -18,6 +18,10 @@
 //! and that layer's index tail with hidden(P-1) in the mark. Shared lookup rejects predictor-incomplete marks only for
 //! drafting requests. The next prompt token or sampled token closes the restored pending pair.
 //!
+//! With `--prefix-draft` a mark of the MoE ends with the external DFlash2 drafter's rings of the sequence, and [`Frontier`]
+//! says which rows they hold. A snapshot of a request that did not draft has none: a request that goes on from it drafts
+//! cold.
+//!
 //! Each logical mark preserves global-layer ordering across owner-local arenas. Copies enqueue
 //! on the owning execution stream; drain retires work on every owner.
 use super::engine::{history_of, Allocator, PagedCache, Qwen4Engine, Qwen4Placement, BLOCK, INDEX_DIM, PAGE_ROWS,
@@ -30,7 +34,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy, Mark, RestoreContext, RestorePlan};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::CombinedMarks, families::qwen4::draft_prefix::CommittedInterval, families::qwen4::draft_prefix::WarmDflashContext, families::qwen4::draft_prefix::WarmRingLayout};
+use crate::shared::speculation::dflash::{DflashDrafter, RingSpan};
 
 /// Pooled block key bytes (BF16, 128 wide), and a pool page of 64 of them.
 const BLOCK_KEY_BYTES: usize = INDEX_DIM * 2;
@@ -54,6 +58,8 @@ use crate::shared::qwen::MarkLayout;
 
 pub struct Qwen4Prefix<'e, 'a> {
     engine: &'e Qwen4Engine<'a>,
+    /// The drafter whose rings marks end with.
+    rings: Option<&'e DflashDrafter<'a>>,
     /// Per paged layer: records, pooled block keys.
     paged: Vec<PagedCache>,
     mark_bytes: usize,
@@ -65,55 +71,6 @@ pub struct Qwen4Prefix<'e, 'a> {
     /// the owner index of each device.
     copies: crate::shared::prefix::PrefixCopies<'a>,
     owners: Vec<i32>,
-}
-
-/// All ring operations are validated before queueing. Capture copies raw
-/// modulo spans and zeros their complement in the mark, not the live ring.
-#[derive(Debug, Clone, Copy)]
-enum RingOp {
-    Copy { dst: CuteafdDeviceBuffer, src: CuteafdDeviceBuffer },
-    Zero(CuteafdDeviceBuffer),
-}
-
-fn ring_ops(layout: WarmRingLayout, live: &[CuteafdDeviceBuffer], marks: &[CuteafdDeviceBuffer],
-    valid: Option<CommittedInterval>, capture: bool) -> Result<Vec<RingOp>> {
-    ensure!(live.len() == layout.planes() && marks.len() == layout.planes(), "Qwen warm ring plane count mismatch");
-    let plan = layout.copy_plan(valid);
-    let mut ops = Vec::new();
-    for (&live, &mark) in live.iter().zip(marks) {
-        ensure!(live.bytes == layout.plane_bytes() && mark.bytes == live.bytes && live.device_id == mark.device_id,
-            "Qwen warm ring plane extent or owner mismatch");
-        for range in &plan.copy {
-            let from = view(live, range.start, range.len())?;
-            let to = view(mark, range.start, range.len())?;
-            let (dst, src) = if capture { (to, from) } else { (from, to) };
-            ops.push(RingOp::Copy { dst, src });
-        }
-        if capture {
-            for range in &plan.zero {
-                ops.push(RingOp::Zero(view(mark, range.start, range.len())?));
-            }
-        }
-    }
-    Ok(ops)
-}
-
-/// The actual MarkLayout shared by device and host marks. The source plane
-/// extents must match the typed witness, and all live on the target owner.
-fn append_warm_regions(mut regions: Vec<(i32, usize)>, target: MarkLayout, planes: &[CuteafdDeviceBuffer],
-    layout: WarmRingLayout, marks: CombinedMarks) -> Result<MarkLayout> {
-    let [(device, _)] = target.owners.as_slice() else {
-        anyhow::bail!("Qwen4 warm DFlash2 requires one target mark owner");
-    };
-    ensure!(planes.len() == layout.planes()
-        && planes.iter().all(|p| p.device_id == *device && p.bytes == layout.plane_bytes()),
-        "Qwen4 warm DFlash2 plane extent or owner differs from layout");
-    regions.extend(planes.iter().map(|p| (p.device_id, p.bytes)));
-    let combined = MarkLayout::new(&regions)?;
-    ensure!(combined.owners.len() == 1 && combined.bytes as u64 == marks.mark_bytes
-        && (target.bytes as u64).checked_add(layout.mark_bytes()) == Some(marks.mark_bytes),
-        "Qwen4 warm DFlash2 runtime mark geometry differs from admitted owner");
-    Ok(combined)
 }
 
 /// Device copies `(owner, destination, source)` queued as one batch.
@@ -132,8 +89,6 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         }
     }
 
-    /// The ordinary target format remains authoritative. A warm mark has an
-    /// additional typed draft record format; its full identity lives in Meta.
     fn target_record(engine: &Qwen4Engine<'_>, owners: usize) -> cuteafd_core::PrefixIdentity {
         let cfg = &engine.cfg;
         let target = identity(cfg.architecture, engine.kv_format, cfg.kv_heads, cfg.head_dim, engine.weights.mtp.is_some(), owners)
@@ -141,20 +96,10 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         if engine.head_split_kv() { target.with_split(cuteafd_core::KvSplit::Heads { ranks: owners }) } else { target }
     }
 
-    /// One existing positional arena owner, target regions followed by the
-    /// drafter's physical planes. Refuse any mismatch before allocation.
-    fn combined_mark_layout(engine: &Qwen4Engine<'_>, regions: Vec<(i32, usize)>) -> Result<MarkLayout> {
-        let target = MarkLayout::new(&regions)?;
-        let Some(draft) = engine.dflash() else { return Ok(target); };
-        let Some(warm) = draft.warm_mark() else { return Ok(target); };
-        ensure!(engine.weights.mtp.is_none() && engine.kv_format.bms_layout().is_none()
-            && engine.owner_streams().len() == 1, "Qwen4 warm DFlash2 requires one non-BMS target without MTP");
-        let planes = draft.warm_planes(0)?;
-        let combined = append_warm_regions(regions, target, &planes, warm.layout(), warm.marks)?;
-        engine.state_stream(combined.owners[0].0)?;
-        ensure!(warm.identity.target_records() == Self::target_record(engine, 1),
-            "Qwen4 warm DFlash2 target record identity differs from actual runtime");
-        Ok(combined)
+    /// A mark: `regions` of the target, then the drafter's rings on the first card.
+    fn mark_layout(engine: &Qwen4Engine<'_>, mut regions: Vec<(i32, usize)>) -> Result<MarkLayout> {
+        if engine.mark_ring_bytes > 0 { regions.push((engine.owner_streams()[0].0, engine.mark_ring_bytes)); }
+        MarkLayout::new(&regions)
     }
 
     /// Resolve the real owner geometry without allocating the mark arenas.
@@ -166,7 +111,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let bms_regions = engine.bms_mark_regions(0)?;
         let all_regions: Vec<_> = regions.iter().map(|r| (r.device_id, r.bytes))
             .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
-        let mark = Self::combined_mark_layout(engine, all_regions)?;
+        let mark = Self::mark_layout(engine, all_regions)?;
         ensure!(mark.bytes > 0, "{label} without GDN state");
         Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(engine.kv_format.bms_layout().is_some(), true), page_rows: UNIT_ROWS, pages: engine.pool_pages,
             page_bytes: unit_bytes(&paged),
@@ -191,17 +136,22 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         }
         let all_regions: Vec<_> = state_regions.iter().map(|r| (r.device_id, r.bytes))
             .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
-        let mark_layout = Self::combined_mark_layout(engine, all_regions)?;
+        let mark_layout = Self::mark_layout(engine, all_regions)?;
         let mark_bytes = mark_layout.bytes;
         ensure!(mark_bytes > 0, "{label} without GDN state");
         let slots = slots(mark_bytes);
-        let target_record = Self::target_record(engine, engine.owner_streams().len());
-        let record = if let Some(warm) = engine.dflash().and_then(|draft| draft.warm_mark()) {
-            ensure!(slots as u64 == warm.marks.slots
-                && (mark_bytes as u64).checked_mul(slots as u64) == Some(warm.marks.owner_bytes),
-                "Qwen4 warm DFlash2 runtime mark slots differ from admitted owner");
-            warm.layout().prefix_identity(target_record)?
-        } else { target_record };
+        let mut record = Self::target_record(engine, engine.owner_streams().len());
+        let rings = engine.dflash().filter(|_| engine.mark_ring_bytes > 0).map(super::dflash::Qwen4Dflash::rings);
+        ensure!(rings.is_some() == (engine.mark_ring_bytes > 0), "{label} prefix marks reserve rings without a drafter");
+        if let Some(drafter) = rings {
+            let planes = drafter.gqa_window_planes(0)?;
+            let first = engine.owner_streams()[0];
+            ensure!(planes.iter().all(|plane| plane.device_id == first.0)
+                && planes.iter().map(|plane| plane.bytes).sum::<usize>() == engine.mark_ring_bytes
+                && drafter.context_readers()?.iter().all(|reader| (reader.device, reader.stream) == first),
+                "{label} prefix marks differ from the drafter's rings");
+            record = record.with_draft(Some(drafter.draft_records()));
+        }
         let arenas = if slots == 0 { Vec::new() } else {
             mark_layout.owners.iter().map(|&(id, bytes)| {
                 let bytes = slots.checked_mul(bytes).context("Qwen mark arena overflow")?;
@@ -212,7 +162,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let copies = crate::shared::prefix::PrefixCopies::new(engine.library, streams.iter()
             .map(|&(device, stream)| vec![crate::shared::prefix::Reader { device, stream }]).collect())?;
         let owners = streams.into_iter().map(|(device, _)| device).collect();
-        Ok(Self { engine, paged, mark_bytes, mark_layout, record, arenas, slots, copies, owners })
+        Ok(Self { engine, rings, paged, mark_bytes, mark_layout, record, arenas, slots, copies, owners })
     }
 
     pub fn mark_bytes(&self) -> usize {
@@ -248,6 +198,17 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         unit_ranges_of(&self.paged, unit as usize)
     }
 
+    /// Root full-attention KV arenas (`dmabuf_exportable_exact_raw` when `KV_TIER=spark|spark-ddr5`).
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.engine.kv_owners()
+    }
+
+    /// Positional-mark device arenas (GDN/PLE/index-tail/BMS open-page marks) registered for
+    /// host DDR5 vaulted-mark transfers under `KV_TIER=spark`.
+    pub fn mark_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.arenas.clone()
+    }
+
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         let mut owners = self.engine.snapshot_owners();
         owners.extend(self.arenas.iter().cloned());
@@ -265,24 +226,28 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
 
     /// Copy global state-region order (plus any BMS open-page staging segments) without
     /// inter-device copies or approximation.
-    fn move_mark(&self, slot: MarkSlot, state: i32, capture: bool) -> Result<()> {
-        self.move_mark_at(slot, state, 0, capture)
-    }
-
-    fn move_mark_at(&self, slot: MarkSlot, state: i32, len: usize, capture: bool) -> Result<()> {
+    /// The drafter's rings go along if `ring`.
+    fn move_mark(&self, slot: MarkSlot, state: i32, len: usize, ring: bool, capture: bool) -> Result<()> {
         ensure!(state >= 0 && (state as usize) < self.engine.slots, "state slot {state} of {}", self.engine.slots);
         let state_idx = state as usize;
         let regions = self.engine.snapshot_regions(state_idx);
         let bms_regions = self.engine.bms_mark_regions(state_idx)?;
         let marks = self.mark_buffers(slot)?;
-        let ring_planes = self.engine.dflash().and_then(|draft| draft.warm_mark()).map_or(0, |warm| warm.layout().planes());
         let target_count = regions.len() + bms_regions.len();
-        ensure!(target_count + ring_planes == marks.len(), "Qwen snapshot region count changed");
-        let (target_marks, _) = marks.split_at(target_count);
+        ensure!(target_count + usize::from(self.rings.is_some()) == marks.len(), "Qwen snapshot region count changed");
+        let (target_marks, ring_mark) = marks.split_at(target_count);
         let (state_marks, bms_marks) = target_marks.split_at(regions.len());
         let mut copies = Copies::new();
         for (region, &mark) in regions.into_iter().zip(state_marks) {
             if capture { self.copy(&mut copies, mark, region)?; } else { self.copy(&mut copies, region, mark)?; }
+        }
+        if let (Some(drafter), [mark], true) = (self.rings, ring_mark, ring) {
+            let mut offset = 0;
+            for plane in drafter.gqa_window_planes(state_idx)? {
+                let mark = view(*mark, offset, plane.bytes)?;
+                if capture { self.copy(&mut copies, mark, plane)?; } else { self.copy(&mut copies, plane, mark)?; }
+                offset += plane.bytes;
+            }
         }
         self.submit(&copies)?;
         for ((slot_buf, segment), &mark_buf) in bms_regions.into_iter().zip(bms_marks) {
@@ -299,41 +264,25 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         Ok(())
     }
 
-    /// Same owner and copy stream as the target mark. The landed fence is
-    /// queued before a restored interval is published to the drafter.
-    fn move_warm_ring(&self, slot: MarkSlot, state: i32, frontier: usize, capture: bool,
-        saved: Option<WarmDflashContext>) -> Result<()> {
-        let Some(draft) = self.engine.dflash() else { return Ok(()); };
-        let Some(warm) = draft.warm_mark() else { return Ok(()); };
-        let state_idx = usize::try_from(state)?;
-        if !capture { draft.invalidate_binding(state); }
-        let valid = draft.restored_interval(saved, frontier);
-        if !capture && valid.is_none() { return Ok(()); }
-        let live = draft.warm_planes(state_idx)?;
-        let marks = self.mark_buffers(slot)?;
-        let first = marks.len().checked_sub(warm.layout().planes()).context("missing Qwen warm mark planes")?;
-        let ops = ring_ops(warm.layout(), &live, &marks[first..], valid, capture)?;
-        ensure!(self.owners.len() == 1 && live.iter().all(|p| p.device_id == self.owners[0]),
-            "Qwen4 warm mark copies require the single coordinator owner");
-        self.copies.ordered(0, |stream| {
-            for op in ops {
-                // SAFETY: checked views belong to separate retained allocations
-                // of this device. PrefixCopies::ordered fences producer/readers;
-                // the PrefixFamily::drain and PrefixCopies::copy_d2d lifetime
-                // contracts keep these views live through queued copies.
-                match op {
-                    RingOp::Copy { dst, src } => unsafe { self.engine.library.copy_d2d_async(dst, src, src.bytes, stream)? },
-                    RingOp::Zero(dst) => unsafe { self.engine.library.cuda_zero_bytes_async(dst, dst.bytes, stream)? },
-                }
-            }
-            Ok(())
-        })?;
-        if !capture {
-            draft.install_restored_interval(state_idx, frontier, valid.context("missing restored DFlash2 interval")?)?;
-        }
-        Ok(())
+    /// What the drafter's rings of `placement` hold, for a snapshot of its first `len` rows.
+    fn ring_span(&self, placement: &Qwen4Placement, len: usize) -> Result<RingSpan> {
+        self.rings.map_or(Ok(None), |drafter| drafter.context_span(usize::try_from(placement.slot)?, len))
     }
 
+    /// `placement` goes on at `len` from mark `slot`, whose rings hold the rows of `span`; without any its drafter starts cold.
+    fn restore_mark(&self, slot: MarkSlot, span: RingSpan, placement: &mut Qwen4Placement, len: usize) -> Result<()> {
+        ensure!(len > 0 && len.div_ceil(UNIT_ROWS) <= placement.units.len(), "restore of {len} rows into {} units",
+            placement.units.len());
+        let span = span.filter(|_| self.rings.is_some());
+        let copy = || self.move_mark(slot, placement.slot, len, span.is_some(), false);
+        match self.engine.dflash() {
+            Some(draft) => draft.rings().restore_context(usize::try_from(placement.slot)?, span, copy)?,
+            None => copy()?,
+        }
+        placement.len = len;
+        placement.state_len = len;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -341,7 +290,8 @@ pub struct Frontier {
     pub target: usize,
     pub predictors: Vec<usize>,
     pub pending: bool,
-    pub warm: Option<WarmDflashContext>,
+    /// What the external drafter's rings in the mark hold.
+    pub ring: RingSpan,
 }
 
 impl Frontier {
@@ -380,14 +330,58 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+        let has_parity = layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity;
+        let has_draft_pages = layout.draft_bytes > 0 || layout.draft_page_bytes > 0;
+        if self.engine.weights.mtp.is_some() {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                true,
+                "Qwen4 KV_TIER does not support native MTP (MTP drafter KV arena & lagging frontier are not yet vaulted; set SPECULATOR=off or dflash2; #1521)",
+            );
+        }
+        if self.engine.mark_ring_bytes > 0 {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                true,
+                "Qwen4 KV_TIER does not support warm DFlash2 (--qwen4-moe-prefix-draft ring marks are not yet vaulted; use cold DFlash2 or SPECULATOR=off; #1521)",
+            );
+        }
+        if self.engine.elastic_vmm().is_some() {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                has_draft_pages,
+                "Qwen4 KV_TIER does not support ELASTIC_VMM=on (use ELASTIC_VMM=off or KV_TIER=off; #1521)",
+            );
+        }
+        if layout.mark_bytes == 0 || has_draft_pages {
+            return cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "qwen4",
+                cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                has_parity,
+                has_draft_pages,
+                cuteafd_engine::prefix::family_kv_tier_summary_reason("qwen4"),
+            );
+        }
+        cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
             "qwen4",
             cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
-            true,
-            layout.mark_bytes > 0,
-            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
-            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            cuteafd_engine::prefix::family_kv_tier_summary_reason("qwen4"),
+            UNIT_ROWS as u16,
+            has_parity,
+            false,
         )
     }
 
@@ -422,12 +416,11 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if len != placement.len || len != placement.state_len {
             return Err("Qwen snapshot target frontier mismatch".into());
         }
-        let state = usize::try_from(placement.slot)?;
         Ok(Frontier { target: len, predictors: self.engine.weights.mtp.as_ref()
             .map(|_| vec![placement.mtp_frontier.get()]).unwrap_or_default(),
             pending: self.engine.weights.mtp.is_some() && len > 0 && placement.mtp_snapshot_pending.get()
                 && placement.mtp_frontier.get() == len - 1,
-            warm: self.engine.dflash().and_then(|draft| draft.capture_warm(state, len)) })
+            ring: self.ring_span(placement, len)? })
     }
 
     fn restore_with(&self, mark: Option<&Mark>, saved: Option<&Frontier>, placement: &mut Qwen4Placement,
@@ -437,10 +430,9 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             return Err("Qwen snapshot frontier metadata mismatch".into());
         }
         let Some(Mark::Slot(slot)) = mark else { return Err("Qwen snapshot mark absent".into()); };
-        self.restore(Some(*slot), placement, plan.resume())?;
+        self.restore_mark(*slot, saved.ring, placement, plan.resume())?;
         placement.mtp_frontier.set(saved.predictors.first().copied().unwrap_or(0));
         placement.mtp_snapshot_pending.set(saved.pending);
-        self.move_warm_ring(*slot, placement.slot, plan.resume(), false, saved.warm)?;
         Ok(())
     }
 
@@ -449,10 +441,8 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             return Err(format!("capture at {len}: the placement holds {} rows, its state {}", placement.len,
                 placement.state_len).into());
         }
-        let state = usize::try_from(placement.slot)?;
-        self.move_mark_at(slot, placement.slot, len, true)?;
-        let warm = self.engine.dflash().and_then(|draft| draft.capture_warm(state, len));
-        Ok(self.move_warm_ring(slot, placement.slot, len, true, warm)?)
+        let ring = self.ring_span(placement, len)?.is_some();
+        Ok(self.move_mark(slot, placement.slot, len, ring, true)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Qwen4Placement, len: usize) -> Result<(), BoxError> {
@@ -460,15 +450,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             let label = Self::label(self.engine);
             return Err(format!("{label} restores exact snapshots with their GDN state").into());
         };
-        if len == 0 || len.div_ceil(UNIT_ROWS) > placement.units.len() {
-            return Err(format!("restore of {len} rows into {} units", placement.units.len()).into());
-        }
-        // Low-level direct mark restore restores target state only.
-        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(placement.slot); }
-        self.move_mark(slot, placement.slot, false)?;
-        placement.len = len;
-        placement.state_len = len;
-        Ok(())
+        Ok(self.restore_mark(slot, None, placement, len)?)
     }
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
@@ -570,6 +552,9 @@ pub fn prefill_digest(engine: &Qwen4Engine<'_>, placement: &mut Qwen4Placement, 
         } else {
             engine.prefill_forced(placement, part, Some(&mut on_layer), None, 1)?
                 .context("the resume check needs every layer")?;
+        }
+        if engine.dflash().is_some() {
+            super::dflash::prefill_chunk(engine, placement, placement.len - part.len(), part, None, &mut Default::default())?;
         }
     }
     Ok(SuffixRun { layers: hashers.iter().map(Hasher::finish).collect(), logits: logit_hash.finish(), argmax, last })
@@ -824,6 +809,16 @@ fn drafting_resume_check(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>,
     Ok(())
 }
 
+/// What the drafter proposes after `placement` for the next token `anchor`, from the rows its rings have.
+fn drafts(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement, anchor: u32) -> Result<Vec<Vec<u32>>> {
+    let Some(draft) = engine.dflash() else { return Ok(Vec::new()) };
+    let mut seq = super::speculate::MtpSeq::default();
+    super::dflash::restore(engine, placement, placement.len, &mut seq)?;
+    (seq.block.ready, seq.block.anchor) = (true, Some(anchor));
+    super::dflash::draft(engine, &mut [super::speculate::DraftSeq { placement, seq: &mut seq, depth: draft.drafts() }],
+        &mut Default::default())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator: &mut Allocator, tokens: &[u32],
     case: &ResumeCase, decode: usize, cold: bool, repeat: usize) -> Result<bool> {
@@ -841,19 +836,32 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
         family.drain().map_err(err)?;
         let started = std::time::Instant::now();
         family.capture(MarkSlot(0), &a, at).map_err(err)?;
+        // The record and the bytes of a sequence's rings, if marks keep any.
+        let rings_of = |placement: &Qwen4Placement| -> Result<(RingSpan, Vec<u8>)> {
+            let Some(drafter) = family.rings else { return Ok((None, Vec::new())) };
+            Ok((family.ring_span(placement, at)?, family.copies.read(&drafter.gqa_window_planes(placement.slot as usize)?)?))
+        };
+        // `b` goes on from the mark of the sequence that had the rings `from`.
+        let restore = |mark: MarkSlot, from: (RingSpan, Vec<u8>), b: &mut Qwen4Placement| -> Result<()> {
+            let Some(drafter) = family.rings else { return family.restore_mark(mark, None, b, at) };
+            let slot = b.slot as usize;
+            crate::shared::speculation::dflash::restore_into_zeros(&family.copies, at, crate::shared::speculation::dflash::RING, &from,
+                &drafter.gqa_window_planes(slot)?, || family.restore_mark(mark, from.0, b, at), || drafter.context_span(slot, at))
+        };
         // B: a second sequence restored from the snapshot (shared full units, its own tail and slot).
         let mut b = if cold {
             let mut b = allocator.admit(n + decode)?;
             prefill_digest(engine, &mut b, &embed[..at], chunk, false)?;
             family.capture(MarkSlot(1), &b, at).map_err(err)?;
-            family.restore(Some(MarkSlot(1)), &mut b, at).map_err(err)?;
+            let from = rings_of(&b)?;
+            restore(MarkSlot(1), from, &mut b)?;
             b
         } else {
             let (mut b, copy) = allocator.fork(&a, &embed[..at], n + decode)?;
             if let Some(copy) = copy {
                 family.copy_rows(copy).map_err(err)?;
             }
-            family.restore(Some(MarkSlot(0)), &mut b, at).map_err(err)?;
+            restore(MarkSlot(0), rings_of(&a)?, &mut b)?;
             b
         };
         family.drain().map_err(err)?;
@@ -870,6 +878,7 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
             Ok(bytes)
         };
         let mark_equal = mark(0)? == mark(1)?;
+        let drafts_equal = drafts(engine, &a, embed[at])? == drafts(engine, &b, embed[at])?;
         // The state at P (every paged row and the state slot): what a restore must reproduce.
         let state_at = paged_rows(family, &a, at)? == paged_rows(family, &b, at)?
             && slot_state(engine, a.slot)? == slot_state(engine, b.slot)?;
@@ -902,15 +911,16 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
         let state_equal = slot_state(engine, a.slot)? == slot_state(engine, b.slot)?;
         println!("resume at {at} of {n} (chunks of {chunk}, {decode} decode steps): state at {at} {} | layers {} | \
             logits {} (last row max |diff| {max_diff:.3e}) | decode {} | paged rows 0..{len} {} | GDN/PLE state {} | \
-            mark round trip {} ({} B), capture+restore {restore_ms:.1} ms", if state_at { "identical" } else { "DIFFERS" },
+            drafts {} | mark round trip {} ({} B), capture+restore {restore_ms:.1} ms", if state_at { "identical" } else { "DIFFERS" },
             first_layer.map_or("identical".to_string(), |l| format!("differ from layer {l}")),
             if logits_equal { "identical" } else { "DIFFER" }, if decode_equal { "identical" } else { "DIFFERS" },
             if paged_equal { "identical" } else { "DIFFER" }, if state_equal { "identical" } else { "DIFFERS" },
+            if family.rings.is_none() { "none" } else if drafts_equal { "identical" } else { "DIFFER" },
             if mark_equal { "identical" } else { "DIFFERS" }, family.mark_bytes());
         allocator.release(b);
         allocator.release(a);
         identical += usize::from(first_layer.is_none() && logits_equal && decode_equal && paged_equal && state_equal
-            && mark_equal);
+            && drafts_equal && mark_equal);
         marks_identical += usize::from(mark_equal && state_at);
         last = Some(restored);
     }
@@ -946,7 +956,7 @@ mod identity_tests {
     #[test]
     fn predictor_metadata_matches_the_physical_mark() {
         use super::Frontier;
-        let mark = |predictors: &[usize], pending| Frontier { target: 256, predictors: predictors.to_vec(), pending, warm: None };
+        let mark = |predictors: &[usize], pending| Frontier { target: 256, predictors: predictors.to_vec(), pending, ring: None };
         assert!(mark(&[], false).valid_predictors(false));
         assert!(mark(&[255], true).valid_predictors(true));
         assert!(mark(&[250], false).valid_predictors(true));
@@ -965,17 +975,6 @@ mod identity_tests {
             let stored = cuteafd_core::PrefixIdentity { schema: old, ..now };
             assert_ne!(stored, now);
             assert!(now.to_string().contains("index_compact"), "{now}");
-        }
-    }
-
-    /// The loader's warm DFlash2 target records are the runtime's own Qwen4 MoE identity
-    /// (combined_mark_layout refuses any other at start), for every unrotated format.
-    #[test]
-    fn warm_dflash2_target_records_match_the_runtime_identity() {
-        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8, I8I4, I4};
-        use cuteafd_loader_qwen4::families::qwen4::{config::Qwen4Architecture::Moe, draft_prefix::warm_target_records};
-        for format in [Bf16, Fp8, I8, I8I4, I4] {
-            assert_eq!(warm_target_records(format, 2, 256), super::identity(Moe, format, 2, 256, false, 1), "{format:?}");
         }
     }
 
@@ -1039,114 +1038,6 @@ mod tests {
     }
 
     #[test]
-    fn dflash2_runtime_mark_regions_follow_target_in_one_owner() -> anyhow::Result<()> {
-        use super::{append_warm_regions, MarkLayout, WarmRingLayout, CuteafdDeviceBuffer};
-        use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::ParsedDrafter, families::qwen4::Qwen4Config, placement::families::qwen4::host::prefix_geometry};
-        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
-            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?)?;
-        let parsed = ParsedDrafter::from_value(&serde_json::from_str(include_str!(
-            "../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?)?;
-        let target = prefix_geometry(&cfg, cfg.layers, false, cuteafd_core::GqaRowServingLayout::Fp8)?;
-        for kv in [cuteafd_core::GqaPlaneKvLayout::Fp8, cuteafd_core::GqaPlaneKvLayout::I8, cuteafd_core::GqaPlaneKvLayout::Bf16] {
-            let layout = WarmRingLayout::new(parsed.config(), kv)?;
-            let marks = layout.combined_marks(target.mark_bytes, 4, 32, 2048 << 20, true, None)?;
-            // Real aggregate target stride, represented by two compact target regions.
-            let target_bytes = usize::try_from(target.mark_bytes)?;
-            let regions = vec![(7, 16), (7, target_bytes - 16)];
-            let planes = vec![CuteafdDeviceBuffer { bytes: layout.plane_bytes(), device_id: 7, ..Default::default() }; layout.planes()];
-            let actual = append_warm_regions(regions.clone(), MarkLayout::new(&regions)?, &planes, layout, marks)?;
-            assert_eq!(actual.owners, [(7, usize::try_from(marks.mark_bytes)?)]);
-            assert_eq!(actual.regions[..2], [(0, 0, 16), (0, 16, target_bytes - 16)]);
-            for (i, region) in actual.regions[2..].iter().enumerate() {
-                assert_eq!(*region, (0, target_bytes + i * layout.plane_bytes(), layout.plane_bytes()));
-            }
-            assert_eq!(actual.bytes as u64, layout.host_geometry(target)?.mark_bytes);
-            let mut bad = marks;
-            bad.mark_bytes += 1;
-            assert!(append_warm_regions(regions.clone(), MarkLayout::new(&regions)?, &planes, layout, bad).is_err());
-            let dual = vec![(7, 16), (8, target_bytes - 16)];
-            assert!(append_warm_regions(dual.clone(), MarkLayout::new(&dual)?, &planes, layout, marks).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn dflash2_ring_operations_preserve_raw_modulo_bytes_and_zero_only_invalid_mark_spans() -> anyhow::Result<()> {
-        use super::{ring_ops, RingOp, WarmRingLayout, CommittedInterval, CuteafdDeviceBuffer};
-        use cuteafd_core::GqaPlaneKvLayout::{Fp8, I8, Bf16};
-        use cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter;
-        let parsed = ParsedDrafter::from_value(&serde_json::from_str(include_str!(
-            "../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?)?;
-        for kv in [Fp8, I8, Bf16] {
-            let layout = WarmRingLayout::new(parsed.config(), kv)?;
-            let bytes = layout.plane_bytes();
-            let step = bytes + 64;
-            // Geometry-only views; never dereferenced. Distinct logical arenas,
-            // matching the actual D2D path's retained owner and plane ordering.
-            let live_base = 0x1000usize;
-            let mark_base = live_base + step * layout.planes();
-            let planes = |base| (0..layout.planes()).map(|i| CuteafdDeviceBuffer {
-                ptr: (base + i * step) as *mut std::ffi::c_void, bytes, device_id: 7, flags: 0,
-            }).collect::<Vec<_>>();
-            let live = planes(live_base);
-            let marks = planes(mark_base);
-            let span = |buffer: CuteafdDeviceBuffer, base: usize| {
-                let addr = buffer.ptr as usize - base;
-                (addr / step, addr % step..addr % step + buffer.bytes)
-            };
-            for (first, count) in [(0, 0), (10, 1), (2040, 24), (2048, 2048), (0, 4096)] {
-                let valid = CommittedInterval::append(None, first, count)?;
-                let expected = layout.copy_plan(valid);
-                let cap = ring_ops(layout, &live, &marks, valid, true)?;
-                let rest = ring_ops(layout, &live, &marks, valid, false)?;
-                let mut captured = vec![(Vec::new(), Vec::new()); layout.planes()];
-                for op in cap {
-                    match op {
-                        RingOp::Copy { dst, src } => {
-                            assert_eq!(span(dst, mark_base), span(src, live_base));
-                            let (plane, range) = span(dst, mark_base);
-                            captured[plane].0.push(range);
-                        }
-                        RingOp::Zero(dst) => {
-                            let (plane, range) = span(dst, mark_base);
-                            captured[plane].1.push(range);
-                        }
-                    }
-                }
-                let mut restored = vec![Vec::new(); layout.planes()];
-                for op in rest {
-                    let RingOp::Copy { dst, src } = op else { panic!("restore must never zero or read invalid bytes"); };
-                    assert_eq!(span(dst, live_base), span(src, mark_base));
-                    let (plane, range) = span(dst, live_base);
-                    restored[plane].push(range);
-                }
-                for (cap, rest) in captured.into_iter().zip(restored) {
-                    assert_eq!(cap.0, expected.copy);
-                    assert_eq!(cap.1, expected.zero);
-                    assert_eq!(rest, expected.copy);
-                    let mut whole = cap.0;
-                    whole.extend(cap.1);
-                    whole.sort_by_key(|r| r.start);
-                    let mut end = 0;
-                    for range in whole {
-                        assert_eq!(range.start, end);
-                        end = range.end;
-                    }
-                    assert_eq!(end, bytes);
-                }
-            }
-            let mut bad = marks.clone();
-            bad[3].device_id = 9;
-            assert!(ring_ops(layout, &live, &bad, None, true).is_err());
-            bad = marks.clone();
-            bad[3].bytes -= 1;
-            assert!(ring_ops(layout, &live, &bad, None, true).is_err());
-            assert!(ring_ops(layout, &live, &marks[..9], None, true).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn logical_marks_keep_global_order_with_compact_owner_arenas() {
         let layout = super::MarkLayout::new(&[(1, 8), (0, 16), (1, 32), (0, 4)]).unwrap();
         assert_eq!(layout.owners, [(1, 40), (0, 20)]);
@@ -1180,7 +1071,7 @@ mod frontier_tests {
     #[test]
     fn target_only_marks_do_not_restore_predictors_but_canonical_stashes_do() {
         for target in [1usize, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1492] {
-            let mut mark = Frontier { target, predictors: vec![0], pending: false, warm: None };
+            let mut mark = Frontier { target, predictors: vec![0], pending: false, ring: None };
             assert!(!mark.supports_predictors(target));
             mark.predictors[0] = target - 1;
             assert!(!mark.supports_predictors(target));
@@ -1214,15 +1105,17 @@ mod rollback_tests {
         let restore = body(source, "fn restore(&self, mark: Option<MarkSlot>");
         let missing = restore.find("restores exact snapshots with their GDN state")
             .expect("restore requires the exact mark");
-        let units = restore.find("len.div_ceil(UNIT_ROWS) > placement.units.len()")
+        let install = body(source, "fn restore_mark(");
+        let units = install.find("len.div_ceil(UNIT_ROWS) <= placement.units.len()")
             .expect("restore validates the destination extent");
-        let write = restore.find("self.move_mark(slot, placement.slot, false)?")
+        let write = install.find("self.move_mark(slot, placement.slot, len, span.is_some(), false)")
             .expect("restore installs the mark");
-        assert!(missing < write && units < write, "restore must validate before writing state");
+        assert!(missing < restore.find("self.restore_mark(slot, None, placement, len)?").expect("restore delegates")
+            && units < write, "restore must validate before writing state");
         let restore_with = body(source, "fn restore_with(");
         let metadata = restore_with.find("saved.target != plan.resume()")
             .expect("restore_with validates the saved frontier");
-        let delegate = restore_with.find("self.restore(Some(*slot), placement, plan.resume())?")
+        let delegate = restore_with.find("self.restore_mark(*slot, saved.ring, placement, plan.resume())?")
             .expect("restore_with delegates after validation");
         assert!(metadata < delegate);
         assert!(!source.contains("fn discard("), "Qwen4 relies on the fresh cold placement, not a discard");
@@ -1263,5 +1156,601 @@ mod rollback_tests {
         assert_ne!(id1, id2);
         assert!(id1.to_string().contains("/rht128="));
         assert!(id2.to_string().contains("/rht128="));
+    }
+
+    #[test]
+    fn qwen4_kv_tier_spark_mapper_parity_vaulted_marks_frontier_and_corruption_fail_closed()
+    -> anyhow::Result<()> {
+        use super::{Frontier, MarkLayout, BLOCK_KEY_BYTES, POOL_PAGE_BYTES};
+        use crate::families::qwen4::engine::{PAGE_ROWS, UNIT_PAGES, UNIT_ROWS};
+        use crate::shared::kv_paging::{
+            build_shared_kv_tier_runtime, BeginRestoreOutcome, EvictStepResult,
+            InMemoryMarkSideVault, KvPagingError, MarkSideVault, MarkVaultFault,
+            PrefixFamilyPageMapper, RestoreCompletion, TierHealth,
+        };
+        use crate::shared::memory::device::{Allocation, Device};
+        use crate::shared::memory::Tag;
+        use crate::shared::prefix::{HostCopyEngine, KvTierModeArg, PrefixArgs};
+        use cuteafd_core::prefix::{
+            FamilyKvTierSpec, KvTierPageKind, OpenPageRows, ReuseRule,
+        };
+        use cuteafd_core::remote_arena::{
+            DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN,
+        };
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_engine::reserve::{KvReserve, ReserveConfig};
+        use cuteafd_engine::prefix::{
+            validate_family_kv_tier_spec, After, BoxError, FamilyLayout, Mark, MarkSlot,
+            MarkStore, PrefixCache, PrefixConfig, PrefixFamily, RestoreCandidate, RestoreContext,
+            RestorePlan, SnapshotKind, TailCopy,
+        };
+        use cuteafd_hostcache::copy::DeviceRange;
+        use cuteafd_loader_qwen4::{
+            families::qwen4::Qwen4Attention,
+            families::qwen4::Qwen4Config,
+            placement::families::qwen4::{dual_owners, qwen4_spark_kv_components},
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+
+        // Tiny Qwen4 config (8 layers -> 2 full layers + 6 GDN layers across 2 GPUs).
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(8))?;
+
+        // Synthetic Qwen4Prefix harness using the EXACT `Allocation::dmabuf_exportable_exact_raw`
+        // root KV arena + `Allocation::view` records/pools layout, `MarkLayout` multi-owner mark
+        // arenas, `Frontier` metadata, and `Qwen4Prefix::kv_tier_spec` contract!
+        struct Qwen4KvHarness<'a> {
+            library: &'a cuteafd_ffi::NativeLibrary,
+            kv_arenas: Vec<Rc<Allocation<'a>>>,
+            /// Per full layer: (owner_gpu, kv_view, pool_view, unit_kv_bytes).
+            paged: Vec<(usize, Rc<Allocation<'a>>, Rc<Allocation<'a>>, usize)>,
+            mark_arenas: Vec<Rc<Allocation<'a>>>,
+            live_state: Vec<Rc<Allocation<'a>>>,
+            mark_layout: MarkLayout,
+            pages: usize,
+            slots: usize,
+            bms: bool,
+            kv_format: GqaRowServingLayout,
+        }
+
+        impl<'a> Qwen4KvHarness<'a> {
+            fn new(
+                library: &'a cuteafd_ffi::NativeLibrary,
+                cfg: &Qwen4Config,
+                owners: &[usize],
+                heads: bool,
+                kv_format: GqaRowServingLayout,
+                pages: usize,
+                slots: usize,
+                dmabuf_kv: bool,
+            ) -> anyhow::Result<Self> {
+                let rank_cfg = if heads { cfg.tp2_half()? } else { cfg.clone() };
+                let kv_page_bytes = rank_cfg.kv_page_bytes(kv_format);
+                let unit_kv_bytes = UNIT_PAGES * kv_page_bytes;
+                let records = pages * unit_kv_bytes;
+                let pooled = pages * POOL_PAGE_BYTES;
+                let logical = records + pooled;
+                let mut kv_arenas = Vec::new();
+                let mut paged = Vec::new();
+                let dev0 = Device { library, id: 0 };
+
+                let layer_entries: Vec<usize> = if heads {
+                    let full_count = cfg
+                        .attention
+                        .iter()
+                        .filter(|&&a| a == Qwen4Attention::Full)
+                        .count();
+                    let mut v = vec![0usize; full_count];
+                    v.extend(std::iter::repeat_n(1usize, full_count));
+                    v
+                } else {
+                    cfg.attention
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &a)| (a == Qwen4Attention::Full).then_some(owners[i]))
+                        .collect()
+                };
+                for gpu in layer_entries {
+                    let arena = if dmabuf_kv {
+                        let raw = logical + DMABUF_AFFINE_OVERALLOC_BYTES;
+                        let alloc = Rc::new(Allocation::dmabuf_exportable_exact_raw(
+                            dev0,
+                            logical,
+                            raw,
+                            Tag::kv("qwen4/kv-arena"),
+                        )?);
+                        assert_eq!(alloc.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                        assert_eq!(alloc.raw_buffer().bytes, raw);
+                        library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+                        alloc
+                    } else {
+                        let alloc = Rc::new(Allocation::new(dev0, logical, Tag::kv("qwen4/kv-arena"))?);
+                        library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+                        alloc
+                    };
+                    let kv_view = Rc::new(Allocation::view(&arena, 0, records)?);
+                    let pool_view = Rc::new(Allocation::view(&arena, records, pooled)?);
+                    kv_arenas.push(arena);
+                    paged.push((gpu, kv_view, pool_view, unit_kv_bytes));
+                }
+
+                // Mark regions: GDN state + PLE conv + index tail (+ BMS open page when BMS).
+                let bms = kv_format.bms_layout().is_some();
+                let mut regions = vec![(0i32, 4096usize), (0i32, 1024usize), (0i32, 2048usize)];
+                if bms {
+                    regions.push((0i32, PAGE_ROWS * BLOCK_KEY_BYTES));
+                }
+                let mark_layout = MarkLayout::new(&regions)?;
+                let mut mark_arenas = Vec::new();
+                let mut live_state = Vec::new();
+                for &(_, stride) in &mark_layout.owners {
+                    let a = Rc::new(Allocation::new(dev0, slots * stride, Tag::prefix("qwen4/prefix-marks"))?);
+                    library.cuda_zero_bytes(a.buffer, a.buffer.bytes)?;
+                    mark_arenas.push(a);
+                    // 2 active sequence slots (slot 0 src, slot 1 dst).
+                    let l = Rc::new(Allocation::new(dev0, 2 * stride, Tag::kv("qwen4/live-state"))?);
+                    library.cuda_zero_bytes(l.buffer, l.buffer.bytes)?;
+                    live_state.push(l);
+                }
+                Ok(Self {
+                    library,
+                    kv_arenas,
+                    paged,
+                    mark_arenas,
+                    live_state,
+                    mark_layout,
+                    pages,
+                    slots,
+                    bms,
+                    kv_format,
+                })
+            }
+
+            fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+                let mut out = self.kv_arenas.clone();
+                out.extend(self.mark_arenas.iter().cloned());
+                out
+            }
+
+            fn live_buf(&self, seq_slot: usize) -> anyhow::Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+                let stride = self.mark_layout.owners[0].1;
+                crate::shared::prefix::view(self.live_state[0].buffer, seq_slot * stride, stride)
+            }
+
+            fn mark_buf(&self, slot: MarkSlot) -> anyhow::Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+                let stride = self.mark_layout.owners[0].1;
+                crate::shared::prefix::view(
+                    self.mark_arenas[0].buffer,
+                    slot.0 as usize * stride,
+                    stride,
+                )
+            }
+        }
+
+        #[derive(Clone)]
+        struct HarnessPlacement {
+            units: Vec<u32>,
+            slot: usize,
+            len: usize,
+            restored_frontier: RefCell<Option<Frontier>>,
+        }
+
+        impl PrefixFamily<Frontier> for Qwen4KvHarness<'_> {
+            type Placement = HarnessPlacement;
+            fn write_frontier(&self, len: usize) -> usize {
+                if self.bms {
+                    cuteafd_core::bms_write_frontier(len)
+                } else {
+                    len
+                }
+            }
+            fn kv_tier_spec(&self) -> FamilyKvTierSpec {
+                FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+                    "qwen4",
+                    KvTierPageKind::GqaHybridWithMarks,
+                    UNIT_ROWS as u16,
+                    false,
+                    false,
+                )
+            }
+            fn layout(&self) -> FamilyLayout {
+                let page_bytes: usize = self
+                    .paged
+                    .iter()
+                    .map(|(_, _, _, uk)| uk + POOL_PAGE_BYTES)
+                    .sum();
+                FamilyLayout {
+                    open_page: OpenPageRows::of(self.bms, true),
+                    page_rows: UNIT_ROWS,
+                    pages: self.pages,
+                    page_bytes,
+                    mark_bytes: self.mark_layout.bytes,
+                    draft_bytes: 0,
+                    draft_page_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: Default::default(),
+                }
+            }
+            fn pages<'p>(&self, p: &'p HarnessPlacement) -> &'p [u32] {
+                &p.units
+            }
+            fn extend_pages(&self, p: &mut HarnessPlacement, units: &[u32]) -> Result<(), BoxError> {
+                p.units.extend_from_slice(units);
+                Ok(())
+            }
+            fn commit_point(&self, p: &HarnessPlacement) -> usize {
+                p.len
+            }
+            fn capture_meta(&self, _p: &HarnessPlacement, len: usize) -> Result<Frontier, BoxError> {
+                Ok(Frontier { target: len, predictors: Vec::new(), pending: false, ring: None })
+            }
+            fn restore_with(
+                &self,
+                mark: Option<&Mark>,
+                saved: Option<&Frontier>,
+                p: &mut HarnessPlacement,
+                plan: &RestorePlan,
+                _ctx: &RestoreContext<'_>,
+            ) -> Result<(), BoxError> {
+                let saved = saved.ok_or("Qwen snapshot frontier metadata absent")?;
+                if saved.target != plan.resume() || !saved.valid_predictors(false) {
+                    return Err("Qwen snapshot frontier metadata mismatch".into());
+                }
+                let Some(Mark::Slot(slot)) = mark else {
+                    return Err("Qwen snapshot mark absent".into());
+                };
+                self.restore(Some(*slot), p, plan.resume())?;
+                *p.restored_frontier.borrow_mut() = Some(saved.clone());
+                Ok(())
+            }
+            fn capture(&self, slot: MarkSlot, p: &HarnessPlacement, _len: usize) -> Result<(), BoxError> {
+                let src = self.live_buf(p.slot)?;
+                let dst = self.mark_buf(slot)?;
+                let mut host = vec![0u8; src.bytes];
+                self.library.copy_d2h_quiescent(&mut host, src)?;
+                self.library.copy_h2d(dst, &host)?;
+                Ok(())
+            }
+            fn restore(&self, mark: Option<MarkSlot>, p: &mut HarnessPlacement, len: usize) -> Result<(), BoxError> {
+                let slot = mark.ok_or("missing mark")?;
+                let src = self.mark_buf(slot)?;
+                let dst = self.live_buf(p.slot)?;
+                let mut host = vec![0u8; src.bytes];
+                self.library.copy_d2h_quiescent(&mut host, src)?;
+                self.library.copy_h2d(dst, &host)?;
+                p.len = len;
+                Ok(())
+            }
+            fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+                for &(_, ref kv, ref pool, uk) in &self.paged {
+                    let from_k = crate::shared::prefix::view(kv.buffer, copy.from as usize * uk, uk)?;
+                    let to_k = crate::shared::prefix::view(kv.buffer, copy.to as usize * uk, uk)?;
+                    let mut buf = vec![0u8; uk];
+                    self.library.copy_d2h_quiescent(&mut buf, from_k)?;
+                    self.library.copy_h2d(to_k, &buf)?;
+                    let from_p = crate::shared::prefix::view(pool.buffer, copy.from as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?;
+                    let to_p = crate::shared::prefix::view(pool.buffer, copy.to as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?;
+                    let mut pbuf = vec![0u8; POOL_PAGE_BYTES];
+                    self.library.copy_d2h_quiescent(&mut pbuf, from_p)?;
+                    self.library.copy_h2d(to_p, &pbuf)?;
+                }
+                Ok(())
+            }
+            fn drain(&self) -> Result<(), BoxError> {
+                Ok(())
+            }
+            fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+                self.paged
+                    .iter()
+                    .flat_map(|(_, kv, pool, uk)| {
+                        let k = crate::shared::prefix::view(kv.buffer, page as usize * uk, *uk).unwrap();
+                        let p = crate::shared::prefix::view(
+                            pool.buffer,
+                            page as usize * POOL_PAGE_BYTES,
+                            POOL_PAGE_BYTES,
+                        )
+                        .unwrap();
+                        [
+                            DeviceRange { addr: k.ptr as u64, bytes: k.bytes },
+                            DeviceRange { addr: p.ptr as u64, bytes: p.bytes },
+                        ]
+                    })
+                    .collect()
+            }
+            fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
+                let stride = self.mark_layout.owners[0].1;
+                self.mark_layout
+                    .regions
+                    .iter()
+                    .map(|&(owner, off, bytes)| {
+                        let b = crate::shared::prefix::view(
+                            self.mark_arenas[owner].buffer,
+                            slot.0 as usize * stride + off,
+                            bytes,
+                        )
+                        .unwrap();
+                        DeviceRange { addr: b.ptr as u64, bytes: b.bytes }
+                    })
+                    .collect()
+            }
+        }
+
+        // 1. 1:1 `PrefixFamilyPageMapper::from_family_with_devices` parity with
+        //    `qwen4_spark_kv_components` across 1-GPU Whole, 2-GPU Layers, and 2-GPU Heads
+        //    for BOTH non-BMS (Fp8) and BMS (I4m)!
+        for (owners, heads, kv_format) in [
+            (vec![0; cfg.layers], false, GqaRowServingLayout::Fp8),
+            (vec![0; cfg.layers], false, GqaRowServingLayout::I4m),
+            (dual_owners(cfg.layers), false, GqaRowServingLayout::Fp8),
+            (vec![0; cfg.layers], true, GqaRowServingLayout::Fp8),
+            (vec![0; cfg.layers], true, GqaRowServingLayout::I4m),
+        ] {
+            let h = Qwen4KvHarness::new(&library, &cfg, &owners, heads, kv_format, 4, 3, true)?;
+            validate_family_kv_tier_spec(&h.kv_tier_spec(), h.layout())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let ranges: Vec<(i32, u64, u64)> = h
+                .paged
+                .iter()
+                .flat_map(|&(gpu, ref kv, ref pool, _)| {
+                    let g = gpu as i32;
+                    [
+                        (g, kv.buffer.ptr as u64, kv.buffer.ptr as u64 + kv.buffer.bytes as u64),
+                        (g, pool.buffer.ptr as u64, pool.buffer.ptr as u64 + pool.buffer.bytes as u64),
+                    ]
+                })
+                .collect();
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(&h, |r| {
+                ranges
+                    .iter()
+                    .find(|&&(_, s, e)| r.addr >= s && r.addr + r.bytes as u64 <= e)
+                    .map(|&(d, _, _)| d)
+                    .ok_or_else(|| KvPagingError::Rejected("unmapped".into()))
+            })?;
+            let expected = qwen4_spark_kv_components(&cfg, &owners, heads, kv_format)?;
+            assert_eq!(
+                mapper.component_specs(),
+                expected,
+                "heads={heads} kv_format={kv_format:?}: live mapper must match qwen4_spark_kv_components 1:1"
+            );
+        }
+
+        // 2. End-to-end `KvTierRuntime` (HostDdr5) vaulted positional-mark + `Frontier` metadata
+        //    round-trip (non-BMS Fp8 & BMS I4m) + [UNQUALIFIED_WORK] + corruption/truncation/
+        //    length-mismatch fail-closed checks!
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == UNQUALIFIED_WORK_TARGET {
+                    self.0.lock().unwrap().push(format!("{event:?}"));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        for kv_format in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I4m] {
+            let h = Qwen4KvHarness::new(&library, &cfg, &vec![0; cfg.layers], false, kv_format, 4, 3, false)?;
+            let mut prefix_args = PrefixArgs::sidecar_device_only(1);
+            prefix_args.kv_tier = KvTierModeArg::HostDdr5;
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 64 << 20;
+            let host_engine = HostCopyEngine::registered_owned(&library, h.snapshot_owners())?;
+            let host = HostCopyEngine::prepare_for_kv_tier(prefix_args.kv_tier, Some((host_cfg, host_engine)))?;
+            let mut cache: PrefixCache<HostCopyEngine<'_>, Frontier> = PrefixCache::new(
+                h.layout(),
+                PrefixConfig { entries: 4, mark_slots: 3, keep_logits: true, min_tokens: 1 },
+                host,
+            )?;
+
+            // Off emits 0 warnings; HostDdr5 emits exactly 1 [UNQUALIFIED_WORK].
+            let mut off_args = PrefixArgs::sidecar_device_only(1);
+            off_args.kv_tier = KvTierModeArg::Off;
+            let off_events = Arc::new(Mutex::new(Vec::new()));
+            let off_rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&off_events)), || {
+                build_shared_kv_tier_runtime(&off_args, &h, &mut cache)
+            })?;
+            assert!(off_rt.is_none() && off_events.lock().unwrap().is_empty());
+
+            let on_events = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&on_events)), || {
+                build_shared_kv_tier_runtime(&prefix_args, &h, &mut cache)
+            })?
+            .expect("Qwen4 HostDdr5 KvTierRuntime");
+            assert_eq!(on_events.lock().unwrap().len(), 1);
+            assert!(on_events.lock().unwrap()[0].contains(UNQUALIFIED_WORK_MARKER));
+
+            // Populate 340 tokens (1 full 256-row unit + 1 sealed 64-row BMS page + 20 open rows) + distinct GDN/PLE/BMS mark bytes.
+            let len = UNIT_ROWS + PAGE_ROWS + 20;
+            let tokens: Vec<u32> = (500..500 + len as u32).collect();
+            let src = cache
+                .admit_cold(&h, len, len, |units| HarnessPlacement {
+                    units,
+                    slot: 0,
+                    len,
+                    restored_frontier: RefCell::new(None),
+                })?
+                .placement;
+            let mut expected_kv = Vec::new();
+            for (li, &(_, ref kv, ref pool, uk)) in h.paged.iter().enumerate() {
+                for (ui, &u) in src.units.iter().enumerate() {
+                    let kdata: Vec<u8> = (0..uk).map(|i| ((i * 3 + li * 11 + ui * 7) % 251) as u8 + 1).collect();
+                    let pdata: Vec<u8> = (0..POOL_PAGE_BYTES).map(|i| ((i * 5 + li * 13 + ui * 9) % 251) as u8 + 1).collect();
+                    library.copy_h2d(crate::shared::prefix::view(kv.buffer, u as usize * uk, uk)?, &kdata)?;
+                    library.copy_h2d(crate::shared::prefix::view(pool.buffer, u as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?, &pdata)?;
+                    expected_kv.push((kdata, pdata));
+                }
+            }
+            let expected_mark: Vec<u8> = (0..h.mark_layout.bytes)
+                .map(|i| ((i * 17 + 19) % 251) as u8 + 1)
+                .collect();
+            library.copy_h2d(h.live_buf(0)?, &expected_mark)?;
+            assert!(cache.capture(&h, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+            cache.release(&h, &src.units)?;
+
+            // Evict ALL 4 device units -> snapshot + mark + Frontier vaulted to Host DDR5!
+            assert_eq!(rt.ensure_free_pages(&mut cache, &h, 4, None)?, EvictStepResult::Sufficient);
+            assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
+            assert_eq!(cache.stats().entries_prompt + cache.stats().entries_turn, 0);
+
+            // Poison ALL GPU buffers (KV arenas, live state, mark arenas).
+            for arena in &h.kv_arenas {
+                library.copy_h2d(arena.buffer, &vec![0xCCu8; arena.buffer.bytes])?;
+            }
+            for live in &h.live_state {
+                library.copy_h2d(live.buffer, &vec![0xDDu8; live.buffer.bytes])?;
+            }
+            for ma in &h.mark_arenas {
+                library.copy_h2d(ma.buffer, &vec![0xEEu8; ma.buffer.bytes])?;
+            }
+
+            // Restore from Host DDR5 vault -> verify bit-identical KV, mark, AND Frontier metadata!
+            let mut query = tokens.clone();
+            query.push(999);
+            let hit = rt
+                .match_vaulted_prefix(&query, &[], true, &h.record_format(), None)
+                .expect("Qwen4 vaulted snapshot match");
+            let mut reserve = KvReserve::new(ReserveConfig::new(UNIT_ROWS, 0, -1, 1024).unwrap(), UNIT_ROWS);
+            let lease = reserve.lease(query.len(), 16, 1, 1024).unwrap();
+            let BeginRestoreOutcome::Admitted {
+                conversation_id,
+                mut placement,
+                ..
+            } = rt.begin_vaulted_restore(
+                &mut cache,
+                &h,
+                &mut reserve,
+                &[],
+                &lease,
+                None,
+                false,
+                hit.snapshot_id,
+                |card_pages| HarnessPlacement {
+                    units: card_pages,
+                    slot: 1,
+                    len: 0,
+                    restored_frontier: RefCell::new(None),
+                },
+            )?
+            else {
+                anyhow::bail!("expected Admitted restore");
+            };
+            let mut ready = None;
+            for _ in 0..8 {
+                let rep = rt.poll_and_step(&mut cache, &h)?;
+                if let Some(c) = rep.completions.into_iter().next() {
+                    ready = Some(c);
+                    break;
+                }
+            }
+            let Some(RestoreCompletion::Ready { conversation_id: done_id, resume, meta, .. }) = ready
+            else {
+                anyhow::bail!("expected Ready completion");
+            };
+            assert_eq!((done_id, resume), (conversation_id, len));
+            let plan = RestorePlan::under(
+                cache.layout().reuse(),
+                RestoreCandidate {
+                    common: resume,
+                    snapshot_end: resume,
+                    target_end: query.len(),
+                    resume,
+                    media: &[],
+                    saved_media: &[],
+                },
+            );
+            let ctx = RestoreContext {
+                native_tokens: &query,
+                media: &[],
+                approximate_from: None,
+            };
+            rt.apply_ready_restore(
+                conversation_id,
+                &mut cache,
+                &h,
+                &mut placement,
+                meta.as_ref(),
+                &plan,
+                &ctx,
+            )?;
+            let dst = placement;
+            assert_eq!((resume, dst.len), (len, len));
+            let frontier = dst.restored_frontier.borrow().clone().expect("restored Frontier metadata");
+            assert_eq!(frontier.target, len);
+            assert!(frontier.predictors.is_empty() && !frontier.pending && frontier.ring.is_none());
+
+            let mut restored_mark = vec![0u8; h.mark_layout.bytes];
+            library.copy_d2h_quiescent(&mut restored_mark, h.live_buf(1)?)?;
+            assert_eq!(restored_mark, expected_mark, "kv_format={kv_format:?}: vaulted mark mismatch");
+            let mut idx = 0usize;
+            for &(_, ref kv, ref pool, uk) in &h.paged {
+                for &u in &dst.units {
+                    let mut got_k = vec![0u8; uk];
+                    let mut got_p = vec![0u8; POOL_PAGE_BYTES];
+                    library.copy_d2h_quiescent(&mut got_k, crate::shared::prefix::view(kv.buffer, u as usize * uk, uk)?)?;
+                    library.copy_d2h_quiescent(&mut got_p, crate::shared::prefix::view(pool.buffer, u as usize * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?)?;
+                    assert_eq!(got_k, expected_kv[idx].0);
+                    assert_eq!(got_p, expected_kv[idx].1);
+                    idx += 1;
+                }
+            }
+            cache.release(&h, &dst.units)?;
+
+            // 3. Corruption / truncation / length-mismatch / non-quiescent fault fail-closed checks
+            //    on `InMemoryMarkSideVault` over Qwen4's exact `mark_segments`.
+            let segs = h.mark_segments(MarkSlot(0));
+            let mark_bytes = h.mark_layout.bytes;
+            let mut vault = InMemoryMarkSideVault::new(
+                mark_bytes,
+                (mark_bytes * 2) as u64,
+                |r| Ok(vec![0x5Au8; r.bytes]),
+                |_, _| Ok(()),
+            )?;
+            let handle = vault.capture_mark(&mut cache, &segs)?;
+            // Empty / truncated / oversized capture segments fail closed.
+            assert!(matches!(vault.capture_mark(&mut cache, &[]), Err(KvPagingError::Rejected(_))));
+            let mut trunc = segs.clone();
+            trunc[0].bytes -= 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &trunc), Err(KvPagingError::Rejected(_))));
+            let mut over = segs.clone();
+            over[0].bytes += 1;
+            assert!(matches!(vault.capture_mark(&mut cache, &over), Err(KvPagingError::Rejected(_))));
+            // Truncated handle bytes, corrupted/stale generation, and length-mismatched restore fail closed.
+            let mut bad_len = handle;
+            bad_len.bytes -= 1;
+            assert!(matches!(vault.restore_mark(&mut cache, bad_len, &segs), Err(KvPagingError::Rejected(_))));
+            let mut stale_gen = handle;
+            stale_gen.generation = stale_gen.generation.wrapping_add(1);
+            assert!(matches!(vault.restore_mark(&mut cache, stale_gen, &segs), Err(KvPagingError::Rejected(_))));
+            assert!(matches!(vault.restore_mark(&mut cache, handle, &trunc), Err(KvPagingError::Rejected(_))));
+            // Non-quiescent restore fault quarantines slot and marks tier Down fail-closed.
+            *vault.fault_handle().lock().unwrap() = Some(MarkVaultFault::FailNextRestore {
+                quiescent: false,
+                reason: "injected Qwen4 mark DMA fault".into(),
+            });
+            assert!(matches!(
+                vault.restore_mark(&mut cache, handle, &segs),
+                Err(KvPagingError::Transport { quiescent: false, .. })
+            ));
+            assert!(matches!(
+                <InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>, Frontier>>::health(&vault),
+                TierHealth::Down { quiescent: false, .. }
+            ));
+            assert_eq!(
+                <InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>, Frontier>>::stats(&vault).quarantined_slots,
+                1
+            );
+        }
+        Ok(())
     }
 }

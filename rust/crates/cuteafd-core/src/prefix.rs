@@ -503,6 +503,37 @@ pub fn mark_slots_with_host(lanes: u64, entries: u64, slot_bytes: u64, budget_by
     else { mark_slots_for(lanes, entries, slot_bytes, budget_bytes) }
 }
 
+/// Whether prefix marks hold the drafter's context (`--prefix-draft`), so that a request that goes on from a snapshot
+/// drafts with what the drafter had seen. Without it the drafter starts empty at the restored row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrefixDraft {
+    /// With a host tier, where marks cost main memory: on the cards only the staging marks grow. The setting counts, not
+    /// what it comes to, because the size of a mark decides whether an automatic host tier fits: if it does not, the marks
+    /// on the cards are larger and fewer.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+impl PrefixDraft {
+    /// Whether a launch with (`host`) or without a host tier keeps the context.
+    pub const fn keeps(self, host: bool) -> bool {
+        match self { Self::Auto => host, Self::On => true, Self::Off => false }
+    }
+}
+impl std::str::FromStr for PrefixDraft {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text { "auto" => Ok(Self::Auto), "on" => Ok(Self::On), "off" => Ok(Self::Off),
+            _ => Err(format!("{text:?} is neither auto, on nor off")) }
+    }
+}
+impl std::fmt::Display for PrefixDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::Auto => "auto", Self::On => "on", Self::Off => "off" })
+    }
+}
+
 /// Where a family's snapshots keep a BMS open page's staged rows (RFC #402 C4, C6). An open
 /// page's rows live in the request's BF16 staging slot until the page seals, not in its pool
 /// page, so a snapshot ending inside an open page is only whole if its positional mark carries
@@ -1357,6 +1388,15 @@ mod staging_tests {
         }
     }
     #[test]
+    fn marks_keep_the_drafter_with_a_host_tier_unless_told_otherwise() {
+        for (text, with, without) in [("auto", true, false), ("on", true, true), ("off", false, false)] {
+            let option: PrefixDraft = text.parse().unwrap();
+            assert_eq!((option.keeps(true), option.keeps(false), option.to_string().as_str()), (with, without, text));
+        }
+        assert_eq!(PrefixDraft::default(), PrefixDraft::Auto);
+        assert!("yes".parse::<PrefixDraft>().is_err());
+    }
+    #[test]
     fn host_working_set_is_constant_and_host_off_is_legacy() {
         for lanes in [1, 2, 8, 16, 128] {
             for entries in [0, 1, 20, 128] {
@@ -1838,10 +1878,10 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         page_kind: KvTierPageKind::MlaHybridWithMarks,
         uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
-        supports_kv_tier_host_ddr5: false,
-        supports_kv_tier_spark: false,
+        supports_kv_tier_host_ddr5: true,
+        supports_kv_tier_spark: true,
         requires_host_mark_budget: true,
-        summary_reason: "hy4_flash carries positional SWA-512 ring marks (and optional BMS open-page marks); family KV-tier wiring is not yet implemented (#1521)",
+        summary_reason: "hy4_flash supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted SWA-512 ring, pending-indexer, and optional BMS open-page positional marks bounded within HOST_CACHE_BYTES (Uniform 1-GPU / 2-GPU Heads & Layers and Parity 2-GPU ContextSplit; DFly2 drafter is stateless across prefix marks; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "inkling2",
@@ -1878,10 +1918,10 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         page_kind: KvTierPageKind::GqaHybridWithMarks,
         uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
-        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_host_ddr5: true,
         supports_kv_tier_spark: false,
         requires_host_mark_budget: true,
-        summary_reason: "lfm3 carries positional short-conv recurrent marks (and optional BMS open-page marks); family KV-tier wiring is not yet implemented (#1521)",
+        summary_reason: "lfm3 supports opt-in KV_TIER=host-ddr5|ddr5 with vaulted short-conv, SWA-ring, and optional BMS open-page positional marks bounded within HOST_CACHE_BYTES on 1x/2x RTX (no Spark peers; KV_TIER=spark|spark-ddr5 and ELASTIC_VMM=on fail closed; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "ling3",
@@ -1898,10 +1938,10 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         page_kind: KvTierPageKind::MlaHybridWithMarks,
         uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
-        supports_kv_tier_host_ddr5: false,
-        supports_kv_tier_spark: false,
+        supports_kv_tier_host_ddr5: true,
+        supports_kv_tier_spark: true,
         requires_host_mark_budget: true,
-        summary_reason: "ling33 carries positional recurrent, conv-tail, open-block, and optional BMS/draft-ring marks; family KV-tier wiring is not yet implemented (#1521)",
+        summary_reason: "ling33 supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted KDA recurrent, conv-tail, CSA open-block, optional BMS open-page, and optional dSpark window-ring positional marks bounded within HOST_CACHE_BYTES (1-GPU Whole and 2-GPU Layers; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "mimo_v2",
@@ -1968,10 +2008,10 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         page_kind: KvTierPageKind::GqaHybridWithMarks,
         uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
-        supports_kv_tier_host_ddr5: false,
-        supports_kv_tier_spark: false,
+        supports_kv_tier_host_ddr5: true,
+        supports_kv_tier_spark: true,
         requires_host_mark_budget: true,
-        summary_reason: "qwen4 carries positional GDN recurrent marks and Frontier metadata (and optional BMS open-page marks); family KV-tier wiring is not yet implemented (#1521)",
+        summary_reason: "qwen4 (qwen4 / qwen4_moe) supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted GDN/PLE/index-tail (+ optional BMS open-page) positional marks and Frontier metadata bounded within HOST_CACHE_BYTES when native MTP is off (--mtp 0), warm DFlash2 rings (--qwen4-moe-prefix-draft) are off, and ELASTIC_VMM=off (draft-off and cold DFlash2 supported; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "step5",

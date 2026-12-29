@@ -271,21 +271,8 @@ impl<'a> UnitOwner<'a> {
     }
     fn allocate(stream:Rc<Stream<'a>>,layout:UnitLayout,decode:bool)->Result<Self> {
         let mut buffers = BTreeMap::new();
-        // Pair `expert_wire` ahead of `expert_output` in one backing on prefill units
-        // (`!decode`) whose wire plane meets the 1 MiB in-place threshold so odd-KiB wire
-        // tails (e.g. unit=2752 -> 3072 mod 4096) are strictly contained inside one
-        // physical allocation for host-page RDMA registration (`#857`). Both planes exceed
-        // SM120's 1 MiB independent-block threshold whenever `wire >= IN_PLACE_MIN_BYTES`,
-        // so `round_2MiB(wire + output) <= round_2MiB(wire) + round_2MiB(output)` (never
-        // exceeding planned backing), while decode and sub-1-MiB diagnostic units stay unpaired.
-        let pair_wire = !decode
-            && layout.buffers.get("expert_wire").is_some_and(|&bytes| {
-                bytes >= crate::shared::spark_waves::IN_PLACE_MIN_BYTES && bytes % 256 == 0
-            })
-            && layout.buffers.contains_key("expert_output");
-        if pair_wire {
-            let wire_bytes = layout.buffers["expert_wire"];
-            let output_bytes = layout.buffers["expert_output"];
+        let pair = layout.expert_pair(decode);
+        if let Some((wire_bytes, output_bytes)) = pair {
             let total = wire_bytes.checked_add(output_bytes)
                 .context("Inkling unit wire/output pair overflow")?;
             let pair = Rc::new(Allocation::new(stream.device, total, Tag::workspace("inkling2/unit"))?);
@@ -293,7 +280,7 @@ impl<'a> UnitOwner<'a> {
             buffers.insert("expert_output".into(), Allocation::view(&pair, wire_bytes, output_bytes)?);
         }
         for (name, &bytes) in &layout.buffers {
-            if pair_wire && matches!(name.as_str(), "expert_wire" | "expert_output") { continue; }
+            if pair.is_some() && matches!(name.as_str(), "expert_wire" | "expert_output") { continue; }
             buffers.insert(name.clone(), Allocation::new(stream.device, bytes, Tag::workspace("inkling2/unit"))?);
         }
         let make_plane = |name: &str| {
@@ -659,7 +646,7 @@ mod packed_tests {
         cfg.local = vec![true, false];
         // Unit=2752 has the 1 KiB tail landmine (2752 * 4752 = 13,077,504 = 3072 mod 4096);
         // pairing expert_wire ahead of expert_output on prefill units resolves it with
-        // <= planned backing, preserves exact separate inventory receipts, and keeps decode unpaired.
+        // exactly the planned backing, preserves exact separate inventory receipts, and keeps decode unpaired.
         let layout = UnitLayout::serving_format(&cfg, 2752, 2752,
             cuteafd_loader_inkling2::families::inkling2::DEFAULT_KV, 2)?;
         assert_eq!(layout.buffers["expert_wire"] % 4096, 3072);

@@ -74,6 +74,8 @@ pub fn admit(checkpoint: &Checkpoint, cfg: &Inkling2Config, target: &Coordinator
         name: "inkling2/head".into(), process: "coordinator".into(), thread: "golden".into(),
         location: Location::coordinator(0), gemm: head.gemm(), lt: head.lt(), lifetime: Lifetime::TARGET,
         activation: Activation::always() }], 1, PhaseOrder::TARGET_THEN_DRAFT)?);
+    contract.components.extend(cuteafd_loader_inkling2::placement::families::inkling2::expert_pair_tail(
+        unit, false, "unit", Location::coordinator(0), 1)?);
     fixed_request_tails(&mut contract.components, 1, &[])?;
     contract.add_driver_page_tables();
     let facts = contract.facts(&[0, 0], 1)?;

@@ -1,5 +1,6 @@
 //! Native LiquidAI LFM3 checkpoint geometry and ModelOpt tensor contract.
 pub mod cache;
+pub use cache::validate_bms_decode_rows;
 pub mod draft;
 pub mod bms_admission;
 pub mod programs;

@@ -697,6 +697,29 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
     monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq0p25")
     with pytest.raises(ValueError, match="unsupported FITQ 2.0 core linear code 'fq0p25'"):
         scopes(bad_core)
+    # GLM-5.4 stock fitq packages also emit rot_out=1 lm_head + model.visual.* matrices,
+    # rot_out=64 kv_a_proj_with_mqa, and fused gate_up/down routed expert records.
+    stock = _glm54_snapshot(tmp_path / "stock-rot-out", ("fq1p5", "fq3"), core_code="fq1p5")
+    stock_manifest_path = stock / "fitq_manifest.json"
+    stock_manifest = json.loads(stock_manifest_path.read_text(encoding="utf-8"))
+    for name, shape, rot_out in (
+        ("lm_head.weight", [154880, 6144], 1),
+        ("model.visual.blocks.0.attn.qkv.weight", [4608, 1536], 1),
+        ("model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight", [576, 6144], 64),
+    ):
+        rec = _fitq2_packed_record(name, "fq6", shape, 0, "core", "L0.in.core.k6144")
+        rec["rot_out"] = rot_out
+        if rot_out == 1:
+            del rec["parts"]["out_signs"]
+        stock_manifest["tensors"][name] = rec
+    stock_manifest_path.write_text(json.dumps(stock_manifest), encoding="utf-8")
+    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq1p5")
+    stock_env = scopes(stock, sparks=2)
+    assert stock_env["CUTEAFD_WIP_GLM54_AOT"] == "ON"
+    assert stock_env["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
+    assert stock_env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == (
+        f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES['M']]}-fitq"
+    )
     monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
     official = tmp_path / "official"
     official.mkdir()

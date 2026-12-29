@@ -77,6 +77,26 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
             );
         }
     }
+    if canonical == "qwen4" {
+        if args.prefix_draft == cuteafd_core::prefix::PrefixDraft::On {
+            anyhow::bail!(
+                "KV_TIER={} on qwen4 does not support --prefix-draft on \
+                 (warm DFlash2 prefix rings are not yet vaulted; use --prefix-draft off or SPECULATOR=off; #1521)",
+                mode.label()
+            );
+        }
+        let mtp_on = !args.no_speculator
+            && args.speculator != "off"
+            && args.speculator != "dflash2"
+            && args.native_mtp_layers > 0;
+        if mtp_on {
+            anyhow::bail!(
+                "KV_TIER={} on qwen4 requires --native-mtp-layers 0 / SPECULATOR=off|dflash2 \
+                 (native MTP drafter KV arena & lagging frontier are not yet vaulted; #1521)",
+                mode.label()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -90,7 +110,7 @@ fn plan_kv_tier_unqualified_warning(
         return None;
     }
     let desc = cuteafd_core::prefix::family_kv_tier_descriptor(family)?;
-    let parity = matches!(desc.family, "hy4" | "glm54")
+    let parity = matches!(desc.family, "hy4" | "hy4_flash" | "glm54")
         && args.rtx == 2
         && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     Some(cuteafd_core::prefix::kv_tier_unqualified_warning(
@@ -245,7 +265,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_prefix_entries: args.prefix_cache_entries.unwrap_or(u64::MAX),
                 mimo_prefix_mark_bytes: args.prefix_cache_mark_mib.checked_mul(1 << 20)
                     .ok_or_else(|| PlanError::InvalidOption { option: "--prefix-cache-mark-mib", reason: "byte budget overflows".into() })?,
-                mimo_prefix_draft: args.mimo_prefix_draft,
+                prefix_draft: args.prefix_draft,
                 mimo_rings: args.mimo_rings,
                 mimo_swa_kv: args.kv.mimo.sliding,
                 mimo_full_kv: args.kv.mimo.full,
@@ -280,8 +300,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 muse_drafter_snapshot: None,
                 glimmer_drafter_snapshot: None,
                 qwen4_moe_drafter_snapshot: None,
-                qwen4_moe_warm_hf_home: args.qwen4_moe_prefix_draft
-                    .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 lfm3_drafter_snapshot: args.drafter_snapshot.clone()
@@ -994,12 +1012,6 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     configured!(draft_context_window, "DRAFT_CONTEXT_WINDOW");
     configured!(prefill_waves, "PREFILL_WAVES");
-    if !args.explicit_settings.contains("qwen4_moe_prefix_draft") {
-        if let Some(value) = get("QWEN4_MOE_PREFIX_DRAFT") {
-            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "QWEN4_MOE_PREFIX_DRAFT must be on or off");
-            args.qwen4_moe_prefix_draft = value == "on";
-        }
-    }
     if args.decode_lanes.is_none() {
         args.decode_lanes = get("DECODE_LANES").map(|v| v.parse().context("DECODE_LANES")).transpose()?;
     }
@@ -1068,6 +1080,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("vision") { if let Some(value) = get("VISION") { args.vision = value.parse().map_err(anyhow::Error::msg)?; } }
     resolve_plan_audio_config(args, cfg)?;
+    if !args.explicit_settings.contains("prefix_draft") {
+        if let Some(value) = get("PREFIX_DRAFT") { args.prefix_draft = value.parse().map_err(|error| anyhow::anyhow!("PREFIX_DRAFT: {error}"))?; }
+    }
     if !args.explicit_settings.contains("host_cache_bytes") {
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
     }
@@ -1905,9 +1920,18 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     validate_plan_kv_tier(&args, family)?;
-    if args.qwen4_moe_prefix_draft {
-        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2" && args.kv.qwen.bms_layout().is_none(),
-            "QWEN4_MOE_PREFIX_DRAFT requires the Qwen4 MoE external DFlash2 non-BMS route");
+    if family == "lfm3" {
+        if args.kv.lfm3.full.bms_layout().is_some() {
+            anyhow::ensure!(
+                args.speculator != "dflash2",
+                "{}",
+                cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS
+            );
+        }
+        cuteafd_loader_lfm3::families::lfm3::validate_bms_decode_rows(
+            args.kv.lfm3.full,
+            args.decode_rows.as_option(),
+        )?;
     }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
@@ -1988,6 +2012,17 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
+    if family == "lfm3" {
+        if args.speculator == "off" {
+            options.draft_length = Some(0);
+        } else if args.speculator == "dflash2" && args.layout {
+            anyhow::ensure!(
+                args.rtx == 1,
+                "{}",
+                cuteafd_loader_lfm3::families::lfm3::draft::ONE_CARD
+            );
+        }
+    }
     let role_inventory = args.files || args.fetch || args.role.is_some();
     // A role's file list names the source as its own snapshot (`attach_snapshots`).
     let view = if role_inventory { view } else {
@@ -2580,7 +2615,7 @@ fn paging_draft_setting(args: &PlanArgs, family: &str,
     } else {
         cfg.get("SPECULATOR").map_or_else(|| !cfg.contains_key("DSPARK"), |v| v == "auto")
     };
-    if !automatic || (family == "ling33" && cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR == "off") {
+    if !automatic {
         return None;
     }
     if matches!(family, "nemochonk" | "qwen4_moe") {
@@ -2632,7 +2667,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     let lfm3_without = (family == "lfm3" && !args.include_speculator).then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
         args.rtx, args.kv.lfm3.full.bms_layout().is_some())).flatten();
     let default = match family {
-        "minimax_m3" | "inkling2" | "ergo" => "dspark",
+        "minimax_m3" | "inkling2" | "ergo" | "ling33" => "dspark",
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
@@ -2649,7 +2684,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                     args.attention.core_view,
                 )?) => "dfly2",
         "glm5" | "glm5_flash" | "glm54" | "muse_spark" | "muse_glimmer" => "dflash2",
-        "ling33" => cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR,
         "lfm3" if lfm3_without.is_none() => "dflash2",
         "qwen3_5" if serde_json::from_slice::<serde_json::Value>(&std::fs::read(snapshot.join("config.json"))?)
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
@@ -2719,7 +2753,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
         args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "muse_glimmer" | "qwen4_moe" | "lfm3") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
-            else if family == "ling33" { "dspark".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
@@ -3392,9 +3425,7 @@ mod tests {
                 let mut auto = request.clone();
                 resolve_speculator(&mut auto, dir, family, &config).unwrap();
                 assert_eq!(auto.speculator, "off", "{family}");
-                if family != "ling33" {
-                    assert_eq!(auto.native_mtp_layers, 0);
-                }
+                assert_eq!(auto.native_mtp_layers, 0, "{family}");
                 assert!(paging_draft_setting(&auto, family, &config).is_none());
             }
             // Leave named requests intact for the family's placement refusal.
@@ -4335,9 +4366,6 @@ mod tests {
         assert_eq!(rings, ["fp8", "bf16", "i8"]);
         for value in rings { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", "i4m"), ("DRAFT_KV_CACHE", value)]).unwrap().ling33_draft.label(), value); }
         for value in ["i4", "i8:i8", "i4m"] { assert!(resolved_kv("ling33", &[("DRAFT_KV_CACHE", value)]).is_err(), "{value}"); }
-        // The launcher's default speculator is the plan's.
-        let line = format!("ling33_auto_speculator={}", cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR);
-        assert_eq!(include_str!("../../../../../scripts/launch/run-family.sh").lines().filter(|found| *found == line).count(), 1, "{line}");
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4911,12 +4939,11 @@ mod tests {
         }
     }
 
-    /// Ling-3.3 drafts only with dSpark, and only when asked: `auto` is the launcher's default. A plan that drafts
-    /// names its rings unless they are FP8, and one that does not names none.
+    /// Ling-3.3 drafts with dSpark on every layout unless it is told not to, as its launcher does (#1396). A plan that
+    /// drafts names its rings unless they are FP8, and one that does not names none.
     #[test]
-    fn a_ling33_plan_drafts_with_dspark_when_asked_and_names_its_rings() {
+    fn a_ling33_plan_drafts_with_dspark_by_default_and_names_its_rings() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8};
-        use cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR;
         let dir = tempfile::tempdir().unwrap();
         let resolved = |speculator: &str, cfg: &[(&str, &str)]| {
             let mut request = args(dir.path(), 0, false);
@@ -4924,10 +4951,26 @@ mod tests {
             let cfg = cfg.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
             resolve_speculator(&mut request, dir.path(), "ling33", &cfg).map(|()| request)
         };
-        assert_eq!(resolved("auto", &[]).unwrap().speculator, AUTO_SPECULATOR);
-        assert_eq!(resolved("auto", &[("SPECULATOR", "dspark")]).unwrap().speculator, "dspark");
-        assert_eq!(resolved("auto", &[("SPECULATOR", "off")]).unwrap().speculator, "off");
-        // A drafter that is named is used, whatever the default is.
+        for rtx in [1, 2] {
+            for sparks in [0, 2] {
+                for (configured, expected) in [(None, "dspark"), (Some("auto"), "dspark"), (Some("dspark"), "dspark"), (Some("off"), "off")] {
+                    let mut request = args(dir.path(), sparks, false);
+                    (request.rtx, request.speculator) = (rtx, "auto".into());
+                    let cfg = configured.map(|value| ("SPECULATOR".to_string(), value.to_string())).into_iter().collect();
+                    resolve_speculator(&mut request, dir.path(), "ling33", &cfg).unwrap();
+                    assert_eq!(request.speculator, expected, "{rtx} RTX, {sparks} Sparks, {configured:?}");
+                }
+            }
+        }
+        let mut disabled = args(dir.path(), 0, false);
+        disabled.no_speculator = true;
+        resolve_speculator(&mut disabled, dir.path(), "ling33", &Default::default()).unwrap();
+        assert_eq!(disabled.speculator, "off");
+        // The launcher resolves an unset key and `auto` to the same drafter.
+        let launcher = include_str!("../../../../../scripts/launch/run-family.sh");
+        let rule = launcher.lines().skip_while(|line| !line.starts_with("if [[ \"$family\" == ling33 && ( -z \"$speculator\"")).nth(1);
+        assert_eq!(rule, Some("  speculator=dspark"));
+        // A drafter that is named is used.
         let mut named = args(dir.path(), 0, false);
         named.drafter_snapshot = Some(dir.path().join("drafter"));
         resolve_speculator(&mut named, dir.path(), "ling33", &Default::default()).unwrap();
@@ -5701,6 +5744,142 @@ mod tests {
             assert_eq!(launcher.matches(&line).count(), 1, "{line}");
         }
         assert_eq!(draft::auto_without(1, false), None);
+    }
+
+    /// #1542: LFM3 supports DECODE_ROWS=128 on one RTX with DFlash2 (default stays 64), chunks draft batches at
+    /// CONCURRENCY=64, and refuses unsupported combinations (>128, SPECULATOR=off, 2 RTX, BMS, low demand) with
+    /// the same reasons across plan and serve-lfm3.
+    #[test]
+    fn lfm3_decode_rows_128_agrees_across_speculator_concurrency_and_refusals() {
+        use cuteafd_loader_lfm3::families::lfm3::{draft, programs::synthetic_drafter_manifest, testing};
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        testing::write_target(&target);
+        let manifest_128 = dir.path().join("PROGRAMS-128.json");
+        std::fs::write(&manifest_128, serde_json::to_vec(&synthetic_drafter_manifest(128, 4096)).unwrap()).unwrap();
+        let manifest_64 = dir.path().join("PROGRAMS-64.json");
+        std::fs::write(&manifest_64, serde_json::to_vec(&synthetic_drafter_manifest(64, 4096)).unwrap()).unwrap();
+        let home = dir.path().join("hf");
+        testing::write_drafter(
+            &cuteafd_loader_io::model_cache_dir(&home, draft::MODEL)
+                .join("snapshots")
+                .join(draft::REVISION),
+            &cuteafd_loader_plan::draft_physical::lfm3_drafter_config(),
+        );
+        let run = |manifest: &std::path::Path, change: &dyn Fn(&mut PlanArgs)| {
+            let mut request = args(&target, 0, true);
+            request.rtx = 1;
+            request.speculator = "auto".into();
+            request.workspace_manifest = Some(manifest.into());
+            request.hf_home = Some(home.clone());
+            change(&mut request);
+            run_plan(request).map_err(|error| format!("{error:#}"))
+        };
+        // Default remains 64; explicit 128 succeeds with DFlash2 at concurrency 8, 16 and 64 (and DRAFT_LENGTH=7 at 16).
+        run(&manifest_128, &|_| {}).unwrap();
+        for concurrency in [8u64, 16, 64] {
+            for speculator in ["auto", "dflash2"] {
+                run(&manifest_128, &|request| {
+                    request.speculator = speculator.into();
+                    request.concurrency = concurrency;
+                    request.decode_rows = DecodeRowsSetting::explicit(128);
+                })
+                .unwrap_or_else(|error| panic!("C={concurrency} spec={speculator}: {error}"));
+            }
+        }
+        run(&manifest_128, &|request| {
+            request.concurrency = 16;
+            request.draft_length = Some(7);
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap();
+        // Narrow manifest fails closed when 128 rows are requested.
+        let narrow = run(&manifest_64, &|request| {
+            request.concurrency = 16;
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap_err();
+        assert!(narrow.contains("decode rows exceed the private program manifest"), "{narrow}");
+        // >128 fails closed with capacity 128.
+        let over = run(&manifest_128, &|request| {
+            request.concurrency = 64;
+            request.decode_rows = DecodeRowsSetting::explicit(129);
+        })
+        .unwrap_err();
+        assert!(over.contains("128") && over.contains("at most 128 rows"), "{over}");
+        // Insufficient boot demand (C=4 with native block 15, C=16 with DRAFT_LENGTH=3, or SPECULATOR=off even at C=64).
+        let low_c = run(&manifest_128, &|request| {
+            request.concurrency = 4;
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap_err();
+        assert!(low_c.contains("exceeds boot verify demand 64"), "{low_c}");
+        let low_draft = run(&manifest_128, &|request| {
+            request.concurrency = 16;
+            request.draft_length = Some(3);
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap_err();
+        assert!(low_draft.contains("exceeds boot verify demand 64"), "{low_draft}");
+        for layout in [false, true] {
+            let off = run(&manifest_128, &|request| {
+                request.layout = layout;
+                request.speculator = "off".into();
+                request.concurrency = 64;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(
+                off.contains("exceeds boot verify demand 64")
+                    && off.contains("enable drafting or lower DECODE_ROWS")
+                    && !off.contains("raise CONCURRENCY"),
+                "layout={layout}: {off}"
+            );
+        }
+        // Two RTX cards: auto/off refuses 128 with multi-GPU 64 cap; explicit dflash2 / --include-speculator refuses with ONE_CARD.
+        for speculator in ["auto", "off"] {
+            let two_auto = run(&manifest_128, &|request| {
+                request.rtx = 2;
+                request.speculator = speculator.into();
+                request.concurrency = 64;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(two_auto.contains("two RTX serves without a drafter"), "spec={speculator}: {two_auto}");
+        }
+        for include in [false, true] {
+            let two_draft = run(&manifest_128, &|request| {
+                request.rtx = 2;
+                request.speculator = if include { "auto".into() } else { "dflash2".into() };
+                request.include_speculator = include;
+                request.concurrency = 16;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(two_draft.contains("split by vocabulary rows"), "include={include}: {two_draft}");
+        }
+        // BMS KV pages: auto/off refuses 128 with BMS cap; dflash2 / --include-speculator refuses with NO_BMS.
+        for bms in ["i4m", "i8:i4m"] {
+            let bms_auto = run(&manifest_128, &|request| {
+                request.gqa_kv_cache = Some(bms.parse().unwrap());
+                request.concurrency = 64;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(bms_auto.contains("BMS KV pages need DECODE_ROWS of at most 64 (got 128)"), "{bms}: {bms_auto}");
+            for include in [false, true] {
+                let bms_draft = run(&manifest_128, &|request| {
+                    request.gqa_kv_cache = Some(bms.parse().unwrap());
+                    request.speculator = if include { "auto".into() } else { "dflash2".into() };
+                    request.include_speculator = include;
+                    request.concurrency = 16;
+                    request.decode_rows = DecodeRowsSetting::explicit(128);
+                })
+                .unwrap_err();
+                assert!(bms_draft.contains(draft::NO_BMS), "{bms} include={include}: {bms_draft}");
+            }
+        }
     }
 
     /// What the plan command hands the LFM3 layout for the drafter's rings: nothing unless `DRAFT_KV_CACHE` or
@@ -6798,8 +6977,7 @@ mod tests {
             media_cache_bytes: None,
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
-            mimo_prefix_draft: false,
-            qwen4_moe_prefix_draft: false,
+            prefix_draft: Default::default(),
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
@@ -7094,7 +7272,30 @@ mod tests {
         cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(target.path());
         let home = tempfile::tempdir().unwrap();
         let (model, revision) = (cuteafd_loader_ergo::families::ergo::DSPARK_MODEL, cuteafd_loader_ergo::families::ergo::DSPARK_REVISION);
-        let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
+        assert_default_dspark_is_pinned(target.path(), home.path(), model, revision);
+    }
+
+    /// The same for Ling-3.3 (#1396), from the FP8 original and from a FITQ 2.0 package.
+    #[test]
+    fn ling33_default_resolves_the_pinned_dspark_revision_not_main() {
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_ling33::families::ling33::draft::{MODEL, REVISION};
+        let (original, package) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        testing::write_ling33_official_snapshot(original.path());
+        testing::write_ling33_stock_package(package.path(), testing::ling33_dense_code_4bpw, testing::ling33_expert_code_4bpw, |_| {});
+        for target in [original, package] {
+            let home = tempfile::tempdir().unwrap();
+            let mut input = args(target.path(), 2, false);
+            input.hf_home = Some(home.path().into());
+            // Without the checkpoint there is no plan, and no quiet start without a drafter.
+            let missing = format!("{:#}", file_args(input, target.path()).unwrap_err());
+            assert!(missing.contains(&format!("run `nest hf download {MODEL} --revision {REVISION}` or set SPECULATOR=off")), "{missing}");
+            assert_default_dspark_is_pinned(target.path(), home.path(), MODEL, REVISION);
+        }
+    }
+
+    fn assert_default_dspark_is_pinned(target: &std::path::Path, home: &std::path::Path, model: &str, revision: &str) {
+        let cache = cuteafd_loader_io::model_cache_dir(home, model);
         for rev in [revision, "unqualified-main"] {
             let draft = cache.join("snapshots").join(rev);
             std::fs::create_dir_all(&draft).unwrap();
@@ -7102,13 +7303,13 @@ mod tests {
         }
         std::fs::create_dir_all(cache.join("refs")).unwrap();
         std::fs::write(cache.join("refs/main"), "unqualified-main").unwrap();
-        let mut input = args(target.path(), 6, false);
-        input.hf_home = Some(home.path().into());
-        let resolved = file_args(input.clone(), target.path()).unwrap();
+        let mut input = args(target, 6, false);
+        input.hf_home = Some(home.into());
+        let resolved = file_args(input.clone(), target).unwrap();
         assert_eq!(resolved.speculator, "dspark");
         assert_eq!(resolved.drafter_snapshot, Some(cache.join("snapshots").join(revision)));
         input.no_speculator = true;
-        let disabled = file_args(input, target.path()).unwrap();
+        let disabled = file_args(input, target).unwrap();
         assert_eq!(disabled.speculator, "off");
         assert!(disabled.drafter_snapshot.is_none());
     }
@@ -8067,11 +8268,11 @@ mod tests {
     fn planner_threads_warm_draft_context_override() {
         use clap::Parser;
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--layout",
-            "--mimo-prefix-draft", "--rings", "20", "--draft-sequences", "8",
+            "--prefix-draft", "on", "--rings", "20", "--draft-sequences", "8",
             "--draft-context-slots", "25", "--attention-plan-rows", "8"]).unwrap();
         let crate::cli::Commands::Plan(args) = cli.command else { unreachable!() };
         let layout = options(&args).unwrap().layout.unwrap();
-        assert!(layout.mimo_prefix_draft);
+        assert!(layout.keeps_draft("mimo_v2"));
         assert_eq!(layout.mimo_rings, 20);
         assert_eq!(layout.draft_sequences, Some(8));
         assert_eq!(layout.draft_context_slots, Some(25));
@@ -9180,10 +9381,9 @@ mod tests {
 
         // The external DFlash2 drafter is an explicit choice that replaces native MTP.
         let mut draft_req = args(dir.path(), 0, false);
-        assert!(!draft_req.qwen4_moe_prefix_draft);
-        let warm_cfg = [("QWEN4_MOE_PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
-        resolve_config(&mut draft_req, &warm_cfg).unwrap();
-        assert!(draft_req.qwen4_moe_prefix_draft);
+        let kept = [("PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
+        resolve_config(&mut draft_req, &kept).unwrap();
+        assert_eq!(draft_req.prefix_draft, cuteafd_core::prefix::PrefixDraft::On);
         draft_req.speculator = "dflash2".into();
         draft_req.native_mtp_layers = 3;
         resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
@@ -9624,7 +9824,7 @@ mod tests {
             assert_needs_bms_rollout(run_settings_only(extra, cfg).unwrap_err(), label);
         }
 
-        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, native MTP, and warm prefix stay refused on all BMS layouts.
+        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, and native MTP stay refused on all BMS layouts.
         for kv in ["i4m", "i8:i4m", "i4mr"] {
             let wide = run_settings_only(&["--speculator", "off"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
             assert!(format!("{wide:#}").contains("supported up to 64"), "{kv}: {wide:#}");
@@ -9632,8 +9832,6 @@ mod tests {
             assert!(format!("{buckets:#}").contains("Qwen4 BMS live decode is unqualified"), "{kv}: {buckets:#}");
             let mtp = run_settings_only(&["--speculator", "mtp"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
             assert!(format!("{mtp:#}").contains("refuses native MTP"), "{kv}: {mtp:#}");
-            let warm = run_settings_only(&["--speculator", "dflash2", "--qwen4-moe-prefix-draft"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
-            assert!(format!("{warm:#}").contains("non-BMS"), "{kv}: {warm:#}");
         }
     }
 
@@ -10681,10 +10879,141 @@ mod tests {
         ]);
         assert!(validate_plan_kv_tier(&nc_zero_sparks, "nemochonk").is_err());
 
+        // `hy4_flash` (Uniform and Parity ContextSplit, non-BMS & BMS CarriedByMark, with or
+        // without DFly2): succeeds across host-ddr5/ddr5/spark/spark-ddr5; fails closed on
+        // HOST_CACHE_BYTES=0 and 0 Sparks under spark/spark-ddr5.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let hy4f_ok = parse(&["--kv-tier", mode_flag, "--rtx", "2"]);
+            validate_plan_kv_tier(&hy4f_ok, "hy4_flash").unwrap();
+            let w_ctx = plan_kv_tier_unqualified_warning(&hy4f_ok, "hy4_flash", AttentionPlacement::Context)
+                .expect("unverified warning");
+            assert_eq!(w_ctx.family, "hy4_flash");
+            assert!(
+                w_ctx.cell.contains(&format!("tier={expected_label}"))
+                    && w_ctx.cell.contains("parity=true")
+                    && w_ctx.cell.contains("tracking=#1521"),
+                "{}",
+                w_ctx.cell
+            );
+            let mut hy4f_bms = parse(&["--kv-tier", mode_flag]);
+            hy4f_bms.kv.mla = cuteafd_core::MlaKvLayout::I4m;
+            validate_plan_kv_tier(&hy4f_bms, "hy4_flash").unwrap();
+            let hy4f_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(validate_plan_kv_tier(&hy4f_zero_host, "hy4_flash").is_err());
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let hy4f_zero_sparks = parse(&["--kv-tier", spark_mode, "--spark-ranks", "0"]);
+            assert!(validate_plan_kv_tier(&hy4f_zero_sparks, "hy4_flash").is_err());
+        }
+
+        // `ling33` (non-BMS & BMS CarriedByMark, with or without dSpark): succeeds across
+        // host-ddr5/ddr5/spark/spark-ddr5; fails closed on HOST_CACHE_BYTES=0 and 0 Sparks.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let ling_ok = parse(&["--kv-tier", mode_flag]);
+            validate_plan_kv_tier(&ling_ok, "ling33").unwrap();
+            let w = plan_kv_tier_unqualified_warning(&ling_ok, "ling33", AttentionPlacement::Layers)
+                .unwrap();
+            assert_eq!(w.family, "ling33");
+            assert!(
+                w.cell.contains(&format!("tier={expected_label}"))
+                    && w.cell.contains("parity=false")
+                    && w.cell.contains("tracking=#1521"),
+                "{}",
+                w.cell
+            );
+            let ling_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(validate_plan_kv_tier(&ling_zero_host, "ling33").is_err());
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let ling_zero_sparks = parse(&["--kv-tier", spark_mode, "--spark-ranks", "0"]);
+            assert!(validate_plan_kv_tier(&ling_zero_sparks, "ling33").is_err());
+        }
+
+        // `qwen4` / `qwen4_moe` (1x/2x RTX Layers/Heads, non-BMS & BMS CarriedByMark, cold
+        // DFlash2 or SPECULATOR=off): succeeds across host-ddr5/ddr5/spark/spark-ddr5; fails
+        // closed on native MTP, warm DFlash2 (`--qwen4-moe-prefix-draft`), HOST_CACHE_BYTES=0,
+        // and 0 Sparks under spark/spark-ddr5.
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            for fam in ["qwen4", "qwen4_moe"] {
+                let qwen_ok = parse(&["--kv-tier", mode_flag, "--native-mtp-layers", "0"]);
+                validate_plan_kv_tier(&qwen_ok, fam).unwrap();
+                let w = plan_kv_tier_unqualified_warning(&qwen_ok, fam, AttentionPlacement::Layers)
+                    .unwrap();
+                assert_eq!(w.family, "qwen4");
+                assert!(
+                    w.cell.contains(&format!("tier={expected_label}"))
+                        && w.cell.contains("parity=false")
+                        && w.cell.contains("tracking=#1521"),
+                    "{}",
+                    w.cell
+                );
+                let mut qwen_dflash = parse(&["--kv-tier", mode_flag]);
+                qwen_dflash.speculator = "dflash2".into();
+                validate_plan_kv_tier(&qwen_dflash, fam).unwrap();
+
+                let qwen_mtp = parse(&["--kv-tier", mode_flag]); // default native_mtp_layers=3
+                assert!(validate_plan_kv_tier(&qwen_mtp, fam).is_err());
+
+                let mut qwen_warm = parse(&["--kv-tier", mode_flag, "--native-mtp-layers", "0"]);
+                qwen_warm.prefix_draft = cuteafd_core::prefix::PrefixDraft::On;
+                assert!(validate_plan_kv_tier(&qwen_warm, fam).is_err());
+
+                let qwen_zero_host = parse(&[
+                    "--kv-tier", mode_flag, "--native-mtp-layers", "0", "--host-cache-bytes", "0",
+                ]);
+                assert!(validate_plan_kv_tier(&qwen_zero_host, fam).is_err());
+            }
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let qwen_zero_sparks = parse(&[
+                "--kv-tier", spark_mode, "--native-mtp-layers", "0", "--spark-ranks", "0",
+            ]);
+            assert!(validate_plan_kv_tier(&qwen_zero_sparks, "qwen4").is_err());
+            assert!(validate_plan_kv_tier(&qwen_zero_sparks, "qwen4_moe").is_err());
+        }
+
+        // `lfm3` (RTX-only, 0 Sparks): succeeds on host-ddr5/ddr5 with positive HOST_CACHE_BYTES,
+        // fails closed on spark/spark-ddr5 and HOST_CACHE_BYTES=0.
+        for mode_flag in ["host-ddr5", "ddr5"] {
+            let lfm_ok = parse(&["--kv-tier", mode_flag]);
+            validate_plan_kv_tier(&lfm_ok, "lfm3").unwrap();
+            let w = plan_kv_tier_unqualified_warning(&lfm_ok, "lfm3", AttentionPlacement::Heads)
+                .unwrap();
+            assert_eq!(w.family, "lfm3");
+            assert!(
+                w.cell.contains("tier=host_ddr5")
+                    && w.cell.contains("parity=false")
+                    && w.cell.contains("tracking=#1521"),
+                "{}",
+                w.cell
+            );
+            let lfm_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(validate_plan_kv_tier(&lfm_zero_host, "lfm3").is_err());
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let lfm_spark = parse(&["--kv-tier", spark_mode]);
+            assert!(validate_plan_kv_tier(&lfm_spark, "lfm3").is_err());
+        }
+
         // Unsupported families fail closed for ALL enabled KV_TIER modes (including spark & spark-ddr5).
         for mode_flag in ["host-ddr5", "ddr5", "spark", "spark-ddr5"] {
             let arg = parse(&["--kv-tier", mode_flag]);
-            assert!(validate_plan_kv_tier(&arg, "ling33").is_err());
+            assert!(validate_plan_kv_tier(&arg, "deepseek_v4").is_err());
             assert!(validate_plan_kv_tier(&arg, "deepseek_v41").is_err());
         }
     }

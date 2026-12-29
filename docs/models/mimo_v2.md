@@ -51,6 +51,10 @@ placeholder Spark hosts and addresses): V2.6 Flash MOPD [min](../../examples/con
   unset, `SPECULATOR_FP8=auto` and `on` select FP8 projection weights;
   `off` explicitly selects BF16. This applies to MC views and renamed copies
   as well as official checkpoints; plan and serve share one precision resolution.
+- DFlash after a prefix hit: a mark also holds the drafter's context rings of its
+  sequence (`PREFIX_DRAFT=auto`, on with the host tier; V2.6 Pro 10.8 MB with FP8
+  rings, half of it on each GPU for `TP2_DFLASH=on`). Without them the drafter
+  starts empty at the restored row. The text is the same either way.
 - Flash MOPD's constants have separate `mimof`/`mimof2` programs: norm
   epsilon 1e-6, full/SWA RoPE theta 1e7/1e4, target value scale 0.707,
   QK/V widths 192/128 and partial NeoX RoPE width 64. Shape-compatible

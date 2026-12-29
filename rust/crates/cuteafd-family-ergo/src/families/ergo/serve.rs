@@ -235,7 +235,7 @@ impl ServeArgs {
             }
         }
         ensure!(
-            self.prefix.prefix_partial == Toggle::Off && !self.prefix.mimo_prefix_draft,
+            self.prefix.prefix_partial == Toggle::Off,
             "Ergo requires exact prefix frontiers (draft pages attach through the drafter)"
         );
         ensure!(

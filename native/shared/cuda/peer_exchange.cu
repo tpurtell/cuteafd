@@ -65,19 +65,49 @@ __device__ void diagnostic_published(cuteafd_peer_diagnostic_t d, uint32_t seque
   __threadfence_system();
 }
 
+// Publishes the next peer sequence once all payload stores in this launch are
+// ordered before `flag` system-wide:
+//
+// - Single-CTA launch (`gridDim.x == 1`):
+//   1. Every thread T_i in CTA 0 completes its weak global payload stores
+//      W_data(i), executes `__threadfence_system()` (PTX `membar.sys`, SASS
+//      `MEMBAR.SC.SYS; ERRBAR; CGAERRBAR; CCTL.IVALL`), and arrives at
+//      `__syncthreads()` (PTX `bar.sync 0`, CTA-scope barrier).
+//   2. Under the PTX ISA Memory Consistency Model (§8.9), `bar.sync 0` in
+//      CTA 0 establishes `B_i -sw-> B_0` for every T_i in CTA 0. Thread 0 then
+//      advances stream-local `state[0]` and issues `store_release_sys` (PTX
+//      `st.release.sys.global.u32`, SASS `MEMBAR.ALL.SYS; ERRBAR; CGAERRBAR;
+//      STG.E.STRONG.SYS`), a `.sys`-scope release pattern strictly after `B_0`
+//      in thread 0's program order.
+//   3. The peer reader (`wait_flag` / `wait_flag_abortable`) observes `flag`
+//      via `load_acquire_sys` (`ld.acquire.sys.global.u32`), forming a morally
+//      strong `.sys` release-acquire edge `W_flag -sw-> R_flag`, followed by
+//      receiver stream order to payload reads `R_data(i)`.
+//   4. By transitivity of base causality order (cumulativity, PTX ISA §8.9.5):
+//      `W_data(i) -po-> F_sys(i) -po-> B_i -sw-> B_0 -po-> W_flag -sw-> R_flag
+//      -bc-> R_data(i)`, so the Causality Axiom forbids observing stale bytes.
+//   5. With only one CTA there are no peer-CTA arrivals to synchronize:
+//      `state[1]` stays `0` untouched (preserving the boundary invariant for
+//      any subsequent `gridDim.x > 1` launch on the same `send_state`), while
+//      skipping the no-op `atomicAdd` and redundant 2nd `MEMBAR.SC.SYS` avoids
+//      an extra system-wide PCIe drain stall under concurrent H2D ingress.
+// - Multi-CTA launch (`gridDim.x > 1`):
+//   Every block's peer stores are ordered before its `atomicAdd(&state[1], 1u)`
+//   by the first `__threadfence_system()`; the last block to arrive executes
+//   the second `__threadfence_system()` to acquire all other blocks' arrivals,
+//   resets `state[1] = 0`, advances `state[0]`, and publishes `flag`.
 template<bool Diagnostic = false>
-__global__ void push_signal(uint4* destination, const uint4* source, uint64_t units, uint32_t* flag,
-    uint32_t* state, cuteafd_peer_diagnostic_t diagnostic = {}) {
-  if constexpr (Diagnostic) diagnostic_push_enter(diagnostic);
-  const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < units; i += stride)
-    destination[i] = source[i];
-  // Every block's peer stores are ordered before its arrival; the last block
-  // to arrive publishes the sequence (fence cumulativity carries the others').
+__device__ __forceinline__ void publish_signal(uint32_t* flag, uint32_t* state,
+    cuteafd_peer_diagnostic_t diagnostic = {}) {
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    if (atomicAdd(&state[1], 1u) == gridDim.x - 1) {
+    if (gridDim.x == 1) {
+      const uint32_t sequence = state[0] + 1;
+      state[0] = sequence;
+      store_release_sys(flag, sequence);
+      if constexpr (Diagnostic) diagnostic_published(diagnostic, sequence);
+    } else if (atomicAdd(&state[1], 1u) == gridDim.x - 1) {
       __threadfence_system();
       state[1] = 0;
       const uint32_t sequence = state[0] + 1;
@@ -86,6 +116,16 @@ __global__ void push_signal(uint4* destination, const uint4* source, uint64_t un
       if constexpr (Diagnostic) diagnostic_published(diagnostic, sequence);
     }
   }
+}
+
+template<bool Diagnostic = false>
+__global__ void push_signal(uint4* destination, const uint4* source, uint64_t units, uint32_t* flag,
+    uint32_t* state, cuteafd_peer_diagnostic_t diagnostic = {}) {
+  if constexpr (Diagnostic) diagnostic_push_enter(diagnostic);
+  const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < units; i += stride)
+    destination[i] = source[i];
+  publish_signal<Diagnostic>(flag, state, diagnostic);
 }
 
 // Up to four strided byte planes (each local or on the peer), then one
@@ -113,18 +153,7 @@ __global__ void push_planes(Planes planes, uint32_t* flag, uint32_t* state,
         reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(plane.source) + row * plane.source_pitch)[column];
   }
   if (!flag) return;
-  __threadfence_system();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    if (atomicAdd(&state[1], 1u) == gridDim.x - 1) {
-      __threadfence_system();
-      state[1] = 0;
-      const uint32_t sequence = state[0] + 1;
-      state[0] = sequence;
-      store_release_sys(flag, sequence);
-      if constexpr (Diagnostic) diagnostic_published(diagnostic, sequence);
-    }
-  }
+  publish_signal<Diagnostic>(flag, state, diagnostic);
 }
 
 template<bool Diagnostic = false>
@@ -154,18 +183,7 @@ __global__ void push_planes_live(Planes planes, uint32_t* flag, uint32_t* state,
         reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(plane.source) + row * plane.source_pitch)[column];
   }
   if (!flag) return;
-  __threadfence_system();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    if (atomicAdd(&state[1], 1u) == gridDim.x - 1) {
-      __threadfence_system();
-      state[1] = 0;
-      const uint32_t sequence = state[0] + 1;
-      state[0] = sequence;
-      store_release_sys(flag, sequence);
-      if constexpr (Diagnostic) diagnostic_published(diagnostic, sequence);
-    }
-  }
+  publish_signal<Diagnostic>(flag, state, diagnostic);
 }
 
 __device__ __forceinline__ uint64_t global_ns() {

@@ -43,8 +43,12 @@
 //! BF16 staging rides with the KDA state as the last slot region (`slot_regions_on`), so every
 //! mark carries it; a capture zero-fills its rows past `len % 64` in every MLA layer
 //! ([`stale_mark_ranges`]), so one prefix always yields the same mark bytes, and a restore copies
-//! it back into the destination's KDA slot. The DFlash2 drafter is not captured: a restored
-//! sequence drafts cold with `valid_from` at the restore point.
+//! it back into the destination's KDA slot.
+//!
+//! With `--prefix-draft` a mark ends with the DFlash2 drafter's rings of the sequence, each card's own half if the
+//! drafter is split. The snapshot's metadata says which rows they hold ([`RingSpan`]). A snapshot without them (of a
+//! request that did not draft) leaves their place in the mark as it is, and a sequence restored from it drafts cold
+//! from the restore point on.
 //!
 //! Every copy is enqueued on the engine stream, in order with the forward passes, and `drain`
 //! synchronizes it. Under a head split both GPUs hold identical copies of the paged state (the
@@ -58,8 +62,9 @@ use crate::shared::memory::Tag;
 use std::rc::Rc;
 use crate::shared::prefix::MarkRule;
 use crate::shared::prefix::view;
+use crate::shared::speculation::dflash::{DflashDrafter, RingSpan};
 use anyhow::{ensure, Context, Result};
-use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy};
+use cuteafd_engine::prefix::{BoxError, FamilyLayout, Mark, MarkSlot, MarkStore, PrefixFamily, RestoreContext, RestorePlan, ReuseRule, TailCopy};
 use cuteafd_ffi::{CudaRuntime, CuteafdDeviceBuffer};
 use cuteafd_hostcache::copy::DeviceRange;
 use std::ffi::c_void;
@@ -118,14 +123,15 @@ impl ArenaMarks {
     /// exists: either KV admission reserves this count. `index_cache` must be the cache the
     /// engine builds, not the one requested (a head split keeps the token keys, whose marks are
     /// smaller than compact ones, so a byte budget can hold one mark more): its marks are then
-    /// the engine's slot regions, and this count is the arena `prefix_cache` allocates.
+    /// the engine's slot regions, and this count is the arena `prefix_cache` allocates. `rings`:
+    /// what a mark holds of the drafter on each card.
     pub fn slots_on(self, cfg: &cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig, layers: usize,
-        index_cache: IndexCache, kda_state: KdaState) -> Result<usize> {
+        index_cache: IndexCache, kda_state: KdaState, rings: [u64; 2]) -> Result<usize> {
         let Self::Rule(_) = self else { return Ok(self.slots(0)) };
         let mark = cuteafd_loader_glm5_flash::serving_capacity::glm_flash_budget_mark_bytes(cfg, layers,
             index_cache.into(), kda_state.bytes() as u64)?;
         ensure!(mark > 0, "GLM 5.3 Flash cache geometry without a rank");
-        Ok(self.slots(usize::try_from(mark)?))
+        Ok(self.slots(usize::try_from(mark + rings.iter().sum::<u64>())?))
     }
 }
 
@@ -140,7 +146,11 @@ pub struct GlmfPrefix<'e, 'a> {
     paged: Vec<(usize, PagedLayer)>,
     mark_bytes: usize,
     page_bytes: usize,
-    /// Per rank: its part of every mark (its KDA heads' state) and the arena of those parts.
+    /// The drafter whose rings marks end with.
+    rings: Option<&'e DflashDrafter<'a>>,
+    devices: Vec<i32>,
+    /// Per rank: its part of every mark (its KDA heads' state, then the drafter's rings on its GPU) and the arena of
+    /// those parts.
     arenas: Vec<(usize, Option<Rc<Allocation<'a>>>)>,
     slots: usize,
     /// Pool units of one mark (`PrefixMarks::Pool`; 0 with an arena).
@@ -148,9 +158,9 @@ pub struct GlmfPrefix<'e, 'a> {
     /// The loaded CUDA runtime's batched copy, which moves a pool mark in one call per rank
     /// (without it, one copy per segment).
     runtime: Option<CudaRuntime>,
-    /// Per rank: the prefix copy stream, fenced against that rank's engine stream. The
-    /// remote DFlash drafter reads tapped hidden rows, never prefix pages or KDA state, so it
-    /// is not a reader.
+    /// Per rank: the prefix copy stream, fenced against that rank's engine stream and that of the
+    /// drafter whose rings marks hold. The remote DFlash drafter reads tapped hidden rows, never
+    /// prefix pages or KDA state, so it is not a reader.
     copies: crate::shared::prefix::PrefixCopies<'a>,
 }
 
@@ -159,10 +169,10 @@ type Copies = Vec<(usize, CuteafdDeviceBuffer, CuteafdDeviceBuffer)>;
 
 impl<'e, 'a> GlmfPrefix<'e, 'a> {
     /// The family over `engine`'s buffers, its marks in a device arena of `slots(mark_bytes)`
-    /// marks or in pool units.
+    /// marks or in pool units, with the rings of a DFlash2 drafter if `rings`.
     pub fn finish_request(&self) -> Result<()> { self.engine.finish_request() }
 
-    pub fn new(engine: &'e GlmfEngine<'a>, marks: PrefixMarks, slots: impl FnOnce(usize) -> usize) -> Result<Self> {
+    pub fn new(engine: &'e GlmfEngine<'a>, marks: PrefixMarks, rings: bool, slots: impl FnOnce(usize) -> usize) -> Result<Self> {
         let paged: Vec<_> = (0..engine.ranks())
             .flat_map(|rank| engine.paged_buffers_on(rank).into_iter().map(move |buffers| (rank, buffers))).collect();
         let units = engine.local_units();
@@ -171,8 +181,13 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
                 && layer.keys.is_none_or(|keys| keys.bytes >= units * UNIT_ROWS * KEY_BYTES)
                 && layer.pools.bytes >= units * POOL_PAGE_BYTES, "MLA cache buffers smaller than the units");
         }
-        let parts: Vec<usize> = (0..engine.ranks())
-            .map(|rank| engine.slot_regions_on(rank, 0).iter().map(|r| r.bytes).sum()).collect();
+        let rings = engine.drafter.as_ref().filter(|_| rings).and_then(super::dspark::Drafter::kept_rings);
+        let planes = rings.map_or(Ok(Vec::new()), |drafter| drafter.gqa_window_planes(0))?;
+        let devices = (0..engine.ranks()).map(|rank| engine.on(rank, || engine.library.cuda_get_device()))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(planes.iter().all(|plane| devices.contains(&plane.device_id)), "drafter rings on a GPU without marks");
+        let parts: Vec<usize> = devices.iter().enumerate().map(|(rank, &device)| engine.slot_regions_on(rank, 0).iter()
+            .chain(planes.iter().filter(|plane| plane.device_id == device)).map(|r| r.bytes).sum()).collect();
         let mark_bytes = parts.iter().sum();
         let page_bytes = paged.iter().filter(|(rank, _)| !(engine.context_kv() || engine.replicated_kv()) || *rank == 0)
             .map(|(_, layer)| UNIT_PAGES * layer.page_bytes + UNIT_ROWS * layer.keys.map_or(0, |_| KEY_BYTES) + POOL_PAGE_BYTES)
@@ -218,12 +233,12 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
                 copy = if runtime.is_some() { "cuda-memcpy-batch" } else { "per-segment" },
                 "GLM 5.3 Flash prefix marks in pool units");
         }
-        let copies = crate::shared::prefix::PrefixCopies::new(engine.library, (0..engine.ranks())
-            .map(|rank| Ok(vec![crate::shared::prefix::Reader {
-                device: engine.on(rank, || engine.library.cuda_get_device())?, stream: engine.stream_of(rank) }]))
-            .collect::<Result<_>>()?)?;
+        let drafting = rings.map_or(Ok(Vec::new()), DflashDrafter::context_readers)?;
+        let copies = crate::shared::prefix::PrefixCopies::new(engine.library, devices.iter().enumerate()
+            .map(|(rank, &device)| std::iter::once(crate::shared::prefix::Reader { device, stream: engine.stream_of(rank) })
+                .chain(drafting.iter().copied().filter(|reader| reader.device == device)).collect()).collect())?;
         if engine.context_kv() { crate::shared::prefix::PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
-        let built = Self { engine, paged, mark_bytes, page_bytes, arenas, slots, mark_units, runtime, copies };
+        let built = Self { engine, paged, mark_bytes, page_bytes, rings, devices, arenas, slots, mark_units, runtime, copies };
         built.copies.check_layout(&built.layout())?;
         Ok(built)
     }
@@ -306,13 +321,46 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             .collect())
     }
 
-    /// Copy every KDA slot region of slot `kda` into the pool mark in `pages`, or back, on each
-    /// rank's stream: one batch of copies per rank. A capture at `len` then zero-fills the BMS
-    /// open page's stale staging rows in the mark.
-    fn move_mark_pages(&self, pages: &[u32], kda: i32, len: usize, capture: bool) -> Result<()> {
+    /// What the drafter's rings of `placement` hold, for a snapshot of its first `len` rows.
+    fn ring_span(&self, placement: &GlmfPlacement, len: usize) -> Result<RingSpan> {
+        let (Some(drafter), Some(ring)) = (self.rings, placement.ring) else { return Ok(None) };
+        drafter.context_span(ring, len)
+    }
+
+    /// `placement` goes on at `len` from `mark`, whose rings hold the rows of `span`; without any its drafter starts cold.
+    fn restore_mark(&self, mark: &Mark, span: RingSpan, placement: &mut GlmfPlacement, len: usize) -> Result<()> {
+        ensure!(len > 0 && len.div_ceil(UNIT_ROWS) <= placement.units.len(), "restore of {len} rows into {} units",
+            placement.units.len());
+        self.engine.map_pools(placement)?;
+        let ring = placement.ring.filter(|_| self.rings.is_some() && span.is_some());
+        let copy = || match mark {
+            Mark::Slot(slot) => self.move_mark(*slot, placement.slot, ring, len, false),
+            Mark::Pages(pages) => self.move_mark_pages(pages, placement.slot, ring, len, false),
+        };
+        match (self.rings, placement.ring) {
+            (Some(drafter), Some(ring)) => drafter.restore_context(ring, span, copy)?,
+            _ => copy()?,
+        }
+        (placement.len, placement.kda_len) = (len, len);
+        Ok(())
+    }
+
+    /// What rank `rank` has of a mark: the regions of KDA slot `kda`, then the drafter's rings `ring`.
+    fn regions(&self, rank: usize, kda: i32, ring: Option<usize>) -> Result<Vec<CuteafdDeviceBuffer>> {
         ensure!(kda >= 0 && (kda as usize) < self.engine.slots, "KDA slot {kda} of {}", self.engine.slots);
+        let mut regions = self.engine.slot_regions_on(rank, kda as usize);
+        if let (Some(drafter), Some(ring)) = (self.rings, ring) {
+            regions.extend(drafter.gqa_window_planes(ring)?.into_iter().filter(|plane| plane.device_id == self.devices[rank]));
+        }
+        Ok(regions)
+    }
+
+    /// Copy every KDA slot region of slot `kda` and the drafter's rings `ring` into the pool mark in
+    /// `pages`, or back, on each rank's stream: one batch of copies per rank. A capture at `len` then
+    /// zero-fills the BMS open page's stale staging rows in the mark.
+    fn move_mark_pages(&self, pages: &[u32], kda: i32, ring: Option<usize>, len: usize, capture: bool) -> Result<()> {
         for rank in 0..self.engine.ranks() {
-            let regions: Vec<Span> = self.engine.slot_regions_on(rank, kda as usize).iter()
+            let regions: Vec<Span> = self.regions(rank, kda, ring)?.iter()
                 .map(|r| (r.ptr as usize, r.bytes)).collect();
             let runs = self.mark_runs_on(rank, pages)?;
             if regions.is_empty() { continue; }
@@ -324,7 +372,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             self.copy_batch(rank, template, &copies)?;
             if capture {
                 // BMS pages: the open page's stale staging rows read as zero in the mark.
-                let part = regions.iter().map(|&(_, bytes)| bytes).sum();
+                let part = self.engine.slot_regions_on(rank, kda as usize).iter().map(|r| r.bytes).sum();
                 let stale: Vec<Span> = self.stale_ranges(rank, part, len)?.into_iter()
                     .flat_map(|range| runs_of(&runs, range)).collect();
                 self.zero(rank, &stale.iter().map(|&(addr, bytes)| CuteafdDeviceBuffer { ptr: addr as *mut c_void, bytes,
@@ -334,7 +382,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
         Ok(())
     }
 
-    /// The byte ranges of rank `rank`'s mark part (`part` bytes) a capture at `len` zero-fills
+    /// The byte ranges of rank `rank`'s slot regions (`part` bytes) in a mark that a capture at `len` zero-fills
     /// ([`stale_mark_ranges`]): the BMS open-page segment's stale rows, on the rank holding it.
     fn stale_ranges(&self, rank: usize, part: usize, len: usize) -> Result<Vec<std::ops::Range<usize>>> {
         stale_mark_ranges(self.engine.bms_mark_segment().filter(|_| rank == 0), part, len)
@@ -408,20 +456,21 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
     }
 
     /// Copy every KDA layer's state of KDA slot `kda` to or from mark `slot` (each rank its heads),
-    /// with the BMS open page's staging; a capture at `len` zero-fills its stale rows in the mark.
-    fn move_mark(&self, slot: MarkSlot, kda: i32, len: usize, capture: bool) -> Result<()> {
-        ensure!(kda >= 0 && (kda as usize) < self.engine.slots, "KDA slot {kda} of {}", self.engine.slots);
+    /// with the BMS open page's staging and the drafter's rings `ring`; a capture at `len` zero-fills the staging's
+    /// stale rows in the mark.
+    fn move_mark(&self, slot: MarkSlot, kda: i32, ring: Option<usize>, len: usize, capture: bool) -> Result<()> {
         let mut copies = Copies::new();
         let mut stale = Vec::new();
         for (rank, part) in self.mark_parts(slot)? {
             let mut offset = 0;
-            for region in self.engine.slot_regions_on(rank, kda as usize) {
+            for region in self.regions(rank, kda, ring)? {
                 let mark = view(part, offset, region.bytes)?;
                 copies.push(if capture { (rank, mark, region) } else { (rank, region, mark) });
                 offset += region.bytes;
             }
             if capture {
-                for range in self.stale_ranges(rank, offset, len)? {
+                let state = self.engine.slot_regions_on(rank, kda as usize).iter().map(|r| r.bytes).sum();
+                for range in self.stale_ranges(rank, state, len)? {
                     stale.push((rank, view(part, range.start, range.len())?));
                 }
             }
@@ -443,7 +492,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
     }
 }
 
-impl PrefixFamily for GlmfPrefix<'_, '_> {
+impl PrefixFamily<RingSpan> for GlmfPrefix<'_, '_> {
     type Placement = GlmfPlacement;
 
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
@@ -461,7 +510,7 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
 
     /// The NoPE latent records, with the DSA index cache and KDA state storage the marks and
     /// pages hold; heads replicate units and split each mark's KDA state, layers own distinct
-    /// units, context splits units by parity. The DFlash drafter restarts cold.
+    /// units, context splits units by parity. With it goes the record of the drafter's rings in the marks.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
         let schema = match (self.engine.index_cache, self.engine.kda_state) {
@@ -477,7 +526,8 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         let split = if ranks == 1 { KvSplit::Whole } else if self.parity() { KvSplit::Tokens { ranks } }
             else if self.engine.replicated_kv() { KvSplit::Heads { ranks } } else { KvSplit::Layers { ranks } };
         PrefixIdentity::new(schema, KvRecords::Mla { layout: self.engine.cfg.kv_cache,
-            latent: self.engine.cfg.kv_lora_rank, rope: 0 }).with_split(split)
+            latent: self.engine.cfg.kv_lora_rank, rope: 0 }).with_draft(self.rings.map(DflashDrafter::draft_records))
+            .with_split(split)
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -514,35 +564,37 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         if self.engine.bms_pages() { cuteafd_core::bms_write_frontier(len) } else { len }
     }
 
+    fn capture_meta(&self, placement: &GlmfPlacement, len: usize) -> Result<RingSpan, BoxError> {
+        Ok(self.ring_span(placement, len)?)
+    }
+
     fn capture(&self, slot: MarkSlot, placement: &GlmfPlacement, len: usize) -> Result<(), BoxError> {
         capture_point(placement, len)?;
-        Ok(self.move_mark(slot, placement.slot, len, true)?)
+        let ring = self.ring_span(placement, len)?.and(placement.ring);
+        Ok(self.move_mark(slot, placement.slot, ring, len, true)?)
+    }
+
+    fn restore_with(&self, mark: Option<&Mark>, saved: Option<&RingSpan>, placement: &mut GlmfPlacement, plan: &RestorePlan,
+        _: &RestoreContext<'_>) -> Result<(), BoxError> {
+        let mark = mark.ok_or("GLM 5.3 Flash restores exact snapshots with their KDA state")?;
+        Ok(self.restore_mark(mark, saved.copied().flatten(), placement, plan.resume())?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmfPlacement, len: usize) -> Result<(), BoxError> {
         let Some(slot) = mark else {
             return Err("GLM 5.3 Flash restores exact snapshots with their KDA state".into());
         };
-        restore_point(placement, len)?;
-        self.engine.map_pools(placement)?;
-        self.move_mark(slot, placement.slot, len, false)?;
-        placement.len = len;
-        placement.kda_len = len;
-        Ok(())
+        Ok(self.restore_mark(&Mark::Slot(slot), None, placement, len)?)
     }
 
     fn capture_pages(&self, pages: &[u32], placement: &GlmfPlacement, len: usize) -> Result<(), BoxError> {
         capture_point(placement, len)?;
-        Ok(self.move_mark_pages(pages, placement.slot, len, true)?)
+        let ring = self.ring_span(placement, len)?.and(placement.ring);
+        Ok(self.move_mark_pages(pages, placement.slot, ring, len, true)?)
     }
 
     fn restore_pages(&self, pages: &[u32], placement: &mut GlmfPlacement, len: usize) -> Result<(), BoxError> {
-        restore_point(placement, len)?;
-        self.engine.map_pools(placement)?;
-        self.move_mark_pages(pages, placement.slot, len, false)?;
-        placement.len = len;
-        placement.kda_len = len;
-        Ok(())
+        Ok(self.restore_mark(&Mark::Pages(pages.to_vec()), None, placement, len)?)
     }
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
@@ -645,13 +697,6 @@ fn capture_point(placement: &GlmfPlacement, len: usize) -> Result<(), BoxError> 
     if len != placement.len || len != placement.kda_len {
         return Err(format!("capture at {len}: the placement holds {} rows, its KDA state {}", placement.len,
             placement.kda_len).into());
-    }
-    Ok(())
-}
-
-fn restore_point(placement: &GlmfPlacement, len: usize) -> Result<(), BoxError> {
-    if len == 0 || len.div_ceil(UNIT_ROWS) > placement.units.len() {
-        return Err(format!("restore of {len} rows into {} units", placement.units.len()).into());
     }
     Ok(())
 }
@@ -859,9 +904,27 @@ pub fn prefill_digest(engine: &GlmfEngine<'_>, placement: &mut GlmfPlacement, to
             engine.prefill_forced(placement, part, Some(&mut on_layer), None, false)?
                 .ok_or_else(|| anyhow::anyhow!("the resume check needs every layer"))?;
         }
+        feed_drafter(engine, placement, part.len())?;
     }
     Ok(SuffixRun { layers: hashers.iter().map(Hasher::finish).collect(), logits: logit_hash.finish(), argmax, last,
         nonfinite: bad })
+}
+
+/// The last `rows` rows of `placement`, which the last step tapped, become its drafter's context.
+fn feed_drafter(engine: &GlmfEngine<'_>, placement: &GlmfPlacement, rows: usize) -> Result<()> {
+    let (Some(drafter), Some(slot)) = (&engine.drafter, placement.ring) else { return Ok(()) };
+    let rows = rows.min(crate::shared::speculation::dflash::TAP_ROWS);
+    drafter.update(&(0..rows).map(|r| crate::shared::speculation::dflash::ContextRow { tap_row: r, slot,
+        position: placement.len - rows + r }).collect::<Vec<_>>())
+}
+
+/// What the drafter of `placement` proposes after `anchor`, from the context it holds (`cold`: from none).
+fn drafts(engine: &GlmfEngine<'_>, placement: &GlmfPlacement, anchor: u32, cold: bool) -> Result<Vec<u32>> {
+    let (Some(drafter), Some(slot)) = (&engine.drafter, placement.ring) else { return Ok(Vec::new()) };
+    let start = drafter.context_start(slot, placement.len)?.context("the drafter has no context of the sequence")?;
+    let sequence = crate::shared::speculation::dflash::DraftSeq { slot, anchor, position: placement.len,
+        valid_from: if cold { placement.len } else { start } };
+    Ok(drafter.draft_device_diagnostic(&[sequence], &engine.embedding, engine.draft_head())?.remove(0).tokens)
 }
 
 /// `range` of rank `rank`'s GPU, after every stream drained (retiring every write to it).
@@ -910,7 +973,7 @@ pub fn upload_check(engine: &GlmfEngine<'_>, tokens: &[u32], chunk: usize) -> Re
     let chunk = chunk.clamp(1, engine.prefill_capacity());
     ensure!(tokens.len() > 2 * chunk && tokens.len() + 31 <= engine.max_context,
         "--upload-check needs at least three chunks and room for 31 decode rows");
-    let family = GlmfPrefix::new(engine, PrefixMarks::Pool, |_| 0)?;
+    let family = GlmfPrefix::new(engine, PrefixMarks::Pool, false, |_| 0)?;
     let mut allocator = Allocator::with_reserved(engine.pages, engine.slots, family.layout().mark_store.reserved());
     let mut placement = allocator.admit(tokens.len() + 31)?;
     let mut expected = None;
@@ -949,6 +1012,8 @@ pub fn upload_check(engine: &GlmfEngine<'_>, tokens: &[u32], chunk: usize) -> Re
 /// round trip byte for byte (a restore must be exact). Every logit must also be finite: equal NaNs
 /// in A and B compare identical. A straight prefill without the boundary at P is reported too
 /// (informational: chunking changes may round differently).
+/// With a DFlash2 drafter the mark also has its rings: A and B then draft at P and after every decode step, and must
+/// propose the same tokens.
 /// With `cold`, B is prefilled from scratch on its own units instead (no restore): the floor of
 /// what the kernels themselves vary. The check runs `repeat` times on fresh sequences (every
 /// attempt must be identical: the DSA top-k is deterministic, ties going to the lower index).
@@ -970,7 +1035,9 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         "--resume-poison-unit0 needs --prefix-marks pool (unit 0 reserved, so nothing else reads or writes it)");
     let chunk = chunk.clamp(1, engine.prefill_rows);
     let embed = &tokens[..n];
-    let family = GlmfPrefix::new(engine, marks, |_| 2)?;
+    // As serving does at its start: the halves of a split drafter need theirs before the first exchange.
+    if let Some(drafter) = &engine.drafter { drafter.prepare_workspace()?; }
+    let family = GlmfPrefix::new(engine, marks, true, |_| 2)?;
     let reserved = family.layout().mark_store.reserved();
     let mut allocator = if reserved == 0 { Allocator::for_engine(engine) }
         else { Allocator::with_reserved(engine.pages, engine.slots, reserved) };
@@ -981,14 +1048,29 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         PrefixMarks::Pool => Some([allocator.take_units(family.mark_units())?,
             allocator.take_units(family.mark_units())?]),
     };
-    let capture = |mark: usize, placement: &GlmfPlacement| match &pool_marks {
-        Some(pages) => family.capture_pages(&pages[mark], placement, at),
-        None => family.capture(MarkSlot(mark as u32), placement, at),
+    let marks = [0, 1].map(|mark| pool_marks.as_ref().map_or(Mark::Slot(MarkSlot(mark as u32)), |pages| Mark::Pages(pages[mark].clone())));
+    let capture = |mark: usize, placement: &GlmfPlacement| match &marks[mark] {
+        Mark::Pages(pages) => family.capture_pages(pages, placement, at),
+        Mark::Slot(slot) => family.capture(*slot, placement, at),
     }.map_err(err);
-    let restore = |mark: usize, placement: &mut GlmfPlacement| match &pool_marks {
-        Some(pages) => family.restore_pages(&pages[mark], placement, at),
-        None => family.restore(Some(MarkSlot(mark as u32)), placement, at),
-    }.map_err(err);
+    // The record and the bytes of a sequence's rings, if marks keep any.
+    let rings_of = |placement: &GlmfPlacement| -> Result<(RingSpan, Vec<u8>)> {
+        let (Some(drafter), Some(ring)) = (family.rings, placement.ring) else { return Ok((None, Vec::new())) };
+        Ok((family.ring_span(placement, at)?, family.copies.read(&drafter.gqa_window_planes(ring)?)?))
+    };
+    // `b` goes on from the mark of the sequence that had the rings `from`.
+    let restore = |mark: usize, from: (RingSpan, Vec<u8>), b: &mut GlmfPlacement| -> Result<()> {
+        let (Some(drafter), Some(ring)) = (family.rings, b.ring) else { return family.restore_mark(&marks[mark], None, b, at) };
+        crate::shared::speculation::dflash::restore_into_zeros(&family.copies, at, crate::shared::speculation::dflash::RING, &from,
+            &drafter.gqa_window_planes(ring)?, || family.restore_mark(&marks[mark], from.0, b, at),
+            || drafter.context_span(ring, at))
+    };
+    // The rings of A and of B, if marks keep any.
+    let rings = [0, 1].map(|slot| family.rings.map(|_| slot));
+    let admit = |allocator: &mut Allocator, ring: usize| -> Result<GlmfPlacement> {
+        if let (Some(drafter), Some(slot)) = (&engine.drafter, rings[ring]) { drafter.reset_context(slot)?; }
+        Ok(GlmfPlacement { ring: rings[ring], ..allocator.admit(n + decode)? })
+    };
     let mark_host = |mark: usize| match &pool_marks {
         Some(pages) => family.mark_pages_host(&pages[mark]),
         None => family.mark_host(MarkSlot(mark as u32)),
@@ -998,7 +1080,7 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
     // Every step names where it failed (an expert exchange refusing NaN routes, a missing unit).
     let phase = |what: &str| format!("--resume-at {at}, attempt {attempt}: {what}");
     // A: prefill [0, P), capture, continue in place.
-    let mut a = allocator.admit(n + decode).with_context(|| phase("admitting A"))?;
+    let mut a = admit(&mut allocator, 0).with_context(|| phase("admitting A"))?;
     prefill_digest(engine, &mut a, &embed[..at], chunk, false).with_context(|| phase("A's prefill to P"))?;
     family.drain().map_err(err)?;
     let started = std::time::Instant::now();
@@ -1006,17 +1088,18 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
     // B: a second sequence restored from the snapshot (shared full units, its own tail and KDA slot).
     let mut b = if cold {
         // The floor: B prefilled cold on its own units (what placement alone changes).
-        let mut b = allocator.admit(n + decode).with_context(|| phase("admitting B"))?;
+        let mut b = admit(&mut allocator, 1).with_context(|| phase("admitting B"))?;
         prefill_digest(engine, &mut b, &embed[..at], chunk, false).with_context(|| phase("B's cold prefill to P"))?;
         capture(1, &b).with_context(|| phase("capturing B's mark"))?;
-        restore(1, &mut b).with_context(|| phase("restoring B from its own mark"))?;
+        restore(1, rings_of(&b)?, &mut b).with_context(|| phase("restoring B from its own mark"))?;
         b
     } else {
         let (mut b, copy) = allocator.fork(&a, at, n + decode).with_context(|| phase("forking B from A"))?;
         if let Some(copy) = copy {
             family.copy_rows(copy).map_err(err).with_context(|| phase("copying B's tail unit"))?;
         }
-        restore(0, &mut b).with_context(|| phase("restoring B from A's mark"))?;
+        b.ring = rings[1];
+        restore(0, rings_of(&a)?, &mut b).with_context(|| phase("restoring B from A's mark"))?;
         b
     };
     family.drain().map_err(err)?;
@@ -1030,6 +1113,9 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
     if poison {
         family.fill_stand_in(0xFF).with_context(|| phase("poisoning the reserved record slot 0"))?;
     }
+    let warm = drafts(engine, &a, embed[at], false)?;
+    let mut drafts_equal = warm == drafts(engine, &b, embed[at], false)?;
+    let context = if warm == drafts(engine, &a, embed[at], true)? { ", as without a context" } else { ", others than without a context" };
     let straight = prefill_digest(engine, &mut a, &embed[at..], chunk, true)
         .with_context(|| phase("A's continuation"))?;
     let restored = prefill_digest(engine, &mut b, &embed[at..], chunk, true)
@@ -1046,12 +1132,15 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         let (before_a, before_b) = (a.len, b.len);
         let la = engine.verify(&mut [(&mut a, 1)], &[next_a], None)
             .with_context(|| phase(&format!("A's decode step {step}")))?.context("decode logits")?;
+        feed_drafter(engine, &a, 1)?;
         let lb = engine.verify(&mut [(&mut b, 1)], &[next_b], None)
             .with_context(|| phase(&format!("B's decode step {step}")))?.context("decode logits")?;
+        feed_drafter(engine, &b, 1)?;
         engine.seal_committed(&[(&a, before_a), (&b, before_b)])?;
         decode_equal &= la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits());
         (decode_bad_a, decode_bad_b) = (decode_bad_a + nonfinite(&la), decode_bad_b + nonfinite(&lb));
         (next_a, next_b) = (argmax(&la), argmax(&lb));
+        drafts_equal &= drafts(engine, &a, next_a, false)? == drafts(engine, &b, next_b, false)?;
     }
     if poison {
         family.fill_stand_in(0).with_context(|| phase("clearing the reserved record slot 0"))?;
@@ -1064,17 +1153,19 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         else { "in an arena slot".into() };
     println!("resume at {at} of {n} (chunks of {chunk}, {decode} decode steps): state at {at} {} | layers {} | logits \
         {} (last row max |diff| {max_diff:.3e}) | decode {} | paged rows 0..{len} {} | KDA state {} | mark round trip \
-        {} ({} B {store}), capture+restore {restore_ms:.1} ms | non-finite logits: prefill {} + {}, decode {} + {}{}",
+        {} ({} B {store}), capture+restore {restore_ms:.1} ms | drafts {} | non-finite logits: prefill {} + {}, decode {} + {}{}",
         if state_at { "identical" } else { "DIFFERS" },
         first_layer.map_or("identical".to_string(), |l| format!("differ from layer {l}")),
         if logits_equal { "identical" } else { "DIFFER" }, if decode_equal { "identical" } else { "DIFFERS" },
         if paged_equal { "identical" } else { "DIFFER" }, if state_equal { "identical" } else { "DIFFERS" },
-        if mark_equal { "identical" } else { "DIFFERS" }, family.mark_bytes(), straight.nonfinite, restored.nonfinite,
+        if mark_equal { "identical" } else { "DIFFERS" }, family.mark_bytes(),
+        if family.rings.is_none() { "none".into() } else { format!("{}{context}", if drafts_equal { "identical" } else { "DIFFER" }) },
+        straight.nonfinite, restored.nonfinite,
         decode_bad_a, decode_bad_b, if poison { " [record slot 0 poisoned]" } else { "" });
     allocator.release(b);
     allocator.release(a);
     identical += usize::from(first_layer.is_none() && logits_equal && decode_equal && paged_equal && state_equal
-        && mark_equal && (poison || bad == 0));
+        && mark_equal && drafts_equal && (poison || bad == 0));
     marks_identical += usize::from(mark_equal && state_at);
     bad_total += bad;
     last = Some(restored);
@@ -1292,7 +1383,7 @@ mod tests {
                 (IndexCache::Compact, KdaState::F32, mark + mla * TAIL_BYTES, f32_slots),
                 (IndexCache::Keys, KdaState::Bf16, bf16, bf16_slots),
                 (IndexCache::Compact, KdaState::Bf16, bf16 + mla * TAIL_BYTES, bf16_slots)] {
-                let planned = super::ArenaMarks::Rule(prefix.mark_rule(lanes)).slots_on(&cfg, cfg.layers, index, state)
+                let planned = super::ArenaMarks::Rule(prefix.mark_rule(lanes)).slots_on(&cfg, cfg.layers, index, state, [0; 2])
                     .unwrap();
                 let allocated = cuteafd_engine::prefix::MarkArena::slots_for(lanes, prefix.prefix_cache_entries, mark,
                     prefix.prefix_cache_mark_mib << 20, prefix.host_cache_bytes.enabled());
@@ -1305,7 +1396,7 @@ mod tests {
                 let bytes = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 1, index.into(), state.bytes() as u64)
                     .unwrap().ranks[0].retained_mark_bytes;
                 let planned = super::ArenaMarks::Rule(hosted.mark_rule(lanes))
-                    .slots_on(&cfg, cfg.layers, index, state).unwrap();
+                    .slots_on(&cfg, cfg.layers, index, state, [0; 2]).unwrap();
                 assert_eq!(planned as u64, cuteafd_core::prefix::mark_slots_with_host(lanes as u64,
                     hosted.prefix_cache_entries as u64, bytes, (hosted.prefix_cache_mark_mib as u64) << 20, true));
                 assert_eq!(planned, 2);
@@ -1315,7 +1406,7 @@ mod tests {
         let arena = |lanes, index: IndexCache, state: KdaState| {
             let mark = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 1, index.into(), state.bytes() as u64).unwrap()
                 .ranks[0].retained_mark_bytes as usize;
-            super::ArenaMarks::Rule(prefix.mark_rule(lanes)).slots_on(&cfg, cfg.layers, index, state).unwrap() * mark
+            super::ArenaMarks::Rule(prefix.mark_rule(lanes)).slots_on(&cfg, cfg.layers, index, state, [0; 2]).unwrap() * mark
         };
         assert_eq!(arena(8, IndexCache::Keys, KdaState::F32), 2_066_677_760);
         assert_eq!(arena(16, IndexCache::Keys, KdaState::F32), 2_066_677_760);
@@ -1325,7 +1416,21 @@ mod tests {
         assert!(arena(16, IndexCache::Keys, KdaState::F32) <= 2 << 30);
         let off = PrefixArgs { prefix_cache_entries: 0, ..prefix };
         assert_eq!(super::ArenaMarks::Rule(off.mark_rule(16))
-            .slots_on(&cfg, cfg.layers, IndexCache::Keys, KdaState::F32).unwrap(), 0);
+            .slots_on(&cfg, cfg.layers, IndexCache::Keys, KdaState::F32, [0; 2]).unwrap(), 0);
+    }
+
+    /// The budget of a launch without a host tier holds fewer marks with the drafter's rings in them, and either side
+    /// counts them alike.
+    #[test]
+    fn the_drafters_rings_count_in_the_mark_budget() {
+        use super::super::engine::{IndexCache, KdaState};
+        let cfg = glm53_flash();
+        let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule { lanes: 16, entries: 20, budget_bytes: 2 << 30, host: false });
+        let mark = engine_mark(&cfg, 1, IndexCache::Compact, KdaState::F32).1;
+        for (rings, slots) in [([0; 2], 14), ([21_626_880, 0], 12), ([10_813_440; 2], 12)] {
+            assert_eq!(arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32, rings).unwrap(), slots);
+            assert_eq!(arena.slots(mark + rings.iter().sum::<u64>() as usize), slots);
+        }
     }
 
     /// The engine's own mark (`slot_regions_on` summed over its GPUs, as `GlmfPrefix::new` sums
@@ -1377,7 +1482,7 @@ mod tests {
                 let budget = 14 * total as u64;
                 let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule {
                     lanes: 5, entries: 20, budget_bytes: budget, host: false });
-                assert_eq!(arena.slots_on(&cfg, cfg.layers, index, KdaState::F32).unwrap(),
+                assert_eq!(arena.slots_on(&cfg, cfg.layers, index, KdaState::F32, [0; 2]).unwrap(),
                     arena.slots(total));
                 assert_eq!(arena.slots(total), 14);
             }
@@ -1407,7 +1512,7 @@ mod tests {
             for (entries, host, expected) in [(20, false, 14), (20, true, 2), (0, false, 0)] {
                 let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule {
                     lanes: 5, entries, budget_bytes: budget, host });
-                let planned = arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, state).unwrap();
+                let planned = arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, state, [0; 2]).unwrap();
                 assert_eq!(planned, expected);
                 assert_eq!(planned, arena.slots(logical));
                 if !host && entries > 0 {
@@ -1444,10 +1549,10 @@ mod tests {
             for entries in [6, 7, 20, 64] {
                 let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule { lanes, entries,
                     budget_bytes: budget, host: false });
-                let planned = arena.slots_on(&cfg, cfg.layers, served, KdaState::F32).unwrap();
+                let planned = arena.slots_on(&cfg, cfg.layers, served, KdaState::F32, [0; 2]).unwrap();
                 assert_eq!((planned, arena.slots(mark)), (14, 14), "{lanes} lanes, {entries} entries");
                 // The count on the cache requested: one short of the arena allocated.
-                assert_eq!(arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32).unwrap(), 13);
+                assert_eq!(arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32, [0; 2]).unwrap(), 13);
                 // Each GPU's planned reserve is its part of every mark: the arena it allocates.
                 let split = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 2, served.into(), 4).unwrap();
                 for (rank, part) in split.ranks.iter().zip(&parts) {
@@ -1481,7 +1586,7 @@ mod tests {
                                 for host in [false, true] {
                                     let rule = crate::shared::prefix::MarkRule { lanes, entries, budget_bytes: mib << 20, host };
                                     let arena = super::ArenaMarks::Rule(rule);
-                                    let planned = arena.slots_on(&cfg, cfg.layers, served, state).unwrap();
+                                    let planned = arena.slots_on(&cfg, cfg.layers, served, state, [0; 2]).unwrap();
                                     let allocated = arena.slots(mark);
                                     assert_eq!(planned, allocated, "split {split}, {requested:?}, {state:?}, {mib} MiB, \
                                         {lanes} lanes, {entries} entries, host {host}");
@@ -1501,9 +1606,9 @@ mod tests {
         // Budgets that bind between the lane floor and the entries' wish (the rounding at stake).
         assert!(binding > 0);
         // A fixed count, or none, stands on any layout.
-        assert_eq!(super::ArenaMarks::Slots(2).slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32)
+        assert_eq!(super::ArenaMarks::Slots(2).slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32, [0; 2])
             .unwrap(), 2);
-        assert_eq!(super::ArenaMarks::None.slots_on(&cfg, cfg.layers, IndexCache::Keys, KdaState::F32).unwrap(), 0);
+        assert_eq!(super::ArenaMarks::None.slots_on(&cfg, cfg.layers, IndexCache::Keys, KdaState::F32, [0; 2]).unwrap(), 0);
     }
 
     /// Without entries no mark is taken: pool marks need no room in the pool and keep no unit
@@ -1689,19 +1794,13 @@ mod rollback_tests {
     #[test]
     fn a_failed_restore_cannot_leave_a_bound_partial_placement() {
         let source = production();
-        for (name, need) in [("fn restore(&self, mark: Option<MarkSlot>", true),
-            ("fn restore_pages(&self, pages: &[u32]", false)] {
-            let restore = body(source, name);
-            let missing = if need {
-                restore.find("GLM 5.3 Flash restores exact snapshots with their KDA state")
-                    .expect("exact restore requires its mark")
-            } else {
-                restore.find("restore_point(placement, len)?").expect("restore_pages validates the point")
-            };
-            let map = restore.find("self.engine.map_pools(placement)?")
-                .expect("restore maps the placement's pools");
-            let write = restore.find("self.move_mark").expect("restore installs the mark");
-            assert!(missing < map && map < write, "{name}: validation must precede every write");
+        let restore = body(source, "fn restore_mark(&self, mark: &Mark");
+        let steps = ["ensure!(len > 0", "self.engine.map_pools(placement)?", "let copy = ||", "drafter.restore_context(ring, span, copy)?"]
+            .map(|step| restore.find(step).unwrap_or_else(|| panic!("{step}")));
+        assert!(steps.is_sorted(), "the point is checked before every write, and the drafter's rings count once they are copied");
+        for name in ["fn restore(&self, mark: Option<MarkSlot>", "fn restore_pages(&self, pages: &[u32]", "fn restore_with(&self"] {
+            let body = body(source, name);
+            assert!(body.contains("self.restore_mark(") && !body.contains("move_mark"), "{name} has no way of its own");
         }
         assert!(!source.contains("fn discard("), "GLM Flash relies on the fresh cold placement");
         let engine = include_str!("engine.rs");

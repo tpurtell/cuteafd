@@ -740,6 +740,7 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
         vision: cuteafd_loader_plan::plan::MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
+        kv_tier: Default::default(),
     });
     let planned = |available| gather(Coordinator::Planned { rtx_bytes: vec![rtx_bytes] }, available);
     let planned_inputs = planned(400 << 30)?;
@@ -843,6 +844,7 @@ fn check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(
         vision: cuteafd_loader_plan::plan::MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
+        kv_tier: Default::default(),
     })?;
 
     // 41 onboarded layers on a 1x 96 GiB RTX with original view cannot fit and must refuse, never clamp.
@@ -1017,6 +1019,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
                 vision: cuteafd_loader_plan::plan::MediaMode::Off,
                 vision_replicas: 1,
                 media_cache_bytes: None,
+                kv_tier: Default::default(),
             })?;
             let req = hy4_place::request(
                 inputs.context,
@@ -1350,6 +1353,7 @@ fn check_hy4_flash_integer_plans_need_both_records_installed_programs(
             vision: cuteafd_loader_plan::plan::MediaMode::Off,
             vision_replicas: 1,
             media_cache_bytes: None,
+            kv_tier: Default::default(),
         })
         .unwrap_err();
         assert!(err.what.contains("TP2_DFLASH=off"), "{formats:?}: {err}");
@@ -1542,7 +1546,7 @@ fn check_hy4_flash_pre_weight_sample_admits_forecast_plan(
             sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
             prefix_mark_budget: 2u64 << 30, prefix_slots: None, replies, decode_graphs: true, decode_graph_buckets: Default::default(), expert_usage: false,
             resident_weight_limit: None, vision: cuteafd_loader_plan::plan::MediaMode::Off, vision_replicas: 1,
-            media_cache_bytes: None,
+            media_cache_bytes: None, kv_tier: Default::default(),
         })?;
         let request = hy4_place::request(planned.context, None, cuteafd_loader_placement::placement::Onboard::Auto, prefill,
             Operation::Serving, planned.resident_weight_limit, replies);
@@ -1637,6 +1641,7 @@ fn check_hy4_flash_bms_plans_charge_open_page_staging(
         sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
         prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, decode_graph_buckets: Default::default(), expert_usage: false,
         resident_weight_limit: None, vision: cuteafd_loader_plan::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+        kv_tier: Default::default(),
     });
     let scope = RecordScope { gpus: 2, context_split: true, draft_tp: None };
     let layers = RecordScope { gpus: 1, context_split: false, draft_tp: None };
@@ -2329,6 +2334,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             vision: MediaMode::Off,
             vision_replicas: 1,
             media_cache_bytes: None,
+            kv_tier: Default::default(),
         })
     };
 
@@ -2548,6 +2554,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         vision: MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
+        kv_tier: Default::default(),
     })?;
     let (_, tight_rtx_fallback) = admission::admit_with_boundary(
         Experts::Fitq2(&launch),
@@ -2572,5 +2579,168 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         }
         other => panic!("expected CardVramShortfall preserving pass-2 refusal, got: {other:?}"),
     }
+    Ok(())
+}
+
+/// `#1521` PR 8: Hy4-flash KV-tiering admission, `dmabuf_kv`, full device mark retention,
+/// KV-first Spark coexistence with Remote Engram, and fail-closed guards.
+#[test]
+fn hy4_flash_kv_tier_admission_spark_and_engram_coexistence_contracts() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
+    use crate::placement::families::hy4_flash as hy4_place;
+    use cuteafd_core::memory_layout::DeviceKind;
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_core::remote_arena::{
+        EngramPlacementMode, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
+        OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+    use cuteafd_core::MlaKvLayout;
+    use cuteafd_loader_placement::placement::planner::PrefillShape;
+    use cuteafd_loader_placement::placement::OnboardSetting;
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+    let checkpoint = input.checkpoint();
+    let catalog = input.expert_catalog()?;
+    let model = Model::open(checkpoint)?;
+    let prefill = PrefillShape { rows: 2048, waves: 1 };
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+
+    let gather = |kv_tier: KvTierPlanMode,
+                  gpus: usize,
+                  attention: AttentionPlacement,
+                  sparks: usize,
+                  host_cache_bytes: Option<u64>,
+                  prefix_entries: u64,
+                  prefix_slots: Option<u64>| {
+        admission::gather(&FactsRequest {
+            checkpoint,
+            experts: Experts::Exl3(catalog),
+            cfg: &model.cfg,
+            model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8,
+            swa_format: MlaKvLayout::Fp8,
+            dfly2: false,
+            tp2_dflash: false,
+            manifest_path: Some(&manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96u64 << 30; gpus] },
+            attention,
+            spark_ranks: sparks,
+            spark_bytes: vec![120u64 << 30; sparks],
+            prefill,
+            decode_rows: hy4_place::DECODE_ROWS,
+            context_tokens: 0,
+            pool_tokens: None,
+            target_pool_tokens: None,
+            sequences: 16,
+            host: (512 << 30, 400 << 30),
+            host_cache_bytes,
+            prefix_entries,
+            prefix_mark_budget: 2u64 << 30,
+            prefix_slots,
+            replies,
+            decode_graphs: true,
+            decode_graph_buckets: Default::default(),
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+            expert_usage: false,
+            resident_weight_limit: None,
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            kv_tier,
+        })
+    };
+
+    // 1. Default Off keeps dmabuf_kv=false and shrinks device marks to 2 HostStore staging slots.
+    let off = gather(KvTierPlanMode::Off, 1, AttentionPlacement::Heads, 4, None, 64, None)?;
+    assert!(!off.dmabuf_kv);
+    assert_eq!(off.prefix_mark_slots, 2);
+
+    // 2. HostDdr5 works with 0 Sparks, keeps dmabuf_kv=false, and retains full device mark slots (> 2).
+    let ddr5 = gather(KvTierPlanMode::HostDdr5, 1, AttentionPlacement::Heads, 0, None, 64, None)?;
+    assert!(!ddr5.dmabuf_kv);
+    assert!(ddr5.prefix_mark_slots > 2, "expected full device marks, got {}", ddr5.prefix_mark_slots);
+    assert!(ddr5.host_prefix.quota_bytes > 0);
+
+    // 3. Spark & SparkDdr5 set dmabuf_kv=true, retain full device mark slots, and emit exact
+    //    component counts across 1-GPU Uniform, 2-GPU ContextSplit (Parity), 2-GPU Heads, and 2-GPU Layers.
+    let dsa_total = model.cfg.sparse_layers().len() as u32;
+    for (gpus, attn, expected_groups) in [
+        (1, AttentionPlacement::Heads, 2usize),   // gpu0: kv + idx
+        (2, AttentionPlacement::Context, 2usize), // parity: 1 GPU per page (kv + idx)
+        (2, AttentionPlacement::Heads, 4usize),   // uniform replicated: gpu0(kv,idx) + gpu1(kv,idx)
+        (2, AttentionPlacement::Layers, 4usize),  // uniform split: gpu0(kv,idx) + gpu1(kv,idx)
+    ] {
+        let spark = gather(KvTierPlanMode::Spark, gpus, attn, 4, None, 64, None)?;
+        assert!(spark.dmabuf_kv);
+        assert!(spark.prefix_mark_slots > 2);
+        let comps = spark.spark_kv_components()?;
+        assert_eq!(comps.len(), expected_groups, "gpus={gpus} attn={attn:?}: {comps:?}");
+        let bank_sum: u32 = comps.iter().map(|(b, _)| *b).sum();
+        let expected_banks = match (gpus, attn) {
+            (2, AttentionPlacement::Heads) => 4 * dsa_total,
+            _ => 2 * dsa_total,
+        };
+        assert_eq!(bank_sum, expected_banks, "gpus={gpus} attn={attn:?}: {comps:?}");
+    }
+
+    // 4. Fail-closed admission guards.
+    assert!(gather(KvTierPlanMode::HostDdr5, 1, AttentionPlacement::Heads, 0, Some(0), 64, None).is_err());
+    assert!(gather(KvTierPlanMode::Spark, 1, AttentionPlacement::Heads, 4, Some(0), 64, None).is_err());
+    assert!(gather(KvTierPlanMode::HostDdr5, 1, AttentionPlacement::Heads, 0, None, 0, None).is_err());
+    assert!(gather(KvTierPlanMode::HostDdr5, 1, AttentionPlacement::Heads, 0, None, 64, Some(0)).is_err());
+    assert!(gather(KvTierPlanMode::Spark, 1, AttentionPlacement::Heads, 0, None, 64, None).is_err());
+    assert!(gather(KvTierPlanMode::SparkDdr5, 1, AttentionPlacement::Heads, 0, None, 64, None).is_err());
+
+    // 5. Planner integration: KV_TIER=spark attaches remote-arena/kv + remote-arena/registration
+    //    alongside Remote Engram (KV-first), refuses 0 Sparks & RTX_EXPERT_LAYERS=all, and
+    //    never silently falls back to a 0-Spark local pass.
+    let plan_for = |kv_tier: KvTierPlanMode, sparks: usize, onboard: Option<OnboardSetting>| -> anyhow::Result<cuteafd_loader_plan::plan::PlanReport> {
+        let mut host = cuteafd_loader_plan::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 1;
+        host.spark_count = sparks;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.kv_tier = kv_tier;
+        layout.engram_placement = EngramPlacementMode::Auto;
+        layout.onboard = onboard;
+        Ok(input.plan(&PlanOptions {
+            coordinator_budget_bytes: host.gpu_bytes,
+            placement: if sparks == 0 {
+                ExpertPlacement::Local
+            } else {
+                ExpertPlacement::from_spark_ranks(sparks)
+            },
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        })?)
+    };
+
+    let rep_spark = plan_for(KvTierPlanMode::Spark, 4, Some(OnboardSetting::Layers(0)))?;
+    assert!(rep_spark.fits && rep_spark.placement_supported, "{:?}", rep_spark.hints);
+    let spark0 = rep_spark
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+        .expect("spark0 device");
+    assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV && i.bytes > 0));
+    assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION && i.bytes > 0));
+    // Engram items remain cleanly present when Spark RAM fits both KV-first and Engram.
+    let engram_items = spark0.items.iter().filter(|i| i.group == OWNER_REMOTE_ARENA_ENGRAM).count();
+    assert!(engram_items <= 1);
+    assert!(rep_spark.memory_layout.as_ref().unwrap().notes.iter().any(|n| n.contains("KV_TIER=spark:")));
+
+    let rep_no_sparks = plan_for(KvTierPlanMode::Spark, 0, None)?;
+    assert!(!rep_no_sparks.placement_supported);
+    let rep_all_onboard = plan_for(KvTierPlanMode::Spark, 4, Some(OnboardSetting::Layers(41)))?;
+    assert!(!rep_all_onboard.placement_supported);
+
+    let rep_ddr5 = plan_for(KvTierPlanMode::HostDdr5, 0, None)?;
+    assert!(rep_ddr5.fits && rep_ddr5.placement_supported, "{:?}", rep_ddr5.hints);
     Ok(())
 }

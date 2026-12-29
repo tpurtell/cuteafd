@@ -258,7 +258,14 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let experts = glmf::expert_costs(&catalog, ranks == 2 && available.is_some())?;
             (Some(catalog), onboard, available, experts)
         };
-        let mark_budget_bytes = crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?;
+        let mark_rings = match draft_config.as_ref().filter(|_| !options.glmf_drafter_disabled && options.keeps_draft("glm5_flash")) {
+            Some((config, _, _)) => cuteafd_loader_plan::draft_physical::prefix_ring_bytes(config, options.draft_kv_cache,
+                if options.tp2_dflash { 2 } else { 1 })?,
+            None => [0; 2],
+        };
+        let mark_budget_bytes = mark_rings.iter().try_fold(
+            crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?,
+            |sum, &rings| sum.checked_add(rings)).context("GLM Flash prefix mark overflow")?;
         let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
             options.glmf_mark_lanes.unwrap_or(sequences), options.prefix_entries("glm5_flash"),
             mark_budget_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
@@ -395,7 +402,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && core.projections.is_empty(), gpus: baselines, pending_code,
             headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks, prefill_lanes: lanes, prefill_rows: rows,
             decode_rows, partial_bytes: if options.glmf_kda_fp32_partials && !native_kda { 4 } else { 2 }, max_context: context, sequences, speculation, state_slots: options.resolved_state_slots("glm5_flash"),
-            mark_slots: marks, pool_marks: options.glmf_pool_marks && options.prefix_entries("glm5_flash") > 0,
+            mark_slots: marks, mark_rings, pool_marks: options.glmf_pool_marks && options.prefix_entries("glm5_flash") > 0,
             index, kda_state_bytes: state.bytes(), shared_replay, representation,
             blas_head: if core.get_weight("lm_head").is_some()
                 || representation.head != resident::GlmfHeadFormat::Bf16 {

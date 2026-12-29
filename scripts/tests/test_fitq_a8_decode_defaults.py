@@ -436,7 +436,7 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     assert {name: {**need, "codes": needs[name]["codes"]} for name, need in listed.items()} == needs, \
         "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (76, 8), "glimmer": (20, 0), "glm54": (24, 8), "ling33": (28, 12)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (76, 8), "glimmer": (20, 0), "glm54": (28, 8), "ling33": (28, 12)}
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
                  context_split=False, audio=False, fitq_dense_int8_decode=needs)
     (tmp_path / "share").mkdir()
@@ -552,9 +552,9 @@ def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, bui
     header, programs = _build_of(dense, built, monkeypatch)
     live = [p["name"] for p in programs if p["name"].endswith("_live")]
     outputs = [name for name in live if re.search(r"trellis_output_n\d+_bf16_live$", name)]
-    # 52 of the exporter for fq6 and plain8, 24 for each other code, and the output step of each of the six widths.
+    # 56 of the exporter for fq6 and plain8, 26 for each other code, and the output step of each of the eight widths.
     codes = len(release.FITQ_DENSE_CODES)
-    assert (len(live), len(outputs)) == (58 + 24 * codes, 6)
+    assert (len(live), len(outputs)) == (64 + 26 * codes, 8)
     assert any(name.startswith("dense_trellis_k6_trellis_glm_") for name in live) == ("glm" in built)
     checks = (lambda programs: release.check_fitq_dense_int8_decode(needs, header, programs),
               lambda programs: release.check_default_fitq_dense_a8_decode("glm54", {"glm54": needs["glm54"]}, header, programs))
@@ -563,7 +563,7 @@ def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, bui
         for gone in ([name] for name in live):
             with pytest.raises(ValueError, match=r"families need: glm54 \(\d+\): live twin of "):
                 check([p for p in programs if p["name"] not in gone])
-        with pytest.raises(ValueError, match=rf"families need: glm54 \({32 + 16 * codes}\): live twin of "):
+        with pytest.raises(ValueError, match=rf"families need: glm54 \({36 + 18 * codes}\): live twin of "):
             check([p for p in programs if p["name"] not in live])
 
 
@@ -667,7 +667,7 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
         refused({**header, "a8_decode_stacks": [other for other in stacks if other is not stack]}, programs)
     # A stack that the list doesn't know: each of its matrices still has to run alone.
     for stack in stacks[:1]:
-        other = {**stack, "output_widths": [*stack["output_widths"][:-1], 128]}
+        other = {**stack, "output_widths": [*stack["output_widths"][:-1], 192]}
         refused({**header, "a8_decode_stacks": [*stacks, other]}, programs)
         # And all its programs have to be there, like those of a matrix of a size that the list doesn't know.
         other = {**stack, "output_widths": stack["output_widths"][:1]}
@@ -740,6 +740,9 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     matrix = ROOT / release.DEFAULT_MATRIX
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     layouts = {
+        "examples/configs/glm54-fitq2-2bpw-min.config": ("M", False, 2),
+        "examples/configs/glm54-fitq2-3.25bpw-1rtx-4spark.config": ("X", False, 4),
+        "examples/configs/glm54-fitq2-3.25bpw-max.config": ("X", True, 4),
         "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("X", False, 4),
         "examples/configs/glm54-fitq2-k4-max.config": ("X", True, 4),
     }
@@ -768,8 +771,7 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
         experts = release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
         assert {p for p in experts if p.startswith("glm:") and p.endswith("-fitq")} == packages
         counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
-        # Only the full release expands the example layouts to every valid Spark count.
-        expected = {"glm:fitq=2", "glm:fitq=4"} if scope == "all" else {"glm:fitq=4"}
+        expected = {"glm:fitq=2", "glm:fitq=4"}
         assert {count for count in counts if count.startswith("glm:fitq=")} == expected
 
 

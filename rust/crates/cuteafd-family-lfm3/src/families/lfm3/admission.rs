@@ -72,7 +72,32 @@ pub fn solve(
     let host_prefix = s
         .prefix
         .resolve_host_config_with(family, context, s.slots, || Ok(host))?;
+    let kv_tier_mode = s.prefix.kv_tier.into_mode();
+    if kv_tier_mode.is_enabled() {
+        ensure!(
+            !kv_tier_mode.uses_spark(),
+            "LFM3 KV_TIER={} is not supported (LFM3 is RTX-only with 0 Spark peers; use KV_TIER=host-ddr5 or KV_TIER=off; #1521)",
+            kv_tier_mode.label()
+        );
+        ensure!(
+            s.prefix.prefix_cache_entries > 0,
+            "LFM3 KV_TIER={} requires PREFIX_CACHE_ENTRIES > 0 (#1521)",
+            kv_tier_mode.label()
+        );
+        ensure!(
+            host_prefix.is_some(),
+            "LFM3 KV_TIER={} requires positive HOST_CACHE_BYTES for Host DDR5 KV pages and vaulted positional marks (#1521)",
+            kv_tier_mode.label()
+        );
+    }
     let mark_slots = s.prefix.mark_rule_with_host(s.slots, host_prefix.is_some()).slots(mark_bytes);
+    if kv_tier_mode.is_enabled() {
+        ensure!(
+            mark_slots > 0,
+            "LFM3 KV_TIER={} requires at least 1 device mark slot (got 0; #1521)",
+            kv_tier_mode.label()
+        );
+    }
     let mut budgets = Vec::new();
     for (rank, &(free, total)) in samples.iter().enumerate() {
         let budget = p::Budget {

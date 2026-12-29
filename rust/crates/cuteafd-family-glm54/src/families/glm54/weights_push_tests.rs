@@ -152,8 +152,10 @@ fn stock_fitq2_pushed_group_matches_mounted_with_bf16_tp2_down_and_fq6_head() ->
             || name.contains(".mlp.shared_experts.")
             || name.ends_with(".layers.0.mlp.down_proj.weight")
             || name.ends_with(".layers.1.self_attn.o_proj.weight")
+            || name.ends_with(".layers.0.self_attn.indexer.wk.weight")
+            || name.ends_with(".layers.0.self_attn.indexer.wq_b.weight")
     };
-    testing::write_stock_fitq2(&cfg, root, keep, |_| "fq6", testing::expert_code, true, |_| {});
+    testing::write_stock_fitq2_with(&cfg, root, keep, |_| "fq6", testing::expert_code, true, true, |_| {});
     let view = CheckpointView::select(root, CoreView::Original)?;
     let file = std::fs::OpenOptions::new().write(true).open(root.join("model.safetensors"))?;
     for (name, record) in &view.fitq2().unwrap().records {
