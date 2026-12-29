@@ -2693,9 +2693,12 @@ mod tests {
         )
         .unwrap_err();
         let err_mismatch = format!("{err_mismatch:#}");
+        let tampered_path = tampered_manifest.display().to_string();
         assert!(
-            err_mismatch.contains("170") || err_mismatch.contains("171") || err_mismatch.contains("experts"),
-            "tampered 3-Spark manifest must fail closed on expert-count mismatch: {err_mismatch}"
+            err_mismatch.contains(&tampered_path)
+                && err_mismatch.contains("geometry mismatch")
+                && err_mismatch.contains("E=171"),
+            "tampered 3-Spark manifest must fail closed with path + geometry mismatch + E=171: {err_mismatch}"
         );
         let bad9_launch = format!(
             "{:#}",
