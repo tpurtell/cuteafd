@@ -329,6 +329,16 @@ def routed_layers(config: dict) -> int | None:
     return layers - first
 
 
+def load_config(path: str) -> dict:
+    """The config at `path`. A NemoChonk config.json in Hugging Face form lacks the native fields (hybrid_layer_pattern,
+    gdp, moe): they come from params.json beside it, as in _load_snapshot_config (wip_aot_scopes.py)."""
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    params = Path(path).with_name("params.json")
+    if config.get("model_type") == "nemochonk" and "hybrid_layer_pattern" not in config and params.is_file():
+        return {**json.loads(params.read_text(encoding="utf-8")), **config}
+    return config
+
+
 def onboard(value: str, config: dict | None = None) -> str:
     accepted = "RTX_EXPERT_LAYERS must be auto, all or N"
     count = routed_layers(config) if config is not None else None
@@ -344,17 +354,13 @@ def onboard(value: str, config: dict | None = None) -> str:
 
 def main() -> int:
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--onboard":
-        config = None
-        if len(sys.argv) == 4:
-            with open(sys.argv[3], encoding="utf-8") as handle:
-                config = json.load(handle)
+        config = load_config(sys.argv[3]) if len(sys.argv) == 4 else None
         print(onboard(sys.argv[2], config))
         return 0
     if len(sys.argv) != 2:
         print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
         return 2
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        print(*describe(json.load(handle)))
+    print(*describe(load_config(sys.argv[1])))
     return 0
 
 
