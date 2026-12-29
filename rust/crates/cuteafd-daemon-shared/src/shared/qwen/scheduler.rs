@@ -161,7 +161,9 @@ pub trait Backend<'a> {
     /// may call [`Self::placement`] again on a restore-failure fallback to cold
     /// admission, ring allocation and reset live here rather than inside
     /// [`Self::placement`]. `neural` is false when neural drafting is disabled
-    /// (including `no_speculation` probes).
+    /// (including `no_speculation` probes). An error here is terminal. Both
+    /// regular and vaulted admission return the reserved slot exactly once
+    /// before exiting the scheduler. No KV units have been acquired yet.
     fn prepare_admit(&self, _slot: i32, _neural: bool) -> Result<()> { Ok(()) }
     /// Undo [`Self::prepare_admit`] when admission does not take ownership of a
     /// live placement (e.g., transient KV deferral, vaulted-restore miss, or
@@ -1823,6 +1825,70 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         }).collect()
 }
 
+/// Retire the scheduler's copy queues only once compute has drained. Their
+/// fences may still depend on compute. On failure the enclosing engine and
+/// SchedulerGpuOwners must both retain storage while clients receive Worker.
+pub fn retire_serving_queues<M: Clone + Default>(
+    library: &NativeLibrary,
+    cache: &mut PrefixCache<HostCopyEngine<'_>, M>,
+    family: &impl PrefixFamily<M>,
+    shutdown: impl FnOnce() -> Result<()>,
+    retain: impl FnOnce(),
+) -> Result<()> {
+    shutdown().and_then(|()| retire_copy_queues(
+        || family.drain().map_err(|error| anyhow::anyhow!("{error:#}")),
+        |stream| cache.host_engine_mut().map_or(Ok(()), |copy| copy.synchronize(stream)),
+    )).inspect_err(|error| {
+        retain();
+        library.quarantine_module_after_failed_drain();
+        tracing::error!(family = family.kv_tier_spec().family, error = %format_args!("{error:#}"),
+            "serving queues did not drain; quarantining engine and serving storage");
+    })
+}
+
+/// Failure of one local queue cannot skip drainage of the remaining queues.
+fn retire_copy_queues(prefix: impl FnOnce() -> Result<()>, mut copy: impl FnMut(cuteafd_hostcache::copy::Stream) -> Result<()>) -> Result<()> {
+    use cuteafd_hostcache::copy::Stream;
+    let mut failures = Vec::new();
+    if let Err(error) = prefix() { failures.push(format!("prefix copy drainage: {error:#}")); }
+    for stream in [Stream::Store, Stream::Restore] {
+        if let Err(error) = copy(stream) { failures.push(format!("host {stream:?} drainage: {error:#}")); }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+    Ok(())
+}
+
+#[cfg(test)]
+mod serving_queue_tests {
+    use super::retire_copy_queues;
+    use cuteafd_hostcache::copy::Stream;
+
+    #[test]
+    fn retire_copy_queues_reports_all_local_failures_without_short_circuiting() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = retire_copy_queues(
+            || {
+                events.borrow_mut().push("prefix-failure");
+                anyhow::bail!("injected prefix copy failure")
+            },
+            |stream| match stream {
+                Stream::Store => {
+                    events.borrow_mut().push("host-store-failure");
+                    anyhow::bail!("injected host store failure")
+                }
+                Stream::Restore => {
+                    events.borrow_mut().push("host-restore-attempt");
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("copy queue failures must be reported");
+        assert_eq!(*events.borrow(), ["prefix-failure", "host-store-failure", "host-restore-attempt"]);
+        let msg = err.to_string();
+        assert!(msg.contains("prefix copy drainage") && msg.contains("host Store drainage"), "{msg}");
+    }
+}
+
 /// Owns every scheduler-local GPU/CUDA resource (`TokenSelector`, `PrefixCache`,
 /// and family `Prefix` / `PrefixCopies`) so in-process sidecars never drop GPU
 /// or pinned allocations outside `GpuTurn::media()` on clean exit, and NEVER
@@ -2872,6 +2938,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                     }
                                     Err(error) => {
                                         probe.fail(format!("verify timing: {error:#}"));
+                                        // A terminal device failure also invalidates every queued request.
+                                        // Keep this probe tracked so fail_in_flight delivers Worker to it too.
+                                        if engine.require_live().is_err() { return Err(error); }
                                         let _ = job.events.send(Err(NativeFailure::BadRequest(format!("verify timing: {error:#}"))));
                                     }
                                 }
@@ -4093,7 +4162,8 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let mut proposals: Vec<Vec<u32>> = match shared.as_mut().filter(|_| neural) {
         None => vec![Vec::new(); active.len()],
         Some(policy) => {
-            // A whole-prompt prefix hit drafts at once when its drafter rings were restored; otherwise after its first step.
+            // A whole-prompt hit supplies an anchor. The backend decides whether
+            // that anchor can be used before any new context row is committed.
             let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)|
                 (a.ticket.id(), if a.draft.pending_rows() == 0 { 0 } else { limit })).collect();
             let depths = policy.plan(&requests, geometry.decode_rows);

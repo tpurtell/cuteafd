@@ -1,8 +1,6 @@
 //! Callback-local GPU owners must retire before the enclosing engine closes.
 use super::{engine::MimoEngine, prefix::MimoPrefix, scheduler::MimoCache};
 use anyhow::Result;
-use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_hostcache::copy::Stream;
 
 /// Retire engine compute queues, prefix copy streams, and host-cache copy
 /// streams strictly before `SchedulerGpuOwners` drops its CUDA allocations.
@@ -15,32 +13,9 @@ pub(super) fn retire_serving_queues<'e, 'a>(
     cache: &mut MimoCache<'a>,
     family: &MimoPrefix<'e, 'a>,
 ) -> Result<()> {
-    let drained = (|| -> Result<()> {
-        engine.terminal_shutdown()?;
-        retire_copy_queues(
-            || family.drain().map_err(|error| anyhow::anyhow!("{error:#}")),
-            |stream| cache.host_engine_mut().map_or(Ok(()), |copy| copy.synchronize(stream)),
-        )
-    })();
-    if let Err(error) = drained {
-        engine.retain_serving_storage();
-        engine.library.quarantine_module_after_failed_drain();
-        let message = format!("{error:#}");
-        tracing::error!(%error, "MiMo serving queues did not drain; quarantining engine and serving storage");
-        anyhow::bail!("{message}");
-    }
-    Ok(())
-}
-
-/// Failure of one local queue cannot skip drainage of the remaining queues.
-fn retire_copy_queues(prefix: impl FnOnce() -> Result<()>, mut copy: impl FnMut(Stream) -> Result<()>) -> Result<()> {
-    let mut failures = Vec::new();
-    if let Err(error) = prefix() { failures.push(format!("prefix copy drainage: {error:#}")); }
-    for stream in [Stream::Store, Stream::Restore] {
-        if let Err(error) = copy(stream) { failures.push(format!("host {stream:?} drainage: {error:#}")); }
-    }
-    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
-    Ok(())
+    crate::shared::qwen::scheduler::retire_serving_queues(
+        engine.library, cache, family, || engine.terminal_shutdown(), || engine.retain_serving_storage(),
+    )
 }
 
 #[cfg(test)]
@@ -50,7 +25,7 @@ mod tests {
     use crate::shared::memory::DeviceAllocation;
     use crate::shared::prefix::HostCopyEngine;
     use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
-    use cuteafd_engine::prefix::{PrefixCache, PrefixConfig};
+    use cuteafd_engine::prefix::{PrefixCache, PrefixConfig, PrefixFamily};
     use cuteafd_loader_mimo_v2::families::mimo_v2::{MimoKvFormats, MimoPrefillOutput, MimoV2Config};
     use std::rc::Rc;
 
@@ -232,31 +207,6 @@ mod tests {
         );
         fixture.peer_stream_fault(&library, std::ptr::null_mut())?;
         Ok(())
-    }
-
-    #[test]
-    fn retire_copy_queues_reports_all_local_failures_without_short_circuiting() {
-        let events = std::cell::RefCell::new(Vec::new());
-        let err = retire_copy_queues(
-            || {
-                events.borrow_mut().push("prefix-failure");
-                anyhow::bail!("injected prefix copy failure")
-            },
-            |stream| match stream {
-                Stream::Store => {
-                    events.borrow_mut().push("host-store-failure");
-                    anyhow::bail!("injected host store failure")
-                }
-                Stream::Restore => {
-                    events.borrow_mut().push("host-restore-attempt");
-                    Ok(())
-                }
-            },
-        )
-        .expect_err("copy queue failures must be reported");
-        assert_eq!(*events.borrow(), ["prefix-failure", "host-store-failure", "host-restore-attempt"]);
-        let msg = err.to_string();
-        assert!(msg.contains("prefix copy drainage") && msg.contains("host Store drainage"), "{msg}");
     }
 
     #[test]

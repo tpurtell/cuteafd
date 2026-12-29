@@ -3654,9 +3654,9 @@ impl Opened {
     /// the engine serves (`engine.mark_slots`).
     pub fn with_engine<'s, T>(&'s self, args: &EngineArgs, body: impl FnOnce(&engine::GlmfEngine<'_>) -> Result<T>)
         -> Result<T> {
-        self.with_engine_media(args, |_| Ok(Default::default()), body)
+        self.with_engine_media(args, false, |_| Ok(Default::default()), body)
     }
-    pub(super) fn with_engine_media<'s, T>(&'s self, args: &EngineArgs,
+    pub(super) fn with_engine_media<'s, T>(&'s self, args: &EngineArgs, serving: bool,
         prepare_media: impl FnOnce(Option<i32>) -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::GlmfEngine<'_>) -> Result<T>) -> Result<T> {
         // A head split whose GPUs lack peer access serves from --device alone, decided before any load or
@@ -4527,7 +4527,8 @@ impl Opened {
         if let Some(dump) = crate::shared::selection_dump::shared("glm5_flash")? {
             engine.attach_selection_dump(dump)?;
         }
-        let result = with_startup_graphs(engine.has_tp2(), args.serving_graph_policy.is_some(), || {
+        let run = |engine: &engine::GlmfEngine<'_>| {
+            let result = with_startup_graphs(engine.has_tp2(), args.serving_graph_policy.is_some(), || {
                 engine.configure_graph_cache(admitted_graphs)?;
                 for (rank, resolved) in admitted_graphs.policies.iter().enumerate() {
                     tracing::info!(rank, reserve = resolved.bytes, source = %resolved.source,
@@ -4536,9 +4537,20 @@ impl Opened {
                         bootstrap = admitted_graphs.bootstraps[rank], "GLM Flash graph reserve");
                 }
                 probe("graph-capture")
-            }, || engine.check_tp2_routes(), || body(&engine));
-        probe("post-checks")?;
-        drop(engine);
+            }, || engine.check_tp2_routes(), || body(engine));
+            if !self.library.is_quarantined_after_failed_drain() { probe("post-checks")?; }
+            result
+        };
+        let result = if serving {
+            engine.with_serving_owners(&self.library, run)
+        } else {
+            let result = run(&engine);
+            drop(engine);
+            result
+        };
+        // The retained engine still holds both Rc streams. Never try to
+        // reclaim them, or mask the client-visible failure with a refcount error.
+        if self.library.is_quarantined_after_failed_drain() { return result; }
         std::rc::Rc::into_inner(stream_owner).context("glm5_flash lead stream still referenced")?.destroy()?;
         if let Some((_, peer_owner)) = peer_stream_owner {
             std::rc::Rc::into_inner(peer_owner).context("glm5_flash peer stream still referenced")?.destroy()?;

@@ -1835,6 +1835,8 @@ pub struct GlmfEngine<'a> {
     peer: Option<GlmfPeer<'a>>,
     exchange: Option<std::rc::Rc<PeerExchange<'a>>>,
     terminal: Cell<crate::shared::peer_split::TerminalState>,
+    /// Only the serving callback has custody of all queued owners on a failed drain.
+    serving_owners: bool,
     tp2: Option<Tp2Experts<'a>>,
     local: Option<(Vec<usize>, Experts<'a>)>,
     static_partial: Option<StaticPartialCache<'a>>,
@@ -2060,6 +2062,16 @@ fn validate_attention_shares(plan: &cuteafd_loader_placement::placement::LayerEx
     Ok(())
 }
 
+/// A failed retirement determines whether storage can be reused. Keep its
+/// typed error for pair::classify even if the earlier operation was recoverable.
+pub(super) fn with_retirement<T>(operation: Result<T>, retirement: Result<()>) -> Result<T> {
+    match (operation, retirement) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(previous), Err(error)) => Err(error.context(format!("earlier GLM Flash failure: {previous:#}"))),
+    }
+}
+
 /// The caches store `stored` records; the loaded programs write and read `loaded` ones.
 fn check_record(stored: cuteafd_core::MlaKvLayout, loaded: cuteafd_core::MlaKvLayout) -> Result<()> {
     ensure!(stored == loaded,
@@ -2136,7 +2148,7 @@ impl<'a> GlmfEngine<'a> {
             context_unit: Cell::new(0), context_reuse: Cell::new(false),
             staging_owner: RefCell::new([None; 2]), unit_prefill: Cell::new(false),
             layer_execution: None, layer_waves: RefCell::new(Vec::new()),
-            terminal: Cell::new(crate::shared::peer_split::TerminalState::Active),
+            terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), serving_owners: false,
             peer: None, exchange: None, drafter: None, pool_logical_host: RefCell::new(vec![0; pool_pages]), pool_pages,
             table_pages, table_pool_pages, decode_workspace: RefCell::new(None),
             prefill_slots: RefCell::new(Vec::new()),
@@ -2458,10 +2470,50 @@ impl<'a> GlmfEngine<'a> {
         Ok(())
     }
 
-    fn shutdown_submission(&self) -> Result<()> {
-        use crate::shared::{experts::rtx::pair::{teardown, Teardown}, peer_split::TerminalState};
-        if self.terminal.get() == TerminalState::Drained { return Ok(()); }
-        self.terminal.set(TerminalState::Aborting);
+    /// Run the serving callback with all engine-owned queues, streams and the
+    /// module pinned. Only a proven drain permits Drop, including on unwind.
+    /// SchedulerGpuOwners separately retains the selector, marks and host cache.
+    pub(super) fn with_serving_owners<T>(mut self, library: &std::sync::Arc<NativeLibrary>,
+        body: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        use std::mem::ManuallyDrop;
+        ensure!(std::ptr::eq(self.library, library.as_ref()), "GLM Flash native library owner mismatch");
+        self.serving_owners = true;
+        let owners = ManuallyDrop::new((self, library.clone()));
+        let engine = &owners.0;
+        let result = body(engine);
+        // A failed KV-tier shutdown bypasses the scheduler retirement hook.
+        // Do not touch DMA targets or retry drainage on a quarantined library.
+        let quarantine = "GLM Flash serving storage quarantined";
+        if engine.library.is_quarantined_after_failed_drain() {
+            use crate::shared::experts::rtx::pair::StepFailure;
+            // The scheduler may already have returned the typed terminal error.
+            // Otherwise a quarantined library makes even a local error terminal.
+            let cause = result.err().unwrap_or_else(|| anyhow::anyhow!("serving queues failed to retire"));
+            if StepFailure::is_terminal(&cause) {
+                return Err(cause.context(quarantine));
+            }
+            return Err(StepFailure::Terminal { cause, drain: quarantine.into() }.into());
+        }
+        if let Err(error) = engine.shutdown_submission() {
+            engine.retain_serving_storage();
+            return with_retirement(result, Err(error)).context(quarantine);
+        }
+        drop(ManuallyDrop::into_inner(owners));
+        result
+    }
+
+    pub(super) fn retain_serving_storage(&self) {
+        self.terminal.set(crate::shared::peer_split::TerminalState::Retained);
+        self.library.quarantine_module_after_failed_drain();
+    }
+
+    pub(super) fn shutdown_submission(&self) -> Result<()> {
+        use crate::shared::{experts::rtx::pair::{teardown, Teardown}, peer_split::{TerminalPeerError, TerminalState}};
+        match self.terminal.get() {
+            TerminalState::Drained => return Ok(()),
+            TerminalState::Active => self.terminal.set(TerminalState::Aborting),
+            state => return Err(TerminalPeerError::Closed(state).into()),
+        }
         let result = teardown(&mut Teardown {
             abort: || {
                 let home = crate::shared::memory::device::Device { library: self.library, id: self.device };
@@ -2487,7 +2539,17 @@ impl<'a> GlmfEngine<'a> {
                 if let Some(drafter) = &self.drafter { drafter.finish_terminal(drained); }
             },
         });
-        crate::shared::decode_graph::fatal_drain(result, "GLM Flash submission shutdown"); Ok(())
+        if self.serving_owners {
+            result.inspect_err(|error| {
+                self.retain_serving_storage();
+                tracing::error!(%error, "GLM Flash submission failed to drain; retaining all serving owners");
+            })
+        } else {
+            // Standalone diagnostics own scratch outside the engine and cannot
+            // safely return to their caller while queued work may still use it.
+            crate::shared::decode_graph::fatal_drain(result, "GLM Flash diagnostic shutdown");
+            Ok(())
+        }
     }
 
     fn publish_tp2_abort(&self) -> Result<()> {
@@ -3565,7 +3627,19 @@ impl<'a> GlmfEngine<'a> {
     }
 
     pub fn finish_request(&self) -> Result<()> {
-        if let Some(drafter) = &self.drafter { drafter.finish_request()?; }
+        use crate::shared::peer_split::{TerminalPeerError, TerminalState};
+        match self.terminal.get() {
+            TerminalState::Drained => return Ok(()),
+            TerminalState::Active => (),
+            state => return Err(TerminalPeerError::Closed(state).into()),
+        }
+        if let Some(drafter) = &self.drafter {
+            if let Err(error) = drafter.finish_request() {
+                // Never return a ring with a missing remote acknowledgement.
+                return with_retirement(Err(error.context("GLM Flash drafter acknowledgement failed")),
+                    self.shutdown_submission());
+            }
+        }
         Ok(())
     }
 
@@ -6387,7 +6461,7 @@ mod warm_exchange_tests;
 
 #[cfg(test)]
 #[path = "engine/prime_tests.rs"]
-mod prime_tests;
+pub(super) mod prime_tests;
 
 #[cfg(test)]
 mod tp2_tests {
@@ -6461,6 +6535,34 @@ mod tp2_tests {
     }
 
     use crate::shared::peer_split::order;
+
+    #[test]
+    fn terminal_retirement_overrides_recoverable_probe_and_copy_release_errors() {
+        use crate::shared::experts::rtx::pair::{classify, Recovery, StepFailure};
+        for release_failed in [false, true] {
+            let probe = StepFailure::Recoverable {
+                kind: Recovery::BeforeSubmission,
+                cause: anyhow::anyhow!("probe failed"),
+            }.into();
+            assert_eq!(classify(&probe), Some(Recovery::BeforeSubmission));
+            let shutdown = Err(StepFailure::Terminal {
+                cause: anyhow::anyhow!("rank stream fault"),
+                drain: "drain failed".into(),
+            }.into());
+            let retirement = if release_failed {
+                with_retirement(Err(anyhow::anyhow!("copy release failed")), shutdown)
+            } else {
+                shutdown
+            };
+            let err = with_retirement(Err::<(), _>(probe), retirement).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(StepFailure::is_terminal(&err), "{message}");
+            assert!(!StepFailure::is_recoverable(&err), "{message}");
+            assert_eq!(classify(&err), None, "{message}");
+            assert!(message.contains("probe failed") && message.contains("drain failed"), "{message}");
+            assert_eq!(message.contains("copy release failed"), release_failed, "{message}");
+        }
+    }
 
     #[test]
     fn rank_drain_attempts_every_consumer_and_retains_all_errors() {
@@ -6709,7 +6811,7 @@ mod prefill_lane_tests {
         let at = |needle: &str| teardown.find(needle).unwrap_or_else(|| panic!("teardown lost {needle}"));
         assert!(at("ranks: || self.drain_streams()") < at("link.terminal_quiesce()"));
         assert!(at("link.terminal_quiesce()") < at("link.terminal_release()"));
-        assert!(at("fatal_drain(result, \"GLM Flash submission shutdown\")") > at("link.terminal_release()"));
+        assert!(at("self.retain_serving_storage()") > at("link.terminal_release()"));
     }
 
     /// A link session registers the host pages that hold a lane's `wire` plane and refuses a
