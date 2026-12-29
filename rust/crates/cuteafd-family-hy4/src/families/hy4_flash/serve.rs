@@ -857,6 +857,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
 
             // Shared contract admission: identical `Hy4Inputs::admit` solver as `cuteafd plan --layout`.
             let facts_req = FactsRequest {
+                bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
                 checkpoint: &checkpoint,
                 experts,
                 cfg: &cfg,
@@ -1887,6 +1888,7 @@ mod tests {
             prefix_mark_slots: 16,
             targets: vec![target],
             fused_mul1_head: false,
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             target_prefill: None,
             fitq2: None,
             target_mount_load: Default::default(),

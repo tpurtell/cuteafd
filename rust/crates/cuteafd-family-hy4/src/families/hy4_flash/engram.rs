@@ -708,6 +708,7 @@ mod tests {
             engram_scratch_bytes: 0,
             resident_weight_limit: None,
             fused_mul1_head: false,
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             target_prefill: None,
             fitq2: None,
         })

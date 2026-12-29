@@ -66,6 +66,7 @@ pub enum Experts<'a> {
 
 /// Every operator input Hy4-flash admission reads, resolved once by the caller.
 pub struct FactsRequest<'a> {
+    pub bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead,
     pub checkpoint: &'a cuteafd_loader_placement::plan::Checkpoint,
     pub experts: Experts<'a>,
     pub cfg: &'a Hy4FlashConfig,
@@ -559,7 +560,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                         arch,
                         None,
                     )
-                    .bytes,
+                    .bytes - arch.cublas_bytes,
                 );
                 let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                     graph_layout,
@@ -589,7 +590,11 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             }
             for (gpu, &(total, logical, free)) in samples.iter().enumerate() {
                 budgets.push(hy4_flash::measured_budget(gpu as u8, total, logical, free));
-                code.push(loaded_code[gpu]);
+                // The legacy code estimate (including its pending form) bundles
+                // a handle on every rank. Charge the actual head separately.
+                let arch = ArchContext::for_device("sm_120", total);
+                code.push(loaded_code[gpu].checked_sub(arch.cublas_bytes).ok_or_else(|| refused(
+                    "Incomplete Hy4-flash loaded code allowance", "Supply the full pending code estimate."))?);
                 let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                     graph_layout,
                     gpus,
@@ -786,6 +791,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         prefix_mark_slots,
         targets,
         fused_mul1_head,
+        bf16_target_head: request.bf16_target_head,
         target_prefill: None,
         fitq2,
         target_mount_load,
