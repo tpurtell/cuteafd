@@ -17,6 +17,16 @@ const SPARK: SparkCharges = SparkCharges {
     wave_bytes: 21 * GIB / 10, basis: Basis::Estimated,
 };
 
+fn record_native_decode(report: &mut PlanReport, notes: &mut Vec<String>,
+    decode: cuteafd_loader_placement::plan::fitq_decode::Decode) {
+    if decode.int8() {
+        report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode, why_exact: None });
+        let warning = v41::mul1_decode_warning();
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning);
+    }
+}
+
 pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions) -> Result<MemoryLayout> {
     let checkpoint = input.checkpoint();
@@ -173,9 +183,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         decode
     } else {
         let modes = v41::launch_decode(catalog, options.fitq_decode, options.decode_rows, spark_ranks)?;
-        if modes.int8() {
-            report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode: modes, why_exact: None });
-        }
+        record_native_decode(report, &mut notes, modes);
         v41::owners::FitqDecode::routed_only(modes)
     };
     let programs = programs.with_fitq_decode(decode.clone());
@@ -712,6 +720,26 @@ fn encoder_candidates(report: &PlanReport, options: &LayoutOptions, devices: &[D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mul1_plan_warns_only_for_opt_in_decode() -> Result<()> {
+        use cuteafd_loader_placement::plan::testing::{V41_EXL3_MIN, write_v41_exl3_hub};
+        use cuteafd_loader_plan::plan::{PlanInput, empty_report};
+        let home = tempfile::tempdir()?;
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
+        let input = PlanInput::open_with_families(&snapshot, crate::FAMILIES)?;
+        for request in ["auto", "exact", "rtx:int8"] {
+            let mut report = empty_report(&input, &Default::default())?;
+            let mut notes = Vec::new();
+            let decode = v41::launch_decode(input.expert_catalog()?, request.parse().unwrap(), 64, 2)?;
+            record_native_decode(&mut report, &mut notes, decode);
+            let expected = (request == "rtx:int8").then(v41::mul1_decode_warning);
+            assert_eq!(report.exl3_decode.is_some(), expected.is_some());
+            assert_eq!(report.unqualified_work_warnings, expected.as_slice());
+            assert_eq!(notes, expected.iter().map(|warning| warning.format()).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
 
     #[test]
     fn graph_reserve_stays_separate_from_native_code_and_blas() {
