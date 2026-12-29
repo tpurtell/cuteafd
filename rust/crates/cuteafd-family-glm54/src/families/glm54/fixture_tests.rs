@@ -335,7 +335,7 @@ fn load_fixture_drafter<'a>(
         gpu0: engine.lead().rank_device(),
         gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()),
     };
-    dense::recording(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax))
+    dense::recording(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax, false))
 }
 
 fn prime_fixture_drafter(
@@ -1253,7 +1253,7 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
                 ensure!(drafts.len() == sequences);
                 Ok(fixture.events()?[before..].matches(['D', 'A']).count())
             };
-            let start = || Drafter::start(library, programs, admitted, engine, host, |load| weights.land(load));
+            let start = || Drafter::start(library, programs, admitted, engine, host, deployment.args.decode_graphs, |load| weights.land(load));
             let drafter = start()?;
             ensure!(drafter.common.is_remote() == (gpus == 2));
             for sequences in [1, drafter.common.max_batch_sequences()] {
@@ -1278,7 +1278,7 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
                 let lead = engine.lead();
                 let target = Target { embedding: lead.weights.embedding()?, bf16_head: false, gpu0: lead.rank_device(),
                     gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
-                weights.land(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax))
+                weights.land(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax, false))
             };
             let loaded = draft(&load()?, 1)?;
             let prepared = load()?;
@@ -1305,7 +1305,7 @@ fn the_drafters_launches_are_pinned() -> Result<()> {
         with_programs(&deployment, true, &[], |fixture, library, programs, engine, host| {
             fixture.accept_fp8_linear(library)?;
             let (engine, host) = (&engine, &host);
-            let drafter = Drafter::start(library, programs, admitted, engine, host, |load| load())?;
+            let drafter = Drafter::start(library, programs, admitted, engine, host, deployment.args.decode_graphs, |load| load())?;
             ensure!(drafter.common.is_remote() == (gpus == 2));
             // One row and one draft; then an update over two launches with a row of a second request, and both draft.
             let cases: [(&str, Vec<ContextRow>, Vec<DraftSeq>); 2] = [

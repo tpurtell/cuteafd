@@ -11,10 +11,18 @@ use std::cell::Cell;
 use std::ops::{Deref, Range};
 
 const SITE: &str = "glm54.decode";
+const DRAFT: &str = "glm54.draft";
 
 pub(super) const SITES: &Table = &[(SITE, Scope::Local,
     "schedule.rs:583 `Schedule::sections`: the launches of one GPU on its own stream between two joins with the host, the Sparks or the other \
-     GPU. Pushes, waits and sums of halves are outside, and at the start of a section every wait has its push queued.")];
+     GPU. Pushes, waits and sums of halves are outside, and at the start of a section every wait has its push queued."),
+    (DRAFT, Scope::Local, "dflash_graph.rs: gqa_stack runs on the home stream. The bridge delivers input before it and takes hidden rows after it.")];
+
+pub(super) fn draft_names() -> Names {
+    let site = Site { name: "glm54.draft", cycle: Cycle::Decode, preference: Preference::Adaptive, bootstrap: 2 << 20,
+        basis: Basis::Bytes, spans_devices: spans(SITES, DRAFT, false) };
+    Names { family: "glm54", title: "GLM-5.4 draft", site }
+}
 
 /// Launches of one GPU that a graph can hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,5 +107,8 @@ mod tests {
         decode_graph::sites::testing::assert_classified("glm54", SITES);
         assert!(!decode_graph::sites::spans(SITES, SITE, false));
         assert!(!decode_graph::sites::testing::assert_off_transitions(SITES, SITE, false));
+        assert!(!draft_names().site.spans_devices);
+        assert!(!decode_graph::sites::testing::assert_off_transitions(SITES, DRAFT, false));
+        assert!(super::super::draft::draft_clock_available());
     }
 }

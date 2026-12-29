@@ -29,7 +29,7 @@ fn bench(gpus: usize, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<(
     with_programs(&deployment, true, &[], |fixture, library, programs, engine, mut host| {
         fixture.accept_fp8_linear(library)?;
         let admitted = &planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
-        let drafter = Drafter::start(library, programs, admitted, &engine, &host, |load| load())?;
+        let drafter = Drafter::start(library, programs, admitted, &engine, &host, args.decode_graphs, |load| load())?;
         host.drafter = Some(drafter);
         let sizes = planned.sizes()?;
         let window = engine.window_pool(sizes.slots)?;
@@ -137,11 +137,12 @@ fn nothing_runs_after_a_failed_draft() -> Result<()> {
         // No embedding has a row for it.
         draft.anchor = Some(u32::MAX);
         bench.draft(&placement, &mut draft).err().context("a draft of a token that does not exist")?;
+        ensure!(bench.backend.failed.get() && bench.drafter_state().contains("Drained"), "{}", bench.drafter_state());
         bench.backend.cancel(&placement)?;
         let (mut placement, mut draft) = (bench.place(), DraftState::default());
         let launches = bench.launches()?;
         let error = format!("{:#}", bench.prefill(&mut placement, &mut draft, 40).err().context("a step after the failed draft")?);
-        ensure!(error.contains("Aborting"), "{error}");
+        ensure!(error.contains("has stopped after an error"), "{error}");
         ensure!(bench.launches()? == launches, "the refused step launched something");
         ensure!(bench.backend.require_live().is_err());
         bench.backend.terminate();

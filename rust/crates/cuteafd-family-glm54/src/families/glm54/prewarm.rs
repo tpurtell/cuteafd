@@ -2,8 +2,8 @@
 //! warms a whole step on all ranks. Graphs remain adaptive, including the
 //! shared sections whose key ignores the stride.
 use super::tables::{Layout, StepTables};
-use crate::shared::decode_graph::sections::warm_with_retry;
-use anyhow::{ensure, Result};
+use crate::shared::{decode_graph::sections::warm_with_retry, speculation::dflash::{DraftKey, DraftProfile}};
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
 use serde::Deserialize;
 
@@ -20,6 +20,21 @@ struct Proposal {
     spark_ranks: usize,
     onboard_layers: usize,
     entries: Vec<Entry>,
+    #[serde(default)]
+    drafts: Vec<DraftProposal>,
+}
+
+#[derive(Deserialize)]
+struct DraftProposal {
+    profile: serde_json::Value,
+    entries: Vec<DraftEntry>,
+}
+
+#[derive(Deserialize)]
+struct DraftEntry {
+    sequences: usize,
+    bound: usize,
+    replay_hits: u64,
 }
 
 #[derive(Deserialize)]
@@ -32,11 +47,33 @@ struct Entry {
     unreplayed_captures: u64,
 }
 
-pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usize)>) -> Result<Vec<(usize, usize)>> {
+fn proposal(ranks: usize, placement: Option<(usize, usize)>) -> Result<Option<Proposal>> {
     let list: List = serde_json::from_str(include_str!("prewarm.json"))?;
     ensure!(list.schema_version == 1 && list.family == "glm54", "unknown GLM-5.4 prewarm list");
-    let proposal = list.layouts.into_iter().find(|p| ranks == p.ranks && placement == Some((p.spark_ranks, p.onboard_layers)));
-    let entries = select(layout, ranks, proposal.map(|p| p.entries).unwrap_or_default());
+    Ok(list.layouts.into_iter().find(|p| ranks == p.ranks && placement == Some((p.spark_ranks, p.onboard_layers))))
+}
+
+pub(super) fn draft_plan(ranks: usize, placement: Option<(usize, usize)>, profile: DraftProfile) -> Result<Vec<DraftKey>> {
+    let expected = serde_json::to_value(profile)?;
+    let fields = expected.as_object().context("missing draft graph profile")?;
+    let entries = proposal(ranks, placement)?.into_iter().flat_map(|p| p.drafts)
+        .find(|d| fields.iter().all(|(key, value)| d.profile.get(key) == Some(value)));
+    let mut keys = Vec::new();
+    for entry in entries.into_iter().flat_map(|d| d.entries) {
+        if entry.replay_hits > 0 {
+            if let Some(key) = profile.warm_key(entry.sequences, entry.bound) {
+                if !keys.contains(&key) { keys.push(key); }
+            }
+        }
+    }
+    if keys.is_empty() {
+        tracing::warn!(ranks, ?placement, ?profile, "GLM-5.4 has no matching draft replay trace, capturing lazily");
+    }
+    Ok(keys)
+}
+
+pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usize)>) -> Result<Vec<(usize, usize)>> {
+    let entries = select(layout, ranks, proposal(ranks, placement)?.map(|p| p.entries).unwrap_or_default());
     if entries.is_empty() {
         tracing::warn!(ranks, ?placement, "GLM-5.4 has no matching graph trace, warming minimum stride only");
     }

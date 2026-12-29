@@ -421,7 +421,7 @@ impl<'a> Engine<'a> {
         let tables = StepTables::extents(&self.layout, &WindowPages::new(&self.cfg, ranks), rows, columns);
         let frame = Frame { wave: 0, route: self.decode_route, tables: vec![tables; ranks], gathered: None, seals: None };
         let mut complete = true;
-        graphs.cycle(|| {
+        graphs.warm_cycle(|| {
             for section in &graphs.sections {
                 for gpu in &self.gpus { complete &= graphs.warm(gpu.rank.gpu, &gpu.stream, section, &frame.tables[0].whole(), || self.section(gpu, &frame, &section.ops))?; }
             }

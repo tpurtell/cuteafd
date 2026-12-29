@@ -6,22 +6,32 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::{programs::Programs, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::draft::{DraftHome, DraftTaps, LoopDrafter};
-use cuteafd_loader_placement::{placement::planner::{CoordinatorDevices, Receipt}, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_placement::{placement::{graph_reserve::Resolved, planner::{CoordinatorDevices, Receipt}}, serving_capacity::WeightArenaLayout};
 use std::ffi::c_void;
 
 use super::{engine::Engine, host::Host, weights::Loaded};
 use crate::shared::{
+    decode_graph::{sections::warm_with_retry, sites},
     draft::{glm_drafter::GlmDrafter, home::{self, Far, Home}},
     experts::rtx::dense::is_recording,
     fp8_linear::{Fp8Rows, Fp8Scales},
     memory::weight_arena::DeviceWeightArena,
-    speculation::dflash::{prefetch, DflashDrafter},
+    speculation::dflash::{prefetch, DflashDrafter, DraftGraphs},
     token_io::draft_mask_row,
 };
 
 pub use crate::shared::draft::home::Target;
 
+// The scheduler owns lane 0 even at TP2. A second decode lane would
+// need its own graph clock, so leave drafting eager in that case.
+pub(super) fn draft_clock_available() -> bool {
+    cuteafd_loader_plan::plan::family_policy::family_policy(cuteafd_loader_glm54::plan::ID)
+        .is_some_and(|policy| policy.decode_lanes.max_lanes() == 1)
+}
+
 pub struct Drafter<'a> {
+    /// Must retire before common releases the workspace and bridge stream.
+    pub(super) graphs: Option<DraftGraphs<'a>>,
     pub taps: DraftTaps,
     pub common: GlmDrafter<'a>,
 }
@@ -33,17 +43,17 @@ impl<'a> Drafter<'a> {
     /// Pushed weights are only there once their group is complete, so a drafter that loads them prepares nothing itself;
     /// [`home::prepare`] does it after `land`.
     pub fn start(library: &'a NativeLibrary, programs: &'a Programs<'a>, admitted: &LoopDrafter, engine: &Engine<'a>, host: &Host<'a>,
-        land: impl FnOnce(Box<dyn FnOnce() -> Result<Self> + '_>) -> Result<Self>) -> Result<Self> {
+        graphs: bool, land: impl FnOnce(Box<dyn FnOnce() -> Result<Self> + '_>) -> Result<Self>) -> Result<Self> {
         let lead = engine.lead();
         let target = Target { embedding: lead.weights.embedding()?, bf16_head: matches!(lead.weights.head()?, Loaded::Bf16(_)),
             gpu0: lead.rank_device(), gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
-        let drafter = land(Box::new(|| Self::load(library, programs, admitted, &target, Fp8Scales::Amax)))?;
+        let drafter = land(Box::new(|| Self::load(library, programs, admitted, &target, Fp8Scales::Amax, graphs)))?;
         home::prepare(&drafter.common, lead.stream.device, &target, || host.target_head(engine))?;
         Ok(drafter)
     }
 
     pub fn load(library: &'a NativeLibrary, programs: &'a Programs<'a>, admitted: &LoopDrafter, target: &Target<'_, 'a>,
-        scales: Fp8Scales) -> Result<Self> {
+        scales: Fp8Scales, graphs: bool) -> Result<Self> {
         let config = &admitted.config;
         let far = (admitted.home == DraftHome::Gpu1)
             .then_some(Far { block_rows: admitted.capacity.block_rows, hidden: config.hidden, vocab: config.vocab });
@@ -57,17 +67,38 @@ impl<'a> Drafter<'a> {
             let arena = DeviceWeightArena::new(device,
                 WeightArenaLayout::new(format!("glm54/draft/{}", device.id), admitted.weights.clone())?,
                 ArenaTag::drafter_weights("glm54/draft"))?;
-            let drafter = DflashDrafter::load_with_config(library, programs, home.projection(), &admitted.snapshot, config, file, stream,
+            let mut drafter = DflashDrafter::load_with_config(library, programs, home.projection(), &admitted.snapshot, config, file, stream,
                 admitted.capacity.context_slots, admitted.capacity.max_batch_sequences, mask, false, admitted.representation,
                 scales, Fp8Rows::W8a16, admitted.kv_cache, |id, name, bytes| {
                     ensure!(id == device.id, "the drafter's weights belong on device {}, not on {id}", device.id);
                     arena.view(name, bytes)
                 })?;
+            if graphs && draft_clock_available() {
+                drafter.enable_gqa_graphs(usize::from(admitted.home == DraftHome::Gpu1));
+            }
             if !is_recording() { drafter.prepare_workspace()?; }
             Ok(drafter)
         })?.into_inner();
         let common = home.settle(common, &admitted.bridge)?;
-        Ok(Self { taps: admitted.taps.clone(), common })
+        Ok(Self { graphs: None, taps: admitted.taps.clone(), common })
+    }
+
+    pub(super) fn attach_graphs(&mut self, engine: &Engine<'a>, reserves: &[Resolved]) -> Result<()> {
+        ensure!(self.graphs.is_none(), "GLM-5.4 draft graphs already attached");
+        let rank = usize::from(self.common.is_remote());
+        let stream = self.common.graph_stream(&engine.lead().stream);
+        let reserve = *reserves.get(rank).context("missing draft home graph reserve")?;
+        self.graphs = self.common.attach_gqa_graphs(super::graphs::draft_names(), stream, reserve, 1)?;
+        Ok(())
+    }
+
+    pub(super) fn warm_graphs(&self, engine: &Engine<'a>, placement: Option<(usize, usize)>) -> Result<()> {
+        let Some(graphs) = &self.graphs else { return Ok(()) };
+        let Some(_startup) = sites::startup(false) else { return Ok(()) };
+        let stream = self.common.graph_stream(&engine.lead().stream);
+        let keys = super::prewarm::draft_plan(engine.gpus.len(), placement, graphs.profile)?;
+        graphs.bank.prewarm(|| warm_with_retry(keys, |key| graphs.warm(&self.common, stream, key),
+            |key| tracing::warn!(?key, "GLM-5.4 draft graph prewarm incomplete after retry")))
     }
 
     /// Actual physical allocations of the drafter and, when remote, its bridge.
