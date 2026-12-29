@@ -564,7 +564,12 @@ impl DraftHistory {
     pub fn cut_rule(&self) -> CutRule { self.rule }
 
     /// The drafter's pass holds at most `batch` requests. More than that draft in turn, with any drafter.
-    pub fn with_batch(mut self, batch: usize) -> Self { self.batch = batch; self }
+    /// A batch of none is a mistake: [`DraftControl::Off`] turns drafting off.
+    pub fn with_batch(mut self, batch: usize) -> Self {
+        assert!(batch > 0, "a draft pass holds at least one request");
+        self.batch = batch;
+        self
+    }
 
     /// The neural keep cut the last planned round used.
     pub fn round_cut(&self) -> f64 { self.round_cut }
@@ -1459,6 +1464,10 @@ mod tests {
         let mut fixed = fixed.with_batch(2);
         assert_eq!([(); 2].map(|()| fixed.plan(&requests, 64)), [[1, 1, 0, 0], [1, 0, 1, 0]]);
     }
+
+    #[test]
+    #[should_panic(expected = "a draft pass holds at least one request")]
+    fn a_batch_of_none_is_refused() { let _ = scored(4).with_batch(0); }
 
     #[test]
     fn newcomers_never_overtake_a_waiting_request() {

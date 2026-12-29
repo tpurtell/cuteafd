@@ -135,7 +135,8 @@ pub struct EngineArgs {
     pub mtp: usize,
     /// Maximum number of sequences in one draft batch. Context ring slots
     /// can be larger through --draft-context-slots.
-    #[arg(long, default_value_t = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::DEFAULT_DRAFT_SEQUENCES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub draft_sequences: usize,
     /// Drafter context ring slots (default: --draft-sequences; serving also
     /// covers every target ring slot). Does not widen a draft batch.

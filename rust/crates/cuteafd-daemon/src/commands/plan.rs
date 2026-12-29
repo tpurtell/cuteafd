@@ -8150,6 +8150,21 @@ mod tests {
         assert!(args.files && args.role.as_deref() == Some("spark0"));
     }
 
+    /// The launcher gives DRAFT_SEQUENCES to the planner and then to the server.
+    #[test]
+    fn a_draft_batch_of_none_is_refused_by_name() {
+        use clap::Parser;
+        for command in ["plan", "serve-glm", "serve-glmf", "serve-glm54", "serve-mimo"] {
+            let parse = |sequences: &str| {
+                let paths: &[&str] = if command == "plan" { &["/not-read"] } else { &["--snapshot", "/not-read", "--native-lib", "/not-loaded"] };
+                crate::cli::Cli::try_parse_from(["cuteafd", command].iter().chain(paths).chain(&["--draft-sequences", sequences])).map(drop)
+            };
+            parse("1").unwrap_or_else(|error| panic!("{command}: {error}"));
+            let error = parse("0").expect_err(command).to_string();
+            assert!(error.contains("'0'") && error.contains("--draft-sequences"), "{command}: {error}");
+        }
+    }
+
     #[test]
     fn planner_and_serving_share_draft_head_capacity_and_charge() {
         use clap::Parser;

@@ -106,7 +106,8 @@ pub struct EngineArgs {
     #[arg(long)]
     pub draft: Option<PathBuf>,
     /// Requests that draft in one batch.
-    #[arg(long, default_value_t = draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = draft_representation::DEFAULT_DRAFT_SEQUENCES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub draft_sequences: usize,
     #[arg(long)]
     pub draft_context_slots: Option<usize>,
