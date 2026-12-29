@@ -1182,14 +1182,14 @@ Queued pairs time out after 60 seconds without a submission or completion on the
 There is no cumulative timeout across all pair encodes.
 The prompt must fit the context and the uncached grids must fit the embedding budget.
 
-Decode graphs are off by default, because on two RTX without Sparks they gained only 1 to 2%
-([measured](models/ling33.md#decode-graphs); not measured on one RTX or with Sparks). With `true`, every decode step runs as CUDA graphs
+Decode graphs are off by default, because on two RTX without Sparks they gained only 1 to 2% in one
+pair of starts ([measured](models/ling33.md#decode-graphs); not measured on one RTX or with Sparks). With `true`, every decode step runs as CUDA graphs
 of the launches between two points at which the experts, the Sparks or the other card take part: 77 graphs a step on one
 card that holds its experts, up to 213 on two cards with the experts on Sparks, where there are about 1,000 launches
 without. They are made at the start for every row bucket (`GRAPH_PREWARM=off` makes each at its first step), and none
 depends on how long a request is, so no request waits for one. `auto` is `true` wherever the KV records have programs
 for row buckets, which is every format but `i4m` and `i4m:i8`: with those it is `false`, and `true` is refused. The plan charges a graph reserve (`GPU_GRAPH_RESERVE`) and
-20 MiB a card for the driver. The reserve is an estimate from Ling-3.2, and so far it was ample: on two RTX the graphs
+52 MiB a card for the driver (without graphs 16 MiB on one RTX, 52 on each of two). The reserve is an estimate from Ling-3.2, and so far it was ample: on two RTX the graphs
 took at most 218 of 576 MiB. If the
 reserve has no room for the graphs of a bucket, the start says so and those steps run as single launches, with the same
 results.
@@ -1203,8 +1203,8 @@ refused with the device that lacks memory. Neither falls back to serving without
 original checkpoint only with `SPECULATOR=off`. Two RTX without Sparks hold the published 2 bpw package with the drafter for up to 52
 requests at once, as planned with every other option at its default. From `CONCURRENCY=53` on they need `SPECULATOR=off`, and the
 refusal says so.
-The published 4 bpw package answered 1.5 to 2.3 times as fast with it for one request at a time, and 34% (two RTX) and 44% (one RTX)
-faster for 16 at once, all with two Sparks: [measurements](models/ling33.md#the-drafter).
+With two Sparks, the published 4 bpw package answered 1.5 to 2.2 times as fast with it for one request at a time (one RTX), and 34% (two
+RTX) and 44% (one RTX) faster for 16 at once: [measurements](models/ling33.md#the-drafter).
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is

@@ -177,19 +177,27 @@ It is on by default for every layout and checkpoint of this model, and `SPECULAT
 On two RTX with the 2-bit test package, one pass took 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514).
 
 Measured with the published 4-bit package and two Sparks on 28 and 29 December 2026, commit `e316867da2`: INT8, a KV pool of 1,048,576
-tokens, no prefix cache, no vision, no decode graphs, one start with and one without the drafter for each row. All requests together,
-in tokens per second:
+tokens, no prefix cache, no vision, no decode graphs. In each of these jobs one start with and one without the drafter ran right after each
+other. With 16 requests every client sent its next one at once, for 90 s. All requests together, in tokens per second:
 
 | Layout | Requests at once | Without drafter | With drafter | Jobs |
 | --- | --- | --- | --- | --- |
-| 2 RTX | 1: maths / code / chat | 44.8 / 44.1 / 45.6 | 103.0 / 94.1 / 73.0 | #40476, #40588 |
-| 2 RTX | 12 | 158.4 | 194.0 (+23%) | #40476, #40588 |
 | 2 RTX | 16 | 192.9 | 257.9 (+34%) | #41178 |
 | 1 RTX | 1: maths / code / chat | 32.9 / 33.0 / 32.8 | 74.0 / 66.7 / 50.2 | #41189 |
 | 1 RTX | 16 | 121.8 | 175.9 (+44%) | #41189 |
 
-The cards held 37 instead of 41 expert layers on two RTX and 16 instead of 19 on one. The original checkpoint on 2 RTX and 4 Sparks wrote
-one long answer with 49.9 tokens/s instead of 38.1 ([below](#the-original-checkpoint-on-2-rtx-and-4-sparks)).
+The cards held 37 instead of 41 expert layers on two RTX and 16 instead of 19 on one.
+
+Two earlier jobs with the same package on two RTX and two Sparks are **observations from different conditions, not a comparison**: they ran
+hours apart on a busy machine (load average 68 and 72), and the answers had other lengths.
+
+| Requests at once | #40476, without drafter | #40588, with drafter |
+| --- | --- | --- |
+| 1: maths / code / chat | 44.8 / 44.1 / 45.6 | 103.0 / 94.1 / 73.0 |
+| 12, one batch | 158.4 (7,339 tokens) | 194.0 (7,398 tokens) |
+
+The original checkpoint on 2 RTX and 4 Sparks wrote one long answer with 49.9 tokens/s with the drafter and 38.1 without it, one run each
+([below](#the-original-checkpoint-on-2-rtx-and-4-sparks)).
 
 Measured with the published 2-bit package on two RTX without Sparks on 29 December 2026, commit `d05d777358`, 425 W per card, job #41528:
 every option at its default (INT8, prefix cache, image tower on a card, no decode graphs), `CONCURRENCY=40` for the last row, and one start
@@ -204,18 +212,19 @@ machine was busy with other work. All requests together, in tokens per second:
 
 At 16 requests the two starts wrote almost the same number of tokens (4,539 without and 4,535 with the drafter), but not the same
 answers, so the difference is only a hint. The 40 requests were one batch of short answers, the same with and without the drafter,
-and faster without it. A queue that stays full was not measured; `SPECULATOR=off` is worth a try there. These answers are shorter than those of the table above and to other questions, so the two
-tables don't compare the packages.
+and faster without it. With this package a queue that stays full was not measured; `SPECULATOR=off` is worth a try there.
+These answers are shorter than those of the 4-bit package above and to other questions, so the tables don't compare the packages.
 
-**Not measured with the drafter:** the 2-bit package with Sparks, a FITQ package with 4 Sparks, the 4-bit package with more than 16 requests at once, more than 40
-with any package, and a queue that stays full.
+**Not measured with the drafter:** the 2-bit package with Sparks, a FITQ package with 4 Sparks, the 4-bit package with more than 16 requests at once, the 2-bit
+package with more than 40, and the 2-bit package with a queue that stays full.
 
 What it costs in expert layers and KV pool is in the table under [Layouts](#layouts). With the 2-bit package on two RTX without Sparks,
 the drafter takes the pool from about 4.6 to 2.9 million tokens. `SPECULATOR=off` brings it back. That is for 16 requests at once; with 48
 the drafter leaves 707,840. From `CONCURRENCY=53` on this layout starts only with `SPECULATOR=off`, and the refusal says so.
 
 A start is refused if a card uses more than its plan has charged. What the driver itself takes was measured in 137 starts from 26 to
-29 December 2026: up to 8 MiB on one RTX and 24 MiB on two. The plan keeps 16 and 52 MiB for it.
+29 December 2026: up to 8 MiB on one RTX, and on two up to 22 MiB without decode graphs and 24 with them. The plan keeps 16 MiB on one RTX without
+graphs and 52 MiB on each card otherwise.
 
 Planned for the published 2-bit package on two RTX without Sparks, 16 requests at once and the image tower on the first card (29 December
 2026, commit `f7a9eff61b`):
@@ -294,13 +303,14 @@ in FP32. Both published packages were compared with it on 28 December 2026, once
 - Jobs #39776 (2 bits, commit `2929ff49a7`) and #40476 (4 bits, commit `e316867da2`). The two runs had other layouts and other builds, but the
   same texts and the same reference.
 - Both packages stayed within all limits. The 2-bit package held the one for sure tokens only narrowly.
-- With 2 bits, code came out best (KL 0.021 in decode), long contexts worst (0.061). The worst single text had 86.5% with 2 bits and
-  92.4% with 4 bits.
+- With 2 bits, code came out best (KL 0.021 in decode), long contexts worst (0.061). The text with the lowest share of
+  same top tokens had 86.5% in decode, 85.4% in INT8 prefill and 87.5% in 16-bit prefill with 2 bits, and 92.4% in decode and in prefill with
+  4 bits.
 - INT8 and 16-bit prefill differ by about 0.1 point here.
 - **These are no published quality scores.** They show that packages and engine work as intended, they don't compare with other models, and
   they don't qualify a package against the family's own reference.
 
-The original checkpoint was compared with the same texts: [97.3% and 0.0085](#the-original-checkpoint-on-2-rtx-and-4-sparks).
+The original checkpoint was compared with the same texts: [97.3% and 0.0085 in decode](#the-original-checkpoint-on-2-rtx-and-4-sparks).
 
 ## What has run on hardware
 
@@ -382,7 +392,7 @@ does, so the load average before the start is given where it was recorded:
 | Memory with the drafter | 212 and 210 of 576 MiB for 1,491 and 1,470 graphs. None was recorded while serving (#39314) |
 | With images, video and the shared start | works (#41049, `e316867da2`) |
 
-The gain is small and comes from one pair of starts, so graphs stay off by default. **Not measured:** graphs on one RTX, with Sparks, with a published package, or with
+The gain is small, for 16 requests within what one pair of starts can show, and comes from a single pair, so graphs stay off by default. **Not measured:** graphs on one RTX, with Sparks, with a published package, or with
 more than 64 decode rows.
 
 The start can warn that a card's graph limit was lowered. It is harmless: #41049 showed it and ran clean.
@@ -481,7 +491,7 @@ The mounted start missed the goal of 2 GB/s.
 **With the drafter**, on the same day and in the same layout, commit `9ed83e218c`, SparkInfer `f515da0d`, 16 sequences and the plan's own pool and layers:
 
 - 17 expert layers on the cards instead of 19. 1,291 of 2,047 proposed tokens were accepted. In one long answer the first proposed token was
-  right in 129 of 192 rounds (67%), with 49.9 tokens/s against 38.1 without the drafter: one run each, no benchmark.
+  right in 129 of 192 rounds (67%), with 49.9 tokens/s, and 38.1 without the drafter and with 19 layers on the cards: one run each, no benchmark.
 - The texts are the same with and without the drafter at the same placement; `auto` puts fewer expert layers on the cards with the drafter,
   and that can change the wording.
 - One start through `run.sh` with the drafter and `VISION=auto` had the image tower on a Spark. Two texts and one picture with a question
@@ -510,7 +520,7 @@ As of 2026-12-29:
 | Part | Tested on the CPU | On hardware |
 | --- | --- | --- |
 | Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes. 1 RTX: yes, with Sparks. See above |
-| Memory plan | every layout above, against what the engine allocates | yes, the cards and the Sparks stayed within the plan |
+| Memory plan | every layout above, against what the engine allocates | yes, the cards and the Sparks stayed within the plan, with one exception: a Spark at 97.94 of 97.67 GiB in one reading (#40445). The repeat stayed within it (#41151) |
 | Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
 | The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | 2 RTX + 4 Sparks: yes, by push and from the mount, see above. No other layout |
 | Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Layers 64 to 71, whose activation is limited, ran on cards (2 bits, #39776) and on Sparks (4 bits, #40476), each compared with the FP32 reference, not with each other |
