@@ -1893,22 +1893,18 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     validate_plan_kv_tier(&args, family)?;
-    if family == "lfm3" && args.kv.lfm3.full.bms_layout().is_some() {
-        anyhow::ensure!(
-            args.speculator != "dflash2",
-            "{}",
-            cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS
-        );
-        if let Some(rows) = args
-            .decode_rows
-            .as_option()
-            .filter(|&rows| rows > cuteafd_core::KV_BMS_SEAL_ROWS as u32)
-        {
-            anyhow::bail!(
-                "BMS KV pages need DECODE_ROWS of at most {} (got {rows})",
-                cuteafd_core::KV_BMS_SEAL_ROWS
+    if family == "lfm3" {
+        if args.kv.lfm3.full.bms_layout().is_some() {
+            anyhow::ensure!(
+                args.speculator != "dflash2",
+                "{}",
+                cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS
             );
         }
+        cuteafd_loader_lfm3::families::lfm3::validate_bms_decode_rows(
+            args.kv.lfm3.full,
+            args.decode_rows.as_option(),
+        )?;
     }
     if args.qwen4_moe_prefix_draft {
         anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2" && args.kv.qwen.bms_layout().is_none(),
@@ -5608,7 +5604,12 @@ mod tests {
                 request.decode_rows = DecodeRowsSetting::explicit(128);
             })
             .unwrap_err();
-            assert!(off.contains("exceeds boot verify demand 64"), "layout={layout}: {off}");
+            assert!(
+                off.contains("exceeds boot verify demand 64")
+                    && off.contains("enable drafting or lower DECODE_ROWS")
+                    && !off.contains("raise CONCURRENCY"),
+                "layout={layout}: {off}"
+            );
         }
         // Two RTX cards: auto/off refuses 128 with multi-GPU 64 cap; explicit dflash2 / --include-speculator refuses with ONE_CARD.
         for speculator in ["auto", "off"] {

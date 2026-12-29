@@ -166,10 +166,26 @@ pub fn resolve_support(family: &str, support: DecodeRowSupport, request: DecodeR
         });
     }
     if u64::from(rows) > ceiling {
+        let hint = if effective_draft == 0 {
+            if support.native_draft_block > 0 {
+                "enable drafting or lower DECODE_ROWS"
+            } else {
+                "lower DECODE_ROWS"
+            }
+        } else if u64::from(rows)
+            <= cuteafd_core::concurrency::MAX_CONCURRENCY
+                .saturating_mul(u64::from(effective_draft) + 1)
+        {
+            "raise CONCURRENCY or lower DECODE_ROWS"
+        } else if effective_draft < support.native_draft_block {
+            "raise DRAFT_LENGTH or lower DECODE_ROWS"
+        } else {
+            "lower DECODE_ROWS"
+        };
         return Err(PlanError::InvalidOption {
             option: "--decode-rows",
             reason: format!(
-                "{rows} exceeds boot verify demand {ceiling} (concurrency {} x (max draft {effective_draft} + 1)); raise CONCURRENCY or lower DECODE_ROWS",
+                "{rows} exceeds boot verify demand {ceiling} (concurrency {} x (max draft {effective_draft} + 1)); {hint}",
                 request.concurrency
             ),
         });

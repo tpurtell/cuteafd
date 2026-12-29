@@ -43,12 +43,7 @@ pub(super) fn layout(
     // Before the programs of a BMS layout are asked for: the reason is the drafter or BMS width cap, not a missing program.
     ensure!(opts.lfm3_drafter_snapshot.is_none() || opts.lfm3_kv.full.bms_layout().is_none(),
         "{}", crate::families::lfm3::draft::NO_BMS);
-    ensure!(
-        opts.lfm3_kv.full.bms_layout().is_none() || opts.decode_rows as usize <= cuteafd_core::KV_BMS_SEAL_ROWS,
-        "BMS KV pages need DECODE_ROWS of at most {} (got {})",
-        cuteafd_core::KV_BMS_SEAL_ROWS,
-        opts.decode_rows
-    );
+    crate::families::lfm3::validate_bms_decode_rows(opts.lfm3_kv.full, Some(opts.decode_rows))?;
     let programs::Inventory {
         rows,
         head_rows: heads,

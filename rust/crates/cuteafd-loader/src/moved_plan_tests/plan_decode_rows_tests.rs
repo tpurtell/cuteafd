@@ -202,9 +202,25 @@ mod tests {
         }
         assert_eq!(resolve(lfm3, req(Some(128), 16, 1, 1, Some(7))).unwrap(), 128);
         // Demand bounds on 1 RTX: C=4 (4*16=64), DRAFT_LENGTH=3 at C=16 (16*4=64), or target-only (draft=0).
-        assert!(matches!(resolve(lfm3, req(Some(128), 4, 1, 1, None)), Err(PlanError::InvalidOption { .. })));
+        let low_c = resolve(lfm3, req(Some(128), 4, 1, 1, None)).unwrap_err();
+        assert!(matches!(low_c, PlanError::InvalidOption { .. }) && low_c.to_string().contains("raise CONCURRENCY"), "{low_c}");
         assert!(matches!(resolve(lfm3, req(Some(128), 16, 1, 1, Some(3))), Err(PlanError::InvalidOption { .. })));
-        assert!(matches!(resolve(lfm3, req(Some(128), 64, 1, 1, Some(0))), Err(PlanError::InvalidOption { .. })));
+        let no_draft = resolve(lfm3, req(Some(128), 64, 1, 1, Some(0))).unwrap_err();
+        assert!(
+            matches!(no_draft, PlanError::InvalidOption { .. })
+                && no_draft.to_string().contains("enable drafting or lower DECODE_ROWS")
+                && !no_draft.to_string().contains("raise CONCURRENCY"),
+            "{no_draft}"
+        );
+        // BMS seal-row guard helper shared across plan, placement, serve, engine, and backend.
+        use cuteafd_core::GqaRowServingLayout as Kv;
+        use cuteafd_loader_lfm3::families::lfm3::validate_bms_decode_rows;
+        for bms in [Kv::I4m, Kv::I8I4m] {
+            assert!(validate_bms_decode_rows(bms, None).is_ok());
+            assert!(validate_bms_decode_rows(bms, Some(64)).is_ok());
+            assert!(validate_bms_decode_rows(bms, Some(128)).unwrap_err().to_string().contains("at most 64 (got 128)"));
+        }
+        assert!(validate_bms_decode_rows(Kv::Fp8, Some(128)).is_ok());
         // Capacity ceilings: 128 on 1 RTX, 64 on 2 RTX.
         let over_one = resolve(lfm3, req(Some(129), 64, 1, 1, None)).unwrap_err();
         assert!(matches!(over_one, PlanError::UnsupportedDecodeRows { value: 129, capacity: 128, .. }), "{over_one}");
