@@ -6,9 +6,13 @@ use anyhow::{anyhow, ensure, Context, Result};
 use cuteafd_loader_io::{
     expert_reader::{ExpertReader, ReadExtent},
     formats::{
-        dense_trellis::TrellisSide,
-        fitq2::{restage_expert_k16_row_n64_major_into, retile_plain8_tile_from_rows, stage_tile_words_into, tile_word_transform,
-            unpack_signs_f16_range_into, TileWordTransform, FITQ2_PLAIN8_TILE_BYTES},
+        dense_trellis::{validate_fitq_row_scale, TrellisSide},
+        exl3_storage::Exl3Codebook,
+        fitq2::{
+            restage_expert_k16_row_n64_major_into, retile_plain8_tile_from_rows,
+            stage_tile_words_into, tile_word_transform, unpack_signs_f16_range_into,
+            TileWordTransform, FITQ2_PLAIN8_TILE_BYTES, SIGN_POS_F16_BITS,
+        },
     },
 };
 use cuteafd_loader_placement::formats::{
@@ -206,14 +210,61 @@ fn convert<'a>(job: &StagingJob<'a>, source: &[u8], out: &mut [u8]) -> Result<Ve
                     put(p.tiles_buffer.as_str().into(), p.tiles_offset, converted);
                 }
             }
-            // Row scales are not scanned; negative ones are allowed.
-            StagingOp::RoutedScales(p) => put(p.srow_buffer.as_str().into(), p.srow_offset, stored),
+            // Non-ragged row scales are staged zero-copy without scanning; ragged trailing-filled
+            // scales validate real source rows strictly before appending exact 0.0_f32 (MUST 2).
+            StagingOp::RoutedScales(p) => {
+                if unit.out == 0 {
+                    put(p.srow_buffer.as_str().into(), p.srow_offset, stored);
+                } else {
+                    ensure!(
+                        src.len() <= dst.len() && src.len() % 4 == 0 && dst.len() % 4 == 0,
+                        "{}: invalid ragged s_row staging extent (src={}, dst={})",
+                        p.record_name,
+                        src.len(),
+                        dst.len()
+                    );
+                    validate_fitq_row_scale(&p.record_name, src, Exl3Codebook::FitqF32)?;
+                    dst[..src.len()].copy_from_slice(src);
+                    dst[src.len()..].fill(0);
+                    put(p.srow_buffer.as_str().into(), p.srow_offset, converted);
+                }
+            }
             StagingOp::RoutedInputSigns(p) => {
-                unpack_signs_f16_range_into(src, p.global_shape[1], p.in_sign_range.clone(), dst).with_context(|| p.sign_in_record.clone())?;
+                let real_bytes = p.in_sign_range.len() * 2;
+                ensure!(
+                    real_bytes <= dst.len() && dst.len() % 2 == 0,
+                    "{}: invalid routed input sign extent (real={real_bytes}, dst={})",
+                    p.record_name,
+                    dst.len()
+                );
+                unpack_signs_f16_range_into(src, p.global_shape[1], p.in_sign_range.clone(), &mut dst[..real_bytes])
+                    .with_context(|| p.sign_in_record.clone())?;
+                if p.has_trailing_zero_fill() {
+                    for slot in dst[real_bytes..].chunks_exact_mut(2) {
+                        slot.copy_from_slice(&SIGN_POS_F16_BITS.to_le_bytes());
+                    }
+                } else {
+                    dst[real_bytes..].fill(0);
+                }
                 for (view, offset) in &p.in_signs_destinations { put(view.as_str().into(), *offset, converted.clone()); }
             }
             StagingOp::RoutedOutputSigns(p) => {
-                unpack_signs_f16_range_into(src, p.global_shape[0], p.out_sign_range.clone(), dst).with_context(|| p.record_name.clone())?;
+                let real_bytes = p.out_sign_range.len() * 2;
+                ensure!(
+                    real_bytes <= dst.len() && dst.len() % 2 == 0,
+                    "{}: invalid routed output sign extent (real={real_bytes}, dst={})",
+                    p.record_name,
+                    dst.len()
+                );
+                unpack_signs_f16_range_into(src, p.global_shape[0], p.out_sign_range.clone(), &mut dst[..real_bytes])
+                    .with_context(|| p.record_name.clone())?;
+                if p.has_trailing_zero_fill() {
+                    for slot in dst[real_bytes..].chunks_exact_mut(2) {
+                        slot.copy_from_slice(&SIGN_POS_F16_BITS.to_le_bytes());
+                    }
+                } else {
+                    dst[real_bytes..].fill(0);
+                }
                 for (view, offset) in &p.out_signs_destinations { put(view.as_str().into(), *offset, converted.clone()); }
             }
             StagingOp::DenseInputSigns(p) => {
@@ -252,17 +303,110 @@ fn stage_words(marker: u32, transform: TileWordTransform, tile: usize, src: &[u8
 }
 
 /// `src` runs from the rank's first tile to its last, with the other ranks' tiles between its rows.
+/// When `p.has_trailing_zero_fill()` is true (MUST 2 `ZeroFilledFull`), stages the real split
+/// blocks first and fills trailing N-tiles (FC1) or K-tiles (Down) with a copy of a real staged
+/// tile from this same expert/projection (guaranteed valid codebook stream for `p.marker`).
 fn routed_tiles(p: &RoutedProjectionSource, src: &[u8], dst: &mut [u8]) -> Result<()> {
-    let stride = p.global_shape[0] / 16 * p.tile_bytes;
-    let row = p.n_tile_range.len() * p.tile_bytes;
-    let rows = p.k_tile_range.len();
-    for kt in 0..rows {
-        let src = &src[kt * stride..][..row];
-        match p.tile_order {
-            ExpertTileOrder::InputMajor =>
-                stage_words(p.marker, p.word_transform.to_io(), p.tile_bytes, src, &mut dst[kt * row..][..row])?,
-            ExpertTileOrder::N64Major =>
-                restage_expert_k16_row_n64_major_into(src, kt, rows, p.local_shape[0], p.tile_bytes, p.word_transform.to_io(), dst)?,
+    let tile = p.tile_bytes;
+    let stride = p.global_shape[0] / 16 * tile;
+    let real_n_tiles = p.n_tile_range.len();
+    let real_k_tiles = p.k_tile_range.len();
+    let local_n_tiles = p.local_shape[0] / 16;
+    let local_k_tiles = p.local_shape[1] / 16;
+    let transform = p.word_transform.to_io();
+
+    if !p.has_trailing_zero_fill() {
+        let row = real_n_tiles * tile;
+        for kt in 0..real_k_tiles {
+            let src = &src[kt * stride..][..row];
+            match p.tile_order {
+                ExpertTileOrder::InputMajor => {
+                    stage_words(p.marker, transform, tile, src, &mut dst[kt * row..][..row])?
+                }
+                ExpertTileOrder::N64Major => restage_expert_k16_row_n64_major_into(
+                    src,
+                    kt,
+                    real_k_tiles,
+                    p.local_shape[0],
+                    tile,
+                    transform,
+                    dst,
+                )?,
+            }
+        }
+        return Ok(());
+    }
+
+    ensure!(
+        real_k_tiles > 0
+            && real_n_tiles > 0
+            && real_k_tiles <= local_k_tiles
+            && real_n_tiles <= local_n_tiles
+            && dst.len() == local_k_tiles * local_n_tiles * tile,
+        "{}: invalid ragged routed tile staging geometry",
+        p.record_name
+    );
+    let mut real_tile = vec![0u8; tile];
+    stage_words(p.marker, transform, tile, &src[..tile], &mut real_tile)?;
+
+    match p.tile_order {
+        ExpertTileOrder::InputMajor => {
+            let real_row = real_n_tiles * tile;
+            let local_row = local_n_tiles * tile;
+            for kt in 0..real_k_tiles {
+                stage_words(
+                    p.marker,
+                    transform,
+                    tile,
+                    &src[kt * stride..][..real_row],
+                    &mut dst[kt * local_row..][..real_row],
+                )?;
+                for nt in real_n_tiles..local_n_tiles {
+                    dst[kt * local_row + nt * tile..][..tile].copy_from_slice(&real_tile);
+                }
+            }
+            for kt in real_k_tiles..local_k_tiles {
+                for nt in 0..local_n_tiles {
+                    dst[kt * local_row + nt * tile..][..tile].copy_from_slice(&real_tile);
+                }
+            }
+        }
+        ExpertTileOrder::N64Major => {
+            ensure!(
+                local_n_tiles % 4 == 0 && real_n_tiles % 4 == 0,
+                "{}: ragged N64-major staging requires 64-aligned real and local N",
+                p.record_name
+            );
+            let group_bytes = 4 * tile;
+            let real_n_groups = real_n_tiles / 4;
+            let local_n_groups = local_n_tiles / 4;
+            let mut real_group = Vec::with_capacity(group_bytes);
+            for _ in 0..4 {
+                real_group.extend_from_slice(&real_tile);
+            }
+            for kt in 0..real_k_tiles {
+                for ng in 0..real_n_groups {
+                    let src_g = &src[kt * stride + ng * group_bytes..][..group_bytes];
+                    let dst_off = (ng * local_k_tiles + kt) * group_bytes;
+                    stage_words(
+                        p.marker,
+                        transform,
+                        tile,
+                        src_g,
+                        &mut dst[dst_off..dst_off + group_bytes],
+                    )?;
+                }
+                for ng in real_n_groups..local_n_groups {
+                    let dst_off = (ng * local_k_tiles + kt) * group_bytes;
+                    dst[dst_off..dst_off + group_bytes].copy_from_slice(&real_group);
+                }
+            }
+            for kt in real_k_tiles..local_k_tiles {
+                for ng in 0..local_n_groups {
+                    let dst_off = (ng * local_k_tiles + kt) * group_bytes;
+                    dst[dst_off..dst_off + group_bytes].copy_from_slice(&real_group);
+                }
+            }
         }
     }
     Ok(())

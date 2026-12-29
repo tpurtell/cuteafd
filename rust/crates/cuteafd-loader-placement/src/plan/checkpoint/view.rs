@@ -138,8 +138,16 @@ fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) 
                 layer: record.layer, role: record.role.clone(), shard: record.shard.clone(), parts: record.parts.clone() });
         }
     }
-    (fitq2::Manifest { records, shards: manifest.shards.clone(), a8: manifest.a8, weights_sha256: manifest.weights_sha256.clone(),
-        addendum: manifest.addendum.clone() }, parts)
+    (fitq2::Manifest {
+        records,
+        shards: manifest.shards.clone(),
+        a8: manifest.a8,
+        weights_sha256: manifest.weights_sha256.clone(),
+        addendum: manifest.addendum.clone(),
+        names_layers: manifest.names_layers.clone(),
+        names_experts: manifest.names_experts.clone(),
+        ragged: manifest.ragged.clone(),
+    }, parts)
 }
 
 fn check_exl3_quantization(name: &str, quant: &Value) -> Result<()> {
@@ -148,10 +156,15 @@ fn check_exl3_quantization(name: &str, quant: &Value) -> Result<()> {
     Ok(())
 }
 
-fn read_selected_config(
-    snapshot: &Path,
-    mode: CoreView,
-) -> Result<(Option<(Manifest, Vec<u8>)>, String, Vec<u8>, Value)> {
+struct SelectedConfig {
+    mc: Option<(Manifest, Vec<u8>)>,
+    config_name: String,
+    config_bytes: Vec<u8>,
+    companion_params: Option<(String, Vec<u8>)>,
+    config: Value,
+}
+
+fn read_selected_config(snapshot: &Path, mode: CoreView) -> Result<SelectedConfig> {
     ensure!(snapshot.extension().is_none_or(|ext| ext != "fitq") || !snapshot.is_file(),
         "FITQ 1.0 containers are not read");
     let mc = Manifest::read(snapshot)?;
@@ -164,8 +177,13 @@ fn read_selected_config(
     if let Some(variant) = variant {
         variant.check_metadata(&config_name, &config_bytes)?;
     }
-    let config: Value = serde_json::from_slice(&config_bytes)
+    let raw_config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+    let (config, companion_params) = if variant.is_none() {
+        super::resolve_companion_params(snapshot, &config_name, raw_config)?
+    } else {
+        (raw_config, None)
+    };
     if fitq2::detected(&config) {
         ensure!(mode == CoreView::Original, "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW is not accepted");
         ensure!(mc.is_none() && config_name == "config.json", "FITQ 2.0 requires a standalone config.json");
@@ -194,7 +212,13 @@ fn read_selected_config(
             );
         }
     }
-    Ok((mc, config_name, config_bytes, config))
+    Ok(SelectedConfig {
+        mc,
+        config_name,
+        config_bytes,
+        companion_params,
+        config,
+    })
 }
 
 impl CheckpointView {
@@ -227,13 +251,18 @@ impl CheckpointView {
     /// selected variant's config JSON with its declared metadata digest check), without opening
     /// weight indices, quantize configs, or tensor shards.
     pub fn select_config(snapshot: &Path, mode: CoreView) -> Result<Value> {
-        let (_, _, _, config) = read_selected_config(snapshot, mode)?;
-        Ok(config)
+        Ok(read_selected_config(snapshot, mode)?.config)
     }
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, native_non128: bool,
         forms: impl Fn(&Value) -> fitq2::Forms, role: Option<&dyn Fn(&str) -> bool>) -> Result<Self> {
-        let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
+        let SelectedConfig {
+            mc,
+            config_name,
+            config_bytes,
+            companion_params,
+            config,
+        } = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
@@ -276,6 +305,10 @@ impl CheckpointView {
         if let Some((_, bytes)) = &mc {
             bind(MC_MANIFEST, bytes);
             metadata_files.push(MC_MANIFEST.to_owned());
+        }
+        if let Some((params_name, params_bytes)) = &companion_params {
+            bind(params_name, params_bytes);
+            metadata_files.push(params_name.clone());
         }
         let mut quantize_config = None;
         for name in std::iter::once(config_name.as_str()).chain(quant_names.iter().map(String::as_str)) {
@@ -714,6 +747,51 @@ mod tests {
         // Retained checkpoint still opens cleanly with the shared sign part intact.
         let ckpt = super::super::Checkpoint::open_view(&stripped)?;
         assert!(ckpt.tensors.iter().any(|t| t.meta.name == *shared_part));
+        Ok(())
+    }
+
+    #[test]
+    fn companion_params_duplicate_keys_rejected_by_both_view_and_plain_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hf_cfg = serde_json::json!({
+            "model_type": "nemochonk",
+            "architectures": ["NemoChonkForCausalLM"],
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "quantization_config": { "quant_method": "fitq", "format_version": 2 }
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&hf_cfg)?)?;
+
+        // Both identical repeated keys and unicode-escaped duplicate keys in companion params.json
+        // must be rejected consistently by BOTH `CheckpointView::select_config` and `read_plain_config`.
+        for (label, dup_params) in [
+            (
+                "identical_key",
+                r#"{"dim":256,"dim":256,"n_layers":2,"hybrid_layer_pattern":"M*","gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":64,"v_head_dim":64,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3}},"moe":{"expert_latent_dim":128}}"#,
+            ),
+            (
+                "unicode_alias",
+                r#"{"dim":256,"\u0064im":256,"n_layers":2,"hybrid_layer_pattern":"M*","gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":64,"v_head_dim":64,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3}},"moe":{"expert_latent_dim":128}}"#,
+            ),
+        ] {
+            std::fs::write(dir.path().join("params.json"), dup_params)?;
+            let view_err = format!(
+                "{:#}",
+                CheckpointView::select_config(dir.path(), CoreView::Original).unwrap_err()
+            );
+            let plain_err = format!(
+                "{:#}",
+                super::super::read_plain_config(dir.path()).unwrap_err()
+            );
+            assert!(
+                view_err.contains("duplicate key"),
+                "{label}: CheckpointView::select_config must reject duplicate keys in params.json, got: {view_err}"
+            );
+            assert!(
+                plain_err.contains("duplicate key"),
+                "{label}: read_plain_config must reject duplicate keys in params.json, got: {plain_err}"
+            );
+        }
         Ok(())
     }
 }

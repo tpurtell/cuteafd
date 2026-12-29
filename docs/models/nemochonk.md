@@ -38,8 +38,9 @@ decode programs of Nano and Flash with them (`nemochonk_nano`, `nemochonk_flash`
 FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core and for the routed
 experts, on the RTX cards and on Sparks, trunk and MTP drafter. The planner
 checks both parts separately and explains any fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
-The routed INT8 decode programs have not run NemoChonk's experts on hardware yet, so a launch that uses them warns
-until one run on the cards and one on Sparks have passed.
+The routed INT8 decode programs have now run and passed live smoke and `PREFILL_PACKING=exact` batch-equality checks on
+two RTX cards (both 3.4-bit ragged Flash packages), while Sparks and formal fidelity qualification remain open; launches
+that use them still emit `[UNQUALIFIED_WORK]` warnings until the measured table records passed card and Spark runs.
 
 The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
 more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit

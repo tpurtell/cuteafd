@@ -144,6 +144,17 @@ pub fn verify_fitq2_layer_identity(
                 i64::try_from(abs).context("FITQ 2.0 draft/MTP layer index overflow")?
             }
         };
+        let allow_mtp_minus_one = match expected {
+            V41Exl3Layer::Dspark(stage) => {
+                let mtp_prefix = format!("mtp_layers.{stage}");
+                let dotted_prefix = format!("mtp.layers.{stage}");
+                plan.layer_prefix == mtp_prefix
+                    || plan.layer_prefix.starts_with(&format!("{mtp_prefix}."))
+                    || plan.layer_prefix == dotted_prefix
+                    || plan.layer_prefix.starts_with(&format!("{dotted_prefix}."))
+            }
+            V41Exl3Layer::Backbone(_) => false,
+        };
         for proj in &plan.projections {
             let rec = manifest.records.get(&proj.record_name).with_context(|| {
                 format!(
@@ -151,8 +162,9 @@ pub fn verify_fitq2_layer_identity(
                     plan.layer_prefix, proj.record_name
                 )
             })?;
+            let layer_ok = rec.layer == expected_layer || (allow_mtp_minus_one && rec.layer == -1);
             ensure!(
-                rec.layer == expected_layer,
+                layer_ok,
                 "{}: FITQ 2.0 manifest record {} declares layer {}, expected {:?} (manifest layer {expected_layer})",
                 plan.layer_prefix,
                 proj.record_name,
@@ -341,6 +353,15 @@ pub fn residency_for_fitq2_layer(
         plan.experts,
         plan.global_to_combined.len()
     );
+    if let Some(ragged_map) = &plan.ragged_map {
+        ensure!(
+            !plan.is_partial_residency() && ragged_map.len() == expected_descriptor_words,
+            "{}: invalid FITQ 2.0 ragged_map (len={}, partial={})",
+            plan.layer_prefix,
+            ragged_map.len(),
+            plan.is_partial_residency()
+        );
+    }
 
     let mut buffers = plan
         .arena_regions
@@ -364,7 +385,7 @@ pub fn residency_for_fitq2_layer(
         Ok(())
     })?;
 
-    Ok(V41Exl3Residency {
+    let residency = V41Exl3Residency {
         layer,
         world: plan.world,
         rank: plan.rank,
@@ -389,7 +410,11 @@ pub fn residency_for_fitq2_layer(
         unit_map: None,
         buffers,
         loads: Vec::new(),
-    })
+    };
+    if plan.is_ragged() {
+        super::execution::validate_ragged_map(&residency, plan.gated, plan.hidden, &plan.descriptor_map)?;
+    }
+    Ok(residency)
 }
 
 /// Build a [`SparkSlice`] from any backbone [`V41Exl3Residency`].
@@ -1366,6 +1391,35 @@ mod tests {
         assert!(verify_fitq2_layer_identity(V41Exl3Layer::Dspark(0), &mtp0, Some(&bad_cfg_view)).is_err());
         assert!(verify_fitq2_layer_identity(V41Exl3Layer::Backbone(0), &ep0, Some(&bad_cfg_view)).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn verify_fitq2_layer_identity_accepts_mtp_minus_one_and_rejects_backbone_minus_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let signs = [
+            ("L0.in", 256usize, 0i64, 0usize),
+            ("L0.e0.d", 256, 0, 0),
+            ("M0.in", 256, -1, 0),
+            ("M0.e0.d", 256, -1, 0),
+        ];
+        // Stock `fitq` v2.0.3 emits `rec.layer == -1` on `mtp_layers.0.experts.0.{gate_up,down}`.
+        let linears = vec![
+            lin("layers.0.experts.0.gate_up", -1, "gate_up", [256, 256], "fq2p5", "L0.in", 0),
+            lin("layers.0.experts.0.down", -1, "down", [256, 256], "fq2p5", "L0.e0.d", 0),
+            lin("mtp_layers.0.experts.0.gate_up", -1, "gate_up", [256, 256], "fq6", "M0.in", 0),
+            lin("mtp_layers.0.experts.0.down", -1, "down", [256, 256], "fq6", "M0.e0.d", 0),
+        ];
+        generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(d, CoreView::Original)?;
+
+        let mtp0 = plan_routed_layer_staging(&view, "mtp_layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        verify_fitq2_layer_identity(V41Exl3Layer::Dspark(0), &mtp0, Some(&view))?;
+
+        let bb0 = plan_routed_layer_staging(&view, "layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let bb_err = verify_fitq2_layer_identity(V41Exl3Layer::Backbone(0), &bb0, Some(&view)).unwrap_err();
+        assert!(format!("{bb_err:#}").contains("declares layer -1"), "{bb_err:#}");
         Ok(())
     }
 }

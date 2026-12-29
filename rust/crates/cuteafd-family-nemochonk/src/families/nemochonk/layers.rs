@@ -1353,17 +1353,24 @@ where
     }
 
     fn latent_up(&mut self, _layer: usize) -> Result<()> {
-        let up = self.phase.bf16(
-            self.cfg.moe.expert_latent_dim,
-            self.cfg.dim,
-            NemoChonkProjectionOutput::Bf16,
-        )?;
         // SAFETY: `self.latent_sum` was populated earlier on `self.stream`, `self.moe.up_proj` is
         // resident, and `LocalLatentCoord::with_coord` guarantees `self.routed_out` is live on `self.stream`'s device.
         unsafe {
-            up.launch(self.rows, self.latent_sum, self.moe.up_proj, self.routed_out, self.stream)?;
+            project_linear(
+                self.phase,
+                self.weights,
+                self.compact,
+                self.ws,
+                self.rows,
+                self.sm_count,
+                self.moe.up_proj,
+                self.latent_sum,
+                SLOT_STAGE0,
+                self.routed_out,
+                false,
+                self.stream,
+            )
         }
-        Ok(())
     }
 
     fn combine_routed_and_shared(&mut self, _layer: usize) -> Result<()> {
@@ -2186,17 +2193,24 @@ impl<'a> StepCtx<'_, 'a> {
         routed_out: Buffer,
     ) -> Result<()> {
         let moe = self.weights.moe_core(self.cfg, sublayer)?;
-        let up = self.phase.bf16(
-            self.cfg.moe.expert_latent_dim,
-            self.cfg.dim,
-            NemoChonkProjectionOutput::Bf16,
-        )?;
         // SAFETY: caller guarantees `latent`, `moe.up_proj`, `routed_out`, and `self.stream` are
         // live, appropriately sized buffers on the current device.
         unsafe {
-            up.launch(self.rows, latent, moe.up_proj, routed_out, self.stream)?;
+            project_linear(
+                self.phase,
+                self.weights,
+                CompactOverrides::default(),
+                self.ws,
+                self.rows,
+                self.sm_count,
+                moe.up_proj,
+                latent,
+                SLOT_STAGE0,
+                routed_out,
+                false,
+                self.stream,
+            )
         }
-        Ok(())
     }
 
     /// Run one trunk block's FFN (`None`, `Dense ClampedReLU2`, or `Shortcut LatentMoE`

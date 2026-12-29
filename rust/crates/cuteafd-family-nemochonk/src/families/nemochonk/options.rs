@@ -207,6 +207,8 @@ pub enum OptionError {
     PartialPrefix,
     #[error("NemoChonk --mtp {0} requested, but checkpoint has no MTP layer")]
     MissingMtp(usize),
+    #[error("{0}")]
+    UnsupportedMtp(String),
     #[error("NemoChonk explicit --vision requested, but checkpoint has no bundled Pixtral vision tower")]
     MissingVision,
     #[error("NemoChonk --vision-replicas {0} must be in 1..=8")]
@@ -221,6 +223,8 @@ pub enum OptionError {
     Exl3Decode(anyhow::Error),
     #[error("{0}")]
     ExpertSwapBoundary(String),
+    #[error("{0}")]
+    RaggedSparkUnsupported(String),
     #[error(transparent)]
     Prefill(#[from] PrefillError),
 }
@@ -375,13 +379,37 @@ fn resolve_inner(
             reserve_rows: None,
         },
     )?;
+    let fitq2_manifest = view.and_then(|v| v.fitq2());
+    let vision_is_fitq2_fq6 = fitq2_manifest.is_some_and(|m| {
+        m.records
+            .values()
+            .any(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
+    });
+    let mtp_has_quantized_pair_proj = fitq2_manifest
+        .is_some_and(cuteafd_loader_nemochonk::families::nemochonk::fitq2::mtp_has_quantized_pair_proj);
     let mtp = match args.mtp {
         Some(0) => 0,
         Some(depth) => {
             if !has_mtp || cfg.mtp.is_none() {
                 return Err(OptionError::MissingMtp(usize::from(depth)));
             }
+            if mtp_has_quantized_pair_proj {
+                return Err(OptionError::UnsupportedMtp(
+                    "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
+                     BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
+                        .into(),
+                ));
+            }
             usize::from(depth)
+        }
+        None if mtp_has_quantized_pair_proj => {
+            if has_mtp && cfg.mtp.is_some() {
+                eprintln!(
+                    "note: NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj \
+                     (fused-only sibling BF16 pair kernels); disabling automatic MTP drafting"
+                );
+            }
+            0
         }
         None => {
             if has_mtp && cfg.mtp.is_some() {
@@ -404,7 +432,7 @@ fn resolve_inner(
     let vision = match args.media.vision {
         MediaMode::Off => MediaMode::Off,
         MediaMode::Auto => {
-            if cfg.vision.is_some() {
+            if cfg.vision.is_some() && !vision_is_fitq2_fq6 {
                 MediaMode::Auto
             } else {
                 MediaMode::Off
@@ -413,6 +441,13 @@ fn resolve_inner(
         explicit @ (MediaMode::Rtx(_) | MediaMode::Spark(_)) => {
             if cfg.vision.is_none() {
                 return Err(OptionError::MissingVision);
+            }
+            if vision_is_fitq2_fq6 {
+                return Err(OptionError::VisionPlacement(
+                    "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported \
+                     (pending #1616); pass --vision off or --vision auto"
+                        .into(),
+                ));
             }
             explicit
         }
@@ -623,6 +658,12 @@ fn resolve_inner(
                 "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires a native FITQ 2.0 checkpoint"
             )));
         }
+        if fitq2_manifest.is_some_and(|m| m.ragged.is_some()) {
+            return Err(OptionError::ExpertSwapBoundary(format!(
+                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} does not yet support ragged FITQ 2.0 checkpoints; \
+                 use EXPERT_SWAP_BOUNDARY=off"
+            )));
+        }
         if devices.len() != 1 {
             return Err(OptionError::ExpertSwapBoundary(format!(
                 "NemoChonk EXPERT_SWAP_BOUNDARY={mode} supports 1 coordinator GPU (drop --split-device)"
@@ -640,6 +681,14 @@ fn resolve_inner(
             "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
                 .into(),
         ));
+    }
+    if spark_ranks > 0
+        && fitq2_manifest.is_some_and(|m| m.ragged.as_ref().is_some_and(|r| r.has_ragged_layers()))
+    {
+        return Err(OptionError::RaggedSparkUnsupported(format!(
+            "NemoChonk FITQ 2.0 ragged Spark offload ({spark_ranks} Sparks) is not yet supported \
+             (scoped to #1615); serve locally on 2x RTX (0 Sparks)"
+        )));
     }
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
@@ -1485,6 +1534,150 @@ pub(super) mod tests {
         assert!(
             invalid_key_err.contains(r#"invalid sublayer key "not-a-layer""#),
             "{invalid_key_err}"
+        );
+    }
+
+    #[test]
+    fn ragged_real_package_options_and_fail_closed_guards() {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            Exl3Codebook, FITQ_FQ1P25, FITQ_Q3K2P5, FITQ_Q3K4P5,
+        };
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            tiny_params_json, write_real_package_ragged_nemochonk_snapshot,
+        };
+
+        let mut tiny_with_vision = tiny_params_json();
+        tiny_with_vision["vision_encoder"] = serde_json::json!({
+            "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
+            "intermediate_size": 512,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "mm_projector_id": "patch_merge",
+            "spatial_merge_size": 2,
+            "hidden_size": 256,
+            "num_channels": 3,
+            "image_size": 56,
+            "max_image_size": 56,
+            "patch_size": 14,
+            "rope_theta": 10000.0,
+            "add_pre_mm_projector_layer_norm": true,
+            "adapter_bias": false,
+            "projector_gelu_tanh_approximate": true
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_real_package_ragged_nemochonk_snapshot(
+            dir.path(),
+            &tiny_with_vision,
+            &|_sub_opt, e, full_blocks| if e % 2 == 0 { full_blocks - 1 } else { full_blocks },
+            true,
+            true,
+            true,
+            &|_| {},
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let routed = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_FQ1P25, FITQ_Q3K2P5, FITQ_Q3K4P5],
+        };
+
+        // 1. `--mtp 0 --vision off` and `--mtp 0 --vision auto` succeed (auto resolves to Off).
+        for vis_flag in ["off", "auto"] {
+            let resolved = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", vis_flag]),
+                &cfg,
+                &view,
+                true,
+                0,
+                &routed,
+            )
+            .unwrap_or_else(|e| panic!("--mtp 0 --vision {vis_flag}: {e}"));
+            assert_eq!(resolved.mtp, 0);
+            assert_eq!(resolved.vision, MediaMode::Off);
+        }
+
+        // 2. Explicit `--vision rtx` and `--vision spark` fail closed citing #1616.
+        for vis_flag in ["rtx", "spark"] {
+            let err = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", vis_flag]),
+                &cfg,
+                &view,
+                true,
+                2,
+                &routed,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OptionError::VisionPlacement(ref m) if m.contains("#1616")),
+                "expected VisionPlacement #1616 for --vision {vis_flag}, got {err:?}"
+            );
+        }
+
+        // 3. Omitted `--mtp` resolves cleanly to `0` (matching planner default & online swap
+        //    behavior), while explicit `--mtp N` (`N > 0`) fails closed with `UnsupportedMtp`.
+        for vis_flag in ["off", "auto"] {
+            let omitted = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--vision", vis_flag]),
+                &cfg,
+                &view,
+                true,
+                0,
+                &routed,
+            )
+            .unwrap_or_else(|e| panic!("omitted --mtp with --vision {vis_flag} must succeed: {e}"));
+            assert_eq!(omitted.mtp, 0);
+            assert_eq!(omitted.vision, MediaMode::Off);
+        }
+        for depth in ["1", "2", "3"] {
+            let err = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--vision", "off", "--mtp", depth]),
+                &cfg,
+                &view,
+                true,
+                0,
+                &routed,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OptionError::UnsupportedMtp(ref m) if m.contains("--mtp 0")),
+                "expected UnsupportedMtp for explicit --mtp {depth}, got {err:?}"
+            );
+        }
+
+        // 4. `EXPERT_SWAP_BOUNDARY=static|on` fails closed on ragged checkpoints.
+        for mode in ["static", "on"] {
+            let err = resolve_for_checkpoint_view(
+                &parse(&[
+                    "--host-cache-bytes", "0", "--mtp", "0", "--vision", "off",
+                    "--expert-swap-boundary", mode,
+                ]),
+                &cfg,
+                &view,
+                true,
+                2,
+                &routed,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OptionError::ExpertSwapBoundary(ref m) if m.contains("ragged")),
+                "expected ExpertSwapBoundary ragged refusal for {mode}, got {err:?}"
+            );
+        }
+
+        // 5. `spark_ranks > 0` fails closed on ragged checkpoints with <95% trunk layers (PR 4 #1615).
+        let spark_err = resolve_for_checkpoint_view(
+            &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", "off"]),
+            &cfg,
+            &view,
+            true,
+            2,
+            &routed,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(spark_err, OptionError::RaggedSparkUnsupported(ref m) if m.contains("#1615")),
+            "expected RaggedSparkUnsupported citing #1615, got {spark_err:?}"
         );
     }
 }

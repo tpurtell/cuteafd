@@ -659,6 +659,9 @@ pub(crate) fn routed_initial_words(
     emit("global_to_combined", &plan.global_to_combined)?;
     emit("dummy_scales", &plan.dummy_scales)?;
     emit("unit_scales", &plan.unit_scales)?;
+    if let Some(ragged_map) = &plan.ragged_map {
+        emit("ragged_map", ragged_map)?;
+    }
     for tier in &plan.tiers {
         if tier.srow_header_bytes > 0 {
             let factor = tier
@@ -720,6 +723,22 @@ impl Fitq2Stager {
                 sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
                 sink.zero_view("down_svh", expert * hidden_row, hidden_row)?;
                 sink.zero_view("intermediate_rotations", expert * inter_row, inter_row)?;
+            }
+        }
+        if plan.is_ragged() {
+            // Zero any 0-block ragged expert's empty intermediate-rotation slice (since
+            // `routed_units` skips empty sign ranges rather than issuing a zero-byte file read).
+            for p in &plan.projections {
+                if p.in_sign_range.is_empty() && p.input_signs_bytes > 0 {
+                    for (view, offset) in &p.in_signs_destinations {
+                        sink.zero_view(view, *offset, p.input_signs_bytes)?;
+                    }
+                }
+                if p.out_sign_range.is_empty() && p.output_signs_bytes > 0 {
+                    for (view, offset) in &p.out_signs_destinations {
+                        sink.zero_view(view, *offset, p.output_signs_bytes)?;
+                    }
+                }
             }
         }
         self.run(routed_units(&plan.projections)?, sink).with_context(|| plan.layer_prefix.clone())
@@ -1830,6 +1849,450 @@ mod tests {
                 "stage_plain8_rot64 must reject {label} s_row, got: {err}"
             );
         }
+        Ok(())
+    }
+
+    /// Verify MUST 1 (per-rank ragged split FIRST using `global_e % TP`) and MUST 2
+    /// (trailing zero-fill AFTER splitting: `0.0_f32` `s_row`, copy of a real staged tile
+    /// of the same code, and `+1.0_f16` (`0x3c00`) intermediate signs) for both `InputMajor`
+    /// and `N64Major`, across planar (`fq2p5`), `fq4`, and `fq6`, plus fail-closed checks
+    /// for bad real `s_row`, `n_e < world`, and SparkNest push.
+    #[test]
+    fn ragged_must1_split_first_and_must2_trailing_zero_fill_both_tile_orders() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::{
+            fixture::{linear_record, signs_record, write_package},
+            RaggedExpertShard, RAGGED_FEATURE, SIGN_POS_F16_BITS,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::plan_routed_layer_staging,
+            push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
+        };
+
+        let make_pos_srow = |n: usize, seed: u32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for i in 0..n {
+                let val = 0.0625f32 + (((i as u32 + seed * 13) % 63) as f32) * 0.03125;
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out
+        };
+
+        let nemochonk_cfg = json!({
+            "dim": 256,
+            "n_layers": 6,
+            "hybrid_layer_pattern": "M-M*EM",
+            "gdp": {},
+            "residual": { "wide_residual": {} },
+            "moe": { "expert_latent_dim": 256, "expert_hidden_dim": 512, "num_experts": 4 },
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            }
+        });
+
+        let build_ragged_dir = |blocks: &[usize], corrupt_e1_srow: Option<f32>| -> Result<(tempfile::TempDir, BTreeMap<String, Vec<u8>>)> {
+            let dir = tempfile::tempdir()?;
+            let codes = ["fq2p5", "fq4", "fq6", "fq4"];
+            let mut nemochonk_cfg_cur = nemochonk_cfg.clone();
+            nemochonk_cfg_cur["moe"]["num_experts"] = json!(blocks.len());
+            let mut raw = BTreeMap::<String, Vec<u8>>::new();
+            let mut recs = Vec::new();
+            let (in_rec, in_parts) = signs_record(256, 128, 100);
+            raw.insert("L3.in.gu".into(), in_parts[0].3.clone());
+            recs.push(("L3.in.gu".to_owned(), 3i64, (in_rec, in_parts)));
+
+            for (e, &n_e) in blocks.iter().enumerate() {
+                let code = codes[e % codes.len()];
+                let inter = n_e * 128;
+                let down_sign = format!("L3.in.e{e}.down");
+                let (ds_rec, ds_parts) = signs_record(inter, 128, 200 + e as u32);
+                raw.insert(down_sign.clone(), ds_parts[0].3.clone());
+                recs.push((down_sign.clone(), 3, (ds_rec, ds_parts)));
+
+                let gu_name = format!("layers.3.experts.{e}.gate_up");
+                let (gu_rec, mut gu_parts) = linear_record(code, [inter, 256], [128, 128], "L3.in.gu", 300 + e as u32 * 2);
+                let mut gu_srow = make_pos_srow(inter, 10 + e as u32);
+                if e == 1 {
+                    if let Some(bad) = corrupt_e1_srow {
+                        // Put the bad scale inside rank 0's real slice (row 4 of expert 1).
+                        gu_srow[16..20].copy_from_slice(&bad.to_le_bytes());
+                    }
+                }
+                gu_parts.iter_mut().find(|p| p.0 == "s_row").unwrap().3 = gu_srow.clone();
+                raw.insert(format!("{gu_name}.streams"), gu_parts.iter().find(|p| p.0 == "streams").unwrap().3.clone());
+                raw.insert(format!("{gu_name}.s_row"), gu_srow);
+                raw.insert(format!("{gu_name}.out_signs"), gu_parts.iter().find(|p| p.0 == "out_signs").unwrap().3.clone());
+                recs.push((gu_name, 3, (gu_rec, gu_parts)));
+
+                let dn_name = format!("layers.3.experts.{e}.down");
+                let (dn_rec, mut dn_parts) = linear_record(code, [256, inter], [128, 128], &down_sign, 301 + e as u32 * 2);
+                let dn_srow = make_pos_srow(256, 40 + e as u32);
+                dn_parts.iter_mut().find(|p| p.0 == "s_row").unwrap().3 = dn_srow.clone();
+                raw.insert(format!("{dn_name}.streams"), dn_parts.iter().find(|p| p.0 == "streams").unwrap().3.clone());
+                raw.insert(format!("{dn_name}.s_row"), dn_srow);
+                raw.insert(format!("{dn_name}.out_signs"), dn_parts.iter().find(|p| p.0 == "out_signs").unwrap().3.clone());
+                recs.push((dn_name, 3, (dn_rec, dn_parts)));
+            }
+
+            let names: Vec<String> = recs.iter().map(|(n, _, _)| n.clone()).collect();
+            let borrowed: Vec<(&str, i64, (serde_json::Value, Vec<PartSpec>))> = names
+                .iter()
+                .zip(recs.into_iter())
+                .map(|(n, (_, l, p))| (n.as_str(), l, p))
+                .collect();
+            write_package(dir.path(), nemochonk_cfg_cur, borrowed, |root| {
+                root["meta"]["names"] = json!({
+                    "embedding": "tok_embeddings.weight",
+                    "head": "output.weight",
+                    "layers": "layers.",
+                    "experts": "experts",
+                });
+                root["meta"]["required_features"] = json!([RAGGED_FEATURE]);
+                root["meta"][RAGGED_FEATURE] = json!({
+                    "block": 128,
+                    "align_blocks": 1,
+                    "layers": { "3": { "full_blocks": 4, "blocks": blocks.to_vec() } }
+                });
+            });
+            Ok((dir, raw))
+        };
+
+        // 10 experts with blocks = [3, 3, 4, ..., 4], full_blocks = 4 -> 38/40 = 95.0% >= 95% (`ZeroFilledFull`),
+        // TP = 2 (local_intermediate = 256 = 2 blocks):
+        //   e=0 (n_e=3): rank 0 -> blocks 0..2 (no fill), rank 1 -> block 2..3 (+1 zero block)
+        //   e=1 (n_e=3): rank 0 -> block 0..1 (+1 zero block), rank 1 -> blocks 1..3 (no fill)
+        //   e>=2 (n_e=4): rank 0 -> blocks 0..2 (no fill), rank 1 -> blocks 2..4 (no fill)
+        let filled_blocks = [3usize, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+        let (dir, raw) = build_ragged_dir(&filled_blocks, None)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let mut stager = Fitq2Stager::new(dir.path());
+
+        for order in [ExpertTileOrder::InputMajor, ExpertTileOrder::N64Major] {
+            for rank in [0usize, 1] {
+                let plan = plan_routed_layer_staging(&view, "layers.3", 2, rank, false, true, order)?;
+                assert!(!plan.gated);
+                assert!(!plan.is_ragged(), "95.0% kept width must stay ZeroFilledFull");
+                assert!(plan.ragged_map.is_none());
+                assert_eq!(plan.local_intermediate, 256);
+                let mut emitted_tables = Vec::new();
+                routed_initial_words(&plan, |name, _| {
+                    emitted_tables.push(name.to_owned());
+                    Ok(())
+                })?;
+                assert!(!emitted_tables.iter().any(|n| n == "ragged_map"));
+
+                // SparkNest push must refuse trailing-filled layers in PR 1/PR 3.
+                let arena_bytes = plan.arena_layout("routed")?.bytes() as u64;
+                let push_err = Fitq2RoutedSigns::plan(&[&plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
+                    .err()
+                    .expect("Fitq2RoutedSigns::plan must fail closed on ragged trailing zero-fill");
+                assert!(push_err.to_string().contains("ragged FITQ 2.0 trailing zero-fill"), "{push_err:#}");
+                let mut builder = Builder::new(dir.path(), vec![arena_bytes * 2]);
+                let mat_err = builder
+                    .fitq2_routed_matrices(dir.path(), &[&plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
+                    .err()
+                    .expect("Builder::fitq2_routed_matrices must fail closed on ragged trailing zero-fill");
+                assert!(mat_err.to_string().contains("ragged FITQ 2.0 trailing zero-fill"), "{mat_err:#}");
+
+                let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+                stager.routed_layer(&plan, &mut sink)?;
+                sink.verify_complete()?;
+
+                for p in &plan.projections {
+                    // Literal expected (start_blocks, count_blocks, want_fill) per (expert, rank) —
+                    // never derived from `RaggedExpertShard::for_expert` or `p.*_range`.
+                    let (exp_start_blocks, exp_count_blocks, want_fill) = match (p.expert, rank) {
+                        (0, 0) => (0usize, 2usize, false),
+                        (0, 1) => (2usize, 1usize, true),
+                        (1, 0) => (0usize, 1usize, true),
+                        (1, 1) => (1usize, 2usize, false),
+                        (_, 0) => (0usize, 2usize, false),
+                        (_, 1) => (2usize, 2usize, false),
+                        _ => unreachable!(),
+                    };
+                    let exp_tile_range = (exp_start_blocks * 8)..((exp_start_blocks + exp_count_blocks) * 8);
+                    let exp_elem_range = (exp_start_blocks * 128)..((exp_start_blocks + exp_count_blocks) * 128);
+                    let is_down = p.kind.is_down();
+                    assert_eq!(p.has_trailing_zero_fill(), want_fill, "{} rank={rank} {order:?}", p.record_name);
+                    if is_down {
+                        assert_eq!(p.k_tile_range, exp_tile_range, "{} rank={rank}: k_tile_range", p.record_name);
+                        assert_eq!(p.n_tile_range, 0..16, "{} rank={rank}: n_tile_range", p.record_name);
+                        assert_eq!(p.s_row_range, 0..256, "{} rank={rank}: s_row_range", p.record_name);
+                        assert_eq!(p.in_sign_range, exp_elem_range, "{} rank={rank}: in_sign_range", p.record_name);
+                        assert_eq!(p.out_sign_range, 0..256, "{} rank={rank}: out_sign_range", p.record_name);
+                    } else {
+                        assert_eq!(p.k_tile_range, 0..16, "{} rank={rank}: k_tile_range", p.record_name);
+                        assert_eq!(p.n_tile_range, exp_tile_range, "{} rank={rank}: n_tile_range", p.record_name);
+                        assert_eq!(p.s_row_range, exp_elem_range, "{} rank={rank}: s_row_range", p.record_name);
+                        assert_eq!(p.in_sign_range, 0..256, "{} rank={rank}: in_sign_range", p.record_name);
+                        assert_eq!(p.out_sign_range, exp_elem_range, "{} rank={rank}: out_sign_range", p.record_name);
+                    }
+
+                    let got_tiles = &sink.view_bytes(&p.tiles_buffer)?[p.tiles_offset..p.tiles_offset + p.tiles_bytes];
+                    let got_srow = &sink.view_bytes(&p.srow_buffer)?[p.srow_offset..p.srow_offset + p.row_scales_bytes];
+                    let raw_streams = &raw[&format!("{}.streams", p.record_name)];
+                    let raw_srow = &raw[&format!("{}.s_row", p.record_name)];
+
+                    let stride_tiles = p.global_shape[0] / 16;
+                    let real_k = p.k_tile_range.len();
+                    let real_n = p.n_tile_range.len();
+                    let local_k = p.local_shape[1] / 16;
+                    let local_n = p.local_shape[0] / 16;
+                    let tile = p.tile_bytes;
+
+                    // Stage a single raw tile at (k_abs, n_abs) with the reference word transform.
+                    let stage_one = |k_abs: usize, n_abs: usize| -> Result<Vec<u8>> {
+                        let off = (k_abs * stride_tiles + n_abs) * tile;
+                        let planar = &raw_streams[off..off + tile];
+                        let mut out = planar.to_vec();
+                        match p.marker as usize {
+                            FITQ_Q4K6 => stage_fq6_tiles_into(planar, &mut out)?,
+                            4 => stage_fq4_tiles_into(planar, &mut out)?,
+                            _ => {}
+                        }
+                        Ok(out)
+                    };
+                    let fill_tile = stage_one(p.k_tile_range.start, p.n_tile_range.start)?;
+                    assert!(fill_tile.iter().any(|&b| b != 0), "fill tile must be a real non-zero tile");
+
+                    // Check every single tile position (both real and filled) in InputMajor & N64Major!
+                    for kt in 0..local_k {
+                        for nt in 0..local_n {
+                            let expected_tile = if kt < real_k && nt < real_n {
+                                stage_one(p.k_tile_range.start + kt, p.n_tile_range.start + nt)?
+                            } else {
+                                fill_tile.clone()
+                            };
+                            let dst_off = match order {
+                                ExpertTileOrder::InputMajor => (kt * local_n + nt) * tile,
+                                ExpertTileOrder::N64Major => (((nt / 4) * local_k + kt) * 4 + (nt % 4)) * tile,
+                            };
+                            assert_eq!(
+                                &got_tiles[dst_off..dst_off + tile],
+                                expected_tile.as_slice(),
+                                "{} rank={rank} {order:?} tile ({kt},{nt}) mismatch (real={real_k}x{real_n})",
+                                p.record_name
+                            );
+                        }
+                    }
+
+                    // Check s_row: real rows match exact source; filled up rows are exact 0.0_f32!
+                    let real_srow_bytes = p.s_row_range.len() * 4;
+                    assert_eq!(
+                        &got_srow[..real_srow_bytes],
+                        &raw_srow[p.s_row_range.start * 4..p.s_row_range.end * 4],
+                        "{} rank={rank}: real s_row mismatch",
+                        p.record_name
+                    );
+                    if !is_down && want_fill {
+                        assert_eq!(real_srow_bytes, 128 * 4);
+                        assert_eq!(got_srow.len(), 256 * 4);
+                        assert!(
+                            got_srow[real_srow_bytes..].iter().all(|&b| b == 0),
+                            "{} rank={rank}: trailing s_row must be exact 0.0_f32",
+                            p.record_name
+                        );
+                    } else {
+                        assert_eq!(real_srow_bytes, got_srow.len());
+                    }
+
+                    // Check signs: real signs match exact unpacked bits; trailing sign tail is +1.0_f16 (0x3c00)!
+                    let pos_f16 = SIGN_POS_F16_BITS.to_le_bytes();
+                    for (raw_bits, total, range, bytes, dests, tag) in [
+                        (&raw[&p.sign_in_record], p.global_shape[1], &p.in_sign_range, p.input_signs_bytes, &p.in_signs_destinations, "in_signs"),
+                        (&raw[&format!("{}.out_signs", p.record_name)], p.global_shape[0], &p.out_sign_range, p.output_signs_bytes, &p.out_signs_destinations, "out_signs"),
+                    ] {
+                        let unpacked = unpack_signs_f16(raw_bits, total)?;
+                        let real_sign_bytes = range.len() * 2;
+                        for (view_name, offset) in dests {
+                            let got = &sink.view_bytes(view_name)?[*offset..*offset + bytes];
+                            assert_eq!(&got[..real_sign_bytes], &unpacked[range.start * 2..range.end * 2], "{} {tag} real", p.record_name);
+                            for slot in got[real_sign_bytes..].chunks_exact(2) {
+                                assert_eq!(slot, pos_f16, "{} {tag} trailing fill must be +1.0_f16", p.record_name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Negative: validate_fitq_row_scale still rejects bad real scales (0.0, -1.0, subnormal, NaN)
+        // on trailing-filled experts!
+        for (label, bad_scale) in [
+            ("zero", 0.0f32),
+            ("negative", -0.5f32),
+            ("subnormal", f32::from_bits(1)),
+            ("nan", f32::NAN),
+        ] {
+            let (bad_dir, _) = build_ragged_dir(&filled_blocks, Some(bad_scale))?;
+            let bad_view = CheckpointView::select(bad_dir.path(), CoreView::Original)?;
+            let plan = plan_routed_layer_staging(&bad_view, "layers.3", 2, 0, false, true, ExpertTileOrder::InputMajor)?;
+            assert!(!plan.is_ragged());
+            let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+            let err = stage_routed_layer(bad_dir.path(), &plan, &mut sink)
+                .err()
+                .unwrap_or_else(|| panic!("expected validate_fitq_row_scale to reject {label} real s_row"));
+            assert!(
+                format!("{err:#}").contains("not normal and positive"),
+                "{label}: unexpected error {err:#}"
+            );
+        }
+
+        // Negative: n_e < world (zero-block rank slice) fails closed on BOTH rank 0 and rank 1
+        // when the layer stays ZeroFilledFull (>=95% kept width: 61/64 = 95.3%).
+        let zero_block_filled = [1usize, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+        let (zero_block_dir, _) = build_ragged_dir(&zero_block_filled, None)?;
+        let zero_block_view = CheckpointView::select(zero_block_dir.path(), CoreView::Original)?;
+        for rank in [0usize, 1] {
+            let err = plan_routed_layer_staging(&zero_block_view, "layers.3", 2, rank, false, true, ExpertTileOrder::InputMajor)
+                .err()
+                .unwrap_or_else(|| panic!("n_e=1 across TP2 rank={rank} must fail closed on ZeroFilledFull"));
+            assert!(format!("{err:#}").contains("0 blocks"), "rank={rank}: {err:#}");
+        }
+
+        // Compact ragged (<95% kept width): 4 experts [1, 3, 4, 2] (10/16 = 62.5% < 95%) across TP2,
+        // with TWO same-code experts (`e=1` and `e=3` both `fq4`) to verify non-zero prefix-sum offsets:
+        // - e=0 (fq2p5, n_e=1): rank 0 has 1 block (0..1), rank 1 has 0 blocks -> empty fq2p5 tier gets 16B stub!
+        // - e=1 (fq4,   n_e=3): rank 0 has 1 block (0..1), rank 1 has 2 blocks (1..3)
+        // - e=2 (fq6,   n_e=4): rank 0 has 2 blocks (0..2), rank 1 has 2 blocks (2..4)
+        // - e=3 (fq4,   n_e=2): rank 0 has 1 block (0..1, fq4 offset=1), rank 1 has 1 block (1..2, fq4 offset=2)
+        // Verifies prefix-sum offsets, 3*E ragged_map upload via routed_initial_words, 16B empty
+        // stubs, zeroed intermediate_rotations tails, rank-asymmetric TP2 arenas, PR 2's
+        // validate_ragged_map, and fail-closed on spark=true / N64Major / SparkNest push!
+        {
+            use crate::shared::experts::exl3::{
+                execution::validate_ragged_map,
+                fitq2::residency_for_fitq2_layer,
+            };
+            use cuteafd_loader_placement::V41Exl3Layer;
+
+            let compact_blocks = [1usize, 3, 4, 2];
+            let (cdir, craw) = build_ragged_dir(&compact_blocks, None)?;
+            let cview = CheckpointView::select(cdir.path(), CoreView::Original)?;
+            let mut cstager = Fitq2Stager::new(cdir.path());
+
+            // Fail closed on Spark (PR 4 #1615) and N64Major for compact ragged layers.
+            let spark_err = format!(
+                "{:#}",
+                plan_routed_layer_staging(&cview, "layers.3", 2, 0, true, false, ExpertTileOrder::InputMajor)
+                    .unwrap_err()
+            );
+            assert!(spark_err.contains("#1615"), "spark compact ragged must cite #1615: {spark_err}");
+            assert!(
+                plan_routed_layer_staging(&cview, "layers.3", 2, 0, false, false, ExpertTileOrder::N64Major).is_err(),
+                "compact ragged must reject N64Major"
+            );
+
+            let p0 = plan_routed_layer_staging(&cview, "layers.3", 2, 0, false, false, ExpertTileOrder::InputMajor)?;
+            let p1 = plan_routed_layer_staging(&cview, "layers.3", 2, 1, false, false, ExpertTileOrder::InputMajor)?;
+            assert!(p0.is_ragged() && p1.is_ragged());
+            assert_ne!(p0.arena_bytes, p1.arena_bytes, "compact ragged TP2 ranks must have asymmetric arena bytes");
+            assert!(
+                p1.empty_tier_guard_bytes >= 16,
+                "rank 1 has 0-block fq2p5 tier and must charge 16-byte empty tier stubs (got {})",
+                p1.empty_tier_guard_bytes
+            );
+
+            for (rank, plan) in [(0usize, &p0), (1usize, &p1)] {
+                plan.verify_accounting()?;
+                let rmap = plan.ragged_map.as_ref().expect("compact ragged plan must carry ragged_map");
+                let expected_rmap: Vec<i32> = if rank == 0 {
+                    vec![
+                        0, 0, 0, 0, // ungated gate row
+                        1, 1, 2, (1 << 12) | 1, // up row: fq2p5[0+1], fq4[0+1], fq6[0+2], fq4[1+1]
+                        1, 1, 2, (1 << 12) | 1, // down row
+                    ]
+                } else {
+                    vec![
+                        0, 0, 0, 0, // ungated gate row
+                        0, 2, 2, (2 << 12) | 1, // up row: fq2p5[0+0], fq4[0+2], fq6[0+2], fq4[2+1]
+                        0, 2, 2, (2 << 12) | 1, // down row
+                    ]
+                };
+                assert_eq!(rmap, &expected_rmap, "rank={rank}: literal ragged_map prefix-sum mismatch");
+
+                // Claude #53215 forward note #2: routed_initial_words MUST emit `ragged_map`.
+                let mut emitted = BTreeMap::<String, Vec<i32>>::new();
+                routed_initial_words(plan, |name, words| {
+                    emitted.insert(name.to_owned(), words.to_vec());
+                    Ok(())
+                })?;
+                assert_eq!(emitted.get("ragged_map").map(Vec::as_slice), Some(rmap.as_slice()));
+
+                // SparkNest push refuses compact ragged layers citing PR 4 #1615.
+                let arena_bytes = plan.arena_layout("routed")?.bytes() as u64;
+                let sign_err = format!(
+                    "{:#}",
+                    Fitq2RoutedSigns::plan(&[plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
+                        .err()
+                        .expect("compact ragged Fitq2RoutedSigns::plan must fail closed")
+                );
+                assert!(sign_err.contains("#1615"), "rank={rank}: {sign_err}");
+                let mut builder = Builder::new(cdir.path(), vec![arena_bytes * 2]);
+                let mat_err = format!(
+                    "{:#}",
+                    builder
+                        .fitq2_routed_matrices(cdir.path(), &[plan], Destination { rank: 0, offset: 0, bytes: arena_bytes })
+                        .err()
+                        .expect("compact ragged Builder::fitq2_routed_matrices must fail closed")
+                );
+                assert!(mat_err.contains("#1615"), "rank={rank}: {mat_err}");
+
+                // Stage into HostArenaSink and verify full coverage + exact zeroed tails.
+                let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+                cstager.routed_layer(plan, &mut sink)?;
+                sink.verify_complete()?;
+
+                // Verify `intermediate_rotations` indexed by each down projection's
+                // `in_signs_destinations` has real unpacked signs in `0..kept_width` and exact
+                // ZERO bytes in `kept_width..I_max/TP`!
+                for e in 0..plan.experts {
+                    let shard = RaggedExpertShard::for_expert(compact_blocks[e], e, 2, rank)?;
+                    let kept = shard.count_blocks * 128;
+                    let row_bytes = plan.local_intermediate * 2;
+                    let raw_down_signs = unpack_signs_f16(&craw[&format!("L3.in.e{e}.down")], compact_blocks[e] * 128)?;
+                    let down_proj = plan
+                        .projections
+                        .iter()
+                        .find(|p| p.expert == e && p.kind.is_down())
+                        .expect("missing down projection");
+                    let (rot_view, rot_off) = &down_proj.in_signs_destinations[0];
+                    assert_eq!(rot_view, "intermediate_rotations");
+                    let rot_row = &sink.view_bytes(rot_view)?[*rot_off..*rot_off + row_bytes];
+                    let start = shard.start_blocks * 128;
+                    assert_eq!(&rot_row[..kept * 2], &raw_down_signs[start * 2..(start + kept) * 2]);
+                    assert!(
+                        rot_row[kept * 2..].iter().all(|&b| b == 0),
+                        "rank={rank} e={e}: compact ragged intermediate_rotations tail must be zeroed"
+                    );
+                }
+
+                // Residency builder validates against PR 2's `validate_ragged_map`, and mutating
+                // any ragged_map word must fail closed!
+                let mut residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(3), plan)?;
+                let desc = residency
+                    .buffers
+                    .iter()
+                    .find(|b| b.name == "descriptor_map")
+                    .unwrap()
+                    .initial_words
+                    .clone();
+                validate_ragged_map(&residency, plan.gated, plan.hidden, &desc)?;
+                residency
+                    .buffers
+                    .iter_mut()
+                    .find(|b| b.name == "ragged_map")
+                    .unwrap()
+                    .initial_words[0] ^= 1;
+                assert!(
+                    validate_ragged_map(&residency, plan.gated, plan.hidden, &desc).is_err(),
+                    "rank={rank}: mutated ragged_map word must fail validate_ragged_map"
+                );
+            }
+        }
+
         Ok(())
     }
 }

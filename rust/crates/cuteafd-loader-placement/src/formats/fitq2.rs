@@ -21,8 +21,9 @@ use cuteafd_loader_io::{
         },
         fitq2::{
             check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes,
-            slots::code_kind, tile_word_transform, Kind, Manifest, Record,
-            TileWordTransform,
+            slots::code_kind, tile_word_transform, Kind, Manifest, RaggedExpertShard,
+            RaggedLayerSummary, Record, TileWordTransform, RAGGED_FILLED_THRESHOLD_PCT,
+            RAGGED_MAX_BLOCKS, RAGGED_MAX_OFFSET,
         },
     },
     Exl3Codebook, SafetensorsTensorMetadata,
@@ -968,6 +969,18 @@ pub struct RoutedProjectionSource {
     pub out_signs_destinations: Vec<(String, usize)>,
 }
 
+impl RoutedProjectionSource {
+    /// True iff this projection reads fewer real source rows/columns than its resident
+    /// `local_shape` and appends MUST 2 trailing zero-fill blocks (`ZeroFilledFull`).
+    pub fn has_trailing_zero_fill(&self) -> bool {
+        self.k_tile_range.len() < self.local_shape[1] / 16
+            || self.n_tile_range.len() < self.local_shape[0] / 16
+            || self.s_row_range.len() < self.local_shape[0]
+            || self.in_sign_range.len() < self.local_shape[1]
+            || self.out_sign_range.len() < self.local_shape[0]
+    }
+}
+
 /// Per-tier resident layout inside one routed FITQ 2.0 layer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RoutedTierStaging {
@@ -1032,6 +1045,12 @@ pub struct RoutedLayerStaging {
     pub global_to_combined: Vec<i32>,
     pub dummy_scales: Vec<i32>,
     pub unit_scales: Vec<i32>,
+    /// Per-expert ragged block offset + count map (`int32[3 * experts]`: row 0 gate, row 1 up,
+    /// row 2 down; word = `(offset << 12) | n_blocks`, gate row all `0` when ungated) when this
+    /// layer uses compact ragged storage (`< RAGGED_FILLED_THRESHOLD_PCT`% kept width, `#1537`).
+    /// `None` for uniform and `ZeroFilledFull` (`>= 95%`) layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ragged_map: Option<Vec<i32>>,
     /// Per-expert tier index for FC1 (`u8[E]`) and FC2 (`u8[E]`). Cold experts on partial layers hold `u8::MAX`.
     pub expert_fc1_tiers: Vec<u8>,
     pub expert_fc2_tiers: Vec<u8>,
@@ -1067,6 +1086,11 @@ pub fn routed_shard(intermediate: usize, world: usize, rank: usize)
 }
 
 impl RoutedLayerStaging {
+    /// True iff this layer stages compact per-expert ragged storage with `ragged_map` (`#1537`).
+    pub fn is_ragged(&self) -> bool {
+        self.ragged_map.is_some()
+    }
+
     /// True iff this layer stages a strict subset of experts (`#1520` partial residency).
     pub fn is_partial_residency(&self) -> bool {
         self.resident_experts.is_some()
@@ -1116,6 +1140,30 @@ impl RoutedLayerStaging {
             self.layer_prefix, self.rank, self.world, shard.source_range(),
             self.intermediate_start, self.local_intermediate
         );
+        if let Some(map) = &self.ragged_map {
+            let expected_words = 3usize
+                .checked_mul(self.experts)
+                .context("FITQ 2.0 ragged_map word count overflow")?;
+            let expected_bytes = expected_words
+                .checked_mul(4)
+                .context("FITQ 2.0 ragged_map byte count overflow")?;
+            ensure!(
+                map.len() == expected_words
+                    && self
+                        .arena_regions
+                        .iter()
+                        .any(|(name, bytes)| name == "ragged_map" && *bytes == expected_bytes),
+                "{}: ragged_map length ({} words) disagrees with arena_regions or 3*E ({expected_words})",
+                self.layer_prefix,
+                map.len()
+            );
+        } else {
+            ensure!(
+                !self.arena_regions.iter().any(|(name, _)| name == "ragged_map"),
+                "{}: uniform/filled FITQ 2.0 layer may not declare a ragged_map arena region",
+                self.layer_prefix
+            );
+        }
         let payload = self
             .matrix_bytes
             .total()?
@@ -1357,6 +1405,124 @@ pub fn plan_fitq2_static_startup_fill(
     Ok(staged)
 }
 
+/// Classified FC1 projection source(s) for one FITQ 2.0 routed MoE expert.
+pub(crate) enum RoutedFc1Source<'a> {
+    Split {
+        gate: (&'a str, &'a Record),
+        up: (&'a str, &'a Record),
+    },
+    Fused((&'a str, &'a Record)),
+    UngatedUp((&'a str, &'a Record)),
+}
+
+impl<'a> RoutedFc1Source<'a> {
+    pub(crate) const fn is_gated(&self) -> bool {
+        !matches!(self, Self::UngatedUp(_))
+    }
+
+    pub(crate) const fn primary_record(&self) -> &'a Record {
+        match self {
+            Self::Fused((_, r)) | Self::UngatedUp((_, r)) | Self::Split { up: (_, r), .. } => r,
+        }
+    }
+}
+
+/// Shared shape-based FC1 classifier for FITQ 2.0 routed experts (used by both
+/// `plan_routed_layer_staging_inner` and `placement::expert_cache::fitq2_startup_layer_specs`).
+///
+/// Classifies a lone `gate_up` / `gate_up_proj` record by comparing its row count against the
+/// companion `down` K dimension (`[expert_intermediate, hidden]` -> `UngatedUp`,
+/// `[2 * expert_intermediate, hidden]` -> `Fused`, else fail closed), validates `Split` shapes /
+/// code markers / input signs, and checks consistency with the family's gatedness when recognized.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_routed_fc1<'a>(
+    layer_prefix: &str,
+    expert: usize,
+    hidden: usize,
+    expert_intermediate: usize,
+    fused: Option<(&'a str, &'a Record)>,
+    gate: Option<(&'a str, &'a Record)>,
+    gate_is_w1: bool,
+    up: Option<(&'a str, &'a Record)>,
+    family_gated: Option<bool>,
+) -> Result<RoutedFc1Source<'a>> {
+    let fc1 = match (fused, gate, up) {
+        (Some((name, r)), None, None) => {
+            let fused_n = expert_intermediate
+                .checked_mul(2)
+                .with_context(|| format!("{name}: fused FC1 dimension overflow"))?;
+            if r.shape == [expert_intermediate, hidden] {
+                RoutedFc1Source::UngatedUp((name, r))
+            } else if r.shape == [fused_n, hidden] {
+                RoutedFc1Source::Fused((name, r))
+            } else {
+                bail!(
+                    "{name}: expected ungated [{expert_intermediate}, {hidden}] or fused [{fused_n}, {hidden}], got {:?}",
+                    r.shape
+                );
+            }
+        }
+        (None, Some(gate), Some(up)) => RoutedFc1Source::Split { gate, up },
+        (None, None, Some(up)) => RoutedFc1Source::UngatedUp(up),
+        (None, Some(w1), None) if gate_is_w1 => RoutedFc1Source::UngatedUp(w1),
+        _ => bail!("{layer_prefix}.experts.{expert}: invalid FC1 projection combination"),
+    };
+    let gated = fc1.is_gated();
+    if let Some(want_gated) = family_gated {
+        ensure!(
+            gated == want_gated,
+            "{layer_prefix}.experts.{expert}: projection gated={gated} disagrees with family contract (gated={want_gated})"
+        );
+    }
+    match &fc1 {
+        RoutedFc1Source::Fused((name, r)) => {
+            let fused_n = expert_intermediate
+                .checked_mul(2)
+                .with_context(|| format!("{name}: fused FC1 dimension overflow"))?;
+            ensure!(
+                r.shape == [fused_n, hidden],
+                "{name}: expected fused shape [{fused_n}, {hidden}], got {:?}",
+                r.shape
+            );
+        }
+        RoutedFc1Source::Split { gate, up } => {
+            ensure!(
+                gate.1.shape == [expert_intermediate, hidden]
+                    && up.1.shape == [expert_intermediate, hidden],
+                "{}: expected FC1 shape [{expert_intermediate}, {hidden}]",
+                gate.0
+            );
+            let Kind::Linear {
+                marker: gm,
+                sign_in: gs,
+            } = &gate.1.kind
+            else {
+                unreachable!()
+            };
+            let Kind::Linear {
+                marker: um,
+                sign_in: us,
+            } = &up.1.kind
+            else {
+                unreachable!()
+            };
+            ensure!(
+                gm == um && gs == us,
+                "{}: gate and up require matching codes and input signs",
+                up.0
+            );
+        }
+        RoutedFc1Source::UngatedUp((name, r)) => {
+            ensure!(
+                r.shape == [expert_intermediate, hidden],
+                "{name}: expected up shape [{expert_intermediate}, {hidden}], got {:?}",
+                r.shape
+            );
+        }
+    }
+    Ok(fc1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_routed_layer_staging_inner(
     view: &CheckpointView,
@@ -1387,14 +1553,7 @@ fn plan_routed_layer_staging_inner(
     let allow_mtp = mtp(&prefix_with_sep, count);
 
     // Collect every active routed record belonging to `layer_prefix`, indexed by expert id.
-    enum Fc1Source<'a> {
-        Split {
-            gate: (&'a str, &'a Record),
-            up: (&'a str, &'a Record),
-        },
-        Fused((&'a str, &'a Record)),
-        UngatedUp((&'a str, &'a Record)),
-    }
+    type Fc1Source<'a> = RoutedFc1Source<'a>;
     struct ExpertRaw<'a> {
         gate: Option<(&'a str, &'a Record)>,
         gate_is_w1: bool,
@@ -1497,28 +1656,72 @@ fn plan_routed_layer_staging_inner(
         None => None,
     };
     let is_partial = partial_set.is_some();
+    let ragged_layer = manifest.ragged_layer(layer_prefix);
+    let use_ragged = ragged_layer.is_some_and(RaggedLayerSummary::uses_ragged_storage);
+    if let Some(summary) = ragged_layer {
+        ensure!(
+            summary.blocks.len() == total_experts,
+            "{layer_prefix}: ragged summary blocks len {} != {total_experts} experts",
+            summary.blocks.len()
+        );
+    }
+    if use_ragged {
+        ensure!(
+            !spark,
+            "{layer_prefix}: ragged FITQ 2.0 Spark offload (<{RAGGED_FILLED_THRESHOLD_PCT}% kept width) \
+             is not yet enabled (pending #1615); serve on RTX or keep Spark offload for non-ragged packages"
+        );
+        ensure!(
+            !is_partial,
+            "{layer_prefix}: partial-residency EXPERT_SWAP_BOUNDARY does not support ragged FITQ 2.0 layers"
+        );
+        ensure!(
+            tile_order == ExpertTileOrder::InputMajor,
+            "{layer_prefix}: ragged FITQ 2.0 RTX staging requires InputMajor tile order (got {tile_order:?})"
+        );
+    }
+    let family_gated = crate::plan::checkpoint::header_policy::detect_header_family(&view.config()?)
+        .map(crate::plan::checkpoint::header_policy::HeaderFamily::routed_experts_are_gated);
 
     let mut local_codes = BTreeSet::<usize>::new();
     let mut parsed_experts = Vec::with_capacity(
         partial_set.as_ref().map_or(experts, BTreeSet::len),
     );
     let mut expected_gated: Option<bool> = None;
-    let mut expected_dims: Option<(usize, usize)> = None;
+    let mut expected_hidden: Option<usize> = None;
+    let mut expected_uniform_intermediate: Option<usize> = None;
 
     for (expert, raw) in by_expert {
         let down = raw
             .down
             .with_context(|| format!("{layer_prefix}.experts.{expert}: missing down projection"))?;
-        let fc1 = match (raw.fused, raw.gate, raw.up) {
-            (Some(fused), None, None) => Fc1Source::Fused(fused),
-            (None, Some(gate), Some(up)) => Fc1Source::Split { gate, up },
-            (None, None, Some(up)) => Fc1Source::UngatedUp(up),
-            (None, Some(w1), None) if raw.gate_is_w1 => Fc1Source::UngatedUp(w1),
-            _ => bail!(
-                "{layer_prefix}.experts.{expert}: invalid FC1 projection combination"
-            ),
+        let [down_n, down_k] = down.1.shape.as_slice() else {
+            bail!("{}: invalid down shape", down.0);
         };
-        let gated = !matches!(fc1, Fc1Source::UngatedUp(_));
+        let (hidden, expert_intermediate) = (*down_n, *down_k);
+        if let Some(summary) = ragged_layer {
+            let n_e = summary.expert_blocks(expert).with_context(|| {
+                format!("{layer_prefix}.experts.{expert}: missing ragged block count")
+            })?;
+            ensure!(
+                expert_intermediate == n_e * 128,
+                "{}: ragged down K={expert_intermediate} differs from summary 128*n_e={}",
+                down.0,
+                n_e * 128
+            );
+        }
+        let fc1 = classify_routed_fc1(
+            layer_prefix,
+            expert,
+            hidden,
+            expert_intermediate,
+            raw.fused,
+            raw.gate,
+            raw.gate_is_w1,
+            raw.up,
+            family_gated,
+        )?;
+        let gated = fc1.is_gated();
         if let Some(prev) = expected_gated {
             ensure!(
                 prev == gated,
@@ -1527,61 +1730,23 @@ fn plan_routed_layer_staging_inner(
         } else {
             expected_gated = Some(gated);
         }
-        let [down_n, down_k] = down.1.shape.as_slice() else {
-            bail!("{}: invalid down shape", down.0);
-        };
-        let (hidden, global_intermediate) = (*down_n, *down_k);
-        match &fc1 {
-            Fc1Source::Fused((name, r)) => {
-                ensure!(
-                    r.shape == [global_intermediate * 2, hidden],
-                    "{name}: expected fused shape [{}, {hidden}], got {:?}",
-                    global_intermediate * 2,
-                    r.shape
-                );
-            }
-            Fc1Source::Split { gate, up } => {
-                ensure!(
-                    gate.1.shape == [global_intermediate, hidden]
-                        && up.1.shape == [global_intermediate, hidden],
-                    "{}: expected FC1 shape [{global_intermediate}, {hidden}]",
-                    gate.0
-                );
-                let Kind::Linear {
-                    marker: gm,
-                    sign_in: gs,
-                } = &gate.1.kind
-                else {
-                    unreachable!()
-                };
-                let Kind::Linear {
-                    marker: um,
-                    sign_in: us,
-                } = &up.1.kind
-                else {
-                    unreachable!()
-                };
-                ensure!(
-                    gm == um && gs == us,
-                    "{}: gate and up require matching codes and input signs",
-                    up.0
-                );
-            }
-            Fc1Source::UngatedUp((name, r)) => {
-                ensure!(
-                    r.shape == [global_intermediate, hidden],
-                    "{name}: expected up shape [{global_intermediate}, {hidden}], got {:?}",
-                    r.shape
-                );
-            }
-        }
-        if let Some(dims) = expected_dims {
+        if let Some(h) = expected_hidden {
             ensure!(
-                dims == (hidden, global_intermediate),
-                "{layer_prefix}.experts.{expert}: inconsistent expert dimensions"
+                h == hidden,
+                "{layer_prefix}.experts.{expert}: inconsistent expert hidden dim {hidden} (expected {h})"
             );
         } else {
-            expected_dims = Some((hidden, global_intermediate));
+            expected_hidden = Some(hidden);
+        }
+        if ragged_layer.is_none() {
+            if let Some(prev_i) = expected_uniform_intermediate {
+                ensure!(
+                    prev_i == expert_intermediate,
+                    "{layer_prefix}.experts.{expert}: inconsistent expert dimensions"
+                );
+            } else {
+                expected_uniform_intermediate = Some(expert_intermediate);
+            }
         }
         let slot = cuteafd_core::tp_units::fitq_expert_group(expert, total_experts, ep_groups)
             .map_err(|_| {
@@ -1606,7 +1771,7 @@ fn plan_routed_layer_staging_inner(
                         local_codes.insert(marker as usize);
                     }
                 }
-                parsed_experts.push((local_expert, fc1, down));
+                parsed_experts.push((local_expert, expert, expert_intermediate, fc1, down));
             }
         }
     }
@@ -1615,7 +1780,18 @@ fn plan_routed_layer_staging_inner(
     let tiers_markers = fitq2_slot_tiers(&local_codes)?;
 
     let gated = expected_gated.unwrap();
-    let (hidden, global_intermediate) = expected_dims.unwrap();
+    let hidden = expected_hidden.unwrap();
+    let global_intermediate = match ragged_layer {
+        Some(summary) => {
+            let full = summary.full_intermediate();
+            ensure!(
+                full % world == 0,
+                "{layer_prefix}: intermediate {full} does not divide world {world}"
+            );
+            full
+        }
+        None => expected_uniform_intermediate.unwrap(),
+    };
     let LayerShard { first: intermediate_start, width: local_intermediate } =
         routed_shard(global_intermediate, world, rank).with_context(|| layer_prefix.to_owned())?;
     check_slice(local_intermediate, hidden)?;
@@ -1626,11 +1802,15 @@ fn plan_routed_layer_staging_inner(
     let mut descriptor_map = vec![-1i32; 3 * experts];
     let mut counts = vec![[0usize; 3]; tiers_markers.len()];
     let mut locals = vec![[0usize; 3]; experts];
+    let mut tier_blocks = vec![[0usize; 3]; tiers_markers.len()];
+    let mut block_offsets = vec![[0usize; 3]; experts];
+    let mut expert_shards: Vec<Option<RaggedExpertShard>> = vec![None; experts];
     let init_tier = if is_partial { u8::MAX } else { 0u8 };
     let mut expert_fc1_tiers = vec![init_tier; experts];
     let mut expert_fc2_tiers = vec![init_tier; experts];
 
-    // Pass 1: assign per-tier local slot indices and descriptor words.
+    // Pass 1: assign per-tier local slot indices, descriptor words, and (for ragged layers)
+    // per-rank block counts and prefix-sum offsets in ascending slot-local order.
     let marker_of = |r: &Record| -> u32 {
         match r.kind {
             Kind::Linear { marker, .. } => marker,
@@ -1644,7 +1824,8 @@ fn plan_routed_layer_staging_inner(
             .with_context(|| format!("{layer_prefix}: code marker {marker} absent from the layer's slots"))
     };
 
-    for (expert, fc1, down) in &parsed_experts {
+    let local_max_blocks = local_intermediate / 128;
+    for (expert, global_expert, _expert_inter, fc1, down) in &parsed_experts {
         let fc1_marker = match fc1 {
             Fc1Source::Fused((_, r)) | Fc1Source::UngatedUp((_, r)) => marker_of(r),
             Fc1Source::Split { up: (_, r), .. } => marker_of(r),
@@ -1655,10 +1836,35 @@ fn plan_routed_layer_staging_inner(
         expert_fc1_tiers[*expert] = fc1_tier as u8;
         expert_fc2_tiers[*expert] = fc2_tier as u8;
 
+        let local_blocks = if let Some(summary) = ragged_layer {
+            let n_e = summary.expert_blocks(*global_expert).with_context(|| {
+                format!("{layer_prefix}.experts.{global_expert}: missing ragged block count")
+            })?;
+            let shard = RaggedExpertShard::for_expert(n_e, *global_expert, world, rank)?;
+            if !use_ragged {
+                ensure!(
+                    n_e >= world && shard.count_blocks > 0,
+                    "{layer_prefix}.experts.{global_expert}: ragged expert has only {n_e} block(s) across world={world}, \
+                     giving rank {rank} 0 blocks (zero-block rank slices are not supported in ZeroFilledFull mode)"
+                );
+            }
+            ensure!(
+                shard.count_blocks <= local_max_blocks && shard.count_blocks <= RAGGED_MAX_BLOCKS,
+                "{layer_prefix}.experts.{global_expert}: ragged rank {rank} slice {} blocks exceeds max {local_max_blocks}",
+                shard.count_blocks
+            );
+            expert_shards[*expert] = Some(shard);
+            shard.count_blocks
+        } else {
+            local_max_blocks
+        };
+
         let assign = |kind: RoutedProjectionKind,
                       tier: usize,
                       counts: &mut [[usize; 3]],
                       locals: &mut [[usize; 3]],
+                      tier_blocks: &mut [[usize; 3]],
+                      block_offsets: &mut [[usize; 3]],
                       descriptor_map: &mut [i32]|
          -> Result<()> {
             let slot = kind.slot();
@@ -1668,6 +1874,10 @@ fn plan_routed_layer_staging_inner(
                 "{layer_prefix}: expert descriptor slot overflow"
             );
             locals[*expert][slot] = local;
+            block_offsets[*expert][slot] = tier_blocks[tier][slot];
+            tier_blocks[tier][slot] = tier_blocks[tier][slot]
+                .checked_add(local_blocks)
+                .context("FITQ 2.0 ragged tier block total overflow")?;
             descriptor_map[slot * experts + *expert] = ((tier << descriptor_bits) | local) as i32;
             counts[tier][slot] += 1;
             Ok(())
@@ -1678,6 +1888,8 @@ fn plan_routed_layer_staging_inner(
                 fc1_tier,
                 &mut counts,
                 &mut locals,
+                &mut tier_blocks,
+                &mut block_offsets,
                 &mut descriptor_map,
             )?;
         }
@@ -1686,6 +1898,8 @@ fn plan_routed_layer_staging_inner(
             fc1_tier,
             &mut counts,
             &mut locals,
+            &mut tier_blocks,
+            &mut block_offsets,
             &mut descriptor_map,
         )?;
         assign(
@@ -1693,9 +1907,50 @@ fn plan_routed_layer_staging_inner(
             fc2_tier,
             &mut counts,
             &mut locals,
+            &mut tier_blocks,
+            &mut block_offsets,
             &mut descriptor_map,
         )?;
     }
+
+    // Build `ragged_map` (`int32[3 * E]`, word = `(offset << 12) | n_blocks`, `KERNEL-DESIGN.md` §2)
+    // matching PR 2 `validate_ragged_map` byte-for-byte.
+    let ragged_map = if use_ragged {
+        let mut map = vec![0i32; 3 * experts];
+        for (expert, ..) in &parsed_experts {
+            let e = *expert;
+            let n_b = expert_shards[e]
+                .expect("ragged layer assigns a shard to every resident expert")
+                .count_blocks;
+            let fc1_tier = expert_fc1_tiers[e] as usize;
+            if gated {
+                let gate_off = block_offsets[e][0];
+                ensure!(
+                    gate_off <= RAGGED_MAX_OFFSET,
+                    "{layer_prefix}: ragged_map gate offset {gate_off} exceeds {RAGGED_MAX_OFFSET}"
+                );
+                map[e] = ((gate_off << 12) | n_b) as i32;
+            }
+            let up_base = if gated { tier_blocks[fc1_tier][0] } else { 0 };
+            let up_off = up_base
+                .checked_add(block_offsets[e][1])
+                .context("FITQ 2.0 ragged_map up offset overflow")?;
+            ensure!(
+                up_off <= RAGGED_MAX_OFFSET,
+                "{layer_prefix}: ragged_map up offset {up_off} exceeds {RAGGED_MAX_OFFSET}"
+            );
+            map[experts + e] = ((up_off << 12) | n_b) as i32;
+            let down_off = block_offsets[e][2];
+            ensure!(
+                down_off <= RAGGED_MAX_OFFSET,
+                "{layer_prefix}: ragged_map down offset {down_off} exceeds {RAGGED_MAX_OFFSET}"
+            );
+            map[2 * experts + e] = ((down_off << 12) | n_b) as i32;
+        }
+        Some(map)
+    } else {
+        None
+    };
 
     // Validate N64-major geometry for every tier before computing buffer extents (never pad!).
     for &marker_bits in &tiers_markers {
@@ -1716,12 +1971,35 @@ fn plan_routed_layer_staging_inner(
     for (tier_idx, &marker_bits) in tiers_markers.iter().enumerate() {
         let tbytes = fitq2_marker_tile_bytes(marker_bits as u32)
             .with_context(|| format!("{layer_prefix}: unknown FITQ 2.0 marker {marker_bits}"))?;
-        let one = (hidden / 16) * (local_intermediate / 16) * tbytes;
         let gate_count = counts[tier_idx][0];
         let up_count = counts[tier_idx][1];
         let down_count = counts[tier_idx][2];
-        let w13_logical = (gate_count + up_count) * one;
-        let w2_logical = down_count * one;
+        let (w13_logical, w2_logical, w13_rows_bytes) = if use_ragged {
+            let block_bytes = (hidden / 16)
+                .checked_mul(8)
+                .and_then(|tiles| tiles.checked_mul(tbytes))
+                .context("FITQ 2.0 ragged block byte extent overflow")?;
+            let w13_blocks = tier_blocks[tier_idx][0] + tier_blocks[tier_idx][1];
+            let w2_blocks = tier_blocks[tier_idx][2];
+            (
+                w13_blocks
+                    .checked_mul(block_bytes)
+                    .context("FITQ 2.0 ragged w13 byte extent overflow")?,
+                w2_blocks
+                    .checked_mul(block_bytes)
+                    .context("FITQ 2.0 ragged w2 byte extent overflow")?,
+                w13_blocks
+                    .checked_mul(128 * 4)
+                    .context("FITQ 2.0 ragged w13_srow byte extent overflow")?,
+            )
+        } else {
+            let one = (hidden / 16) * (local_intermediate / 16) * tbytes;
+            (
+                (gate_count + up_count) * one,
+                down_count * one,
+                (gate_count + up_count) * local_intermediate * 4,
+            )
+        };
         let w13_arena = w13_logical.max(16);
         let w2_arena = w2_logical.max(16);
         if w13_logical == 0 {
@@ -1741,7 +2019,6 @@ fn plan_routed_layer_staging_inner(
         } else {
             None
         };
-        let w13_rows_bytes = (gate_count + up_count) * local_intermediate * 4;
         let w2_rows_bytes = down_count * hidden * 4;
         let srow_arena = |rows_bytes: usize, guard_acc: &mut u64, hdr_acc: &mut u64| -> Result<(usize, usize)> {
             add(hdr_acc, header as u64)?;
@@ -1808,11 +2085,16 @@ fn plan_routed_layer_staging_inner(
     let g2c_bytes = global_to_combined.len() * 4;
     let dummy_bytes = dummy_scales.len() * 4;
     let unit_bytes = unit_scales.len() * 4;
+    let ragged_map_bytes = ragged_map.as_ref().map_or(0, |m| m.len() * 4);
     arena_regions.push(("descriptor_map".into(), descriptor_map_bytes));
     arena_regions.push(("global_to_combined".into(), g2c_bytes));
     arena_regions.push(("dummy_scales".into(), dummy_bytes));
     arena_regions.push(("unit_scales".into(), unit_bytes));
-    let descriptor_bytes = (descriptor_map_bytes + g2c_bytes + dummy_bytes + unit_bytes) as u64;
+    if ragged_map_bytes > 0 {
+        arena_regions.push(("ragged_map".into(), ragged_map_bytes));
+    }
+    let descriptor_bytes =
+        (descriptor_map_bytes + g2c_bytes + dummy_bytes + unit_bytes + ragged_map_bytes) as u64;
 
     // Row-scale tables follow descriptor tables (matching V41Exl3Residency order).
     for tier in &tiers {
@@ -1829,14 +2111,33 @@ fn plan_routed_layer_staging_inner(
                          slot_idx: usize,
                          record_name: &str,
                          record: &Record,
-                         n_offset: usize,
-                         k_offset: usize,
+                         real_n_offset: usize,
+                         real_n_len: usize,
+                         real_k_offset: usize,
+                         real_k_len: usize,
                          local_n: usize,
                          local_k: usize|
      -> Result<()> {
         let Kind::Linear { marker, sign_in } = &record.kind else {
             unreachable!()
         };
+        let min_len = if use_ragged { 0 } else { 1 };
+        ensure!(
+            real_n_len >= min_len
+                && real_k_len >= min_len
+                && real_n_len <= local_n
+                && real_k_len <= local_k
+                && real_n_offset % 16 == 0
+                && real_n_len % 16 == 0
+                && real_k_offset % 16 == 0
+                && real_k_len % 16 == 0
+                && real_n_offset + real_n_len <= record.shape[0]
+                && real_k_offset + real_k_len <= record.shape[1],
+            "{record_name}: invalid routed source slice n={real_n_offset}..+{} k={real_k_offset}..+{} for local [{local_n}, {local_k}] and disk {:?}",
+            real_n_len,
+            real_k_len,
+            record.shape
+        );
         let tier_index = tier_of(*marker)?;
         let tier = &tiers[tier_index];
         let proj_slot = kind.slot();
@@ -1848,8 +2149,17 @@ fn plan_routed_layer_staging_inner(
             };
         let tiles_bytes = (local_k / 16) * (local_n / 16) * tier.tile_bytes;
         let row_scales_bytes = local_n * 4;
-        let input_signs_bytes = local_k * 2;
-        let output_signs_bytes = local_n * 2;
+        // On ragged layers, `intermediate_rotations` retains fixed `local_intermediate` (`I_max/TP`)
+        // stride per expert with unread tails zeroed (`KERNEL-DESIGN.md` §2/§3c).
+        let (input_signs_bytes, output_signs_bytes) = if use_ragged {
+            if kind.is_down() {
+                (local_intermediate * 2, hidden * 2)
+            } else {
+                (hidden * 2, local_intermediate * 2)
+            }
+        } else {
+            (local_k * 2, local_n * 2)
+        };
 
         let sign_record = manifest
             .records
@@ -1861,8 +2171,26 @@ fn plan_routed_layer_staging_inner(
         } else {
             (format!("tier{tier_index}_w13"), format!("tier{tier_index}_w13_srow"))
         };
-        let tiles_offset = tier_slot * tiles_bytes;
-        let srow_offset = tier.srow_header_bytes + tier_slot * row_scales_bytes;
+        let (tiles_offset, srow_offset) = if use_ragged {
+            let block_bytes = (hidden / 16) * 8 * tier.tile_bytes;
+            let block_off = block_offsets[expert][proj_slot]
+                + if kind == RoutedProjectionKind::Up && gated {
+                    tier_blocks[tier_index][0]
+                } else {
+                    0
+                };
+            let s_off = if kind.is_down() {
+                tier.srow_header_bytes + locals[expert][2] * hidden * 4
+            } else {
+                tier.srow_header_bytes + block_off * 128 * 4
+            };
+            (block_off * block_bytes, s_off)
+        } else {
+            (
+                tier_slot * tiles_bytes,
+                tier.srow_header_bytes + tier_slot * row_scales_bytes,
+            )
+        };
 
         let make_rot_dests = |is_hidden: bool, buf_name: &str, bytes: usize| -> Vec<(String, usize)> {
             let off = if is_hidden { expert * bytes } else { (expert * kinds_len + slot_idx) * bytes };
@@ -1903,11 +2231,11 @@ fn plan_routed_layer_staging_inner(
             tile_bytes: tier.tile_bytes,
             global_shape: [record.shape[0], record.shape[1]],
             local_shape: [local_n, local_k],
-            k_tile_range: k_offset / 16..(k_offset + local_k) / 16,
-            n_tile_range: n_offset / 16..(n_offset + local_n) / 16,
-            s_row_range: n_offset..n_offset + local_n,
-            in_sign_range: k_offset..k_offset + local_k,
-            out_sign_range: n_offset..n_offset + local_n,
+            k_tile_range: real_k_offset / 16..(real_k_offset + real_k_len) / 16,
+            n_tile_range: real_n_offset / 16..(real_n_offset + real_n_len) / 16,
+            s_row_range: real_n_offset..real_n_offset + real_n_len,
+            in_sign_range: real_k_offset..real_k_offset + real_k_len,
+            out_sign_range: real_n_offset..real_n_offset + real_n_len,
             sign_in_record: sign_in.clone(),
             weights_part: PhysicalPart::from_record(record, "streams")?,
             s_row_part: PhysicalPart::from_record(record, "s_row")?,
@@ -1927,19 +2255,34 @@ fn plan_routed_layer_staging_inner(
         Ok(())
     };
 
-    for (expert, fc1, down) in parsed_experts {
+    for (expert, _global_expert, expert_intermediate, fc1, down) in parsed_experts {
+        // MUST 1 (FORMAT-3b.md §4): for ragged layers, split each expert's real blocks across
+        // TP ranks FIRST using its original `global_expert` index. Layers keeping >=95% stay
+        // `ZeroFilledFull` (`local_inter = local_intermediate`); layers <95% pack compactly
+        // (`local_inter = real_inter_len`) with prefix-sum offsets and `ragged_map`.
+        let (real_inter_start, real_inter_len) = match expert_shards[expert] {
+            Some(shard) => (shard.start_neurons(), shard.count_neurons()),
+            None => (intermediate_start, local_intermediate),
+        };
+        let proj_local_inter = if use_ragged {
+            real_inter_len
+        } else {
+            local_intermediate
+        };
         match fc1 {
             Fc1Source::Fused((name, r)) => {
-                // Fused gate_up stores gate in rows [0..I] and up in rows [I..2I].
+                // Fused gate_up stores gate in rows [0..I_e] and up in rows [I_e..2*I_e].
                 push_proj(
                     expert,
                     RoutedProjectionKind::Gate,
                     0,
                     name,
                     r,
-                    intermediate_start,
+                    real_inter_start,
+                    real_inter_len,
                     0,
-                    local_intermediate,
+                    hidden,
+                    proj_local_inter,
                     hidden,
                 )?;
                 push_proj(
@@ -1948,9 +2291,11 @@ fn plan_routed_layer_staging_inner(
                     1,
                     name,
                     r,
-                    global_intermediate + intermediate_start,
+                    expert_intermediate + real_inter_start,
+                    real_inter_len,
                     0,
-                    local_intermediate,
+                    hidden,
+                    proj_local_inter,
                     hidden,
                 )?;
                 push_proj(
@@ -1960,9 +2305,11 @@ fn plan_routed_layer_staging_inner(
                     down.0,
                     down.1,
                     0,
-                    intermediate_start,
                     hidden,
-                    local_intermediate,
+                    real_inter_start,
+                    real_inter_len,
+                    hidden,
+                    proj_local_inter,
                 )?;
             }
             Fc1Source::Split { gate, up } => {
@@ -1972,9 +2319,11 @@ fn plan_routed_layer_staging_inner(
                     0,
                     gate.0,
                     gate.1,
-                    intermediate_start,
+                    real_inter_start,
+                    real_inter_len,
                     0,
-                    local_intermediate,
+                    hidden,
+                    proj_local_inter,
                     hidden,
                 )?;
                 push_proj(
@@ -1983,9 +2332,11 @@ fn plan_routed_layer_staging_inner(
                     1,
                     up.0,
                     up.1,
-                    intermediate_start,
+                    real_inter_start,
+                    real_inter_len,
                     0,
-                    local_intermediate,
+                    hidden,
+                    proj_local_inter,
                     hidden,
                 )?;
                 push_proj(
@@ -1995,9 +2346,11 @@ fn plan_routed_layer_staging_inner(
                     down.0,
                     down.1,
                     0,
-                    intermediate_start,
                     hidden,
-                    local_intermediate,
+                    real_inter_start,
+                    real_inter_len,
+                    hidden,
+                    proj_local_inter,
                 )?;
             }
             Fc1Source::UngatedUp((name, r)) => {
@@ -2007,9 +2360,11 @@ fn plan_routed_layer_staging_inner(
                     0,
                     name,
                     r,
-                    intermediate_start,
+                    real_inter_start,
+                    real_inter_len,
                     0,
-                    local_intermediate,
+                    hidden,
+                    proj_local_inter,
                     hidden,
                 )?;
                 push_proj(
@@ -2019,9 +2374,11 @@ fn plan_routed_layer_staging_inner(
                     down.0,
                     down.1,
                     0,
-                    intermediate_start,
                     hidden,
-                    local_intermediate,
+                    real_inter_start,
+                    real_inter_len,
+                    hidden,
+                    proj_local_inter,
                 )?;
             }
         }
@@ -2069,6 +2426,7 @@ fn plan_routed_layer_staging_inner(
         global_to_combined,
         dummy_scales,
         unit_scales,
+        ragged_map,
         expert_fc1_tiers,
         expert_fc2_tiers,
         projections,
@@ -2752,7 +3110,79 @@ pub fn dense_slice(projection: &CoreProjection, ranks: usize) -> Result<DenseSli
     Ok(DenseSlice { tp, shape: layout.shape, bytes })
 }
 
-fn local(record: &Record, projection: &str, world: usize, rank: Option<usize>) -> Result<MatrixBytes> {
+/// Derive FC1 halves (`1` ungated vs `2` fused gated) for a routed projection record by
+/// comparing `gate_up` / `gate_up_proj` rows against its companion `down` K dimension, and
+/// verifying against the family's gatedness when recognized.
+pub fn routed_record_halves(
+    manifest: &Manifest,
+    layer: &str,
+    expert: &str,
+    projection: &str,
+    shape: &[usize],
+    family_gated: Option<bool>,
+) -> Result<usize> {
+    if !matches!(projection, "gate_up_proj" | "gate_up") {
+        return Ok(1);
+    }
+    let [n, _k] = shape else {
+        bail!("expected 2D routed matrix for {layer}.experts.{expert}.{projection}");
+    };
+    let down = [
+        "down",
+        "down.weight",
+        "down_proj",
+        "down_proj.weight",
+        "w2",
+        "w2.weight",
+    ]
+    .into_iter()
+    .find_map(|suffix| manifest.records.get(&format!("{layer}.experts.{expert}.{suffix}")));
+    let halves = match down {
+        Some(down_rec) => {
+            let [_, down_k] = down_rec.shape.as_slice() else {
+                bail!("invalid down shape for {layer}.experts.{expert}");
+            };
+            ensure!(*down_k > 0, "zero down K for {layer}.experts.{expert}");
+            if *n == *down_k {
+                1usize
+            } else if *n == down_k.saturating_mul(2) {
+                2usize
+            } else {
+                bail!(
+                    "{layer}.experts.{expert}.{projection}: N={n} matches neither ungated {down_k} nor fused gated {}",
+                    down_k.saturating_mul(2)
+                );
+            }
+        }
+        None => {
+            bail!(
+                "{layer}.experts.{expert}.{projection}: missing companion down projection (down / down_proj / w2)"
+            );
+        }
+    };
+    if let Some(gated) = family_gated {
+        let want = if gated { 2 } else { 1 };
+        ensure!(
+            halves == want,
+            "{layer}.experts.{expert}.{projection}: halves={halves} disagrees with family contract (gated={gated}, expected {want})"
+        );
+    }
+    Ok(halves)
+}
+
+/// Resident per-rank [`MatrixBytes`] of one routed FITQ 2.0 record (`ZeroFilledFull` on ragged
+/// layers at >=95% fill), shared by `routed_slices` (`formats/fitq2.rs`) and EP pricing (`plan/fitq2.rs`).
+#[allow(clippy::too_many_arguments)]
+pub fn local_routed_slice(
+    manifest: &Manifest,
+    layer: &str,
+    expert: &str,
+    projection: &str,
+    record: &Record,
+    world: usize,
+    rank: Option<usize>,
+    family_gated: Option<bool>,
+) -> Result<MatrixBytes> {
     ensure!(world != 0, "zero FITQ expert world");
     let [n, k] = record.shape.as_slice() else {
         anyhow::bail!("expected routed matrix")
@@ -2762,13 +3192,82 @@ fn local(record: &Record, projection: &str, world: usize, rank: Option<usize>) -
         "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => false,
         _ => anyhow::bail!("unknown routed projection {projection}"),
     };
+    let halves = routed_record_halves(manifest, layer, expert, projection, &record.shape, family_gated)?;
+    let count = |extent: usize, bytes: u64| {
+        (extent as u64)
+            .checked_mul(halves as u64)
+            .and_then(|v| v.checked_mul(bytes))
+            .context("FITQ local vector bytes overflow")
+    };
+    if let Some(summary) = manifest.ragged_layer(layer) {
+        let exp_idx: usize = expert
+            .parse()
+            .with_context(|| format!("{layer}.experts.{expert}.{projection}: invalid expert index"))?;
+        let n_e = summary.expert_blocks(exp_idx).with_context(|| {
+            format!("{layer}.experts.{expert}.{projection}: missing ragged summary block count")
+        })?;
+        let full_inter = summary.full_intermediate();
+        ensure!(
+            full_inter % world == 0,
+            "{layer}: ragged full_intermediate {full_inter} does not divide world {world}"
+        );
+        let local_inter = full_inter / world;
+        let hidden = if down { *n } else { *k };
+        let Kind::Linear { marker, .. } = record.kind else {
+            bail!("expected FITQ Linear record for {layer}.experts.{expert}.{projection}");
+        };
+        let tbytes = fitq2_marker_tile_bytes(marker)
+            .with_context(|| format!("unknown FITQ routed marker {marker}"))? as u64;
+        if summary.uses_ragged_storage() {
+            // Compact ragged (<95%): rank-asymmetric across TP ranks; fixed `local_inter`
+            // stride in `intermediate_rotations`, compact tiles & FC1 row scales, full down scales.
+            ensure!(
+                rank.is_some() || world == 1,
+                "{layer}: ragged routed split requires rank-specific accounting"
+            );
+            let shard = RaggedExpertShard::for_expert(n_e, exp_idx, world, rank.unwrap_or(0))?;
+            let real_inter = shard.count_neurons();
+            ensure!(
+                real_inter <= local_inter && hidden > 0 && hidden % 128 == 0,
+                "{layer}.experts.{expert}.{projection}: invalid ragged slice width {real_inter} / hidden {hidden}"
+            );
+            let tiles = ((hidden / 16) as u64)
+                .checked_mul((real_inter / 16) as u64)
+                .and_then(|t| t.checked_mul(tbytes))
+                .and_then(|t| t.checked_mul(halves as u64))
+                .context("FITQ ragged local tile bytes overflow")?;
+            return Ok(MatrixBytes {
+                tiles,
+                row_scales: if down { count(hidden, 4)? } else { count(real_inter, 4)? },
+                input_signs: if down { count(local_inter, 2)? } else { count(hidden, 2)? },
+                output_signs: if down { count(hidden, 2)? } else { count(local_inter, 2)? },
+            });
+        }
+        ensure!(
+            n_e >= world,
+            "{layer}.experts.{expert}.{projection}: ragged expert has only {n_e} block(s) across world={world}, \
+             giving a rank 0 blocks (zero-block rank slices are not supported in ZeroFilledFull mode)"
+        );
+        let (rows, columns) = if down {
+            (hidden, local_inter)
+        } else {
+            (local_inter, hidden)
+        };
+        check_slice(rows, columns)?;
+        let tiles = ((rows / 16) as u64)
+            .checked_mul((columns / 16) as u64)
+            .and_then(|t| t.checked_mul(tbytes))
+            .and_then(|t| t.checked_mul(halves as u64))
+            .context("FITQ ragged local tile bytes overflow")?;
+        return Ok(MatrixBytes {
+            tiles,
+            row_scales: count(rows, 4)?,
+            input_signs: count(columns, 2)?,
+            output_signs: count(rows, 2)?,
+        });
+    }
     // A fused FC1 becomes two separately sliced projection slots, each with
     // the full input vector. FC2 splits K, keeping every output row scale.
-    let halves = if matches!(projection, "gate_up_proj" | "gate_up") {
-        2
-    } else {
-        1
-    };
     ensure!(n % halves == 0, "invalid fused routed N extent");
     let intermediate = if down { *k } else { n / halves };
     let shard = routed_shard(intermediate, world, rank.unwrap_or(0))?;
@@ -2783,12 +3282,6 @@ fn local(record: &Record, projection: &str, world: usize, rank: Option<usize>) -
         .parts
         .get("streams")
         .context("routed FITQ requires packed streams")?;
-    let count = |extent: usize, bytes: u64| {
-        (extent as u64)
-            .checked_mul(halves as u64)
-            .and_then(|v| v.checked_mul(bytes))
-            .context("FITQ local vector bytes overflow")
-    };
     Ok(MatrixBytes {
         // Every H128 block contributes the same number of whole tiles,
         // including both FC1 halves in a fused record.
@@ -2864,6 +3357,8 @@ fn inspect(
         manifest.a8.require_a8()?;
     }
     let count = layers(view)?;
+    let family_gated = crate::plan::checkpoint::header_policy::detect_header_family(&view.config()?)
+        .map(crate::plan::checkpoint::header_policy::HeaderFamily::routed_experts_are_gated);
     let mut result = BTreeMap::<String, Layer>::new();
     let mut seen = BTreeSet::new();
     let mut fc1 = BTreeMap::new();
@@ -2888,7 +3383,8 @@ fn inspect(
             .context("missing FITQ expert layer")?;
         let (expert, proj) = tail.split_once('.').context("missing FITQ projection")?;
         let proj = proj.strip_suffix(".weight").unwrap_or(proj);
-        let slice = local(r, proj, world, rank).with_context(|| name.clone())?;
+        let slice = local_routed_slice(manifest, layer, expert, proj, r, world, rank, family_gated)
+            .with_context(|| name.clone())?;
         slices
             .entry(layer.to_owned())
             .or_default()
@@ -3048,30 +3544,67 @@ mod tests {
 
     #[test]
     fn fused_fc1_slices_each_half_and_expands_shared_input_per_slot() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
         let dir = tempfile::tempdir()?;
         let d = dir.path();
-        let mut root = cuteafd_loader_io::formats::fitq2::fixture::generate_fused(d);
-        rename(
-            &mut root,
-            "model.layers.0.q_proj.weight",
-            "model.layers.0.mlp.experts.0.gate_up.weight",
+        let linears = vec![
+            FixtureLinearSpec {
+                record_name: "model.layers.0.mlp.experts.0.gate_up.weight".into(),
+                layer: 0,
+                role: "proj".into(),
+                shape: [512, 256],
+                code: "fq6".into(),
+                sign_in: "L0.in".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "model.layers.0.mlp.experts.0.down.weight".into(),
+                layer: 0,
+                role: "proj".into(),
+                shape: [256, 256],
+                code: "fq6".into(),
+                sign_in: "L0.e0.d".into(),
+                shard: 0,
+            },
+        ];
+        generate_custom_checkpoint(
+            d,
+            1,
+            1,
+            Some(Some(128)),
+            &[("L0.in", 256, 0, 0), ("L0.e0.d", 256, 0, 0)],
+            &linears,
+            &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)],
         );
-        fs::write(d.join(MANIFEST), serde_json::to_vec(&root)?)?;
         let view = CheckpointView::select(d, CoreView::Original)?;
-        let (storage, slices) = routed_slices(&view, 2, false, false)?;
+        let manifest = view.fitq2().context("missing FITQ manifest")?;
         let layer = "model.layers.0.mlp";
-        assert_eq!(storage[layer].signs, 32 + 64);
+        let gate_up_rec = &manifest.records["model.layers.0.mlp.experts.0.gate_up.weight"];
+        let gate_up_slice =
+            local_routed_slice(manifest, layer, "0", "gate_up", gate_up_rec, 2, None, None)?;
         assert_eq!(
-            slices[layer],
+            gate_up_slice,
             MatrixBytes {
                 tiles: 2 * 128 * 256 * 6 / 8,
                 row_scales: 2 * 128 * 4,
                 input_signs: 2 * 256 * 2,
-                output_signs: 2 * 128 * 2
+                output_signs: 2 * 128 * 2,
+            }
+        );
+        let (storage, slices) = routed_slices(&view, 2, false, false)?;
+        assert_eq!(storage[layer].signs, (32 + 64) + (32 + 32));
+        assert_eq!(
+            slices[layer],
+            MatrixBytes {
+                tiles: 2 * 128 * 256 * 6 / 8 + 256 * 128 * 6 / 8,
+                row_scales: 2 * 128 * 4 + 256 * 4,
+                input_signs: 2 * 256 * 2 + 128 * 2,
+                output_signs: 2 * 128 * 2 + 256 * 2,
             }
         );
         // Four equal slices of the fused rows would fit H128, but each
         // independently sliced half would only have 64 rows.
+        assert!(local_routed_slice(manifest, layer, "0", "gate_up", gate_up_rec, 4, None, None).is_err());
         assert!(routed_slices(&view, 4, true, false).is_err());
         Ok(())
     }
@@ -3636,6 +4169,53 @@ mod tests {
             proj.record_name = format!("model.layers.0.mlp.experts.{new_global}.{suffix}");
         }
         assert!(fitq2_plan_global_experts(&bogus_step2).is_err());
+        Ok(())
+    }
+
+    /// Claude `#53738` (1): `routed_record_halves` must fail closed when a `gate_up` /
+    /// `gate_up_proj` record lacks its companion `down` / `down_proj` / `w2` record.
+    #[test]
+    fn routed_record_halves_refuses_missing_companion_down_projection() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
+        let broken = tempfile::tempdir()?;
+        let linears = vec![FixtureLinearSpec {
+            record_name: "model.layers.0.mlp.experts.0.gate_up_proj.weight".into(),
+            layer: 0,
+            role: "proj".into(),
+            shape: [256, 256],
+            code: "fq4".into(),
+            sign_in: "L0.in".into(),
+            shard: 0,
+        }];
+        generate_custom_checkpoint(
+            broken.path(),
+            1,
+            1,
+            Some(Some(128)),
+            &[("L0.in", 256, 0, 0)],
+            &linears,
+            &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)],
+        );
+        let view = CheckpointView::select(broken.path(), CoreView::Original)?;
+        let manifest = view.fitq2().context("missing FITQ manifest")?;
+        for family_gated in [None, Some(false), Some(true)] {
+            let err = format!(
+                "{:#}",
+                routed_record_halves(
+                    manifest,
+                    "model.layers.0.mlp",
+                    "0",
+                    "gate_up_proj",
+                    &[256, 256],
+                    family_gated,
+                )
+                .unwrap_err()
+            );
+            assert!(
+                err.contains("missing companion down projection"),
+                "family_gated={family_gated:?}: expected missing companion down error, got: {err}"
+            );
+        }
         Ok(())
     }
 }

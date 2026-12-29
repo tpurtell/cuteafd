@@ -56,7 +56,7 @@ use cuteafd_ffi::{
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache::{self, GdpLayout, PAGE_ROWS},
     config::{BlockFfn, BlockMixer, NemoChonkConfig},
-    weights::{head_owner, head_rank, splits_head},
+    weights::{head_owner, head_rank, splits_head_with},
     workspace::{self as loader_ws, Phase, RankStep},
 };
 use cuteafd_loader_placement::{
@@ -440,7 +440,7 @@ pub(super) fn verify_warm_rows(slots: usize, capacity: usize, mtp: usize) -> Vec
         .collect()
 }
 
-/// The head pass over both cards when `halves` are mounted ([`splits_head`]).
+/// The head pass over both cards when `halves` are mounted ([`splits_head_with`]).
 fn split_head<'r, 'a>(
     halves: Option<&'r HalfHeads<'a>>,
     ranks: &'r [Rank<'a>],
@@ -580,7 +580,11 @@ impl<'a> NemoChonkExecution<'a> {
         let reserves: Vec<graph_reserve::Resolved> =
             mounts.iter().map(|m| m.graph_reserve).collect();
         let graph_state = DecodeGraphState::effective(resolved.decode_graphs, reserves.iter().copied());
-        let split = splits_head(cfg, num_ranks, resolved.core_mode);
+        let head_is_trellis = mounts[head_rank(num_ranks)]
+            .weights
+            .head_trellis_index()
+            .is_some();
+        let split = splits_head_with(cfg, num_ranks, resolved.core_mode, head_is_trellis);
         let step_plan = StepPlan::build(cfg, num_ranks, split, |sublayer| experts.has_trunk(sublayer))?;
 
         let body_rows = unit_rows.max(decode_rows);

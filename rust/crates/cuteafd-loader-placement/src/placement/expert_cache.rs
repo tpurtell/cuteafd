@@ -151,6 +151,8 @@ pub fn fitq2_startup_layer_specs(
         "invalid FITQ 2.0 rank {rank} for world {world}"
     );
     let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let family_gated = crate::plan::checkpoint::header_policy::detect_header_family(&view.config()?)
+        .map(crate::plan::checkpoint::header_policy::HeaderFamily::routed_experts_are_gated);
     let mut specs = Vec::with_capacity(layers.len());
 
     for &(layer_id, ref layer_prefix, priority_tier, pinned_whole) in layers {
@@ -246,21 +248,22 @@ pub fn fitq2_startup_layer_specs(
             let down = raw.down.with_context(|| {
                 format!("{layer_prefix}.experts.{expert_id}: missing down projection")
             })?;
-            let (gated, fc1_marker) = match (raw.fused, raw.gate, raw.up) {
-                (Some(f), None, None) => (true, marker_of(f.1)),
-                (None, Some(g), Some(u)) => {
-                    let gm = marker_of(g.1);
-                    let um = marker_of(u.1);
-                    ensure!(
-                        gm == um,
-                        "{layer_prefix}.experts.{expert_id}: gate/up code markers differ ({gm} vs {um})"
-                    );
-                    (true, um)
-                }
-                (None, None, Some(u)) => (false, marker_of(u.1)),
-                (None, Some(w1), None) if raw.gate_is_w1 => (false, marker_of(w1.1)),
-                _ => bail!("{layer_prefix}.experts.{expert_id}: invalid FC1 projection combination"),
+            let [hidden, global_intermediate] = down.1.shape.as_slice() else {
+                bail!("{}: invalid down shape", down.0);
             };
+            let fc1 = crate::formats::fitq2::classify_routed_fc1(
+                layer_prefix,
+                expert_id,
+                *hidden,
+                *global_intermediate,
+                raw.fused,
+                raw.gate,
+                raw.gate_is_w1,
+                raw.up,
+                family_gated,
+            )?;
+            let gated = fc1.is_gated();
+            let fc1_marker = marker_of(fc1.primary_record());
             if let Some(prev) = expected_gated {
                 ensure!(
                     prev == gated,
@@ -269,9 +272,6 @@ pub fn fitq2_startup_layer_specs(
             } else {
                 expected_gated = Some(gated);
             }
-            let [hidden, global_intermediate] = down.1.shape.as_slice() else {
-                bail!("{}: invalid down shape", down.0);
-            };
             if let Some(dims) = expected_dims {
                 ensure!(
                     dims == (*hidden, *global_intermediate),
@@ -1345,6 +1345,119 @@ mod tests {
             err.contains("invalid layer key \"layer1\"")
                 && err.contains(&bad_key.display().to_string()),
             "unexpected bad-key error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_startup_layer_specs_classifies_ungated_gate_up_by_shape_and_prices_two_slots() -> Result<()> {
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_Q3K2P5, FITQ_Q3K4P5},
+            fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec},
+        };
+
+        let hidden = 256usize;
+        let inter = 512usize;
+        let num_experts = 4usize;
+        let build_fixture = |dir: &std::path::Path, fc1_rows: usize| {
+            let mut signs = vec![("L0.in.mlp".to_owned(), hidden, 0i64)];
+            let mut linears = Vec::new();
+            for e in 0..num_experts {
+                let down_sign = format!("L0.in.e{e}.down");
+                signs.push((down_sign.clone(), inter, 0));
+                let fc1_code = if e % 2 == 0 { "fq2p5" } else { "fq4p5" };
+                let fc2_code = if e % 2 == 0 { "fq4p5" } else { "fq2p5" };
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("layers.0.experts.{e}.gate_up"),
+                    layer: 0,
+                    role: "expert".into(),
+                    shape: [fc1_rows, hidden],
+                    code: fc1_code.into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                });
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("layers.0.experts.{e}.down"),
+                    layer: 0,
+                    role: "expert".into(),
+                    shape: [hidden, inter],
+                    code: fc2_code.into(),
+                    sign_in: down_sign,
+                    shard: 0,
+                });
+            }
+            let sign_refs: Vec<(&str, usize, i64, usize)> = signs
+                .iter()
+                .map(|(n, len, l)| (n.as_str(), *len, *l, 0))
+                .collect();
+            let exacts = [("norm.weight", "BF16", vec![hidden], -1i64, "norm", 0usize)];
+            generate_custom_checkpoint(dir, 1, 1, Some(Some(128)), &sign_refs, &linears, &exacts);
+        };
+
+        // 1. Ungated `{gate_up [I_e, H], down [H, I_e]}` classifies as `!spec.gated` and prices
+        //    ONLY `Up` + `Down` slots (no nonexistent `Gate` slot), with 2 hidden + 2 inter rot tables.
+        let ungated_dir = tempfile::tempdir()?;
+        build_fixture(ungated_dir.path(), inter);
+        let view = CheckpointView::select(ungated_dir.path(), CoreView::Original)?;
+        let layers = vec![(0usize, "layers.0".to_owned(), PRIORITY_TIER_STANDARD, false)];
+        let specs = fitq2_startup_layer_specs(&view, &layers, 1, 0)?;
+        assert_eq!(specs.len(), 1);
+        let spec = &specs[0];
+        assert!(!spec.gated, "ungated [I_e, H] gate_up must classify as gated=false");
+        let expected_rot = (num_experts as u64) * ((hidden as u64) * 2 * 2 + (inter as u64) * 2 * 2);
+        assert_eq!(spec.rotation_bytes, expected_rot);
+        let tiles_per_proj = ((hidden / 16) * (inter / 16)) as u64;
+        for e in 0..num_experts {
+            let (fc1_marker, fc2_marker) = if e % 2 == 0 {
+                (FITQ_Q3K2P5 as u32, FITQ_Q3K4P5 as u32)
+            } else {
+                (FITQ_Q3K4P5 as u32, FITQ_Q3K2P5 as u32)
+            };
+            let fc1_slot = tiles_per_proj * fitq2_marker_tile_bytes(fc1_marker).unwrap() as u64
+                + (inter as u64) * 4;
+            let fc2_slot = tiles_per_proj * fitq2_marker_tile_bytes(fc2_marker).unwrap() as u64
+                + (hidden as u64) * 4;
+            assert_eq!(
+                spec.experts[e].projections,
+                vec![
+                    PlanarProjectionCost {
+                        projection: PlanarProjectionKind::Up,
+                        code_marker: fc1_marker,
+                        slot_bytes: fc1_slot,
+                    },
+                    PlanarProjectionCost {
+                        projection: PlanarProjectionKind::Down,
+                        code_marker: fc2_marker,
+                        slot_bytes: fc2_slot,
+                    },
+                ],
+                "expert {e} must price exactly Up + Down with zero Gate slot"
+            );
+        }
+
+        // 2. Fused gated `{gate_up [2 * I_e, H], down [H, I_e]}` still classifies as `spec.gated == true`.
+        let gated_dir = tempfile::tempdir()?;
+        build_fixture(gated_dir.path(), inter * 2);
+        let gated_view = CheckpointView::select(gated_dir.path(), CoreView::Original)?;
+        let gated_specs = fitq2_startup_layer_specs(&gated_view, &layers, 1, 0)?;
+        assert!(gated_specs[0].gated);
+        assert_eq!(gated_specs[0].experts[0].projections.len(), 3);
+        assert_eq!(
+            gated_specs[0].experts[0].projections[0].projection,
+            PlanarProjectionKind::Gate
+        );
+
+        // 3. Invalid `gate_up` row count (neither I_e nor 2*I_e) fails closed.
+        let bad_dir = tempfile::tempdir()?;
+        build_fixture(bad_dir.path(), inter + 128);
+        let bad_view = CheckpointView::select(bad_dir.path(), CoreView::Original)?;
+        let err = format!(
+            "{:#}",
+            fitq2_startup_layer_specs(&bad_view, &layers, 1, 0).unwrap_err()
+        );
+        assert!(
+            err.contains("expected ungated [512, 256] or fused [1024, 256]"),
+            "unexpected invalid-shape error: {err}"
         );
         Ok(())
     }

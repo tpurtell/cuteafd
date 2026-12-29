@@ -103,6 +103,9 @@ case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be
 # Families with FITQ INT8 decode programs in this build (default: every supported FITQ 2.0 family); empty for none.
 fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq}"
 fitq_a8_decode="${fitq_a8_decode//,/;}"
+# Opt-in FITQ 2.0 routed-expert geometries that also package ragged (-ragged) siblings (#1537); empty by default.
+fitq_ragged="${CUTEAFD_WIP_FITQ_RAGGED:-}"
+fitq_ragged="${fitq_ragged//,/;}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
@@ -386,6 +389,7 @@ wip_native_key() {
     [[ "${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq2-non128-aot ON\n'
     [[ "${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}" != ON || "$vision_attention_aot" != ON ]] || printf 'fitq2-vision-aot ON\n'
     [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
+    [[ -z "${fitq_ragged:-}" ]] || printf 'fitq-ragged %s\n' "$(_wip_sorted_tokens "$fitq_ragged")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$role" == expert ]]; then
@@ -488,6 +492,7 @@ cmake \
   -DCUTEAFD_ENABLE_V41_NVFP4_AOT="$v41_nvfp4_aot" \
   -DCUTEAFD_HY4F_LIVE_CORE="$hy4f_live_core" \
   -DCUTEAFD_FITQ_A8_DECODE="$fitq_a8_decode" \
+  -DCUTEAFD_FITQ_RAGGED="$fitq_ragged" \
   -DCUTEAFD_FITQ_DENSE_CODES="$fitq_dense_codes" \
   -DCUTEAFD_ENABLE_EXL3_PACKAGES="$exl3_aot" \
   -DCUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT="$v41_coordinator_aot" \
