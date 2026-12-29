@@ -1177,11 +1177,22 @@ mod tests {
                     PostPrefillFault::TakeGrammarAccept => Some(ConstraintState::rejecting_accept_for_test(1, vec![])),
                     PostPrefillFault::TakeSamplingNonFinite => None,
                 };
+                let expected_cause = match fault {
+                    PostPrefillFault::ConstraintMask => "scripted matcher fill_bitmask after stop accepted",
+                    PostPrefillFault::TakeSamplingNonFinite => "sampling: NonFinite",
+                    PostPrefillFault::TakeGrammarAccept => "emitted token violates request grammar",
+                };
 
-                if fail_compute_drain {
+                // For `ConstraintMask`, `push_next_with_stop` fails before `selector.select`.
+                // For the two `take` faults, `SelectPlacement::Host` synchronizes `stream`
+                // inside `logits.to_host()`, so arm the compute-drain fault only after
+                // `selector.select` returns — right before `take` fails and unwinds into
+                // `MimoEngine::submit`'s terminal drain.
+                if fail_compute_drain && matches!(fault, PostPrefillFault::ConstraintMask) {
                     fixture.peer_stream_fault(&library, stream.raw)?;
                 }
-                let syncs_before = fixture.peer_syncs(&library)?.len();
+                let mut syncs_before_drain = fixture.peer_syncs(&library)?.len();
+                let mut select_returned = false;
                 let err = backend
                     .guard_step_consumer(|| {
                         let mut batch = SelectBatch::default();
@@ -1194,6 +1205,11 @@ mod tests {
                             cuteafd_core::StopPolicy::default(),
                         )?;
                         let selected = selector.select(&logits, &batch)?;
+                        select_returned = true;
+                        syncs_before_drain = fixture.peer_syncs(&library)?.len();
+                        if fail_compute_drain {
+                            fixture.peer_stream_fault(&library, stream.raw)?;
+                        }
                         let token = selected[0]
                             .as_ref()
                             .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))?
@@ -1204,9 +1220,19 @@ mod tests {
                         Ok(token)
                     })
                     .expect_err("post-prefill consumer fault must fail inside guard_step_consumer");
+                assert_eq!(
+                    select_returned,
+                    !matches!(fault, PostPrefillFault::ConstraintMask),
+                    "{fault:?} (fail_compute_drain={fail_compute_drain}): unexpected selector.select reachability"
+                );
+                let Some(StepFailure::Terminal { cause, drain }) = err.downcast_ref::<StepFailure>() else {
+                    panic!(
+                        "{fault:?} (fail_compute_drain={fail_compute_drain}): post-prefill failure must escalate to StepFailure::Terminal: {err:#}"
+                    );
+                };
                 assert!(
-                    StepFailure::is_terminal(&err),
-                    "{fault:?}: post-prefill failure must escalate to StepFailure::Terminal: {err:#}"
+                    format!("{cause:#}").contains(expected_cause),
+                    "{fault:?} (fail_compute_drain={fail_compute_drain}): expected consumer cause `{expected_cause}`, got `{cause:#}`"
                 );
                 assert!(engine.is_terminal(), "{fault:?}: engine must close terminally");
                 assert!(backend.require_live().is_err(), "{fault:?}: terminal engine must refuse further steps");
@@ -1214,7 +1240,11 @@ mod tests {
                 let syncs_after = fixture.peer_syncs(&library)?;
                 if !fail_compute_drain {
                     assert!(
-                        syncs_after[syncs_before..].contains(&(stream.raw as usize)),
+                        drain.contains("queued streams drained"),
+                        "{fault:?}: clean terminal drain must report drained streams, got `{drain}`"
+                    );
+                    assert!(
+                        syncs_after[syncs_before_drain..].contains(&(stream.raw as usize)),
                         "{fault:?}: compute stream must synchronize during terminal drain before recycling: {syncs_after:?}"
                     );
                     assert!(!engine.retain_queued_storage());
@@ -1225,6 +1255,10 @@ mod tests {
                     assert_eq!(cache.pool().refs(page), 0);
                     assert_eq!(free_slots, [1, 0]);
                 } else {
+                    assert!(
+                        drain.contains("queued owners retained"),
+                        "{fault:?}: failed compute drain must report retained owners, got `{drain}`"
+                    );
                     assert!(engine.retain_queued_storage(), "{fault:?}: failed compute drain must latch Retained storage");
                     assert!(
                         backend.cancel(&placement).is_err(),
