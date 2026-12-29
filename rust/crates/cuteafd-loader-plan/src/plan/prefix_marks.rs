@@ -56,8 +56,9 @@ fn same_launch(a: &PlanReport, b: &PlanReport) -> bool {
 }
 
 /// Plans a launch whose `PREFIX_CACHE_MARK_MIB` is not set. The plan stays the one of the default budget unless more
-/// marks pay ([`PrefixMarks::resolve`]) and nothing but the pool gives way to them.
-pub fn plan_automatic(options: &PlanOptions, mut plan: impl FnMut(&PlanOptions) -> Result<PlanReport, PlanError>)
+/// marks pay ([`PrefixMarks::resolve`]) and nothing but the pool gives way to them. `config` is the checkpoint's, whose
+/// longest context has to fit if the launch names none.
+pub fn plan_automatic(options: &PlanOptions, config: &serde_json::Value, mut plan: impl FnMut(&PlanOptions) -> Result<PlanReport, PlanError>)
     -> Result<(PlanReport, Option<RaisedMarks>), PlanError> {
     if let Some(layout) = &options.layout { layout.planned_marks.set(None); }
     let default = plan(options)?;
@@ -65,7 +66,7 @@ pub fn plan_automatic(options: &PlanOptions, mut plan: impl FnMut(&PlanOptions) 
     let (Some(marks), Some(pool), true) = (options.layout.as_ref().and_then(|layout| layout.planned_marks.get()),
         pool_of(&default), default.fits && default.placement_supported) else { return Ok((default, None)) };
     let context = options.layout.as_ref().map(|layout| layout.context_tokens).filter(|&n| n > 0)
-        .or_else(|| default.cache_requirements.as_ref().and_then(|cache| cache.checkpoint_max_context_tokens))
+        .or_else(|| cuteafd_loader_placement::serving_capacity::checkpoint_context_limit(config).ok().flatten())
         .unwrap_or(u64::MAX);
     let mut plans = std::collections::BTreeMap::new();
     let slots = marks.resolve(pool, context, |slots| {

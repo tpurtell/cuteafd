@@ -7246,7 +7246,7 @@ fn an_unset_mark_budget_takes_its_share_of_the_pool_and_nothing_else() {
     config["text_config"]["layer_types"] = json!((0..45)
         .map(|l| if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect::<Vec<_>>());
     let tensors = glm5_flash_tensors(&config);
-    let dir = snapshot(config, &tensors);
+    let dir = snapshot(config.clone(), &tensors);
     let options = |rtx: &[u64], edit: &dyn Fn(&mut layout::LayoutOptions)| {
         let mut layout = layout::LayoutOptions { host_memory: Some(SimulatedHost::raptor().host_ram), drafter_bytes: 256 << 20,
             rtx_bytes: rtx.to_vec(), concurrency: 16, pool_tokens: Some(0), host_cache_bytes: Some(0), ..Default::default() };
@@ -7266,7 +7266,7 @@ fn an_unset_mark_budget_takes_its_share_of_the_pool_and_nothing_else() {
     for rtx in [&[96u64 << 30][..], &[96 << 30, 96 << 30], &[96 << 30, 80 << 30]] {
         let options = options(rtx, &|_| {});
         let default = plan(dir.path(), &options).unwrap();
-        let (report, raised) = plan_automatic(&options, |options| plan(dir.path(), options)).unwrap();
+        let (report, raised) = plan_automatic(&options, &config, |options| plan(dir.path(), options)).unwrap();
         let raised = raised.unwrap_or_else(|| panic!("{rtx:?}: no more than the default"));
         assert_eq!((raised.default_slots, raised.default_pool_tokens), (14, pool(&default)), "{rtx:?}");
         assert!(raised.slots > 14 && raised.slots <= 42, "{rtx:?}: {raised:?}");
@@ -7288,7 +7288,7 @@ fn an_unset_mark_budget_takes_its_share_of_the_pool_and_nothing_else() {
         ("no entries", &|l| l.mimo_prefix_entries = 0)] {
         let options = options(&[96 << 30], edit);
         let mut plans = 0;
-        let (report, raised) = plan_automatic(&options, |options| { plans += 1; plan(dir.path(), options) }).unwrap();
+        let (report, raised) = plan_automatic(&options, &config, |options| { plans += 1; plan(dir.path(), options) }).unwrap();
         assert_eq!((raised, plans), (None, 1), "{name}");
         assert_eq!(text(&report), text(&plan(dir.path(), &options).unwrap()), "{name}");
     }

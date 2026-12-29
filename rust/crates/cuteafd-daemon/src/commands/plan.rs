@@ -2220,7 +2220,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         else { print!("{}", cuteafd_loader_plan::plan::spark_range::render(&columns)); }
         return Ok(());
     }
-    let (mut report, mark_mib) = plan_marks(&args, &options, |options|
+    let (mut report, mark_mib) = plan_marks(&args, &options, &input.checkpoint().config, |options|
         input.plan_spark_count(options, args.available_sparks, args.spark_ranks))?;
     if let Some(mark_mib) = mark_mib { settings.insert("prefix_cache_mark_mib".into(), setting(mark_mib)); }
     if let Some(decision) = &report.exl3_decode {
@@ -2276,11 +2276,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
 
 /// Plans with the mark budget as set. Without a setting the plan may raise it, and names what it raised it to: the
 /// server has to get that value, because it does not resolve one itself.
-fn plan_marks(args: &PlanArgs, options: &PlanOptions,
+fn plan_marks(args: &PlanArgs, options: &PlanOptions, config: &serde_json::Value,
     plan: impl Fn(&PlanOptions) -> std::result::Result<cuteafd_loader_plan::plan::PlanReport, PlanError>)
     -> Result<(cuteafd_loader_plan::plan::PlanReport, Option<cuteafd_core::launch_settings::Resolved<u64>>)> {
     if args.prefix_cache_mark_mib.is_some() { return Ok((plan(options)?, None)); }
-    let (report, raised) = cuteafd_loader_plan::plan::prefix_marks::plan_automatic(options, plan)?;
+    let (report, raised) = cuteafd_loader_plan::plan::prefix_marks::plan_automatic(options, config, plan)?;
     let pool = report.memory_layout.as_ref().map_or(0, |layout| layout.pool_tokens);
     Ok((report, raised.map(|raised| cuteafd_core::launch_settings::selected(None, None, raised.mib, &raised.rule(pool)))))
 }
@@ -9224,7 +9224,8 @@ mod tests {
             let cli = crate::cli::Cli::try_parse_from(argv.into_iter().chain(extra.iter().copied())).unwrap();
             let crate::cli::Commands::Plan(mut args) = cli.command else { panic!("plan") };
             args.memory = cli.memory;
-            let (report, setting) = plan_marks(&args, &options(&args).unwrap(), |options| plan(std::path::Path::new(&model), options)).unwrap();
+            let (report, setting) = plan_marks(&args, &options(&args).unwrap(), &config,
+                |options| plan(std::path::Path::new(&model), options)).unwrap();
             let bytes = report.memory_layout.unwrap().devices[0].items.iter().filter(|i| i.group == "marks").map(|i| i.bytes).sum::<u64>();
             (bytes / mark, setting)
         };
