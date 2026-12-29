@@ -1576,9 +1576,11 @@ pub fn contract(
                 .ok_or_else(|| invalid("missing NemoChonk Spark execution admission"))?;
             let remote_sublayers: Vec<usize> =
                 inv.routed[count..].iter().map(|l| l.sublayer).collect();
+            let package_count = usize::from(inv.routed[count..].iter().any(|l| !l.is_ragged))
+                + usize::from(inv.routed[count..].iter().any(|l| l.is_ragged));
             for rank in 0..inv.sparks {
                 let ws = if let Some(recipe) = &spark_exl3_recipe {
-                    if let Some(exact) = &s.spark_exl3_workspaces {
+                    let installed = if let Some(exact) = &s.spark_exl3_workspaces {
                         if exact.len() != inv.sparks {
                             return Err(invalid(format!(
                                 "nemochonk exact Spark EXL3 workspaces count {} differs from {} Spark ranks",
@@ -1586,7 +1588,12 @@ pub fn contract(
                                 inv.sparks
                             )));
                         }
-                        exact[rank]
+                        Some(exact[rank])
+                    } else {
+                        None
+                    };
+                    if let Some(exact) = installed.filter(|_| package_count == 1) {
+                        exact
                     } else {
                         let width = u32::try_from(
                             *recipe
@@ -1595,7 +1602,16 @@ pub fn contract(
                                 .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
                         )
                         .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
-                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend, routed_programs).map_err(refusal)?
+                        workspace::spark_exl3_workspace_for_packages(
+                            cfg,
+                            width,
+                            executions,
+                            &inv.routed_backend,
+                            routed_programs,
+                            package_count,
+                            installed,
+                        )
+                        .map_err(refusal)?
                     }
                 } else {
                     let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;

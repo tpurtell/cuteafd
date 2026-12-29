@@ -1198,7 +1198,8 @@ impl Exl3Recipe {
     }
 }
 
-/// Exact `Exl3WorkspaceLayout::from_manifests_with_align(..., Standard).bytes()` across
+/// Total scratch and private bytes of one package, matching
+/// `Exl3WorkspaceLayout::from_manifests_with_align(..., Standard)` across
 /// all retained `capacities` for an ungated (`clamped_relu2`) NemoChonk EXL3/FITQ owner:
 /// takes the exact per-buffer maximum (with the 16-byte floor) across all retained
 /// capacities for the 11 shared buffers (capturing non-monotonic `block_expert_ids` when
@@ -1216,7 +1217,7 @@ fn ungated_exl3_scratch_bytes(
     prefill: fitq_decode::Policy,
     package_count: usize,
     route_block_for_cap: impl Fn(u32) -> u64,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     ensure!(
         prefill == fitq_decode::Policy::Exact || recipe == Exl3Recipe::Slots,
         "NemoChonk routed INT8 prefill requires a FITQ 2.0 slot package"
@@ -1291,12 +1292,13 @@ fn ungated_exl3_scratch_bytes(
     let all_private = private_total
         .checked_mul(package_count as u64)
         .context("NemoChonk EXL3 multi-package private workspace overflows")?;
-    shared
+    let total = shared
         .iter()
         .try_fold(all_private, |acc, &b| {
             acc.checked_add(b)
                 .context("NemoChonk EXL3 shared workspace sum overflows")
-        })
+        })?;
+    Ok((total, private_total))
 }
 
 /// Offline SM120 RTX EXL3/FITQ routed-expert workspace `(scratch, output)` parts matching
@@ -1351,7 +1353,7 @@ fn rtx_exl3_workspace_parts_with_recipe(
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let rows = usize::try_from(max_rows.max(1)).context("RTX EXL3 max_rows overflows usize")?;
     let capacities = programs.capacities(policy, rows)?;
-    let scratch = ungated_exl3_scratch_bytes(
+    let (scratch, _) = ungated_exl3_scratch_bytes(
         cfg,
         expert_width,
         &capacities,
@@ -1850,15 +1852,30 @@ pub fn spark_exl3_workspace(
     backend: &super::weights::RoutedBackend,
     programs: fitq_decode::RoutedPrograms,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    spark_exl3_workspace_for_packages(cfg, spark_width, executions, backend, programs, 1, None)
+}
+
+/// Uniform and compact programs share direct buffers but keep separate private workspace and LUTs.
+/// Installed exports supply exact shared scratch and I/O. Only the private
+/// buffers of additional siblings are added to that already-priced first owner.
+pub fn spark_exl3_workspace_for_packages(
+    cfg: &NemoChonkConfig,
+    spark_width: u32,
+    executions: &cuteafd_core::SparkExecutions,
+    backend: &super::weights::RoutedBackend,
+    programs: fitq_decode::RoutedPrograms,
+    package_count: usize,
+    installed: Option<cuteafd_core::expert_geometry::SparkWorkspaceBytes>,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     programs.check_spark_executions(executions)?;
     let recipe = Exl3Recipe::of(backend)?;
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let width = u64::from(spark_width);
-    executions
+    let priced = executions
         .workspace_bytes(|extent| {
             let capacities = programs.capacities(policy, extent.capacity as usize)?;
-            let scratch = ungated_exl3_scratch_bytes(
+            let (scratch, private) = ungated_exl3_scratch_bytes(
                 cfg,
                 width,
                 &capacities,
@@ -1866,14 +1883,29 @@ pub fn spark_exl3_workspace(
                 2,
                 recipe,
                 programs.prefill,
-                1,
+                package_count,
                 spark_exl3_route_block,
             )?;
+            if installed.is_some() {
+                return Ok(cuteafd_core::OwnerBytes {
+                    scratch: private.checked_mul((package_count - 1) as u64)
+                        .context("additional Spark FITQ private owner overflow")?,
+                    io: 0,
+                    pinned_staging: 0,
+                });
+            }
             cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
                 scratch, geometry, extent,
             )
         })?
-        .context("NemoChonk Spark EXL3 workspace sum overflows")
+        .context("NemoChonk Spark EXL3 workspace sum overflows")?;
+    if let Some(mut first) = installed {
+        first.device_bytes = first.device_bytes.checked_add(priced.device_bytes)
+            .context("Spark FITQ installed workspace sum overflows")?;
+        Ok(first)
+    } else {
+        Ok(priced)
+    }
 }
 
 /// 256-byte-aligned per-slot byte stride for one prefill wave's Spark request plane
@@ -2219,7 +2251,7 @@ mod tests {
                         let layout = Exl3WorkspaceLayout::from_manifests(&manifests, false, Exl3Epilogue::Sum).unwrap().bytes().unwrap();
                         let scratch = |programs: fitq_decode::RoutedPrograms| ungated_exl3_scratch_bytes(&cfg, width, &capacities,
                             sms, element, Exl3Recipe::Slots, programs.prefill, 1,
-                            |capacity| if spark { spark_exl3_route_block(capacity) } else { rtx_exl3_route_block(capacity, Exl3Recipe::Slots) }).unwrap();
+                            |capacity| if spark { spark_exl3_route_block(capacity) } else { rtx_exl3_route_block(capacity, Exl3Recipe::Slots) }).unwrap().0;
                         assert_eq!(scratch(programs), layout, "{label}");
                         let exact = scratch(fitq_decode::RoutedPrograms { prefill: fitq_decode::Policy::Exact, ..programs });
                         assert!(layout < exact, "{label}: {layout} >= {exact}");

@@ -507,12 +507,7 @@ impl Fitq2SparkSource {
             formats::fitq2::{check_config, Kind},
             Exl3Codebook,
         };
-        use cuteafd_loader_placement::{
-            families::deepseek_v41::v41_exl3::{
-                V41Exl3Projection, V41Exl3ProjectionKind,
-            },
-            plan::checkpoint::CoreView,
-        };
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
         use std::collections::BTreeMap;
 
         let manifest = view
@@ -635,7 +630,7 @@ impl Fitq2SparkSource {
                 );
                 let mut layer_prefixes = BTreeMap::new();
                 let mut counts_by_sub: BTreeMap<usize, usize> = BTreeMap::new();
-                let mut projections = BTreeMap::new();
+                let mut pairs = BTreeMap::new();
                 for (name, rec) in &manifest.records {
                     let Some(rest) = name.strip_prefix("layers.") else {
                         continue;
@@ -660,12 +655,25 @@ impl Fitq2SparkSource {
                         exp < num_experts,
                         "NemoChonk FITQ 2.0 routed expert {exp} >= num_experts {num_experts}"
                     );
-                    let (kind, out_f, in_f) = match leaf {
-                        "w1.weight" => (V41Exl3ProjectionKind::Up, inter, latent),
-                        "w2.weight" => (V41Exl3ProjectionKind::Down, latent, inter),
-                        other => anyhow::bail!(
-                            "NemoChonk FITQ 2.0 unexpected routed projection leaf {other:?} in {name:?}"
-                        ),
+                    let prefix = format!("layers.{sub}");
+                    let width = if let Some(summary) = manifest.ragged_layer(&prefix) {
+                        ensure!(summary.full_intermediate() == inter && summary.blocks.len() == num_experts,
+                            "{prefix}: FITQ ragged summary disagrees with NemoChonk geometry");
+                        summary.expert_intermediate(exp).context("missing NemoChonk expert width")?
+                    } else {
+                        inter
+                    };
+                    if let std::collections::btree_map::Entry::Vacant(entry) = pairs.entry(sub) {
+                        use cuteafd_loader_placement::formats::fitq2::NemoChonkRoutedPair;
+                        entry.insert(NemoChonkRoutedPair::detect(manifest, &prefix)?.names());
+                    }
+                    let (fc1, fc2) = pairs[&sub];
+                    let (out_f, in_f) = if leaf == fc1 {
+                        (width, latent)
+                    } else if leaf == fc2 {
+                        (latent, width)
+                    } else {
+                        anyhow::bail!("NemoChonk FITQ 2.0 unexpected routed projection leaf {leaf:?} in {name:?}")
                     };
                     let Kind::Linear { marker, .. } = rec.kind else {
                         anyhow::bail!(
@@ -685,18 +693,6 @@ impl Fitq2SparkSource {
                     );
                     layer_prefixes.insert(sub, format!("layers.{sub}"));
                     *counts_by_sub.entry(sub).or_default() += 1;
-                    let stem = name.strip_suffix(".weight").unwrap_or(name).to_owned();
-                    projections.insert(
-                        stem.clone(),
-                        V41Exl3Projection {
-                            name: stem,
-                            kind,
-                            codebook: Exl3Codebook::FitqF32,
-                            bits,
-                            input_features: in_f,
-                            output_features: out_f,
-                        },
-                    );
                 }
                 ensure!(
                     !layer_prefixes.is_empty(),
@@ -987,12 +983,9 @@ impl Fitq2SparkSource {
             ExpertPackage::check(&entries)?;
             return Ok(entries);
         }
-        let entries = vec![ExpertPackage {
-            geometry: self.geometry,
-            package: self.package_directory(config)?,
-            layers: self.layer_prefixes.keys().copied().collect(),
-            ragged: false,
-        }];
+        let entries = crate::shared::experts::exl3::fitq2::spark_packages(
+            &self.view, self.geometry, &self.package_directory(config)?, self.layer_prefixes.keys().copied(),
+        );
         ExpertPackage::check(&entries)?;
         Ok(entries)
     }
@@ -1009,14 +1002,8 @@ impl Fitq2SparkSource {
         cuteafd_core::ExpertPackage::check_cover(packages, selected_layers)?;
         let mut order: Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> = None;
         for (entry, _) in cuteafd_core::ExpertPackage::held(packages, selected_layers) {
-            ensure!(
-                !entry.ragged,
-                "{} Spark rank {} does not yet support ragged FITQ 2.0 expert packages (pending #1615)",
-                self.family,
-                config.rank
-            );
             // Both of a deployment's packages have one geometry key: name the directory and the activation.
-            let entry_order = self.validate_directory_for_geometry(config, &entry.package, entry.geometry)
+            let entry_order = self.validate_directory_for_geometry(config, &entry.package, entry.geometry, entry.ragged)
                 .with_context(|| format!("expert package {} ({:?})", entry.package.display(), entry.geometry.activation))?;
             if let Some(prev) = order {
                 ensure!(
@@ -1043,12 +1030,13 @@ impl Fitq2SparkSource {
         config: &NativeExpertServiceConfig,
         directory: &std::path::Path,
     ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
-        let order = self.validate_directory_for_geometry(config, directory, self.geometry)?;
+        let order = self.validate_directory_for_geometry(config, directory, self.geometry, false)?;
         if let Some(clamp_dir) = self.clamp10_package_directory(config).transpose()? {
             let clamp_order = self.validate_directory_for_geometry(
                 config,
                 &clamp_dir,
                 cuteafd_core::ExpertGeometry::LING33_CLAMP10,
+                false,
             )?;
             ensure!(
                 clamp_order == order,
@@ -1064,11 +1052,12 @@ impl Fitq2SparkSource {
         config: &NativeExpertServiceConfig,
         directory: &std::path::Path,
         geometry: cuteafd_core::ExpertGeometry,
+        ragged: bool,
     ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
         use crate::shared::experts::exl3::execution::{Exl3Execution, Exl3RowPolicy};
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::{
-            formats::fitq2::ExpertTileOrder, placement::rtx_onboard::routed_capacity_manifest,
+            formats::fitq2::ExpertTileOrder, placement::rtx_onboard::routed_capacity_manifest_for,
         };
 
         let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
@@ -1090,7 +1079,7 @@ impl Fitq2SparkSource {
         // ways out.
         let mut missing = Vec::new();
         for &cap in caps.iter().filter(|&&cap| programs.prefill.routed_a8(cap)) {
-            let path = directory.join(programs.export(cap)).join("v41_exl3.json");
+            let path = directory.join(programs.export_for(cap, ragged)).join("v41_exl3.json");
             if !path.try_exists().with_context(|| path.display().to_string())? {
                 missing.push(path);
             }
@@ -1101,7 +1090,7 @@ impl Fitq2SparkSource {
 
         let mut tile_order: Option<ExpertTileOrder> = None;
         for cap in caps {
-            let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, programs)?;
+            let meta = routed_capacity_manifest_for(directory, Exl3Codebook::FitqF32, cap, programs, ragged)?;
             let order = match meta.get("fitq2_routed_layout").and_then(serde_json::Value::as_str) {
                 Some("option_c_input_major") => ExpertTileOrder::InputMajor,
                 Some("option_c_n64_major") => ExpertTileOrder::N64Major,
@@ -1368,8 +1357,8 @@ impl Experts {
                     let programs = selection.fitq_programs().context(
                         "FITQ 2.0 Spark selection must seal FITQ routed program policy",
                     )?;
-                    ensure!(!programs.prefill.routed() || source.family != "nemochonk",
-                        "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+                    ensure!(!programs.prefill.routed() || source.family != "nemochonk" || source.geometry == cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH,
+                        "NemoChonk Nano native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
                     if programs.staging_policy().routed() {
                         source
                             .view
@@ -1872,6 +1861,9 @@ fn log_spark_memory_if_enabled(
         log_spark_memory(library, config, stage, owned_connections, rings);
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::sparknest_namespace;
 
 #[cfg(test)]
 mod tests {
@@ -2450,7 +2442,7 @@ mod tests {
 
     /// Marks `root` as a SparkNest namespace (ADR-064 root identity) whose
     /// safetensors shards carry hosts, so the real push loaders plan an offer.
-    pub(super) fn sparknest_namespace(root: &std::path::Path) -> Result<()> {
+    pub(crate) fn sparknest_namespace(root: &std::path::Path) -> Result<()> {
         let mark = |path: &std::path::Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
             let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
             // SAFETY: both strings are NUL-terminated and live across the call; the

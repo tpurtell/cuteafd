@@ -260,6 +260,8 @@ impl RtxRoutedPreflight {
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         let mut residencies = Vec::with_capacity(layers.len());
         for (layer, plan) in layers {
+            ensure!(ExpertPackage::of(entries, *layer)?.ragged == plan.is_ragged(),
+                "{family} FITQ 2.0 RTX rank {rank} layer {layer} storage disagrees with package");
             ensure!(
                 !plan.spark && plan.world == tp && plan.rank == rank,
                 "{family} FITQ 2.0 RTX rank {rank} layer {layer} ({}) requires matching RTX TP{tp} staging plan",
@@ -616,6 +618,8 @@ impl<'a> Exl3Tp2Weights<'a> {
         ensure!(actual == requests, "FITQ RTX package workspace changed after admission");
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         for package in &held {
+            ensure!(package.members.iter().all(|&member| staged[member].0.is_ragged() == package.ragged),
+                "FITQ 2.0 RTX rank {rank} staged storage differs from bound package");
             let residencies: Vec<&_> = package.members.iter().map(|&member| &staged[member].1).collect();
             for capacity in policy.capacities(row_policy, max_rows)? {
                 Exl3Execution::validate_planned_residencies(

@@ -78,7 +78,7 @@ fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()>
             programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
             "GLM-5.4 Spark push requires INT8 prefill and decode"
         ),
-        "glm5_flash" | "hy4_flash" | "ling33" if source.qwen4_catalog.is_none() => {}
+        "glm5_flash" | "hy4_flash" | "ling33" | "nemochonk" if source.qwen4_catalog.is_none() => {}
         family => anyhow::bail!("unsupported FITQ Spark push catalog for {family}"),
     }
     Ok(())
@@ -298,29 +298,41 @@ impl PushedPackage {
 
     /// Land what rank `rank` of `world` receives and compare every view with the mounted loader's.
     fn check_delivery(&self, world: usize, rank: usize, selected: &[usize], programs: RoutedPrograms) -> Result<()> {
-        use crate::shared::{
-            fitq2_staging::{HostArenaSink, stage_routed_layer},
-            memory::{device::Device, weight_arena::LoadingArena},
-        };
         let snapshot = self.view.snapshot();
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
-        let library = fixture.load()?;
-        let device = Device { library: &library, id: 0 };
         let cfg = self.config(world, rank, selected, programs)?;
         let (staged, plans) = self.source.plan_rank_staging(&cfg, self.tile_order)?;
         let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
         let Delivery { routed, layout, expected } = plan(&cfg, &self.source, &layers, &plans, &self.root, 0)?;
-        let bytes = layout.bytes();
         let mut arenas = vec![0; world];
         arenas[rank] = layout.logical_bytes() as u64;
         let mut builder = Builder::new(&self.root, arenas);
         routed.append(&mut builder, snapshot)?;
         let checked = builder.finish()?;
         let image = cuteafd_loader_placement::push_load::builder::test_helpers::land(&checked, &self.root).swap_remove(rank);
+        self.check_received(rank, Delivery { routed, layout, expected }, &checked, image, &layers, plans.residencies)
+    }
+
+    fn check_received(
+        &self,
+        rank: usize,
+        delivery: Delivery<'_>,
+        checked: &CheckedPlan,
+        image: Vec<u8>,
+        layers: &[&RoutedLayerStaging],
+        residencies: Vec<V41Exl3Residency>,
+    ) -> Result<()> {
+        use crate::shared::{
+            fitq2_staging::{HostArenaSink, stage_routed_layer},
+            memory::{device::Device, weight_arena::LoadingArena},
+        };
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let Delivery { routed, layout, expected } = delivery;
+        let bytes = layout.bytes();
         let mut owner = LoadingArena::new(device, layout, expected, tag())?;
         device.run(|| library.copy_h2d(owner.destination(0, bytes)?, &image[..bytes]))?;
-        for entry in checked.plan.entries.iter().rev() {
-            assert_eq!(entry.rank as usize, rank);
+        for entry in checked.plan.entries.iter().rev().filter(|entry| entry.rank as usize == rank) {
             let pattern = &checked.plan.patterns[entry.pattern as usize];
             for (_, dst) in pattern.runs() {
                 let at = entry.dst_base + dst;
@@ -332,15 +344,14 @@ impl PushedPackage {
             }
         }
         drop(image);
-        eprintln!("Spark rank {rank}/{world} layers {selected:?} resident={bytes} tail={} pinned={}",
-            routed.tail_bytes(), routed.pinned_bytes());
-        let weights = initialize(owner.done()?, routed, &layers, plans.residencies)?;
+        eprintln!("rank {rank} resident={bytes} tail={} pinned={}", routed.tail_bytes(), routed.pinned_bytes());
+        let weights = initialize(owner.done()?, routed, layers, residencies)?;
         assert_eq!(weights.len(), layers.len());
         assert_eq!(weights.iter().map(Exl3Weights::resident_bytes).sum::<usize>(), bytes);
         for (weight, p) in weights.iter().zip(layers) {
             assert_eq!(weight.fitq2_tile_order(), Some(p.tile_order));
             let mut oracle = HostArenaSink::new(p.arena_layout("mounted")?);
-            stage_routed_layer(snapshot, p, &mut oracle)?;
+            stage_routed_layer(self.view.snapshot(), p, &mut oracle)?;
             oracle.verify_complete()?;
             for (name, len) in &p.arena_regions {
                 let mut actual = vec![0u8; *len];
@@ -398,7 +409,7 @@ impl PushedPackage {
                 }
             }
             let stored: usize = layers.iter().flat_map(|layer| &layer.projections)
-                .map(|p| p.tiles_bytes + p.row_scales_bytes).sum();
+                .map(|p| p.routed_payload_bytes().map(|(tiles, rows)| tiles + rows)).sum::<Result<usize>>()?;
             assert_eq!(pushed, (stored + delivery.routed.tail_bytes()) as u64);
             eprintln!("Spark rank {rank}/{world}: {} layers, {} entries, {pushed} bytes", layers.len(), worker.plan.entries.len());
             workers.push(worker);
@@ -1071,3 +1082,7 @@ fn glm54_spark_push_checks_physical_selection_and_extent() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "push_fitq2_dev_tests.rs"]
+mod ragged_dev_tests;
