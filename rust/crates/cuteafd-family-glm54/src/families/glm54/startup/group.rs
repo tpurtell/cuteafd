@@ -429,6 +429,42 @@ fn check_forecast(forecast: &Admitted, planned: &Planned) {
     }
 }
 
+#[cfg(test)]
+fn assert_push_host_load_shortfall(err: &anyhow::Error, host_budget_id: &str) {
+    use cuteafd_loader_placement::placement::planner::Refusal;
+
+    let outer = err.to_string();
+    assert!(
+        outer.contains("GLM-5.4 push staging does not fit"),
+        "expected push-staging admission refusal, got: {err:#}"
+    );
+    assert!(
+        !outer.contains("changed placement"),
+        "expected push-staging admission refusal, not check_placement: {err:#}"
+    );
+    let refusal = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Refusal>())
+        .unwrap_or_else(|| panic!("expected planner Refusal cause, got: {err:#}"));
+    let limiting = match refusal {
+        Refusal::FullContextShortfall { limiting, .. } => limiting.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(
+            limiting,
+            Refusal::Capacity {
+                budget,
+                phase: Phase::Load,
+                required,
+                available,
+                ..
+            } if budget == host_budget_id && *required == available.saturating_add(1)
+        ),
+        "expected 1-byte '{host_budget_id}' Load capacity shortfall, got {refusal:?} ({err:#})"
+    );
+}
+
 #[test]
 fn single_receiver_with_drafter_and_sparks() -> Result<()> {
     use crate::families::glm54::fixture_tests::Deployment;
@@ -623,11 +659,17 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
         remaining(&planned.admitted) + total(load)
     );
     // One byte short at load. The failed replay must not publish the new owners.
+    let host_id = budget.id.clone();
     budget.headroom += remaining(&planned.admitted) + 1;
-    assert!(admission::plan_transfer(&planned.launch, &constrained, prior.clone()).is_err());
+    let forecast_err =
+        admission::plan_transfer(&planned.launch, &constrained, prior.clone()).unwrap_err();
+    assert_push_host_load_shortfall(&forecast_err, &host_id);
     planned.inputs = constrained;
     planned.admitted = prior;
-    assert!(planned.admit_transfer([0, 1]).is_err());
+    let Err(transfer_err) = planned.admit_transfer([0, 1]) else {
+        panic!("expected admit_transfer to reject 1-byte host Load shortfall");
+    };
+    assert_push_host_load_shortfall(&transfer_err, &host_id);
     assert!(
         planned
             .inputs
@@ -874,12 +916,26 @@ fn stock_fitq2_auto_vision_push_replay_preserves_spark_decode_charge_under_tight
         flipped_encoder.solved.decisions.encoder = Some(0);
         assert_ne!(flipped_encoder.solved.decisions.encoder, prior.solved.decisions.encoder);
         let encoder_err = check_placement(&prior, &flipped_encoder).unwrap_err().to_string();
-        assert!(encoder_err.contains("encoder"), "{encoder_err}");
+        assert!(
+            encoder_err.contains("GLM-5.4 push staging changed placement")
+                && encoder_err.contains(&format!(
+                    "encoder {:?} -> Some(0)",
+                    prior.solved.decisions.encoder
+                )),
+            "{encoder_err}"
+        );
 
         let mut shrunk_pool = forecast.clone();
         shrunk_pool.solved.pool_tokens -= shrunk_pool.solved.pool_page_rows;
         let pool_err = check_placement(&prior, &shrunk_pool).unwrap_err().to_string();
-        assert!(pool_err.contains("pool tokens"), "{pool_err}");
+        assert!(
+            pool_err.contains("GLM-5.4 push staging changed placement")
+                && pool_err.contains(&format!(
+                    "pool tokens {} -> {}",
+                    prior.solved.pool_tokens, shrunk_pool.solved.pool_tokens
+                )),
+            "{pool_err}"
+        );
 
         let mut host_short = tight_inputs;
         let host = host_short
@@ -887,9 +943,12 @@ fn stock_fitq2_auto_vision_push_replay_preserves_spark_decode_charge_under_tight
             .iter_mut()
             .find(|b| b.locations.contains(&Location::HOST))
             .unwrap();
-        let host_rem = planned.admitted.solved.remaining(&host.id, Phase::Load).unwrap();
+        let host_id = host.id.clone();
+        let host_rem = planned.admitted.solved.remaining(&host_id, Phase::Load).unwrap();
         host.headroom += host_rem + 1;
-        assert!(admission::plan_transfer(&planned.launch, &host_short, prior.clone()).is_err());
+        let host_err =
+            admission::plan_transfer(&planned.launch, &host_short, prior.clone()).unwrap_err();
+        assert_push_host_load_shortfall(&host_err, &host_id);
     }
     Ok(())
 }
