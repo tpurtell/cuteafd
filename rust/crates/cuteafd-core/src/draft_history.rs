@@ -71,6 +71,13 @@ pub mod clamped {
 /// with 128 up to 42.
 pub const ROWS_PER_BLOCK: usize = 2;
 
+/// Weight [`PassRatio`]'s averages keep per new round of a kind: about the last ten
+/// count, enough to even out single rounds and few enough to follow new texts.
+const PASS_DECAY: f64 = 0.9;
+/// While rows are short, every so many rounds are of the kind that pays less: one in 32
+/// costs under 1 % and still notices a change within a few hundred rounds.
+pub const PASS_PROBE: u64 = 32;
+
 /// Server rate of a neural position nobody has reached yet.
 pub const NEURAL_COLD_RATE: f64 = 1.;
 /// Server rate of an unreached copy position: below KEEP_CUT=0.3 so a
@@ -247,6 +254,8 @@ pub struct DraftHistoryStats {
     pub budget_cut: u64,
     /// Request rounds that waited for a later draft pass because rows were short.
     pub waited: u64,
+    /// Rounds without a draft pass because it would have cost more than its tokens are worth.
+    pub skipped_passes: u64,
     /// Request rounds by verified draft count.
     pub length_histogram: Vec<u64>,
     pub position_reached: Vec<u64>,
@@ -382,6 +391,8 @@ struct Pending {
     granted: [usize; 2],
     head: Vec<f32>,
     grammar_truncation: Option<GrammarTruncation>,
+    /// Whether the round has a draft pass, if [`PassRatio`] chose.
+    pass: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -511,6 +522,40 @@ impl RoundCost {
     }
 }
 
+/// Whether a draft pass pays while rows are short (#1627). It does if the tokens it adds, as a
+/// share of the one token each request gets anyway, are at least the time it adds, as a share
+/// of a round without one. Shares, because the rounds measured last had other request counts:
+/// tokens per second of a round with 20 requests say nothing about one with 40.
+/// Index 0 is a round without a pass, 1 one with a pass.
+#[derive(Clone, Debug, Default)]
+struct PassRatio {
+    /// Decayed sums: rounds, their seconds, and the accepted drafts of those with a pass.
+    weight: [f64; 2],
+    seconds: [f64; 2],
+    accepted: f64,
+    rounds: u64,
+}
+
+impl PassRatio {
+    /// Whether the next round of `requests` has a pass: one of each kind first, then the kind
+    /// that pays, and the other one every [`PASS_PROBE`] rounds.
+    fn pass(&self, requests: usize) -> bool {
+        if self.weight.contains(&0.) { return self.weight[1] == 0.; }
+        let [plain, drafted] = [0, 1].map(|kind| self.seconds[kind] / self.weight[kind]);
+        let pays = self.accepted / self.weight[1] / requests as f64 >= drafted / plain - 1.;
+        pays != (self.rounds % PASS_PROBE == 0)
+    }
+
+    fn observe(&mut self, pass: bool, accepted: usize, seconds: f64) {
+        if !(seconds.is_finite() && seconds > 0.) { return; }
+        let kind = usize::from(pass);
+        self.weight[kind] = PASS_DECAY * self.weight[kind] + 1.;
+        self.seconds[kind] = PASS_DECAY * self.seconds[kind] + seconds;
+        if pass { self.accepted = PASS_DECAY * self.accepted + accepted as f64; }
+        self.rounds += 1;
+    }
+}
+
 /// The policy and all of its state: one per serving process.
 #[derive(Clone, Debug)]
 pub struct DraftHistory {
@@ -530,6 +575,7 @@ pub struct DraftHistory {
     batch: usize,
     /// The last place given out in the queue for a draft pass.
     last_place: u64,
+    ratio: PassRatio,
 }
 
 impl DraftHistory {
@@ -544,7 +590,7 @@ impl DraftHistory {
             platt: if spec.head.scored() { vec![Platt::new(); spec.block] } else { Vec::new() },
             requests: HashMap::new(),
             rule: CutRule::Fixed, cost: RoundCost::default(), round_cut: KEEP_CUT,
-            calibration_round: 0, batch: usize::MAX, last_place: 0,
+            calibration_round: 0, batch: usize::MAX, last_place: 0, ratio: PassRatio::default(),
             last_judged: if control == DraftControl::History && spec.head.scored() {
                 vec![[0; SCORE_BINS]; spec.block]
             } else { Vec::new() },
@@ -577,6 +623,15 @@ impl DraftHistory {
     /// Feed one measured round to the online cost (`clamped` only reads it).
     pub fn observe_cost(&mut self, context: usize, rows: usize, seconds: f64) {
         self.cost.observe(context, rows, seconds);
+    }
+
+    /// Feed one measured round to the choice whether a pass pays, before [`Self::observe`].
+    /// Rounds it did not choose do not count.
+    pub fn observe_pass(&mut self, outcomes: &[DraftOutcome], seconds: f64) {
+        let chosen = outcomes.iter().find_map(|outcome| self.requests.get(&outcome.id)?.pending.as_ref()?.pass);
+        if let Some(pass) = chosen {
+            self.ratio.observe(pass, outcomes.iter().map(|outcome| outcome.accepted).sum(), seconds);
+        }
     }
 
     /// Set the round's cut before planning it: `context` is its requests' mean
@@ -640,9 +695,12 @@ impl DraftHistory {
     /// first in the queue, as many as the pass holds and, with a scored drafter, the free
     /// rows are enough for. Whoever arrives or drafts goes to its end, so with `n` such
     /// requests and `k` blocks everybody drafts within `n / k` passes, rounded up.
-    fn turns(&mut self, requests: &[(u64, usize)], max_rows: usize, scored: bool, has_block: impl Fn(usize) -> bool) -> Vec<bool> {
+    /// If rows are short, [`PassRatio`] says whether the round has a pass, which comes back
+    /// too; without one everybody keeps their place.
+    fn turns(&mut self, requests: &[(u64, usize)], max_rows: usize, scored: bool, has_block: impl Fn(usize) -> bool)
+        -> (Vec<bool>, Option<bool>) {
         let free = if scored { max_rows.saturating_sub(requests.len()) / ROWS_PER_BLOCK } else { usize::MAX };
-        let blocks = free.min(self.batch);
+        let mut blocks = free.min(self.batch);
         let mut order = Vec::with_capacity(requests.len());
         for (i, &(id, room)) in requests.iter().enumerate() {
             if room == 0 || !has_block(i) { continue; }
@@ -654,6 +712,11 @@ impl DraftHistory {
             order.push((request.place, i));
         }
         order.sort_unstable();
+        let pass = (blocks > 0 && order.len() > free).then(|| self.ratio.pass(requests.len()));
+        if pass == Some(false) {
+            blocks = 0;
+            self.stats.skipped_passes += 1;
+        }
         self.stats.waited += order.len().saturating_sub(blocks) as u64;
         order.truncate(blocks);
         let mut turns = vec![false; requests.len()];
@@ -662,7 +725,7 @@ impl DraftHistory {
             self.last_place += 1;
             self.requests.entry(requests[i].0).or_default().place = self.last_place;
         }
-        turns
+        (turns, pass)
     }
 
     /// Plan each request's neural draft before the draft pass. `requests` are
@@ -680,7 +743,7 @@ impl DraftHistory {
     pub fn plan_where(&mut self, requests: &[(u64, usize)], max_rows: usize, has_block: impl Fn(usize) -> bool) -> Vec<usize> {
         let scored = self.control == DraftControl::History && self.spec.head.scored();
         let mut depths = Vec::with_capacity(if scored { requests.len() } else { 0 });
-        let turns = self.turns(requests, max_rows, scored, has_block);
+        let (turns, pass) = self.turns(requests, max_rows, scored, has_block);
         for (&(id, room), turn) in requests.iter().zip(turns) {
             let request = self.requests.remove(&id).unwrap_or_default();
             let limit = if turn { room.min(self.spec.block) } else { 0 };
@@ -698,7 +761,7 @@ impl DraftHistory {
             let granted = planned.len();
             if scored { depths.push(granted); }
             let pending = Pending { room, keep, planned: [planned, Vec::new()],
-                granted: [granted, 0], ..Default::default() };
+                granted: [granted, 0], pass, ..Default::default() };
             self.requests.insert(id, Request { pending: Some(pending), ..request });
         }
         // Score the candidates before spending any verify rows.
@@ -1009,6 +1072,7 @@ impl DraftHistory {
             "short_share": self.stats.short_share(),
             "explored": self.stats.explored, "explore_accepted": self.stats.explore_accepted,
             "budget_cut": self.stats.budget_cut, "waited": self.stats.waited,
+            "skipped_passes": self.stats.skipped_passes,
             "length_histogram": self.stats.length_histogram,
             "positions": track(NEURAL, &self.stats.position_reached, &self.stats.position_accepted),
             "copy": track(COPY, &self.stats.copy_reached, &self.stats.copy_accepted),
@@ -1438,6 +1502,90 @@ mod tests {
                 assert!(*least > 0 && *most < 3 * least, "{rows} rows, {requests} requests: {least} to {most} drafts");
             }
         }
+    }
+
+    /// Plays `rounds` rounds in which one without a pass takes `plain` ms, a pass `pass` ms more, and each pass
+    /// adds `drafts` accepted tokens. Returns which rounds had a pass; every pass is one of the turn rule's own.
+    fn passes(policy: &mut DraftHistory, requests: usize, rows: usize, rounds: usize, plain: f64, pass: f64, drafts: usize) -> Vec<bool> {
+        let active: Vec<_> = (0..requests as u64).map(|id| (id, 5)).collect();
+        let blocks = ((rows - requests) / ROWS_PER_BLOCK).min(requests);
+        (0..rounds).map(|_| {
+            let depths = policy.plan(&active, rows);
+            let drafting = depths.iter().filter(|&&depth| depth > 0).count();
+            assert!(drafting == 0 || drafting == blocks);
+            let mut left = drafts;
+            let outcomes: Vec<_> = active.iter().zip(&depths).map(|(&(id, _), &depth)| {
+                let n = depth.min(left);
+                left -= n;
+                policy.refine(id, depth, Some(&vec![0.9; depth]));
+                outcome(id, n, n)
+            }).collect();
+            policy.observe_pass(&outcomes, (plain + if drafting > 0 { pass } else { 0. }) / 1e3);
+            policy.observe(&outcomes, false);
+            drafting > 0
+        }).collect()
+    }
+    fn count(passes: &[bool]) -> usize { passes.iter().filter(|&&pass| pass).count() }
+
+    #[test]
+    fn a_pass_that_costs_more_than_it_brings_runs_only_as_a_probe() {
+        // LFM3 at 40 requests: 15 more tokens are 38 %, 1.5 ms on top of 2.9 are 52 %.
+        let mut policy = scored(5);
+        let tried = passes(&mut policy, 40, 64, 3200, 2.9, 1.5, 15);
+        assert_eq!(tried[..2], [true, false]);
+        assert!((100..=101).contains(&count(&tried)), "{}", count(&tried));
+        assert_eq!(policy.stats().skipped_passes as usize, 3200 - count(&tried));
+        // Ling-3.3: 38 % more tokens for 19 % more time.
+        let kept = count(&passes(&mut scored(5), 40, 64, 3200, 52., 10., 15));
+        assert!((3099..=3100).contains(&kept), "{kept}");
+    }
+
+    #[test]
+    fn a_new_count_is_judged_at_once_and_new_drafts_after_a_few_probes() {
+        let mut policy = scored(5);
+        passes(&mut policy, 40, 64, 320, 2.9, 1.5, 15);
+        // The same 15 tokens are 62 % at 24 requests, worth the 52 %: no probe is needed to see it.
+        assert!(count(&passes(&mut policy, 24, 64, 40, 2.9, 1.5, 15)) >= 38);
+        assert!(count(&passes(&mut policy, 40, 64, 40, 2.9, 1.5, 15)) <= 2);
+        // Rounds of a low count, fast without a pass, do not make drafting look better at a high one:
+        // tokens per second over both counts did that.
+        passes(&mut policy, 22, 64, 64, 2.8, 1.9, 19);
+        assert!(count(&passes(&mut policy, 40, 64, 64, 2.9, 1.5, 15)) <= 3);
+        // The texts get easier.
+        passes(&mut policy, 40, 64, 320, 2.9, 1.5, 30);
+        assert!(count(&passes(&mut policy, 40, 64, 320, 2.9, 1.5, 30)) >= 310);
+    }
+
+    #[test]
+    fn a_pass_is_never_skipped_while_rows_are_enough_or_nothing_is_timed() {
+        for (rows, requests) in [(64, 1), (64, 16), (64, 21), (128, 40), (128, 42)] {
+            let mut policy = scored(5);
+            assert_eq!(count(&passes(&mut policy, requests, rows, 200, 1., 100., 0)), 200);
+            assert_eq!(policy.stats().skipped_passes, 0);
+        }
+        // A full batch leaves requests out too, but no row is short.
+        assert_eq!(scored(5).with_batch(16).turns(&(0..20).map(|id| (id, 5)).collect::<Vec<_>>(), 64, true, |_| true).1, None);
+        // Without round times every round drafts.
+        let (mut policy, active) = (scored(5), (0..40).map(|id| (id, 5)).collect::<Vec<_>>());
+        for _ in 0..100 { assert!(scored_round(&mut policy, &mut Rng(3), &active, 64).0.contains(&5)); }
+    }
+
+    #[test]
+    fn rounds_without_a_pass_cost_nobody_their_place() {
+        let active: Vec<_> = (0..40).map(|id| (id, 5)).collect();
+        let (mut policy, mut passes) = (scored(5), Vec::new());
+        for _ in 0..400 {
+            let depths = policy.plan(&active, 64);
+            let drafting: Vec<_> = (0..40).filter(|&i| depths[i] > 0).collect();
+            let drafted = !drafting.is_empty();
+            if drafted { passes.push(drafting); }
+            let outcomes: Vec<_> = active.iter().map(|&(id, _)| outcome(id, 0, 0)).collect();
+            policy.observe_pass(&outcomes, if drafted { 0.02 } else { 0.01 });
+            policy.observe(&outcomes, false);
+        }
+        // Twelve a pass: everybody drafts within any four, however many rounds lie between them.
+        assert!(passes.len() >= 10 && policy.stats().skipped_passes > 350);
+        for four in passes.windows(4) { assert!((0..40).all(|i| four.iter().any(|pass| pass.contains(&i)))); }
     }
 
     #[test]
