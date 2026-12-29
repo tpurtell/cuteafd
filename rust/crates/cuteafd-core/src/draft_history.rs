@@ -391,8 +391,8 @@ struct Pending {
     granted: [usize; 2],
     head: Vec<f32>,
     grammar_truncation: Option<GrammarTruncation>,
-    /// Whether the round has a draft pass, if [`PassRatio`] chose.
-    pass: Option<bool>,
+    /// The blocks of the round's draft pass, 0 without one, if [`PassRatio`] chose.
+    pass: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -525,33 +525,43 @@ impl RoundCost {
 /// Whether a draft pass pays while rows are short (#1627). It does if the tokens it adds, as a
 /// share of the one token each request gets anyway, are at least the time it adds, as a share
 /// of a round without one. Shares, because the rounds measured last had other request counts:
-/// tokens per second of a round with 20 requests say nothing about one with 40.
+/// tokens per second of a round with 20 requests say nothing about one with 40. The tokens
+/// are kept per block, because a pass has more blocks once requests finish and rows get free.
+/// Its time is taken as measured last, though it grows a little with the blocks: a larger pass
+/// can look too cheap, which the next passes correct at once, and a smaller one too dear, which
+/// plain rounds and the next probe correct.
 /// Index 0 is a round without a pass, 1 one with a pass.
 #[derive(Clone, Debug, Default)]
 struct PassRatio {
-    /// Decayed sums: rounds, their seconds, and the accepted drafts of those with a pass.
+    /// Decayed sums: rounds, their seconds, and the blocks and accepted drafts of the passes.
     weight: [f64; 2],
     seconds: [f64; 2],
+    blocks: f64,
     accepted: f64,
     rounds: u64,
 }
 
 impl PassRatio {
-    /// Whether the next round of `requests` has a pass: one of each kind first, then the kind
+    /// Whether the next round of `requests` has its pass of `blocks`: one of each kind first, then the kind
     /// that pays, and the other one every [`PASS_PROBE`] rounds.
-    fn pass(&self, requests: usize) -> bool {
+    fn pass(&self, requests: usize, blocks: usize) -> bool {
         if self.weight.contains(&0.) { return self.weight[1] == 0.; }
         let [plain, drafted] = [0, 1].map(|kind| self.seconds[kind] / self.weight[kind]);
-        let pays = self.accepted / self.weight[1] / requests as f64 >= drafted / plain - 1.;
+        let tokens = self.accepted / self.blocks * blocks as f64;
+        let pays = tokens / requests as f64 >= drafted / plain - 1.;
         pays != (self.rounds % PASS_PROBE == 0)
     }
 
-    fn observe(&mut self, pass: bool, accepted: usize, seconds: f64) {
+    /// One round it chose, with a pass of `blocks` or, at 0, without one.
+    fn observe(&mut self, blocks: usize, accepted: usize, seconds: f64) {
         if !(seconds.is_finite() && seconds > 0.) { return; }
-        let kind = usize::from(pass);
+        let kind = usize::from(blocks > 0);
         self.weight[kind] = PASS_DECAY * self.weight[kind] + 1.;
         self.seconds[kind] = PASS_DECAY * self.seconds[kind] + seconds;
-        if pass { self.accepted = PASS_DECAY * self.accepted + accepted as f64; }
+        if blocks > 0 {
+            self.blocks = PASS_DECAY * self.blocks + blocks as f64;
+            self.accepted = PASS_DECAY * self.accepted + accepted as f64;
+        }
         self.rounds += 1;
     }
 }
@@ -629,8 +639,8 @@ impl DraftHistory {
     /// Rounds it did not choose do not count.
     pub fn observe_pass(&mut self, outcomes: &[DraftOutcome], seconds: f64) {
         let chosen = outcomes.iter().find_map(|outcome| self.requests.get(&outcome.id)?.pending.as_ref()?.pass);
-        if let Some(pass) = chosen {
-            self.ratio.observe(pass, outcomes.iter().map(|outcome| outcome.accepted).sum(), seconds);
+        if let Some(blocks) = chosen {
+            self.ratio.observe(blocks, outcomes.iter().map(|outcome| outcome.accepted).sum(), seconds);
         }
     }
 
@@ -695,10 +705,10 @@ impl DraftHistory {
     /// first in the queue, as many as the pass holds and, with a scored drafter, the free
     /// rows are enough for. Whoever arrives or drafts goes to its end, so with `n` such
     /// requests and `k` blocks everybody drafts within `n / k` passes, rounded up.
-    /// If rows are short, [`PassRatio`] says whether the round has a pass, which comes back
-    /// too; without one everybody keeps their place.
+    /// If rows are short, [`PassRatio`] says whether the round has a pass, and its blocks come
+    /// back too, 0 without one; then everybody keeps their place.
     fn turns(&mut self, requests: &[(u64, usize)], max_rows: usize, scored: bool, has_block: impl Fn(usize) -> bool)
-        -> (Vec<bool>, Option<bool>) {
+        -> (Vec<bool>, Option<usize>) {
         let free = if scored { max_rows.saturating_sub(requests.len()) / ROWS_PER_BLOCK } else { usize::MAX };
         let mut blocks = free.min(self.batch);
         let mut order = Vec::with_capacity(requests.len());
@@ -712,8 +722,8 @@ impl DraftHistory {
             order.push((request.place, i));
         }
         order.sort_unstable();
-        let pass = (blocks > 0 && order.len() > free).then(|| self.ratio.pass(requests.len()));
-        if pass == Some(false) {
+        let chosen = blocks > 0 && order.len() > free;
+        if chosen && !self.ratio.pass(requests.len(), blocks) {
             blocks = 0;
             self.stats.skipped_passes += 1;
         }
@@ -725,7 +735,7 @@ impl DraftHistory {
             self.last_place += 1;
             self.requests.entry(requests[i].0).or_default().place = self.last_place;
         }
-        (turns, pass)
+        (turns, chosen.then_some(blocks))
     }
 
     /// Plan each request's neural draft before the draft pass. `requests` are
@@ -1541,17 +1551,35 @@ mod tests {
     }
 
     #[test]
-    fn a_new_count_is_judged_at_once_and_new_drafts_after_a_few_probes() {
+    fn a_new_count_is_judged_at_once_with_the_blocks_its_pass_has() {
+        // Two accepted drafts in three blocks: 8 tokens at 40 requests with 12 blocks, 13 at 24 with 20.
+        // Half a round more time is too much for 8 of 40 and worth it for 13 of 24. 330 rounds end between two probes.
+        let mut policy = scored(5);
+        assert!(count(&passes(&mut policy, 40, 64, 330, 2.9, 1.45, 8)) <= 11);
+        assert_eq!(count(&passes(&mut policy, 24, 64, 20, 2.9, 1.45, 13)), 20);
+        let mut policy = scored(5);
+        assert!(count(&passes(&mut policy, 24, 64, 330, 2.9, 1.45, 13)) >= 318);
+        assert_eq!(count(&passes(&mut policy, 40, 64, 20, 2.9, 1.45, 8)), 0);
+    }
+
+    #[test]
+    fn a_larger_pass_that_looked_too_cheap_is_given_up_without_a_probe() {
+        // At 24 requests the pass takes far longer than its last ones at 40 did, more than its tokens are worth.
+        let mut policy = scored(5);
+        assert!(count(&passes(&mut policy, 40, 64, 330, 2.9, 0.5, 8)) >= 318);
+        let after = passes(&mut policy, 24, 64, 20, 2.9, 2.5, 13);
+        assert!(after[0] && !after[10..].contains(&true), "{after:?}");
+    }
+
+    #[test]
+    fn new_drafts_and_low_counts_do_not_mislead_it() {
         let mut policy = scored(5);
         passes(&mut policy, 40, 64, 320, 2.9, 1.5, 15);
-        // The same 15 tokens are 62 % at 24 requests, worth the 52 %: no probe is needed to see it.
-        assert!(count(&passes(&mut policy, 24, 64, 40, 2.9, 1.5, 15)) >= 38);
-        assert!(count(&passes(&mut policy, 40, 64, 40, 2.9, 1.5, 15)) <= 2);
         // Rounds of a low count, fast without a pass, do not make drafting look better at a high one:
         // tokens per second over both counts did that.
-        passes(&mut policy, 22, 64, 64, 2.8, 1.9, 19);
+        passes(&mut policy, 22, 64, 64, 2.8, 1.9, 26);
         assert!(count(&passes(&mut policy, 40, 64, 64, 2.9, 1.5, 15)) <= 3);
-        // The texts get easier.
+        // The texts get easier: a few probes show it.
         passes(&mut policy, 40, 64, 320, 2.9, 1.5, 30);
         assert!(count(&passes(&mut policy, 40, 64, 320, 2.9, 1.5, 30)) >= 310);
     }
