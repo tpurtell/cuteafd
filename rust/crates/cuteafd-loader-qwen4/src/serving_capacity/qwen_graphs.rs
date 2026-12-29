@@ -382,15 +382,30 @@ pub fn qwen4_moe_heads_working_set(
     })
 }
 
+fn qwen4_moe_heads_resolve_reserve_with(
+    key: QwenGraphShapeKey,
+    rank: usize,
+    live: bool,
+    resolve: impl FnOnce(cuteafd_loader_placement::placement::graph_reserve::WorkingSet)
+        -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, cuteafd_loader_placement::placement::graph_reserve::Error>,
+) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
+    if !key.is_dual() {
+        return Err(GraphCensusError::Uncalibrated { key, rank });
+    }
+    let calculated = qwen4_moe_heads_working_set(rank, live)
+        .ok_or(GraphCensusError::Uncalibrated { key, rank })?;
+    resolve(calculated)
+        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+}
+
 pub fn qwen4_moe_heads_resolve_reserve(
+    key: QwenGraphShapeKey,
     rank: usize,
     live: bool,
 ) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
-    let key = QwenGraphShapeKey::Dual0Spark;
-    let calculated = qwen4_moe_heads_working_set(rank, live)
-        .ok_or(GraphCensusError::Uncalibrated { key, rank })?;
-    cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, calculated)
-        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+    qwen4_moe_heads_resolve_reserve_with(key, rank, live, |calculated| {
+        cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, calculated)
+    })
 }
 
 /// Cut-unaware fail-closed working-set resolver for `qwen4_moe` (uses the
@@ -525,26 +540,49 @@ mod owner_graph_tests {
     #[test]
     fn qwen4_moe_heads_reserve_prices_exact_and_live_and_refuses_rank2() -> anyhow::Result<()> {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
-            for rank in 0..2 {
-                let exact = qwen4_moe_heads_resolve_reserve(rank, false)?;
-                let live = qwen4_moe_heads_resolve_reserve(rank, true)?;
-                assert!(exact.bytes > live.bytes, "rank={rank}: exact {} must exceed live {}", exact.bytes, live.bytes);
-                assert_eq!(exact.growth_headroom, Some(8 << 20), "rank={rank} exact headroom");
-                assert_eq!(live.growth_headroom, Some(8 << 20), "rank={rank} live headroom");
-                assert_eq!(exact.bytes, exact.base_bytes + (8 << 20));
-                assert_eq!(live.bytes, live.base_bytes + (8 << 20));
+            for key in [QwenGraphShapeKey::Dual0Spark, QwenGraphShapeKey::DualSparks] {
+                for rank in 0..2 {
+                    let exact = qwen4_moe_heads_resolve_reserve(key, rank, false)?;
+                    let live = qwen4_moe_heads_resolve_reserve(key, rank, true)?;
+                    assert!(exact.bytes > live.bytes, "{key:?} rank={rank}: exact {} must exceed live {}", exact.bytes, live.bytes);
+                    assert_eq!(exact.growth_headroom, Some(8 << 20), "{key:?} rank={rank} exact headroom");
+                    assert_eq!(live.growth_headroom, Some(8 << 20), "{key:?} rank={rank} live headroom");
+                    assert_eq!(exact.bytes, exact.base_bytes + (8 << 20));
+                    assert_eq!(live.bytes, live.base_bytes + (8 << 20));
+                    assert_eq!(exact.bytes, 180 << 20, "{key:?} rank={rank} exact hard cap");
+                    assert_eq!(live.bytes, 140 << 20, "{key:?} rank={rank} live hard cap");
+                }
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(key, 2, false),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 2 }) if err_key == key
+                ));
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(key, 2, true),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 2 }) if err_key == key
+                ));
             }
             assert!(qwen4_moe_heads_working_set(2, false).is_none());
-            assert!(matches!(
-                qwen4_moe_heads_resolve_reserve(2, false),
-                Err(GraphCensusError::Uncalibrated { rank: 2, .. })
-            ));
-            assert!(matches!(
-                qwen4_moe_heads_resolve_reserve(2, true),
-                Err(GraphCensusError::Uncalibrated { rank: 2, .. })
-            ));
-            Ok(())
-        })
+            for single in [QwenGraphShapeKey::Single0Spark, QwenGraphShapeKey::SingleSparks] {
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(single, 0, false),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 0 }) if err_key == single
+                ));
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(single, 0, true),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 0 }) if err_key == single
+                ));
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+        assert!(matches!(
+            qwen4_moe_heads_resolve_reserve_with(QwenGraphShapeKey::DualSparks, 0, false, |calculated| {
+                cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(
+                    Some("not-a-size"), None, None, 0, calculated,
+                )
+            }),
+            Err(GraphCensusError::Reserve { key: QwenGraphShapeKey::DualSparks, rank: 0, .. })
+        ));
+        Ok(())
     }
 
     #[test]

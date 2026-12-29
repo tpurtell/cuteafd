@@ -45,7 +45,7 @@ pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String>
 
 /// The executor passes these pointers in positional order, followed by int32 scalars.
 /// Check every active export before loading any module or entering graph capture.
-pub(super) fn validate_abi(op: &str, spec: &ProgramSpec, head_split: bool) -> Result<()> {
+pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
     let (stem, cap) = match op.rsplit_once("_m") {
         Some((stem, "64")) => (stem, Some(64)),
         Some((stem, "128")) => (stem, Some(128)),
@@ -121,8 +121,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec, head_split: bool) -> Re
         "{}: expected launch scalars {:?}, got {:?}",
         spec.name, String::from_utf8_lossy(scalars), String::from_utf8_lossy(&spec.scalar_kinds));
     ensure!(
-        spec.capacity_rows == capacity
-            || (head_split && stem == "gdn_commit" && cap.is_none() && spec.capacity_rows == 4096),
+        spec.capacity_rows == capacity,
         "{}: expected row capacity {capacity}",
         spec.name
     );
@@ -758,10 +757,14 @@ mod tests {
             }
         }
 
-        // gdn_commit also accepts 4096 capacity_rows.
+        // qwen4moe2_gdn_commit requires exact capacity_rows = 64 (4096 must be refused).
         let mut commit4096 = specs.clone();
         commit4096.get_mut("qwen4moe2_gdn_commit").unwrap().capacity_rows = 4096;
-        validate_map(&commit4096, GqaRowServingLayout::Fp8, false)?;
+        let err = validate_map(&commit4096, GqaRowServingLayout::Fp8, false).unwrap_err();
+        assert!(
+            err.to_string().contains("qwen4moe2_gdn_commit") && err.to_string().contains("expected row capacity 64"),
+            "{err:#}"
+        );
 
         // Drift refusals: missing output_dtype="float32", unpadded fp8 record_bytes (520 vs 528),
         // missing live_rows_ptr, live scratch > base scratch, missing any single stem.

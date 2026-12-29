@@ -145,6 +145,7 @@ option(CUTEAFD_ENABLE_LING3_AOT "Build native SM120 Ling-3.2-flash coordinator p
 option(CUTEAFD_ENABLE_ERGO_AOT "Build native Ergo coordinator or Spark partial programs" OFF)
 option(CUTEAFD_ENABLE_ERNIE55F_AOT "Build ERNIE 5.5 Flash target-only coordinator programs" OFF)
 option(CUTEAFD_ENABLE_QWEN4_MOE_AOT "Build Qwen4-35B-A3B MoE coordinator and Spark programs (additive v9 opt-in)" OFF)
+option(CUTEAFD_ENABLE_QWEN4_MOE_HEAD_SPLIT_AOT "Build Qwen4 MoE two-GPU head-split BF16 AOT programs (qwen4moe2; opt-in)" OFF)
 option(CUTEAFD_ENABLE_NEMOCHONK_AOT "Build NemoChonk MC dense trellis K6/K8 and block-128 FP8 core programs (opt-in)" OFF)
 option(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT "Build Muse-Glimmer FITQ 2.0 dense trellis K6 programs (opt-in)" OFF)
 option(CUTEAFD_ENABLE_KIMIK3_AOT "Build Kimi K3 coordinator programs (same table as DeepSeek V4)" OFF)

@@ -391,7 +391,7 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
     let expected = expected(cfg, base)?;
     let op = base.strip_prefix(namespace_prefix(cfg)).expect("validated program namespace");
     if cfg.architecture == Qwen4Architecture::Moe {
-        moe::validate_abi(op, spec, cfg.is_tp2_half())?;
+        moe::validate_abi(op, spec)?;
     }
     if let Some(layout) = kv_record_operation(op) {
         if let Some(bms) = layout.bms_layout() {

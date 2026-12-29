@@ -83,7 +83,7 @@ impl Launch<'_> {
     }
 }
 
-/// What Qwen4 MoE `ATTENTION_PLACEMENT=heads` (#1595 Step 2a) needs from a launch besides its
+/// What Qwen4 MoE `ATTENTION_PLACEMENT=heads` needs from a launch besides its
 /// geometry; plan and serve refuse with the same words.
 pub struct MoeLaunch<'a> {
     pub cfg: &'a Qwen4Config,
@@ -92,7 +92,7 @@ pub struct MoeLaunch<'a> {
     pub decode_rows: usize,
     /// The checkpoint view keeps the original BF16 core (official FP8 or MC EXL3 `original`).
     pub original_core: bool,
-    /// Native FITQ 2.0 checkpoint (deferred to #1595 Step 2b).
+    /// Native FITQ 2.0 checkpoint (unsupported under `heads`).
     pub fitq2: bool,
 }
 
@@ -106,20 +106,21 @@ impl MoeLaunch<'_> {
         ensure!(self.gpus == RANKS, "ATTENTION_PLACEMENT=heads needs two RTX GPUs");
         ensure!(
             !self.fitq2,
-            "ATTENTION_PLACEMENT=heads on Qwen4 MoE native FITQ 2.0 is deferred to #1595 Step 2b; use ATTENTION_PLACEMENT=auto or layers"
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE does not support native FITQ 2.0 checkpoints; use ATTENTION_PLACEMENT=auto or layers"
         );
         ensure!(
             self.original_core,
-            "ATTENTION_PLACEMENT=heads on Qwen4 MoE runs CORE_VIEW=original (BF16 core) only in #1595 Step 2a (compact views deferred to Step 2b); use CORE_VIEW=original or ATTENTION_PLACEMENT=layers"
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE runs CORE_VIEW=original (BF16 core) only (MC compact core views are unsupported); use CORE_VIEW=original or ATTENTION_PLACEMENT=layers"
         );
         ensure!(
             matches!(self.kv_format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8),
-            "ATTENTION_PLACEMENT=heads on Qwen4 MoE supports GQA_KV_CACHE=fp8 or bf16 in #1595 Step 2a (integer/BMS KV deferred to Step 2b), not {}",
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE supports GQA_KV_CACHE=fp8 or bf16 only (integer/BMS KV caches are unsupported), not {}",
             self.kv_format
         );
         ensure!(
             self.decode_rows <= super::VERIFY_ROWS,
-            "ATTENTION_PLACEMENT=heads on Qwen4 MoE supports DECODE_ROWS up to {} in #1595 Step 2a (DECODE_ROWS=128 deferred to Step 2b), not {}",
+            "ATTENTION_PLACEMENT=heads on Qwen4 MoE supports DECODE_ROWS up to {} (DECODE_ROWS > {} is unsupported), not {}",
+            super::VERIFY_ROWS,
             super::VERIFY_ROWS,
             self.decode_rows
         );
@@ -363,14 +364,18 @@ mod tests {
         MoeLaunch { kv_format: GqaRowServingLayout::Bf16, ..launch() }.check().unwrap();
         for (refused, words) in [
             (MoeLaunch { gpus: 1, ..launch() }, "two RTX"),
-            (MoeLaunch { fitq2: true, ..launch() }, "Step 2b"),
-            (MoeLaunch { original_core: false, ..launch() }, "Step 2b"),
-            (MoeLaunch { kv_format: GqaRowServingLayout::I4mr, ..launch() }, "Step 2b"),
-            (MoeLaunch { kv_format: GqaRowServingLayout::I8, ..launch() }, "Step 2b"),
-            (MoeLaunch { decode_rows: 128, ..launch() }, "Step 2b"),
+            (MoeLaunch { fitq2: true, ..launch() }, "native FITQ 2.0"),
+            (MoeLaunch { original_core: false, ..launch() }, "MC compact core views"),
+            (MoeLaunch { kv_format: GqaRowServingLayout::I4mr, ..launch() }, "integer/BMS KV caches"),
+            (MoeLaunch { kv_format: GqaRowServingLayout::I8, ..launch() }, "integer/BMS KV caches"),
+            (MoeLaunch { decode_rows: 128, ..launch() }, "DECODE_ROWS > 64"),
         ] {
             let error = refused.check().unwrap_err().to_string();
-            assert!(error.contains("ATTENTION_PLACEMENT=heads") && error.contains(words), "{error}");
+            assert!(
+                error.contains("ATTENTION_PLACEMENT=heads") && error.contains(words)
+                    && !error.contains("Step 2") && !error.contains("#1595"),
+                "{error}"
+            );
         }
     }
 

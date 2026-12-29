@@ -637,7 +637,7 @@ fn validate_moe_startup_args_for(
                 cfg,
                 gpus: rtx,
                 kv_format: args.kv_format,
-                decode_rows: engine::DECODE_ROWS,
+                decode_rows: args.decode_rows.as_option().map_or(engine::DECODE_ROWS, |rows| rows as usize),
                 original_core: args.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
                 fitq2: false,
             }
@@ -5602,10 +5602,11 @@ mod head_split_launch_tests {
         ])?;
         assert!(validate_moe_startup_args_for(&single_args, &cfg, MountMode::DirectMount, MoeStartupMode::Public).is_err());
 
-        for bad in [
-            vec!["--local-experts", "--core-view", "k8-compact"],
-            vec!["--local-experts", "--gqa-kv-cache", "i4"],
-            vec!["--local-experts", "--gqa-kv-cache", "i4mr"],
+        for (bad, expect) in [
+            (vec!["--local-experts", "--core-view", "k8-compact"], "MC compact core views"),
+            (vec!["--local-experts", "--gqa-kv-cache", "i4"], "integer/BMS KV caches"),
+            (vec!["--local-experts", "--gqa-kv-cache", "i4mr"], "integer/BMS KV caches"),
+            (vec!["--local-experts", "--decode-rows", "128"], "DECODE_ROWS > 64"),
         ] {
             let mut argv = vec![
                 "serve", "--snapshot", "/absent", "--native-lib", "/absent/native.so",
@@ -5615,7 +5616,12 @@ mod head_split_launch_tests {
             let args = parse(&argv)?;
             let err = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount, MoeStartupMode::Public)
                 .err().unwrap_or_else(|| panic!("expected refusal for {bad:?}"));
-            assert!(err.to_string().contains("#1595") || err.to_string().contains("head split"), "{bad:?}: {err:#}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ATTENTION_PLACEMENT=heads") && msg.contains(expect)
+                    && !msg.contains("Step 2") && !msg.contains("#1595"),
+                "{bad:?}: {msg}"
+            );
         }
         Ok(())
     }

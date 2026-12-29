@@ -124,7 +124,7 @@ pub(super) fn build_shape(
         live_core: opts.decode_graph_buckets == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::On,
         prefill_rows,
         prefill_waves,
-        decode_rows: DECODE_ROWS,
+        decode_rows: usize::try_from(opts.decode_rows).unwrap_or(DECODE_ROWS),
         separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
         sequences: u32::try_from(opts.resolved_state_slots(cfg.family_id())).unwrap_or(u32::MAX),
@@ -243,7 +243,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 cfg,
                 gpus,
                 kv_format: opts.qwen_kv,
-                decode_rows: DECODE_ROWS,
+                decode_rows: usize::try_from(opts.decode_rows).unwrap_or(DECODE_ROWS),
                 original_core: input.checkpoint().core_view()
                     == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
                 fitq2: false,
@@ -252,7 +252,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 return refused(
                     report,
                     error.to_string(),
-                    "Use ATTENTION_PLACEMENT=auto or layers, or 2 RTX with CORE_VIEW=original and GQA_KV_CACHE=fp8 or bf16.",
+                    "Use ATTENTION_PLACEMENT=auto or layers, or 2 RTX with CORE_VIEW=original, GQA_KV_CACHE=fp8 or bf16, and DECODE_ROWS <= 64.",
                 );
             }
             AttentionPlacement::Heads

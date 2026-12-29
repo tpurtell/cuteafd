@@ -1813,6 +1813,9 @@ pub struct Qwen4Engine<'a> {
     pub(super) census_owners: Vec<super::graph_census::CensusOwner>,
     /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
     pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader_placement::placement::graph_reserve::Resolved>>,
+    /// Test-only override for BF16 target head mode on CPU fixtures that omit `launch_tensor_invariant`.
+    #[cfg(test)]
+    pub(super) target_head_override: Option<crate::shared::target_head::TargetHead>,
     /// The bounded graph cache is configured for this launch: lazy exact-row
     /// capture and miss accounting are on. Cleared only by `--decode-graphs false`.
     graph_capture: Cell<bool>,
@@ -2565,6 +2568,8 @@ impl<'a> Qwen4Engine<'a> {
             graphs: RefCell::new(graphs),
             use_graphs: true, bucketed: false, last_verify: LastVerify::default(), live_rows_ptr: Cell::new(std::ptr::null_mut()),
             census_owners: Vec::new(), moe_graph_reserves: None,
+            #[cfg(test)]
+            target_head_override: None,
             graph_capture: Cell::new(false),
             graph_cycles: RefCell::new(None),
             graph_warmed: Cell::new(false),
@@ -2599,10 +2604,7 @@ impl<'a> Qwen4Engine<'a> {
         let shape = self.graph_shape();
         let mut reserves = Vec::new();
         for (owner, bank) in self.graphs.borrow_mut().iter_mut().enumerate() {
-            let resolved = if self.half.is_some() {
-                if self.use_graphs { cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_heads_resolve_reserve(owner).map_err(anyhow::Error::msg)? }
-                else { cuteafd_loader_placement::placement::graph_reserve::disabled(owner) }
-            } else if self.cfg.architecture == Qwen4Architecture::Moe {
+            let resolved = if self.cfg.architecture == Qwen4Architecture::Moe {
                 if !self.use_graphs {
                     cuteafd_loader_placement::placement::graph_reserve::disabled(owner)
                 } else {
@@ -2611,6 +2613,9 @@ impl<'a> Qwen4Engine<'a> {
                     )?;
                     *admitted.get(owner).context("Qwen4 MoE graph reserve missing for attention owner")?
                 }
+            } else if self.half.is_some() {
+                if self.use_graphs { cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_heads_resolve_reserve(owner).map_err(anyhow::Error::msg)? }
+                else { cuteafd_loader_placement::placement::graph_reserve::disabled(owner) }
             } else {
                 cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
                     .map_err(anyhow::Error::msg)?
@@ -5675,7 +5680,11 @@ impl<'a> Qwen4Engine<'a> {
         match &self.weights.head {
             // SAFETY: `x` holds `rows` head inputs; the head and the logits rows are live buffers of these shapes.
             Qwen4Head::Bf16(head) => unsafe {
-                crate::shared::target_head::launch(crate::shared::target_head::TargetHead::configured(), w.head.as_ref().context("BF16 head not constructed")?,
+                #[cfg(test)]
+                let mode = self.target_head_override.unwrap_or_else(crate::shared::target_head::TargetHead::configured);
+                #[cfg(not(test))]
+                let mode = crate::shared::target_head::TargetHead::configured();
+                crate::shared::target_head::launch(mode, w.head.as_ref().context("BF16 head not constructed")?,
                     x.cast_const(), head.buffer.ptr.cast_const(), Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4).ptr.cast(), rows, self.execution_stream())
             },
             Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => self.compact_logits(w, x, rows),
