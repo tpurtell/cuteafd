@@ -116,6 +116,9 @@ pub struct EngineArgs {
     pub draft_kv_cache: WindowedPlaneKvLayout,
     #[command(flatten)]
     pub media: still::Options,
+    /// Physical Spark ranks in the deployment's vision peer order.
+    #[arg(long, value_delimiter = ',', hide = true)]
+    pub vision_peer_ranks: Vec<usize>,
     #[command(flatten)]
     pub prefix: PrefixArgs,
     #[command(flatten)]

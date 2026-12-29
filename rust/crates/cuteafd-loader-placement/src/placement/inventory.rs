@@ -216,7 +216,7 @@ impl CodeAllowance {
 pub fn loaded_code_allowance(program_family: &str, _experts: &str, split: bool, _rank: u8,
     arch: &ArchContext, programs: Option<&ProgramSet>) -> CodeAllowance {
     // Migrated families keep BLAS and driver storage in disjoint typed owners.
-    if matches!(loaded_code_family(program_family), "glmf" | "glmf-k6" | "kimik3" | "qwen4" | "qwen4moe" | "mimo" | "muse" | "step5" | "dsv4" | "ergo") {
+    if matches!(loaded_code_family(program_family), "glmf" | "glmf-k6" | "glm54" | "kimik3" | "qwen4" | "qwen4moe" | "mimo" | "muse" | "step5" | "dsv4" | "ergo") {
         return CodeAllowance { bytes: if loaded_code_family(program_family) == "step5" {
             programs.map_or(32 * MIB, ProgramSet::module_bytes)
         } else {
@@ -1211,7 +1211,7 @@ mod tests {
         let arch = &ARCH_CONTEXTS[1];
         let programs = ProgramSet::from_names(&["mimo", "qwen4", "dsv4f", "glmf", "kimik3"],
             ["mimo_decode", "qwen4_decode", "dsv4f_decode", "glmf_decode", "kimik3_decode"]);
-        for family in ["mimo", "mimop2", "qwen4", "glmf", "glmf-k6", "kimik3", "muse"] {
+        for family in ["mimo", "mimop2", "qwen4", "glmf", "glmf-k6", "glm54", "kimik3", "muse"] {
             for package in ["fp8", "exl3", "none", "unmeasured"] {
                 for (split, rank) in [(false, 0), (true, 0), (true, 1)] {
                     let code = loaded_code_allowance(family, package, split, rank, arch, Some(&programs));
