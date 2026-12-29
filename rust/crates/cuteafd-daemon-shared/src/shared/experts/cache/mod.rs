@@ -495,6 +495,19 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             ..Default::default()
         };
         telemetry.current_epoch = master.global_epoch().0;
+        // Every uncommitted `ReadySwapCommit` holds a reserved `(fc1, fc2)` bundle taken from
+        // `master`'s per-layer free pools, whose total count of non-resident slots is conserved
+        // across swaps. Pre-sizing to that exact upper bound keeps `ready_commits` growth off
+        // the serving path (unpinned promotions, pinned deferrals, and commit retries alike).
+        let ready_commits_cap: usize = master
+            .layers()
+            .map(|(_, layer)| {
+                let free_fc1: usize = layer.fc1_free.iter().map(VecDeque::len).sum();
+                let free_fc2: usize = layer.fc2_free.iter().map(VecDeque::len).sum();
+                free_fc1.min(free_fc2)
+            })
+            .sum::<usize>()
+            .max(staging_slots);
         Ok(Self {
             policy,
             master,
@@ -508,7 +521,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             transport_down,
             cancelling_quarantine_ns: DEFAULT_CANCELLING_QUARANTINE_NS,
             next_promotion_id: 1,
-            ready_commits: VecDeque::new(),
+            ready_commits: VecDeque::with_capacity(ready_commits_cap),
             telemetry,
         })
     }

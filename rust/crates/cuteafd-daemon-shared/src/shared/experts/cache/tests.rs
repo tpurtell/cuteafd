@@ -2693,6 +2693,11 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     }
 
     let mut coord = make_coordinator(2, 4)?;
+    let init_ready_cap = coord.ready_commits.capacity();
+    assert!(
+        init_ready_cap >= 4,
+        "ready_commits must be pre-sized at coordinator init (got {init_ready_cap})"
+    );
     let mut spec_state = ToyModelState::initial(&[1, 4, 2]);
     let mut serial_state = spec_state.clone();
     let mut anchor = 3u32;
@@ -2923,6 +2928,11 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     assert!(coord.master().layer(4).unwrap().is_resident(4));
     assert_eq!(coord.telemetry().active_map_pins, 0);
     assert_eq!(coord.ready_commit_count(), 0);
+    assert_eq!(
+        coord.ready_commits.capacity(),
+        init_ready_cap,
+        "ready_commits must never reallocate on the serving path across pinned/unpinned rounds"
+    );
     assert_eq!(coord.master().retiring_count(), 0);
     for (_, layer) in coord.master().layers() {
         layer.validate()?;
@@ -3071,5 +3081,9 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     assert_eq!(layer3.decode_bundle(5)?, Some(reserved_bundle));
     assert_eq!(layer3.resident_experts().len() + layer3.fc1_free[0].len(), layer3.fc1_caps[0]);
     assert_eq!(layer3.resident_experts().len() + layer3.fc2_free[0].len(), layer3.fc2_caps[0]);
+    assert!(
+        coord.ready_commits.capacity() >= 4,
+        "ready_commits must be pre-sized at init without growing on the serving path"
+    );
     Ok(())
 }
