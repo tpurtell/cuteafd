@@ -834,6 +834,32 @@ impl TracedSelectBatch {
         self.raw_forced.get(sequence_index).map_or(&[], Vec::as_slice)
     }
 
+    /// Transfer the row masks to the terminal while keeping the pre-stop
+    /// summaries in sequence order for commit and replay tracing.
+    pub fn into_parts(self) -> (SelectBatch, Vec<bool>, Vec<Vec<Option<u32>>>) {
+        (self.batch, self.raw_all_masks_none, self.raw_forced)
+    }
+
+    /// For terminals that abort the uncommitted round on a request error.
+    /// Keep the original grammar error for the caller to attribute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_sequence_with_stop(
+        &mut self,
+        sampling: TargetSamplingParams,
+        constraint: Option<&crate::shared::constraints::State<'_>>,
+        input: &[u32],
+        first_position: u64,
+        vocab: usize,
+        stop_token_ids: &[u32],
+        generated: usize,
+        policy: cuteafd_core::StopPolicy,
+    ) -> Result<()> {
+        let base = self.batch.rows.len();
+        self.batch.push_sequence(sampling, constraint, input, first_position)?;
+        self.trace_and_mask(base, vocab, stop_token_ids, generated, policy);
+        Ok(())
+    }
+
     /// Delegate to [`SelectBatch::push_sequence_isolated`] + [`cuteafd_core::StopPolicy::apply_logit_mask`],
     /// recording raw grammar mask summaries before stop masking alters `row.mask`.
     #[allow(clippy::too_many_arguments)]
@@ -850,29 +876,29 @@ impl TracedSelectBatch {
     ) -> Option<String> {
         let base = self.batch.rows.len();
         let poisoned = self.batch.push_sequence_isolated(sampling, constraint, input, first_position);
-        let all_none = poisoned.is_none() && self.batch.rows[base..].iter().all(|row| row.mask.is_none());
-        self.raw_all_masks_none.push(all_none);
-        if self.trace_forced {
-            let forced = if poisoned.is_none() {
-                self.batch.rows[base..]
-                    .iter()
-                    .map(|row| {
-                        row.mask
-                            .as_deref()
-                            .and_then(|m| crate::shared::constraints::single_allowed_token(m, vocab))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            self.raw_forced.push(forced);
+        if poisoned.is_none() {
+            self.trace_and_mask(base, vocab, stop_token_ids, generated, policy);
+        } else {
+            self.raw_all_masks_none.push(false);
+            if self.trace_forced { self.raw_forced.push(Vec::new()); }
         }
-        if poisoned.is_none() && policy.any_row_logit_masked(generated, input.len()) {
-            for (j, row) in self.batch.rows[base..].iter_mut().enumerate() {
+        poisoned
+    }
+
+    fn trace_and_mask(&mut self, base: usize, vocab: usize, stop_token_ids: &[u32],
+        generated: usize, policy: cuteafd_core::StopPolicy) {
+        let rows = &mut self.batch.rows[base..];
+        self.raw_all_masks_none.push(rows.iter().all(|row| row.mask.is_none()));
+        if self.trace_forced {
+            self.raw_forced.push(rows.iter().map(|row| {
+                row.mask.as_deref().and_then(|m| crate::shared::constraints::single_allowed_token(m, vocab))
+            }).collect());
+        }
+        if policy.any_row_logit_masked(generated, rows.len()) {
+            for (j, row) in rows.iter_mut().enumerate() {
                 row.mask = policy.apply_logit_mask(row.mask.take(), vocab, stop_token_ids, generated + j);
             }
         }
-        poisoned
     }
 }
 

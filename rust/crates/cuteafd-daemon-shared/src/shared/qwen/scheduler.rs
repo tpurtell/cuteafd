@@ -5214,8 +5214,6 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     engine.pump_expert_transfers()?;
     let timer = Instant::now();
     let want_forced_trace = trace.is_some();
-    let mut raw_all_masks_none = vec![true; sequences.len()];
-    let mut raw_forced: Vec<Vec<Option<u32>>> = Vec::new();
     // Probed and unprobed rows share this one served (graphed) step: a probe
     // only reads its rows' logits back after the step, on the step's stream.
     let step = engine.verify_device_async(&mut rows, spec, cache.pool()).await;
@@ -5230,17 +5228,14 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                     a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1,
                     geometry.vocab_size, &a.job.stop_token_ids, a.generated, a.job.stop_policy(),
                 );
-                raw_all_masks_none[i] = batch.raw_all_masks_none(i);
             }
-            if want_forced_trace {
-                raw_forced = (0..sequences.len()).map(|i| batch.raw_forced_tokens(i).to_vec()).collect();
-            }
-            Ok((selector.select(&logits, &batch.batch)?, logits))
+            let (batch, raw_all_masks_none, raw_forced) = batch.into_parts();
+            Ok((selector.select(&logits, &batch)?, logits, raw_all_masks_none, raw_forced))
         }));
     let elapsed = timer.elapsed().as_secs_f64();
     lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec), spec, 1e3 * elapsed);
     lane.verify_s += elapsed;
-    let (selected, logits) = match lanes::check_drain(engine.library(), step) {
+    let (selected, logits, raw_all_masks_none, raw_forced) = match lanes::check_drain(engine.library(), step) {
         Ok(step) => step,
         Err(error) if error.is::<lanes::UnprovenDrain>() => return Err(error),
         Err(error) => {
