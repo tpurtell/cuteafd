@@ -4669,6 +4669,60 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn mul1_prefill_warnings_follow_admitted_owners() -> Result<()> {
+        use crate::plan::{families::qwen4_moe::measured::ServingCell, testing};
+        use cuteafd_loader_placement::{formats::mul1_prefill::Precision, plan::{checkpoint::{CheckpointView, CoreView},
+            fitq_decode, fitq_prefill::Request}};
+        let dir = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_snapshot(dir.path(), "mul1", 4);
+        let view = CoreView::K6Compact;
+        let selected = CheckpointView::select(dir.path(), view)?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+        let model = Model::open_view(dir.path(), view)?;
+        let mut dense = testing::qwen4_moe_compact_programs(model.compact_core().unwrap());
+        dense["families"]["dense_trellis_k6"]["v41_programs"] = json!(["v41_h128_ingress_bf16", "v41_staged_ingress",
+            "v41_h128_quant_a8", "v41_mul1_unpack_k6_s1", "v41_prefill_unpacked_bf16", "v41_prefill_a16_k6_s1_bf16",
+            "v41_prefill_a8_k6_s1_bf16"]);
+        let kit = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit_with(kit.path(), true, Some(&dense))?;
+        testing::install_qwen4_moe_exl3_exports(&manifest, cuteafd_loader_io::Exl3Codebook::Mul1, [4, 5], true);
+        let (expert, core) = ProgramKit::beside(&manifest).context("fixture kit")?.open_with_native_lib(true, Some(&lib))?;
+        let catalog = input.expert_catalog()?;
+        for (mode, sparks, precision, routed) in [
+            ("auto", 0, Precision::A16, false),
+            ("core:int8,rtx:exact", 0, Precision::A8, false),
+            ("core:exact,rtx:int8", 0, Precision::A16, true),
+            ("core:exact,rtx:int8", 1, Precision::A16, false),
+        ] {
+            let request = mode.parse::<Request>().map_err(anyhow::Error::msg)?;
+            let onboard = if sparks == 0 { 40 } else { 0 };
+            let mut s = text(1, sparks, Some(onboard), false, 2048, 1, GqaRowServingLayout::Fp8);
+            s.mount_mode = MountMode::DirectMount;
+            let compact = CompactCore::read(&model, &manifest, request.core_prefill(), vec![188], None, false)?.unwrap();
+            let experts = Exl3Experts::read(catalog, Some(&manifest), 40, 1, s.prefill_rows, request)?
+                .with_sparks(catalog, Some(&manifest), sparks, s.prefill_rows, 1, s.decode_rows, s.mount_mode, request)?;
+            let recipe = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, code(&s), BlasHead::Native)?
+                .with_exl3_experts(experts)?.with_compact_core(compact)?;
+            let exec = recipe.execution(&recipe.admit()?)?;
+            assert_eq!(exec.onboard_layers.len(), onboard);
+            assert_eq!(exec.compact.as_ref().unwrap().ranks[0].projections[1].mul1().unwrap().precision, precision);
+            let cell = ServingCell { config: &input.checkpoint().config, core: view, rtx: 1, sparks, speculator: "off",
+                kv: s.kv_format, fitq_prefill: request.fitq_core(), fitq_decode: fitq_decode::Decode::EXACT, vision: false };
+            let warnings = cell.unmeasured_for_execution(&exec, request);
+            if mode == "auto" {
+                assert!(warnings.is_empty());
+                continue;
+            }
+            assert_eq!(warnings.iter().map(|w| w.area).collect::<Vec<_>>(), ["fidelity", "prefix_cache"]);
+            for warning in warnings {
+                assert_eq!(warning.cell.contains("mul1-core-prefill=int8"), precision == Precision::A8);
+                assert_eq!(warning.cell.contains("mul1-rtx-prefill=int8"), routed);
+            }
+        }
+        Ok(())
+    }
+
     fn b15_shape() -> Shape {
         Shape {
             graphs: true,
