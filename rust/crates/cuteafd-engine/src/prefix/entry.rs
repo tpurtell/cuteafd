@@ -86,6 +86,10 @@ pub(crate) struct Entry<M> {
 pub(crate) struct Order {
     /// Spare while this snapshot is retained: the newer prompt of its conversation, or the better one of its pair.
     pub yields_to: Option<EntryId>,
+    /// It yields to a newer prompt, not to the other one of its pair.
+    pub older_turn: bool,
+    /// The longest it lay idle before a request resumed from it, until a prompt that goes on from it is stored.
+    pub idle: u64,
     /// A later prompt went on from here.
     pub continued: bool,
     /// More than one did (a system prompt, a fork, an edited message): never spare for being an older turn.
@@ -97,6 +101,11 @@ pub(crate) struct Order {
 }
 
 impl<M> Entry<M> {
+    /// A request resumes from it at `clock`.
+    pub fn resumed(&mut self, clock: u64) {
+        self.order.idle = self.order.idle.max(clock - self.last_use);
+        self.last_use = clock;
+    }
     /// The end of a request's prompt. A point inside one, or a cancelled prefill, has nothing that follows it.
     pub fn ends_prompt(&self) -> bool {
         self.kind == SnapshotKind::Prompt && self.after.serves(false)

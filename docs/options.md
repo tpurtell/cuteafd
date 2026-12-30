@@ -2106,8 +2106,14 @@ never raise it by themselves, because 2048 MiB hold more marks than they use. `c
 
 ### Which prefix mark goes first
 
-Nothing is dropped while marks are free. When they run out, or a bank is full, the least recently used spare mark goes, and
-without a spare one the least recently used of all. Spare are:
+Nothing is dropped while marks are free. When they run out, or a bank is full:
+
+1. The least recently used mark goes if it has been idle longer than each of the latest follow-ups took to come back, counted
+   in uses of the cache. Its conversation is over. Follow-ups that found their mark gone count too.
+2. Otherwise every mark may still be needed, and the least recently used spare one goes, answers of older turns before all
+   other spare marks. Without a spare one it is the least recently used of all.
+
+Spare are:
 
 - the marks of older turns, once the conversation has a newer prompt mark. A mark that more than one prompt went on from
   (a system prompt, a fork, an edited message) is never spare for this reason.
@@ -2115,8 +2121,15 @@ without a spare one the least recently used of all. Spare are:
   of the conversation went on from an answer. A client that leaves out the reasoning of earlier turns only ever matches the
   prompt.
 
-The price: a conversation whose first answer mark went before its second request computes each answer again, though never the
-whole prompt, as long as marks stay short. When the pool runs out of pages, the least recently used snapshot goes, spare or not.
+When the pool runs out of pages, the least recently used snapshot goes, spare or not.
+
+Limits:
+
+- With more live conversations than half the marks, a conversation whose first answer mark went before its second request
+  can compute each answer again, though not the whole prompt.
+- An answer that was cut off while the model was still thinking has no text. A client that leaves out the reasoning sends it
+  back as an empty message, which some prompt formats drop. The next prompt then differs from the last one before its end and
+  matches neither of its marks.
 
 ### Snapshots without prefix marks
 
