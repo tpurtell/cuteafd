@@ -1457,45 +1457,47 @@ pub(super) fn with_runtime<T>(
         run_solve(settings.clone(), solve_budgets.clone(), &mut resolved)?;
     let mut spark_kv_plan = if kv_tier_plan_mode.uses_spark() {
         let components = recipe::spark_kv_components(cfg, ranks, resolved.kv.dsa)?;
-        let initial = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &solved,
-            peers.len(),
-            cache::PAGE_ROWS as u16,
-            &components,
-            None,
-        )?;
-        let exact = Some(
-            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                kv_tier_plan_mode,
-                raw_host_quota,
-                explicit_host_budget,
-                initial.runtime_capacity_units()?,
-                host_geom,
-                kv_tier_entries,
-                kv_tier_min_tokens,
-            )
-            .context("NemoChonk KV_TIER exact host vault sizing")?,
-        );
-        if exact != kv_tier_host {
+        let mut converged = None;
+        for _ in 0..3 {
+            let spark_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &solved,
+                peers.len(),
+                cache::PAGE_ROWS as u16,
+                &components,
+                None,
+            )?;
+            let exact = Some(
+                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    kv_tier_plan_mode,
+                    raw_host_quota,
+                    explicit_host_budget,
+                    spark_plan.runtime_capacity_units()?,
+                    host_geom,
+                    kv_tier_entries,
+                    kv_tier_min_tokens,
+                )
+                .context("NemoChonk KV_TIER exact host vault sizing")?,
+            );
+            if exact == kv_tier_host {
+                converged = Some(spark_plan);
+                break;
+            }
             kv_tier_host = exact;
             settings.kv_tier_host = kv_tier_host;
-            let res = run_solve(settings, solve_budgets, &mut resolved)?;
+            let res = run_solve(settings.clone(), solve_budgets.clone(), &mut resolved)?;
             settings = res.0;
             solved = res.1;
             no_onboard = res.2;
             vision_placement = res.3;
             placed = res.4;
             partial_cache = res.5;
-            Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                &solved,
-                peers.len(),
-                cache::PAGE_ROWS as u16,
-                &components,
-                None,
-            )?)
-        } else {
-            Some(initial)
         }
+        Some(converged.with_context(|| {
+            format!(
+                "NemoChonk KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+                kv_tier_plan_mode.label()
+            )
+        })?)
     } else {
         None
     };

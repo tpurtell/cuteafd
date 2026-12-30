@@ -56,6 +56,9 @@ pub struct FactsRequest<'a> {
     pub prefix_entries: u64,
     pub prefix_mark_budget: u64,
     pub prefix_slots: Option<u64>,
+    /// Minimum prefix snapshot length in tokens (`--prefix-cache-min-tokens`; `None` uses
+    /// `DEFAULT_KV_TIER_MIN_TOKENS = 64` for offline `cuteafd plan`).
+    pub prefix_min_tokens: Option<u64>,
     pub replies: SparkReplyFormats,
     pub decode_graphs: bool,
     pub expert_usage: bool,
@@ -190,7 +193,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
                 request.target_pool_tokens,
                 geometry,
                 request.prefix_entries,
-                None,
+                request.prefix_min_tokens,
             )
             .context("Ling-3.3-flash KV_TIER host vault sizing")?,
         )
@@ -312,12 +315,72 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         raw_host_quota_bytes: raw_quota,
         host_geometry: geometry,
         prefix_entries: request.prefix_entries,
+        prefix_min_tokens: request.prefix_min_tokens,
         kv_tier_host,
         budgets,
         resident_weight_limit: request.resident_weight_limit,
         partial_expert_cache: None,
         dmabuf_kv: request.kv_tier.uses_spark(),
     })
+}
+
+/// Converges `inputs.kv_tier_host`, `inputs.host_prefix.quota_bytes`, `admitted.solved`, and
+/// the solved `#1519` `SparkKvTierPlan` using the final post-admission Spark capacity units and
+/// `inputs.prefix_min_tokens` BEFORE publishing or allocating any runtime state.
+pub fn finalize_kv_tier_host_with_readmit<T>(
+    mut inputs: Ling33Inputs,
+    mut admitted: Admitted,
+    mut extra: T,
+    kv_tier: cuteafd_core::prefix::KvTierPlanMode,
+    explicit_host_budget: bool,
+    target_pool_tokens: Option<u64>,
+    mut readmit: impl FnMut(Ling33Inputs) -> Result<(Ling33Inputs, Admitted, T)>,
+) -> Result<(
+    Ling33Inputs,
+    Admitted,
+    T,
+    Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
+)> {
+    if !kv_tier.uses_spark() {
+        return Ok((inputs, admitted, extra, None));
+    }
+    let unit_rows = (PAGE_ROWS * INDEX_RATIO) as u16;
+    for _ in 0..3 {
+        let components = inputs.spark_kv_components()?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            inputs.sparks,
+            unit_rows,
+            &components,
+            target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
+                kv_tier.label()
+            )
+        })?;
+        let exact_host = inputs.exact_kv_tier_host_plan(
+            kv_tier,
+            explicit_host_budget,
+            spark_kv_plan.runtime_capacity_units()?,
+        )?;
+        if inputs.kv_tier_host == exact_host {
+            return Ok((inputs, admitted, extra, Some(spark_kv_plan)));
+        }
+        inputs.kv_tier_host = exact_host;
+        if let Some(plan) = exact_host {
+            inputs.host_prefix.quota_bytes = plan.total_pinned_bytes;
+        }
+        let (refined_inputs, refined_admitted, refined_extra) = readmit(inputs)?;
+        inputs = refined_inputs;
+        admitted = refined_admitted;
+        extra = refined_extra;
+    }
+    anyhow::bail!(
+        "Ling-3.3-flash KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+        kv_tier.label()
+    )
 }
 
 const SMALL_PACKAGE_BITS: f64 = 2.6;

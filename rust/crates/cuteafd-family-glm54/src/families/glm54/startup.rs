@@ -59,6 +59,9 @@ pub struct Planned {
     pub inputs: Glm54Inputs,
     pub admitted: Admitted,
     pub prefill: PrefillPlan,
+    /// Finalized `#1519` Spark KV-tier vault plan converged with `inputs.kv_tier_host` and
+    /// `admitted.solved` BEFORE publishing or allocation (`None` when `KV_TIER` does not use Spark).
+    pub spark_kv_plan: Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
 }
 
 /// Checks the package and every program of the launch from their files. `sms` are the SMs of each card.
@@ -89,39 +92,90 @@ impl Planned {
         let home = if launch.shape.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
         let draft = args.draft.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home, context_slots: args.context_slots(),
             sequences: args.draft_sequences, fp8: args.draft_fp8, kv_cache: args.draft_kv_cache, sms: *sms.last().context("a card")? as usize })).transpose()?;
+        let kv_tier_mode = args.prefix.kv_tier.into_plan_mode();
+        let explicit_host_budget = matches!(args.prefix.host_cache_bytes, HostBudget::Bytes(_));
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
-            prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
+            prefix_mark_budget: args.mark_budget()?, prefix_slots: None,
+            prefix_min_tokens: Some(args.prefix.prefix_cache_min_tokens as u64), replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()),
-            kv_tier: args.prefix.kv_tier.into_plan_mode() })?;
+            kv_tier: kv_tier_mode })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let swap = admission::ExpertSwapOptions {
             boundary: args.expert_swap_boundary,
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
         };
-        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
-            Ok(small) => anyhow::anyhow!("GLM-5.4 does not fit: {small}. {}", small.remedy),
-            Err(error) => error,
-        })?;
-        Ok(Self { launch, inputs, admitted, prefill })
+        let run_admit = |inputs| {
+            admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
+                Ok(small) => anyhow::anyhow!("GLM-5.4 does not fit: {small}. {}", small.remedy),
+                Err(error) => error,
+            })
+        };
+        let (inputs, admitted) = run_admit(inputs)?;
+        let (inputs, admitted, spark_kv_plan) = admission::finalize_kv_tier_host_with_readmit(
+            inputs,
+            admitted,
+            kv_tier_mode,
+            explicit_host_budget,
+            None,
+            run_admit,
+        )?;
+        Ok(Self { launch, inputs, admitted, prefill, spark_kv_plan })
     }
 
     /// Physical layers whose experts are on the cards.
     pub fn on_cards(&self) -> Vec<usize> { fitq2::layers(&self.inputs.routed, self.admitted.placement.onboard_layers, true) }
     pub fn on_sparks(&self) -> Vec<usize> { fitq2::layers(&self.inputs.routed, self.admitted.placement.onboard_layers, false) }
 
-    fn prepare_transfer(&mut self, policy: push::PushPolicy, ids: &[i32]) -> Result<Option<group::Transfer>> {
+    fn prepare_transfer(&mut self, args: &EngineArgs, policy: push::PushPolicy, ids: &[i32]) -> Result<Option<group::Transfer>> {
+        let kv_tier_mode = args.prefix.kv_tier.into_plan_mode();
+        let explicit_host_budget = matches!(args.prefix.host_cache_bytes, HostBudget::Bytes(_));
         Ok(policy.plan(|| {
             ensure!(!self.on_sparks().is_empty(), "GLM-5.4 SparkNest push requires routed layers on Sparks");
-            match ids {
+            let mut transfer = match ids {
                 &[id] => self.admit_transfer([id]).map(group::Transfer::Single),
                 &[a, b] => self.admit_transfer([a, b]).map(group::Transfer::Pair),
                 _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
+            }?;
+            if kv_tier_mode.uses_spark() {
+                for _ in 0..3 {
+                    let components = self.inputs.spark_kv_components()?;
+                    let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                        &self.admitted.solved,
+                        self.inputs.sparks,
+                        cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS as u16,
+                        &components,
+                        None,
+                    )?;
+                    let exact_host = self.inputs.exact_kv_tier_host_plan(
+                        kv_tier_mode,
+                        explicit_host_budget,
+                        spark_kv_plan.runtime_capacity_units()?,
+                    )?;
+                    if self.inputs.kv_tier_host == exact_host {
+                        self.spark_kv_plan = Some(spark_kv_plan);
+                        return Ok(transfer);
+                    }
+                    self.inputs.kv_tier_host = exact_host;
+                    if let Some(plan) = exact_host {
+                        self.inputs.host_prefix.quota_bytes = plan.total_pinned_bytes;
+                    }
+                    transfer = match ids {
+                        &[id] => self.admit_transfer([id]).map(group::Transfer::Single),
+                        &[a, b] => self.admit_transfer([a, b]).map(group::Transfer::Pair),
+                        _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
+                    }?;
+                }
+                anyhow::bail!(
+                    "GLM-5.4 KV_TIER={} push transfer host vault admission failed to converge within 3 passes",
+                    kv_tier_mode.label()
+                );
             }
+            Ok(transfer)
         })?)
     }
 
@@ -271,7 +325,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, "fitq2", |_| &wanted)?;
     let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
     let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards, sparks, host }, spark_reply::requested())?;
-    let transfer = planned.prepare_transfer(main, &ids)?;
+    let transfer = planned.prepare_transfer(args, main, &ids)?;
     let solved = &planned.admitted.solved;
     planned.publish(args);
     reserve::log_plan(solved, ID);
@@ -384,23 +438,14 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         crate::shared::prefix::budget::HostBudget::Bytes(_)
     );
     if kv_tier_mode.uses_spark() {
-        let components = planned.inputs.spark_kv_components()?;
-        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            solved,
-            args.peers.len(),
-            cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS as u16,
-            &components,
-            None,
-        )?;
-        let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            kv_tier_mode.into_plan_mode(),
-            planned.inputs.raw_host_quota_bytes,
-            explicit_host_budget,
-            spark_kv_plan.runtime_capacity_units()?,
-            planned.inputs.host_geometry,
-            planned.inputs.prefix_entries,
-            Some(args.prefix.prefix_cache_min_tokens as u64),
-        )?;
+        let spark_kv_plan = planned
+            .spark_kv_plan
+            .as_ref()
+            .context("GLM-5.4 KV_TIER=spark|spark-ddr5 missing finalized SparkKvTierPlan from admission")?;
+        let planned_host_vault = planned
+            .inputs
+            .kv_tier_host
+            .context("GLM-5.4 KV_TIER=spark|spark-ddr5 missing finalized KvTierHostVaultPlan from admission")?;
         backend = backend.with_spark_kv_tier(
             crate::shared::prefix::SparkKvTierSpec {
                 library: Arc::clone(&library),
@@ -416,15 +461,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             Some(planned_host_vault),
         );
     } else if kv_tier_mode.is_enabled() {
-        let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            kv_tier_mode.into_plan_mode(),
-            planned.inputs.raw_host_quota_bytes,
-            explicit_host_budget,
-            0,
-            planned.inputs.host_geometry,
-            planned.inputs.prefix_entries,
-            Some(args.prefix.prefix_cache_min_tokens as u64),
-        )?;
+        let planned_host_vault = planned
+            .inputs
+            .kv_tier_host
+            .context("GLM-5.4 KV_TIER=host-ddr5 missing finalized KvTierHostVaultPlan from admission")?;
         backend = backend.with_planned_kv_tier_host(planned_host_vault);
     }
     if args.decode_graphs {
@@ -455,8 +495,8 @@ mod tests {
         use cuteafd_loader_plan::plan::MediaMode;
         let mut deployment = Deployment::new(2, MediaMode::Off)?;
         let planned = &mut deployment.planned;
-        assert!(planned.prepare_transfer(push::PushPolicy::Mount, &[0, 1])?.is_none());
-        let err = planned.prepare_transfer(push::PushPolicy::Required, &[0, 1]).err().context("accepted all-local push")?;
+        assert!(planned.prepare_transfer(&deployment.args, push::PushPolicy::Mount, &[0, 1])?.is_none());
+        let err = planned.prepare_transfer(&deployment.args, push::PushPolicy::Required, &[0, 1]).err().context("accepted all-local push")?;
         assert!(err.to_string().contains("requires routed layers on Sparks"), "{err:#}");
         Ok(())
     }

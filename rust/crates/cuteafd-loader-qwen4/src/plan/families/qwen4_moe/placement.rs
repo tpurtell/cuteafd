@@ -557,73 +557,76 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
             "Supply complete Qwen4 MoE owner facts."),
     };
-    // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV-tier vaults
-    // before evaluating Spark Remote Engram so both never double-allocate Spark leftovers.
-    let mut spark_kv_plan = if opts.kv_tier.uses_spark() {
-        let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
-            cfg,
-            &exec.owners,
-            false,
-            opts.qwen_kv,
-        ) {
-            Ok(components) => components,
-            Err(error) => {
-                return refused(
-                    report,
-                    format!("Qwen4 MoE Spark KV-tier component layout refused: {error:#}"),
-                    "Use a supported Qwen4 MoE KV format/layout or set KV_TIER=off.",
-                );
+    // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): finalize `#1519` Spark KV-tier vaults
+    // AND coordinator host vault admission before evaluating Spark Remote Engram so both never
+    // double-allocate Spark or host RAM.
+    let mut spark_kv_plan = None;
+    if opts.kv_tier.uses_spark() {
+        let mut converged = None;
+        for _ in 0..3 {
+            let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
+                cfg,
+                &exec.owners,
+                false,
+                opts.qwen_kv,
+            ) {
+                Ok(components) => components,
+                Err(error) => {
+                    return refused(
+                        report,
+                        format!("Qwen4 MoE Spark KV-tier component layout refused: {error:#}"),
+                        "Use a supported Qwen4 MoE KV format/layout or set KV_TIER=off.",
+                    );
+                }
+            };
+            let kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &known,
+                ranks,
+                crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+                &components,
+                opts.target_pool_tokens,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return refused(
+                        report,
+                        format!("Qwen4 MoE KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
+                        "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                    );
+                }
+            };
+            let spark_units = match kv_plan.runtime_capacity_units() {
+                Ok(units) => units,
+                Err(error) => {
+                    return refused(
+                        report,
+                        format!("Qwen4 MoE KV_TIER={} Spark capacity units refused: {error}", opts.kv_tier.label()),
+                        "Add Spark memory headroom or use KV_TIER=off.",
+                    );
+                }
+            };
+            let exact_kv_tier_host = match cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                opts.kv_tier,
+                exec.host.prefix_quota,
+                opts.host_cache_bytes.is_some(),
+                spark_units,
+                host_geom,
+                kv_tier_entries,
+                None,
+            ) {
+                Ok(plan) => Some(plan),
+                Err(error) => {
+                    return refused(
+                        report,
+                        format!("Qwen4 MoE KV_TIER={} exact host vault sizing refused: {error:#}", opts.kv_tier.label()),
+                        "Raise HOST_CACHE_BYTES or use KV_TIER=off.",
+                    );
+                }
+            };
+            if exact_kv_tier_host == kv_tier_host {
+                converged = Some(kv_plan);
+                break;
             }
-        };
-        match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &known,
-            ranks,
-            crate::serving_capacity::QWEN_UNIT_ROWS as u16,
-            &components,
-            opts.target_pool_tokens,
-        ) {
-            Ok(plan) => Some(plan),
-            Err(error) => {
-                return refused(
-                    report,
-                    format!("Qwen4 MoE KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
-                    "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
-                );
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(kv_plan) = &spark_kv_plan {
-        let spark_units = match kv_plan.runtime_capacity_units() {
-            Ok(units) => units,
-            Err(error) => {
-                return refused(
-                    report,
-                    format!("Qwen4 MoE KV_TIER={} Spark capacity units refused: {error}", opts.kv_tier.label()),
-                    "Add Spark memory headroom or use KV_TIER=off.",
-                );
-            }
-        };
-        let exact_kv_tier_host = match cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            opts.kv_tier,
-            exec.host.prefix_quota,
-            opts.host_cache_bytes.is_some(),
-            spark_units,
-            host_geom,
-            kv_tier_entries,
-            None,
-        ) {
-            Ok(plan) => Some(plan),
-            Err(error) => {
-                return refused(
-                    report,
-                    format!("Qwen4 MoE KV_TIER={} exact host vault sizing refused: {error:#}", opts.kv_tier.label()),
-                    "Raise HOST_CACHE_BYTES or use KV_TIER=off.",
-                );
-            }
-        };
-        if exact_kv_tier_host != kv_tier_host {
             kv_tier_host = exact_kv_tier_host;
             match solve_recipe(false, kv_tier_host) {
                 Ok((known2, exec2)) => {
@@ -632,22 +635,6 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                             known = known2;
                             exec = exec2;
                             devices = devices2;
-                            if let Ok(components) = crate::placement::families::qwen4::qwen4_spark_kv_components(
-                                cfg,
-                                &exec.owners,
-                                false,
-                                opts.qwen_kv,
-                            ) {
-                                if let Ok(refined) = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                                    &known,
-                                    ranks,
-                                    crate::serving_capacity::QWEN_UNIT_ROWS as u16,
-                                    &components,
-                                    opts.target_pool_tokens,
-                                ) {
-                                    spark_kv_plan = Some(refined);
-                                }
-                            }
                         }
                         Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
                             "Supply complete Qwen4 MoE owner facts."),
@@ -657,6 +644,16 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                     "Supported shapes are 1-2 RTX with 0-8 Sparks."),
             }
         }
+        spark_kv_plan = match converged {
+            Some(plan) => Some(plan),
+            None => {
+                return refused(
+                    report,
+                    format!("Qwen4 MoE KV_TIER={} host vault admission failed to converge within 3 refinement passes", opts.kv_tier.label()),
+                    "Add Spark/host headroom or use KV_TIER=off.",
+                );
+            }
+        };
     }
     let engram_ranks = if ranks > 0 { ranks } else { available_spark_ranks };
     let expert_ranks_active = ranks > 0 && exec.onboard_layers.len() < cfg.layers;
@@ -697,42 +694,106 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     };
     if engram_plan.is_spark() {
         match solve_recipe(true, kv_tier_host) {
-            Ok((known2, exec2)) => {
-                match build_devices(&known2) {
-                    Ok(mut devices2) => {
-                        if opts.kv_tier.uses_spark() {
-                            let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
-                                cfg,
-                                &exec2.owners,
-                                false,
-                                opts.qwen_kv,
-                            ) {
-                                Ok(components) => components,
+            Ok((mut known2, mut exec2)) => {
+                let mut post_engram_kv_plan = spark_kv_plan.clone();
+                let mut post_engram_host = kv_tier_host;
+                if opts.kv_tier.uses_spark() {
+                    let mut converged = false;
+                    for _ in 0..3 {
+                        let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
+                            cfg,
+                            &exec2.owners,
+                            false,
+                            opts.qwen_kv,
+                        ) {
+                            Ok(components) => components,
+                            Err(error) => {
+                                return refused(
+                                    report,
+                                    format!("Qwen4 MoE Spark KV-tier component layout refused: {error:#}"),
+                                    "Use a supported Qwen4 MoE KV format/layout or set KV_TIER=off.",
+                                );
+                            }
+                        };
+                        let next_kv = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                            &known2,
+                            ranks,
+                            crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+                            &components,
+                            opts.target_pool_tokens,
+                        ) {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                return refused(
+                                    report,
+                                    format!("Qwen4 MoE KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
+                                    "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                                );
+                            }
+                        };
+                        let refined_host = if exec2.host.prefix_quota > 0 {
+                            let units = match next_kv.runtime_capacity_units() {
+                                Ok(units) => units,
                                 Err(error) => {
                                     return refused(
                                         report,
-                                        format!("Qwen4 MoE Spark KV-tier component layout refused: {error:#}"),
-                                        "Use a supported Qwen4 MoE KV format/layout or set KV_TIER=off.",
+                                        format!("Qwen4 MoE KV_TIER Spark capacity units refused: {error:#}"),
+                                        "Check Spark vault layout or set KV_TIER=off.",
                                     );
                                 }
                             };
-                            spark_kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                                &known2,
-                                ranks,
-                                crate::serving_capacity::QWEN_UNIT_ROWS as u16,
-                                &components,
-                                opts.target_pool_tokens,
+                            match cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                                opts.kv_tier,
+                                exec2.host.prefix_quota,
+                                opts.host_cache_bytes.is_some(),
+                                units,
+                                host_geom,
+                                kv_tier_entries,
+                                None,
                             ) {
                                 Ok(plan) => Some(plan),
                                 Err(error) => {
                                     return refused(
                                         report,
-                                        format!("Qwen4 MoE KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
-                                        "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                                        format!("Qwen4 MoE KV_TIER post-Engram host vault refinement refused: {error:#}"),
+                                        "Raise HOST_CACHE_BYTES or set KV_TIER=off.",
                                     );
                                 }
-                            };
+                            }
+                        } else {
+                            None
+                        };
+                        post_engram_kv_plan = Some(next_kv);
+                        if refined_host == post_engram_host {
+                            converged = true;
+                            break;
                         }
+                        post_engram_host = refined_host;
+                        match solve_recipe(true, post_engram_host) {
+                            Ok((k3, e3)) => {
+                                known2 = k3;
+                                exec2 = e3;
+                            }
+                            Err(error) => {
+                                return refused(
+                                    report,
+                                    format!("Qwen4 MoE KV_TIER post-Engram refined host admission refused: {error:#}"),
+                                    "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.",
+                                );
+                            }
+                        }
+                    }
+                    if !converged {
+                        return refused(
+                            report,
+                            format!("Qwen4 MoE KV_TIER={} post-Engram host vault admission failed to converge within 3 passes", opts.kv_tier.label()),
+                            "Raise HOST_CACHE_BYTES or set KV_TIER=off.",
+                        );
+                    }
+                }
+                match build_devices(&known2) {
+                    Ok(mut devices2) => {
+                        spark_kv_plan = post_engram_kv_plan;
                         crate::plan::layout::engram::attach_spark_engram_items(&mut devices2, opts, &engram_plan);
                         known = known2;
                         exec = exec2;

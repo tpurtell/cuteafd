@@ -89,7 +89,7 @@ impl Case {
             launch: &launch, cards: admission::Cards::Planned(vec![96 << 30; gpus]), sparks: vec![115 << 30; sparks],
             explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision: MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: marks,
-            prefix_mark_budget: 0, prefix_slots: (marks > 0).then_some(marks), replies: Default::default(), decode_graphs: true,
+            prefix_mark_budget: 0, prefix_slots: (marks > 0).then_some(marks), prefix_min_tokens: None, replies: Default::default(), decode_graphs: true,
             expert_usage: false, resident_weight_limit: None,
             draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms, programs: &self.programs }),
             kv_tier: Default::default() })?;
@@ -262,7 +262,7 @@ fn measured(case: &Case, sparks: usize, drafts: bool, vision: MediaMode) -> (Lin
         launch: &launch, cards: admission::Cards::Measured(vec![card(101_973_491_712, 101_275_926_528), card(101_970_345_984, 101_262_295_040)]),
         sparks: vec![115 << 30; sparks], explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision,
         vision_replicas: 1, media_cache_bytes: None, host: SimulatedHost::raptor().host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
-        prefix_mark_budget: 0, prefix_slots: None, replies: Default::default(), decode_graphs: false,
+        prefix_mark_budget: 0, prefix_slots: None, prefix_min_tokens: None, replies: Default::default(), decode_graphs: false,
         expert_usage: false, resident_weight_limit: None,
         draft: drafts.then(|| DraftFacts { snapshot: &case.drafter, kv_cache: MlaKvLayout::Fp8, sms: &sms, programs: &case.programs }), kv_tier: Default::default() }).unwrap();
     let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();

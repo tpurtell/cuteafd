@@ -3027,15 +3027,61 @@ impl<'a> Qwen4Engine<'a> {
                     crate::shared::prefix::HostBudget::Bytes(_)
                 );
                 let entries = prefix.mark_rule_with_host(*lanes, true).entries as u64;
-                let planned = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                    args.kv_tier_mode().into_plan_mode(),
-                    raw_quota,
-                    explicit_host_budget,
-                    self.spark_kv_units.get(),
-                    host_geom,
-                    entries,
-                    Some(prefix.prefix_cache_min_tokens as u64),
-                )?;
+                let planned = if let Some(admitted) = &self.admitted_host {
+                    let admitted_plan = admitted.kv_tier_host.with_context(|| {
+                        format!(
+                            "Qwen4 KV_TIER={} missing finalized admitted host vault plan",
+                            args.kv_tier_mode().label()
+                        )
+                    })?;
+                    let expected_admitted =
+                        cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                            args.kv_tier_mode().into_plan_mode(),
+                            admitted.prefix_quota,
+                            explicit_host_budget,
+                            self.spark_kv_units.get(),
+                            host_geom,
+                            entries,
+                            Some(prefix.prefix_cache_min_tokens as u64),
+                        )?;
+                    ensure!(
+                        admitted_plan == expected_admitted,
+                        "Qwen4 KV_TIER={} admitted host vault plan ({admitted_plan:?}) drifted from finalized runtime plan ({expected_admitted:?})",
+                        args.kv_tier_mode().label()
+                    );
+                    if raw_quota == admitted.prefix_quota {
+                        admitted_plan
+                    } else {
+                        let narrowed =
+                            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                                args.kv_tier_mode().into_plan_mode(),
+                                raw_quota,
+                                explicit_host_budget,
+                                self.spark_kv_units.get(),
+                                host_geom,
+                                entries,
+                                Some(prefix.prefix_cache_min_tokens as u64),
+                            )?;
+                        ensure!(
+                            narrowed.total_pinned_bytes <= admitted_plan.total_pinned_bytes,
+                            "Qwen4 KV_TIER={} narrowed runtime host vault ({} B) exceeds admitted plan ({} B)",
+                            args.kv_tier_mode().label(),
+                            narrowed.total_pinned_bytes,
+                            admitted_plan.total_pinned_bytes
+                        );
+                        narrowed
+                    }
+                } else {
+                    cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                        args.kv_tier_mode().into_plan_mode(),
+                        raw_quota,
+                        explicit_host_budget,
+                        self.spark_kv_units.get(),
+                        host_geom,
+                        entries,
+                        Some(prefix.prefix_cache_min_tokens as u64),
+                    )?
+                };
                 *self.planned_kv_tier_host.borrow_mut() = Some(planned);
             }
         }

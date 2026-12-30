@@ -623,58 +623,52 @@ fn solve(
 
     let mut spark_kv_plan = if opts.kv_tier.uses_spark() {
         let components = recipe::spark_kv_components(cfg, gpus, kv.dsa)?;
-        let initial = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &plan,
-            sparks,
-            cache::PAGE_ROWS as u16,
-            &components,
-            opts.target_pool_tokens,
-        )
-        .with_context(|| {
-            format!(
-                "NemoChonk KV_TIER={} Spark vault admission refused",
-                opts.kv_tier.label()
+        let mut converged = None;
+        for _ in 0..3 {
+            let spark_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &plan,
+                sparks,
+                cache::PAGE_ROWS as u16,
+                &components,
+                opts.target_pool_tokens,
             )
-        })?;
-        let exact = Some(
-            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                opts.kv_tier,
-                raw_host_quota,
-                opts.host_cache_bytes.is_some(),
-                initial.runtime_capacity_units()?,
-                host_geom,
-                entries,
-                None,
-            )
-            .context("NemoChonk KV_TIER exact host vault sizing")?,
-        );
-        if exact != kv_tier_host {
+            .with_context(|| {
+                format!(
+                    "NemoChonk KV_TIER={} Spark vault admission refused",
+                    opts.kv_tier.label()
+                )
+            })?;
+            let exact = Some(
+                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    opts.kv_tier,
+                    raw_host_quota,
+                    opts.host_cache_bytes.is_some(),
+                    spark_plan.runtime_capacity_units()?,
+                    host_geom,
+                    entries,
+                    None,
+                )
+                .context("NemoChonk KV_TIER exact host vault sizing")?,
+            );
+            if exact == kv_tier_host {
+                converged = Some(spark_plan);
+                break;
+            }
             kv_tier_host = exact;
             settings.kv_tier_host = kv_tier_host;
             let (plan2, no_onboard2, encoder2) =
-                recipe::solve(cfg, &inv, &settings, budgets)
+                recipe::solve(cfg, &inv, &settings, budgets.clone())
                     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             plan = plan2;
             no_onboard = no_onboard2;
             encoder = encoder2;
-            Some(
-                cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                    &plan,
-                    sparks,
-                    cache::PAGE_ROWS as u16,
-                    &components,
-                    opts.target_pool_tokens,
-                )
-                .with_context(|| {
-                    format!(
-                        "NemoChonk KV_TIER={} Spark vault admission refused",
-                        opts.kv_tier.label()
-                    )
-                })?,
-            )
-        } else {
-            Some(initial)
         }
+        Some(converged.with_context(|| {
+            format!(
+                "NemoChonk KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+                opts.kv_tier.label()
+            )
+        })?)
     } else {
         None
     };
@@ -1337,32 +1331,37 @@ pub(super) fn solve_fitq2(
 
     let mut spark_kv_plan = if opts.kv_tier.uses_spark() {
         let components = recipe::spark_kv_components(cfg, gpus, kv.dsa)?;
-        let initial = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &admitted.solved,
-            sparks,
-            cache::PAGE_ROWS as u16,
-            &components,
-            opts.target_pool_tokens,
-        )
-        .with_context(|| {
-            format!(
-                "NemoChonk FITQ 2.0 KV_TIER={} Spark vault admission refused",
-                opts.kv_tier.label()
+        let mut converged = None;
+        for _ in 0..3 {
+            let spark_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &admitted.solved,
+                sparks,
+                cache::PAGE_ROWS as u16,
+                &components,
+                opts.target_pool_tokens,
             )
-        })?;
-        let exact = Some(
-            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                opts.kv_tier,
-                raw_host_quota,
-                opts.host_cache_bytes.is_some(),
-                initial.runtime_capacity_units()?,
-                host_geom,
-                entries,
-                None,
-            )
-            .context("NemoChonk FITQ 2.0 KV_TIER exact host vault sizing")?,
-        );
-        if exact != kv_tier_host {
+            .with_context(|| {
+                format!(
+                    "NemoChonk FITQ 2.0 KV_TIER={} Spark vault admission refused",
+                    opts.kv_tier.label()
+                )
+            })?;
+            let exact = Some(
+                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    opts.kv_tier,
+                    raw_host_quota,
+                    opts.host_cache_bytes.is_some(),
+                    spark_plan.runtime_capacity_units()?,
+                    host_geom,
+                    entries,
+                    None,
+                )
+                .context("NemoChonk FITQ 2.0 KV_TIER exact host vault sizing")?,
+            );
+            if exact == kv_tier_host {
+                converged = Some(spark_plan);
+                break;
+            }
             kv_tier_host = exact;
             settings.kv_tier_host = kv_tier_host;
             admitted = recipe::admit_with_boundary(
@@ -1370,30 +1369,19 @@ pub(super) fn solve_fitq2(
                 catalog,
                 ctx.view,
                 &inv,
-                settings,
-                budgets,
+                settings.clone(),
+                budgets.clone(),
                 cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
                 &swap,
                 rtx_ws_for_rows,
             )?;
-            Some(
-                cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                    &admitted.solved,
-                    sparks,
-                    cache::PAGE_ROWS as u16,
-                    &components,
-                    opts.target_pool_tokens,
-                )
-                .with_context(|| {
-                    format!(
-                        "NemoChonk FITQ 2.0 KV_TIER={} Spark vault admission refused",
-                        opts.kv_tier.label()
-                    )
-                })?,
-            )
-        } else {
-            Some(initial)
         }
+        Some(converged.with_context(|| {
+            format!(
+                "NemoChonk FITQ 2.0 KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+                opts.kv_tier.label()
+            )
+        })?)
     } else {
         None
     };

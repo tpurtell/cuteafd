@@ -1738,6 +1738,7 @@ mod tests {
                     draft_page_bytes: 0,
                 },
                 prefix_entries: 0,
+                prefix_min_tokens: None,
                 kv_tier_host: None,
                 engram_mapped: Default::default(),
                 engram_row_cache_bytes: 0,
@@ -1998,6 +1999,264 @@ mod tests {
                 <crate::shared::kv_paging::InMemoryMarkSideVault as MarkSideVault<HostCopyEngine<'_>>>::stats(&vault).quarantined_slots,
                 1
             );
+        }
+        Ok(())
+    }
+
+    /// `#1623` R2 Finding 1: verifies exact host geometry parity between
+    /// `cuteafd_loader_hy4::families::hy4_flash::admission::host_cache_geometry` and runtime
+    /// `Hy4Prefix::layout()` across 1-GPU, TP2 `Layers`, TP2 `Heads`, and TP2 `Context` (both
+    /// non-BMS and BMS), and exercises BOTH `HostDdr5` (`build_shared_kv_tier_runtime_with_plan`
+    /// + `verify_startup_allocation_receipts_against_plan`) and `Spark` (`OwnedCudaMarkSideVault`
+    /// receipts + `plan_kv_tier_host_vault` parity) on TP2 `Heads` and TP2 `Context` with default
+    /// and non-default (`min_tokens = 8192`) mark sizing!
+    #[test]
+    fn hy4_flash_tp2_heads_and_context_host_geometry_and_receipt_parity() -> Result<()> {
+        use crate::shared::kv_paging::{
+            build_shared_kv_tier_runtime_with_plan, verify_startup_allocation_receipts_against_plan,
+            MarkSideVault, OwnedCudaMarkSideVault,
+        };
+        use crate::shared::memory::receipts::Inventory;
+        use crate::shared::prefix::{CudaCopyEngine, HostCopyEngine, KvTierModeArg, PrefixArgs};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_core::prefix::{
+            plan_kv_tier_host_vault, KvTierHostVaultRequest, KvTierPlanMode,
+        };
+        use cuteafd_engine::prefix::MarkSlot;
+        use cuteafd_hostcache::copy::CopyEngine;
+        use cuteafd_loader_hy4::families::hy4_flash::admission;
+        use cuteafd_loader_hy4::families::hy4_flash::weight_layout::CoordinatorWeights;
+        use cuteafd_loader_hy4::placement::families::hy4_flash as hy4_place;
+        use cuteafd_loader_placement::placement::{
+            planner::{CoordinatorDevices, Lifetime, Location},
+            AttentionPlacement,
+        };
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        use std::collections::BTreeMap;
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let mut cfg = test_cfg();
+        cfg.layers = 4;
+        cfg.sparse_layer = vec![true, false, true, false];
+        cfg.dense_layer = vec![true, false, false, false];
+
+        let geometry_cases = [
+            (1usize, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (1, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
+            (2, AttentionPlacement::Layers, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (2, AttentionPlacement::Layers, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
+            (2, AttentionPlacement::Context, true, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (2, AttentionPlacement::Context, true, KvFormats { dsa: MlaKvLayout::I4mRopeI8, swa: MlaKvLayout::I8RopeI8 }),
+        ];
+
+        for (gpus, attention, parity, formats) in geometry_cases {
+            let modes = hy4_place::layer_modes(&cfg, gpus, attention);
+            let pages = 8usize;
+            let sequences = 2usize;
+            let unit_rows = 64usize;
+            let mut ranks = Vec::with_capacity(gpus);
+            let mut targets = Vec::with_capacity(gpus);
+            for gpu in 0..gpus {
+                let layers: Vec<usize> = if attention == AttentionPlacement::Layers {
+                    if gpu == 0 { vec![0, 1] } else { vec![2, 3] }
+                } else {
+                    (0..cfg.layers).collect()
+                };
+                let dev = Device { library: &library, id: gpu as i32 };
+                let stream = Rc::new(Stream::new(dev)?);
+                let rank = Rc::new(Hy4CacheRank::new(
+                    vec![stream],
+                    &cfg,
+                    &layers,
+                    formats,
+                    pages,
+                    sequences,
+                    unit_rows,
+                    3,
+                    64,
+                )?);
+                targets.push(CoordinatorWeights {
+                    rank: gpu,
+                    layers,
+                    arena: WeightArenaLayout::new(format!("hy4_flash/target/gpu{gpu}"), vec![("w".into(), 4096)])?,
+                    core: BTreeMap::new(),
+                    fp8: BTreeMap::new(),
+                });
+                ranks.push(rank);
+            }
+            let family = Hy4Prefix::new(ranks.clone(), cfg.engram_pad_id, parity)?;
+            let fam_layout = family.layout();
+            let adm_geom = admission::host_cache_geometry(
+                &cfg,
+                formats.dsa,
+                formats.swa,
+                &targets,
+                &modes,
+                sequences,
+                unit_rows,
+            )?;
+
+            assert_eq!(
+                adm_geom.unit_rows, fam_layout.page_rows as u64,
+                "gpus={gpus} attn={attention:?} formats={formats:?}: unit_rows mismatch"
+            );
+            assert_eq!(
+                adm_geom.page_bytes, fam_layout.page_bytes as u64,
+                "gpus={gpus} attn={attention:?} formats={formats:?}: page_bytes mismatch"
+            );
+            assert_eq!(
+                adm_geom.mark_bytes, fam_layout.mark_bytes as u64,
+                "gpus={gpus} attn={attention:?} formats={formats:?}: mark_bytes mismatch"
+            );
+            let rank0_page = ranks[0].page_bytes_total() as u64;
+            let rank0_mark = ranks[0].layout.mark_bytes_per_slot as u64;
+            if gpus == 2 && attention == AttentionPlacement::Heads {
+                assert_eq!(adm_geom.page_bytes, 2 * rank0_page);
+                assert_eq!(adm_geom.mark_bytes, 2 * rank0_mark);
+            } else if gpus == 2 && attention == AttentionPlacement::Context {
+                assert_eq!(adm_geom.unit_rows, PAGE_ROWS as u64);
+                assert_eq!(adm_geom.page_bytes, rank0_page);
+                assert_eq!(adm_geom.mark_bytes, 2 * rank0_mark);
+            }
+
+            // Exercise TP2 Heads AND TP2 Context end-to-end under BOTH HostDdr5 and Spark.
+            if gpus == 2 && matches!(attention, AttentionPlacement::Heads | AttentionPlacement::Context) {
+                let device_ids = [0i32, 1i32];
+                for min_tokens in [64usize, 8192usize] {
+                    let host_quota = 256u64 << 20;
+                    let entries = 16usize;
+
+                    // (a) HostDdr5: planner plan -> build_shared_kv_tier_runtime_with_plan -> receipt verifier!
+                    let ddr5_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                        KvTierPlanMode::HostDdr5,
+                        host_quota,
+                        true,
+                        0,
+                        adm_geom,
+                        entries as u64,
+                        Some(min_tokens as u64),
+                    )?;
+                    let mut prefix_args = PrefixArgs::sidecar_device_only(1);
+                    prefix_args.kv_tier = KvTierModeArg::HostDdr5;
+                    prefix_args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(host_quota);
+                    prefix_args.prefix_cache_entries = entries;
+                    prefix_args.prefix_cache_min_tokens = min_tokens;
+                    let mut host_cfg = cuteafd_hostcache::config::Config::default();
+                    host_cfg.bytes = host_quota;
+                    let host_engine = HostCopyEngine::registered_retained(
+                        &library,
+                        vec![],
+                        family.snapshot_owners(),
+                    )?;
+                    let host = HostCopyEngine::prepare_for_kv_tier(
+                        prefix_args.kv_tier,
+                        Some((host_cfg, host_engine)),
+                    )?;
+                    let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+                        fam_layout,
+                        PrefixConfig {
+                            entries,
+                            mark_slots: 3,
+                            keep_logits: true,
+                            min_tokens,
+                        },
+                        host,
+                    )?;
+                    let rt = build_shared_kv_tier_runtime_with_plan(
+                        &prefix_args,
+                        &family,
+                        &mut cache,
+                        Some(ddr5_plan),
+                    )?
+                    .expect("HostDdr5 KvTierRuntime");
+                    let receipt_report = verify_startup_allocation_receipts_against_plan(
+                        &rt,
+                        &cache,
+                        &device_ids,
+                        &ddr5_plan,
+                    )?;
+                    assert_eq!(receipt_report.pinned_chunk_bytes, ddr5_plan.total_pinned_bytes);
+                    assert_eq!(receipt_report.pinned_chunk_count, ddr5_plan.total_chunk_count());
+
+                    // (b) Spark: verify planner plan == runtime plan over `family.layout()`,
+                    //     mark_segments byte sum == rank-summed mark_bytes, AND live
+                    //     `OwnedCudaMarkSideVault` receipts match exact slots/bytes/chunk sizes!
+                    for spark_vault_units in [32u64, 4096u64] {
+                        let spark_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                            KvTierPlanMode::Spark,
+                            host_quota,
+                            true,
+                            spark_vault_units,
+                            adm_geom,
+                            entries as u64,
+                            Some(min_tokens as u64),
+                        )?;
+                        let runtime_spark_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+                            mode: KvTierPlanMode::Spark,
+                            host_quota_bytes: host_quota,
+                            explicit_host_budget: true,
+                            spark_vault_units,
+                            native_unit_rows: fam_layout.page_rows as u16,
+                            min_tokens: min_tokens as u64,
+                            page_bytes: fam_layout.page_bytes as u64,
+                            mark_bytes: fam_layout.mark_bytes as u64,
+                            cache_max_entries: entries as u64,
+                        })?;
+                        assert_eq!(
+                            spark_plan, runtime_spark_plan,
+                            "TP2 {attention:?} Spark plan mismatch (formats={formats:?} min_tokens={min_tokens} units={spark_vault_units})"
+                        );
+                        let mark_segs = family.mark_segments(MarkSlot(0));
+                        let seg_bytes: usize = mark_segs.iter().map(|s| s.bytes).sum();
+                        assert_eq!(seg_bytes, fam_layout.mark_bytes);
+                        let mark_cuda = CudaCopyEngine::registered_retained(
+                            &library,
+                            vec![],
+                            family.mark_snapshot_owners(),
+                        )?;
+                        mark_cuda.check_registered(&mark_segs)?;
+                        let mv = OwnedCudaMarkSideVault::new(
+                            mark_cuda,
+                            fam_layout.mark_bytes,
+                            spark_plan.mark_quota_bytes,
+                        )?;
+                        assert_eq!(
+                            <OwnedCudaMarkSideVault<'_> as MarkSideVault<HostCopyEngine<'_>>>::capacity_slots(&mv),
+                            spark_plan.mark_slots()
+                        );
+                        assert_eq!(mv.total_pinned_bytes(), spark_plan.total_pinned_bytes);
+                        assert_eq!(mv.chunk_count(), spark_plan.total_chunk_count());
+                        let coord = CoordinatorDevices::new(&device_ids)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        let mut inv = Inventory::new(
+                            coord,
+                            "host.prefix",
+                            Lifetime::RESIDENT,
+                            Category::Prefix,
+                            "host prefix cache",
+                        );
+                        <OwnedCudaMarkSideVault<'_> as MarkSideVault<HostCopyEngine<'_>>>::allocation_receipts(
+                            &mv,
+                            &mut inv,
+                            "kv_tier_marks",
+                        )?;
+                        let mut pinned_chunks: Vec<u64> = inv
+                            .receipts
+                            .into_iter()
+                            .filter(|r| r.allocation.location == Location::PINNED)
+                            .map(|r| r.allocation.bytes)
+                            .collect();
+                        pinned_chunks.sort_unstable();
+                        let mut expected_chunks = spark_plan.pinned_chunk_sizes();
+                        expected_chunks.sort_unstable();
+                        assert_eq!(pinned_chunks, expected_chunks);
+                    }
+                }
+            }
         }
         Ok(())
     }

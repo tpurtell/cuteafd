@@ -1480,3 +1480,243 @@ fn stock_fitq2_tp1_and_tp2_reconcile_owners_and_run_bf16_down_and_o_proj() -> Re
     }
     Ok(())
 }
+
+/// `#1623` R2 Findings 1 & 2: exercises real `Planned::solve` on GLM-5.4 (1-GPU and TP2 Parity)
+/// with (a) small remaining Spark capacity (proving finalized Spark capacity governs BOTH admitted
+/// `host.prefix.*` bytes/chunks and `planned.inputs.kv_tier_host`, strictly smaller than presolve)
+/// and (b) non-default CLI `--prefix-cache-min-tokens 8192` under both `host-ddr5` and `spark`.
+#[test]
+fn glm54_planned_solve_finalizes_small_spark_capacity_and_cli_min_tokens_8192() -> Result<()> {
+    use cuteafd_core::prefix::KvTierPlanMode;
+
+    let sorted_plan_chunks = |plan: &cuteafd_core::prefix::KvTierHostVaultPlan| -> Vec<u64> {
+        let mut chunks = plan.pinned_chunk_sizes();
+        chunks.sort_unstable();
+        chunks
+    };
+
+    let solved_prefix_chunks = |planned: &Planned| -> Vec<u64> {
+        let mut chunks: Vec<u64> = planned
+            .admitted
+            .solved
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.view.is_none()
+                    && a.location == Location::PINNED
+                    && a.id.starts_with("host.prefix.")
+            })
+            .map(|a| a.bytes)
+            .collect();
+        chunks.sort_unstable();
+        chunks
+    };
+
+    let solve_case = |gpus: usize,
+                      extra_opts: &[&str],
+                      spark_bytes_per_rank: u64|
+     -> Result<Planned> {
+        let dir = tempfile::tempdir()?;
+        let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
+        for folder in [&model, &installed] {
+            std::fs::create_dir(folder)?;
+        }
+        let mut line = [
+            "--native-lib", "none",
+            "--max-context-tokens", "16384",
+            "--pool-tokens", "16384",
+            "--max-sequences", "4",
+            "--decode-rows", "64",
+            "--prefill-rows", "256",
+            "--prefill-waves", "1",
+            "--vision", "off",
+        ]
+        .map(String::from)
+        .to_vec();
+        line.extend([
+            "--snapshot".into(),
+            model.display().to_string(),
+            "--manifest".into(),
+            installed.join("PROGRAMS.json").display().to_string(),
+        ]);
+        if gpus == 2 {
+            line.extend(["--split-device".into(), "1".into()]);
+        }
+        let args = self::options(line.into_iter().chain(extra_opts.iter().map(|s| s.to_string())))?;
+        let cfg = testing::small().with_kv_cache(args.mla_kv_cache);
+        testing::write_as(&cfg, &model, |_| false, |_| {});
+        let view = CheckpointView::select(&model, CoreView::Original)?;
+        let catalog = testing::open(cfg.clone(), &view)?;
+        let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        for entry in manifest["programs"].as_array_mut().context("programs")? {
+            for key in ["pointers", "scalars"] {
+                if entry.get(key).is_none() {
+                    entry[key] = json!([]);
+                }
+            }
+        }
+        for g in [1, 2] {
+            for phase in [Phase::Decode, Phase::Prefill] {
+                operands(&cfg, &mut manifest, g, phase)?;
+            }
+        }
+        std::fs::write(&path, manifest.to_string())?;
+        let sms = &[1, 1][..gpus];
+        let (launch, prefill) = open_catalog(&args, &view, testing::open(testing::small(), &view)?, sms)?;
+        Planned::solve(
+            &args,
+            launch,
+            prefill,
+            sms,
+            Machine {
+                cards: Cards::Planned(vec![95 * GIB; gpus]),
+                sparks: vec![spark_bytes_per_rank; args.peers.len()],
+                host: (256 * GIB, 240 * GIB),
+            },
+            SparkReplyFormats::default(),
+        )
+    };
+
+    let peers = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441";
+    for gpus in [1usize, 2usize] {
+        // 1. Probe Spark baseline usage, then shrink Spark capacity to leave only ~256 MiB/rank
+        //    so finalized Spark vault capacity is strictly smaller than presolve!
+        let probe = solve_case(
+            gpus,
+            &[
+                "--peers", peers,
+                "--rtx-expert-layers", "0",
+                "--kv-tier", "spark",
+                "--host-cache-bytes", "auto",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", "64",
+            ],
+            115 * GIB,
+        )?;
+        let probe_kv = probe.spark_kv_plan.as_ref().context("probe SparkKvTierPlan")?;
+        let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+            + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+        let tight_spark = 115 * GIB - probe_leftover + (64u64 << 20);
+
+        let tight = solve_case(
+            gpus,
+            &[
+                "--peers", peers,
+                "--rtx-expert-layers", "0",
+                "--kv-tier", "spark",
+                "--host-cache-bytes", "auto",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", "64",
+            ],
+            tight_spark,
+        )?;
+        let spark_plan = tight.spark_kv_plan.as_ref().context("tight SparkKvTierPlan")?;
+        let final_host = tight.inputs.kv_tier_host.context("finalized kv_tier_host")?;
+        let presolve_host = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+            KvTierPlanMode::Spark,
+            tight.inputs.raw_host_quota_bytes,
+            false,
+            &vec![tight_spark; 4],
+            None,
+            tight.inputs.host_geometry,
+            tight.inputs.prefix_entries,
+            tight.inputs.prefix_min_tokens,
+        )?;
+        let expected_final = tight
+            .inputs
+            .exact_kv_tier_host_plan(KvTierPlanMode::Spark, false, spark_plan.runtime_capacity_units()?)?
+            .context("expected exact host plan")?;
+        assert_eq!(final_host, expected_final);
+        assert!(
+            final_host.total_pinned_bytes < presolve_host.total_pinned_bytes,
+            "gpus={gpus}: small remaining Spark capacity must shrink admitted host mark vault ({} vs presolve {})",
+            final_host.total_pinned_bytes,
+            presolve_host.total_pinned_bytes
+        );
+        let chunks = solved_prefix_chunks(&tight);
+        assert_eq!(chunks, sorted_plan_chunks(&final_host));
+        assert_eq!(chunks.iter().sum::<u64>(), final_host.total_pinned_bytes);
+
+        // Verify TP2 host geometry parity (64-row logical pages, 1x page bytes, 2x mark bytes).
+        assert_eq!(tight.inputs.host_geometry.unit_rows, 64);
+        if gpus == 2 {
+            assert_eq!(tight.inputs.page_rows(), 128);
+        }
+
+        // 2. Non-default CLI `--prefix-cache-min-tokens 8192` under both HostDdr5 and Spark.
+        let p_ddr5_64 = solve_case(
+            gpus,
+            &[
+                "--rtx-expert-layers", "all",
+                "--kv-tier", "host-ddr5",
+                "--host-cache-bytes", "8GiB",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", "64",
+            ],
+            0,
+        )?;
+        let p_ddr5_8192 = solve_case(
+            gpus,
+            &[
+                "--rtx-expert-layers", "all",
+                "--kv-tier", "host-ddr5",
+                "--host-cache-bytes", "8GiB",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", "8192",
+            ],
+            0,
+        )?;
+        let plan_64 = p_ddr5_64.inputs.kv_tier_host.context("ddr5 64 plan")?;
+        let plan_8192 = p_ddr5_8192.inputs.kv_tier_host.context("ddr5 8192 plan")?;
+        assert!(plan_8192.effective_tokens_per_mark > plan_64.effective_tokens_per_mark);
+        assert!(plan_8192.mark_slots() < plan_64.mark_slots());
+        assert_eq!(
+            Some(plan_8192),
+            p_ddr5_8192.inputs.exact_kv_tier_host_plan(KvTierPlanMode::HostDdr5, true, 0)?
+        );
+        assert_eq!(solved_prefix_chunks(&p_ddr5_8192), sorted_plan_chunks(&plan_8192));
+
+        let p_spark_64 = solve_case(
+            gpus,
+            &[
+                "--peers", peers,
+                "--rtx-expert-layers", "0",
+                "--kv-tier", "spark",
+                "--host-cache-bytes", "8GiB",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", "64",
+            ],
+            tight_spark,
+        )?;
+        let p_spark_8192 = solve_case(
+            gpus,
+            &[
+                "--peers", peers,
+                "--rtx-expert-layers", "0",
+                "--kv-tier", "spark",
+                "--host-cache-bytes", "8GiB",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", "8192",
+            ],
+            tight_spark,
+        )?;
+        let sp_64 = p_spark_64.inputs.kv_tier_host.context("spark 64 plan")?;
+        let sp_8192 = p_spark_8192.inputs.kv_tier_host.context("spark 8192 plan")?;
+        let sp_plan = p_spark_8192.spark_kv_plan.as_ref().context("spark 8192 kv plan")?;
+        assert_eq!(p_spark_8192.inputs.prefix_min_tokens, Some(8192));
+        assert!(sp_8192.effective_tokens_per_mark > sp_64.effective_tokens_per_mark);
+        assert!(sp_8192.mark_slots() < sp_64.mark_slots());
+        assert_eq!(
+            Some(sp_8192),
+            p_spark_8192.inputs.exact_kv_tier_host_plan(
+                KvTierPlanMode::Spark,
+                true,
+                sp_plan.runtime_capacity_units()?,
+            )?
+        );
+        assert_eq!(solved_prefix_chunks(&p_spark_8192), sorted_plan_chunks(&sp_8192));
+    }
+    Ok(())
+}

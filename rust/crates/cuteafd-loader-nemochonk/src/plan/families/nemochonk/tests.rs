@@ -10824,4 +10824,40 @@ fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
             "0 Sparks under {mode:?} must fail closed"
         );
     }
+
+    // 4. `#1623` R2: small remaining Spark capacity shrinks finalized host mark vault below ample Spark.
+    let ample_spark = input.plan(&make_opts(1, 2, 0, None, KvTierPlanMode::Spark)).unwrap();
+    assert!(ample_spark.fits && ample_spark.placement_supported, "{:?}", ample_spark.hints);
+    let spark0_ample = ample_spark
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Spark)
+        .unwrap();
+    let non_kv_used: u64 = spark0_ample
+        .items
+        .iter()
+        .filter(|i| i.group != OWNER_REMOTE_ARENA_KV && i.group != OWNER_REMOTE_ARENA_REGISTRATION)
+        .map(|i| i.bytes)
+        .sum();
+    let tight_spark_bytes = non_kv_used
+        + spark0_ample.capacity_bytes.saturating_sub(spark0_ample.worker_budget_bytes)
+        + cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES
+        + (32u64 << 20);
+    let mut tight_opts = make_opts(1, 2, 0, None, KvTierPlanMode::Spark);
+    tight_opts.layout.as_mut().unwrap().spark_bytes = tight_spark_bytes;
+    let tight_spark = input.plan(&tight_opts).unwrap();
+    assert!(tight_spark.fits && tight_spark.placement_supported, "{:?}", tight_spark.hints);
+    assert!(
+        tight_spark.host_budget_bytes < ample_spark.host_budget_bytes,
+        "NemoChonk small remaining Spark capacity must shrink admitted host mark vault ({} vs {})",
+        tight_spark.host_budget_bytes,
+        ample_spark.host_budget_bytes
+    );
+    assert_eq!(
+        tight_spark.host_ledger.as_ref().unwrap().host_budget_bytes,
+        tight_spark.host_budget_bytes
+    );
 }

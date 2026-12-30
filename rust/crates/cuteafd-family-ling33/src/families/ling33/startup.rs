@@ -71,6 +71,9 @@ pub struct Planned {
     pub prefill: PrefillPlan,
     /// The receivers of the weights, if the snapshot is pushed. Whoever loads takes them.
     pub transfer: Option<Transfer>,
+    /// Finalized `#1519` Spark KV-tier vault plan converged with `inputs.kv_tier_host` and
+    /// `admitted.solved` BEFORE publishing or allocation (`None` when `KV_TIER` does not use Spark).
+    pub spark_kv_plan: Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
 }
 
 /// Checks the package and every program of the launch from their files. `sms` are the SMs of each card.
@@ -112,32 +115,49 @@ impl Planned {
 
     fn settle(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
+        let kv_tier_mode = args.prefix.kv_tier.into_plan_mode();
+        let explicit_host_budget = matches!(args.prefix.host_cache_bytes, HostBudget::Bytes(_));
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
-            prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
+            prefix_mark_budget: args.mark_budget()?, prefix_slots: None,
+            prefix_min_tokens: Some(args.prefix.prefix_cache_min_tokens as u64), replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()),
             // Only a launch that names a drafter has one in its plan.
             draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms,
                 programs: &args.manifest }),
-            kv_tier: args.prefix.kv_tier.into_plan_mode() })?;
+            kv_tier: kv_tier_mode })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
         // A push replaces the reader of the mount, so a pushed launch need not fit with that.
-        let inputs = if policy == PushPolicy::Required { inputs.without_reader() } else { inputs };
+        let base_inputs = if policy == PushPolicy::Required { inputs.without_reader() } else { inputs };
         let swap = admission::ExpertSwapOptions {
             boundary: args.expert_swap_boundary,
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
         };
-        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap)?;
-        let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
-            Some(Pushed { inputs, admitted, transfer }) => (inputs, admitted, Some(transfer)),
-            None => (inputs, admitted, None),
+        let run_admit = |mut candidate: Ling33Inputs| -> Result<(Ling33Inputs, Admitted, Option<Transfer>)> {
+            // Reset any prior push-priced fields on refinement so `admit_transfer` re-prices cleanly.
+            candidate.push = None;
+            let (inputs, admitted) = admission::admit_with_boundary(&launch, candidate, onboard, replies, &swap)?;
+            match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
+                Some(Pushed { inputs, admitted, transfer }) => Ok((inputs, admitted, Some(transfer))),
+                None => Ok((inputs, admitted, None)),
+            }
         };
-        Ok(Self { launch, inputs, admitted, prefill, transfer })
+        let (inputs, admitted, transfer) = run_admit(base_inputs)?;
+        let (inputs, admitted, transfer, spark_kv_plan) = admission::finalize_kv_tier_host_with_readmit(
+            inputs,
+            admitted,
+            transfer,
+            kv_tier_mode,
+            explicit_host_budget,
+            None,
+            run_admit,
+        )?;
+        Ok(Self { launch, inputs, admitted, prefill, transfer, spark_kv_plan })
     }
 
     /// Physical layers whose experts are on the cards.
@@ -651,25 +671,14 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         crate::shared::prefix::budget::HostBudget::Bytes(_)
     );
     if kv_tier_mode.uses_spark() {
-        let components = planned.inputs.spark_kv_components()?;
-        let unit_rows = (cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS
-            * cuteafd_loader_ling33::families::ling33::cache::INDEX_RATIO) as u16;
-        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &solved,
-            peers.len(),
-            unit_rows,
-            &components,
-            None,
-        )?;
-        let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            kv_tier_mode.into_plan_mode(),
-            planned.inputs.raw_host_quota_bytes,
-            explicit_host_budget,
-            spark_kv_plan.runtime_capacity_units()?,
-            planned.inputs.host_geometry,
-            planned.inputs.prefix_entries,
-            Some(args.prefix.prefix_cache_min_tokens as u64),
-        )?;
+        let spark_kv_plan = planned
+            .spark_kv_plan
+            .as_ref()
+            .context("Ling-3.3-flash KV_TIER=spark|spark-ddr5 missing finalized SparkKvTierPlan from admission")?;
+        let planned_host_vault = planned
+            .inputs
+            .kv_tier_host
+            .context("Ling-3.3-flash KV_TIER=spark|spark-ddr5 missing finalized KvTierHostVaultPlan from admission")?;
         backend = backend.with_spark_kv_tier(
             crate::shared::prefix::SparkKvTierSpec {
                 library: Arc::clone(&library),
@@ -685,15 +694,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             Some(planned_host_vault),
         );
     } else if kv_tier_mode.is_enabled() {
-        let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            kv_tier_mode.into_plan_mode(),
-            planned.inputs.raw_host_quota_bytes,
-            explicit_host_budget,
-            0,
-            planned.inputs.host_geometry,
-            planned.inputs.prefix_entries,
-            Some(args.prefix.prefix_cache_min_tokens as u64),
-        )?;
+        let planned_host_vault = planned
+            .inputs
+            .kv_tier_host
+            .context("Ling-3.3-flash KV_TIER=host-ddr5 missing finalized KvTierHostVaultPlan from admission")?;
         backend = backend.with_planned_kv_tier_host(planned_host_vault);
     }
     library.cuda_set_device(ids[0])?;

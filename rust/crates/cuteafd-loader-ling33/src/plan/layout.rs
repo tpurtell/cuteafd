@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit_by_route, admit_with_boundary, gather, name_the_way_out, plan_transfer, DraftFacts, ExpertSwapOptions, FactsRequest, TooSmall},
+    admission::{admit_by_route, admit_with_boundary, finalize_kv_tier_host_with_readmit, gather, name_the_way_out, plan_transfer, DraftFacts, ExpertSwapOptions, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::{Catalog, Format},
     launch::{self, Bank, Launch, LaunchRequest},
@@ -203,6 +203,7 @@ fn with_sparks(
         prefix_entries: options.prefix_entries(ID),
         prefix_mark_budget: options.mimo_prefix_mark_bytes,
         prefix_slots: options.prefix_slots,
+        prefix_min_tokens: None,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
@@ -235,70 +236,19 @@ fn fill(
             Ok((inputs, admitted))
         }
     };
-    let (mut inputs, mut admitted) = run_admit(inputs)?;
-    let mut spark_kv_plan = if options.kv_tier.uses_spark() {
-        let components = inputs.spark_kv_components()?;
-        let unit_rows = (crate::families::ling33::cache::PAGE_ROWS
-            * crate::families::ling33::cache::INDEX_RATIO) as u16;
-        let initial_spark = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &admitted.solved,
-            inputs.sparks,
-            unit_rows,
-            &components,
-            options.target_pool_tokens,
-        )
-        .with_context(|| {
-            format!(
-                "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
-                options.kv_tier.label()
-            )
-        })?;
-        let exact_host_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            options.kv_tier,
-            inputs.raw_host_quota_bytes,
-            options.host_cache_bytes.is_some(),
-            initial_spark.runtime_capacity_units()?,
-            inputs.host_geometry,
-            inputs.prefix_entries,
-            None,
-        )?;
-        if inputs.kv_tier_host != Some(exact_host_plan) {
-            inputs.kv_tier_host = Some(exact_host_plan);
-            inputs.host_prefix.quota_bytes = exact_host_plan.total_pinned_bytes;
-            let (refined_inputs, refined_admitted) = run_admit(inputs)?;
-            inputs = refined_inputs;
-            admitted = refined_admitted;
-            let refined_spark = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                &admitted.solved,
-                inputs.sparks,
-                unit_rows,
-                &components,
-                options.target_pool_tokens,
-            )
-            .with_context(|| {
-                format!(
-                    "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
-                    options.kv_tier.label()
-                )
-            })?;
-            let final_host_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                options.kv_tier,
-                inputs.raw_host_quota_bytes,
-                options.host_cache_bytes.is_some(),
-                refined_spark.runtime_capacity_units()?,
-                inputs.host_geometry,
-                inputs.prefix_entries,
-                None,
-            )?;
-            inputs.kv_tier_host = Some(final_host_plan);
-            inputs.host_prefix.quota_bytes = final_host_plan.total_pinned_bytes;
-            Some(refined_spark)
-        } else {
-            Some(initial_spark)
-        }
-    } else {
-        None
-    };
+    let (inputs, admitted) = run_admit(inputs)?;
+    let (inputs, admitted, (), mut spark_kv_plan) = finalize_kv_tier_host_with_readmit(
+        inputs,
+        admitted,
+        (),
+        options.kv_tier,
+        options.host_cache_bytes.is_some(),
+        options.target_pool_tokens,
+        |refined| {
+            let (refined_inputs, refined_admitted) = run_admit(refined)?;
+            Ok((refined_inputs, refined_admitted, ()))
+        },
+    )?;
     if options.expert_swap_boundary.is_enabled() {
         report
             .unqualified_work_warnings

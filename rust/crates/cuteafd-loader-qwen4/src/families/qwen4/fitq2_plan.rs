@@ -4233,27 +4233,6 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         devices.push(dev);
     }
 
-    if let Some(pc) = partial_cache {
-        if let Some(what) = check_fitq2_partial_cache_host_budget(
-            &qwen_host,
-            host_memory,
-            staging,
-            pc,
-            partial_masked_delta,
-            chosen_units.max(1),
-            native_mtp,
-            external_dflash,
-        )? {
-            fits = false;
-            host_shortfall.get_or_insert_with(|| what.clone());
-            hints.push(Hint {
-                what,
-                how: "Free coordinator host RAM or keep whole-layer placement (EXPERT_SWAP_BOUNDARY=off)."
-                    .into(),
-            });
-        }
-    }
-
     let mut kv_tier_note = None;
     if layout.kv_tier.uses_spark() && fits {
         let components = crate::placement::families::qwen4::qwen4_spark_kv_components(
@@ -4277,8 +4256,11 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         ) {
             Ok(kv_plan) => {
                 cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &kv_plan);
-                let exact_host_plan = fitq2_host_geom.and_then(|geom| {
-                    kv_plan.runtime_capacity_units().ok().and_then(|units| {
+                if let Some(geom) = fitq2_host_geom {
+                    let units = kv_plan
+                        .runtime_capacity_units()
+                        .map_err(|e| anyhow::anyhow!("FITQ 2.0 KV_TIER Spark capacity units: {e}"))?;
+                    let exact_host_plan =
                         cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
                             layout.kv_tier,
                             qwen_host.prefix_quota,
@@ -4287,17 +4269,18 @@ pub(super) fn solve_fitq2_memory_layout_inner(
                             geom,
                             entries,
                             None,
+                        )?;
+                    qwen_host.kv_tier_host = Some(exact_host_plan);
+                }
+                let host_summary = qwen_host.kv_tier_host.as_ref().map_or_else(
+                    || {
+                        format!(
+                            "HOST_CACHE_BYTES={:.2} GiB",
+                            qwen_host.effective_prefix_bytes() as f64 / (1u64 << 30) as f64
                         )
-                        .ok()
-                    })
-                });
-                let host_summary = exact_host_plan
-                    .or(qwen_host.kv_tier_host)
-                    .as_ref()
-                    .map_or_else(
-                        || format!("HOST_CACHE_BYTES={:.2} GiB", qwen_host.effective_prefix_bytes() as f64 / (1u64 << 30) as f64),
-                        cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary,
-                    );
+                    },
+                    cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary,
+                );
                 kv_tier_note = Some(format!(
                     "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks: {host_summary}, other_bytes=0)",
                     layout.kv_tier.label(),
@@ -4326,6 +4309,27 @@ pub(super) fn solve_fitq2_memory_layout_inner(
                 layout.kv_tier.label(),
                 cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
             ));
+        }
+    }
+
+    if let Some(pc) = partial_cache {
+        if let Some(what) = check_fitq2_partial_cache_host_budget(
+            &qwen_host,
+            host_memory,
+            staging,
+            pc,
+            partial_masked_delta,
+            chosen_units.max(1),
+            native_mtp,
+            external_dflash,
+        )? {
+            fits = false;
+            host_shortfall.get_or_insert_with(|| what.clone());
+            hints.push(Hint {
+                what,
+                how: "Free coordinator host RAM or keep whole-layer placement (EXPERT_SWAP_BOUNDARY=off)."
+                    .into(),
+            });
         }
     }
 

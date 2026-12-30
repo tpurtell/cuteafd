@@ -93,6 +93,9 @@ pub struct FactsRequest<'a> {
     pub prefix_entries: u64,
     pub prefix_mark_budget: u64,
     pub prefix_slots: Option<u64>,
+    /// Minimum prefix snapshot length in tokens (`--prefix-cache-min-tokens`; `None` uses
+    /// `DEFAULT_KV_TIER_MIN_TOKENS = 64` for offline `cuteafd plan`).
+    pub prefix_min_tokens: Option<u64>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub decode_graphs: bool,
     /// Requested `--decode-graph-buckets` (#648); with the MLA record and decode rows it
@@ -406,8 +409,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let dsa_layers_on = |gpu: usize| -> u64 {
         targets[gpu].layers.iter().filter(|&&layer| cfg.sparse_layer[layer]).count() as u64
     };
-    let bytes_per_dsa_page_total: u64 =
-        (0..gpus).map(|g| dsa_layers_on(g) * per_dsa_layer_page_bytes).sum();
     let mut facts = PoolFacts::new(context, request.pool_tokens.filter(|&n| n > 0), page_rows);
     facts.memory = (0..gpus)
         .map(|gpu| PoolMemory {
@@ -483,13 +484,21 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Check concurrency and config.",
         )
     })?;
-    let host_geometry = cuteafd_core::prefix::HostCacheGeometry {
-        unit_rows: page_rows,
-        page_bytes: bytes_per_dsa_page_total,
-        mark_bytes: cache0.mark_bytes_per_slot as u64,
-        draft_bytes: 0,
-        draft_page_bytes: 0,
-    };
+    let host_geometry = host_cache_geometry(
+        cfg,
+        request.kv_format,
+        request.swa_format,
+        &targets,
+        &modes,
+        request.sequences as usize,
+        unit_rows,
+    )
+    .map_err(|error| {
+        refused(
+            format!("Hy4-flash host prefix geometry refused: {error:#}"),
+            "Check concurrency, attention placement, and config.",
+        )
+    })?;
     let host_chunk_bytes = host_geometry.chunk_bytes();
     let raw_host_quota = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         0u64
@@ -528,7 +537,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                 request.target_pool_tokens,
                 host_geometry,
                 request.prefix_entries,
-                None,
+                request.prefix_min_tokens,
             )
             .map_err(|error| {
                 refused(
@@ -871,6 +880,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         raw_host_quota_bytes: raw_host_quota,
         host_geometry,
         prefix_entries: request.prefix_entries,
+        prefix_min_tokens: request.prefix_min_tokens,
         kv_tier_host,
         engram_mapped,
         engram_row_cache_bytes,
@@ -880,6 +890,129 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         partial_expert_cache: None,
         dmabuf_kv: request.kv_tier.uses_spark(),
     })
+}
+
+/// Exact logical host prefix geometry matching runtime `Hy4Prefix::layout()` across 1-GPU,
+/// TP2 `Layers`, TP2 `Heads`, and TP2 `Context` (parity-owned logical pages of `PAGE_ROWS` tokens
+/// with one rank's DSA page bytes, uniform modes summing DSA page bytes across ranks, and ALL
+/// modes summing per-rank positional mark bytes across all owned coordinator ranks).
+pub fn host_cache_geometry(
+    cfg: &Hy4FlashConfig,
+    kv_format: MlaKvLayout,
+    swa_format: MlaKvLayout,
+    targets: &[super::weight_layout::CoordinatorWeights],
+    modes: &[LayerMode],
+    sequences: usize,
+    unit_rows: usize,
+) -> anyhow::Result<cuteafd_core::prefix::HostCacheGeometry> {
+    anyhow::ensure!(
+        !targets.is_empty(),
+        "Hy4-flash host prefix geometry requires at least one coordinator target rank"
+    );
+    let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
+    let mut rank_page_bytes = Vec::with_capacity(targets.len());
+    let mut total_mark_bytes = 0u64;
+    for target in targets {
+        let owned_dsa = target
+            .layers
+            .iter()
+            .filter(|&&layer| cfg.sparse_layer[layer])
+            .count();
+        let owned_swa = target
+            .layers
+            .iter()
+            .filter(|&&layer| !cfg.sparse_layer[layer])
+            .count();
+        let rank_cache = CacheLayout::for_unit(
+            cfg,
+            kv_format,
+            swa_format,
+            sequences,
+            owned_dsa,
+            owned_swa,
+            unit_rows,
+        )?;
+        let per_layer_page = (rank_cache.dsa_kv_page_bytes as u64)
+            .checked_add(rank_cache.dsa_index_page_bytes as u64)
+            .context("Hy4-flash per-layer DSA page bytes overflow")?;
+        let page = (owned_dsa as u64)
+            .checked_mul(per_layer_page)
+            .context("Hy4-flash rank DSA page bytes overflow")?;
+        rank_page_bytes.push(page);
+        total_mark_bytes = total_mark_bytes
+            .checked_add(rank_cache.mark_bytes_per_slot as u64)
+            .context("Hy4-flash rank-summed mark bytes overflow")?;
+    }
+    let page_bytes = if context_split {
+        anyhow::ensure!(
+            rank_page_bytes.iter().all(|&b| b == rank_page_bytes[0]),
+            "Hy4-flash ContextSplit ranks disagree on per-page DSA bytes ({rank_page_bytes:?})"
+        );
+        rank_page_bytes[0]
+    } else {
+        rank_page_bytes.iter().try_fold(0u64, |acc, &b| {
+            acc.checked_add(b)
+                .context("Hy4-flash total DSA page bytes overflow")
+        })?
+    };
+    Ok(cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: PAGE_ROWS as u64,
+        page_bytes,
+        mark_bytes: total_mark_bytes,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    })
+}
+
+/// Converges `inputs.kv_tier_host`, `inputs.host_prefix.quota_bytes`, `admitted.solved`, and the
+/// solved `#1519` `SparkKvTierPlan` using the final post-admission Spark capacity units and
+/// `inputs.prefix_min_tokens` BEFORE publishing or allocating any runtime state.
+pub fn finalize_kv_tier_host_with_readmit(
+    mut inputs: Hy4Inputs,
+    mut admitted: hy4_flash::AdmittedHy4,
+    kv_tier: cuteafd_core::prefix::KvTierPlanMode,
+    explicit_host_budget: bool,
+    target_pool_tokens: Option<u64>,
+    mut readmit: impl FnMut(Hy4Inputs) -> anyhow::Result<(Hy4Inputs, hy4_flash::AdmittedHy4)>,
+) -> anyhow::Result<(
+    Hy4Inputs,
+    hy4_flash::AdmittedHy4,
+    Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
+)> {
+    if !kv_tier.uses_spark() {
+        return Ok((inputs, admitted, None));
+    }
+    for _ in 0..3 {
+        let components = inputs
+            .spark_kv_components()
+            .map_err(|e| anyhow::anyhow!("Hy4-flash Spark KV-tier component layout refused: {e}"))?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            inputs.spark_ranks,
+            PAGE_ROWS as u16,
+            &components,
+            target_pool_tokens,
+        )?;
+        let exact_host = inputs.exact_kv_tier_host_plan(
+            kv_tier,
+            explicit_host_budget,
+            spark_kv_plan.runtime_capacity_units()?,
+        )?;
+        if inputs.kv_tier_host == exact_host {
+            return Ok((inputs, admitted, Some(spark_kv_plan)));
+        }
+        inputs.kv_tier_host = exact_host;
+        if let Some(plan) = exact_host {
+            inputs.host_prefix.quota_bytes = plan.total_pinned_bytes;
+        }
+        let (refined_inputs, refined_admitted) = readmit(inputs)?;
+        inputs = refined_inputs;
+        admitted = refined_admitted;
+    }
+    anyhow::bail!(
+        "Hy4-flash KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+        kv_tier.label()
+    )
 }
 
 /// Opt-in `#1572` `EXPERT_SWAP_BOUNDARY=static|on` configuration passed into [`admit_with_boundary`].

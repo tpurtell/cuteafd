@@ -440,4 +440,93 @@ mod parity {
         }
         Ok(())
     }
+
+    /// `#1623` R2 Finding 2: verifies LFM3 live admission honors CLI `--prefix-cache-min-tokens 8192`
+    /// in `planned_kv_tier_host` and admitted `host.prefix.*` pinned bytes/chunks.
+    #[test]
+    fn lfm3_admission_finalizes_cli_min_tokens_8192_in_host_prefix_owners() -> anyhow::Result<()> {
+        use clap::Parser;
+        use cuteafd_core::prefix::KvTierPlanMode;
+        use cuteafd_loader_lfm3::families::lfm3::{cache::KvFormats, testing};
+        use cuteafd_loader_placement::placement::planner as p;
+        use crate::shared::prefix::PrefixArgs;
+
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] prefix: PrefixArgs }
+
+        let checkpoint = testing::synthetic_checkpoint();
+        let formats = KvFormats::default();
+        let (rows, heads) = (64usize, 64usize);
+        let scratch = 16usize << 20;
+        let policy = super::super::graphs::reserve(1, true)?;
+        let gpu = vec![(28u64 << 30, 32u64 << 30)];
+        let host = HostMemory { total: 128u64 << 30, available: 96u64 << 30 };
+
+        let run = |min_tokens: &str| -> anyhow::Result<Admitted> {
+            let mut prefix = Cli::try_parse_from([
+                "lfm3",
+                "--kv-tier", "host-ddr5",
+                "--host-cache-bytes", "8GiB",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", min_tokens,
+            ])?
+            .prefix;
+            prefix.resolve_entries(4);
+            solve(
+                &checkpoint,
+                Settings {
+                    context: p::Context::pinned(8192),
+                    pool: Some(32768),
+                    formats,
+                    slots: 4,
+                    rows,
+                    head_rows: heads,
+                    prefix: &prefix,
+                    selector: SelectPlacement::Device,
+                    graphs: &policy,
+                    drafter: None,
+                },
+                &gpu,
+                None,
+                host,
+                scratch,
+            )
+        };
+
+        let adm_64 = run("64")?;
+        let adm_8192 = run("8192")?;
+        let plan_64 = adm_64.planned_kv_tier_host.expect("min_tokens=64 plan");
+        let plan_8192 = adm_8192.planned_kv_tier_host.expect("min_tokens=8192 plan");
+        assert_eq!(plan_8192.mode, KvTierPlanMode::HostDdr5);
+        assert!(
+            plan_8192.effective_tokens_per_mark > plan_64.effective_tokens_per_mark,
+            "LFM3 min_tokens=8192 must raise effective_tokens_per_mark ({} vs {})",
+            plan_8192.effective_tokens_per_mark,
+            plan_64.effective_tokens_per_mark
+        );
+        assert!(
+            plan_8192.mark_slots() < plan_64.mark_slots(),
+            "LFM3 min_tokens=8192 must shrink mark slots ({} vs {})",
+            plan_8192.mark_slots(),
+            plan_64.mark_slots()
+        );
+        let mut chunks_8192: Vec<u64> = adm_8192
+            .plan
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.view.is_none()
+                    && a.location == p::Location::PINNED
+                    && a.id.starts_with("lfm3.host-prefix.")
+            })
+            .map(|a| a.bytes)
+            .collect();
+        chunks_8192.sort_unstable();
+        let mut expected_8192 = plan_8192.pinned_chunk_sizes();
+        expected_8192.sort_unstable();
+        assert_eq!(chunks_8192, expected_8192);
+        assert_eq!(chunks_8192.iter().sum::<u64>(), plan_8192.total_pinned_bytes);
+        Ok(())
+    }
 }

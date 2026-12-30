@@ -42,6 +42,9 @@ pub struct FactsRequest<'a> {
     pub prefix_entries: u64,
     pub prefix_mark_budget: u64,
     pub prefix_slots: Option<u64>,
+    /// Minimum prefix snapshot length in tokens (`--prefix-cache-min-tokens`; `None` uses
+    /// `DEFAULT_KV_TIER_MIN_TOKENS = 64` for offline `cuteafd plan`).
+    pub prefix_min_tokens: Option<u64>,
     pub replies: SparkReplyFormats,
     pub decode_graphs: bool,
     pub expert_usage: bool,
@@ -98,9 +101,15 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         }
     }
     let host_cache = request.host_cache_bytes != Some(0) && request.prefix_entries > 0;
-    // The host keeps the pages and snapshots of both cards.
-    let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows, page_bytes: page * gpus as u64,
-        mark_bytes: mark * gpus as u64, draft_bytes: 0, draft_page_bytes: 0 };
+    // Logical page geometry matches runtime `Prefix::layout()` (`PageOwners::Parity` on 2 GPUs:
+    // each 64-token page lives on one card, while each positional mark spans all cards).
+    let geometry = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: super::window::PAGE_ROWS as u64,
+        page_bytes: page,
+        mark_bytes: mark * gpus as u64,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
     let host_total = request.host.0;
     let raw_quota = if !host_cache { 0 } else {
         geometry.resolve(request.host_cache_bytes, context.maximum, shape.sequences as u64, host_total, geometry.chunk_bytes())
@@ -123,7 +132,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
                 request.target_pool_tokens,
                 geometry,
                 request.prefix_entries,
-                None,
+                request.prefix_min_tokens,
             )
             .context("GLM-5.4 KV_TIER host vault sizing")?,
         )
@@ -190,6 +199,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         raw_host_quota_bytes: raw_quota,
         host_geometry: geometry,
         prefix_entries: request.prefix_entries,
+        prefix_min_tokens: request.prefix_min_tokens,
         kv_tier_host,
         budgets,
         resident_weight_limit: request.resident_weight_limit,
@@ -197,6 +207,61 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         partial_expert_cache: None,
         dmabuf_kv: request.kv_tier.uses_spark(),
     })
+}
+
+/// Converges `inputs.kv_tier_host`, `inputs.host_prefix.quota_bytes`, `admitted.solved`, and
+/// the solved `#1519` `SparkKvTierPlan` using the final post-admission Spark capacity units and
+/// `inputs.prefix_min_tokens` BEFORE publishing or allocating any runtime state.
+pub fn finalize_kv_tier_host_with_readmit(
+    mut inputs: Glm54Inputs,
+    mut admitted: Admitted,
+    kv_tier: cuteafd_core::prefix::KvTierPlanMode,
+    explicit_host_budget: bool,
+    target_pool_tokens: Option<u64>,
+    mut readmit: impl FnMut(Glm54Inputs) -> Result<(Glm54Inputs, Admitted)>,
+) -> Result<(
+    Glm54Inputs,
+    Admitted,
+    Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
+)> {
+    if !kv_tier.uses_spark() {
+        return Ok((inputs, admitted, None));
+    }
+    for _ in 0..3 {
+        let components = inputs.spark_kv_components()?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            inputs.sparks,
+            super::window::PAGE_ROWS as u16,
+            &components,
+            target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "GLM-5.4 KV_TIER={} Spark vault admission refused",
+                kv_tier.label()
+            )
+        })?;
+        let exact_host = inputs.exact_kv_tier_host_plan(
+            kv_tier,
+            explicit_host_budget,
+            spark_kv_plan.runtime_capacity_units()?,
+        )?;
+        if inputs.kv_tier_host == exact_host {
+            return Ok((inputs, admitted, Some(spark_kv_plan)));
+        }
+        inputs.kv_tier_host = exact_host;
+        if let Some(plan) = exact_host {
+            inputs.host_prefix.quota_bytes = plan.total_pinned_bytes;
+        }
+        let (refined_inputs, refined_admitted) = readmit(inputs)?;
+        inputs = refined_inputs;
+        admitted = refined_admitted;
+    }
+    anyhow::bail!(
+        "GLM-5.4 KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+        kv_tier.label()
+    )
 }
 
 /// The experts of the smaller package.

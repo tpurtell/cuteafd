@@ -708,6 +708,7 @@ mod tests {
                 draft_page_bytes: 0,
             },
             prefix_entries: 0,
+            prefix_min_tokens: None,
             kv_tier_host: None,
             engram_mapped: MappedPlacement {
                 mapped: 4,

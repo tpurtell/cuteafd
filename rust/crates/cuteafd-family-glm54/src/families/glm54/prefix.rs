@@ -632,6 +632,107 @@ mod tests {
                 "gpus={gpus} kv={kv:?}: live mapper must match Glm54Inputs::spark_kv_components 1:1"
             );
             assert_eq!(mapper.device_ids().len(), gpus);
+
+            // `#1623` R2: verify GLM-5.4 admission `HostCacheGeometry` (1x single-rank page,
+            // logical `PAGE_ROWS` = 64, rank-summed marks) matches live `Prefix::layout()` on BOTH
+            // 1-GPU and TP2 Parity (`HostDdr5` receipts + `Spark` mark vault parity)!
+            let adm_page_bytes = (cache_layout.page_stride() + cache_layout.index_page_stride()) as u64;
+            let adm_mark_bytes = (MarkLayout::new(&cfg, gpus).bytes()? as u64) * (gpus as u64);
+            let adm_geom = cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: PAGE_ROWS as u64,
+                page_bytes: adm_page_bytes,
+                mark_bytes: adm_mark_bytes,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            };
+            assert_eq!(adm_geom.unit_rows, fam_layout.page_rows as u64, "gpus={gpus} kv={kv:?}");
+            assert_eq!(adm_geom.page_bytes, fam_layout.page_bytes as u64, "gpus={gpus} kv={kv:?}");
+            assert_eq!(adm_geom.mark_bytes, fam_layout.mark_bytes as u64, "gpus={gpus} kv={kv:?}");
+            if gpus == 2 {
+                use crate::shared::kv_paging::{
+                    build_shared_kv_tier_runtime_with_plan,
+                    verify_startup_allocation_receipts_against_plan, MarkSideVault,
+                    OwnedCudaMarkSideVault,
+                };
+                use crate::shared::prefix::{CudaCopyEngine, HostCopyEngine, KvTierModeArg, PrefixArgs};
+                use cuteafd_core::prefix::KvTierPlanMode;
+                use cuteafd_engine::prefix::{MarkSlot, PrefixCache, PrefixConfig};
+                use cuteafd_hostcache::copy::CopyEngine;
+
+                let host_quota = 256u64 << 20;
+                let ddr5_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    KvTierPlanMode::HostDdr5,
+                    host_quota,
+                    true,
+                    0,
+                    adm_geom,
+                    8,
+                    Some(8192),
+                )?;
+                let mut prefix_args = PrefixArgs::sidecar_device_only(1);
+                prefix_args.kv_tier = KvTierModeArg::HostDdr5;
+                prefix_args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(host_quota);
+                prefix_args.prefix_cache_entries = 8;
+                prefix_args.prefix_cache_min_tokens = 8192;
+                let mut host_cfg = cuteafd_hostcache::config::Config::default();
+                host_cfg.bytes = host_quota;
+                let host_engine = HostCopyEngine::registered_owned(
+                    &library,
+                    prefix.owners(),
+                )?;
+                let host = HostCopyEngine::prepare_for_kv_tier(
+                    prefix_args.kv_tier,
+                    Some((host_cfg, host_engine)),
+                )?;
+                let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+                    fam_layout,
+                    PrefixConfig {
+                        entries: 8,
+                        mark_slots: 2,
+                        keep_logits: true,
+                        min_tokens: 8192,
+                    },
+                    host,
+                )?;
+                let rt = build_shared_kv_tier_runtime_with_plan(
+                    &prefix_args,
+                    &prefix,
+                    &mut cache,
+                    Some(ddr5_plan),
+                )?
+                .expect("GLM-5.4 TP2 HostDdr5 KvTierRuntime");
+                let report = verify_startup_allocation_receipts_against_plan(
+                    &rt,
+                    &cache,
+                    &[0, 1],
+                    &ddr5_plan,
+                )?;
+                assert_eq!(report.pinned_chunk_bytes, ddr5_plan.total_pinned_bytes);
+                assert_eq!(report.pinned_chunk_count, ddr5_plan.total_chunk_count());
+
+                let spark_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    KvTierPlanMode::Spark,
+                    host_quota,
+                    true,
+                    64,
+                    adm_geom,
+                    8,
+                    Some(8192),
+                )?;
+                let mark_cuda = CudaCopyEngine::registered_owned(&library, prefix.mark_owners())?;
+                mark_cuda.check_registered(&prefix.mark_segments(MarkSlot(0)))?;
+                let mv = OwnedCudaMarkSideVault::new(
+                    mark_cuda,
+                    fam_layout.mark_bytes,
+                    spark_plan.mark_quota_bytes,
+                )?;
+                assert_eq!(
+                    <OwnedCudaMarkSideVault<'_> as MarkSideVault<HostCopyEngine<'_>>>::capacity_slots(&mv),
+                    spark_plan.mark_slots()
+                );
+                assert_eq!(mv.total_pinned_bytes(), spark_plan.total_pinned_bytes);
+                assert_eq!(mv.chunk_count(), spark_plan.total_chunk_count());
+            }
         }
         Ok(())
     }

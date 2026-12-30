@@ -614,6 +614,7 @@ fn layout_for_experts(
         prefix_entries: opts.prefix_entries("hy4_flash"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
         prefix_slots: opts.prefix_slots,
+        prefix_min_tokens: None,
         replies: opts.spark_reply_formats,
         decode_graphs: opts.decode_graphs, decode_graph_buckets: opts.decode_graph_buckets,
         expert_usage: opts.expert_usage,
@@ -654,7 +655,7 @@ fn layout_for_experts(
         LocalPackage::Missing(reason) if ranks == 0 => Some(reason.clone()),
         _ => None,
     };
-    let (mut inputs, mut admitted) = match admission::admit_with_boundary(
+    let (inputs, admitted) = match admission::admit_with_boundary(
         experts,
         inputs,
         onboard,
@@ -684,37 +685,34 @@ fn layout_for_experts(
         }
     };
 
-    // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV-tier vaults
-    // before evaluating Spark Remote Engram so both owners never double-allocate Spark leftovers.
-    let mut spark_kv_plan = if opts.kv_tier.uses_spark() {
-        let components = match inputs.spark_kv_components() {
-            Ok(components) => components,
-            Err(error) => {
-                report.refuse_placement(
-                    format!("Hy4-flash Spark KV-tier component layout refused: {error}"),
-                    "Use a supported Hy4-flash KV format/layout or set KV_TIER=off.",
-                );
-                return empty(notes);
-            }
-        };
-        match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &admitted.solved,
-            ranks,
-            crate::families::hy4_flash::execution::PAGE_ROWS as u16,
-            &components,
-            opts.target_pool_tokens,
-        ) {
-            Ok(plan) => Some(plan),
-            Err(error) => {
-                report.refuse_placement(
-                    format!("Hy4-flash KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
-                    "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
-                );
-                return empty(notes);
-            }
+    // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): finalize `#1519` Spark KV-tier vaults
+    // AND coordinator host vault admission (converging `inputs.kv_tier_host` + `admitted.solved`)
+    // before evaluating Spark Remote Engram so both never double-allocate Spark or host RAM.
+    let (mut inputs, mut admitted, mut spark_kv_plan) = match admission::finalize_kv_tier_host_with_readmit(
+        inputs,
+        admitted,
+        opts.kv_tier,
+        opts.host_cache_bytes.is_some(),
+        opts.target_pool_tokens,
+        |refined| {
+            admission::admit_with_boundary(
+                experts,
+                refined,
+                onboard,
+                opts.pool_tokens,
+                opts.spark_reply_formats,
+                &swap,
+            )
+        },
+    ) {
+        Ok(converged) => converged,
+        Err(error) => {
+            report.refuse_placement(
+                format!("Hy4-flash KV_TIER={} Spark/host vault admission refused: {error:#}", opts.kv_tier.label()),
+                "Add Spark/host memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+            );
+            return empty(notes);
         }
-    } else {
-        None
     };
 
     // Build baseline Spark DeviceLayouts to compute exact per-rank Spark leftovers across all
@@ -771,37 +769,31 @@ fn layout_for_experts(
     // Upgrade coordinator host admission to 4 independently 2 MiB THP-rounded RowCaches + 4
     // RegisteredScratchPools ("remote-arena/engram-scratch") whenever Engram resolves to Spark.
     if planned_engram.is_spark() {
-        match admission::re_admit_with_spark_engram(&inputs, &admitted, solve_req) {
+        match admission::re_admit_with_spark_engram(&inputs, &admitted, solve_req.clone()) {
             Ok((spark_inputs, spark_admitted)) => {
-                inputs = spark_inputs;
-                admitted = spark_admitted;
-                if opts.kv_tier.uses_spark() {
-                    let components = match inputs.spark_kv_components() {
-                        Ok(components) => components,
-                        Err(error) => {
-                            report.refuse_placement(
-                                format!("Hy4-flash Spark KV-tier component layout refused: {error}"),
-                                "Use a supported Hy4-flash KV format/layout or set KV_TIER=off.",
-                            );
-                            return empty(notes);
-                        }
-                    };
-                    spark_kv_plan = match cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                        &admitted.solved,
-                        ranks,
-                        crate::families::hy4_flash::execution::PAGE_ROWS as u16,
-                        &components,
-                        opts.target_pool_tokens,
-                    ) {
-                        Ok(plan) => Some(plan),
-                        Err(error) => {
-                            report.refuse_placement(
-                                format!("Hy4-flash KV_TIER={} Spark vault admission refused: {error:#}", opts.kv_tier.label()),
-                                "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
-                            );
-                            return empty(notes);
-                        }
-                    };
+                match admission::finalize_kv_tier_host_with_readmit(
+                    spark_inputs,
+                    spark_admitted,
+                    opts.kv_tier,
+                    opts.host_cache_bytes.is_some(),
+                    opts.target_pool_tokens,
+                    |refined| {
+                        let admitted = refined.admit(solve_req.clone())?;
+                        Ok((refined, admitted))
+                    },
+                ) {
+                    Ok((converged_inputs, converged_admitted, converged_kv)) => {
+                        inputs = converged_inputs;
+                        admitted = converged_admitted;
+                        spark_kv_plan = converged_kv;
+                    }
+                    Err(error) => {
+                        report.refuse_placement(
+                            format!("Hy4-flash KV_TIER={} Spark/host vault admission refused: {error:#}", opts.kv_tier.label()),
+                            "Add Spark/host memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
+                        );
+                        return empty(notes);
+                    }
                 }
             }
             Err(error) => match opts.engram_placement {
@@ -840,85 +832,6 @@ fn layout_for_experts(
         notes.push(format!("Hy4-flash bundled ViT: packed arena {:.2} GiB + scratch {:.2} GiB ({} merged rows), owner {:?}",
             vision.inventory.arena.bytes() as f64 / GIB, vision.inventory.scratch as f64 / GIB,
             vision.inventory.max_output_rows, report.encoder.as_ref().map(|e| &e.kind)));
-    }
-    if let Some(kv_plan) = &spark_kv_plan {
-        let spark_units = match kv_plan.runtime_capacity_units() {
-            Ok(units) => units,
-            Err(error) => {
-                report.refuse_placement(
-                    format!("Hy4-flash KV_TIER={} Spark capacity units refused: {error}", opts.kv_tier.label()),
-                    "Add Spark memory headroom or use KV_TIER=off.",
-                );
-                return empty(notes);
-            }
-        };
-        let exact_host_plan = match cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-            opts.kv_tier,
-            inputs.raw_host_quota_bytes,
-            opts.host_cache_bytes.is_some(),
-            spark_units,
-            inputs.host_geometry,
-            inputs.prefix_entries,
-            None,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                report.refuse_placement(
-                    format!("Hy4-flash KV_TIER={} host vault sizing refused: {error:#}", opts.kv_tier.label()),
-                    "Raise HOST_CACHE_BYTES or use KV_TIER=off.",
-                );
-                return empty(notes);
-            }
-        };
-        if inputs.kv_tier_host != Some(exact_host_plan) {
-            inputs.kv_tier_host = Some(exact_host_plan);
-            inputs.host_prefix.quota_bytes = exact_host_plan.total_pinned_bytes;
-            match admission::admit_with_boundary(
-                experts,
-                inputs.clone(),
-                onboard,
-                opts.pool_tokens,
-                opts.spark_reply_formats,
-                &swap,
-            ) {
-                Ok((refined_inputs, refined_admitted)) => {
-                    inputs = refined_inputs;
-                    admitted = refined_admitted;
-                    if let Ok(comps) = inputs.spark_kv_components() {
-                        if let Ok(refined_kv) = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                            &admitted.solved,
-                            ranks,
-                            crate::families::hy4_flash::execution::PAGE_ROWS as u16,
-                            &comps,
-                            opts.target_pool_tokens,
-                        ) {
-                            if let Ok(refined_units) = refined_kv.runtime_capacity_units() {
-                                if let Ok(final_host) = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                                    opts.kv_tier,
-                                    inputs.raw_host_quota_bytes,
-                                    opts.host_cache_bytes.is_some(),
-                                    refined_units,
-                                    inputs.host_geometry,
-                                    inputs.prefix_entries,
-                                    None,
-                                ) {
-                                    inputs.kv_tier_host = Some(final_host);
-                                    inputs.host_prefix.quota_bytes = final_host.total_pinned_bytes;
-                                }
-                            }
-                            spark_kv_plan = Some(refined_kv);
-                        }
-                    }
-                }
-                Err(error) => {
-                    report.refuse_placement(
-                        format!("Hy4-flash KV_TIER={} refined host admission refused: {error:#}", opts.kv_tier.label()),
-                        "Free coordinator host RAM or use KV_TIER=off.",
-                    );
-                    return empty(notes);
-                }
-            }
-        }
     }
 
     let host_quota = inputs.kv_tier_host.map_or(inputs.host_prefix.quota_bytes, |p| p.total_pinned_bytes);
