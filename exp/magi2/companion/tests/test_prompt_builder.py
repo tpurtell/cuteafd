@@ -19,12 +19,14 @@ def test_magi2_prompt_contains_chinese_rules_and_prevents_newline_bpe_merge():
         ReferenceMediaSlot(3, "audio", "voice"),
     ]
     built = build_magi2_prompt("hello world", ref_slots=slots, has_first_frame=True)
+    assert built.prefix_text.startswith("<|im_start|>user\n")
+    assert "<|im_start|>system" not in built.prefix_text
     assert MAGI2_SYSTEM_RULES in built.prefix_text
     assert USER_PROMPT_MARKER in built.prefix_text
     assert "First Frame:" in built.prefix_text
-    assert "ref_1 (hero):" in built.prefix_text
-    assert "ref_2 (scene):" in built.prefix_text
-    assert "ref_3 (voice):" in built.prefix_text
+    assert "ref_1 / figure_1 (hero):" in built.prefix_text
+    assert "ref_2 / video_1 (scene):" in built.prefix_text
+    assert "ref_3 / audio_1 (voice): [音频素材]" in built.prefix_text
     assert built.reference_tags == ("ref_1", "ref_2", "ref_3")
 
     # Simulate a BPE tokenizer that would normally merge "\nhello" into a single token 999!

@@ -12,13 +12,16 @@ import math
 from dataclasses import dataclass
 from typing import Callable, List, Sequence, Tuple
 
-# Verbatim Chinese system rules block from SandAI-org/MAGI-2 `text_encoder.py`.
-MAGI2_SYSTEM_RULES = (
-    "你是一个专业的音视频生成提示词理解专家。请严格按照以下规则理解用户的文本提示词和参考素材：\n"
-    "1. 准确解析用户描述的画面主体、动作、镜头运动、光影氛围、环境声音、人物对话及音效；\n"
-    "2. 当提供参考素材（ref_1, ref_2, ...）时，精准绑定参考素材中的角色外貌、服装、场景、音色与音频内容；\n"
-    "3. 保持时间顺序、空间关系与音画同步的一致性，不要遗漏关键视觉或听觉细节。"
+# Verbatim Chinese conditioning rules block from SandAI-org/MAGI-2 `text_encoder.py:29-35`.
+# Single `user` chat turn (NO system role!) matching upstream `JointTextEncoder._inputs`.
+MAGI2_RULES = (
+    "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
+    "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
+    "请结合参考素材理解后面的 User Prompt。\n\n"
 )
+# Preserved alias for existing callers/tests.
+MAGI2_SYSTEM_RULES = MAGI2_RULES
+AUDIO_PLACEHOLDER = "[音频素材]"
 
 USER_PROMPT_MARKER = "User Prompt:"
 IM_START = "<|im_start|>"
@@ -58,33 +61,39 @@ def build_magi2_prompt(
     ref_slots: Sequence[ReferenceMediaSlot] = (),
     has_first_frame: bool = False,
 ) -> BuiltPrompt:
-    """Formats the exact MAGI-2 chat prompt with Chinese RULES system block and reference markers.
+    """Formats the exact upstream SandAI-org/MAGI-2 single-`user` chat message with verbatim
+    Chinese `RULES` and reference slot tags (`text_encoder.py:29-35, 143-194`).
 
-    Splits explicitly at `User Prompt:` + `\\n` + `user_prompt` + `<|im_end|>` so tokenizers can
-    rebuild `input_ids` without allowing `\\n` and `user_prompt` to BPE-merge across the boundary.
+    Splits explicitly at `User Prompt:` + `\\n` + `user_prompt` + `<|im_end|>\\n` so tokenizers
+    rebuild `input_ids` bitwise identically to upstream without allowing `\\n` and `user_prompt`
+    to BPE-merge across the boundary.
     """
     ref_lines: List[str] = []
     tags: List[str] = []
+    kind_counts = {"image": 0, "video": 0, "audio": 0}
     if has_first_frame:
         ref_lines.append("First Frame: <|vision_start|><|image_pad|><|vision_end|>")
     for slot in ref_slots:
         tags.append(slot.tag)
         if slot.kind == "image":
+            kind_counts["image"] += 1
+            mod_tag = f"figure_{kind_counts['image']}"
             media_tok = "<|vision_start|><|image_pad|><|vision_end|>"
         elif slot.kind in ("video", "video_audio"):
+            kind_counts["video"] += 1
+            mod_tag = f"video_{kind_counts['video']}"
             media_tok = "<|vision_start|><|video_pad|><|vision_end|>"
         elif slot.kind == "audio":
-            media_tok = "[audio_reference]"
+            kind_counts["audio"] += 1
+            mod_tag = f"audio_{kind_counts['audio']}"
+            media_tok = AUDIO_PLACEHOLDER
         else:
             raise ValueError(f"unsupported reference kind: {slot.kind!r}")
         desc = f" ({slot.label})" if slot.label else ""
-        ref_lines.append(f"{slot.tag}{desc}: {media_tok}")
+        ref_lines.append(f"{slot.tag} / {mod_tag}{desc}: {media_tok}")
 
     ref_block = ("\n".join(ref_lines) + "\n") if ref_lines else ""
-    prefix_text = (
-        f"{IM_START}system\n{MAGI2_SYSTEM_RULES}{IM_END}\n"
-        f"{IM_START}user\n{ref_block}{USER_PROMPT_MARKER}"
-    )
+    prefix_text = f"{IM_START}user\n{MAGI2_RULES}{ref_block}{USER_PROMPT_MARKER}"
     suffix_tail = f"{IM_END}\n"
     full_text = f"{prefix_text}\n{user_prompt}{suffix_tail}"
     return BuiltPrompt(

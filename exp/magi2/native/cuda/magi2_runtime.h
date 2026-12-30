@@ -129,6 +129,12 @@ uint64_t magi2_moe_required_scratch_bytes(
 int magi2_runtime_stream_create(int32_t device_id, void** out_stream);
 int magi2_runtime_stream_destroy(int32_t device_id, void* stream);
 int magi2_runtime_stream_synchronize(int32_t device_id, void* stream);
+int magi2_runtime_set_device(int32_t device_id);
+int magi2_runtime_memset_zero(
+    int32_t device_id,
+    uint64_t device_ptr,
+    uint64_t byte_len,
+    void* stream);
 
 /* Runtime context & single preplanned static weight arena lifecycle. */
 int magi2_runtime_create(
@@ -295,6 +301,26 @@ int magi2_unpack_moe_heads_bf16(
     int32_t head_dim,
     void* stream);
 
+int magi2_slice_heads_bf16(
+    const uint16_t* src_bf16,
+    uint16_t* dst_bf16,
+    int64_t rows,
+    int32_t total_heads,
+    int32_t head_start,
+    int32_t slice_heads,
+    int32_t head_dim,
+    void* stream);
+
+int magi2_scatter_heads_bf16(
+    const uint16_t* src_bf16,
+    uint16_t* dst_bf16,
+    int64_t rows,
+    int32_t total_heads,
+    int32_t head_start,
+    int32_t slice_heads,
+    int32_t head_dim,
+    void* stream);
+
 /* Exact MAGI-2 MoE residual parenthesization: out[i] = bf16(routed[i] + bf16(shared[i] + specific[i])). */
 int magi2_moe_combine_3way_bf16(
     const uint16_t* routed_bf16,
@@ -306,6 +332,24 @@ int magi2_moe_combine_3way_bf16(
 
 /* FlashAttention-style tiled bidirectional GQA + online-fused sinks (BF16 & Smooth-K FP8 E4M3). */
 int magi2_flash_attn_bf16(
+    const uint16_t* q_bf16,
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16,
+    const uint16_t* kv_cache_k_bf16,
+    const uint16_t* kv_cache_v_bf16,
+    const float* sinks_f32,
+    uint16_t* out_bf16,
+    float* lse_out_f32,
+    int64_t q_rows,
+    int64_t valid_rows,
+    int64_t kv_cache_rows,
+    int32_t num_heads_q,
+    int32_t num_heads_kv,
+    int32_t head_dim,
+    void* stream);
+
+int magi2_flash_attn_bf16_on_device(
+    int32_t device_id,
     const uint16_t* q_bf16,
     const uint16_t* k_bf16,
     const uint16_t* v_bf16,

@@ -49,10 +49,13 @@ use crate::cuda_ops::{
 };
 #[cfg(feature = "cuda-ops")]
 use crate::cuda_runtime::{
-    magi2_f32_to_bf16, magi2_gemm_bf16_tn, magi2_gemm_bf16_x_f32_tn, magi2_gemm_f32_tn,
-    magi2_grouped_gemm_bf16, magi2_moe_combine_3way_bf16, magi2_pack_moe_heads_bf16,
-    magi2_permute_rows_bf16, magi2_permute_rows_f32, magi2_runtime_dispatch_attention,
-    magi2_runtime_download_slice, magi2_runtime_upload_arena_slice, magi2_split_qkv_bf16,
+    cuda_p2p_copy_async, magi2_f32_to_bf16, magi2_flash_attn_bf16,
+    magi2_flash_attn_bf16_on_device, magi2_gemm_bf16_tn, magi2_gemm_bf16_x_f32_tn,
+    magi2_gemm_f32_tn, magi2_grouped_gemm_bf16, magi2_moe_combine_3way_bf16,
+    magi2_pack_moe_heads_bf16, magi2_permute_rows_bf16, magi2_permute_rows_f32,
+    magi2_runtime_alloc_arena, magi2_runtime_dispatch_attention, magi2_runtime_download_slice,
+    magi2_runtime_free_arena, magi2_runtime_set_device, magi2_runtime_upload_arena_slice,
+    magi2_scatter_heads_bf16, magi2_slice_heads_bf16, magi2_split_qkv_bf16,
     magi2_unpack_moe_heads_bf16, magi2_unscaled_rmsnorm_bf16_to_f32, validate_non_null_stream,
     CudaMagi2Backend, CudaMoeCubin, CudaRuntimeHandle, CudaStreamHandle, CudaWeightArena,
 };
@@ -508,11 +511,187 @@ fn check_rc(op: &'static str, rc: i32) -> Result<(), DitError> {
     Ok(())
 }
 
+/// Preplanned single-allocation workspace layout for the secondary peer RTX GPU (`rtx1`) in
+/// `2× RTX + 6× Sparks` serving, holding:
+/// - Packed MoE IO + authoritative ABI scratch + device status for `rtx1`'s owned heads (`[2, 3]`)
+/// - Half-head Attention Q (`32`), K (`4`), V (`4`), O (`32`), LSE (`32`) buffers for concurrent
+///   `2× RTX` head-parallel BF16 Tensor Core FlashAttention over `cudaMemcpyPeerAsync` P2P!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerRtxWorkspacePlan {
+    pub max_rows: u64,
+    pub wave_cap: u32,
+    pub owned_moe_heads: u8,
+    pub peer_q_heads: u32,
+    pub peer_kv_heads: u32,
+    pub moe_in_offset: u64,
+    pub moe_out_offset: u64,
+    pub moe_io_bytes: u64,
+    pub moe_scratch_offset: u64,
+    pub moe_scratch_bytes: u64,
+    pub moe_status_offset: u64,
+    pub attn_q_offset: u64,
+    pub attn_k_offset: u64,
+    pub attn_v_offset: u64,
+    pub attn_out_offset: u64,
+    pub attn_lse_offset: u64,
+    pub total_bytes: u64,
+}
+
+impl PeerRtxWorkspacePlan {
+    pub fn plan(max_rows: u64, wave_cap: u32, owned_moe_heads: u8) -> Result<Self, DitError> {
+        if max_rows == 0 || wave_cap == 0 {
+            return Err(DitError::InvalidArgument(
+                "PeerRtxWorkspacePlan requires positive max_rows and wave_cap".into(),
+            ));
+        }
+        let mut cursor = 0u64;
+        let mut push = |raw_bytes: u64| -> Result<(u64, u64), DitError> {
+            let aligned = align_up_u64(raw_bytes, MAGI_MOE_WEIGHT_ALIGN)
+                .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+            let off = cursor;
+            cursor = cursor
+                .checked_add(aligned)
+                .ok_or_else(|| DitError::InvalidArgument("PeerRtx workspace overflow".into()))?;
+            Ok((off, aligned))
+        };
+
+        let (moe_in_offset, moe_out_offset, moe_io_bytes, moe_scratch_offset, moe_scratch_bytes) =
+            if owned_moe_heads > 0 {
+                let io_raw = u64::from(wave_cap)
+                    .checked_mul(u64::from(owned_moe_heads))
+                    .and_then(|v| v.checked_mul(MOE_HEAD_DIM as u64))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| DitError::InvalidArgument("peer moe_io overflow".into()))?;
+                let (in_off, io_b) = push(io_raw)?;
+                let (out_off, _) = push(io_raw)?;
+                let sc_b = required_moe_scratch_bytes(wave_cap, owned_moe_heads)?;
+                let (sc_off, _) = push(sc_b)?;
+                (in_off, out_off, io_b, sc_off, sc_b)
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+        let (moe_status_offset, _) = push(std::mem::size_of::<MagiMoeV1DeviceStatus>() as u64)?;
+
+        let peer_q_heads = 32u32;
+        let peer_kv_heads = 4u32;
+        let q_bytes = max_rows
+            .checked_mul(u64::from(peer_q_heads) * 128 * 2)
+            .ok_or_else(|| DitError::InvalidArgument("peer attn_q overflow".into()))?;
+        let kv_bytes = max_rows
+            .checked_mul(u64::from(peer_kv_heads) * 128 * 2)
+            .ok_or_else(|| DitError::InvalidArgument("peer attn_kv overflow".into()))?;
+        let lse_bytes = max_rows
+            .checked_mul(u64::from(peer_q_heads) * 4)
+            .ok_or_else(|| DitError::InvalidArgument("peer attn_lse overflow".into()))?;
+
+        let (attn_q_offset, _) = push(q_bytes)?;
+        let (attn_k_offset, _) = push(kv_bytes)?;
+        let (attn_v_offset, _) = push(kv_bytes)?;
+        let (attn_out_offset, _) = push(q_bytes)?;
+        let (attn_lse_offset, _) = push(lse_bytes)?;
+
+        Ok(Self {
+            max_rows,
+            wave_cap,
+            owned_moe_heads,
+            peer_q_heads,
+            peer_kv_heads,
+            moe_in_offset,
+            moe_out_offset,
+            moe_io_bytes,
+            moe_scratch_offset,
+            moe_scratch_bytes,
+            moe_status_offset,
+            attn_q_offset,
+            attn_k_offset,
+            attn_v_offset,
+            attn_out_offset,
+            attn_lse_offset,
+            total_bytes: cursor,
+        })
+    }
+}
+
+/// Live secondary peer RTX GPU worker (`rtx1`) executing MoE heads `[2, 3]` and Attention Q heads
+/// `[32..64]` (KV `[4..8]`) concurrently with `rtx0` and all 6 Sparks!
+#[cfg(feature = "cuda-ops")]
+pub struct CudaPeerRtxWorker {
+    pub rtx_rank: u8,
+    pub device_id: i32,
+    pub stream: CudaStreamHandle,
+    pub arena: CudaWeightArena,
+    pub cubin: Option<CudaMoeCubin>,
+    pub weights: ResolvedArenaWeights,
+    pub ws_ptr: u64,
+    pub ws_plan: PeerRtxWorkspacePlan,
+    pub moe_seq: u64,
+}
+
+#[cfg(feature = "cuda-ops")]
+impl CudaPeerRtxWorker {
+    pub fn open(
+        backend: &CudaMagi2Backend,
+        peer_rank: u8,
+        workload: WorkloadSpec,
+        max_rows: u64,
+    ) -> Result<Self, DitError> {
+        let (device_id, stream, arena, cubin) =
+            backend.initialize_peer_rtx_runtime(peer_rank, workload)?;
+        let weights = ResolvedArenaWeights::resolve(&arena.plan, arena.device_ptr)?;
+        let ws_plan = PeerRtxWorkspacePlan::plan(
+            max_rows,
+            backend.config.wave_cap.max(1),
+            weights.local_moe_head_count,
+        )?;
+        let mut ws_ptr = 0u64;
+        // SAFETY: allocates single preplanned peer workspace on `device_id`, then restores rtx0.
+        unsafe {
+            check_rc(
+                "peer_rtx_alloc_ws",
+                magi2_runtime_alloc_arena(device_id, ws_plan.total_bytes, &mut ws_ptr),
+            )?;
+            let _ = magi2_runtime_set_device(backend.config.rtx_devices[0]);
+        }
+        Ok(Self {
+            rtx_rank: peer_rank,
+            device_id,
+            stream,
+            arena,
+            cubin,
+            weights,
+            ws_ptr,
+            ws_plan,
+            moe_seq: 0,
+        })
+    }
+
+    fn ptr(&self, offset: u64) -> Result<u64, DitError> {
+        self.ws_ptr
+            .checked_add(offset)
+            .ok_or_else(|| DitError::InvalidArgument("peer rtx ws ptr overflow".into()))
+    }
+}
+
+#[cfg(feature = "cuda-ops")]
+impl Drop for CudaPeerRtxWorker {
+    fn drop(&mut self) {
+        let _ = self.stream.sync();
+        if self.ws_ptr != 0 {
+            // SAFETY: stream drained; frees single preplanned peer RTX workspace.
+            unsafe {
+                let _ = magi2_runtime_free_arena(self.device_id, self.ws_ptr);
+            }
+            self.ws_ptr = 0;
+        }
+    }
+}
+
 /// Live GPU 482B MAGI-2 coordinator session owning:
-/// - `CudaRuntimeHandle` (single fixed-capacity workspace + cuBLASLt + stream)
+/// - `CudaRuntimeHandle` (single fixed-capacity workspace + cuBLASLt + stream on RTX 0)
 /// - `CudaWeightArena` (single preplanned static weight arena: Shard 1 + local NVFP4 heads)
 /// - `Option<CudaMoeCubin>` (SM120a NVFP4 W4A4 cubin loaded via `cuModuleLoadData`)
 /// - `ResolvedArenaWeights` (all 784 Shard-1 + 36-layer local NVFP4 head GPU pointers)
+/// - `Option<CudaPeerRtxWorker>` (RTX 1 peer worker for concurrent 2×RTX Attention + MoE heads `[2,3]`)
 #[cfg(feature = "cuda-ops")]
 pub struct CudaDitSession {
     pub rtx_rank: u8,
@@ -520,6 +699,7 @@ pub struct CudaDitSession {
     pub arena: CudaWeightArena,
     pub cubin: Option<CudaMoeCubin>,
     pub weights: ResolvedArenaWeights,
+    pub peer_rtx1: Option<CudaPeerRtxWorker>,
     pub wave_cap: u32,
     pub mm_chunk_rows: usize,
     pub rtx_count: u8,
@@ -549,6 +729,45 @@ impl CudaDitSession {
             arena,
             cubin,
             weights,
+            peer_rtx1: None,
+            wave_cap: backend.config.wave_cap.max(1),
+            mm_chunk_rows,
+            rtx_count: backend.config.rtx_count,
+            spark_attn_heads: backend.config.spark_attn_heads,
+            default_precision: backend.config.attention_precision,
+            moe_seq: 0,
+        })
+    }
+
+    /// Initializes the full live `1× RTX` or `2× RTX` coordinator cluster session:
+    /// - RTX 0 owns Shard 1 + local NVFP4 heads (`[0, 1]` in `4+12`) + full-sequence workspace
+    /// - RTX 1 (when `rtx_count == 2`) owns Shard 1 + local NVFP4 heads (`[2, 3]` in `4+12`) +
+    ///   dedicated P2P peer workspace for concurrent 2×RTX Attention (`Q[32..64]`, `KV[4..8]`)
+    ///   and concurrent 8-GPU MoE waves (`RTX0 [0,1]` + `RTX1 [2,3]` + `6× Sparks [4..15]`)!
+    pub fn open_cluster(
+        backend: &CudaMagi2Backend,
+        workload: WorkloadSpec,
+    ) -> Result<Self, DitError> {
+        let (runtime, arena, cubin, padded_tokens) =
+            backend.initialize_coordinator_runtime(workload)?;
+        let weights = ResolvedArenaWeights::resolve(&arena.plan, arena.device_ptr)?;
+        let peer_rtx1 = if backend.config.rtx_count >= 2 {
+            Some(CudaPeerRtxWorker::open(backend, 1, workload, padded_tokens)?)
+        } else {
+            None
+        };
+        let plan = runtime.workspace_plan;
+        let cast_bytes = plan
+            .moe_split_bf16_offset
+            .saturating_sub(plan.f32_gemm_cast_offset);
+        let mm_chunk_rows = (cast_bytes / ((WIDE_HIDDEN_SIZE as u64) * 4)).max(1) as usize;
+        Ok(Self {
+            rtx_rank: 0,
+            runtime,
+            arena,
+            cubin,
+            weights,
+            peer_rtx1,
             wave_cap: backend.config.wave_cap.max(1),
             mm_chunk_rows,
             rtx_count: backend.config.rtx_count,
@@ -722,6 +941,22 @@ impl CudaDitSession {
             self.weights.pre_text_w,
             self.weights.pre_text_b,
         )?;
+        // Embed any trailing SP-alignment padding rows (`valid_rows..rows`) with zero text vectors
+        // (`text_embedder(0) = bias`) matching upstream `magi2.py:409` & `data_proxy.py:189` so
+        // channels `64..24576` are never uninitialized!
+        let text_end = seq.video_rows + seq.audio_rows + seq.text_rows;
+        if rows > text_end {
+            let pad_rows = rows - text_end;
+            let pad_zeros = vec![0.0f32; pad_rows * TEXT_IN_CHANNELS];
+            project_modality(
+                &pad_zeros,
+                pad_rows,
+                TEXT_IN_CHANNELS,
+                text_end,
+                self.weights.pre_text_w,
+                self.weights.pre_text_b,
+            )?;
+        }
 
         // SAFETY: `res_seq_ptr`, `raw_t`, `perm`, `res_mod_a` are valid preallocated workspace buffers.
         let raw_t_ptr = self.ws_ptr(plan.raw_t_f32_offset)? as *const f32;
@@ -1062,33 +1297,277 @@ impl CudaDitSession {
                     }
                 }
                 if !handled_by_fabric {
-                    check_rc(
-                        "flash_attn_dispatch",
-                        magi2_runtime_dispatch_attention(
-                            ctx,
-                            q_rope_bf16,
-                            k_rope_bf16,
-                            v_seq_bf16,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            layer.attn_sinks as *const f32,
-                            attn_out_seq,
-                            lse_seq,
-                            rows as i64,
-                            valid_rows as i64,
-                            0,
-                            NUM_HEADS_Q as i32,
-                            NUM_HEADS_KV as i32,
-                            HEAD_DIM as i32,
-                            prec_code,
+                    let half_q_heads = (NUM_HEADS_Q / 2) as i32;
+                    let half_kv_heads = (NUM_HEADS_KV / 2) as i32;
+                    let half_q_bytes = align_up_u64(
+                        (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64) * 2,
+                        MAGI_MOE_WEIGHT_ALIGN,
+                    )
+                    .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                    let half_kv_bytes = align_up_u64(
+                        (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64) * 2,
+                        MAGI_MOE_WEIGHT_ALIGN,
+                    )
+                    .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                    let tx_needed = (half_q_bytes + 2 * half_kv_bytes) * 2;
+                    let rx_needed = half_q_bytes * 2;
+                    let use_dual_rtx_attn = self.peer_rtx1.is_some()
+                        && prec_code == MAGI2_QUANT_ATTN_PREC_BF16
+                        && plan.p2p_staging_bytes >= tx_needed
+                        && plan.p2p_staging_bytes >= rx_needed
+                        && self
+                            .peer_rtx1
+                            .as_ref()
+                            .map(|p| (rows as u64) <= p.ws_plan.max_rows)
+                            .unwrap_or(false);
+
+                    if use_dual_rtx_attn {
+                        let peer = self.peer_rtx1.as_ref().unwrap();
+                        let peer_dev = peer.device_id;
+                        let peer_stream = peer.stream.raw();
+                        let peer_sinks = (peer.weights.layers[layer.layer_idx].attn_sinks
+                            + (half_q_heads as u64) * 4)
+                            as *const f32;
+                        let p2p_tx = self.ws_ptr(plan.p2p_staging_tx_offset)?;
+                        let p2p_rx = self.ws_ptr(plan.p2p_staging_rx_offset)?;
+
+                        let q1_tx = p2p_tx;
+                        let k1_tx = q1_tx + half_q_bytes;
+                        let v1_tx = k1_tx + half_kv_bytes;
+                        let q0_tx = v1_tx + half_kv_bytes;
+                        let k0_tx = q0_tx + half_q_bytes;
+                        let v0_tx = k0_tx + half_kv_bytes;
+                        let o0_rx = p2p_rx;
+                        let o1_rx = o0_rx + half_q_bytes;
+
+                        let peer_q = peer.ptr(peer.ws_plan.attn_q_offset)?;
+                        let peer_k = peer.ptr(peer.ws_plan.attn_k_offset)?;
+                        let peer_v = peer.ptr(peer.ws_plan.attn_v_offset)?;
+                        let peer_o = peer.ptr(peer.ws_plan.attn_out_offset)?;
+                        let peer_lse = peer.ptr(peer.ws_plan.attn_lse_offset)?;
+
+                        // 1. Slice heads [32..64] (Q) & [4..8] (K,V) on GPU 0 and P2P-copy to GPU 1!
+                        check_rc(
+                            "slice_q1",
+                            magi2_slice_heads_bf16(
+                                q_rope_bf16,
+                                q1_tx as *mut u16,
+                                rows as i64,
+                                NUM_HEADS_Q as i32,
+                                half_q_heads,
+                                half_q_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        check_rc(
+                            "slice_k1",
+                            magi2_slice_heads_bf16(
+                                k_rope_bf16,
+                                k1_tx as *mut u16,
+                                rows as i64,
+                                NUM_HEADS_KV as i32,
+                                half_kv_heads,
+                                half_kv_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        check_rc(
+                            "slice_v1",
+                            magi2_slice_heads_bf16(
+                                v_seq_bf16,
+                                v1_tx as *mut u16,
+                                rows as i64,
+                                NUM_HEADS_KV as i32,
+                                half_kv_heads,
+                                half_kv_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        let raw_q_bytes =
+                            (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64) * 2;
+                        let raw_kv_bytes =
+                            (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64) * 2;
+                        cuda_p2p_copy_async(
+                            peer_q as *mut c_void,
+                            peer_dev,
+                            q1_tx as *const c_void,
+                            dev,
+                            raw_q_bytes,
                             stream,
-                        ),
-                    )?;
+                        )?;
+                        cuda_p2p_copy_async(
+                            peer_k as *mut c_void,
+                            peer_dev,
+                            k1_tx as *const c_void,
+                            dev,
+                            raw_kv_bytes,
+                            stream,
+                        )?;
+                        cuda_p2p_copy_async(
+                            peer_v as *mut c_void,
+                            peer_dev,
+                            v1_tx as *const c_void,
+                            dev,
+                            raw_kv_bytes,
+                            stream,
+                        )?;
+                        self.runtime.sync()?;
+
+                        // 2. Launch GPU 1 BF16 Tensor Core FlashAttention on heads [32..64] async!
+                        check_rc(
+                            "flash_attn_rtx1",
+                            magi2_flash_attn_bf16_on_device(
+                                peer_dev,
+                                peer_q as *const u16,
+                                peer_k as *const u16,
+                                peer_v as *const u16,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                peer_sinks,
+                                peer_o as *mut u16,
+                                peer_lse as *mut f32,
+                                rows as i64,
+                                valid_rows as i64,
+                                0,
+                                half_q_heads,
+                                half_kv_heads,
+                                HEAD_DIM as i32,
+                                peer_stream,
+                            ),
+                        )?;
+                        check_rc("restore_dev0_after_attn1", magi2_runtime_set_device(dev))?;
+
+                        // 3. Concurrently on GPU 0: slice heads [0..32] & run BF16 TC FlashAttention!
+                        check_rc(
+                            "slice_q0",
+                            magi2_slice_heads_bf16(
+                                q_rope_bf16,
+                                q0_tx as *mut u16,
+                                rows as i64,
+                                NUM_HEADS_Q as i32,
+                                0,
+                                half_q_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        check_rc(
+                            "slice_k0",
+                            magi2_slice_heads_bf16(
+                                k_rope_bf16,
+                                k0_tx as *mut u16,
+                                rows as i64,
+                                NUM_HEADS_KV as i32,
+                                0,
+                                half_kv_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        check_rc(
+                            "slice_v0",
+                            magi2_slice_heads_bf16(
+                                v_seq_bf16,
+                                v0_tx as *mut u16,
+                                rows as i64,
+                                NUM_HEADS_KV as i32,
+                                0,
+                                half_kv_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        check_rc(
+                            "flash_attn_rtx0",
+                            magi2_flash_attn_bf16(
+                                q0_tx as *const u16,
+                                k0_tx as *const u16,
+                                v0_tx as *const u16,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                layer.attn_sinks as *const f32,
+                                o0_rx as *mut u16,
+                                lse_seq,
+                                rows as i64,
+                                valid_rows as i64,
+                                0,
+                                half_q_heads,
+                                half_kv_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                        check_rc(
+                            "scatter_o0",
+                            magi2_scatter_heads_bf16(
+                                o0_rx as *const u16,
+                                attn_out_seq,
+                                rows as i64,
+                                NUM_HEADS_Q as i32,
+                                0,
+                                half_q_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+
+                        // 4. Wait for GPU 1 attention, P2P-copy O[32..64] back, and scatter!
+                        peer.stream.sync()?;
+                        check_rc("restore_dev0_after_peer_sync", magi2_runtime_set_device(dev))?;
+                        cuda_p2p_copy_async(
+                            o1_rx as *mut c_void,
+                            dev,
+                            peer_o as *const c_void,
+                            peer_dev,
+                            raw_q_bytes,
+                            stream,
+                        )?;
+                        check_rc(
+                            "scatter_o1",
+                            magi2_scatter_heads_bf16(
+                                o1_rx as *const u16,
+                                attn_out_seq,
+                                rows as i64,
+                                NUM_HEADS_Q as i32,
+                                half_q_heads,
+                                half_q_heads,
+                                HEAD_DIM as i32,
+                                stream,
+                            ),
+                        )?;
+                    } else {
+                        check_rc(
+                            "flash_attn_dispatch",
+                            magi2_runtime_dispatch_attention(
+                                ctx,
+                                q_rope_bf16,
+                                k_rope_bf16,
+                                v_seq_bf16,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                layer.attn_sinks as *const f32,
+                                attn_out_seq,
+                                lse_seq,
+                                rows as i64,
+                                valid_rows as i64,
+                                0,
+                                NUM_HEADS_Q as i32,
+                                NUM_HEADS_KV as i32,
+                                HEAD_DIM as i32,
+                                prec_code,
+                                stream,
+                            ),
+                        )?;
+                    }
                 }
 
-                // Output gate `linear_g`, permute seq->mod + gate apply, `linear_proj`, mHC post!
+                // Output gate `linear_g` (takes PreNorm'd `branch_norm`, matching upstream `magi2.py:136-137`!),
+                // permute seq->mod + gate apply, `linear_proj`, mHC post!
                 self.launch_grouped_bf16_x_f32(
-                    branch_inp,
+                    branch_norm,
                     layer.attn_linear_g_w as *const f32,
                     gate_f32,
                     rows as i64,
@@ -1310,45 +1789,48 @@ impl CudaDitSession {
                                 ),
                             )?;
 
-                            // Remote 6xSpark M2AF wave exchange for Spark-owned heads
+                            // Pack RTX 0 local heads (`[0, 1]`) & RTX 1 peer heads (`[2, 3]` -> P2P to GPU 1),
+                            // download full split wave for 6xSpark RoCE fanout, then launch RTX 0 cubin +
+                            // RTX 1 cubin + 6xSpark RoCE ALL CONCURRENTLY across all 8 GPUs!
                             let wave_elems = w_rows * NUM_MOE_HEADS * MOE_HEAD_DIM;
                             let mut split_host = vec![0u16; wave_elems];
                             let mut merged_host = vec![0u16; wave_elems];
-                            check_rc(
-                                "dl_moe_split",
-                                magi2_runtime_download_slice(
-                                    dev,
-                                    split_host.as_mut_ptr().cast::<c_void>(),
-                                    split_buf as u64,
-                                    (wave_elems * 2) as u64,
-                                    stream,
-                                ),
-                            )?;
-                            self.runtime.sync()?;
-                            fabric.dispatch_remote_moe_wave(
-                                step_idx,
-                                layer.layer_idx as u16,
-                                w_start as u32,
-                                w_rows as u32,
-                                &split_host,
-                                &mut merged_host,
-                            )?;
-                            check_rc(
-                                "ul_moe_merged",
-                                magi2_runtime_upload_arena_slice(
-                                    dev,
-                                    merged_buf as u64,
-                                    0,
-                                    merged_host.as_ptr().cast::<c_void>(),
-                                    (wave_elems * 2) as u64,
-                                    stream,
-                                ),
-                            )?;
+                            let has_rtx0_moe =
+                                self.cubin.is_some() && !local_head_records.is_empty();
+                            let peer_moe_info: Option<(i32, u16, u8, u64, u64, u64, u64, Vec<MagiMoeV1HeadRecord>)> =
+                                if let Some(peer) = &self.peer_rtx1 {
+                                    if peer.cubin.is_some() && peer.weights.local_moe_head_count > 0 {
+                                        if let ResolvedMlpPointers::RoutedMoE {
+                                            local_head_records: ref peer_recs,
+                                            ..
+                                        } = peer.weights.layers[layer.layer_idx].mlp_branch
+                                        {
+                                            if !peer_recs.is_empty() {
+                                                Some((
+                                                    peer.device_id,
+                                                    peer.weights.local_moe_head_mask,
+                                                    peer.weights.local_moe_head_count,
+                                                    peer.ptr(peer.ws_plan.moe_in_offset)?,
+                                                    peer.ptr(peer.ws_plan.moe_out_offset)?,
+                                                    peer.ptr(peer.ws_plan.moe_scratch_offset)?,
+                                                    peer.ptr(peer.ws_plan.moe_status_offset)?,
+                                                    peer_recs.clone(),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                            let p2p_tx_ptr = self.ws_ptr(plan.p2p_staging_tx_offset)?;
 
-                            // Local RTX-owned NVFP4 heads via real SM120a `CudaMoeCubin::launch`!
-                            if let (Some(cubin), false) =
-                                (&self.cubin, local_head_records.is_empty())
-                            {
+                            if has_rtx0_moe {
                                 check_rc(
                                     "pack_local_moe_heads",
                                     magi2_pack_moe_heads_bf16(
@@ -1362,6 +1844,113 @@ impl CudaDitSession {
                                         stream,
                                     ),
                                 )?;
+                            }
+                            if let Some((peer_dev, peer_mask, peer_hcount, peer_in, _, _, _, _)) =
+                                &peer_moe_info
+                            {
+                                let peer_io_bytes = (w_rows as u64)
+                                    * u64::from(*peer_hcount)
+                                    * (MOE_HEAD_DIM as u64)
+                                    * 2;
+                                check_rc(
+                                    "pack_peer_rtx1_moe_heads",
+                                    magi2_pack_moe_heads_bf16(
+                                        split_buf,
+                                        p2p_tx_ptr as *mut u16,
+                                        w_rows as i64,
+                                        0,
+                                        *peer_mask,
+                                        NUM_MOE_HEADS as i32,
+                                        MOE_HEAD_DIM as i32,
+                                        stream,
+                                    ),
+                                )?;
+                                cuda_p2p_copy_async(
+                                    *peer_in as *mut c_void,
+                                    *peer_dev,
+                                    p2p_tx_ptr as *const c_void,
+                                    dev,
+                                    peer_io_bytes,
+                                    stream,
+                                )?;
+                            }
+                            check_rc(
+                                "dl_moe_split",
+                                magi2_runtime_download_slice(
+                                    dev,
+                                    split_host.as_mut_ptr().cast::<c_void>(),
+                                    split_buf as u64,
+                                    (wave_elems * 2) as u64,
+                                    stream,
+                                ),
+                            )?;
+                            self.runtime.sync()?;
+
+                            // Launch RTX 1 SM120a cubin async on GPU 1!
+                            let mut peer_status_raw =
+                                [0u8; std::mem::size_of::<MagiMoeV1DeviceStatus>()];
+                            let mut peer_seq_launched: Option<u64> = None;
+                            if let (
+                                Some(peer),
+                                Some((
+                                    peer_dev,
+                                    peer_mask,
+                                    peer_hcount,
+                                    peer_in,
+                                    peer_out,
+                                    peer_scratch,
+                                    peer_status,
+                                    peer_recs,
+                                )),
+                            ) = (self.peer_rtx1.as_mut(), &peer_moe_info)
+                            {
+                                let peer_cubin = peer.cubin.as_ref().unwrap();
+                                let mut pdesc = MagiMoeV1Descriptor::default();
+                                pdesc.layer_idx = layer.layer_idx as u16;
+                                pdesc.active_head_count = *peer_hcount;
+                                pdesc.span_count = 1;
+                                pdesc.head_mask = *peer_mask;
+                                pdesc.admitted_row_capacity = self.wave_cap;
+                                pdesc.scratch_ptr = *peer_scratch;
+                                pdesc.scratch_bytes = peer.ws_plan.moe_scratch_bytes;
+                                pdesc.status_ptr = *peer_status;
+                                pdesc.spans[0] = MagiMoeV1RowSpan {
+                                    input_ptr: *peer_in,
+                                    output_ptr: *peer_out,
+                                    live_rows: w_rows as u32,
+                                    row_start: w_start as u32,
+                                    origin_rank: peer.rtx_rank,
+                                    _pad: [0; 7],
+                                };
+                                for (idx, rec) in peer_recs.iter().enumerate() {
+                                    pdesc.heads[idx] = *rec;
+                                }
+                                let pseq = peer.moe_seq;
+                                peer.moe_seq += 1;
+                                peer_cubin.launch(peer.stream.raw(), &pdesc, *peer_mask, pseq)?;
+                                check_rc(
+                                    "dl_peer_rtx1_moe_status",
+                                    magi2_runtime_download_slice(
+                                        *peer_dev,
+                                        peer_status_raw.as_mut_ptr().cast::<c_void>(),
+                                        *peer_status,
+                                        peer_status_raw.len() as u64,
+                                        peer.stream.raw(),
+                                    ),
+                                )?;
+                                peer_seq_launched = Some(pseq);
+                                check_rc(
+                                    "restore_dev0_after_moe1",
+                                    magi2_runtime_set_device(dev),
+                                )?;
+                            }
+
+                            // Launch RTX 0 SM120a cubin async on GPU 0!
+                            let mut rtx0_status_raw =
+                                [0u8; std::mem::size_of::<MagiMoeV1DeviceStatus>()];
+                            let mut rtx0_seq_launched: Option<u64> = None;
+                            if has_rtx0_moe {
+                                let cubin = self.cubin.as_ref().unwrap();
                                 let desc = build_local_moe_descriptor(
                                     &plan,
                                     ws_base,
@@ -1381,6 +1970,106 @@ impl CudaDitSession {
                                     self.weights.local_moe_head_mask,
                                     seq_id,
                                 )?;
+                                check_rc(
+                                    "dl_rtx0_moe_status",
+                                    magi2_runtime_download_slice(
+                                        dev,
+                                        rtx0_status_raw.as_mut_ptr().cast::<c_void>(),
+                                        desc.status_ptr,
+                                        rtx0_status_raw.len() as u64,
+                                        stream,
+                                    ),
+                                )?;
+                                rtx0_seq_launched = Some(seq_id);
+                            }
+
+                            // Concurrently fan out Spark-owned heads (`[4..15]`) across all 6 Sparks via RoCE v2!
+                            fabric.dispatch_remote_moe_wave(
+                                step_idx,
+                                layer.layer_idx as u16,
+                                w_start as u32,
+                                w_rows as u32,
+                                &split_host,
+                                &mut merged_host,
+                            )?;
+
+                            // Verify RTX 1 & RTX 0 cubin completions and device status codes!
+                            if let (Some(peer), Some(pseq)) =
+                                (self.peer_rtx1.as_ref(), peer_seq_launched)
+                            {
+                                peer.stream.sync()?;
+                                check_rc(
+                                    "restore_dev0_after_moe1_sync",
+                                    magi2_runtime_set_device(dev),
+                                )?;
+                                let sc =
+                                    u32::from_le_bytes(peer_status_raw[0..4].try_into().unwrap());
+                                let cseq =
+                                    u64::from_le_bytes(peer_status_raw[16..24].try_into().unwrap());
+                                if sc != MAGI_MOE_STATUS_OK || cseq != pseq {
+                                    return Err(DitError::InvalidArgument(format!(
+                                        "RTX1 MagiMoeV1 device fault layer {}: status_code={sc}, completed_seq={cseq}, expected_seq={pseq}",
+                                        layer.layer_idx
+                                    )));
+                                }
+                            }
+                            if let Some(seq0) = rtx0_seq_launched {
+                                self.runtime.sync()?;
+                                let sc =
+                                    u32::from_le_bytes(rtx0_status_raw[0..4].try_into().unwrap());
+                                let cseq =
+                                    u64::from_le_bytes(rtx0_status_raw[16..24].try_into().unwrap());
+                                if sc != MAGI_MOE_STATUS_OK || cseq != seq0 {
+                                    return Err(DitError::InvalidArgument(format!(
+                                        "RTX0 MagiMoeV1 device fault layer {}: status_code={sc}, completed_seq={cseq}, expected_seq={seq0}",
+                                        layer.layer_idx
+                                    )));
+                                }
+                            }
+
+                            // Upload Spark heads `[4..15]` into `merged_buf`, then scatter RTX 1 `[2,3]`
+                            // and RTX 0 `[0,1]` into `merged_buf` before `moe_merge_linear`!
+                            check_rc(
+                                "ul_moe_merged",
+                                magi2_runtime_upload_arena_slice(
+                                    dev,
+                                    merged_buf as u64,
+                                    0,
+                                    merged_host.as_ptr().cast::<c_void>(),
+                                    (wave_elems * 2) as u64,
+                                    stream,
+                                ),
+                            )?;
+                            if let Some((peer_dev, peer_mask, peer_hcount, _, peer_out, _, _, _)) =
+                                &peer_moe_info
+                            {
+                                let peer_io_bytes = (w_rows as u64)
+                                    * u64::from(*peer_hcount)
+                                    * (MOE_HEAD_DIM as u64)
+                                    * 2;
+                                cuda_p2p_copy_async(
+                                    p2p_tx_ptr as *mut c_void,
+                                    dev,
+                                    *peer_out as *const c_void,
+                                    *peer_dev,
+                                    peer_io_bytes,
+                                    stream,
+                                )?;
+                                check_rc(
+                                    "unpack_peer_rtx1_moe_heads",
+                                    magi2_unpack_moe_heads_bf16(
+                                        p2p_tx_ptr as *const u16,
+                                        merged_buf,
+                                        w_rows as i64,
+                                        0,
+                                        *peer_mask,
+                                        NUM_MOE_HEADS as i32,
+                                        MOE_HEAD_DIM as i32,
+                                        stream,
+                                    ),
+                                )?;
+                            }
+                            if has_rtx0_moe {
                                 check_rc(
                                     "unpack_local_moe_heads",
                                     magi2_unpack_moe_heads_bf16(
@@ -1824,6 +2513,7 @@ impl CudaDitSession {
                 fabric.cancel_session("cancelled at GPU ODE step boundary");
                 return Err(DitError::Cancelled { step });
             }
+            let step_t0 = std::time::Instant::now();
             let sv_i = sigmas_v[step];
             let dv = sv_i - sigmas_v[step + 1];
             let sa_i = sigmas_a[step];
@@ -1927,6 +2617,26 @@ impl CudaDitSession {
 
             prev_vel_v = Some((vel_v, dv));
             prev_vel_a = Some((vel_a, da));
+
+            let step_s = step_t0.elapsed().as_secs_f64();
+            let v_rms = (video_state.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>()
+                / (v_len.max(1) as f64))
+                .sqrt();
+            let a_rms = (audio_state.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>()
+                / (a_len.max(1) as f64))
+                .sqrt();
+            eprintln!(
+                "[magi2-dit] step {}/{steps} done in {:.2}s (sigma_v={:.4}->{:.4}, sigma_a={:.4}->{:.4}, v_rms={:.4}, a_rms={:.4}, dual_rtx={})",
+                step + 1,
+                step_s,
+                sv_i,
+                sigmas_v[step + 1],
+                sa_i,
+                sigmas_a[step + 1],
+                v_rms,
+                a_rms,
+                self.peer_rtx1.is_some()
+            );
         }
 
         Ok(DenoiseResult {
@@ -2408,5 +3118,18 @@ mod tests {
             0x2000usize as *mut libc::c_void
         )
         .is_ok());
+    }
+
+    #[test]
+    fn peer_rtx_workspace_plan_is_aligned_and_fits_vram() {
+        let p = PeerRtxWorkspacePlan::plan(57_896, 8192, 2).unwrap();
+        assert_eq!(p.moe_in_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.moe_out_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.moe_scratch_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.attn_q_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.attn_out_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.total_bytes % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.moe_scratch_bytes, magi2_core::required_scratch_bytes(8192, 2).unwrap());
+        assert!(p.total_bytes < 2 * 1024 * 1024 * 1024);
     }
 }

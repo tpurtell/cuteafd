@@ -177,6 +177,15 @@ class CompanionWorker:
                 rebuilt.input_ids, rebuilt.prompt_start, pin_cudnn_sdpa=False
             )
         txt_embeds = np.ascontiguousarray(feats.float().cpu().numpy(), dtype="<f4")
+        if not np.isfinite(txt_embeds).all():
+            raise RuntimeError("Qwen3.5 layer-61 suffix features contain non-finite values")
+        txt_rms = float(np.sqrt(np.mean(np.square(txt_embeds, dtype=np.float64))))
+        print(
+            f"[magi2-companion] encoded prompt: total_ids={len(rebuilt.input_ids)} "
+            f"prompt_start={rebuilt.prompt_start} suffix_shape={txt_embeds.shape} "
+            f"rms={txt_rms:.4f}",
+            flush=True,
+        )
         txt_bytes = txt_embeds.tobytes()
         rep = {
             "text_tokens": int(txt_embeds.shape[0]),
@@ -251,6 +260,14 @@ class CompanionWorker:
 
         decoded_frames = 1 + 4 * max(0, v_shape[1] - 1)
         output_frames = int(frames.shape[0])
+        pcm_rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
+        pcm_peak = float(np.max(np.abs(pcm)))
+        print(
+            f"[magi2-companion] decoded video={frames.shape} rgb_mean={frames.mean():.2f} "
+            f"rgb_std={frames.std():.2f} | audio={pcm.shape} rms={pcm_rms:.5f} peak={pcm_peak:.5f} "
+            f"-> {out_path}",
+            flush=True,
+        )
         written = mux_rgb_and_pcm_to_mp4(frames, pcm, fps, out_path)
         rep = {
             "output_mp4_path": str(out_path),

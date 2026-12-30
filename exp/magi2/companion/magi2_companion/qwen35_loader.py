@@ -237,28 +237,114 @@ class PrunedQwen35Encoder:
         except ImportError:
             from transformers import AutoModel as ModelCls
 
-        load_kwargs = dict(
-            config=cfg,
-            attn_implementation="sdpa",
-            device_map={"": self.device},
-            local_files_only=True,
-            ignore_mismatched_sizes=False,
-        )
-        # Use dtype="auto" so FP32 block scales (`weight_scale_inv`), GDN `A_log`, and
-        # `linear_attn.norm.weight` preserve their native FP32 checkpoint precision while
-        # BF16 and FP8 weights load natively without silent FP32->BF16 truncation!
-        try:
-            self.model = ModelCls.from_pretrained(
-                str(self.model_dir),
-                dtype="auto",
-                **load_kwargs,
+        from transformers.utils.import_utils import is_accelerate_available
+
+        if is_accelerate_available():
+            load_kwargs = dict(
+                config=cfg,
+                attn_implementation="sdpa",
+                device_map={"": self.device},
+                local_files_only=True,
+                ignore_mismatched_sizes=False,
             )
-        except TypeError:
-            self.model = ModelCls.from_pretrained(
-                str(self.model_dir),
-                torch_dtype="auto",
-                **load_kwargs,
-            )
+            # Use dtype="auto" so FP32 block scales (`weight_scale_inv`), GDN `A_log`, and
+            # `linear_attn.norm.weight` preserve their native FP32 checkpoint precision while
+            # BF16 and FP8 weights load natively without silent FP32->BF16 truncation!
+            try:
+                self.model = ModelCls.from_pretrained(
+                    str(self.model_dir),
+                    dtype="auto",
+                    **load_kwargs,
+                )
+            except TypeError:
+                self.model = ModelCls.from_pretrained(
+                    str(self.model_dir),
+                    torch_dtype="auto",
+                    **load_kwargs,
+                )
+        else:
+            # Accelerate-free direct safetensors streaming into meta-initialized `Qwen3_5Model`
+            # with `FP8Linear` (strictly quantized persistent FP8 storage, zero dense cache,
+            # reads ONLY `plan.kept_shards` and drops L62..63/lm_head/mtp before allocation!).
+            import torch.nn as nn
+            from safetensors import safe_open
+            from transformers.integrations.finegrained_fp8 import replace_with_fp8_linear
+            from transformers.utils.quantization_config import FineGrainedFP8Config
+
+            cfg._attn_implementation = "sdpa"
+            if hasattr(cfg, "text_config"):
+                cfg.text_config._attn_implementation = "sdpa"
+            if hasattr(cfg, "vision_config"):
+                cfg.vision_config._attn_implementation = "sdpa"
+
+            with torch.device("meta"):
+                model = ModelCls(cfg)
+
+            qcfg = getattr(cfg, "quantization_config", None)
+            if qcfg is not None:
+                fp8_cfg = (
+                    FineGrainedFP8Config.from_dict(qcfg)
+                    if isinstance(qcfg, dict)
+                    else qcfg
+                )
+                model = replace_with_fp8_linear(
+                    model,
+                    modules_to_not_convert=fp8_cfg.modules_to_not_convert,
+                    quantization_config=fp8_cfg,
+                    pre_quantized=True,
+                )
+
+            # Materialize the two non-persistent rotary embedding buffer modules on target device.
+            if hasattr(model, "visual") and hasattr(model.visual, "rotary_pos_emb"):
+                model.visual.rotary_pos_emb = type(model.visual.rotary_pos_emb)(
+                    cfg.vision_config
+                ).to(self.device)
+            if hasattr(model, "language_model") and hasattr(model.language_model, "rotary_emb"):
+                model.language_model.rotary_emb = type(model.language_model.rotary_emb)(
+                    config=cfg.text_config
+                ).to(self.device)
+
+            # Pruned L0..61 taps `layers[61]` before final norm; replace pruned norm with Identity
+            # so no meta parameter remains on `language_model.norm`.
+            if self.keep_last_layer < 63 and hasattr(model, "language_model"):
+                model.language_model.norm = nn.Identity()
+
+            idx_path = self.model_dir / "model.safetensors.index.json"
+            with idx_path.open("r", encoding="utf-8") as f:
+                weight_map: Dict[str, str] = json.load(f)["weight_map"]
+
+            by_shard: Dict[str, List[str]] = {}
+            for k, shard in weight_map.items():
+                if should_keep_qwen35_tensor(k, self.keep_last_layer):
+                    by_shard.setdefault(shard, []).append(k)
+                elif self.keep_last_layer >= 63 and k in (
+                    "model.norm.weight",
+                    "model.language_model.norm.weight",
+                ):
+                    by_shard.setdefault(shard, []).append(k)
+
+            for shard_name, keys in sorted(by_shard.items()):
+                shard_sd = {}
+                with safe_open(
+                    str(self.model_dir / shard_name), framework="pt", device=str(self.device)
+                ) as sf:
+                    for orig_k in keys:
+                        dst_k = orig_k[len("model.") :] if orig_k.startswith("model.") else orig_k
+                        shard_sd[dst_k] = sf.get_tensor(orig_k)
+                model.load_state_dict(shard_sd, strict=False, assign=True)
+                del shard_sd
+
+            meta_left = [
+                n
+                for n, t in list(model.named_parameters()) + list(model.named_buffers())
+                if t.device.type == "meta"
+            ]
+            if meta_left:
+                raise RuntimeError(
+                    f"PrunedQwen35Encoder direct load left unmaterialized meta tensors: {meta_left[:8]}"
+                )
+            self.model = model
+
         self.model.eval()
         self.model.requires_grad_(False)
         return plan

@@ -34,6 +34,39 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
+/// Transposes video latents from sequence/DiT row-major layout `[T, H, W, C]` (`T * H * W` tokens
+/// of `C = 48` channels) to VAE channel-first layout `[C, T, H, W]` expected by `MAGI-2-TurboVAED`
+/// and `Wan2.2_VAE` (matching `SandAI-org/MAGI-2` `data_proxy.py:224`).
+pub fn transpose_video_latents_thwc_to_cthw(
+    thwc: &[f32],
+    t: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+) -> Result<Vec<f32>, ServeError> {
+    let spatial = t
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(w))
+        .ok_or_else(|| ServeError::Internal("video latent spatial product overflow".into()))?;
+    let expected = spatial
+        .checked_mul(c)
+        .ok_or_else(|| ServeError::Internal("video latent element count overflow".into()))?;
+    if thwc.len() != expected {
+        return Err(ServeError::Internal(format!(
+            "video latent len {} != expected [T={t}, H={h}, W={w}, C={c}] ({expected})",
+            thwc.len()
+        )));
+    }
+    let mut cthw = vec![0.0f32; expected];
+    for tok in 0..spatial {
+        let src_base = tok * c;
+        for ch in 0..c {
+            cthw[ch * spatial + tok] = thwc[src_base + ch];
+        }
+    }
+    Ok(cthw)
+}
+
 #[derive(Debug, Error)]
 pub enum ServeError {
     #[error("bad request: {0}")]
@@ -410,15 +443,40 @@ impl ServeBackend for ProductionMagi2Backend {
                     ServeError::BackendUnavailable(format!("connect 6xSpark M2AF failed: {e}"))
                 })?,
             );
-            for client in transport.spark_clients.values() {
-                let _ = client.ping().map_err(|e| {
+            for (&srank, client) in &transport.spark_clients {
+                let info = client.ping().map_err(|e| {
                     ServeError::BackendUnavailable(format!("magi2-sparkd ping failed: {e}"))
                 })?;
+                eprintln!(
+                    "[magi2-serve] spark{srank} READY mode={:?} heads={:?} mask=0x{:04x}",
+                    client.active_transport_mode(),
+                    info.owned_heads,
+                    info.head_mask
+                );
             }
 
-            // 3. Open live GPU 482B DiT session (single static weight arena + fixed workspace + SM120 cubin)
-            let mut session = magi2_dit::cuda_dit::CudaDitSession::open(cuda, 0, workload)
+            // 3. Open live GPU 482B DiT cluster session (2xRTX single static weight arenas +
+            //    fixed workspaces + SM120a cubins + bidirectional P2P!)
+            let load_t0 = std::time::Instant::now();
+            let mut session = magi2_dit::cuda_dit::CudaDitSession::open_cluster(cuda, workload)
                 .map_err(|e| ServeError::BackendUnavailable(format!("CUDA DiT session open: {e}")))?;
+            eprintln!(
+                "[magi2-serve] loaded 2xRTX cluster session in {:.2}s (dual_rtx={}, rtx0_arena={:.2}GiB, rtx0_ws={:.2}GiB, rtx1_arena={:.2}GiB, rtx1_ws={:.2}GiB)",
+                load_t0.elapsed().as_secs_f64(),
+                session.peer_rtx1.is_some(),
+                session.arena.plan.total_arena_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                session.runtime.workspace_plan.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                session
+                    .peer_rtx1
+                    .as_ref()
+                    .map(|p| p.arena.plan.total_arena_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                    .unwrap_or(0.0),
+                session
+                    .peer_rtx1
+                    .as_ref()
+                    .map(|p| p.ws_plan.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                    .unwrap_or(0.0),
+            );
             let video_t = enc_rep.video_latent_shape[1];
             let video_h = enc_rep.video_latent_shape[2];
             let video_w = enc_rep.video_latent_shape[3];
@@ -476,6 +534,7 @@ impl ServeBackend for ProductionMagi2Backend {
                 audio_edit: None,
                 initial_noise_override: None,
             };
+            let dit_t0 = std::time::Instant::now();
             let multi = session
                 .denoise_multi_chunk_gpu(
                     &MultiChunkDenoiseRequest {
@@ -496,9 +555,48 @@ impl ServeBackend for ProductionMagi2Backend {
                     DitError::Cancelled { step } => ServeError::Cancelled { step },
                     other => ServeError::Internal(other.to_string()),
                 })?;
+            let dit_elapsed_s = dit_t0.elapsed().as_secs_f64();
             ctx.report_step(total_steps, total_steps);
 
-            // 4. Live M2CP decode (Wan2.2_VAE / TurboVAED + EAR_VAE -> MP4)
+            // Log per-Spark RoCE / fabric telemetry after denoising!
+            let mut total_roce_tx = 0u64;
+            let mut total_roce_rx = 0u64;
+            let mut total_m2af_strict = 0u64;
+            for (&srank, client) in &transport.spark_clients {
+                if let Some(tel) = client.roce_telemetry() {
+                    total_roce_tx += tel.bytes_tx;
+                    total_roce_rx += tel.bytes_rx;
+                    total_m2af_strict += tel.m2af_strict_frames;
+                    eprintln!(
+                        "[magi2-serve] roce spark{srank}: tx={:.2}GiB rx={:.2}GiB m2af_strict={} send_wc={} recv_wc={} hot_poll={} ev_wait={}",
+                        tel.bytes_tx as f64 / (1024.0 * 1024.0 * 1024.0),
+                        tel.bytes_rx as f64 / (1024.0 * 1024.0 * 1024.0),
+                        tel.m2af_strict_frames,
+                        tel.send_completions,
+                        tel.recv_completions,
+                        tel.hot_poll_hits,
+                        tel.event_channel_waits,
+                    );
+                }
+            }
+            eprintln!(
+                "[magi2-serve] denoise complete in {:.2}s ({:.2}s/step) | total_roce_tx={:.2}GiB total_roce_rx={:.2}GiB total_m2af_strict={}",
+                dit_elapsed_s,
+                dit_elapsed_s / (total_steps.max(1) as f64),
+                total_roce_tx as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_roce_rx as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_m2af_strict,
+            );
+
+            // 4. Transpose video latents [T_total, H, W, 48] -> [48, T_total, H, W] & live M2CP decode!
+            let video_cthw = transpose_video_latents_thwc_to_cthw(
+                &multi.video_latents_f32,
+                video_t * chunks,
+                video_h,
+                video_w,
+                48,
+            )?;
+            let dec_t0 = std::time::Instant::now();
             let mut dec_client = M2cpClient::connect(endpoint).map_err(|e| {
                 ServeError::BackendUnavailable(format!("M2CP connect for decode: {e}"))
             })?;
@@ -511,7 +609,7 @@ impl ServeBackend for ProductionMagi2Backend {
                         fps: req.fps,
                         video_latent_shape: [48, video_t * chunks, video_h, video_w],
                         audio_latent_shape: [audio_len * chunks, 64],
-                        video_bytes: multi.video_latents_f32.len() * 4,
+                        video_bytes: video_cthw.len() * 4,
                         audio_bytes: multi.audio_latents_f32.len() * 4,
                         source_video_path: None,
                         source_audio_path: None,
@@ -520,10 +618,17 @@ impl ServeBackend for ProductionMagi2Backend {
                         edit_feather_px: 0,
                         edit_region: None,
                     },
-                    &multi.video_latents_f32,
+                    &video_cthw,
                     &multi.audio_latents_f32,
                 )
                 .map_err(|e| ServeError::Internal(format!("M2CP decode failed: {e}")))?;
+            eprintln!(
+                "[magi2-serve] M2CP decode + MP4 mux complete in {:.2}s ({} frames, {} bytes -> {})",
+                dec_t0.elapsed().as_secs_f64(),
+                dec_rep.output_frames,
+                dec_rep.bytes_written,
+                dec_rep.output_mp4_path,
+            );
 
             return Ok(JobExecutionOutput {
                 output_mp4_path: output_mp4_path.to_path_buf(),
@@ -663,7 +768,7 @@ impl ServeBackend for ProductionMagi2Backend {
                     ServeError::BackendUnavailable(format!("connect 6xSpark M2AF failed: {e}"))
                 })?,
             );
-            let mut session = magi2_dit::cuda_dit::CudaDitSession::open(cuda, 0, workload)
+            let mut session = magi2_dit::cuda_dit::CudaDitSession::open_cluster(cuda, workload)
                 .map_err(|e| ServeError::BackendUnavailable(format!("CUDA DiT session open: {e}")))?;
             let valid_rows = v_tokens + audio_len + enc_rep.text_tokens;
             let exec_plan = ExecutionPlan::build_full_magi2(self.topology.clone(), valid_rows)
@@ -785,6 +890,13 @@ impl ServeBackend for ProductionMagi2Backend {
                 unmasked_audio_bitwise_exact: a_exact,
             };
 
+            let video_cthw = transpose_video_latents_thwc_to_cthw(
+                &multi.video_latents_f32,
+                video_t,
+                video_h,
+                video_w,
+                48,
+            )?;
             let mut dec_client = M2cpClient::connect(endpoint).map_err(|e| {
                 ServeError::BackendUnavailable(format!("M2CP connect for edit decode: {e}"))
             })?;
@@ -797,7 +909,7 @@ impl ServeBackend for ProductionMagi2Backend {
                         fps: req.fps,
                         video_latent_shape: [48, video_t, video_h, video_w],
                         audio_latent_shape: [audio_len, 64],
-                        video_bytes: multi.video_latents_f32.len() * 4,
+                        video_bytes: video_cthw.len() * 4,
                         audio_bytes: multi.audio_latents_f32.len() * 4,
                         source_video_path: req.source_video_path.clone(),
                         source_audio_path: req.source_audio_path.clone(),
@@ -806,7 +918,7 @@ impl ServeBackend for ProductionMagi2Backend {
                         edit_feather_px: req.edit_feather_px,
                         edit_region: req.edit_region,
                     },
-                    &multi.video_latents_f32,
+                    &video_cthw,
                     &multi.audio_latents_f32,
                 )
                 .map_err(|e| ServeError::Internal(format!("M2CP edit decode failed: {e}")))?;
@@ -1545,5 +1657,41 @@ impl ServeBackend for MockFabricServeBackend {
             output_bytes: bytes,
             stream_edit_summary: Some(summary),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transpose_video_latents_thwc_to_cthw_exact_layout() {
+        let (t, h, w, c) = (2usize, 3usize, 4usize, 48usize);
+        let spatial = t * h * w;
+        let mut thwc = vec![0.0f32; spatial * c];
+        for ti in 0..t {
+            for hi in 0..h {
+                for wi in 0..w {
+                    let tok = (ti * h + hi) * w + wi;
+                    for ch in 0..c {
+                        thwc[tok * c + ch] = (ti * 10000 + hi * 1000 + wi * 100 + ch) as f32;
+                    }
+                }
+            }
+        }
+        let cthw = transpose_video_latents_thwc_to_cthw(&thwc, t, h, w, c).unwrap();
+        assert_eq!(cthw.len(), thwc.len());
+        for ch in 0..c {
+            for ti in 0..t {
+                for hi in 0..h {
+                    for wi in 0..w {
+                        let cthw_idx = ((ch * t + ti) * h + hi) * w + wi;
+                        let want = (ti * 10000 + hi * 1000 + wi * 100 + ch) as f32;
+                        assert_eq!(cthw[cthw_idx], want);
+                    }
+                }
+            }
+        }
+        assert!(transpose_video_latents_thwc_to_cthw(&thwc[..10], t, h, w, c).is_err());
     }
 }

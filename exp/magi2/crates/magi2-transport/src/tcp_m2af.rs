@@ -700,8 +700,17 @@ fn handle_worker_connection(
                         write_ctrl_frame(&mut stream, CTRL_OP_REPLY_ERR, &err)?;
                         continue;
                     }
-                    let cfg: crate::roce_m2af::RoceDeviceConfig = serde_json::from_slice(&body)
-                        .unwrap_or_default();
+                    let peer_cfg: crate::roce_m2af::RoceDeviceConfig =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    // Never inherit the coordinator's local HCA name or GID index: resolve this
+                    // Spark worker's OWN HCA/port/GID matched to `stream.local_addr()`!
+                    let worker_cfg = crate::roce_m2af::RoceDeviceConfig {
+                        device_name: None,
+                        port_num: 1,
+                        gid_index: None,
+                        max_payload_bytes: peer_cfg.max_payload_bytes,
+                        wait_policy: peer_cfg.wait_policy,
+                    };
                     let ack = serde_json::to_vec(&serde_json::json!({
                         "roce_ready": true,
                         "rank": info.rank,
@@ -711,21 +720,29 @@ fn handle_worker_connection(
                     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
                     let mut lane = crate::roce_m2af::open_real_roce_m2af_lane(
                         &mut stream,
-                        &cfg,
+                        &worker_cfg,
                         true,
                         info.rank,
                     )?;
                     while !shutdown.load(Ordering::Acquire) {
-                        match lane.serve_one_moe_wave(handler.as_ref()) {
-                            Ok(true) => {
+                        match lane.serve_one_moe_wave_until_shutdown(handler.as_ref(), &shutdown) {
+                            Ok(Some(true)) => {
                                 stats
                                     .m2af_strict_frames_served
                                     .fetch_add(1, Ordering::Relaxed);
                             }
-                            Ok(false) => {
+                            Ok(Some(false)) => {
                                 stats.m2ax_frames_served.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(_) => break,
+                            Ok(None) => break,
+                            Err(e) => {
+                                tracing::warn!(
+                                    rank = info.rank,
+                                    error = %e,
+                                    "RoCE M2AF worker lane ended"
+                                );
+                                break;
+                            }
                         }
                     }
                     lane.shutdown();
@@ -861,13 +878,46 @@ impl TcpM2afClient {
         self.conn.lock().unwrap().active_mode
     }
 
+    pub fn roce_telemetry(&self) -> Option<crate::roce_m2af::RoceLaneTelemetry> {
+        self.conn
+            .lock()
+            .unwrap()
+            .roce_lane
+            .as_ref()
+            .map(|l| l.telemetry().clone())
+    }
+
+    fn open_control_stream(&self) -> Result<TcpStream> {
+        let clean = self
+            .endpoint
+            .strip_prefix("tcp://")
+            .unwrap_or(&self.endpoint);
+        let addr = clean
+            .to_socket_addrs()
+            .with_context(|| format!("resolve control endpoint {}", self.endpoint))?
+            .next()
+            .with_context(|| format!("no socket address for {}", self.endpoint))?;
+        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .with_context(|| format!("connect M2AC control to spark{}", self.spark_rank))?;
+        s.set_nodelay(true)?;
+        s.set_read_timeout(Some(Duration::from_secs(15)))?;
+        s.set_write_timeout(Some(Duration::from_secs(15)))?;
+        Ok(s)
+    }
+
     pub fn ping(&self) -> Result<SparkWorkerInfo> {
         let mut c = self.conn.lock().unwrap();
-        write_ctrl_frame(&mut c.stream, CTRL_OP_PING, b"{}")?;
+        let mut ctrl_opt = if c.roce_lane.is_some() {
+            Some(self.open_control_stream()?)
+        } else {
+            None
+        };
+        let s: &mut TcpStream = ctrl_opt.as_mut().unwrap_or(&mut c.stream);
+        write_ctrl_frame(s, CTRL_OP_PING, b"{}")?;
         let mut magic = [0u8; 4];
-        c.stream.read_exact(&mut magic)?;
+        s.read_exact(&mut magic)?;
         ensure!(magic == M2AC_MAGIC, "expected M2AC Ping reply");
-        let (op, body) = read_ctrl_after_magic(&mut c.stream)?;
+        let (op, body) = read_ctrl_after_magic(s)?;
         if op == CTRL_OP_REPLY_ERR {
             let err: ErrorMsg = serde_json::from_slice(&body)?;
             bail!("spark{} ping error: {}", self.spark_rank, err.error);
@@ -878,15 +928,21 @@ impl TcpM2afClient {
 
     pub fn cancel_session(&self, session: u64, reason: &str) -> Result<()> {
         let mut c = self.conn.lock().unwrap();
+        let mut ctrl_opt = if c.roce_lane.is_some() {
+            Some(self.open_control_stream()?)
+        } else {
+            None
+        };
+        let s: &mut TcpStream = ctrl_opt.as_mut().unwrap_or(&mut c.stream);
         let body = serde_json::to_vec(&CancelSessionMsg {
             session,
             reason: reason.to_string(),
         })?;
-        write_ctrl_frame(&mut c.stream, CTRL_OP_CANCEL_SESSION, &body)?;
+        write_ctrl_frame(s, CTRL_OP_CANCEL_SESSION, &body)?;
         let mut magic = [0u8; 4];
-        c.stream.read_exact(&mut magic)?;
+        s.read_exact(&mut magic)?;
         ensure!(magic == M2AC_MAGIC, "expected M2AC CancelSession reply");
-        let (op, rep) = read_ctrl_after_magic(&mut c.stream)?;
+        let (op, rep) = read_ctrl_after_magic(s)?;
         if op == CTRL_OP_REPLY_ERR {
             let err: ErrorMsg = serde_json::from_slice(&rep)?;
             bail!("spark{} cancel error: {}", self.spark_rank, err.error);
@@ -897,11 +953,17 @@ impl TcpM2afClient {
 
     pub fn shutdown_worker(&self) -> Result<()> {
         let mut c = self.conn.lock().unwrap();
-        write_ctrl_frame(&mut c.stream, CTRL_OP_SHUTDOWN, b"{}")?;
+        let mut ctrl_opt = if c.roce_lane.is_some() {
+            Some(self.open_control_stream()?)
+        } else {
+            None
+        };
+        let s: &mut TcpStream = ctrl_opt.as_mut().unwrap_or(&mut c.stream);
+        write_ctrl_frame(s, CTRL_OP_SHUTDOWN, b"{}")?;
         let mut magic = [0u8; 4];
-        c.stream.read_exact(&mut magic)?;
+        s.read_exact(&mut magic)?;
         ensure!(magic == M2AC_MAGIC, "expected M2AC Shutdown reply");
-        let (op, _) = read_ctrl_after_magic(&mut c.stream)?;
+        let (op, _) = read_ctrl_after_magic(s)?;
         ensure!(op == CTRL_OP_REPLY_OK, "unexpected shutdown reply op 0x{op:04x}");
         Ok(())
     }

@@ -160,6 +160,13 @@ extern "C" {
     pub fn magi2_runtime_stream_create(device_id: i32, out_stream: *mut *mut c_void) -> i32;
     pub fn magi2_runtime_stream_destroy(device_id: i32, stream: *mut c_void) -> i32;
     pub fn magi2_runtime_stream_synchronize(device_id: i32, stream: *mut c_void) -> i32;
+    pub fn magi2_runtime_set_device(device_id: i32) -> i32;
+    pub fn magi2_runtime_memset_zero(
+        device_id: i32,
+        device_ptr: u64,
+        byte_len: u64,
+        stream: *mut c_void,
+    ) -> i32;
 
     pub fn magi2_runtime_create(
         device_id: i32,
@@ -327,7 +334,48 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn magi2_slice_heads_bf16(
+        src_bf16: *const u16,
+        dst_bf16: *mut u16,
+        rows: i64,
+        total_heads: i32,
+        head_start: i32,
+        slice_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_scatter_heads_bf16(
+        src_bf16: *const u16,
+        dst_bf16: *mut u16,
+        rows: i64,
+        total_heads: i32,
+        head_start: i32,
+        slice_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn magi2_flash_attn_bf16(
+        q_bf16: *const u16,
+        k_bf16: *const u16,
+        v_bf16: *const u16,
+        kv_cache_k_bf16: *const u16,
+        kv_cache_v_bf16: *const u16,
+        sinks_f32: *const f32,
+        out_bf16: *mut u16,
+        lse_out_f32: *mut f32,
+        q_rows: i64,
+        valid_rows: i64,
+        kv_cache_rows: i64,
+        num_heads_q: i32,
+        num_heads_kv: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_flash_attn_bf16_on_device(
+        device_id: i32,
         q_bf16: *const u16,
         k_bf16: *const u16,
         v_bf16: *const u16,
@@ -1300,6 +1348,14 @@ impl CudaMagi2Backend {
         rt.sync()?;
 
         let cubin = if !arena.plan.owned_moe_heads.is_empty() {
+            // SAFETY: ensures active CUDA device matches `device_id` before `cuModuleLoadData`.
+            let set_rc = unsafe { magi2_runtime_set_device(device_id) };
+            if set_rc != 0 {
+                return Err(DitError::CudaOpFailed {
+                    op: "magi2_runtime_set_device",
+                    code: set_rc,
+                });
+            }
             let manifest = Magi2ProgramsManifest::load_and_verify(
                 &self.config.programs_dir,
                 &[self.config.target_sm],
@@ -1313,6 +1369,185 @@ impl CudaMagi2Backend {
         };
 
         Ok((rt, arena, cubin))
+    }
+
+    /// Initializes the primary coordinator rank (`rtx0`) with full-sequence workspace capacity
+    /// (`max_local_rows = geom.padded_tokens`), preplanned static weight arena, bidirectional P2P
+    /// access to `rtx1` (when `rtx_count == 2`), and SM120a NVFP4 MoE cubin.
+    #[cfg(feature = "cuda-ops")]
+    pub fn initialize_coordinator_runtime(
+        &self,
+        workload: WorkloadSpec,
+    ) -> Result<(CudaRuntimeHandle, CudaWeightArena, Option<CudaMoeCubin>, u64), DitError> {
+        let _report = self.preflight_check(workload)?;
+        let device_id = *self
+            .config
+            .rtx_devices
+            .first()
+            .ok_or_else(|| DitError::InvalidArgument("missing rtx0 device_id".into()))?;
+
+        let bundle = CheckpointHeaderBundle::from_checkpoint_dir(&self.config.model_dir)?;
+        let req = ClusterArenaRequest {
+            rtx_count: self.config.rtx_count,
+            spark_count: self.config.spark_count,
+            heads_rtx: self.config.heads_rtx,
+            spark_attn_heads: self.config.spark_attn_heads,
+            omit_unused_rtx_routers: false,
+            companion_mode: CompanionMode::Spark0And1,
+            workload,
+            wave_cap: self.config.wave_cap.max(1),
+            ..ClusterArenaRequest::default()
+        };
+        let cluster_plan = ClusterWeightArenaPlan::plan(&bundle, &req)?;
+        let dev_plan = cluster_plan
+            .devices
+            .get(&DeviceRank::Rtx(0))
+            .cloned()
+            .ok_or_else(|| DitError::InvalidArgument("missing plan for rtx0".into()))?;
+
+        let geom = workload
+            .compute_geometry(self.config.rtx_count)
+            .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+        let ws_spec = Magi2WorkspaceSpec::canonical_magi2(
+            geom.padded_tokens,
+            geom.padded_tokens,
+            geom.padded_tokens,
+            self.config.wave_cap.max(1),
+            dev_plan.owned_moe_heads.len() as u32,
+            u32::from(self.config.rtx_count),
+        );
+        let ws_plan = plan_runtime_workspace(&ws_spec)?;
+        let rtx_total = dev_plan
+            .total_arena_bytes
+            .saturating_add(ws_plan.total_bytes);
+        if rtx_total > magi2_core::memory_ledger::DEFAULT_RTX_USABLE_BYTES {
+            return Err(DitError::InvalidArgument(format!(
+                "rtx0 coordinator static arena ({:.2} GiB) + full-seq workspace ({:.2} GiB) = {:.2} GiB exceeds {:.2} GiB usable VRAM",
+                dev_plan.total_arena_bytes as f64 / magi2_core::memory_ledger::GIB as f64,
+                ws_plan.total_bytes as f64 / magi2_core::memory_ledger::GIB as f64,
+                rtx_total as f64 / magi2_core::memory_ledger::GIB as f64,
+                magi2_core::memory_ledger::DEFAULT_RTX_USABLE_BYTES as f64
+                    / magi2_core::memory_ledger::GIB as f64,
+            )));
+        }
+
+        let rt = CudaRuntimeHandle::create(device_id, &ws_spec)?;
+        if self.config.rtx_count >= 2 {
+            let peer_dev = self.config.rtx_devices[1];
+            cuda_p2p_enable_access(device_id, peer_dev)?;
+            cuda_p2p_enable_access(peer_dev, device_id)?;
+            // Restore active device to rtx0 after enabling peer access from peer_dev.
+            let set_rc = unsafe { magi2_runtime_set_device(device_id) };
+            if set_rc != 0 {
+                return Err(DitError::CudaOpFailed {
+                    op: "magi2_runtime_set_device",
+                    code: set_rc,
+                });
+            }
+        }
+        let arena = CudaWeightArena::allocate_and_load(
+            device_id,
+            dev_plan,
+            &self.config.model_dir,
+            rt.stream(),
+        )?;
+        rt.sync()?;
+
+        let cubin = if !arena.plan.owned_moe_heads.is_empty() {
+            let set_rc = unsafe { magi2_runtime_set_device(device_id) };
+            if set_rc != 0 {
+                return Err(DitError::CudaOpFailed {
+                    op: "magi2_runtime_set_device",
+                    code: set_rc,
+                });
+            }
+            let manifest = Magi2ProgramsManifest::load_and_verify(
+                &self.config.programs_dir,
+                &[self.config.target_sm],
+            )?;
+            Some(CudaMoeCubin::load_from_manifest(
+                &manifest,
+                self.config.target_sm,
+            )?)
+        } else {
+            None
+        };
+
+        Ok((rt, arena, cubin, geom.padded_tokens))
+    }
+
+    /// Initializes the secondary RTX GPU (`rtx1`) as a peer accelerator owning its preplanned
+    /// static weight arena (Shard 1 + NVFP4 MoE heads `[2, 3]`), dedicated non-blocking stream,
+    /// and SM120a NVFP4 MoE cubin.
+    #[cfg(feature = "cuda-ops")]
+    pub fn initialize_peer_rtx_runtime(
+        &self,
+        peer_rank: u8,
+        workload: WorkloadSpec,
+    ) -> Result<(i32, CudaStreamHandle, CudaWeightArena, Option<CudaMoeCubin>), DitError> {
+        let device_id = *self
+            .config
+            .rtx_devices
+            .get(usize::from(peer_rank))
+            .ok_or_else(|| DitError::InvalidArgument(format!("missing peer rtx_rank {peer_rank}")))?;
+        let bundle = CheckpointHeaderBundle::from_checkpoint_dir(&self.config.model_dir)?;
+        let req = ClusterArenaRequest {
+            rtx_count: self.config.rtx_count,
+            spark_count: self.config.spark_count,
+            heads_rtx: self.config.heads_rtx,
+            spark_attn_heads: self.config.spark_attn_heads,
+            omit_unused_rtx_routers: false,
+            companion_mode: CompanionMode::Spark0And1,
+            workload,
+            wave_cap: self.config.wave_cap.max(1),
+            ..ClusterArenaRequest::default()
+        };
+        let cluster_plan = ClusterWeightArenaPlan::plan(&bundle, &req)?;
+        let dev_plan = cluster_plan
+            .devices
+            .get(&DeviceRank::Rtx(peer_rank))
+            .cloned()
+            .ok_or_else(|| DitError::InvalidArgument(format!("missing plan for rtx{peer_rank}")))?;
+
+        let stream = CudaStreamHandle::create(device_id)?;
+        let arena = CudaWeightArena::allocate_and_load(
+            device_id,
+            dev_plan,
+            &self.config.model_dir,
+            stream.raw(),
+        )?;
+        stream.sync()?;
+
+        let cubin = if !arena.plan.owned_moe_heads.is_empty() {
+            let set_rc = unsafe { magi2_runtime_set_device(device_id) };
+            if set_rc != 0 {
+                return Err(DitError::CudaOpFailed {
+                    op: "magi2_runtime_set_device",
+                    code: set_rc,
+                });
+            }
+            let manifest = Magi2ProgramsManifest::load_and_verify(
+                &self.config.programs_dir,
+                &[self.config.target_sm],
+            )?;
+            Some(CudaMoeCubin::load_from_manifest(
+                &manifest,
+                self.config.target_sm,
+            )?)
+        } else {
+            None
+        };
+
+        // Always restore active CUDA context back to rtx0 before returning!
+        let rtx0_dev = self.config.rtx_devices[0];
+        let set_rc = unsafe { magi2_runtime_set_device(rtx0_dev) };
+        if set_rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_set_device",
+                code: set_rc,
+            });
+        }
+        Ok((device_id, stream, arena, cubin))
     }
 }
 

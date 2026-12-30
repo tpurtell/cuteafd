@@ -607,6 +607,68 @@ pub fn select_roce_v2_gid_index_sysfs(hca_name: &str, port_num: u8) -> Option<u8
     fallback_v2
 }
 
+/// Formats an IPv4 address as its canonical sysfs IPv4-mapped IPv6 RoCE v2 GID string:
+/// `0000:0000:0000:0000:0000:ffff:XXYY:ZZWW`.
+pub fn ipv4_to_sysfs_gid_str(ip: std::net::Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("0000:0000:0000:0000:0000:ffff:{a:02x}{b:02x}:{c:02x}{d:02x}")
+}
+
+/// Scans `/sys/class/infiniband/*/ports/*/gids/*` to find the exact local `(hca_name, port_num,
+/// gid_index)` whose RoCE v2 IPv4-mapped GID matches `local_ip` (e.g., matching `10.55.1.22` ->
+/// `("mlx5_0", 1, 3)` on coordinator and `10.55.1.1` -> `("roceP2p1s0f0", 1, 3)` on Spark 0,
+/// avoiding cross-subnet RoCE timeouts on dual-port hosts!). Zero GPU calls.
+pub fn find_roce_v2_device_for_local_ipv4(
+    local_ip: std::net::Ipv4Addr,
+) -> Option<(String, u8, u8)> {
+    let target_gid = ipv4_to_sysfs_gid_str(local_ip);
+    let ib_root = Path::new("/sys/class/infiniband");
+    let entries = std::fs::read_dir(ib_root).ok()?;
+    let mut hca_names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    hca_names.sort();
+
+    for hca in hca_names {
+        let ports_dir = ib_root.join(&hca).join("ports");
+        let Ok(port_entries) = std::fs::read_dir(&ports_dir) else {
+            continue;
+        };
+        let mut ports: Vec<u8> = port_entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<u8>().ok())
+            .collect();
+        ports.sort();
+        for port in ports {
+            let base = ports_dir.join(port.to_string());
+            let state_ok = std::fs::read_to_string(base.join("state"))
+                .map(|s| s.contains("ACTIVE"))
+                .unwrap_or(false);
+            if !state_ok {
+                continue;
+            }
+            let gids_dir = base.join("gids");
+            let types_dir = base.join("gid_attrs").join("types");
+            for idx in 0..64u8 {
+                let Ok(gid_txt) = std::fs::read_to_string(gids_dir.join(idx.to_string())) else {
+                    continue;
+                };
+                if !gid_txt.trim().eq_ignore_ascii_case(&target_gid) {
+                    continue;
+                }
+                let is_v2 = std::fs::read_to_string(types_dir.join(idx.to_string()))
+                    .map(|s| s.trim().eq_ignore_ascii_case("RoCE v2"))
+                    .unwrap_or(false);
+                if is_v2 {
+                    return Some((hca, port, idx));
+                }
+            }
+        }
+    }
+    None
+}
+
 // ============================================================================
 // Single Preallocated Pinned MR Layout (64-bit offsets, 4096B aligned slots)
 // ============================================================================
@@ -780,7 +842,7 @@ impl Default for AdaptiveCqWaitPolicy {
         Self {
             hot_polls: 64,
             event_poll_slice_ms: 50,
-            total_timeout_ms: 60_000,
+            total_timeout_ms: 180_000,
         }
     }
 }
@@ -1501,11 +1563,31 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
     where
         F: FnMut(&Self) -> bool,
     {
+        self.wait_until_cancellable(None, &mut predicate)?;
+        Ok(())
+    }
+
+    /// Adaptive wait that optionally checks `shutdown` on every 50 ms completion-channel slice
+    /// without tripping an idle timeout while waiting for the next wave (e.g., while coordinator
+    /// loads weights or runs Qwen3.5 text encoding). Returns `Ok(true)` if predicate became true,
+    /// `Ok(false)` if `shutdown` became true before predicate was satisfied.
+    fn wait_until_cancellable<F>(
+        &mut self,
+        shutdown: Option<&AtomicBool>,
+        predicate: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&Self) -> bool,
+    {
         if predicate(self) {
-            return Ok(());
+            return Ok(true);
         }
         let mut wcs = [IbvWc::default(); 8];
-        let deadline = Instant::now() + Duration::from_millis(self.wait_policy.total_timeout_ms);
+        let deadline = if shutdown.is_some() {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(self.wait_policy.total_timeout_ms))
+        };
 
         // Phase 1: short bounded hot-poll burst for back-to-back microsecond waves
         for _ in 0..self.wait_policy.hot_polls {
@@ -1516,7 +1598,7 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
                     self.ingest_wc(wc);
                 }
                 if predicate(self) {
-                    return Ok(());
+                    return Ok(true);
                 }
             } else {
                 std::hint::spin_loop();
@@ -1526,12 +1608,19 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
         // Phase 2: zero-spin-wait completion-channel kernel sleep via `libc::poll`!
         let fd = self.endpoint.comp_channel_fd();
         loop {
-            if Instant::now() >= deadline {
-                self.poisoned = true;
-                bail!(
-                    "RoCE M2AF completion wait timed out after {} ms",
-                    self.wait_policy.total_timeout_ms
-                );
+            if let Some(stop) = shutdown {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+            }
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    self.poisoned = true;
+                    bail!(
+                        "RoCE M2AF completion wait timed out after {} ms",
+                        self.wait_policy.total_timeout_ms
+                    );
+                }
             }
             self.endpoint.req_notify_cq()?;
             // Mandatory post-arm re-poll closes notification race window!
@@ -1541,15 +1630,19 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
                     self.ingest_wc(wc);
                 }
                 if predicate(self) {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
 
-            let remaining_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(i32::MAX as u128) as i32;
-            let slice_ms = remaining_ms.clamp(1, self.wait_policy.event_poll_slice_ms.max(1));
+            let slice_ms = if let Some(dl) = deadline {
+                let remaining_ms = dl
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32;
+                remaining_ms.clamp(1, self.wait_policy.event_poll_slice_ms.max(1))
+            } else {
+                self.wait_policy.event_poll_slice_ms.max(1)
+            };
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -1580,7 +1673,7 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
                 }
             }
             if predicate(self) {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
@@ -1723,6 +1816,28 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
     pub fn serve_one_moe_wave(&mut self, handler: &dyn M2afSparkHandler) -> Result<bool> {
         ensure!(!self.is_poisoned(), "RoCE M2AF worker lane is poisoned");
         self.wait_until(|s| !s.pending_recv_completions.is_empty())?;
+        self.finish_served_moe_wave(handler)
+    }
+
+    /// Long-lived worker loop helper: waits with zero idle timeout (polling completion channel in
+    /// 50 ms slices, ~0% CPU) until a wave arrives or `shutdown` is triggered. Returns `Ok(None)`
+    /// on clean shutdown, or `Ok(Some(is_strict_m2af))` after serving one wave.
+    pub fn serve_one_moe_wave_until_shutdown(
+        &mut self,
+        handler: &dyn M2afSparkHandler,
+        shutdown: &AtomicBool,
+    ) -> Result<Option<bool>> {
+        ensure!(!self.is_poisoned(), "RoCE M2AF worker lane is poisoned");
+        let got_wave = self.wait_until_cancellable(Some(shutdown), &mut |s| {
+            !s.pending_recv_completions.is_empty()
+        })?;
+        if !got_wave {
+            return Ok(None);
+        }
+        self.finish_served_moe_wave(handler).map(Some)
+    }
+
+    fn finish_served_moe_wave(&mut self, handler: &dyn M2afSparkHandler) -> Result<bool> {
         let (rx_seq, rx_len) = self.pending_recv_completions.pop_front().unwrap();
         let rx_slot = (rx_seq % u64::from(self.layout.ring_depth)) as u8;
         let rx_off = self.layout.rx_slot_offset(rx_slot)?;
@@ -1810,15 +1925,42 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
 }
 
 /// Real `libibverbs.so.1` RoCE `M2AF` bootstrap helper connecting a coordinator or worker over a
-/// TCP control stream.
+/// TCP control stream. Automatically matches local HCA + port + RoCE v2 GID index to the TCP
+/// socket's local IPv4 address when `cfg.device_name` or `cfg.gid_index` is unset so dual-NIC
+/// hosts (e.g., `raptor` `10.55.1.22` <-> `ostrich` `10.55.1.1`) always pair on the exact same
+/// RoCE v2 subnet.
 pub fn open_real_roce_m2af_lane(
     control_stream: &mut TcpStream,
     cfg: &RoceDeviceConfig,
     is_worker: bool,
     spark_rank: u8,
 ) -> Result<RoceM2afLane<RealIbverbsEndpoint>> {
-    let layout = M2afLaneMrLayout::new(cfg.max_payload_bytes)?;
-    let mut ep = RealIbverbsEndpoint::create(cfg, &layout)?;
+    let mut local_cfg = cfg.clone();
+    if local_cfg.device_name.is_none() || local_cfg.gid_index.is_none() {
+        if let Ok(std::net::SocketAddr::V4(v4)) = control_stream.local_addr() {
+            if let Some((hca, port, gid_idx)) = find_roce_v2_device_for_local_ipv4(*v4.ip()) {
+                tracing::info!(
+                    local_ip = %v4.ip(),
+                    hca = %hca,
+                    port,
+                    gid_index = gid_idx,
+                    is_worker,
+                    spark_rank,
+                    "auto-matched RoCE v2 HCA/GID to TCP control socket local IPv4"
+                );
+                if local_cfg.device_name.is_none() {
+                    local_cfg.device_name = Some(hca);
+                    local_cfg.port_num = port;
+                }
+                if local_cfg.gid_index.is_none() {
+                    local_cfg.gid_index = Some(gid_idx);
+                }
+            }
+        }
+    }
+
+    let layout = M2afLaneMrLayout::new(local_cfg.max_payload_bytes)?;
+    let mut ep = RealIbverbsEndpoint::create(&local_cfg, &layout)?;
     let (qp_num, lid, port_num, gid_index, gid, active_mtu) = ep.local_qp_info();
     let local_psn = (0x1605u32 ^ (u32::from(spark_rank) << 8) ^ u32::from(is_worker)) & 0x00FF_FFFF;
     let hello = RoceBootstrapHello {
@@ -2478,5 +2620,17 @@ mod tests {
         );
         t.join().unwrap();
         coord.shutdown();
+    }
+
+    #[test]
+    fn ipv4_to_sysfs_gid_str_matches_linux_roce_v2_format() {
+        assert_eq!(
+            ipv4_to_sysfs_gid_str(std::net::Ipv4Addr::new(10, 55, 1, 22)),
+            "0000:0000:0000:0000:0000:ffff:0a37:0116"
+        );
+        assert_eq!(
+            ipv4_to_sysfs_gid_str(std::net::Ipv4Addr::new(10, 55, 1, 1)),
+            "0000:0000:0000:0000:0000:ffff:0a37:0101"
+        );
     }
 }
