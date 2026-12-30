@@ -549,6 +549,13 @@ pub struct Fitq2SplitWorkSizing {
     pub prefill: Option<PrefillSplitSizing>,
 }
 
+impl PrefillSplitSizing {
+    /// The card results of all unit slots.
+    pub fn hot_bytes(&self) -> Result<u64> {
+        self.hot_slot_bytes.checked_mul(self.slots as u64).context("prefill split overflow")
+    }
+}
+
 impl Fitq2SplitWorkSizing {
     /// Adds the second bitset table and the buffers of `slots` overlapping prefill units of up to `rows` rows.
     pub fn with_prefill(
@@ -568,14 +575,16 @@ impl Fitq2SplitWorkSizing {
         };
         let tables = (table as u64).checked_mul(2).context("prefill bitset table overflow")?;
         self.bitset_bytes = self.bitset_bytes.max(tables);
-        self.prefill = Some(PrefillSplitSizing {
+        let prefill = PrefillSplitSizing {
             rows,
             slots,
             bitset_table_offset: table,
             rtx_ids_bytes: bytes(topk, 4)?.max(256),
             cold_masks_bytes: bytes(4, 1)?.max(256),
             hot_slot_bytes: bytes(hidden, 2)?.checked_next_multiple_of(256).context("prefill split overflow")?,
-        });
+        };
+        prefill.hot_bytes()?;
+        self.prefill = Some(prefill);
         Ok(self)
     }
 
@@ -1147,7 +1156,7 @@ pub fn fitq2_partial_cache_components(
         for (suffix, bytes) in [
             ("prefill_rtx_ids", prefill.rtx_ids_bytes),
             ("prefill_cold_masks", prefill.cold_masks_bytes),
-            ("prefill_hot", prefill.hot_slot_bytes.saturating_mul(prefill.slots as u64)),
+            ("prefill_hot", prefill.hot_bytes().map_err(|_| Refusal::Overflow("prefill card results"))?),
         ] {
             push(suffix, location, bytes, Category::Workspace, OWNER_SPLIT_WORK);
         }
@@ -1197,11 +1206,14 @@ mod tests {
         let prefill = sized.prefill.unwrap();
         assert_eq!((sized.bitset_bytes, prefill.bitset_table_offset), (640, 320));
         assert_eq!((prefill.rtx_ids_bytes, prefill.cold_masks_bytes, prefill.hot_slot_bytes), (3_200, 400, 200_192));
+        assert_eq!(prefill.hot_bytes()?, 600_576);
+        assert!(split.with_prefill(1, 1, 1 << 62, 8, 40).is_ok());
         for (label, rows, hidden, remote_count) in [
             ("one table", 100, 1000, usize::MAX / 8 + 1),
             ("both tables", 100, 1000, usize::MAX / 8),
             ("one card result", usize::MAX / 1000, 1000, 40),
             ("one card result rounded to 256 bytes", 1, usize::MAX / 2, 40),
+            ("all card results, where one fits", 1, 1 << 62, 40),
         ] {
             assert!(split.with_prefill(rows, 3, hidden, 8, remote_count).is_err(), "{label}");
         }
