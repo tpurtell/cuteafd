@@ -1299,6 +1299,7 @@ release_known_key() {
     EXL3_DECODE) return 0 ;; # FITQ 2.0 decode precision. The planner resolves auto by family and installed programs. Also accepts int8, exact or part:mode items.
     EXL3_PREFILL) return 0 ;; # Int8 prefill of GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints: auto (default), int8, exact, or part:mode items (core:int8,rtx:exact).
     FITQ2_NATIVE_NON128) return 0 ;; # Opt-in #1405 native packed GPU kv_a (plain8 rot_out=64) and fq6 vision GEMMs for Ling-3.3 and GLM-5.4: off (default) or on.
+    EXPERT_SWAP_BOUNDARY) return 0 ;; # Opt-in #1520 partial/online RTX expert cache swap boundary for FITQ 2.0 paging families: off (default), static, or on.
     ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a8 (default) or a4.
     ERGO_EXPERT_INPUT) return 0 ;; # Ergo Spark request rows: fp8 (default) or bf16 (EXL3 only).
     ERGO_SPARK_EXL3) return 0 ;; # Ergo Spark EXL3 backend: grouped (default at TP6 EXL3 MUL1 K45) or rank (opt-out / non-TP6).
@@ -1724,6 +1725,13 @@ release_kv_tier_normalize() {
   esac
 }
 
+release_validate_expert_swap_boundary() {
+  case "${1:-off}" in
+    off|static|on) ;;
+    *) release_die "EXPERT_SWAP_BOUNDARY must be off, static, or on" ;;
+  esac
+}
+
 release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
@@ -1757,6 +1765,7 @@ release_load_config() {
   HOST_CACHE_BYTES=auto
   HOST_CACHE_PLACEMENT=auto
   KV_TIER=off
+  EXPERT_SWAP_BOUNDARY=off
   API_KEY_FILE="${API_KEY_FILE:-}"
   ENABLE_BENCH=on
   SIDECAR_DEVICE=
@@ -2151,6 +2160,7 @@ release_load_config() {
     release_die "HOST_CACHE_BYTES must be auto, 0, or a byte size"
   case "${HOST_CACHE_PLACEMENT:-auto}" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
   release_kv_tier_normalize "${KV_TIER:-off}" KV_TIER
+  release_validate_expert_swap_boundary "${EXPERT_SWAP_BOUNDARY:-off}"
   [[ "$ADDR" == *:* ]] || release_die "ADDR must be HOST:PORT"
   [[ -n "$MODEL_ID" && "$MODEL_ID" == */* && "$MODEL_ID" != *[[:space:]]* ]] ||
     release_die "MODEL_ID must be a Hugging Face repository ID"

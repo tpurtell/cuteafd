@@ -138,6 +138,17 @@ _spark_slot_keys() {
     for suffix in "$@"; do printf 'SPARK_%s_%s\n' "$rank" "$suffix"; done
   done
 }
+# Families whose planner and serve CLI support opt-in #1520 partial/online RTX expert
+# cache swapping (`EXPERT_SWAP_BOUNDARY=off|static|on`; matches Rust
+# `EXPERT_SWAP_BOUNDARY_FAMILIES` in `cuteafd-loader-plan/src/plan/mod.rs`).
+EXPERT_SWAP_BOUNDARY_FAMILIES=(glm5_flash glm54 hy4_flash nemochonk ling33 qwen4_moe)
+family_supports_expert_swap_boundary() {
+  local family
+  for family in "${EXPERT_SWAP_BOUNDARY_FAMILIES[@]}"; do
+    [[ "$family" != "$1" ]] || return 0
+  done
+  return 1
+}
 # Keys every non-V4.1 launch path reads, plus the keys only that family reads.
 # WIP_INSTANCE and WIP_ROOT are the shared `--wip` slot staging root (the
 # start_coordinator block below passes both to every rank's staging script).
@@ -147,6 +158,7 @@ _family_allowed_keys() {
   printf '%s\n' CORE_VIEW FP8_PREFILL ATTENTION_PRECISION GRAPH_PREWARM GRAPH_DONOR_ALWAYS GRAPH_DONOR_COLD_LAG
   family_kv_caches "$1" "$checkpoint_family" | cut -d' ' -f1
   [[ -z "$(family_prefix_points "$1")" ]] || echo PREFIX_POINT_BOUNDARIES
+  ! family_supports_expert_swap_boundary "$1" || echo EXPERT_SWAP_BOUNDARY
   cat <<'EOF'
 VISION
 AUDIO

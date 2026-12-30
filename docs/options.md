@@ -1917,26 +1917,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8`, and `i6` on EXL3 experts | Same for decode replies. |
 | `SPARK_REPLY_TRANSFORM` | unset (`off`; `mean` for Ergo EXL3 `i6` prefill, explicit or by default) | `off`, `mean` (Ergo EXL3 only); `svd` refused until its derivation is bound | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). `mean` needs the package in the Hub or SparkNest cache with its complete `reply_ref` sidecar file, and applies only to Ergo EXL3 `i6` or `i8` prefill replies; decode, MtpVerify and scored decode-section replies stay plain in their own format. Referenced `i8` records grow by a 16-byte gain trailer (8,576 to 8,592 bytes at width 8192); `i6` keeps 6,416. Full tier on `ergo-mc-k8-compact-min` (2026-12-14, one launch per arm, 21,695 generated rows), grouped `i6` with `mean`: against grouped `i8` ΔKL +0.0013, KL upper95 0.0043, top-1 loss +0.0010, upper95 0.0032 (within the 0.005 limits); against `rank` `i8` ΔKL +0.0029, KL upper95 0.0059 (over the limit), top-1 loss +0.0022, upper95 0.00498. It is the default by operator decision 2026-12-15, with that miss known; `SPARK_PREFILL_REPLY_FORMAT=i8` or `SPARK_REPLY_TRANSFORM=off` restores `i8`. This covers prefill replies only. Speed on the same card (one pair, #18093): 8K prefill 2,309 tok/s against 1,807 with `i8` (1.28x); decode replies are unchanged. Refused (fatal at startup and in `cuteafd plan`): with `ERGO_SPARK_EXL3=grouped` unless prefill uses `i6`, for an explicit `mean` without a usable sidecar, on MXFP4 experts, with a `bf16`, `fp8` or `nvfp4` prefill format, and outside Ergo. Charges, only when on: the coordinator's direction staging and pinned host table, and on each Spark its directions plus, at load, their RemoteArena and the sidecar mean slice. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
-
-`EXPERT_SWAP_BOUNDARY` (`--expert-swap-boundary`, values `off`, `static`, `on`;
-default `off`) is a direct `cuteafd plan` and GLM-5.3-Flash / GLM-5.4 / Hy4-flash / NemoChonk /
-Ling-3.3-flash / Qwen4 MoE daemon CLI/environment option, not a `KEY=VALUE` launcher config key
-yet. `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer
-RTX expert caching overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 slot-ABI
-checkpoints (prefill stays unmasked on Sparks); `on` adds step-boundary lossless online
-expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` supports 1×RTX + 1 to 8
-Sparks — including `EP×TP` — on Hy4-flash, NemoChonk, and Ling-3.3-flash, and 1×RTX + pure-TP
-(`EP=1`) Sparks on GLM-5.3-Flash, GLM-5.4, and Qwen4 MoE; speculative drafting is supported under
-per-step lossless pinned-map invariance — see [online swaps and drafting](#online-swaps-and-drafting);
-qualified `1×RTX + 2×Sparks` cells are `static` and `on` without drafting on GLM-5.3-Flash,
-Hy4-flash, Ling-3.3-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`),
-Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), and all four on NemoChonk-Flash, `on` with MTP
-included ([results](models/nemochonk.md#expert-paging), `#1575`). `on` + drafting emits
-`[UNQUALIFIED_WORK]` on the other five families until `#1520` Step 4 live GPU fixed-snapshot `R_t`
-verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` +
-drafting, GLM-5.4, NemoChonk-Nano, and other Spark counts on GLM-5.3-Flash / Hy4-flash /
-Ling-3.3-flash / Qwen4 MoE / NemoChonk-Flash also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears
-them). Other families, non-FITQ2 checkpoints, and unknown values fail closed.
+| `EXPERT_SWAP_BOUNDARY` | `off` | `off`, `static`, `on` | GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE FITQ 2.0 single-GPU + Spark launches (`--expert-swap-boundary`, forwarded by `run.sh` / `scripts/launch/run-family.sh` to `cuteafd plan` and coordinator `serve` when `static` or `on`; Spark `expertd-native` workers construct `#1518` pull export unconditionally and do not take this key). `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer RTX expert caching overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 slot-ABI checkpoints (prefill stays unmasked on Sparks); `on` adds step-boundary lossless online expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` supports 1×RTX + 1 to 8 Sparks — including `EP×TP` — on Hy4-flash, NemoChonk, and Ling-3.3-flash, and 1×RTX + pure-TP (`EP=1`) Sparks on GLM-5.3-Flash, GLM-5.4, and Qwen4 MoE; speculative drafting is supported under per-step lossless pinned-map invariance — see [online swaps and drafting](#online-swaps-and-drafting); qualified `1×RTX + 2×Sparks` cells are `static` and `on` without drafting on GLM-5.3-Flash, Hy4-flash, Ling-3.3-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`), Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), and all four on NemoChonk-Flash, `on` with MTP included ([results](models/nemochonk.md#expert-paging), `#1575`). `on` + drafting emits `[UNQUALIFIED_WORK]` on the other five families until `#1520` Step 4 live GPU fixed-snapshot `R_t` verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` + drafting, GLM-5.4, NemoChonk-Nano, and other Spark counts on GLM-5.3-Flash / Hy4-flash / Ling-3.3-flash / Qwen4 MoE / NemoChonk-Flash also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2 checkpoints, and unknown values fail closed. |
 
 `/v1/stats` reports the route hits of every masked decode wave under `expert_cache` for `static` and `on` (`hit_rate`,
 `hot_routes`, `cold_routes`, `waves`, and the swap counts of `on`), and `static` logs its hit rate every 10 seconds.
@@ -3282,6 +3263,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `EXPERT_BACKEND` | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `RTX_EXPERT_LAYERS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ |
 | `RTX_EXPERT_PEER` | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `EXPERT_SWAP_BOUNDARY` | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | `EMBEDDING` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `EXPERT_PORT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ |
 | `HOST_ISA` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
