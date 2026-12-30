@@ -450,6 +450,9 @@ pub struct LayoutOptions {
     pub ling33_draft_kv: cuteafd_core::MlaKvLayout,
     /// Snapshot of Ling-3.3's dSpark drafter. None: the launch has no drafter.
     pub ling33_drafter_snapshot: Option<std::path::PathBuf>,
+    /// The checkpoint a V4.1 FITQ 2.0 target takes its dSpark from. The target's checkpoint then owns no drafter, but
+    /// `native_mtp_layers` keeps the stage count: the drafter runs as the bundled one does.
+    pub v41_drafter_snapshot: Option<std::path::PathBuf>,
     /// Kimi MLA DFlash2 drafter ring records (`DRAFT_KV_CACHE`; its block dSpark takes
     /// `draft_kv_cache` planes), independent of the target's `mla_kv`.
     pub kimi_mla_draft_kv: cuteafd_core::MlaKvLayout,
@@ -781,6 +784,7 @@ impl Default for LayoutOptions {
             ml4_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
             ling33_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
             ling33_drafter_snapshot: None,
+            v41_drafter_snapshot: None,
             kimi_mla_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
             hy4_flash_kv: cuteafd_loader_placement::family_options::HY4_FLASH_DEFAULT_KV,
             draft_context_window: 0,

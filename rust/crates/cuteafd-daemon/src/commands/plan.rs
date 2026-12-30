@@ -1736,6 +1736,19 @@ fn resolve_mimo_drafter(layout: &mut cuteafd_loader_plan::plan::layout::LayoutOp
     layout.mimo_drafter_disabled = speculator != "dflash2";
 }
 
+/// Whether a launch takes its dSpark from the official V4.1 checkpoint beside a FITQ 2.0 target, whose own copy is BF16.
+fn drafts_from_official_v41(family: &str, speculator: &str, config: &serde_json::Value) -> bool {
+    family == "deepseek_v41" && speculator == "dspark"
+        && cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::is_v41_fitq2(config)
+}
+
+/// The draft tensors a launch reads from the target checkpoint of `config`.
+fn draft_ownership(family: &str, speculator: &str, config: &serde_json::Value) -> cuteafd_loader_plan::plan::spec::DraftOwnership {
+    use cuteafd_loader_plan::plan::spec::DraftOwnership;
+    if drafts_from_official_v41(family, speculator, config) { DraftOwnership::None }
+        else { DraftOwnership::selected(family, speculator) }
+}
+
 fn v41_layout(layout: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, args: &PlanArgs) {
     // Absent: the loader sizes the arena with serving's `MarkRule` once dSpark is resolved.
     layout.prefix_slots = args.prefix_slots;
@@ -2088,7 +2101,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     options.qwen_auto_mtp = family == "qwen4" && args.speculator == "auto";
     let tp2_dspark_experts = tp2_dspark_experts(&args, family, &cfg)?;
     let tp2_dflash = tp2_dflash(&args, family, &cfg)?;
-    options.draft_ownership = Some(cuteafd_loader_plan::plan::spec::DraftOwnership::selected(family, &args.speculator));
+    options.draft_ownership = Some(draft_ownership(family, &args.speculator, &checkpoint.config));
+    let v41_drafter = drafts_from_official_v41(family, &args.speculator, &checkpoint.config);
     if let Some(layout) = &mut options.layout {
         layout.tp2_dspark_experts = tp2_dspark_experts;
         layout.tp2_dflash = tp2_dflash;
@@ -2096,7 +2110,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.decode_graphs = !args.spark_range && cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::default_decode_graphs(
                 args.rtx, args.spark_ranks.unwrap_or(args.available_sparks), args.speculator == "dspark", tp2_dflash);
         }
-        if !options.qwen_auto_mtp && !options.draft_ownership.unwrap().uses_checkpoint() { layout.native_mtp_layers = 0; }
+        if v41_drafter {
+            layout.v41_drafter_snapshot = Some(file_args(args.clone(), &snapshot)?.drafter_snapshot
+                .context("V4.1 FITQ 2.0's plan with dSpark needs its drafter checkpoint (--drafter-snapshot)")?);
+        } else if !options.qwen_auto_mtp && !options.draft_ownership.unwrap().uses_checkpoint() { layout.native_mtp_layers = 0; }
         layout.glmf_drafter_disabled = args.speculator == "off";
         layout.glm5_drafter_disabled = args.speculator == "off";
         layout.minimax_dspark = family == "minimax_m3" && args.speculator == "dspark";
@@ -2168,8 +2185,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         let placement = ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks));
         let parse = |name: &str| {
             anyhow::ensure!(!(args.no_speculator && name == "drafter"), "--no-speculator conflicts with drafter role");
-            ReadRole::parse(name, placement,
-                cuteafd_loader_plan::plan::spec::DraftOwnership::selected(family, &args.speculator).uses_checkpoint())
+            ReadRole::parse(name, placement, draft_ownership(family, &args.speculator, &checkpoint.config).uses_checkpoint())
         };
         let complete_roles = |mut roles: Vec<ReadRole>| {
             if roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. })) {
@@ -2674,13 +2690,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     // --include-speculator asks for the drafter by name: where it does not run, its own refusal gives the reason.
     let lfm3_without = (family == "lfm3" && !args.include_speculator).then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
         args.rtx, args.kv.lfm3.full.bms_layout().is_some())).flatten();
-    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
-    let v41_fitq = family == "deepseek_v41" && !args.no_speculator
-        && (args.speculator != "off" || args.include_speculator || args.drafter_snapshot.is_some())
-        && fitq2::is_v41_fitq2(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_config(
-            snapshot, args.attention.core_view)?);
     let default = match family {
-        "deepseek_v41" if v41_fitq => "off",
         "minimax_m3" | "inkling2" | "ergo" | "ling33" => "dspark",
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
@@ -2757,9 +2767,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             else { default.into() }
         });
     }
-    if v41_fitq && automatic && !args.include_speculator && !cfg.contains_key("DSPARK") {
-        eprintln!("note: DeepSeek V4.1 FITQ 2.0 defaults to SPECULATOR=off because dSpark is unsupported");
-    }
     if let Some(reason) = lfm3_without.filter(|_| automatic) { eprintln!("note: LFM3 serves without a drafter: {reason}"); }
     if args.speculator == "auto" && family != "qwen4" { args.speculator = default.into(); }
     anyhow::ensure!(["auto", "off", "mtp", "dspark", "dflash2", "dfly2"].contains(&args.speculator.as_str()), "unknown SPECULATOR={}", args.speculator);
@@ -2768,13 +2775,11 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.drafter_snapshot.is_none() && args.role.as_deref() != Some("drafter"), "--no-speculator conflicts with drafter inputs/role");
         args.speculator = "off".into();
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
-        anyhow::ensure!(!v41_fitq, fitq2::DSPARK_UNSUPPORTED);
         args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "muse_glimmer" | "qwen4_moe" | "lfm3") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
-    anyhow::ensure!(!v41_fitq || args.speculator != "dspark", fitq2::DSPARK_UNSUPPORTED);
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini" | "lfm3", "dflash2") | ("glm5" | "glm54", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("ling33", "dspark") | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
@@ -2859,6 +2864,16 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
     if family == "qwen4" && args.speculator == "auto" {
         args.speculator = if args.native_mtp_layers > 0 { "mtp" } else { "off" }.into();
     }
+    let v41_drafter = drafts_from_official_v41(family, &args.speculator, &inventory.config);
+    anyhow::ensure!(family != "deepseek_v41" || v41_drafter || args.speculator == "off" || (args.drafter_snapshot.is_none()
+        && ["SPECULATOR_MODEL_ID", "SPECULATOR_MODEL_REVISION"].iter().all(|key| cfg.get(*key).is_none_or(|v| v.is_empty()))),
+        "{} drafts with its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION", snapshot.display());
+    if v41_drafter && needs_drafter(&args)? && args.drafter_snapshot.is_none() {
+        let named = |key: &str| cfg.get(key).filter(|v| !v.is_empty()).map(String::as_str);
+        args.drafter_snapshot = Some(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::resolve(
+            named("SPECULATOR_MODEL_ID"), named("SPECULATOR_MODEL_REVISION"),
+            Some(&args.hf_home.clone().unwrap_or_else(default_hf_home)))?);
+    }
     if needs_drafter(&args)? && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
         let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
@@ -2938,6 +2953,7 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
     let coordinator = roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. }));
     let spark = roles.iter().any(|r| matches!(r, ReadRole::Spark { .. }));
     let drafter_role = coordinator || roles.contains(&ReadRole::Drafter) || roles.contains(&ReadRole::ExternalDrafter);
+    let v41_drafter = drafts_from_official_v41("deepseek_v41", &args.speculator, &view.config()?);
     let root = PathBuf::from(&manifest.snapshot);
     if drafter_role && args.speculator == "dflash2" && args.drafter_snapshot.is_none() {
         cuteafd_loader_plan::plan::files::include_directory(manifest, &root, "dflash")?;
@@ -2978,7 +2994,12 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
         ("audio", &args.audio_snapshot, roles.contains(&ReadRole::Audio)),
     ];
     for (role, path, enabled) in configured {
-        if let Some(path) = path.as_ref().filter(|_| enabled) { manifest.additional_snapshots.push(manifest_standalone(path, role)?); }
+        let Some(path) = path.as_ref().filter(|_| enabled) else { continue };
+        // The official V4.1 checkpoint is a drafter by three of its shards; a snapshot may hold just those.
+        manifest.additional_snapshots.push(if role == "drafter" && v41_drafter {
+            cuteafd_loader_plan::plan::files::manifest_from_files(path, role.into(),
+                cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::files(path)?)?
+        } else { manifest_standalone(path, role)? });
     }
     if coordinator {
         if let Some(companion) = with_engram_source(args, view.clone())?.companion() {
@@ -6080,7 +6101,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_only_accepts_v41_fitq2_target_and_refuses_dspark() {
+    fn settings_only_accepts_v41_fitq2_target_with_its_drafter_by_default() {
         use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::fitq2, plan::testing};
         let dir = tempfile::tempdir().unwrap();
         let mut config = testing::v41_exl3_config(testing::V41_EXL3_MIN);
@@ -6095,21 +6116,14 @@ mod tests {
             let mut candidate = request.clone();
             let cfg = spec.map(|value| std::collections::BTreeMap::from([("SPECULATOR".into(), value.into())]))
                 .unwrap_or_default();
-            let result = resolve_speculator(&mut candidate, dir.path(), "deepseek_v41", &cfg);
-            if spec == Some("dspark") {
-                assert_eq!(result.unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
-            } else {
-                result.unwrap();
-                assert_eq!(candidate.speculator, "off");
-            }
+            resolve_speculator(&mut candidate, dir.path(), "deepseek_v41", &cfg).unwrap();
+            assert_eq!(candidate.speculator, if spec == Some("off") { "off" } else { "dspark" }, "{spec:?}");
         }
-        run_plan(request.clone()).unwrap();
-        let mut include = request.clone();
-        include.include_speculator = true;
-        assert_eq!(run_plan(include).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
-        request.speculator = "dspark".into();
-        assert_eq!(run_plan(request.clone()).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
-        request.speculator = "off".into();
+        // The launcher's check before a restart needs no drafter: a missing one is the full plan's to report.
+        for speculator in ["auto", "dspark", "off"] {
+            request.speculator = speculator.into();
+            run_plan(request.clone()).unwrap();
+        }
         request.rtx_expert_layers = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
         request.rtx = 1;
         run_plan(request.clone()).unwrap();

@@ -1683,8 +1683,8 @@ fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::
 }
 
 #[test]
-fn open_catalog_requires_v41_fitq2_manifest_and_refuses_dspark() -> Result<()> {
-    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::fitq2, plan::testing::v41_exl3_config};
+fn open_catalog_requires_v41_fitq2_manifest_with_and_without_dspark() -> Result<()> {
+    use cuteafd_loader_placement::plan::testing::v41_exl3_config;
 
     // Only the official geometry and FITQ declaration are needed. No manifest or weights.
     let snapshot = tempfile::tempdir()?;
@@ -1694,11 +1694,43 @@ fn open_catalog_requires_v41_fitq2_manifest_and_refuses_dspark() -> Result<()> {
         "tile_order": "input_major", "manifest": "fitq_manifest.json",
     });
     std::fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
-    let args = serve_args(snapshot.path(), &["--exl3-decode", "int8"])?;
-    let error = super::open_catalog(&args).unwrap_err();
-    assert_eq!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound), "{error:#}");
-    let args = serve_args(snapshot.path(), &["--dspark"])?;
-    assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
+    for extra in [&["--exl3-decode", "int8"][..], &["--dspark"]] {
+        let error = super::open_catalog(&serve_args(snapshot.path(), extra)?).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound), "{error:#}");
+    }
+    Ok(())
+}
+
+/// A FITQ 2.0 target drafts with the pinned official checkpoint of its hub cache or with the named one, and never with
+/// its own BF16 copy.
+#[test]
+fn fitq2_targets_take_their_drafter_from_the_official_checkpoint() -> Result<()> {
+    use cuteafd_core::launch_settings::{V41_FITQ_DSPARK, V41_FITQ_DSPARK_REVISION};
+    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::drafter, plan::testing::write_v41_snapshot};
+    let home = tempfile::tempdir()?;
+    let hub = |model: &str, revision: &str| home.path().join(format!("hub/models--{}/snapshots/{revision}", model.replace('/', "--")));
+    let package = hub("someone/fitq", "rev");
+    write_v41_snapshot(&package);
+    let target = || anyhow::Ok(cuteafd_loader_placement::read_official_v41_catalog(&package)?.with_test_fitq2());
+
+    let missing = format!("{:#}", super::attach_drafter(&mut target()?, None).unwrap_err());
+    assert!(missing.contains(&format!("nest hf download {V41_FITQ_DSPARK} --revision {V41_FITQ_DSPARK_REVISION}")), "{missing}");
+    let (pinned, named) = (hub(V41_FITQ_DSPARK, V41_FITQ_DSPARK_REVISION), hub("someone/drafter", "other"));
+    write_v41_snapshot(&pinned);
+    write_v41_snapshot(&named);
+    for (explicit, expected) in [(None, &pinned), (Some(named.as_path()), &named)] {
+        let mut catalog = target()?;
+        super::attach_drafter(&mut catalog, explicit)?;
+        assert_eq!(catalog.draft().snapshot(), expected);
+        assert!(!catalog.has_tensor_matching(drafter::is_draft_tensor), "the package's own copy is still in the target");
+    }
+    // An official target has its own drafter, and one that does not draft takes none.
+    let path = named.to_str().context("path")?;
+    for extra in [&["--dspark", "--drafter-snapshot", path][..], &["--drafter-snapshot", path]] {
+        let error = super::open_catalog(&serve_args(&pinned, extra)?).unwrap_err().to_string();
+        assert!(error.contains("--drafter-snapshot needs a V4.1 FITQ 2.0 checkpoint and --dspark"), "{error}");
+    }
+    assert!(super::open_catalog(&serve_args(&pinned, &["--dspark"])?)?.external_drafter().is_none());
     Ok(())
 }
 

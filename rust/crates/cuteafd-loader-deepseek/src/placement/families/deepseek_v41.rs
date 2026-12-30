@@ -458,15 +458,16 @@ pub fn exl3_draft_arenas(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
 }
 
 /// The drafter's request lanes, main contexts and windows with every allocation listed, from the packages beside the
-/// `programs` manifest. `rows` is the prefill unit; the drafter always runs its full native block.
+/// `programs` manifest. `catalog` supplies the draft tensors ([`OfficialV41Catalog::draft`]), `native` is the target's.
+/// `rows` is the prefill unit; the drafter always runs its full native block.
+///
+/// [`OfficialV41Catalog::draft`]: cuteafd_loader_placement::OfficialV41Catalog::draft
 #[allow(clippy::too_many_arguments)]
 pub fn draft_runtime(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native: &owners::NativePrograms,
     programs: &std::path::Path, rows: u64, decode_rows: u64, requests: u64, lanes: u64, ranks: usize,
     head: resident::Fp8Head, tp2: bool) -> anyhow::Result<Vec<Demand>> {
     use anyhow::Context;
-    if catalog.fitq2().is_some() {
-        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
-    }
+    anyhow::ensure!(catalog.fitq2().is_none(), cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::NOT_BUNDLED);
     let width = cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
     if catalog.exl3().is_some() {
         let arenas = exl3_draft_arenas(catalog, programs, owners::draft_capacity(requests, lanes, width)?, tp2)?;
@@ -479,6 +480,7 @@ pub fn draft_runtime(catalog: &cuteafd_loader_placement::OfficialV41Catalog, nat
             .with_context(|| format!("missing V4.1 {what} allocation manifest"))?)?)
     };
     let experts = manifest("V41_EXPERT_AOT.json", "dSpark coordinator")?;
+    let native = native.native_draft();
     if !tp2 { return native.dspark(&experts, rows, decode_rows, requests, lanes, width, ranks, head); }
     let halves = manifest("V41_EXPERT_WORKSPACES/mxfp4_dspark_tp2.json", "TP2 dSpark")?;
     native.dspark_tp2(&experts, &halves, rows, decode_rows, requests, lanes, width, head)

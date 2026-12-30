@@ -64,6 +64,26 @@ impl<'a> Planned<'a> {
     }
 }
 
+/// A drafter checkpoint's TP2 halves and the dense operands of `prepared`, as a group of the two cards alone.
+/// The target's group holds slot packages, which cannot share a rank with native halves.
+pub(super) fn draft_halves<'a>(drafter: &OfficialV41Catalog, devices: [Device<'a>; 2], records: &Records,
+    expert_bytes: usize) -> Result<[Vec<crate::shared::experts::layer::ExpertWeights<'a>>; 2]> {
+    use crate::shared::experts::{layer::ExpertLayer, rtx::push::WholeOwner};
+    let snapshot = drafter.snapshot();
+    let dense = dense::plan_records(snapshot, records.clone(), &devices, 0)?;
+    let owners = (0..2).map(|rank| WholeOwner { rank, budget: expert_bytes,
+        selections: (0..3).map(|stage| ExpertLayer::DsparkTp2 { stage, rank }).collect() }).collect();
+    let path = snapshot.to_path_buf();
+    let push = CoordinatorPush::prepare_alone_reopened(snapshot, Some(drafter), 2,
+        Some(CoordinatorExperts::Native { owners }), None,
+        move || cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::open(&path))?;
+    let [left, right] = Planned { push, dense: Some(dense), sparks: 0 }.receive(devices, drafter)?
+        .context("V4.1 TP2 dSpark requires committed push")?;
+    let stages = [left.native()?, right.native()?];
+    anyhow::ensure!(stages.iter().all(|rank| rank.len() == 3), "the drafter's group did not deliver three stages");
+    Ok(stages)
+}
+
 /// One GPU's dense and whole-layer payload; with no Sparks this owns the driver.
 pub(super) struct Whole<'a> {
     push: CoordinatorPush,

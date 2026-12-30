@@ -1705,7 +1705,9 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         concurrency: resolved_concurrency,
         decode_lanes: report.decode_lanes,
         rtx_gpus,
-        draft_length: if family.id() == "deepseek_v41" && (options.draft_ownership == Some(spec::DraftOwnership::None)
+        draft_length: if family.id() == "deepseek_v41"
+            && options.layout.as_ref().is_none_or(|layout| layout.v41_drafter_snapshot.is_none())
+            && (options.draft_ownership == Some(spec::DraftOwnership::None)
             || (options.draft_ownership.is_none() && options.layout.as_ref().is_some_and(|layout| layout.native_mtp_layers == 0)))
             || (family.id() == "lfm3" && options.layout.as_ref().is_some_and(|layout| layout.lfm3_drafter_snapshot.is_none()))
         {
@@ -2064,7 +2066,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         layout_options.lfm3_kv = options.lfm3_kv;
         layout_options.mapped_scale_preload = options.mapped_scale_preload;
         layout_options.mapped_scale_host_budget_bytes = options.mapped_scale_host_budget_bytes;
-        if !ownership.uses_checkpoint() { layout_options.native_mtp_layers = 0; }
+        if !ownership.uses_checkpoint() && layout_options.v41_drafter_snapshot.is_none() { layout_options.native_mtp_layers = 0; }
         if matches!(family.id(), "hy4" | "hy4_flash") {
             layout_options.hy4_dfly2 = ownership == spec::DraftOwnership::BundledDfly2;
         }

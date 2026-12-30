@@ -506,15 +506,14 @@ fn ensure_inactive_spark_engram_admission_with(
 /// The checkpoint a launch serves, with the Engram source of an EXL3 one. The quant's own projections are not
 /// loaded, so the source's must hold the same values.
 fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
-    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::{exl3, fitq2},
-        plan::checkpoint::{CheckpointView, CoreView}};
-    if args.dspark && fitq2::is_v41_fitq2(&CheckpointView::select_config(&args.snapshot, CoreView::Original)?) {
-        anyhow::bail!(fitq2::DSPARK_UNSUPPORTED);
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    let mut catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
+    if catalog.fitq2().is_some() && args.dspark {
+        attach_drafter(&mut catalog, args.drafter_snapshot.as_deref())?;
+    } else {
+        anyhow::ensure!(args.drafter_snapshot.is_none(), "--drafter-snapshot needs a V4.1 FITQ 2.0 checkpoint and --dspark");
     }
-    let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
-    // The snapshot may have changed since config selection.
     if catalog.fitq2().is_some() {
-        anyhow::ensure!(!args.dspark, fitq2::DSPARK_UNSUPPORTED);
         cuteafd_core::unqualified_work::warn_unqualified_work("serving", "deepseek_v41", "fitq2",
             "The current V4.1 FITQ INT8 decode programs await live verification (#1563)");
     }
@@ -529,6 +528,22 @@ fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_pla
     if let Some(warning) = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::exl3_graphs_measured_serially(
         &catalog, args.rtx_gpus as usize, args.decode_graphs) { warning.emit(); }
     Ok(catalog)
+}
+
+/// Gives a FITQ 2.0 target the drafter of `explicit`, or of the pinned official checkpoint.
+fn attach_drafter(catalog: &mut cuteafd_loader_placement::OfficialV41Catalog, explicit: Option<&std::path::Path>) -> Result<()> {
+    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::drafter, plan::checkpoint::companion::source_label};
+    let drafter = drafter::open(&drafter::select(catalog.snapshot(), explicit)?)?;
+    drafter::check_fit(catalog.config().text(), drafter.config().text())?;
+    let source = source_label(drafter.snapshot());
+    // A retrained drafter is a valid choice: greedy verification keeps the target's text with any drafter.
+    if let Some(name) = drafter::first_difference(catalog, &drafter)? {
+        tracing::warn!(drafter = source, tensor = name,
+            "this drafter differs from the one the checkpoint was quantized with; drafts may be accepted less often");
+    }
+    tracing::info!(checkpoint = %catalog.snapshot().display(), drafter = source, "V4.1 dSpark comes from a second checkpoint");
+    cuteafd_bench::context::set_resolved("drafter-source", &source);
+    catalog.attach_drafter(drafter)
 }
 
 /// The second checkpoint `catalog`'s Engram tables come from.
@@ -650,8 +665,9 @@ fn worker(
     super::graph_policy::set_decode_rows(decode_rows)?;
     let mut catalog = open_catalog(&args)?;
     cuteafd_bench::context::set_family(catalog.config().family_id());
+    let bundled = args.dspark && catalog.external_drafter().is_none();
     cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41, cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41",
-        if args.dspark { "dspark" } else { "off" }))?;
+        if bundled { "dspark" } else { "off" }))?;
 
     // The resolved decode lanes (one or two) at decode width, and `slots`
     // prefill slots on one shared storage set (PLAN "Prefill contract").
@@ -865,23 +881,27 @@ fn worker(
         pass.enable_l2_prefetch(budget)?;
         if let Some(second) = &mut second { second.enable_l2_prefetch(budget)?; }
     }
-    let recorder = dense::Recorder::start(records.is_some())?;
-    let draft_weights = if args.dspark {
-        Some(crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_programs(
-            &lib,
-            &catalog,
-            capacity,
-            args.concurrency,
-            lanes,
-            32 * 1024 * 1024 * 1024,
-            16 * 1024 * 1024,
-            cuteafd_core::MAX_DSPARK_PROPOSALS,
-            programs.as_ref(),
-        )?)
+    let load_draft = || crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_programs(
+        &lib,
+        catalog.draft(),
+        capacity,
+        args.concurrency,
+        lanes,
+        32 * 1024 * 1024 * 1024,
+        16 * 1024 * 1024,
+        cuteafd_core::MAX_DSPARK_PROPOSALS,
+        programs.as_ref(),
+    );
+    let draft_weights = if let Some(drafter) = catalog.external_drafter() {
+        // A checkpoint of its own loads by its own snapshot's route: pushed as one group, or through the mount.
+        let device = crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? };
+        Some(crate::shared::experts::rtx::push::load_alone(drafter.snapshot(), &[device], load_draft)?)
     } else {
-        None
+        let recorder = dense::Recorder::start(records.is_some())?;
+        let weights = args.dspark.then(load_draft).transpose()?;
+        if let (Some(records), Some(recorder)) = (records.as_mut(), recorder) { records.extend(recorder.finish()); }
+        weights
     };
-    if let (Some(records), Some(recorder)) = (records.as_mut(), recorder) { records.extend(recorder.finish()); }
     let mut draft = draft_weights
         .as_ref()
         .map(|weights| DraftRuntime::with_requests(&lib, weights, &table, &vocabulary, capacity, decode_rows, args.concurrency, lanes))

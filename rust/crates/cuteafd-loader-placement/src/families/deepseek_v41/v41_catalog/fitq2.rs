@@ -2,7 +2,7 @@
 //! `#1405` packed `fq6` vision tower (`#1535` PR 2b).
 //!
 //! The routed Spark role opens only expert shards and their input signs.
-//! The target serves without bundled MTP.
+//! The package's BF16 dSpark is inventoried but never served: the drafter is a checkpoint of its own ([`super::drafter`]).
 use super::*;
 use crate::{
     formats::{
@@ -40,8 +40,6 @@ const WO_A_SLICE_ROWS: usize = 1024;
 
 pub const TP2_REQUIRES_LOCAL: &str =
     "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1";
-pub const DSPARK_UNSUPPORTED: &str =
-    "--dspark is unsupported for DeepSeek V4.1 FITQ 2.0 checkpoints. Set SPECULATOR=off";
 
 /// Whether `config` declares a standalone FITQ 2.0 DeepSeek V4.1 checkpoint.
 pub fn is_v41_fitq2(config: &serde_json::Value) -> bool {
@@ -575,6 +573,7 @@ pub fn open_routed_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
     ensure!(fitq2_routed_programs(&view, true)? == slots.routed_programs()?,
         "V4.1 FITQ routed slot class mismatch");
     Ok(OfficialV41Catalog {
+        drafter: None,
         snapshot: view.snapshot().to_owned(),
         source: CatalogSource::Selected(view),
         reader: Default::default(),
@@ -835,6 +834,7 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     let snapshot = view.snapshot().to_path_buf();
     Ok(OfficialV41Catalog {
+        drafter: None,
         source: CatalogSource::Selected(view),
         reader: Default::default(),
         exl3_arena_bytes: Default::default(),
@@ -973,6 +973,7 @@ pub fn open_fitq2_role_catalog(
 
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     Ok(OfficialV41Catalog {
+        drafter: None,
         source: CatalogSource::Legacy,
         reader: Default::default(),
         exl3_arena_bytes: Default::default(),
@@ -1143,6 +1144,7 @@ mod tests {
                 has_bf16_mtp: false,
             };
             let catalog = OfficialV41Catalog {
+                drafter: None,
                 source: CatalogSource::Legacy,
                 reader: Default::default(),
                 exl3_arena_bytes: Default::default(),

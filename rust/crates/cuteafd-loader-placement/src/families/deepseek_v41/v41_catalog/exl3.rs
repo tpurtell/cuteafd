@@ -221,7 +221,7 @@ pub(super) fn open_native_role(snapshot: &Path, role: &str, needed: impl Fn(&str
     ensure!(expected.is_empty(), "{role}: this EXL3 checkpoint does not store {} as the official one does",
         expected.keys().take(8).map(String::as_str).collect::<Vec<_>>().join(", "));
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-    Ok(OfficialV41Catalog { snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
+    Ok(OfficialV41Catalog { drafter: None, snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
         reader: Default::default(), exl3_arena_bytes: Default::default(),
         format: crate::plan::checkpoint::CheckpointFormat::HfIndexed, experts: v41_routed_shape(&config), config: Some(config),
         tensors, exl3: None, exl3_core: Default::default(), fitq2: None, nvfp4: None, fp8: None })
@@ -366,7 +366,7 @@ pub fn read_v41_exl3_catalog(checkpoint: &Checkpoint) -> Result<OfficialV41Catal
 
 fn catalog(view: CheckpointView, config: OfficialV41Config, tensors: Vec<V41Tensor>, manifest: crate::V41Exl3Manifest,
     core: BTreeMap<String, CoreProjection>) -> OfficialV41Catalog {
-    OfficialV41Catalog { snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
+    OfficialV41Catalog { drafter: None, snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
         reader: Default::default(), exl3_arena_bytes: Default::default(),
         format: crate::plan::checkpoint::CheckpointFormat::HfIndexed, experts: manifest.experts, config: Some(config),
         tensors, exl3: Some(manifest), exl3_core: core, fitq2: None, nvfp4: None, fp8: None }

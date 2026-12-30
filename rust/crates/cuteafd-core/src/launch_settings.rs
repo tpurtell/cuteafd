@@ -59,6 +59,12 @@ pub const KIMI_K31_DSPARK_REVISION: &str = "c197a09072916cf63172df2d9d4baef0b77e
 pub const V41_ENGRAM: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 pub const V41_ENGRAM_REVISION: &str = "8108c1f477ea07125394e8be834696f6f9b13cfe";
 
+/// Where a V4.1 FITQ 2.0 package takes its dSpark drafter from (`SPECULATOR_MODEL_ID`,
+/// `SPECULATOR_MODEL_REVISION`): the official checkpoint it was quantized from, in the FP8 and MXFP4
+/// storage the draft programs run. The package's own copy is BF16.
+pub const V41_FITQ_DSPARK: &str = V41_ENGRAM;
+pub const V41_FITQ_DSPARK_REVISION: &str = V41_ENGRAM_REVISION;
+
 /// Where a Hy4-flash FITQ 2.0 package takes FP8 Engram tables from, and the vision tower when it
 /// stores its own encoded (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`).
 pub const HY4_FLASH_ENGRAM: &str = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC";

@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod drafter;
 pub mod exl3;
 pub mod fitq2;
 pub use exl3::open_v41_catalog;
@@ -101,6 +102,8 @@ pub struct OfficialV41Catalog {
     fitq2: Option<fitq2::V41Fitq2Catalog>,
     nvfp4: Option<crate::V41Nvfp4Contract>,
     fp8: Option<crate::formats::fp8_experts::Fp8ExpertTensors>,
+    /// The checkpoint that supplies the dSpark tensors in place of this one ([`Self::draft`]).
+    drafter: Option<Box<OfficialV41Catalog>>,
 }
 
 /// A selected catalog can never fall back to an unselected disk inventory.
@@ -169,6 +172,7 @@ impl OfficialV41Catalog {
 
     pub fn from_fp8(snapshot: &Path, experts: RoutedExpertShape, fp8: crate::formats::fp8_experts::Fp8ExpertTensors) -> Self {
         Self {
+            drafter: None,
             source: CatalogSource::Legacy,
             reader: Default::default(),
             exl3_arena_bytes: Default::default(),
@@ -186,6 +190,7 @@ impl OfficialV41Catalog {
 
     pub fn from_native_tensors(snapshot: &Path, experts: RoutedExpertShape, tensors: Vec<V41Tensor>) -> Self {
         Self {
+            drafter: None,
             source: CatalogSource::Legacy,
             reader: Default::default(),
             exl3_arena_bytes: Default::default(),
@@ -210,6 +215,7 @@ impl OfficialV41Catalog {
         exl3: crate::V41Exl3Manifest,
     ) -> Self {
         Self {
+            drafter: None,
             source: CatalogSource::Legacy,
             reader: Default::default(),
             format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
@@ -1056,7 +1062,7 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
         );
     }
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-    Ok(OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+    Ok(OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
         experts: v41_routed_shape(&config),
         config: Some(config),
         snapshot: snapshot.to_path_buf(),
@@ -1169,6 +1175,7 @@ pub fn fp8_catalog_with_checkpoint(
         .collect();
     coordinator.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     Ok(OfficialV41Catalog {
+        drafter: None,
         source: cp.view.clone().map_or(CatalogSource::Legacy, CatalogSource::Selected),
         reader: Default::default(),
         exl3_arena_bytes: Default::default(),
@@ -1351,7 +1358,7 @@ fn deepseek_v4_exl3_catalog_inner(
         manifest.projections.len()
     );
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-    Ok(OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+    Ok(OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
         config: None,
         experts: manifest.experts,
         snapshot: snapshot.to_path_buf(),
@@ -1484,7 +1491,7 @@ pub mod tests {
             }
         }
         tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-        let mut catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
+        let mut catalog = OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
             format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: Some(config), experts: shape, snapshot: PathBuf::new(), tensors,
             exl3: None, exl3_core: Default::default(), fitq2: None, nvfp4: None, fp8: None };
@@ -1551,7 +1558,7 @@ pub mod tests {
                     placement: V41TensorPlacement::BackboneExpertTp4 { layer, expert, axis } });
             }}}
             tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-            let catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
+            let catalog = OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
                 format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
                 config: None, experts: RoutedExpertShape { layers: 8, first_layer: 0, experts: 2,
                     topk: 1, hidden, intermediate, draft_stages: 0, draft_experts: 0,
@@ -1796,7 +1803,7 @@ pub mod tests {
     #[test]
     fn immutable_catalog_arena_cache_matches_native_ranks_and_draft_selection_clears_it() -> Result<()> {
         let manifest = super::super::v41_exl3_residency::tests::fixture_geometry(&[2, 3], 5120, 2304, 16);
-        let mut catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
+        let mut catalog = OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
             format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: None, experts: manifest.experts, snapshot: PathBuf::new(), tensors: Vec::new(),
             exl3: Some(manifest), exl3_core: Default::default(), fitq2: None, nvfp4: None, fp8: None };
@@ -1854,7 +1861,7 @@ pub mod tests {
         file.write_all_at(&(0u8..32).collect::<Vec<_>>(), offset)
             .unwrap();
         let name = "layers.0.ffn.experts.0.w2.weight";
-        let mut catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+        let mut catalog = OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: Some(official_config()),
             experts: crate::families::deepseek_v41::v41_catalog::v41_routed_shape(&official_config()),
             exl3: None, exl3_core: Default::default(),
@@ -2006,7 +2013,7 @@ pub mod tests {
             offset += spec.bytes;
         }
         tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-        let catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+        let catalog = OfficialV41Catalog { drafter: None, source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: Some(official_config()),
             experts: crate::families::deepseek_v41::v41_catalog::v41_routed_shape(&official_config()),
             exl3: None, exl3_core: Default::default(),
