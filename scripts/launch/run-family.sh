@@ -3124,6 +3124,20 @@ if [[ "$fitq2_native_non128" == on ]]; then
   fitq2_native_non128_args=(--fitq2-native-non128)
   fitq2_native_non128_worker_args=" --fitq2-native-non128"
 fi
+# Opt-in #1520 partial/online RTX expert cache swap boundary for FITQ 2.0 paging
+# families (off by default; forwarded as --expert-swap-boundary to cuteafd plan and
+# coordinator serve only — Spark expertd-native workers construct pull_export
+# unconditionally and never consume this key).
+expert_swap_boundary="$(get EXPERT_SWAP_BOUNDARY off)"
+release_validate_expert_swap_boundary "$expert_swap_boundary"
+expert_swap_boundary_args=()
+if [[ "$expert_swap_boundary" != off ]]; then
+  if ! family_supports_expert_swap_boundary "$family"; then
+    printf -v _esb_supported '%s, ' "${EXPERT_SWAP_BOUNDARY_FAMILIES[@]}"
+    release_die "EXPERT_SWAP_BOUNDARY=$expert_swap_boundary is unsupported for $family (supported: ${_esb_supported%, })"
+  fi
+  expert_swap_boundary_args=(--expert-swap-boundary "$expert_swap_boundary")
+fi
 
 # Only for explicit transport diagnostics. Keep the Docker plan, coordinator
 # and remote workers on the same geometry, including the dry deployment plan.
@@ -3991,7 +4005,7 @@ case "$family" in
   ergo) [[ -z "${cfg_file[EMBEDDING]:-}" ]] || embedding_args=(--embedding-placement "$embedding") ;;
   *) embedding_args=(--embedding-placement "$embedding") ;;
 esac
-family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}" "${fitq2_native_non128_args[@]}")
+family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}" "${fitq2_native_non128_args[@]}" "${expert_swap_boundary_args[@]}")
 case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
@@ -5383,7 +5397,7 @@ audio_encoder_hash=""
   deployment_plan() {
     docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" "${lfm3_mount_args[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${fitq2_native_non128_args[@]}" "${plan_memory_args[@]}" \
+      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${fitq2_native_non128_args[@]}" "${expert_swap_boundary_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
   if ((check_restart_layout)); then

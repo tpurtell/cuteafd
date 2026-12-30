@@ -1146,3 +1146,49 @@ def test_retired_mimo_scheduler_keys_are_not_known_or_documented():
         assert run_bash(f"release_known_key {key}").returncode != 0
     for flag in ("--mimo-snapshot-wait", "--prefill-chunk-s"):
         assert flag not in launcher
+
+
+def test_expert_swap_boundary_matches_rust_launcher_and_docs(tmp_path: Path):
+    """#1670: EXPERT_SWAP_BOUNDARY family allowlist, default, value grammar, and docs stay in lockstep."""
+    plan_mod = (ROOT / "rust/crates/cuteafd-loader-plan/src/plan/mod.rs").read_text()
+    match = re.search(r"pub const EXPERT_SWAP_BOUNDARY_FAMILIES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];", plan_mod)
+    assert match, "EXPERT_SWAP_BOUNDARY_FAMILIES constant missing from cuteafd-loader-plan"
+    rust_families = re.findall(r'"([^"]+)"', match.group(1))
+    launcher_families = launcher_list("EXPERT_SWAP_BOUNDARY_FAMILIES")
+    assert launcher_families == rust_families == [
+        "glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe",
+    ]
+    assert DEFAULTS["EXPERT_SWAP_BOUNDARY"] == "off"
+    # Every supported family (including non-column families glm54, nemochonk, qwen4_moe) accepts the key;
+    # unsupported families (including qwen4 FlashNext and deepseek_v41) reject it.
+    for family in launcher_families:
+        assert "EXPERT_SWAP_BOUNDARY" in family_keys(family), family
+    for family in (set(FAMILIES.values()) | {"muse_glimmer"}) - set(launcher_families):
+        assert "EXPERT_SWAP_BOUNDARY" not in family_keys(family), family
+    cells = matrix_cells("EXPERT_SWAP_BOUNDARY")
+    assert cells["GLM Flash"].startswith("✓")
+    assert cells["Hy4-flash"].startswith("✓")
+    assert cells["Ling-3.3"].startswith("✓")
+    assert cells["Qwen4"] == "✗ (MoE variant only)"
+    for column, family in FAMILIES.items():
+        if family not in launcher_families:
+            assert cells[column].startswith("✗"), (column, cells[column])
+    # Grammar validation accepts exact lowercase off/static/on and fails closed on everything else.
+    for valid in ("off", "static", "on"):
+        ok = run_bash(f'release_validate_expert_swap_boundary "{valid}"')
+        assert ok.returncode == 0, (valid, ok.stderr)
+        cfg = tmp_path / f"valid-{valid}.config"
+        cfg.write_text(f"EXPERT_SWAP_BOUNDARY={valid}\n")
+        stop_ok = run_bash(f'release_load_config "{cfg}" stop')
+        assert stop_ok.returncode == 0, (valid, stop_ok.stderr)
+    for bad in ("ON", "STATIC", "OFF", "auto", "true", "1", "cohort", "bogus", " on", "on static"):
+        refused = run_bash(f'release_validate_expert_swap_boundary "{bad}"')
+        assert refused.returncode == 2, (bad, refused.stdout, refused.stderr)
+        assert "EXPERT_SWAP_BOUNDARY must be off, static, or on" in refused.stderr, (bad, refused.stderr)
+        cfg = tmp_path / f"bad-{abs(hash(bad))}.config"
+        # Quote values with leading spaces so release_load_config preserves the space rather than treating it as KEY = VALUE formatting.
+        written = f'"{bad}"' if bad.startswith(" ") else bad
+        cfg.write_text(f"EXPERT_SWAP_BOUNDARY={written}\n")
+        stop_bad = run_bash(f'release_load_config "{cfg}" stop')
+        assert stop_bad.returncode != 0, (bad, stop_bad.stdout, stop_bad.stderr)
+    assert "not a `KEY=VALUE` launcher config key" not in DOC.read_text()

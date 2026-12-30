@@ -8542,3 +8542,135 @@ def test_qwen4_moe_forwards_kv_decode_reserve_chunk_to_plan_and_serve(tmp_path):
     assert default_plans and all("--kv-decode-reserve-chunk" not in plan for plan in default_plans), default_plans
     default_serve = next(line for line in default.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
     assert "--kv-decode-reserve-chunk" not in default_serve, default_serve
+
+
+@pytest.mark.parametrize("mode", ["static", "on"])
+def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across_supported_families(tmp_path, mode):
+    """#1670: EXPERT_SWAP_BOUNDARY=static|on forwards --expert-swap-boundary to cuteafd plan and
+    coordinator serve-* across all 6 FITQ 2.0 paging families (via config and run.sh --set), omits it
+    for off/unset, and NEVER forwards it to Spark expertd-native workers (which construct pull_export
+    unconditionally)."""
+    nemochonk_ckpt = tmp_path / "nemochonk-ckpt"
+    nemochonk_ckpt.mkdir(parents=True)
+    (nemochonk_ckpt / "params.json").write_text(json.dumps(_nemochonk_config(with_mtp=True)))
+    (nemochonk_ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    cases = (
+        ("glm5_flash", GLMF_FITQ_CONFIG, "test/glmf-fitq2", "serve-glmf",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n", {}),
+        ("glm54", _glm54_config(), "test/glm54-fitq2", "serve-glm54",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n", {"extra_args": ("--wip", "esb-glm54")}),
+        ("hy4_flash", HY4F_FITQ_CONFIG, "test/hy4f-fitq2", "serve-hy4f",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n", {}),
+        ("nemochonk", _nemochonk_config(with_mtp=True), NEMOCHONK_MODEL, "serve-nemochonk",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n",
+         {"extra_args": ("--wip", "esb-nemochonk"), "checkpoint_source": nemochonk_ckpt}),
+        ("ling33", _ling33_config(), "test/ling33-fitq2", "serve-ling33",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n", {"extra_args": ("--wip", "esb-ling33")}),
+        ("qwen4_moe", _qwen4_moe_config(), "test/qwen4-moe-fitq2", "serve-qwen4",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\n", {}),
+    )
+    for fam, cfg_dict, model_id, serve_cmd, base_keys, kwargs in cases:
+        case_dir = tmp_path / f"{fam}-{mode}"
+        if fam == "hy4_flash":
+            _snapshot(case_dir / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
+        res = _family_launch_result(
+            case_dir,
+            cfg_dict,
+            model_id,
+            base_keys + f"EXPERT_SWAP_BOUNDARY={mode}\n",
+            root_launcher=True,
+            **kwargs,
+        )
+        assert res.returncode == 0, f"{fam} ({mode}): {res.stderr}"
+        plans = _deployment_plans(res)
+        assert plans and all(
+            "--expert-swap-boundary" in plan
+            and plan[plan.index("--expert-swap-boundary") + 1] == mode
+            for plan in plans
+        ), (fam, plans)
+        lines = res.stderr.splitlines()
+        serve_line = next(l for l in lines if f"{serve_cmd} --snapshot" in l)
+        assert _kv_flag(serve_line, "--expert-swap-boundary") == mode, (fam, serve_line)
+        worker_lines = [l for l in lines if "expertd-native --snapshot" in l]
+        assert len(worker_lines) == 2, (fam, worker_lines)
+        for w in worker_lines:
+            assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
+
+
+def test_expert_swap_boundary_default_off_set_override_dry_run_and_refusals(tmp_path):
+    """#1670: default/explicit off omits the flag; run.sh --set overrides config (including --dry-run);
+    invalid values and unsupported families fail closed with exit 2 before plan or serve."""
+    base_keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n"
+    # Default (unset) and explicit off omit --expert-swap-boundary from plan and serve.
+    for label, extra in (("unset", ""), ("off", "EXPERT_SWAP_BOUNDARY=off\n")):
+        res = _family_launch_result(
+            tmp_path / f"glmf-{label}",
+            GLMF_FITQ_CONFIG,
+            "test/glmf-fitq2",
+            base_keys + extra,
+            root_launcher=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "--expert-swap-boundary" not in res.stderr, res.stderr
+
+    # run.sh --set EXPERT_SWAP_BOUNDARY=on overrides config EXPERT_SWAP_BOUNDARY=off in --dry-run.
+    dry = _family_launch_result(
+        tmp_path / "glmf-set-dry-run",
+        GLMF_FITQ_CONFIG,
+        "test/glmf-fitq2",
+        base_keys + "EXPERT_SWAP_BOUNDARY=off\n",
+        root_launcher=True,
+        extra_args=("--set", "EXPERT_SWAP_BOUNDARY=on", "--dry-run"),
+    )
+    assert dry.returncode == 0, dry.stderr
+    dry_plans = _deployment_plans(dry)
+    assert dry_plans and all(
+        "--expert-swap-boundary" in plan and plan[plan.index("--expert-swap-boundary") + 1] == "on"
+        for plan in dry_plans
+    ), dry_plans
+    assert "serve-glmf --snapshot" not in dry.stderr, dry.stderr
+
+    # Invalid values fail closed before plan or serve with exit 2.
+    for bad in ("bogus", "auto", "ON", "STATIC", "true", "1"):
+        bad_res = _family_launch_result(
+            tmp_path / f"bad-{bad}",
+            GLMF_FITQ_CONFIG,
+            "test/glmf-fitq2",
+            base_keys + f"EXPERT_SWAP_BOUNDARY={bad}\n",
+            root_launcher=True,
+        )
+        assert bad_res.returncode == 2, (bad, bad_res.returncode, bad_res.stderr)
+        assert "EXPERT_SWAP_BOUNDARY must be off, static, or on" in bad_res.stderr, (bad, bad_res.stderr)
+        assert not _deployment_plans(bad_res) and "serve-glmf --snapshot" not in bad_res.stderr
+
+    # Unsupported families (V4.1, Qwen4 FlashNext, MiMo) fail closed for on/static and off.
+    unsupported = (
+        ("deepseek_v41", {"model_type": "deepseek_v41"}, "test/v41", "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n"),
+        ("qwen4", _kv_kind_config("qwen4"), "test/qwen4-flashnext", base_keys),
+        ("mimo_v2", _kv_kind_config("mimo_flash"), "test/mimo-v2", base_keys),
+    )
+    for fam, cfg_dict, model_id, keys in unsupported:
+        for enabled in ("static", "on"):
+            refused = _family_launch_result(
+                tmp_path / f"unsupported-{fam}-{enabled}",
+                cfg_dict,
+                model_id,
+                keys + f"EXPERT_SWAP_BOUNDARY={enabled}\n",
+                root_launcher=True,
+            )
+            assert refused.returncode == 2, (fam, enabled, refused.returncode, refused.stderr)
+            assert f"EXPERT_SWAP_BOUNDARY={enabled} is unsupported for {fam}" in refused.stderr, (fam, refused.stderr)
+            assert not _deployment_plans(refused)
+
+        unused = _family_launch_result(
+            tmp_path / f"unused-{fam}-off",
+            cfg_dict,
+            model_id,
+            keys + "EXPERT_SWAP_BOUNDARY=off\n",
+            root_launcher=True,
+        )
+        assert unused.returncode == 2, (fam, unused.returncode, unused.stderr)
+        assert "unused configuration key: EXPERT_SWAP_BOUNDARY" in unused.stderr, (fam, unused.stderr)
+        assert not _deployment_plans(unused)
