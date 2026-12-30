@@ -30,6 +30,23 @@ const BATCH: usize = 4;
 /// Prompts that end before the second cycle's window of 128 rows is full, and decode past it.
 const BEFORE_WINDOW: usize = 96;
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum DraftCheck {
+    /// C1 through C4, crossing each attention bound.
+    Short,
+    /// C5 through C16 with mixed lengths including a wrapped ring.
+    Wide,
+}
+
+impl DraftCheck {
+    fn widths(self) -> std::ops::RangeInclusive<usize> {
+        match self {
+            Self::Short => 1..=BATCH,
+            Self::Wide => BATCH + 1..=16,
+        }
+    }
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
     #[command(flatten)]
@@ -40,8 +57,8 @@ pub struct GoldenArgs {
     #[arg(long, value_delimiter = ',', default_values_t = [100, 128, 1000])]
     pub resume_at: Vec<usize>,
     /// Restore tap-derived DFlash2 rings in fresh slots and compare eager steps with graph replay.
-    #[arg(long)]
-    pub check_draft_graphs: bool,
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "short")]
+    pub check_draft_graphs: Option<DraftCheck>,
 }
 
 /// The runs of the check: a long prompt, and a short one that decodes past the window's end.
@@ -54,7 +71,7 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Re
     ensure!(args.engine.prefix.prefix_cache_entries > 0 || args.resume_at.is_empty(), "--resume-at needs the prefix cache");
     ensure!(prompt_rows > BEFORE_WINDOW + 64, "--prompt-rows {prompt_rows} is no long prompt");
     let decode = decode_rows.max(64);
-    let draft_rows = if args.check_draft_graphs { draft::LENGTHS[BATCH - 1] + 1 } else { 0 };
+    let draft_rows = if args.check_draft_graphs.is_some() { draft::LENGTHS[BATCH - 1] + 1 } else { 0 };
     let most = args.resume_at.iter().max().map_or(0, |at| at + 256).max(prompt_rows + decode).max(draft_rows);
     ensure!(most <= context, "the checks run {most} rows, and this launch serves {context}");
     let run = |title: &str, prefill: usize, resume_at: &[usize]| -> Result<Cases> {
@@ -225,11 +242,12 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blo
 /// mounts without attaching a `KvTierRuntime`, so any enabled `KV_TIER` mode fails closed up
 /// front (Review #5437 #4).
 fn check_golden_args(args: &mut GoldenArgs) -> Result<()> {
-    if args.check_draft_graphs {
+    if let Some(check) = args.check_draft_graphs {
         ensure!(args.engine.draft.is_some() && args.engine.decode_graphs,
             "--check-draft-graphs needs --draft and --decode-graphs true");
-        ensure!(args.engine.draft_sequences >= BATCH && args.engine.context_slots() > BATCH,
-            "--check-draft-graphs needs four sequences and a spare draft context slot");
+        let width = *check.widths().end();
+        ensure!(args.engine.max_sequences >= width && args.engine.draft_sequences >= width && args.engine.context_slots() > width,
+            "--check-draft-graphs needs {width} concurrent draft sequences and a spare draft context slot");
     }
     let kv_tier = args.engine.prefix.kv_tier.into_mode();
     ensure!(
@@ -251,10 +269,10 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         let host = prefix.host_cache_bytes != HostBudget::Bytes(0);
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
         let runs = plan_runs(&args, &tokens, &sizes, host)?;
-        if args.check_draft_graphs {
+        if let Some(check) = args.check_draft_graphs {
             let mut mounted = Mounted { backend: &backend, prefix: prefix.clone(), cache: None, tier: Tier::Device };
             mounted.retain_on(Tier::Device)?;
-            draft::check(&mut mounted, &runs[0], args.engine.token_io.token_select, &mut report)?;
+            draft::check(&mut mounted, &runs[0], check, args.engine.token_io.token_select, &mut report)?;
         }
         check(&backend, prefix, &runs, planned.launch.catalog.cfg.kv_cache, baseline.as_ref(), &mut report)
     });
@@ -305,6 +323,20 @@ mod tests {
             let error = planned(flags, tokens, Sizes { context, ..SIZES }).expect_err(message);
             assert!(format!("{error:#}").contains(message), "{error:#}");
         }
+    }
+
+    #[test]
+    fn wide_draft_check_requires_a_single_batch_and_a_spare_slot() -> Result<()> {
+        let base = ["glm54-golden", "--snapshot", "/s", "--native-lib", "/n.so", "--check-draft-graphs=wide",
+            "--peers", "192.0.2.1:19441,192.0.2.2:19441", "--draft", "/d", "--decode-graphs", "true"];
+        let mut args = Line::try_parse_from(base)?.args;
+        check_golden_args(&mut args)?;
+        assert_eq!(args.check_draft_graphs.unwrap().widths(), 5..=16);
+        for flags in [["--draft-sequences", "15"], ["--max-sequences", "8"], ["--draft-context-slots", "16"]] {
+            let mut args = Line::try_parse_from(base.into_iter().chain(flags))?.args;
+            assert!(check_golden_args(&mut args).unwrap_err().to_string().contains("--check-draft-graphs"));
+        }
+        Ok(())
     }
 
     #[test]

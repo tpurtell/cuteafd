@@ -1,7 +1,7 @@
 //! A drafter-only restore, independent of the target prefix cache. The source is a real prefill's
 //! tap output in slot zero. Move it to a cleared slot, invalidate the old slot, then require the
 //! served draft to replay with exactly the eager result. No extra device ring or mark is allocated.
-use super::{DraftState, Mounted, Placement, BATCH};
+use super::{DraftCheck, DraftState, Mounted, Placement, BATCH};
 use crate::shared::{
     golden_identity::{Cases, Report, Runner},
     prefix::PrefixCopies,
@@ -131,7 +131,7 @@ impl Mounted<'_, '_> {
     }
 }
 
-pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: SelectPlacement, report: &mut Report) -> Result<()> {
+pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, check: DraftCheck, select: SelectPlacement, report: &mut Report) -> Result<()> {
     let backend = mounted.backend;
     let (readers, home) = {
         let drafter = backend.drafter()?;
@@ -146,11 +146,16 @@ pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: Select
     let _scores = backend.trace_draft_scores()?;
     let mut members = Vec::new();
     let mut rings = Vec::new();
-    for (i, at) in LENGTHS.into_iter().enumerate() {
-        let width = i + 1;
+    let widths = check.widths();
+    for width in 1..=*widths.end() {
+        let i = width - 1;
+        // Move the anchor back one token per group in each source prompt. Every group
+        // fits the original prompts and the fourth ring stays wrapped throughout.
+        let offset = i / BATCH;
+        let at = LENGTHS[i % BATCH] - offset;
         let name = format!("DFlash2 home {home} C{width} at {at}, restored ring, graph replay, candidates, logits, scores and confidence");
         let result = (|| -> Result<()> {
-            let tokens = &cases.prompts[i];
+            let tokens = &cases.prompts[i % BATCH];
             let anchor = *tokens.get(at).context("missing anchor for the DFlash2 ring check")?;
             let mut placement = mounted.open(0, at)?;
             let mut state = DraftState::default();
@@ -171,6 +176,10 @@ pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: Select
             members.push((address, state));
 
             rings.push(mounted.ring(&copies, &members[i].0)?);
+            // Seed the initial slots without running narrower draft steps in wide mode.
+            if !widths.contains(&width) {
+                return mounted.restore_ring(&copies, &mut members[i], width, &rings[i]);
+            }
             let before = mounted.draft_counts()?;
             let eager = backend.eagerly(|| mounted.draft_step(&copies, &mut selector, &mut members))?;
             ensure!(mounted.draft_counts()? == before, "eager draft used the graph bank");
@@ -184,7 +193,9 @@ pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: Select
             }
             eager.compare(&replay)
         })();
-        report.push(&name, true, result.as_ref().err().map(|err| format!("{err:#}")).into_iter().collect());
+        if widths.contains(&width) {
+            report.push(&name, true, result.as_ref().err().map(|err| format!("{err:#}")).into_iter().collect());
+        }
         result.context(name)?;
     }
     Ok(())
