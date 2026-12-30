@@ -212,7 +212,7 @@ the server.
 | Setting | Limit |
 | --- | --- |
 | `DECODE_ROWS` | up to 128, or 64 with `i4m` KV; the default is 64 |
-| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. Their effect on speed is inconclusive. One pair of starts with the 3-bit package on one RTX and two Sparks (#38425), on against off: 31.50 against 31.52 tok/s with one request at a time, as the average of code, prose and JSON; 80.8 against 79.5 tok/s with 16 together, where the card's power limit averaged 513 against 550 W, more apart than the 5% allowed beforehand. 13 fixed requests gave the same answers. Other layouts are not measured. The graphs reserve 342 MiB on the card |
+| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. Their effect on speed is inconclusive. One pair of starts with the 3-bit package on one RTX and two Sparks (#38425), on against off: 31.50 against 31.52 tok/s with one request at a time, as the average of code, prose and JSON; 80.8 against 79.5 tok/s with 16 together, where the card's power limit averaged 513 against 550 W, more apart than the 5% allowed beforehand. 13 fixed requests gave the same answers. Other layouts are not measured. That run reserved 342 MiB on the card. See [current reserves](../options.md#glm-54-serving) |
 | `EMBEDDING` | `gpu` |
 | `L2_PREFETCH` | omit this key. The launcher rejects even `off` |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |

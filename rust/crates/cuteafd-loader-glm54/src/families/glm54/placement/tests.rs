@@ -201,6 +201,14 @@ fn every_layout_is_planned_or_refused_for_the_right_reason() {
                 continue;
             }
             let Admitted { placement, solved, .. } = admit(&inputs).unwrap();
+            assert_eq!(inputs.graph_reserve.len(), gpus);
+            for (gpu, policy) in inputs.graph_reserve.iter().enumerate() {
+                assert_eq!(policy.bytes, if gpus == 1 { 406 << 20 } else { [642 << 20, 640 << 20][gpu] });
+                let charges = solved.facts.allowances.iter().filter(|owner|
+                    owner.location == Location::coordinator(gpu as u8) && graph_reserve::is_source(&owner.source))
+                    .map(|owner| owner.bytes).collect::<Vec<_>>();
+                assert_eq!(charges, [policy.bytes]);
+            }
             let held = placement.onboard_layers;
             // Two Sparks have room for 215 GiB of experts beside what they need to run; the cards hold the rest.
             assert_eq!(held > 0, gpus == 2 || sparks == 2, "{code} {gpus}+{sparks}: {held}");
@@ -518,16 +526,24 @@ fn the_tower_is_charged_once_where_it_runs() {
 }
 
 #[test]
-fn decode_graphs_scale_with_the_layers_of_a_step() {
-    let plan = Case::launch(CASE).unwrap().plan;
-    let mib = |gpus, gpu, rows| {
-        let set = graph_working_set(&plan, gpus, gpu, rows);
-        [set.w1, set.step_growth, set.capture_growth].map(|bytes| bytes >> 20)
-    };
-    // 174 x 106 / 78 = 236.5 and 24 x 106 / 78 = 32.6, in steps of 2 MiB.
-    assert_eq!(mib(1, 0, 64), [238, 34, 4]);
-    assert_eq!(mib(1, 0, 8), mib(1, 0, 64));
-    assert_eq!(mib(2, 1, 64), [482, 56, 4]);
+fn decode_graph_census_seeds_the_observed_margin() {
+    for (cards, rank, rows, plateau, growth, soft, hard) in [
+        (1, 0, 64, 242, 34, 338, 406),
+        (2, 0, 64, 418, 56, 530, 642),
+        (2, 1, 64, 416, 56, 528, 640),
+        (2, 0, 128, 836, 112, 1060, 1172),
+        (2, 1, 128, 832, 112, 1056, 1168),
+    ] {
+        let set = graph_working_set(cards, rank, rows);
+        let capture = if cards == 1 { 34 } else { 56 };
+        assert_eq!((set.w1, set.step_growth, set.capture_growth), (plateau << 20, growth << 20, capture << 20));
+        let policy = graph_reserve::resolve_working_set(None, None, None, rank, set).unwrap();
+        assert_eq!((policy.base_bytes, policy.bytes), (soft << 20, hard << 20));
+        assert_eq!(policy.growth_headroom, Some(2 * set.capture_growth));
+        let total = graph_reserve::resolve_working_set(Some("64MiB"), None, None, rank, set).unwrap();
+        assert_eq!((total.base_bytes, total.bytes), (32 << 20, 64 << 20));
+    }
+    assert_eq!(graph_working_set(1, 0, 8), graph_working_set(1, 0, 64));
 }
 
 /// After the 28 looped layers the cards take the others from the first one on, which leaves a gap.

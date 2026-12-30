@@ -227,8 +227,11 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         layers, {} of {} expert layers on the cards {on_cards:?}, prefill {} rows x {} units", placed.attention_summary(),
         placed.pool_tokens, inputs.cfg.kv_cache, inputs.shape.sequences, inputs.cfg.loops.window, held, inputs.routed.len(),
         inputs.shape.prefill_rows, inputs.shape.waves),
-        format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
-        "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
+        format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}")];
+    if options.decode_graphs {
+        let bytes: Vec<_> = inputs.graph_reserve.iter().map(|policy| policy.bytes).collect();
+        notes.push(format!("GLM-5.4: decode graph reserve in bytes by card {bytes:?}"));
+    }
     notes.extend(cuteafd_loader_placement::placement::expert_cache::partial_cache_note(
         admitted.partial_expert_cache.as_ref(),
         options.expert_swap_boundary,
