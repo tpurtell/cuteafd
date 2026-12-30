@@ -744,7 +744,8 @@ pub(crate) fn bind_appended_draft<'a>(device: Device<'a>, view: &CheckpointView,
         views.push(allocation);
     }
     ensure!(staged.buffers.is_empty(), "unbound draft expert views");
-    Ok(Exl3Weights { buffers, layout, _arena: ArenaOwner::Fitq2 { views, tile_order: plan.tile_order, spark: false },
+    Ok(Exl3Weights { buffers, layout, _arena: ArenaOwner::Fitq2 { views, tile_order: plan.tile_order, spark: false,
+        global_intermediate: plan.global_intermediate }, layer_wide: plan.layer_wide.clone(),
         budget: ExpertLoadBudget { resident_bytes: plan.arena_bytes.try_into()?, device_staging_bytes: 0,
             pinned_host_bytes: 0, read_scratch_bytes: 0 },
         fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default() })

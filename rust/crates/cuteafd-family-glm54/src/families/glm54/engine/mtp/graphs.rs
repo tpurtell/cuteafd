@@ -97,7 +97,7 @@ impl<'a> Native<'a> {
             };
             let frame = engine.warm_frame(rows, columns);
             let mut complete = true;
-            graphs.cycle(|| {
+            graphs.warm_cycle(|| {
                 for section in &step.sections {
                     for (rank, gpu) in engine.gpus.iter().enumerate() {
                         complete &= graphs.warm(rank, &gpu.stream, section, &frame.tables[rank].whole(),
