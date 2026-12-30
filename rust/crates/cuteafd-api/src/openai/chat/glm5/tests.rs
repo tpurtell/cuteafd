@@ -446,9 +446,9 @@ mod vision_template {
     fn installed_official_and_mc_templates_follow_vision_policy_when_present() {
         let root = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub");
         let official = root.join("models--zai-org--GLM-5.3-Flash/snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a");
-        let mc = root.join("models--wrldsuksgo2mars--GLM-5.3-Flash-EXL3-K4-MC-MUL1/snapshots/1bca67feffab2747e0e489e571185bc06336ee26");
-        assert!(official.is_dir() && mc.is_dir(), "required official and MC checkpoints missing");
-        for snapshot in [&official, &mc] {
+        let quant = root.join("models--wrldsuksgo2mars--GLM-5.3-Flash-FITQ2-4bpw-auto/snapshots/85c792a3c4798ea453ea621cba9c46cfd12b8af5");
+        assert!(official.is_dir() && quant.is_dir(), "required official and FITQ2 GLM-5.3-Flash checkpoints missing");
+        for snapshot in [&official, &quant] {
             let encoding = GlmEncoding::from_snapshot_for_vision(snapshot, None, None).unwrap();
             assert_eq!(encoding.template_provenance().unwrap().selection, "checkpoint");
             assert_eq!(GlmEncoding::vision_template_gap(snapshot).unwrap(), None);
