@@ -11,6 +11,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
+    experts::cache::OnlineCacheTelemetry,
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -311,6 +312,15 @@ impl<'a, M, X> Backend<'a, M, X> {
         let drafter = Rc::new(drafter);
         self.host.borrow_mut().taps = Some(Box::new(drafter.clone()));
         self.drafter = Some(drafter);
+    }
+
+    /// A step boundary without a scheduler: commits the swaps that are ready unless a round holds the map, and returns the
+    /// counters. `None` without `EXPERT_SWAP_BOUNDARY=on`.
+    pub fn tick_experts(&self) -> Result<Option<OnlineCacheTelemetry>> {
+        self.guarded(|host| {
+            host.tick_online_expert_cache()?;
+            Ok(host.online_expert_cache_telemetry())
+        })
     }
 
     pub fn drafter(&self) -> Result<&Drafter<'a>> { self.drafter.as_deref().context("Ling-3.3 has no drafter") }
