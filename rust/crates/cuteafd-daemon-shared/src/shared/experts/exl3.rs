@@ -126,6 +126,7 @@ enum ArenaOwner<'a> {
         views: Vec<crate::shared::memory::device::Allocation<'a>>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
         spark: bool,
+        global_intermediate: usize,
     },
     Mount(DeviceAllocation<'a>),
     Push { _rank: std::rc::Rc<crate::shared::memory::weight_arena::ReadyArena<'a>> },
@@ -250,9 +251,41 @@ impl<'a> Exl3Weights<'a> {
     #[cfg(test)]
     pub(crate) fn fitq2_spark_without_storage(layout: V41Exl3Residency,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> Self {
-        Self { buffers: Vec::new(), layout, _arena: ArenaOwner::Fitq2 { views: Vec::new(), tile_order, spark: true },
+        let global_intermediate = layout.intermediate * layout.world;
+        Self { buffers: Vec::new(), layout, _arena: ArenaOwner::Fitq2 { views: Vec::new(), tile_order, spark: true, global_intermediate },
             budget: ExpertLoadBudget { resident_bytes: 0, device_staging_bytes: 0, pinned_host_bytes: 0, read_scratch_bytes: 0 },
             fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default(), layer_wide: None }
+    }
+
+    /// Synthetic FITQ 2.0 RTX layer with caller-provided buffer descriptors (pure-CPU tests of
+    /// `Fitq2LayerDeviceTarget::from_rtx_weights` across TP1/TP2 even & uneven splits).
+    #[cfg(test)]
+    pub(crate) fn fitq2_rtx_for_test(
+        layout: V41Exl3Residency,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        global_intermediate: usize,
+        spark: bool,
+        buffers: Vec<CuteafdDeviceBuffer>,
+    ) -> Self {
+        Self {
+            buffers: buffers.into_iter().map(|buffer| WeightBuffer { buffer }).collect(),
+            layout,
+            _arena: ArenaOwner::Fitq2 {
+                views: Vec::new(),
+                tile_order,
+                spark,
+                global_intermediate,
+            },
+            budget: ExpertLoadBudget {
+                resident_bytes: 0,
+                device_staging_bytes: 0,
+                pinned_host_bytes: 0,
+                read_scratch_bytes: 0,
+            },
+            fitq_ws_a8_bound: Default::default(),
+            fitq_ws_a8_shared_suh: Default::default(),
+            layer_wide: None,
+        }
     }
 
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -295,6 +328,25 @@ impl<'a> Exl3Weights<'a> {
     pub fn fitq2_tile_order(&self) -> Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
         match &self._arena {
             ArenaOwner::Fitq2 { tile_order, .. } => Some(*tile_order),
+            ArenaOwner::Mount(_) | ArenaOwner::Push { .. } => None,
+        }
+    }
+
+    /// Global (pre-TP) intermediate width of a native FITQ 2.0 routed layer, preserved verbatim
+    /// from [`cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging`] so rank 0 of an
+    /// uneven TP2 split (`global_intermediate / 128` odd) never conflates `2 * local_intermediate`
+    /// with `global_intermediate`.
+    pub fn fitq2_global_intermediate(&self) -> Option<usize> {
+        match &self._arena {
+            ArenaOwner::Fitq2 { global_intermediate, .. } => Some(*global_intermediate),
+            ArenaOwner::Mount(_) | ArenaOwner::Push { .. } => None,
+        }
+    }
+
+    /// True iff this native FITQ 2.0 routed weight set was staged for a Spark worker rank.
+    pub fn fitq2_is_spark(&self) -> Option<bool> {
+        match &self._arena {
+            ArenaOwner::Fitq2 { spark, .. } => Some(*spark),
             ArenaOwner::Mount(_) | ArenaOwner::Push { .. } => None,
         }
     }

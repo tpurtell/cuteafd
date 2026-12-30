@@ -424,8 +424,12 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
                     layer_id,
                     Fitq2LayerDeviceTarget {
                         layer_id,
+                        world: 1,
+                        rank: 0,
                         hidden: cfg.hidden,
                         global_intermediate: cfg.moe_intermediate,
+                        local_intermediate: cfg.moe_intermediate,
+                        intermediate_offset: 0,
                         experts: cfg.experts,
                         gated: true,
                         tile_order: ExpertTileOrder::InputMajor,
@@ -690,8 +694,12 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
     let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &partial_plan)?;
     let geom = Fitq2TargetGeometry {
         layer_id: 0,
+        world: 1,
+        rank: 0,
         hidden: spark_spec.hidden,
         global_intermediate: spark_spec.local_intermediate * 2,
+        local_intermediate: spark_spec.local_intermediate * 2,
+        intermediate_offset: 0,
         experts: spark_spec.experts.len(),
         gated: true,
         tile_order: ExpertTileOrder::InputMajor,

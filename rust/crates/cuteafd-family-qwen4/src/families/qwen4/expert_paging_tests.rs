@@ -1148,8 +1148,12 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
     let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &partial_plan)?;
     let geom = Fitq2TargetGeometry {
         layer_id: 0,
+        world: 1,
+        rank: 0,
         hidden: spark_spec.hidden,
         global_intermediate: spark_spec.local_intermediate * 2,
+        local_intermediate: spark_spec.local_intermediate * 2,
+        intermediate_offset: 0,
         experts: spark_spec.experts.len(),
         gated: true,
         tile_order: ExpertTileOrder::InputMajor,
@@ -1624,8 +1628,12 @@ fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_
             };
         let target_template = Fitq2LayerDeviceTarget {
             layer_id: 0,
+            world: 1,
+            rank: 0,
             hidden: spark_spec.hidden,
             global_intermediate: spark_spec.local_intermediate * 2,
+            local_intermediate: spark_spec.local_intermediate * 2,
+            intermediate_offset: 0,
             experts: spark_spec.experts.len(),
             gated: true,
             tile_order: ExpertTileOrder::InputMajor,
