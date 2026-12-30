@@ -431,6 +431,16 @@ pub(super) fn plan_fitq2_spark_admission(
     if working.spark_layers.is_empty() {
         return SparkAdmission::plan_fitq2(view, geometry, working, world, model, programs, &[]);
     }
+    let route = |admission: SparkAdmission, order| {
+        use crate::shared::experts::rtx::push::PushPolicy;
+        match PushPolicy::for_snapshot(view.snapshot())? {
+            PushPolicy::Required => admission.push_fitq2(order),
+            PushPolicy::Mount => Ok(admission),
+        }
+    };
+    let packages = |dir: &std::path::Path| {
+        catalog.trunk_expert_packages(cfg, dir, &working.spark_layers)
+    };
     let trunk_tiers = catalog.routed_manifest.decoder_tiers();
     let pkg_dir = fitq2::fitq2_package_dir(manifest_path, native_lib, cfg, trunk_tiers)?;
     let local_spark_bank = match bank {
@@ -448,8 +458,9 @@ pub(super) fn plan_fitq2_spark_admission(
                 trunk_tiers,
                 &format!("tp{world}-rank{rank}"),
             )?;
-            let tile_order =
-                fitq2::fitq2_spark_package_tile_order(&pkg, geometry, &model.executions, programs)?;
+            let tile_order = fitq2::fitq2_package_tile_order_for_entries(
+                &packages(&pkg), model.executions.capacity() as usize, programs,
+            )?;
             let mut all_plans = fitq2::plan_trunk_routed_staging(
                 cfg, catalog, view, world, rank, true, tile_order,
             )?;
@@ -472,7 +483,13 @@ pub(super) fn plan_fitq2_spark_admission(
                 device_budget: spark_device_budgets[rank],
             })
             .collect();
-        return SparkAdmission::plan_fitq2(view, geometry, working, world, model, programs, &rank_inputs);
+        let order = per_rank_plans[0][0].tile_order;
+        ensure!(per_rank_plans.iter().flatten().all(|plan| plan.tile_order == order),
+            "NemoChonk FITQ 2.0 Spark ranks disagree on tile order");
+        return route(
+            SparkAdmission::plan_fitq2(view, geometry, working, world, model, programs, &rank_inputs)?,
+            order,
+        );
     }
     // Remote workers are priced from the coordinator's workspace formula.
     let split = cuteafd_core::tp_units::fitq_spark_split(world, cfg.moe.expert_hidden_dim)
@@ -501,13 +518,15 @@ pub(super) fn plan_fitq2_spark_admission(
     )?;
     let width = u32::try_from(split.width)
         .context("NemoChonk FITQ 2.0 Spark width overflows u32")?;
-    let ws = cuteafd_loader_nemochonk::families::nemochonk::workspace::spark_exl3_workspace_with_experts(
+    let ws = workspace::spark_exl3_workspace_for_packages(
         cfg,
         width,
         compiled_experts,
         &model.executions,
         &catalog.routed_backend(),
         programs,
+        packages(&rtx_pkg).len(),
+        None,
     )?;
     let mut per_rank_plans = Vec::with_capacity(world);
     for rank in 0..world {
@@ -531,7 +550,7 @@ pub(super) fn plan_fitq2_spark_admission(
             device_budget: spark_device_budgets[rank],
         })
         .collect();
-    SparkAdmission::plan_fitq2_remote_workers(
+    let admission = SparkAdmission::plan_fitq2_remote_workers(
         view,
         geometry,
         working,
@@ -539,7 +558,8 @@ pub(super) fn plan_fitq2_spark_admission(
         model,
         programs,
         &remote_inputs,
-    )
+    )?;
+    route(admission, tile_order)
 }
 
 /// Routed execution placement checked by [`gate_fitq2_native_before_mount`] before connecting
@@ -1118,12 +1138,6 @@ pub(super) fn with_runtime<T>(
             fitq2_cat.trunk_expert_packages(cfg, pkg, &trunk_sublayers)
         });
     let mut fitq2_startup = if let Some(fitq2_cat) = fitq2_catalog.as_ref() {
-        ensure!(
-            peers.is_empty() || !fitq2_cat.has_ragged_trunk_layers(),
-            "NemoChonk FITQ 2.0 ragged Spark offload ({} Sparks) is not yet supported \
-             (scoped to #1615); serve locally on 2x RTX (0 Sparks)",
-            peers.len()
-        );
         Some(plan_fitq2_routed_startup_packages(
             &resolved,
             geom,
@@ -4209,7 +4223,7 @@ mod tests {
             plan::families::nemochonk::tests::{
                 flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
                 write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
-                Fitq2FixtureOpts,
+                write_real_package_ragged_nemochonk_snapshot, Fitq2FixtureOpts,
             },
         };
         use cuteafd_loader_placement::plan::{
@@ -4238,19 +4252,34 @@ mod tests {
         //    `option_c_n64_major`): `plan_fitq2_spark_admission -> SparkAdmission::plan_fitq2`
         //    matches solved `expected_spark_assignments` and `spark_execution_owners` byte-for-byte
         //    with `other_bytes == 0` and zero legacy `Exl3Catalog`!
-        for (label, params, rtx_gpus, sparks, pin_onboard, layout_tag) in [
-            ("Nano 1xRTX+2Sparks InputMajor", nano_params_json(), 1usize, 2usize, 6u64, "option_c_input_major"),
-            ("Nano 1xRTX+2Sparks N64Major", nano_params_json(), 1, 2, 0, "option_c_n64_major"),
-            ("Flash 1xRTX+2Sparks InputMajor", flash_params_json(), 1, 2, 2, "option_c_input_major"),
-            ("Flash 2xRTX+4Sparks N64Major", flash_params_json(), 2, 4, 4, "option_c_n64_major"),
+        for (label, params, rtx_gpus, sparks, pin_onboard, layout_tag, mixed) in [
+            ("Nano 1xRTX+2Sparks InputMajor", nano_params_json(), 1usize, 2usize, 6u64, "option_c_input_major", false),
+            ("Nano 1xRTX+2Sparks N64Major", nano_params_json(), 1, 2, 0, "option_c_n64_major", false),
+            ("Flash 1xRTX+2Sparks InputMajor", flash_params_json(), 1, 2, 2, "option_c_input_major", false),
+            ("Flash 2xRTX+4Sparks N64Major", flash_params_json(), 2, 4, 4, "option_c_n64_major", false),
+            ("Flash 2xRTX+2Sparks mixed", flash_params_json(), 2, 2, 2, "option_c_input_major", true),
         ] {
             let ckpt_dir = tempfile::tempdir()?;
-            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
-                ckpt_dir.path(),
-                &params,
-                &Fitq2FixtureOpts::default(),
-                &sha,
-            );
+            let cfg = if mixed {
+                write_real_package_ragged_nemochonk_snapshot(
+                    ckpt_dir.path(), &params,
+                    &|sub, e, full| if sub.is_some_and(|s| s < 32) {
+                        13 + ((e * 7) % (full - 12))
+                    } else {
+                        full - (e % 2)
+                    },
+                    true, false, false, &|_| {},
+                )
+            } else {
+                write_fitq2_nemochonk_snapshot_with_sha(
+                    ckpt_dir.path(), &params, &Fitq2FixtureOpts::default(), &sha,
+                )
+            };
+            // Exercise both dense and mixed SparkNest admissions alongside ordinary mounts.
+            let pushed = mixed || sparks == 4;
+            if pushed {
+                crate::shared::placement::fitq2_fixture::mark_namespace(ckpt_dir.path())?;
+            }
             let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
             let cat = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
             let bank_dir = tempfile::tempdir()?;
@@ -4368,6 +4397,10 @@ mod tests {
                 spark_ranks: sparks,
                 prefill_lanes: 1,
             };
+            if mixed {
+                let entries = cat.trunk_expert_packages(&cfg, bank_dir.path(), &working.spark_layers);
+                assert_eq!(entries.len(), 2, "both Spark program families must be active");
+            }
             let geom = recipe::geometry(&cfg);
             let link = recipe::spark_link_for(&cfg, sparks, &solve_settings, inv.spark_ingress())
                 .map_err(|r| anyhow::anyhow!("{label} spark_link_for: {r}"))?
@@ -4398,6 +4431,8 @@ mod tests {
                 None,
                 &spark_device_budgets,
             )?;
+            assert_eq!(admission.pushes(), pushed, "{label}: coordinator push group");
+            assert_eq!(admission.selection_for_test().push_weights(), pushed, "{label}: worker push request");
             let solved_owners = recipe::spark_execution_owners(&solved, sparks, onboard)?;
             assert_eq!(
                 admission.execution_owners(),

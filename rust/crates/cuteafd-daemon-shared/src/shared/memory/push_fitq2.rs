@@ -6,7 +6,7 @@ use super::{
     push_finish::{self, Piece},
     weight_arena::{Coverage, DeliveredArena, ExpectedCoverage, ReadyArena},
 };
-use crate::shared::fitq2_staging::routed_initial_words;
+use crate::shared::fitq2_staging::{fill_routed_scales, routed_initial_words, routed_tiles};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_io::formats::fitq2::{
     TileWordTransform, fitq2_marker_tile_bytes, stage_tile_words_into, tile_word_transform,
@@ -93,6 +93,27 @@ impl RtxSet {
                             == Some(a.global_intermediate)),
             "FITQ TP2 sets must cover matching layers in order"
         );
+        // Full-width rank windows alone cannot prove coverage of a pruned
+        // expert. Require the two real source slices to be complementary.
+        for (left, right) in self.layers.iter().zip(right.layers.iter()) {
+            if !left.is_ragged() && !left.projections.iter().chain(&right.projections)
+                .any(RoutedProjectionSource::has_trailing_zero_fill) {
+                continue;
+            }
+            ensure!(left.projections.len() == right.projections.len(), "FITQ TP2 projection count differs");
+            for (a, b) in left.projections.iter().zip(&right.projections) {
+                let (first, second, width) = if a.kind.is_down() {
+                    (&a.in_sign_range, &b.in_sign_range, a.global_shape[1])
+                } else {
+                    (&a.out_sign_range, &b.out_sign_range, a.global_shape[0])
+                };
+                ensure!(
+                    a.record_name == b.record_name && a.kind == b.kind && a.global_shape == b.global_shape
+                        && first.start == 0 && first.end == second.start && second.end == width,
+                    "{}: incomplete or overlapping FITQ TP2 slices", a.record_name
+                );
+            }
+        }
         Ok(())
     }
 
@@ -165,7 +186,7 @@ pub fn register_spark_receiver() {
 
 /// The projections whose tiles do not land in their final word order.
 fn moved(layer: &RoutedLayerStaging) -> impl Iterator<Item = &RoutedProjectionSource> {
-    layer.projections.iter().filter(|p| p.word_transform.to_io() != TileWordTransform::Planar)
+    layer.projections.iter().filter(|p| !p.has_trailing_zero_fill() && p.word_transform.to_io() != TileWordTransform::Planar)
 }
 
 pub struct RoutedPush<'a> {
@@ -185,7 +206,6 @@ impl<'a> RoutedPush<'a> {
             offset: 0,
             bytes: layout.bytes() as u64,
         };
-        let signs = Fitq2RoutedSigns::plan(layers, destination)?;
         let mut pinned = 0usize;
         for layer in layers {
             routed_initial_words(layer, |name, words| {
@@ -201,7 +221,7 @@ impl<'a> RoutedPush<'a> {
                 ensure!(
                     p.tile_bytes > 0
                         && p.tile_bytes <= BLOCK
-                        && p.tiles_bytes > 0
+                        && (p.tiles_bytes > 0 || layer.is_ragged())
                         && p.tiles_bytes % p.tile_bytes == 0
                         && fitq2_marker_tile_bytes(p.marker) == Some(p.tile_bytes)
                         && tile_word_transform(p.marker) == Some(p.word_transform.to_io()),
@@ -210,6 +230,7 @@ impl<'a> RoutedPush<'a> {
                 );
             }
         }
+        let signs = Fitq2RoutedSigns::plan(layers, destination)?;
         let mut push = Self {
             layers,
             layout,
@@ -218,7 +239,8 @@ impl<'a> RoutedPush<'a> {
             pinned,
         };
         push.pinned = pinned.max(push_finish::window(SIGNS, push.signs().map(|piece| Ok(piece?.0)))?)
-            .max(push_finish::window(push_finish::WINDOW, push.reordered().map(|piece| Ok(piece?.0)))?);
+            .max(push_finish::window(push_finish::WINDOW, push.reordered().map(|piece| Ok(piece?.0)))?)
+            .max(push_finish::window(push_finish::WINDOW, push.filled().map(|piece| Ok(piece?.0)))?);
         Ok(push)
     }
 
@@ -247,6 +269,27 @@ impl<'a> RoutedPush<'a> {
                     Ok((Piece { at: at + pos, read: bytes, write: bytes }, (p.marker, p.tile_bytes)))
                 })
             }))
+        })
+    }
+
+    /// The real part of each filled projection landed at the front of its own
+    /// destination. Expand once in the existing pinned rewrite window, including
+    /// the tile permutation. Unchanged scales (the down projection) stay in place.
+    fn filled(&self) -> impl Iterator<Item = Result<(Piece, (&RoutedProjectionSource, bool))>> {
+        self.layers.iter().flat_map(move |layer| {
+            layer.projections.iter().filter(|p| p.has_trailing_zero_fill()).flat_map(move |p| {
+                [false, true].into_iter().filter(move |&scales| !scales || p.s_row_range.len() < p.local_shape[0])
+                    .map(move |scales| {
+                        let (tiles, rows) = p.routed_payload_bytes()?;
+                        let (name, offset, read, write) = if scales {
+                            (&p.srow_buffer, p.srow_offset, rows, p.row_scales_bytes)
+                        } else {
+                            (&p.tiles_buffer, p.tiles_offset, tiles, p.tiles_bytes)
+                        };
+                        let at = self.offset(layer, name, offset, write)?;
+                        Ok((Piece { at, read, write }, (p, scales)))
+                    })
+            })
         })
     }
 
@@ -330,6 +373,22 @@ impl<'a> RoutedPush<'a> {
         );
         let mut covered = Coverage::default();
         for layer in self.layers {
+            // Only the suffix of a filled projection is manufactured locally.
+            // Exclude it from the wire footprint without trusting the builder's
+            // offsets for the rest of each tier.
+            let mut tails = std::collections::HashMap::<&str, Vec<(usize, usize)>>::new();
+            for p in layer.projections.iter().filter(|p| p.has_trailing_zero_fill()) {
+                let (tiles, rows) = p.routed_payload_bytes()?;
+                for (name, offset, read, write) in [
+                    (&p.tiles_buffer, p.tiles_offset, tiles, p.tiles_bytes),
+                    (&p.srow_buffer, p.srow_offset, rows, p.row_scales_bytes),
+                ] {
+                    if read < write {
+                        self.offset(layer, name, offset, write)?;
+                        tails.entry(name).or_default().push((offset + read, offset + write));
+                    }
+                }
+            }
             // Tier extents are independent of projection offsets in Builder.
             for tier in &layer.tiers {
                 for (plane, tiles, scales) in [
@@ -341,14 +400,21 @@ impl<'a> RoutedPush<'a> {
                         (name.clone(), 0, tiles),
                         (format!("{name}_srow"), tier.srow_header_bytes, scales),
                     ] {
-                        let len = end.checked_sub(start).context("invalid FITQ tier extent")?;
-                        if len > 0 {
-                            let at = self.offset(layer, &view, start, len)?;
-                            expected.record_disjoint(&mut covered, at as u64, len as u64)?;
+                        let mut padding = tails.remove(view.as_str()).unwrap_or_default();
+                        padding.sort_unstable();
+                        let mut cursor = start;
+                        for (stop, next) in padding.into_iter().chain([(end, end)]) {
+                            let len = stop.checked_sub(cursor).context("invalid FITQ tier extent")?;
+                            if len > 0 {
+                                let at = self.offset(layer, &view, cursor, len)?;
+                                expected.record_disjoint(&mut covered, at as u64, len as u64)?;
+                            }
+                            cursor = next;
                         }
                     }
                 }
             }
+            ensure!(tails.is_empty(), "unexpected FITQ filled plane");
         }
         expected.record_disjoint(
             &mut covered,
@@ -416,6 +482,13 @@ impl<'a> RoutedPush<'a> {
                     })?;
                 }
                 Ok(())
+            })?;
+            let filled = self.filled().map(|piece| Ok(piece?.0.write)).sum::<Result<usize>>()?;
+            step(id, "experts: fill split projections", filled, || {
+                push_finish::rewrite(arena, &stream, &mut scratch, push_finish::WINDOW, self.filled(), |&(p, scales), raw, out| {
+                    if scales { fill_routed_scales(p, raw, out) }
+                    else { routed_tiles(p, p.n_tile_range.len() * p.tile_bytes, raw, out) }
+                })
             })?;
             let tiles = self.layers.iter().flat_map(|layer| moved(layer)).map(|p| p.tiles_bytes).sum();
             step(id, "experts: word order of the tiles", tiles, || {
@@ -648,7 +721,7 @@ pub fn check_landing(snapshot: &Path, layers: &[RoutedLayerStaging]) -> Result<(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn check_landing_at(
+pub(crate) fn check_landing_at(
     root: &Path, snapshot: &Path, layers: &[RoutedLayerStaging], library: &cuteafd_ffi::NativeLibrary,
 ) -> Result<()> {
     use super::{TEST_ARENA, device::Device, weight_arena::{ArenaLayout, LoadingArena}};

@@ -221,8 +221,6 @@ pub enum OptionError {
     Exl3Decode(anyhow::Error),
     #[error("{0}")]
     ExpertSwapBoundary(String),
-    #[error("{0}")]
-    RaggedSparkUnsupported(String),
     #[error(transparent)]
     Prefill(#[from] PrefillError),
 }
@@ -649,14 +647,6 @@ fn resolve_inner(
             "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
                 .into(),
         ));
-    }
-    if spark_ranks > 0
-        && fitq2_manifest.is_some_and(|m| m.ragged.as_ref().is_some_and(|r| r.has_ragged_layers()))
-    {
-        return Err(OptionError::RaggedSparkUnsupported(format!(
-            "NemoChonk FITQ 2.0 ragged Spark offload ({spark_ranks} Sparks) is not yet supported \
-             (scoped to #1615); serve locally on 2x RTX (0 Sparks)"
-        )));
     }
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
@@ -1622,8 +1612,8 @@ pub(super) mod tests {
             );
         }
 
-        // 5. `spark_ranks > 0` fails closed on ragged checkpoints with <95% trunk layers (PR 4 #1615).
-        let spark_err = resolve_for_checkpoint_view(
+        // 5. Mixed Spark and RTX placement stays available with MTP and swap off.
+        let spark = resolve_for_checkpoint_view(
             &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", "off"]),
             &cfg,
             &view,
@@ -1631,10 +1621,7 @@ pub(super) mod tests {
             2,
             &routed,
         )
-        .unwrap_err();
-        assert!(
-            matches!(spark_err, OptionError::RaggedSparkUnsupported(ref m) if m.contains("#1615")),
-            "expected RaggedSparkUnsupported citing #1615, got {spark_err:?}"
-        );
+        .unwrap();
+        assert_eq!(spark.mtp, 0);
     }
 }

@@ -39,6 +39,27 @@ use std::collections::BTreeSet;
 
 pub use cuteafd_loader_placement::formats::fitq2::routed_layout_name;
 
+/// A Spark layout can contain both ordinary and ragged sibling programs. Group
+/// layers by the checkpoint summary before pricing, loading or binding programs.
+/// An empty selection still has a geometry for idle ranks.
+pub(crate) fn spark_packages(
+    view: &CheckpointView,
+    geometry: cuteafd_core::ExpertGeometry,
+    directory: &std::path::Path,
+    layers: impl Iterator<Item = usize>,
+) -> Vec<cuteafd_core::ExpertPackage> {
+    let (compact, uniform): (Vec<_>, Vec<_>) = layers.partition(|layer| {
+        view.fitq2().and_then(|m| m.ragged_layer(&format!("layers.{layer}")))
+            .is_some_and(|s| s.uses_ragged_storage())
+    });
+    let entry = |layers, ragged| cuteafd_core::ExpertPackage {
+        geometry, package: directory.to_owned(), layers, ragged,
+    };
+    if compact.is_empty() { vec![entry(uniform, false)] }
+    else if uniform.is_empty() { vec![entry(compact, true)] }
+    else { vec![entry(uniform, false), entry(compact, true)] }
+}
+
 fn strip_routed_module_suffix(prefix: &str) -> &str {
     for suffix in [".mlp", ".ffn", ".block_sparse_moe"] {
         if let Some(stem) = prefix.strip_suffix(suffix) {
@@ -122,11 +143,48 @@ pub fn verify_fitq2_layer_identity(
         parsed,
         expected
     );
-    fitq2_plan_global_experts(plan)?;
+    let global = fitq2_plan_global_experts(plan)?;
     if let Some(view) = view {
         let manifest = view
             .fitq2()
             .context("FITQ 2.0 layer verification requires a FITQ 2.0 checkpoint view")?;
+        let summary = manifest.ragged_layer(&plan.layer_prefix);
+        ensure!(plan.is_ragged() == summary.is_some_and(|s| s.uses_ragged_storage()),
+            "{}: FITQ ragged storage disagrees with the checkpoint", plan.layer_prefix);
+        if let Some(summary) = summary {
+            ensure!(summary.full_intermediate() == plan.global_intermediate && !plan.is_partial_residency(),
+                "{}: wrong full intermediate width or partial ragged residency", plan.layer_prefix);
+            let experts = global.into_iter().collect::<Vec<_>>();
+            for p in &plan.projections {
+                let expert = experts[p.expert];
+                let blocks = summary.expert_blocks(expert).context("missing ragged expert count")?;
+                let shard = cuteafd_loader_io::formats::fitq2::RaggedExpertShard::for_expert(
+                    blocks, expert, plan.world, plan.rank,
+                )?;
+                let width = if plan.is_ragged() { shard.count_neurons() } else { plan.local_intermediate };
+                let axis = usize::from(p.kind.is_down());
+                let range = if p.kind.is_down() { &p.in_sign_range } else { &p.out_sign_range };
+                p.routed_payload_bytes()?;
+                ensure!(
+                    *range == shard.neuron_range() && p.local_shape[axis] == width
+                        && p.global_shape[axis] == blocks * 128
+                        && p.global_shape[1 - axis] == plan.hidden && p.local_shape[1 - axis] == plan.hidden,
+                    "{}: wrong rank slice for ragged expert {expert}", p.record_name
+                );
+                if let Some(map) = &plan.ragged_map {
+                    let word = *map.get(p.kind.slot() * plan.experts + p.expert)
+                        .context("missing FITQ ragged map word")?;
+                    let word = usize::try_from(word).context("negative FITQ ragged map word")?;
+                    let bytes_per_block = (plan.hidden / 16).checked_mul(8)
+                        .and_then(|v| v.checked_mul(p.tile_bytes)).context("FITQ block size overflow")?;
+                    ensure!(
+                        word & 0xfff == shard.count_blocks
+                            && (word >> 12).checked_mul(bytes_per_block) == Some(p.tiles_offset),
+                        "{}: ragged map disagrees with rank slice", p.record_name
+                    );
+                }
+            }
+        }
         let backbone_layers = cuteafd_loader_placement::formats::fitq2::layers(view)?;
         let expected_layer = match expected {
             V41Exl3Layer::Backbone(layer) => {
@@ -668,6 +726,9 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
     let mut weights = Vec::with_capacity(plans.len());
     for (p, layout) in plans {
         let p = p.borrow();
+        let map = layout.buffers.iter().find(|buffer| buffer.name == "ragged_map");
+        ensure!(map.map(|buffer| buffer.initial_words.as_slice()) == p.ragged_map.as_deref(),
+            "{}: bound ragged map differs from staged map", p.layer_prefix);
         let start = end;
         let mut views = Vec::with_capacity(layout.buffers.len());
         let mut buffers = Vec::with_capacity(layout.buffers.len());

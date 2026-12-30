@@ -1115,36 +1115,15 @@ impl Family for NemoChonk {
             ..Default::default()
         };
         let default_mtp = catalog.has_mtp;
-        if sparks > 0 && catalog.is_ragged {
-            let accounting = resident_accounting(&exact, &dense, &[])?;
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: format!(
-                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to #1615)"
-                    ),
-                    how: "Serve locally on 2x RTX (0 Sparks) until #1615 adds ragged Spark mount and SparkNest push.".into(),
-                }],
-                deployment: base_deployment(default_mtp),
-            }));
-        }
         let routed_world = if sparks == 0 { ctx.inventory.routed_tp } else { sparks };
         let routed_ep = ctx.inventory.routed_ep;
         let routed_tp = ctx.inventory.routed_tp;
-        let staging_ranks: Vec<usize> = if sparks > 0 {
-            (0..routed_ep).map(|ep_rank| ep_rank * routed_tp).collect()
-        } else if catalog.is_ragged && routed_tp > 1 {
-            (0..routed_tp).collect()
-        } else {
-            vec![0]
-        };
+        // Match Inventory's widest-per-layer scan, including its tie order. Compact
+        // experts can put the extra block on any TP rank within each EP group.
+        let tp_ranks = if catalog.is_ragged { routed_tp } else { 1 };
+        let staging_ranks = (0..tp_ranks).flat_map(|tp_rank| {
+            (0..routed_ep).map(move |ep_rank| ep_rank * routed_tp + tp_rank)
+        });
         let mut widest_by_sub: BTreeMap<usize, MatrixBytes> = BTreeMap::new();
         let mut accounting_opt = None;
         for rank in staging_ranks {

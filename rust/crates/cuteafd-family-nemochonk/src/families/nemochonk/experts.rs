@@ -1771,8 +1771,14 @@ impl<'a> RoutedExperts<'a> {
             !entries.is_empty(),
             "NemoChonk FITQ 2.0 trunk expert load resolved zero package entries"
         );
-        let mut loaded = Vec::with_capacity(world);
-        for rank in 0..world {
+        use crate::shared::{
+            experts::rtx::{
+                exl3::fitq2::{CardExperts, RtxRoutedPreflight},
+                push::{CoordinatorExperts, CoordinatorPush, NoDense, PushPolicy, PushedExperts},
+            },
+            memory::push_fitq2::{RoutedPush, RtxSet},
+        };
+        let layers = |rank| -> Result<Vec<_>> {
             let mut all_plans =
                 cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_trunk_routed_staging(
                     cfg, catalog, view, world, rank, false, tile_order,
@@ -1784,36 +1790,80 @@ impl<'a> RoutedExperts<'a> {
                         "NemoChonk FITQ 2.0 rank {rank}/{world} missing trunk routed sublayer {sublayer}"
                     )
                 })?;
-                selected.push((V41Exl3Layer::Backbone(sublayer), plan));
+                selected.push((sublayer, plan));
             }
-            let shard = if world == 1 {
-                RtxShard::Whole
+            Ok(selected)
+        };
+        // The rank pair is one transaction. Validate both assignments against
+        // their programs and solved budgets before the driver opens the group.
+        let mut pushed = PushPolicy::for_snapshot(view.snapshot())?.plan(|| {
+            let mut cards = Vec::with_capacity(world);
+            let mut sets = Vec::with_capacity(world);
+            for rank in 0..world {
+                let layers = layers(rank)?;
+                let check = RtxRoutedPreflight::check_packages(
+                    view, &entries, [rank, world], devices[rank].id, workspace.rows,
+                    policy, tile_order, &layers, budgets[rank],
+                )?;
+                let plans: Vec<_> = layers.iter().map(|(_, p)| p).collect();
+                let push = RoutedPush::new(&plans, rank as u32)?;
+                sets.push(RtxSet::new(
+                    view.snapshot(), plans.iter().map(|p| (*p).clone()).collect(),
+                    check.arena_bytes, push.tail_bytes(), push.pinned_bytes(),
+                )?);
+                let card = CardExperts { layers, check };
+                card.check_workspace(rank, workspace.requests)?;
+                cards.push(card);
+            }
+            let experts = CoordinatorExperts::Fitq2(sets.into_boxed_slice());
+            let push = CoordinatorPush::prepare_alone_view(view, None, world, Some(experts))?;
+            let (received, ()) = push.receive_with::<NoDense, _>(devices.to_vec(), None, 0, None, || ());
+            let ranks = received?.context("NemoChonk FITQ 2.0 RTX push did not commit")?;
+            ensure!(ranks.len() == world, "NemoChonk FITQ 2.0 RTX push rank count changed");
+            Ok(cards.into_iter().zip(ranks))
+        })?;
+        let mut loaded = Vec::with_capacity(world);
+        for rank in 0..world {
+            let weights = if let Some(ranks) = &mut pushed {
+                let (card, payload) = ranks.next().context("missing NemoChonk RTX pushed rank")?;
+                let PushedExperts::Fitq2(owner) = payload else {
+                    bail!("NemoChonk RTX push returned non-FITQ experts");
+                };
+                Exl3Tp2Weights::adopt_fitq2(
+                    devices[rank], geometry, view, &card.check, &card.layers, owner,
+                )?
             } else {
-                RtxShard::Tp2 {
-                    rank: u8::try_from(rank)?,
+                let selected = layers(rank)?.into_iter()
+                    .map(|(id, plan)| (V41Exl3Layer::Backbone(id), plan)).collect();
+                let shard = if world == 1 {
+                    RtxShard::Whole
+                } else {
+                    RtxShard::Tp2 {
+                        rank: u8::try_from(rank)?,
+                    }
+                };
+                if entries.len() == 1 && !entries[0].ragged {
+                    Exl3Tp2Weights::load_fitq2(
+                        devices[rank],
+                        geometry,
+                        view,
+                        package,
+                        shard,
+                        selected,
+                        workspace,
+                        budgets[rank],
+                    )?
+                } else {
+                    Exl3Tp2Weights::load_fitq2_packages(
+                        devices[rank],
+                        view,
+                        &entries,
+                        shard,
+                        selected,
+                        workspace,
+                        budgets[rank],
+                    )?
                 }
-            };
-            let weights = if entries.len() == 1 && !entries[0].ragged {
-                Exl3Tp2Weights::load_fitq2(
-                    devices[rank],
-                    geometry,
-                    view,
-                    package,
-                    shard,
-                    selected,
-                    workspace,
-                    budgets[rank],
-                )?
-            } else {
-                Exl3Tp2Weights::load_fitq2_packages(
-                    devices[rank],
-                    view,
-                    &entries,
-                    shard,
-                    selected,
-                    workspace,
-                    budgets[rank],
-                )?
             };
             let exec = weights.execution_with_modules(preloaded[rank].take())?;
             ensure!(
