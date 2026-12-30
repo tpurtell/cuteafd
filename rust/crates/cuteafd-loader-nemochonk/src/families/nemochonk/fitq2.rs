@@ -1792,8 +1792,8 @@ pub fn plan_core_exact_staging(
     Ok(plan)
 }
 
-/// Expert paging cells measured on hardware under `#1575` with NemoChonk-Flash on 1 RTX PRO 6000,
-/// by Spark count: `static` and `on`, each with and without MTP. Every other cell keeps its
+/// Expert paging cells measured on hardware under `#1575` with NemoChonk-Flash on exactly 1 RTX PRO
+/// 6000, by Spark count: `static` and `on`, each with and without MTP. Every other cell keeps its
 /// `[UNQUALIFIED_WORK]` warning.
 const QUALIFIED_FLASH_EXPERT_SWAP_SPARKS: &[usize] = &[2, 4];
 /// Expert MLP width of NemoChonk-Flash (Nano: 4096).
@@ -1804,11 +1804,13 @@ const FLASH_EXPERT_HIDDEN_DIM: usize = 7168;
 pub fn expert_swap_unqualified_warning(
     cfg: &NemoChonkConfig,
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    rtx: usize,
     sparks: usize,
     mtp: bool,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     let flash = cfg.moe.expert_hidden_dim == FLASH_EXPERT_HIDDEN_DIM;
-    if !boundary.is_enabled() || flash && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks) {
+    let measured = flash && rtx == 1 && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks);
+    if !boundary.is_enabled() || measured {
         return None;
     }
     let size = if flash { "flash" } else { "nano" };
@@ -1816,7 +1818,7 @@ pub fn expert_swap_unqualified_warning(
     Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         "nemochonk",
-        format!("boundary={boundary}/{size}/1xRTX+{sparks}xSpark{suffix}"),
+        format!("boundary={boundary}/{size}/{rtx}xRTX+{sparks}xSpark{suffix}"),
         "NemoChonk EXPERT_SWAP_BOUNDARY is implemented under #1574; this cell has no live GPU qualification (#1575)",
     ))
 }

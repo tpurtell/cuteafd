@@ -1503,6 +1503,7 @@ pub(super) fn solve_fitq2(
     warnings.extend(fitq2::expert_swap_unqualified_warning(
         cfg,
         opts.expert_swap_boundary,
+        gpus,
         sparks,
         mtp,
     ));

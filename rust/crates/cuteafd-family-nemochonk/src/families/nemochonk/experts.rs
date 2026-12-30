@@ -3246,7 +3246,9 @@ mod tests {
         };
         use sha2::{Digest, Sha256};
 
-        const ROWS: usize = 64;
+        const DECODE_ROWS: usize = 64;
+        // Enough rows for `m256-a8`, the first INT8 prefill program.
+        const ROWS: usize = 256;
         let fixture = Fixture::build_for_tests()?;
         let dir = tempfile::tempdir_in(fixture.directory())?;
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
@@ -3324,15 +3326,29 @@ mod tests {
             let stream = Stream::new(device)?;
             // SAFETY: live device buffers for `ROWS` rows on an idle stream.
             device.run(|| unsafe {
-                experts.enqueue_routed(UsagePhase::Decode, sublayer, ROWS, latent.buffer, ids.buffer,
+                experts.enqueue_routed(UsagePhase::Decode, sublayer, DECODE_ROWS, latent.buffer, ids.buffer,
                     weights.buffer, out.buffer, stream.raw)
             })?;
             stream.drain()?;
-            let launched = modules.iter().zip(&directories)
+            let launches = || modules.iter().zip(&directories)
                 .filter(|(module, _)| Fixture::take_exl3_launches(module).is_ok_and(|l| !l.is_empty()))
                 .map(|(_, directory)| directory.clone())
                 .collect::<Vec<_>>();
+            let launched = launches();
             assert!(launched.len() == 1 && launched[0].ends_with(export), "{export}: launched {launched:?}");
+            if programs.prefill == int8 {
+                assert!(directories.iter().any(|d| d.ends_with("m256-a8")), "{directories:?}");
+                // SAFETY: as above.
+                let refused = device.run(|| unsafe {
+                    experts.enqueue_routed(UsagePhase::Prefill, sublayer, ROWS, latent.buffer, ids.buffer,
+                        weights.buffer, out.buffer, stream.raw)
+                });
+                stream.drain()?;
+                let launched = launches();
+                assert!(launched.is_empty(), "INT8 prefill of a partial layer launched {launched:?}");
+                let refused = refused.expect_err("INT8 prefill of a partial layer").to_string();
+                assert!(refused.contains("FITQ WS A8 prefill cannot launch on partial-residency layer"), "{refused}");
+            }
             drop(experts);
 
             workspace.policy.c6_decode = true;

@@ -2371,6 +2371,7 @@ pub(super) fn serve(
                 if let Some(warning) = fitq2::expert_swap_unqualified_warning(
                     cell.cfg,
                     runtime.resolved.expert_swap_boundary,
+                    runtime.resolved.ranks(),
                     args.peers.len(),
                     runtime.resolved.mtp > 0,
                 ) {

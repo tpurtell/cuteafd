@@ -184,7 +184,10 @@ struct MapLosslessBatch {
     rows_compared: usize,
     /// Rounds after which the map had changed.
     map_changes: usize,
-    /// Control: the same rows decoded again on the changed map, and how many of those had other bits.
+    /// Control, one round per sequence: the first whose swaps changed the map. Its kept rows are decoded
+    /// again on the changed map from the same trunk state (compared by digest), so only the map differs.
+    control_sequences: usize,
+    control_sequences_different: usize,
     control_rows: usize,
     control_rows_different: usize,
 }
@@ -790,7 +793,48 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
     /// across EVERY coordinator rank (`0..ranks`) for `p` up to `p.len`, AND (when native MTP is
     /// active on `head_rank`) all canonical logical draft KV rows (`0..p.len-1`), planar FP8 draft
     /// indexer rows (`0..p.len-1`), draft frontier, and the pending-hidden sidecar (`(p.len-1)/64`).
+    /// The digests of [`Self::trunk_state_digest`] and of the drafter's state.
     fn state_digest(&mut self, p: &Placement) -> Result<BTreeMap<String, String>> {
+        let mut digests = self.trunk_state_digest(p)?;
+        if let Some(mtp) = self.adapter.owners().mtp.clone() {
+            let (draft_frontier, draft_pages) = {
+                let table = mtp.table();
+                (table.frontier(p.slot)?, table.committed_pages(p.slot)?)
+            };
+            ensure!(
+                draft_frontier == p.len,
+                "MTP draft frontier {draft_frontier} != placement len {} for slot {}",
+                p.len,
+                p.slot
+            );
+            let draft_digest = hash_draft_state(
+                draft_frontier,
+                &draft_pages,
+                mtp.pages(),
+                |chunk, hash| match chunk {
+                    DraftChunk::KvRows { page, rows } => {
+                        let view = mtp.kv_page_rows(page, rows)?;
+                        self.read_hash(view, hash)
+                    }
+                    DraftChunk::IndexerRows { page, rows } => {
+                        for view in mtp.indexer_page_rows(page, rows)? {
+                            self.read_hash(view, hash)?;
+                        }
+                        Ok(())
+                    }
+                    DraftChunk::Sidecar { page } => {
+                        let view = mtp.sidecar(page)?;
+                        self.read_hash(view, hash)
+                    }
+                },
+            )?;
+            draft_digest.insert_into(&mut digests);
+        }
+        Ok(digests)
+    }
+
+    /// Digests of the GDP state and attention KV of `p`, after every stream has drained.
+    fn trunk_state_digest(&mut self, p: &Placement) -> Result<BTreeMap<String, String>> {
         self.family
             .drain()
             .map_err(anyhow::Error::from_boxed)?;
@@ -847,41 +891,6 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
                 digests.insert(format!("r{rank}_dsa_open"), hex_digest(hash));
             }
         }
-
-        if let Some(mtp) = mtp {
-            let (draft_frontier, draft_pages) = {
-                let table = mtp.table();
-                (table.frontier(p.slot)?, table.committed_pages(p.slot)?)
-            };
-            ensure!(
-                draft_frontier == p.len,
-                "MTP draft frontier {draft_frontier} != placement len {} for slot {}",
-                p.len,
-                p.slot
-            );
-            let draft_digest = hash_draft_state(
-                draft_frontier,
-                &draft_pages,
-                mtp.pages(),
-                |chunk, hash| match chunk {
-                    DraftChunk::KvRows { page, rows } => {
-                        let view = mtp.kv_page_rows(page, rows)?;
-                        self.read_hash(view, hash)
-                    }
-                    DraftChunk::IndexerRows { page, rows } => {
-                        for view in mtp.indexer_page_rows(page, rows)? {
-                            self.read_hash(view, hash)?;
-                        }
-                        Ok(())
-                    }
-                    DraftChunk::Sidecar { page } => {
-                        let view = mtp.sidecar(page)?;
-                        self.read_hash(view, hash)
-                    }
-                },
-            )?;
-            draft_digest.insert_into(&mut digests);
-        }
         Ok(digests)
     }
 }
@@ -930,11 +939,12 @@ fn load_prompts(path: &Path, filter: Option<&str>) -> Result<Vec<PromptEntry>> {
 }
 
 /// One sequence of `--map-lossless` in three copies: drafted and verified in a batch, decoded serially
-/// on the same map, and (control) decoded serially after the swaps that follow the round.
+/// on the same map, and (control) decoded serially after the swaps that follow the round. The control
+/// ends with the first round whose swaps changed the map: from then on its state is its own.
 struct MapLane {
     verify: Placement,
     serial: Placement,
-    control: Placement,
+    control: Option<Placement>,
     anchor: u32,
     produced: usize,
 }
@@ -984,13 +994,24 @@ fn run_map_lossless(
             lanes.push(MapLane {
                 verify,
                 serial,
-                control,
+                control: Some(control),
                 anchor: argmax_f32(&first)?.0,
                 produced: 1,
             });
         }
         while lanes.iter().any(|l| l.produced < steps) {
             let live: Vec<usize> = (0..width).filter(|&i| lanes[i].produced < steps).collect();
+            for &i in &live {
+                let l = &lanes[i];
+                if let Some(control) = &l.control {
+                    ensure!(
+                        harness.trunk_state_digest(control)? == harness.trunk_state_digest(&l.serial)?,
+                        "map-lossless {} round {}: the control's state differs before any map change",
+                        group[i].id,
+                        batch.rounds
+                    );
+                }
+            }
             harness.adapter.begin_expert_round()?;
             let proposals: Vec<Propose> = live
                 .iter()
@@ -1076,12 +1097,27 @@ fn run_map_lossless(
             epoch = last.current_epoch;
             batch.map_changes += usize::from(changed);
             for ((&i, tokens), &(first_row, keep)) in live.iter().zip(&inputs).zip(&keeps) {
-                for (k, &token) in tokens[..keep].iter().enumerate() {
-                    let other = harness.decode_host(&mut [(&mut lanes[i].control, &[token])], false, false)?;
-                    if changed {
-                        batch.control_rows += 1;
-                        batch.control_rows_different +=
+                if let Some(mut control) = lanes[i].control.take() {
+                    let mut different = 0;
+                    for (k, &token) in tokens[..keep].iter().enumerate() {
+                        let other = harness.decode_host(&mut [(&mut control, &[token])], false, false)?;
+                        different +=
                             usize::from(logits_bitwise_equal(&other[0], &verified[first_row + k]).is_some());
+                    }
+                    if changed {
+                        batch.control_sequences += 1;
+                        batch.control_sequences_different += usize::from(different > 0);
+                        batch.control_rows += keep;
+                        batch.control_rows_different += different;
+                        harness.close(control)?;
+                    } else {
+                        ensure!(
+                            different == 0,
+                            "map-lossless {} round {}: {different} rows differ on an unchanged map",
+                            group[i].id,
+                            batch.rounds
+                        );
+                        lanes[i].control = Some(control);
                     }
                 }
                 lanes[i].anchor = argmax_f32(&verified[first_row + keep - 1])?.0;
@@ -1092,7 +1128,9 @@ fn run_map_lossless(
         for l in lanes {
             harness.close(l.verify)?;
             harness.close(l.serial)?;
-            harness.close(l.control)?;
+            if let Some(control) = l.control {
+                harness.close(control)?;
+            }
         }
         println!("nemochonk-golden map-lossless [PASS] {}", serde_json::to_string(&batch)?);
         batches.push(batch);
@@ -1106,20 +1144,22 @@ fn run_map_lossless(
     };
     let sum = |f: fn(&MapLosslessBatch) -> usize| report.batches.iter().map(f).sum::<usize>();
     ensure!(
-        report.swaps_committed > 0 && sum(|b| b.map_changes) > 0 && sum(|b| b.control_rows_different) > 0,
-        "--map-lossless proves nothing: {} swaps, {} map changes, {} of {} control rows different",
+        report.swaps_committed > 0 && sum(|b| b.map_changes) > 0 && sum(|b| b.control_sequences_different) > 0,
+        "--map-lossless proves nothing: {} swaps, {} map changes, other bits after the first change in {} of {} sequences",
         report.swaps_committed,
         sum(|b| b.map_changes),
-        sum(|b| b.control_rows_different),
-        sum(|b| b.control_rows)
+        sum(|b| b.control_sequences_different),
+        sum(|b| b.control_sequences)
     );
     println!(
-        "nemochonk-golden map-lossless [PASS]: {} rows equal in every bit over {} rounds, map changed after {}, {} swaps ({} held back by the pin), control: {} of {} rows different",
+        "nemochonk-golden map-lossless [PASS]: {} rows equal in every bit over {} rounds, map changed after {}, {} swaps ({} held back by the pin); control, each sequence's first round with a map change decoded again from the same state on the changed map: other bits in {} of {} sequences, {} of {} rows",
         sum(|b| b.rows_compared),
         sum(|b| b.rounds),
         sum(|b| b.map_changes),
         report.swaps_committed,
         report.swaps_deferred_by_pin,
+        sum(|b| b.control_sequences_different),
+        sum(|b| b.control_sequences),
         sum(|b| b.control_rows_different),
         sum(|b| b.control_rows)
     );
