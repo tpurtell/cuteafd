@@ -3525,6 +3525,8 @@ mod tests {
                 ledger: Default::default(),
             },
             arena_layout: rank_arena_layout(0, "fitq2", &[&staging])?,
+            card1: None,
+            spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
             rtx_layers: vec![(sublayer, staging)],
             partial_layer_ids: vec![sublayer],
             workspace_rows: ROWS,

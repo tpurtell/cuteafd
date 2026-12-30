@@ -894,6 +894,8 @@ pub fn solve_fitq2_memory_layout_with_swap(
                     rtx_layers: all_rtx_layers,
                     partial_layer_ids,
                     arena_layout,
+                    card1: None,
+                    spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
                     workspace_rows,
                     card_workspace,
                     card_scratch,

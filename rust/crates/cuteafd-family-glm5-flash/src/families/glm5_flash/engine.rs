@@ -2839,6 +2839,7 @@ impl<'a> GlmfEngine<'a> {
                     pull_slot_stride_bytes: online_cfg.pull_slot_stride_bytes,
                     pull_area_logical_bytes: online_cfg.pull_area_logical_bytes,
                     pull_area_raw_bytes: online_cfg.pull_area_raw_bytes,
+                    card1_pull: None,
                     lane_meta_stage_bytes: online_cfg.lane_meta_stage_bytes,
                     pull_words_bytes: online_cfg.pull_words_bytes,
                     spark_export_arena_bytes: online_cfg.spark_export_arena_bytes,

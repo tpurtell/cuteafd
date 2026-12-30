@@ -908,6 +908,7 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
             pull_slot_stride_bytes: slot_stride,
             pull_area_logical_bytes: slot_stride * 2,
             pull_area_raw_bytes: slot_stride * 2 + 4096,
+            card1_pull: None,
             lane_meta_stage_bytes: 4096,
             pull_words_bytes: 4096,
             spark_export_arena_bytes: 8 << 20,

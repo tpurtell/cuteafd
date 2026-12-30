@@ -289,11 +289,17 @@ pub fn fitq2_startup_layer_specs(
             } else {
                 expected_dims = Some((*hidden, *global_intermediate));
             }
-            ensure!(
-                *global_intermediate % world == 0,
-                "{layer_prefix}: intermediate {global_intermediate} does not divide world {world}"
-            );
-            let local_intermediate = *global_intermediate / world;
+            let local_intermediate = crate::formats::fitq2::routed_shard(
+                *global_intermediate,
+                world,
+                rank,
+            )
+            .with_context(|| {
+                format!(
+                    "{layer_prefix}: invalid FITQ 2.0 routed_shard(I={global_intermediate}, world={world}, rank={rank})"
+                )
+            })?
+            .width;
             check_slice(local_intermediate, *hidden)?;
             check_slice(*hidden, local_intermediate)?;
 
@@ -355,7 +361,17 @@ pub fn fitq2_startup_layer_specs(
 
         let gated = expected_gated.unwrap();
         let (hidden, global_intermediate) = expected_dims.unwrap();
-        let local_intermediate = global_intermediate / world;
+        let local_intermediate = crate::formats::fitq2::routed_shard(
+            global_intermediate,
+            world,
+            rank,
+        )
+        .with_context(|| {
+            format!(
+                "{layer_prefix}: invalid FITQ 2.0 routed_shard(I={global_intermediate}, world={world}, rank={rank})"
+            )
+        })?
+        .width;
         let kinds_len = if gated { 3u64 } else { 2u64 };
 
         // Expert-indexed rotations (`copies = 1` in slot ABI).
@@ -460,20 +476,18 @@ impl StaticExpertCacheCharge {
     }
 }
 
-/// Exact FITQ 2.0 per-expert Spark share size in bytes for one rank (`spark_world` ranks).
-pub fn fitq2_spark_share_bytes_for_codes(
+/// Exact FITQ 2.0 per-expert Spark share size in bytes for a rank holding `local_i` columns.
+pub fn fitq2_spark_share_bytes_for_local_width_codes(
     hidden: usize,
-    global_intermediate: usize,
-    spark_world: usize,
+    local_i: usize,
     gated: bool,
     fc1_marker: u32,
     fc2_marker: u32,
 ) -> Result<u64> {
     ensure!(
-        spark_world > 0 && global_intermediate % spark_world == 0,
-        "FITQ 2.0 intermediate {global_intermediate} does not divide spark_world {spark_world}"
+        hidden > 0 && local_i > 0 && hidden % 16 == 0 && local_i % 16 == 0,
+        "invalid FITQ 2.0 share geometry (H={hidden}, local_I={local_i})"
     );
-    let local_i = global_intermediate / spark_world;
     let fc1_tbytes = fitq2_marker_tile_bytes(fc1_marker)
         .with_context(|| format!("unknown FITQ 2.0 FC1 marker {fc1_marker}"))?;
     let fc2_tbytes = fitq2_marker_tile_bytes(fc2_marker)
@@ -521,6 +535,116 @@ pub fn fitq2_spark_share_bytes_for_codes(
     Ok(total as u64)
 }
 
+/// Exact FITQ 2.0 per-expert Spark share size in bytes for one evenly split H128 rank
+/// (`(global_intermediate / 128) % spark_world == 0`). For uneven H128 splits use
+/// [`fitq2_spark_share_bytes_for_rank_codes`] or [`fitq2_card_pull_bytes_for_codes`].
+pub fn fitq2_spark_share_bytes_for_codes(
+    hidden: usize,
+    global_intermediate: usize,
+    spark_world: usize,
+    gated: bool,
+    fc1_marker: u32,
+    fc2_marker: u32,
+) -> Result<u64> {
+    ensure!(
+        spark_world > 0
+            && global_intermediate > 0
+            && global_intermediate % 128 == 0
+            && (global_intermediate / 128) % spark_world == 0,
+        "FITQ 2.0 intermediate {global_intermediate} does not evenly divide spark_world {spark_world} on H128 blocks; use fitq2_spark_share_bytes_for_rank_codes"
+    );
+    let local_i = global_intermediate / spark_world;
+    fitq2_spark_share_bytes_for_local_width_codes(hidden, local_i, gated, fc1_marker, fc2_marker)
+}
+
+/// Exact FITQ 2.0 per-expert Spark share size in bytes for canonical H128 `routed_shard` rank
+/// `tp_rank` of `spark_tp` (supports both even and uneven H128 splits).
+pub fn fitq2_spark_share_bytes_for_rank_codes(
+    hidden: usize,
+    global_intermediate: usize,
+    spark_tp: usize,
+    tp_rank: usize,
+    gated: bool,
+    fc1_marker: u32,
+    fc2_marker: u32,
+) -> Result<u64> {
+    let shard = crate::formats::fitq2::routed_shard(global_intermediate, spark_tp, tp_rank)
+        .with_context(|| {
+            format!(
+                "invalid FITQ 2.0 Spark routed_shard(I={global_intermediate}, tp={spark_tp}, rank={tp_rank})"
+            )
+        })?;
+    fitq2_spark_share_bytes_for_local_width_codes(hidden, shard.width, gated, fc1_marker, fc2_marker)
+}
+
+/// Exact pull staging bytes required on RTX card `(rtx_rank / rtx_world)` (`rtx_world in 1..=2`)
+/// to pull ONLY the Spark TP shares overlapping that card's H128 `routed_shard` slice for one
+/// expert with `(fc1_marker, fc2_marker)`.
+#[allow(clippy::too_many_arguments)]
+pub fn fitq2_card_pull_bytes_for_codes(
+    hidden: usize,
+    global_intermediate: usize,
+    rtx_world: usize,
+    rtx_rank: usize,
+    spark_tp: usize,
+    gated: bool,
+    fc1_marker: u32,
+    fc2_marker: u32,
+) -> Result<u64> {
+    ensure!(
+        matches!(rtx_world, 1 | 2) && rtx_rank < rtx_world,
+        "invalid FITQ 2.0 RTX rank {rtx_rank}/{rtx_world}"
+    );
+    ensure!(
+        (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&spark_tp),
+        "invalid FITQ 2.0 spark_tp {spark_tp}"
+    );
+    let card_shard = crate::formats::fitq2::routed_shard(global_intermediate, rtx_world, rtx_rank)
+        .with_context(|| {
+            format!(
+                "invalid FITQ 2.0 RTX routed_shard(I={global_intermediate}, world={rtx_world}, rank={rtx_rank})"
+            )
+        })?;
+    let c_first = card_shard.first;
+    let c_end = c_first + card_shard.width;
+    let mut total = 0u64;
+    let mut covered = c_first;
+    for tp_rank in 0..spark_tp {
+        let s_shard = crate::formats::fitq2::routed_shard(global_intermediate, spark_tp, tp_rank)
+            .with_context(|| {
+                format!(
+                    "invalid FITQ 2.0 Spark routed_shard(I={global_intermediate}, tp={spark_tp}, rank={tp_rank})"
+                )
+            })?;
+        let s_first = s_shard.first;
+        let s_end = s_first + s_shard.width;
+        if s_first < c_end && c_first < s_end {
+            let ov_first = c_first.max(s_first);
+            let ov_end = c_end.min(s_end);
+            ensure!(
+                ov_first == covered && ov_end > ov_first,
+                "FITQ 2.0 Spark TP{spark_tp} overlap gap at rank {tp_rank} for RTX rank {rtx_rank}/{rtx_world}"
+            );
+            covered = ov_end;
+            let share = fitq2_spark_share_bytes_for_local_width_codes(
+                hidden,
+                s_shard.width,
+                gated,
+                fc1_marker,
+                fc2_marker,
+            )?;
+            total = total
+                .checked_add(share)
+                .context("FITQ 2.0 card pull bytes overflow")?;
+        }
+    }
+    ensure!(
+        covered == c_end && total > 0,
+        "FITQ 2.0 Spark TP{spark_tp} failed to cover RTX rank {rtx_rank}/{rtx_world} slice [{c_first}..{c_end})"
+    );
+    Ok(total)
+}
+
 /// Spark-side `#1518` expert export ring arena + RDMA registration overhead bytes (`#1520` Step 3).
 pub fn spark_expert_export_bytes() -> Result<(u64, u64)> {
     let arena = cuteafd_core::expert_cache::EXPERT_EXPORT_RING_ARENA_BYTES;
@@ -543,10 +667,14 @@ pub struct PrefillSplitSizing {
     pub bitset_table_offset: usize,
     pub rtx_ids_bytes: u64,
     pub cold_masks_bytes: u64,
+    /// Per-slot hot partial bytes per card (BF16 `[rows, hidden]` on 1× RTX; FP32 `[rows, hidden]`
+    /// on 2× RTX so both halves reduce in FP32 with a single BF16 round).
     pub hot_slot_bytes: u64,
+    /// Shared BF16 `[rows, hidden]` reduced hot buffer on GPU 0 ONLY when `rtx_world == 2` (`0` on 1× RTX).
+    pub hot_reduced_bytes: u64,
 }
 
-/// Exact device buffer sizes for `#1520` static/online partial-layer route splitting on GPU 0.
+/// Exact device buffer sizes for `#1520` / `#1657` static/online partial-layer route splitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fitq2SplitWorkSizing {
     pub bitset_stride_bytes: usize,
@@ -566,31 +694,61 @@ impl PrefillSplitSizing {
 }
 
 impl Fitq2SplitWorkSizing {
-    /// Adds the second bitset table and the buffers of `slots` overlapping prefill units of up to `rows` rows.
+    /// Adds the second bitset table and the buffers of `slots` overlapping prefill units of up to `rows` rows (1× RTX).
     pub fn with_prefill(
-        mut self,
+        self,
         rows: usize,
         slots: usize,
         hidden: usize,
         topk: usize,
         remote_count: usize,
     ) -> Result<Self> {
-        ensure!(rows > 0 && slots > 0 && self.prefill.is_none(), "prefill split needs rows and unit slots, once");
+        self.with_prefill_for_cards(1, rows, slots, hidden, topk, remote_count)
+    }
+
+    /// Adds the second bitset table and prefill split buffers for `rtx_world` (`1` or `2`) coordinator cards.
+    pub fn with_prefill_for_cards(
+        mut self,
+        rtx_world: usize,
+        rows: usize,
+        slots: usize,
+        hidden: usize,
+        topk: usize,
+        remote_count: usize,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(rtx_world, 1 | 2) && rows > 0 && slots > 0 && self.prefill.is_none(),
+            "prefill split needs rtx_world in 1..=2, positive rows and unit slots, once"
+        );
         let table = remote_count
             .checked_mul(self.bitset_stride_bytes)
             .context("prefill bitset table overflow")?;
         let bytes = |a: usize, b: usize| -> Result<u64> {
-            Ok(rows.checked_mul(a).and_then(|n| n.checked_mul(b)).context("prefill split overflow")? as u64)
+            Ok(rows
+                .checked_mul(a)
+                .and_then(|n| n.checked_mul(b))
+                .context("prefill split overflow")? as u64)
         };
         let tables = (table as u64).checked_mul(2).context("prefill bitset table overflow")?;
         self.bitset_bytes = self.bitset_bytes.max(tables);
+        let hot_elem_bytes = if rtx_world == 2 { 4 } else { 2 };
+        let hot_reduced_bytes = if rtx_world == 2 {
+            bytes(hidden, 2)?
+                .checked_next_multiple_of(256)
+                .context("prefill split overflow")?
+        } else {
+            0
+        };
         let prefill = PrefillSplitSizing {
             rows,
             slots,
             bitset_table_offset: table,
             rtx_ids_bytes: bytes(topk, 4)?.max(256),
             cold_masks_bytes: bytes(4, 1)?.max(256),
-            hot_slot_bytes: bytes(hidden, 2)?.checked_next_multiple_of(256).context("prefill split overflow")?,
+            hot_slot_bytes: bytes(hidden, hot_elem_bytes)?
+                .checked_next_multiple_of(256)
+                .context("prefill split overflow")?,
+            hot_reduced_bytes,
         };
         prefill.hot_bytes()?;
         self.prefill = Some(prefill);
@@ -640,7 +798,16 @@ impl Fitq2SplitWorkSizing {
     }
 }
 
-/// Exact card, pinned-host, and Spark byte sizes for `#1520` Step 3 online expert swapping.
+/// Exact per-card `#1518` pull staging area byte sizes for one RTX GPU (`#1657`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardPullAreaSizing {
+    pub max_expert_pull_bytes: u64,
+    pub pull_slot_stride_bytes: u64,
+    pub pull_area_logical_bytes: u64,
+    pub pull_area_raw_bytes: u64,
+}
+
+/// Exact card, pinned-host, and Spark byte sizes for `#1520` Step 3 / `#1657` online expert swapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnlinePullPlanSizing {
     /// Total Spark ranks in the cluster (`peers.len()`, e.g. `1`, `2`, or `4`).
@@ -650,10 +817,13 @@ pub struct OnlinePullPlanSizing {
     pub routed_tp: usize,
     pub k_stage: usize,
     pub staging_slots: usize,
+    /// Card 0's exact pull staging area sizing (also the widest card on uneven H128 TP2 splits).
     pub max_expert_pull_bytes: u64,
     pub pull_slot_stride_bytes: u64,
     pub pull_area_logical_bytes: u64,
     pub pull_area_raw_bytes: u64,
+    /// Card 1's exact `#1518` pull staging area sizing on 2× RTX (`None` on 1× RTX).
+    pub card1_pull: Option<CardPullAreaSizing>,
     pub lane_meta_stage_bytes: u64,
     pub pull_words_bytes: u64,
     pub spark_export_arena_bytes: u64,
@@ -661,6 +831,25 @@ pub struct OnlinePullPlanSizing {
 }
 
 impl OnlinePullPlanSizing {
+    /// Number of RTX coordinator cards (`1` or `2`).
+    pub const fn rtx_world(&self) -> usize {
+        if self.card1_pull.is_some() { 2 } else { 1 }
+    }
+
+    /// Exact `#1518` pull staging area sizing for RTX card `card` (`0..self.rtx_world()`).
+    pub fn card_pull(&self, card: usize) -> Result<CardPullAreaSizing> {
+        match card {
+            0 => Ok(CardPullAreaSizing {
+                max_expert_pull_bytes: self.max_expert_pull_bytes,
+                pull_slot_stride_bytes: self.pull_slot_stride_bytes,
+                pull_area_logical_bytes: self.pull_area_logical_bytes,
+                pull_area_raw_bytes: self.pull_area_raw_bytes,
+            }),
+            1 => self.card1_pull.context("card 1 pull sizing absent on 1xRTX OnlinePullPlanSizing"),
+            _ => bail!("invalid RTX card index {card} (expected 0..{})", self.rtx_world()),
+        }
+    }
+
     /// Adds the prefill bitsets (#1645) to every frame of the step staging ring.
     pub fn with_prefill_bitsets(mut self, experts: usize, remote_count: usize) -> Result<Self> {
         let bytes = cuteafd_core::expert_cache::resident_bitset_words(experts)
@@ -729,8 +918,8 @@ impl OnlinePullPlanSizing {
         )
     }
 
-    /// General `EP × TP` sizing (`ep_groups = spark_world / routed_tp`), where each expert is
-    /// sharded across `routed_tp` Spark ranks while status words cover all `spark_world` ranks.
+    /// General `EP × TP` sizing (`ep_groups = spark_world / routed_tp`) for 1× RTX, where each
+    /// expert is sharded across `routed_tp` Spark ranks while status words cover all `spark_world`.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_with_tp(
         view: &CheckpointView,
@@ -742,11 +931,43 @@ impl OnlinePullPlanSizing {
         routed_tp: usize,
         remote_count: usize,
     ) -> Result<Self> {
+        Self::compute_with_tp_for_cards(
+            view,
+            hidden,
+            global_intermediate,
+            experts,
+            gated,
+            1,
+            spark_world,
+            routed_tp,
+            remote_count,
+        )
+    }
+
+    /// General `rtx_world` (`1..=2`) × `EP × TP` sizing (`ep_groups = spark_world / routed_tp`),
+    /// sizing each RTX card's `#1518` pull staging area from ONLY the Spark TP ranks overlapping
+    /// that card's H128 `routed_shard` (supports even AND uneven H128 intermediate splits).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_tp_for_cards(
+        view: &CheckpointView,
+        hidden: usize,
+        global_intermediate: usize,
+        experts: usize,
+        gated: bool,
+        rtx_world: usize,
+        spark_world: usize,
+        routed_tp: usize,
+        remote_count: usize,
+    ) -> Result<Self> {
         use cuteafd_core::expert_cache::{
             lane_meta_table_bytes, online_pull_area_logical_bytes, online_pull_area_raw_bytes,
             online_pull_words_bytes, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
             ONLINE_STEP_EVENT_RING,
         };
+        ensure!(
+            matches!(rtx_world, 1 | 2),
+            "invalid online pull RTX world {rtx_world} (expected 1 or 2)"
+        );
         ensure!(
             spark_world > 0 && routed_tp > 0 && spark_world % routed_tp == 0,
             "invalid online pull Spark topology (spark_world={spark_world}, routed_tp={routed_tp})"
@@ -757,36 +978,48 @@ impl OnlinePullPlanSizing {
             "invalid online pull EP split (experts={experts}, ep_groups={ep_groups})"
         );
         let codes_by_layer = crate::formats::fitq2::fitq2_layer_codes(view)?;
-        let mut max_expert_pull_bytes = 0u64;
-        for codes in codes_by_layer.values() {
-            for &fc1 in codes {
-                for &fc2 in codes {
-                    let share = fitq2_spark_share_bytes_for_codes(
-                        hidden,
-                        global_intermediate,
-                        routed_tp,
-                        gated,
-                        fc1 as u32,
-                        fc2 as u32,
-                    )?;
-                    let total = share
-                        .checked_mul(routed_tp as u64)
-                        .context("online expert pull bytes overflow")?;
-                    max_expert_pull_bytes = max_expert_pull_bytes.max(total);
+        let staging_slots = DEFAULT_PULL_STAGING_SLOTS;
+        let dmabuf_align = cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64;
+        let size_card = |rtx_rank: usize| -> Result<CardPullAreaSizing> {
+            let mut max_pull = 0u64;
+            for codes in codes_by_layer.values() {
+                for &fc1 in codes {
+                    for &fc2 in codes {
+                        let card_pull = fitq2_card_pull_bytes_for_codes(
+                            hidden,
+                            global_intermediate,
+                            rtx_world,
+                            rtx_rank,
+                            routed_tp,
+                            gated,
+                            fc1 as u32,
+                            fc2 as u32,
+                        )?;
+                        max_pull = max_pull.max(card_pull);
+                    }
                 }
             }
-        }
-        ensure!(
-            max_expert_pull_bytes > 0,
-            "EXPERT_SWAP_BOUNDARY=on requires nonzero FITQ 2.0 routed expert pull bytes"
-        );
-        let staging_slots = DEFAULT_PULL_STAGING_SLOTS;
-        let (pull_slot_stride_bytes, pull_area_logical_bytes) =
-            online_pull_area_logical_bytes(max_expert_pull_bytes, staging_slots)?;
-        let pull_area_raw_bytes = online_pull_area_raw_bytes(
-            pull_area_logical_bytes,
-            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
-        )?;
+            ensure!(
+                max_pull > 0,
+                "EXPERT_SWAP_BOUNDARY=on requires nonzero FITQ 2.0 routed expert pull bytes on card {rtx_rank}"
+            );
+            let (pull_slot_stride_bytes, pull_area_logical_bytes) =
+                online_pull_area_logical_bytes(max_pull, staging_slots)?;
+            let pull_area_raw_bytes =
+                online_pull_area_raw_bytes(pull_area_logical_bytes, dmabuf_align)?;
+            Ok(CardPullAreaSizing {
+                max_expert_pull_bytes: max_pull,
+                pull_slot_stride_bytes,
+                pull_area_logical_bytes,
+                pull_area_raw_bytes,
+            })
+        };
+        let card0 = size_card(0)?;
+        let card1_pull = if rtx_world == 2 {
+            Some(size_card(1)?)
+        } else {
+            None
+        };
         let per_layer_meta =
             lane_meta_table_bytes(experts).context("online lane_meta_table_bytes overflow")?;
         let lane_meta_frame_bytes = per_layer_meta
@@ -803,10 +1036,11 @@ impl OnlinePullPlanSizing {
             routed_tp,
             k_stage: DEFAULT_ONLINE_K_STAGE,
             staging_slots,
-            max_expert_pull_bytes,
-            pull_slot_stride_bytes,
-            pull_area_logical_bytes,
-            pull_area_raw_bytes,
+            max_expert_pull_bytes: card0.max_expert_pull_bytes,
+            pull_slot_stride_bytes: card0.pull_slot_stride_bytes,
+            pull_area_logical_bytes: card0.pull_area_logical_bytes,
+            pull_area_raw_bytes: card0.pull_area_raw_bytes,
+            card1_pull,
             lane_meta_stage_bytes,
             pull_words_bytes,
             spark_export_arena_bytes,
@@ -1081,23 +1315,34 @@ pub struct Fitq2OnlineCacheAdmission {
     pub expert_codes: BTreeMap<usize, Vec<(u32, u32)>>,
 }
 
-/// Admitted `#1520` Step 2b/Step 3 unified partial/online expert cache on GPU 0 (1×RTX + N×Sparks).
+/// Card 1's TP2 staged layers and unified arena layout on 2× RTX (`#1657`).
+#[derive(Debug, Clone)]
+pub struct Fitq2PartialCacheCard {
+    pub rtx_layers: Vec<(usize, crate::formats::fitq2::RoutedLayerStaging)>,
+    pub arena_layout: crate::serving_capacity::WeightArenaLayout,
+}
+
+/// Admitted `#1520` / `#1657` unified partial/online expert cache on 1..=2 coordinator GPUs + N×Sparks.
 #[derive(Debug, Clone)]
 pub struct Fitq2PartialCacheAdmission {
     pub plan: StartupFillPlan,
-    /// All RTX-resident layers in ascending `layer_id` order (whole-pinned `0..P` + partial-cached remote layers).
+    /// Card 0's RTX-resident layers in ascending `layer_id` order (whole-pinned `0..P` + partial-cached remote layers).
     pub rtx_layers: Vec<(usize, crate::formats::fitq2::RoutedLayerStaging)>,
-    /// Ascending physical layer IDs with static/partial residency on GPU 0 (subset of Spark-backed remote layers).
+    /// Ascending physical layer IDs with static/partial residency on coordinator GPU(s) (subset of Spark-backed remote layers).
     pub partial_layer_ids: Vec<usize>,
-    /// Unified single-card weight arena layout covering all `rtx_layers`.
+    /// Unified Card 0 weight arena layout covering all `rtx_layers`.
     pub arena_layout: crate::serving_capacity::WeightArenaLayout,
+    /// Card 1's exact TP2 staged layers and unified weight arena layout on 2× RTX (`None` on 1× RTX).
+    pub card1: Option<Fitq2PartialCacheCard>,
+    /// Spark backing completeness mode (`SparkPoolMode::Complete` in PR 2; `#1564` seam).
+    pub spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode,
     /// Exact RTX expert workspace row capacity (`decode_rows` when `P == 0`, `most_rows` when `P > 0` or when
     /// `split.prefill` is set).
     pub workspace_rows: usize,
     /// Exact card expert workspace `[scratch, output]` and per-request scratch list for `workspace_rows`.
     pub card_workspace: [u64; 2],
     pub card_scratch: Vec<u64>,
-    /// Exact split/bitset device buffers on GPU 0.
+    /// Exact split/bitset device buffers per coordinator GPU.
     pub split: Fitq2SplitWorkSizing,
     /// Step 3 online swapping owners & code metadata (`None` in `static` mode or all-complete starts).
     pub online: Option<Fitq2OnlineCacheAdmission>,
@@ -1106,12 +1351,63 @@ pub struct Fitq2PartialCacheAdmission {
     pub reference_off_arena_bytes: u64,
 }
 
-/// Emit exact named GPU `gpu` + pinned-host [`Component`]s for unified `#1520` Step 2b/Step 3
+impl Fitq2PartialCacheAdmission {
+    /// Number of RTX coordinator cards (`1` or `2`).
+    pub fn rtx_world(&self) -> usize {
+        if self.card1.is_some() { 2 } else { 1 }
+    }
+
+    /// Staged RTX-resident layers for card `card` (`0..self.rtx_world()`).
+    pub fn card_rtx_layers(
+        &self,
+        card: usize,
+    ) -> Result<&[(usize, crate::formats::fitq2::RoutedLayerStaging)]> {
+        match card {
+            0 => Ok(&self.rtx_layers),
+            1 => Ok(&self
+                .card1
+                .as_ref()
+                .context("card 1 rtx_layers absent on 1xRTX Fitq2PartialCacheAdmission")?
+                .rtx_layers),
+            _ => bail!("invalid RTX card {card} (world={})", self.rtx_world()),
+        }
+    }
+
+    /// Unified weight arena layout for card `card` (`0..self.rtx_world()`).
+    pub fn card_arena_layout(
+        &self,
+        card: usize,
+    ) -> Result<&crate::serving_capacity::WeightArenaLayout> {
+        match card {
+            0 => Ok(&self.arena_layout),
+            1 => Ok(&self
+                .card1
+                .as_ref()
+                .context("card 1 arena_layout absent on 1xRTX Fitq2PartialCacheAdmission")?
+                .arena_layout),
+            _ => bail!("invalid RTX card {card} (world={})", self.rtx_world()),
+        }
+    }
+
+    /// Sum of unified expert cache weight arena bytes across all RTX cards (`0..self.rtx_world()`).
+    pub fn total_arena_bytes(&self) -> u64 {
+        let c0 = self.arena_layout.bytes() as u64;
+        let c1 = self
+            .card1
+            .as_ref()
+            .map_or(0, |c| c.arena_layout.bytes() as u64);
+        c0.saturating_add(c1)
+    }
+}
+
+/// Emit exact named GPU `gpu` + pinned-host [`Component`]s for unified `#1520` / `#1657`
 /// partial/online expert caching (`other_bytes == 0`):
-/// - GPU `gpu`: `bitsets` (`OWNER_LANE_META`), `split_rtx_ids`, `split_cold_masks`, `split_hot_shared` and, when
-///   prefill splits, `prefill_rtx_ids`, `prefill_cold_masks`, `prefill_hot` (`OWNER_SPLIT_WORK`), and when `online.is_some()`: `pull_area` (`OWNER_PULL_AREA`).
-/// - Pinned host (when `online.is_some()`): `lane_meta_stage` (`OWNER_LANE_META_STAGE`) and
-///   `pull_words` (`OWNER_PULL_WORDS`).
+/// - Every GPU `gpu`: `bitsets` (`OWNER_LANE_META`), `split_rtx_ids`, `split_cold_masks`, and when
+///   prefill splits, `prefill_rtx_ids`, `prefill_cold_masks`, `prefill_hot` (`OWNER_SPLIT_WORK`),
+///   plus when `online.is_some()`: `pull_area` (`OWNER_PULL_AREA`) sized for card `gpu`.
+/// - GPU 0 ONLY: `split_hot_shared` (`OWNER_SPLIT_WORK`), `prefill_hot_reduced` (when `> 0`,
+///   2× RTX split prefill), and pinned-host `lane_meta_stage` (`OWNER_LANE_META_STAGE`) +
+///   `pull_words` (`OWNER_PULL_WORDS`) when `online.is_some()` (never double-counted on GPU 1).
 pub fn fitq2_partial_cache_components(
     family: &str,
     gpu: u8,
@@ -1154,13 +1450,15 @@ pub fn fitq2_partial_cache_components(
         Category::Workspace,
         OWNER_SPLIT_WORK,
     );
-    push(
-        "split_hot_shared",
-        location,
-        split.split_hot_shared_bytes,
-        Category::Workspace,
-        OWNER_SPLIT_WORK,
-    );
+    if gpu == 0 {
+        push(
+            "split_hot_shared",
+            location,
+            split.split_hot_shared_bytes,
+            Category::Workspace,
+            OWNER_SPLIT_WORK,
+        );
+    }
     if let Some(prefill) = &split.prefill {
         for (suffix, bytes) in [
             ("prefill_rtx_ids", prefill.rtx_ids_bytes),
@@ -1169,29 +1467,43 @@ pub fn fitq2_partial_cache_components(
         ] {
             push(suffix, location, bytes, Category::Workspace, OWNER_SPLIT_WORK);
         }
+        if gpu == 0 && prefill.hot_reduced_bytes > 0 {
+            push(
+                "prefill_hot_reduced",
+                location,
+                prefill.hot_reduced_bytes,
+                Category::Workspace,
+                OWNER_SPLIT_WORK,
+            );
+        }
     }
     if let Some(online) = online {
+        let card_pull = online
+            .card_pull(usize::from(gpu))
+            .map_err(|e| Refusal::InvalidFact(format!("{family} online pull sizing gpu {gpu}: {e}")))?;
         push(
             "pull_area",
             location,
-            online.pull_area_raw_bytes,
+            card_pull.pull_area_raw_bytes,
             Category::Experts,
             OWNER_PULL_AREA,
         );
-        push(
-            "lane_meta_stage",
-            Location::PINNED,
-            online.lane_meta_stage_bytes,
-            Category::Staging,
-            OWNER_LANE_META_STAGE,
-        );
-        push(
-            "pull_words",
-            Location::PINNED,
-            online.pull_words_bytes,
-            Category::Transport,
-            OWNER_PULL_WORDS,
-        );
+        if gpu == 0 {
+            push(
+                "lane_meta_stage",
+                Location::PINNED,
+                online.lane_meta_stage_bytes,
+                Category::Staging,
+                OWNER_LANE_META_STAGE,
+            );
+            push(
+                "pull_words",
+                Location::PINNED,
+                online.pull_words_bytes,
+                Category::Transport,
+                OWNER_PULL_WORDS,
+            );
+        }
     }
     Ok(out)
 }
@@ -1564,6 +1876,161 @@ mod tests {
             err.contains("expected ungated [512, 256] or fused [1024, 256]"),
             "unexpected invalid-shape error: {err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tp2_uneven_h128_startup_specs_online_pull_sizing_and_per_card_components() -> Result<()> {
+        use crate::formats::fitq2::{plan_fitq2_static_startup_fill, ExpertTileOrder};
+        use cuteafd_loader_io::formats::{
+            exl3_storage::FITQ_FQ2,
+            fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec},
+        };
+
+        // Uneven H128 intermediate: I = 640 (5 H128 blocks) -> RTX TP2 gives rank 0 = 384, rank 1 = 256!
+        let hidden = 256usize;
+        let inter = 640usize;
+        let num_experts = 4usize;
+        let dir = tempfile::tempdir()?;
+        let mut signs = vec![("L0.in.mlp".to_owned(), hidden, 0i64)];
+        let mut linears = Vec::new();
+        for e in 0..num_experts {
+            let down_sign = format!("L0.in.e{e}.down");
+            signs.push((down_sign.clone(), inter, 0));
+            linears.push(FixtureLinearSpec {
+                record_name: format!("layers.0.experts.{e}.gate_up"),
+                layer: 0,
+                role: "expert".into(),
+                shape: [inter, hidden],
+                code: "fq2".into(),
+                sign_in: "L0.in.mlp".into(),
+                shard: 0,
+            });
+            linears.push(FixtureLinearSpec {
+                record_name: format!("layers.0.experts.{e}.down"),
+                layer: 0,
+                role: "expert".into(),
+                shape: [hidden, inter],
+                code: "fq2".into(),
+                sign_in: down_sign,
+                shard: 0,
+            });
+        }
+        let sign_refs: Vec<(&str, usize, i64, usize)> = signs
+            .iter()
+            .map(|(n, len, l)| (n.as_str(), *len, *l, 0))
+            .collect();
+        let exacts = [("norm.weight", "BF16", vec![hidden], -1i64, "norm", 0usize)];
+        generate_custom_checkpoint(dir.path(), 1, 1, Some(Some(128)), &sign_refs, &linears, &exacts);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let layers = vec![(0usize, "layers.0".to_owned(), PRIORITY_TIER_STANDARD, false)];
+
+        // 1. Legacy even helper fails closed on uneven I=640/TP2; rank-aware & card-pull succeed.
+        assert!(fitq2_spark_share_bytes_for_codes(hidden, inter, 2, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32).is_err());
+        let r0_share = fitq2_spark_share_bytes_for_rank_codes(hidden, inter, 2, 0, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?;
+        let r1_share = fitq2_spark_share_bytes_for_rank_codes(hidden, inter, 2, 1, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?;
+        assert!(r0_share > r1_share, "384-col rank 0 ({r0_share}) must exceed 256-col rank 1 ({r1_share})");
+        assert_eq!(
+            fitq2_card_pull_bytes_for_codes(hidden, inter, 2, 0, 2, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?,
+            r0_share
+        );
+        assert_eq!(
+            fitq2_card_pull_bytes_for_codes(hidden, inter, 2, 1, 2, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?,
+            r1_share
+        );
+        // Straddling 3-Spark split of I=640 (256, 256, 128): RTX0 [0..384) overlaps Spark 0+1;
+        // RTX1 [384..640) overlaps Spark 1+2!
+        let s3_0 = fitq2_spark_share_bytes_for_rank_codes(hidden, inter, 3, 0, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?;
+        let s3_1 = fitq2_spark_share_bytes_for_rank_codes(hidden, inter, 3, 1, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?;
+        let s3_2 = fitq2_spark_share_bytes_for_rank_codes(hidden, inter, 3, 2, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?;
+        assert_eq!(
+            fitq2_card_pull_bytes_for_codes(hidden, inter, 2, 0, 3, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?,
+            s3_0 + s3_1
+        );
+        assert_eq!(
+            fitq2_card_pull_bytes_for_codes(hidden, inter, 2, 1, 3, false, FITQ_FQ2 as u32, FITQ_FQ2 as u32)?,
+            s3_1 + s3_2
+        );
+
+        // 2. Startup specs for TP2 rank 0 (384 cols) > rank 1 (256 cols), and one fill plan stages both!
+        let specs_r0 = fitq2_startup_layer_specs(&view, &layers, 2, 0)?;
+        let specs_r1 = fitq2_startup_layer_specs(&view, &layers, 2, 1)?;
+        assert!(specs_r0[0].rotation_bytes > specs_r1[0].rotation_bytes);
+        let fill_budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::On,
+            cache_bytes: 16 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        };
+        let fill = plan_deterministic_startup_fill(&specs_r0, &fill_budget)?;
+        let prefixes = BTreeMap::from([(0usize, "layers.0".to_owned())]);
+        let staged0 = plan_fitq2_static_startup_fill(&view, &fill, &prefixes, 2, 0, false, ExpertTileOrder::InputMajor)?;
+        let staged1 = plan_fitq2_static_startup_fill(&view, &fill, &prefixes, 2, 1, false, ExpertTileOrder::InputMajor)?;
+        assert_eq!(staged0[0].1.local_intermediate, 384);
+        assert_eq!(staged1[0].1.local_intermediate, 256);
+        assert!(staged0[0].1.arena_bytes > staged1[0].1.arena_bytes);
+        assert_eq!(staged0[0].1.descriptor_map, staged1[0].1.descriptor_map);
+        assert_eq!(staged0[0].1.resident_bitset(), staged1[0].1.resident_bitset());
+
+        // 3. OnlinePullPlanSizing::compute_with_tp_for_cards sizes asymmetric pull areas per card
+        //    and `fitq2_partial_cache_components` never double-counts pinned host or GPU-0-only buffers.
+        let split = Fitq2SplitWorkSizing::compute(64, hidden, 2, num_experts, 1)?
+            .with_prefill_for_cards(2, 128, 2, hidden, 2, 1)?;
+        assert!(split.prefill.unwrap().hot_reduced_bytes > 0);
+        let online = OnlinePullPlanSizing::compute_with_tp_for_cards(
+            &view, hidden, inter, num_experts, false, 2, 2, 2, 1,
+        )?;
+        assert_eq!(online.rtx_world(), 2);
+        let p0 = online.card_pull(0)?;
+        let p1 = online.card_pull(1)?;
+        assert_eq!(p0.max_expert_pull_bytes, r0_share);
+        assert_eq!(p1.max_expert_pull_bytes, r1_share);
+        assert!(p0.pull_area_raw_bytes > p1.pull_area_raw_bytes);
+
+        let c0 = fitq2_partial_cache_components("test", 0, &split, Some(&online), 100)?;
+        let c1 = fitq2_partial_cache_components("test", 1, &split, Some(&online), 100)?;
+        let ids = |comps: &[Component]| -> Vec<String> {
+            comps
+                .iter()
+                .map(|c| match &c.kind {
+                    ComponentKind::Allocation { template, .. } => template.id.clone(),
+                    _ => panic!("expected allocation"),
+                })
+                .collect()
+        };
+        let ids0 = ids(&c0);
+        let ids1 = ids(&c1);
+        assert!(ids0.contains(&"test.expert_cache.0.split_hot_shared".to_owned()));
+        assert!(ids0.contains(&"test.expert_cache.0.prefill_hot_reduced".to_owned()));
+        assert!(ids0.contains(&"test.expert_cache.0.lane_meta_stage".to_owned()));
+        assert!(ids0.contains(&"test.expert_cache.0.pull_words".to_owned()));
+        assert!(ids0.contains(&"test.expert_cache.0.pull_area".to_owned()));
+
+        assert!(!ids1.iter().any(|id| id.ends_with(".split_hot_shared")));
+        assert!(!ids1.iter().any(|id| id.ends_with(".prefill_hot_reduced")));
+        assert!(!ids1.iter().any(|id| id.ends_with(".lane_meta_stage")));
+        assert!(!ids1.iter().any(|id| id.ends_with(".pull_words")));
+        assert!(ids1.contains(&"test.expert_cache.1.bitsets".to_owned()));
+        assert!(ids1.contains(&"test.expert_cache.1.pull_area".to_owned()));
+        // Verify exact asymmetric pull_area bytes on GPU 0 vs GPU 1.
+        let pull_bytes = |comps: &[Component], gpu: u8| -> u64 {
+            comps
+                .iter()
+                .find_map(|c| match &c.kind {
+                    ComponentKind::Allocation { template, .. }
+                        if template.id == format!("test.expert_cache.{gpu}.pull_area") =>
+                    {
+                        Some(template.bytes)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(pull_bytes(&c0, 0), p0.pull_area_raw_bytes);
+        assert_eq!(pull_bytes(&c1, 1), p1.pull_area_raw_bytes);
         Ok(())
     }
 }
