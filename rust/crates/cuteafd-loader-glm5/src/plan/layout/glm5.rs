@@ -554,8 +554,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         else { geometry.resolve(options.host_cache_bytes, context, concurrency as u64, host.0, geometry.chunk_bytes())
             .context("invalid GLM host prefix geometry or quota")? };
     let mark_slots = if options.mimo_prefix_entries == 0 || mark_bytes == 0 { 0 } else {
-        options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            concurrency as u64, options.mimo_prefix_entries, mark_bytes, options.mimo_prefix_mark_bytes, quota > 0))
+        options.prefix_mark_slots(concurrency as u64, options.mimo_prefix_entries, mark_bytes, quota > 0)
     };
     let serving = ServingOwners { selector: SelectorOwners { location: Location::coordinator(0),
         capacity: decode_rows as usize, vocab: cfg.vocab_size, device_sampling: true },

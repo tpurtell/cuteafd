@@ -621,6 +621,11 @@ fn layout_for_experts(
             return empty(notes);
         }
     };
+    // The size of a mark does not depend on the rows of a unit.
+    if let Ok(cache) = inputs.model_cache(crate::families::hy4_flash::execution::PAGE_ROWS) {
+        opts.record_marks(sequences, opts.prefix_entries("hy4_flash"), cache.mark_bytes_per_slot as u64,
+            inputs.prefix_mark_slots as u64, inputs.host_prefix.quota_bytes > 0);
+    }
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Hy4-flash RTX expert onboarding unavailable: {reason}"));
     }

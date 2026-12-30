@@ -405,15 +405,7 @@ pub(super) fn layout(
         }
     };
     let host_active = host_quota.prefix_bytes > 0;
-    let mark_slots = opts.prefix_slots.unwrap_or_else(|| {
-        cuteafd_core::prefix::mark_slots_with_host(
-            slots,
-            prefix_entries,
-            mark_bytes,
-            opts.mimo_prefix_mark_bytes,
-            host_active,
-        )
-    });
+    let mark_slots = opts.prefix_mark_slots(slots, prefix_entries, mark_bytes, host_active);
     if !host_active {
         memory.notes.push(format!(
             "Ergo host prefix tier off: retains {mark_slots} exact prefix marks; \

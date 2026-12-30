@@ -218,6 +218,8 @@ pub struct Glm54Inputs {
     pub contexts: Vec<ContextLayout>,
     /// Snapshots of the window that a card keeps.
     pub mark_slots: usize,
+    /// What one of them counts for against the mark budget.
+    pub mark_bytes: u64,
     pub weight_load: Vec<Allocation>,
     pub draft: Option<Draft>,
     pub vision: Option<StillEncoder>,

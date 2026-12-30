@@ -37,6 +37,10 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
             "Use exact prefix. Retained host needs a quota that holds one exact conversation."),
     };
+    opts.record_marks(opts.resolved_concurrency("ernie55_flash"), opts.prefix_entries("ernie55_flash"),
+        crate::families::ernie55_flash::execution::TargetCacheGeometry::budget_mark_bytes(
+            &model.cfg, request.gpu_bytes.len(), request.drafter, request.formats),
+        request.prefix_mark_slots as u64, request.host_cache_enabled);
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,
         Err(error) => return refused(report, format!("ERNIE 5.5 Flash placement refused: {error}"),

@@ -151,6 +151,7 @@ pub(super) fn layout(
         opts.mimo_prefix_mark_bytes,
         host_stages_marks,
     );
+    opts.record_marks(slots as u64, entries, host_geom.mark_bytes, marks, host_stages_marks);
     if opts.kv_tier.is_enabled() {
         ensure!(
             marks > 0,

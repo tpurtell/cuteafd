@@ -129,6 +129,8 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
     };
     opts.apply_spark_capacities(&mut inputs.budgets);
+    opts.record_marks(sequences, opts.prefix_entries("inkling2"), inputs.prefix_mark_bytes, inputs.prefix_mark_slots as u64,
+        inputs.host_prefix.quota_bytes > 0);
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Inkling 2 RTX onboarding unavailable: {reason}"));
     }

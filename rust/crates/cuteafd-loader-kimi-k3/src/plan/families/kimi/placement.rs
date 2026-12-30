@@ -422,9 +422,8 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             return memory;
         }
     };
-    let legacy_marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-        opts.resolved_concurrency("kimi_k3"), opts.prefix_entries("kimi_k3"), geom.mark_bytes,
-        opts.mimo_prefix_mark_bytes, geom.host_tier_active(opts.host_cache_bytes, host_total, geom.chunk_bytes())));
+    let legacy_marks = opts.prefix_mark_slots(opts.resolved_concurrency("kimi_k3"), opts.prefix_entries("kimi_k3"),
+        geom.mark_bytes, geom.host_tier_active(opts.host_cache_bytes, host_total, geom.chunk_bytes()));
     for mut demand in mark_demands {
         let Some(bytes) = demand.bytes.checked_mul(legacy_marks) else {
             report.refuse_placement("Kimi mark reservation overflow".into(), "Reduce prefix retention.");

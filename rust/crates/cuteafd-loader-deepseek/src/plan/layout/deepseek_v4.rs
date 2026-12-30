@@ -361,6 +361,9 @@ fn v4_inputs(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     let mark_slots = if let Some(slots) = options.prefix_slots { slots }
         else { v4::mark_slots(&cfg, devices.len(), shape.prefill_rows,
             shape.native_layers, shape.concurrency, options.prefix_entries("deepseek_v4"), options.mimo_prefix_mark_bytes, host_marks)? };
+    let mark_bytes = crate::serving_capacity::deepseek_v4_cache_geometry(&cfg, devices.len(), shape.prefill_rows,
+        shape.native_layers)?.ranks.iter().map(|rank| rank.retained_mark_bytes).max().unwrap_or(0);
+    options.record_marks(shape.concurrency, options.prefix_entries("deepseek_v4"), mark_bytes, mark_slots, host_marks);
     let onboard = options.resolve_onboard(routed.routed_layers()).unwrap_or_else(v4::default_onboard);
     let tp2_workspace = if devices.len() == 2 && (options.tp2_dspark_experts || onboard.layers(routed.layers - routed.first_layer) != Some(0)) {
         crate::serving_capacity::deepseek_v4_tp2_workspace(catalog, options.workspace_manifest.as_deref(),

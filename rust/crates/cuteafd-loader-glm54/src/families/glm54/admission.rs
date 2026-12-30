@@ -184,6 +184,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         steps: (0..gpus).map(|gpu| launch.step_layout(gpu)).collect::<Result<_>>()?,
         contexts: (0..gpus).filter_map(|gpu| launch.context_layout(gpu).transpose()).collect::<Result<_>>()?,
         mark_slots: mark_slots.try_into()?,
+        mark_bytes: mark,
         // The experts, the tower and the drafter have loaders of their own.
         weight_load: MountLoad { fitq2_lanes: launch.card_staging_bytes()?, ..MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
             !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)? }.allocations("glm54.mount"),

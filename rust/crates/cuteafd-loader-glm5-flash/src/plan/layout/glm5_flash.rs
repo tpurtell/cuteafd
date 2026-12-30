@@ -280,9 +280,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let mark_budget_bytes = mark_rings.iter().try_fold(
             crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?,
             |sum, &rings| sum.checked_add(rings)).context("GLM Flash prefix mark overflow")?;
-        let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            options.glmf_mark_lanes.unwrap_or(sequences), options.prefix_entries("glm5_flash"),
-            mark_budget_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
+        let marks = options.prefix_mark_slots(options.glmf_mark_lanes.unwrap_or(sequences),
+            options.prefix_entries("glm5_flash"), mark_budget_bytes, options.host_cache_bytes != Some(0));
         let shared_replay = options.glmf_shared_replay
             || (options.glmf_auto_replay && cuteafd_core::launch_settings::glmf_replay_records(None, None, ranks, options.pool_tokens.filter(|&n| n > 0).is_none(), expert_world > 0).value == "shared");
         let shared = if shared_replay { crate::serving_capacity::glm_flash_kda_replay_bytes_rows(&cfg, cfg.layers, ranks, decode_rows)? } else { 0 };
@@ -432,9 +431,10 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             else { geometry.resolve(options.host_cache_bytes, context, sequences, host.0, geometry.chunk_bytes())
                 .context("invalid Flash host prefix geometry")? };
         if options.prefix_slots.is_none() {
-            inputs.mark_slots = cuteafd_core::prefix::mark_slots_with_host(
-                options.glmf_mark_lanes.unwrap_or(sequences), options.prefix_entries("glm5_flash"),
-                mark_budget_bytes, options.mimo_prefix_mark_bytes, quota > 0);
+            inputs.mark_slots = options.prefix_mark_slots(options.glmf_mark_lanes.unwrap_or(sequences),
+                options.prefix_entries("glm5_flash"), mark_budget_bytes, quota > 0);
+            // Marks in units of the pool have no arena that a budget could size.
+            if options.glmf_pool_marks { options.planned_marks.set(None); }
         }
         let mut process = glmf::admission::ProcessOwners::new(host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR));
         if fitq.is_none() && ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && core.projections.is_empty() {

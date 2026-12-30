@@ -423,8 +423,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             );
         }
         let host_stages_marks = host_active && !opts.kv_tier.is_enabled();
-        let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes, host_stages_marks));
+        let marks = opts.prefix_mark_slots(opts.resolved_concurrency(cfg.family_id()), entries, mark, host_stages_marks);
         if opts.kv_tier.is_enabled() {
             anyhow::ensure!(
                 marks > 0,

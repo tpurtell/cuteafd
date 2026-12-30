@@ -667,9 +667,11 @@ pub(crate) struct PlanArgs {
     /// Device positional-mark budget for --layout, MiB (with host retention, explicit
     /// `local`/`spark` and `auto -> local` keep 2 staging marks; DeepSeek V4.1 `auto -> spark`
     /// reserves the full host-off mark count, at least 2, so live Spark fallback to `off` retains
-    /// full GPU prefix snapshots).
-    #[arg(long, default_value_t = 2048)]
-    pub(crate) prefix_cache_mark_mib: u64,
+    /// full GPU prefix snapshots). Without it the plan starts from 2048 and may give the marks up to
+    /// a tenth of the KV pool more (a fifth where active requests need them); the server then gets
+    /// the budget this plan resolved.
+    #[arg(long)]
+    pub(crate) prefix_cache_mark_mib: Option<u64>,
     /// Whether prefix marks hold the DFlash2 drafter's context for --layout (matches serving).
     #[arg(long, value_name = "auto|on|off", default_value_t)]
     pub(crate) prefix_draft: cuteafd_core::prefix::PrefixDraft,

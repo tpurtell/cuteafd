@@ -291,6 +291,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         steps: (0..gpus).map(|gpu| launch.step_layout(gpu)).collect::<Result<_>>()?,
         states,
         mark_slots: mark_slots_usize,
+        mark_bytes: geometry.mark_bytes,
         weight_load,
         push: None,
         vision,

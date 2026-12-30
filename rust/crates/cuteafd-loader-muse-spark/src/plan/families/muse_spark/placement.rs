@@ -189,9 +189,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         }
     };
     let host_active = host_quota.prefix_bytes > 0;
-    let mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots,
-        opts.mimo_prefix_entries, mark_bytes,
-        opts.mimo_prefix_mark_bytes, host_active));
+    let mark_slots = opts.prefix_mark_slots(slots, opts.mimo_prefix_entries, mark_bytes, host_active);
     if !host_active {
         memory.notes.push(format!("Muse host prefix tier off: retains {mark_slots} exact prefix marks; \
             {} B/mark across {gpus} GPU(s), device mark budget {} B{}",

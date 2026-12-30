@@ -2911,15 +2911,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
     let retained_marks = if entries == 0 {
         0u64
     } else {
-        layout.prefix_slots.unwrap_or_else(|| {
-            cuteafd_core::prefix::mark_slots_with_host(
-                concurrency,
-                entries,
-                mark_stride,
-                layout.mimo_prefix_mark_bytes,
-                host_stages_marks,
-            )
-        })
+        layout.prefix_mark_slots(concurrency, entries, mark_stride, host_stages_marks)
     };
     if layout.kv_tier.is_enabled() {
         ensure!(

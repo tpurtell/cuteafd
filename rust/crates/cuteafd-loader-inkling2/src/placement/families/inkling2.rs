@@ -144,6 +144,8 @@ pub struct InklingInputs {
     pub prefix_mark_budget: u64,
     /// One combined-budget count, consumed by target and optional draft banks.
     pub prefix_mark_slots: usize,
+    /// What one of them counts for against the mark budget.
+    pub prefix_mark_bytes: u64,
     /// Per-rank target arenas (one per coordinator GPU).
     pub targets: Vec<CoordinatorWeights>,
     pub target_fp8_scratch: Vec<usize>,

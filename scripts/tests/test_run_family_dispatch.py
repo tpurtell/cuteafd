@@ -2116,6 +2116,10 @@ if os.environ.get("STUB_PLAN_EXL3_DECODE"):
     # A plan of a checkpoint with INT8 decode reports what EXL3_DECODE resolved to.
     decoded, why = os.environ["STUB_PLAN_EXL3_DECODE"].split("|")
     deployment["resolved_settings"]["exl3_decode"] = {"value": decoded, "provenance": why}
+if os.environ.get("STUB_PLAN_MARK_MIB") and value("--prefix-cache-mark-mib") is None:
+    # Without a set budget a plan may give prefix marks a part of the pool.
+    budget, why = os.environ["STUB_PLAN_MARK_MIB"].split("|")
+    deployment["resolved_settings"]["prefix_cache_mark_mib"] = {"value": int(budget), "provenance": why}
 if family == "glm5_flash":
     deployment["replay_records"] = report["replay_records"] = deployment["resolved_settings"]["replay_records"]["value"]
 deployment.update(json.loads(os.environ["STUB_DEPLOYMENT_OVERRIDES"]))
@@ -5389,6 +5393,64 @@ def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, laun
         result = launch(tmp_path / name, key)
         assert result.returncode == 0, result.stderr
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
+# One plain launch of every family: those of the two tests above, and the rest.
+MARK_LAUNCHES = {param.id: param.values[0] for test in (test_the_shared_start_snapshot_is_on_unless_turned_off,
+                                                        test_the_shared_start_snapshot_waits_for_a_hardware_run)
+                 for param in test.pytestmark[0].args[1]} | {
+    "glm5_flash": lambda path, extra: _family_launch_result(path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + extra),
+    "mimo_v2": lambda path, extra: _family_launch_result(path, SPLIT_CONFIGS["mimo_flash"], "test/mimo", EXL3_PREFILL_KEYS + extra),
+    "glm5": lambda path, extra: _family_launch_result(path, _kv_kind_config("glm5"), "test/glm5", EXL3_PREFILL_KEYS + extra),
+    "mistral_large4": lambda path, extra: _family_launch_result(path, ML4_CONFIG, "test/ml4", EXL3_PREFILL_KEYS + extra),
+    "glm54": lambda path, extra: _glm54_launch(path, "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n" + extra)[0],
+    "qwen4": lambda path, extra: _family_launch_result(path, SPLIT_CONFIGS["qwen4"], "test/qwen4", EXL3_PREFILL_KEYS + extra),
+    "qwen3_5": lambda path, extra: _family_launch_result(
+        path, DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=1\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra, extra_args=("--wip", "marks"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0}),
+    "hy4_flash": lambda path, extra: _kv_lane_launch(path, "hy4_flash", extra),
+    "deepseek_v41": lambda path, extra: _family_launch_result(
+        path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash", "SPARK_COUNT=4\nVISION=off\n" + extra,
+        extra_args=("--wip", "marks")),
+}
+
+
+def test_every_family_with_a_prefix_cache_has_a_mark_budget_launch() -> None:
+    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
+    families = re.search(r"^case \$family in\n  ([a-z0-9_|]+)\)\n    # DeepSeek V4.1 validates", launcher, re.M)[1].split("|")
+    assert set(MARK_LAUNCHES) == {*families, "mistral_large4", "deepseek_v41"}, "Mistral Large 4 is a glm5 launch"
+
+
+@pytest.mark.parametrize("family", sorted(MARK_LAUNCHES))
+def test_plan_and_server_get_the_same_mark_budget(tmp_path: Path, family: str) -> None:
+    """#1633: a set PREFIX_CACHE_MARK_MIB, 0 included, reaches both as it is. Without one the plan is asked without, and
+    the server gets what the plan made of it. A V4.1 plan never raises it, so that launch passes nothing on."""
+    for name, key, planned, passed in (
+            ("default", "PREFIX_CACHE_MARK_MIB=2048\n", "4629|auto", ["2048"]), ("none", "PREFIX_CACHE_MARK_MIB=0\n", "4629|auto", ["0"]),
+            ("raised", "", "4629|auto: 82 prefix marks instead of 36", [] if family == "deepseek_v41" else ["4629"]), ("unset", "", "", [])):
+        with pytest.MonkeyPatch.context() as patch:
+            launch = _family_launch_result
+            patch.setitem(globals(), "_family_launch_result", lambda *args, **more: launch(
+                *args, **{**more, "extra_env": {**(more.get("extra_env") or {}), "STUB_PLAN_MARK_MIB": planned}}))
+            result = MARK_LAUNCHES[family](tmp_path / name, key)
+        assert result.returncode == 0, (name, result.stderr)
+        serve, = _coordinator_launches(result.stderr)
+        assert [serve[i + 1] for i, word in enumerate(serve) if word == "--prefix-cache-mark-mib"] == passed, name
+        plans = _deployment_plans(result)
+        assert plans
+        for plan in plans:
+            asked = [plan[i + 1] for i, word in enumerate(plan) if word == "--prefix-cache-mark-mib"]
+            assert asked == (passed if key else []), (name, plan)
+        line = "PREFIX_CACHE_MARK_MIB=auto -> 4629 (auto: 82 prefix marks instead of 36)"
+        assert (line in result.stderr) == (name == "raised" and family != "deepseek_v41"), (name, result.stderr)
+
+
+@pytest.mark.parametrize("family", ["nemochonk", "deepseek_v41"])
+def test_a_mark_budget_that_is_no_number_is_refused_before_anything_stops(tmp_path: Path, family: str) -> None:
+    result = MARK_LAUNCHES[family](tmp_path, "PREFIX_CACHE_MARK_MIB=auto\n")
+    assert result.returncode != 0 and "PREFIX_CACHE_MARK_MIB must be a number of MiB" in result.stderr, result.stderr
+    assert not _deployment_plans(result) and not _coordinator_launches(result.stderr)
+    _nothing_stopped(result)
 
 
 def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoint(tmp_path: Path) -> None:

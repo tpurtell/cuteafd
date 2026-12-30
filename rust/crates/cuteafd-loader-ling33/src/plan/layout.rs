@@ -205,6 +205,8 @@ fn with_sparks(
         draft: options.ling33_drafter_snapshot.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: options.ling33_draft_kv, sms: &sms, programs: &programs }),
         kv_tier: options.kv_tier,
     })?;
+    options.record_marks(sequences as u64, options.prefix_entries(ID), inputs.mark_bytes, inputs.mark_slots as u64,
+        inputs.host_prefix.quota_bytes > 0);
     fill(&launch, inputs, report, options, onboard)
 }
 

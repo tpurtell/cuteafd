@@ -15,6 +15,7 @@ pub mod fitq2;
 pub mod fitq_bank;
 pub mod fp8_prefill;
 pub mod layout;
+pub mod prefix_marks;
 pub mod rope;
 pub mod sidecar;
 pub mod spec;
