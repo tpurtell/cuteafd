@@ -381,6 +381,9 @@ impl PrefixFamily<RingSpan> for Prefix<'_> {
             })
             .collect()
     }
+    // `#1583`: `c.mark(slot)` holds the full positional mark buffer (`target + mark_rings`,
+    // matching `layout.mark_bytes`, validated fail-closed at `KV_TIER` startup), so vaulting
+    // `mark_segments` with `VaultedSnapshotMeta<RingSpan>` preserves DFlash2 drafter rings.
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
         self.caches
             .iter()

@@ -45,6 +45,8 @@ pub mod vault;
 mod tests;
 #[cfg(test)]
 mod serve_tests;
+#[cfg(test)]
+mod scheduler_mark_tests;
 
 pub use admission::{
     build_unqualified_work_warning, compute_spark_per_rank_leftover,
@@ -59,25 +61,25 @@ pub use driver::{
     WakeSignal, DEFAULT_SHUTDOWN_TIMEOUT, MAX_DRIVER_TIMEOUT,
 };
 pub use manager::{
-    ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting,
-    KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError, RestoreAdmission, RestoreState,
-    RestoringConversation, TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding,
-    VaultedSnapshot, VaultedUnit,
+    ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, EvictRollbackKind,
+    ExclusiveAccounting, KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError,
+    RestoreAdmission, RestoreState, RestoringConversation, TierFailureReport, UnreleasedVaultSlot,
+    VaultSlotBinding, VaultedSnapshot, VaultedUnit,
 };
 pub use marks::{
-    partition_host_budget_with_marks, InMemoryMarkSideVault, MarkPayloadHandle, MarkSideVault,
-    MarkVaultFault, MarkVaultStats, OwnedCudaMarkSideVault, SharedCudaMarkSideVault,
-    MARK_VAULT_ID,
+    desired_mark_slots_for_host_budget, partition_host_budget_with_marks, size_spark_mark_budget,
+    InMemoryMarkSideVault, MarkPayloadHandle, MarkSideVault, MarkVaultFault, MarkVaultStats,
+    OwnedCudaMarkSideVault, SharedCudaMarkSideVault, DEFAULT_MARK_SIZING_TOKENS, MARK_VAULT_ID,
 };
 pub use serve::{
     build_shared_kv_tier_runtime, build_shared_kv_tier_runtime_for_library,
     build_shared_kv_tier_runtime_with_spark, build_spark_kv_tier_runtime_with_engine,
-    default_spark_vault_limits, BeginRestoreOutcome, CudaPrefixHostVault, EvictStepResult,
-    KvTierPageMapper, KvTierRuntime, KvTierServingStats, OwnedCudaPrefixHostVault,
-    OwnedSparkServingVault, PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant,
-    ServingVault, SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport,
-    SparkKvTierFactoryConfig, SparkPrefixServingVault, StepProgressReport, VaultedPrefixMatch,
-    VaultedSnapshotMeta,
+    default_spark_vault_limits, verify_startup_allocation_receipts, BeginRestoreOutcome,
+    CudaPrefixHostVault, EvictStepResult, KvTierPageMapper, KvTierRuntime, KvTierServingStats,
+    KvTierStartupReceiptReport, OwnedCudaPrefixHostVault, OwnedSparkServingVault,
+    PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant, ServingVault,
+    SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport, SparkKvTierFactoryConfig,
+    SparkPrefixServingVault, StepProgressReport, VaultedPrefixMatch, VaultedSnapshotMeta,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,

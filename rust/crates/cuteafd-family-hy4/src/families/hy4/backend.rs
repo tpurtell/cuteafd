@@ -455,6 +455,10 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
                 library: self.library,
                 fallback_ddr5,
                 mark_host_ddr5: None,
+                explicit_host_budget: matches!(
+                    args.host_cache_bytes,
+                    crate::shared::prefix::budget::HostBudget::Bytes(_)
+                ),
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,

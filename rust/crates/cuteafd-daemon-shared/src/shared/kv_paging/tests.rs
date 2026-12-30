@@ -4199,6 +4199,7 @@ fn two_sixty_percent_returning_conversations_admitted_atomically_via_kv_reserve_
     for id in [1u64, 2] {
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: id,
                 kind: SnapshotKind::Turn,
                 last_use: id,
@@ -4321,6 +4322,7 @@ fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_rec
         });
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: 1,
                 kind: SnapshotKind::Prompt,
                 last_use: 1,
@@ -4372,6 +4374,7 @@ fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_rec
         });
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: 2,
                 kind: SnapshotKind::Turn,
                 last_use: 2,
@@ -4604,6 +4607,7 @@ fn nonblocking_restore_lets_active_requests_keep_stepping_uninterrupted() {
 
     let snap_id = coord
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: 9,
             kind: SnapshotKind::Turn,
             last_use: 1,
@@ -5278,10 +5282,13 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
         .unwrap());
     cache.release(&family, &p.pages).unwrap();
 
-    // Delay store ticket by 6 drives, poll budget = 1 (1 initial + 1 cancel poll -> still 4 left!).
+    // Delay store ticket by 12 drives (> default 8 polls): with poll budget = 1, the store MUST
+    // park on `ActiveEviction { inflight_tx: Some(_) }` and return `InProgress` (NOT roll back!).
+    // Then explicit cancellation (`cancel_active_eviction`) with poll budget = 1 reports
+    // `PendingCleanup` (never `DrainedClean`) while keeping source frame pinned & vault slot held!
     vault.push_fault(HostVaultFault::DelayNextTicket {
         vault_id: 0,
-        drives: 6,
+        drives: 12,
     });
     let leg_specs = [tx::StoreLegSpec {
         vault_id: 0,
@@ -5289,46 +5296,76 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
         format_tag: 1,
         subpage_rows: 64,
     }];
+    let mk_reqs = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange {
+                addr: 0,
+                bytes: 4096,
+            }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
     let out = coord
-        .evict_inactive_snapshot_to_vault(
-            &mut cache,
-            &family,
-            &mut vault,
-            None,
-            &leg_specs,
-            |_pages, legs| {
-                vec![VaultStoreReq {
-                    vault_id: legs[0].vault_id,
-                    slot: legs[0].slot,
-                    generation: legs[0].generation,
-                    bank_ranges: vec![DeviceRange {
-                        addr: 0,
-                        bytes: 4096,
-                    }],
-                    producer_ready_token: 0,
-                    device_id: 0,
-                }]
-            },
-            1,
-        )
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 1)
         .unwrap();
 
     assert!(
         matches!(
             out,
-            EvictOutcome::RolledBack {
-                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+            EvictOutcome::InProgress {
+                units_moved_this_step: 0,
+                units_moved_total: 0,
+                total_units: 1,
                 ..
             }
         ),
-        "poll budget exhaustion MUST report PendingCleanup (never quarantined: false), got {out:?}"
+        "delayed store exceeding per-step poll budget MUST park and return InProgress, got {out:?}"
     );
-    assert_eq!(coord.pending_cleanup_count(), 1);
+    assert!(
+        coord
+            .active_eviction()
+            .is_some_and(|a| a.inflight_tx.is_some()),
+        "in-flight eviction tx must be parked on ActiveEviction"
+    );
+    assert_eq!(coord.accounting().vault_writes_submitted, 1);
+    assert_eq!(coord.pending_cleanup_count(), 0);
     assert_eq!(
         cache.retained_entry_count(),
         1,
         "source snapshot must remain valid on card"
     );
+    assert!(
+        !coord.fences().is_recyclable(src_page, src_gen),
+        "source frame transport pin must remain live while parked store tx is in flight"
+    );
+    assert_eq!(
+        vault.vault_free_slots(0).unwrap(),
+        1,
+        "vault slot stays reserved while parked store tx is in flight"
+    );
+
+    // Resuming with poll budget = 1 advances the SAME parked tx (no resubmit / no restart from 0!).
+    let out2 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 1)
+        .unwrap();
+    assert!(matches!(out2, EvictOutcome::InProgress { .. }));
+    assert_eq!(
+        coord.accounting().vault_writes_submitted,
+        1,
+        "resuming parked store MUST NOT resubmit or restart from unit 0"
+    );
+
+    // Explicit cancellation while delayed store is still in flight MUST report PendingCleanup!
+    let cancel_out = coord.cancel_active_eviction(&mut vault, 1).unwrap();
+    assert!(
+        matches!(cancel_out, CancelOutcome::PendingCleanup { remaining_txs: 1 }),
+        "cancelling unfinished store MUST report PendingCleanup (never quarantined: false), got {cancel_out:?}"
+    );
+    assert_eq!(coord.pending_cleanup_count(), 1);
     assert!(
         !coord.fences().is_recyclable(src_page, src_gen),
         "source frame transport pin must remain live while tx drains in pending_cleanup"
@@ -5340,7 +5377,7 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
     );
 
     // Poll cleanup until the delayed store ticket drains cleanly -> pin & slot both released!
-    for _ in 0..8 {
+    for _ in 0..16 {
         let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
         if rep.remaining == 0 {
             assert_eq!(rep.drained_clean, 1);
@@ -5350,6 +5387,34 @@ fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cle
     assert_eq!(coord.pending_cleanup_count(), 0);
     assert!(coord.fences().is_recyclable(src_page, src_gen));
     assert_eq!(vault.vault_free_slots(0).unwrap(), 2);
+
+    // Also verify a delayed store (> 8 polls, e.g. 12 drives with poll budget = 8) parks on tick 1
+    // and completes cleanly on tick 2 without restarting or resubmitting!
+    vault.push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 12,
+    });
+    let writes_before = coord.accounting().vault_writes_submitted;
+    let tick1 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(tick1, EvictOutcome::InProgress { .. }));
+    assert!(coord.active_eviction().is_some_and(|a| a.inflight_tx.is_some()));
+    assert_eq!(coord.accounting().vault_writes_submitted, writes_before + 1);
+    let tick2 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(
+        matches!(tick2, EvictOutcome::MovedToVault { units_moved: 1, .. }),
+        "tick 2 must complete parked store without restarting, got {tick2:?}"
+    );
+    assert_eq!(
+        coord.accounting().vault_writes_submitted,
+        writes_before + 1,
+        "completed multi-tick delayed store must submit exactly once"
+    );
+    assert_eq!(cache.retained_entry_count(), 0);
+    assert_eq!(coord.vaulted_snapshots().len(), 1);
 }
 
 
@@ -5563,6 +5628,7 @@ fn partial_multi_unit_restore_failure_invalidates_snapshot_and_reclaims_slots_sa
     }
     let snap2 = coord2
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: 43,
             kind: SnapshotKind::Turn,
             last_use: 1,
@@ -5747,6 +5813,7 @@ fn restore_uses_explicit_pages_per_unit_stride_with_extra_frontier_pages_no_shif
 
     let snap_id = coord
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: 70,
             kind: SnapshotKind::Turn,
             last_use: 1,
@@ -5872,6 +5939,7 @@ fn restore_admission_rejects_duplicate_conversation_id_and_concurrent_snapshot_p
     for id in [1u64, 2] {
         coord
             .record_vaulted_snapshot(VaultedSnapshot {
+                shared_prefix: None,
                 snapshot_id: id,
                 kind: SnapshotKind::Turn,
                 last_use: id,
@@ -6507,23 +6575,18 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         let ev = coord
             .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
             .unwrap();
-        assert!(matches!(
-            ev,
-            EvictOutcome::RolledBack {
-                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
-                ..
-            }
-        ));
-        assert_eq!(coord.pending_cleanup_held_pages(), vec![src_page]);
-        assert_eq!(cache.pool().refs(src_page), 2, "snapshot + pending store DMA ref");
+        assert!(matches!(ev, EvictOutcome::InProgress { .. }));
+        assert!(coord.active_eviction().is_some_and(|a| a.inflight_tx.is_some()));
+        assert_eq!(cache.pool().refs(src_page), 2, "snapshot + parked store DMA ref");
 
-        // Force cache pressure: evict ALL snapshots via `clear` and try to allocate all 3 pages!
+        // Force cache pressure: evict ALL snapshots via `clear` while store DMA is parked, and try
+        // to allocate all 3 pages!
         cache.clear(&family).unwrap();
         assert_eq!(cache.retained_entry_count(), 0);
         assert_eq!(
             cache.pool().refs(src_page),
             1,
-            "pending store DMA ref MUST keep source page allocated after snapshot eviction"
+            "parked store DMA ref MUST keep source page allocated after snapshot eviction"
         );
         assert_eq!(cache.pool().generation(src_page), src_gen, "generation must not bump");
         assert_eq!(cache.pool().free(), 2, "source page MUST NOT return to RefPagePool free list");
@@ -6531,6 +6594,21 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
             cache.admit_cold(&family, 192, 192, |pages| CpuPlacement { pages }).is_err(),
             "RefPagePool must not recycle source page while store DMA is live"
         );
+
+        // Next eviction step sees snapshot vanished -> cancels cleanly into `pending_cleanup`
+        // while continuing to pin `src_page` until DMA drains!
+        let ev_cancel = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
+        assert!(matches!(
+            ev_cancel,
+            EvictOutcome::RolledBack {
+                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+                ..
+            }
+        ));
+        assert_eq!(coord.pending_cleanup_held_pages(), vec![src_page]);
+        assert_eq!(cache.pool().refs(src_page), 1);
 
         // Drain store to quiescent completion -> NOW source page is cleanly released!
         for _ in 0..8 {
@@ -6583,15 +6661,20 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         let ev = coord
             .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
             .unwrap();
+        assert!(matches!(ev, EvictOutcome::InProgress { .. }));
+        cache.clear(&family).unwrap();
+        assert_eq!(cache.pool().refs(src_page), 1);
+
+        let ev_cancel = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
         assert!(matches!(
-            ev,
+            ev_cancel,
             EvictOutcome::RolledBack {
                 outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
                 ..
             }
         ));
-        cache.clear(&family).unwrap();
-        assert_eq!(cache.pool().refs(src_page), 1);
 
         let mut final_rep = CleanupPollReport::default();
         for _ in 0..8 {
@@ -6611,10 +6694,11 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         assert!(coord.fences().is_quarantined(src_page, src_gen));
     }
 
-    // (b) Immediate full-vault retry while a store is pending in `pending_cleanup`!
+    // (b) Immediate full-vault retry while a cancelled store is pending in `pending_cleanup`!
     //     Use a 96-token snapshot (1 complete 64-tok unit on `src_page` + 32-tok partial tail on
     //     `tail_page`) against a 1-slot vault so:
-    //     1. Unit 0 (`src_page`) parks in `pending_cleanup`, occupying the ONLY vault slot (`free=0`).
+    //     1. Unit 0 (`src_page`) starts async store (`InProgress`) and then cancels into
+    //        `pending_cleanup`, occupying the ONLY vault slot (`free=0`).
     //     2. Immediate retry sees `tail_page` still snapshot-only, picks the snapshot, and drops
     //        it cleanly (`DroppedCleanly` -> `cache.evict_snapshot`)!
     //     3. `tail_page` (no DMA) frees cleanly, while `src_page` (LIVE STORE DMA!) STAYS PINNED
@@ -6654,12 +6738,11 @@ fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_fu
         let ev1 = coord
             .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
             .unwrap();
+        assert!(matches!(ev1, EvictOutcome::InProgress { .. }));
+        let cancel_ev1 = coord.cancel_active_eviction(&mut vault, 1).unwrap();
         assert!(matches!(
-            ev1,
-            EvictOutcome::RolledBack {
-                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
-                ..
-            }
+            cancel_ev1,
+            CancelOutcome::PendingCleanup { remaining_txs: 1 }
         ));
         assert_eq!(vault.vault_free_slots(0).unwrap(), 0, "vault is now full");
         assert_eq!(cache.pool().refs(src_page), 2);
@@ -7806,6 +7889,7 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
     });
     let orig_tokens = seq_tokens(100, 128);
     let orig_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 77,
         kind: SnapshotKind::Turn,
         last_use: 1,
@@ -7831,6 +7915,7 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
     assert_eq!(orig_id, 77);
 
     let rogue = |snap_id: u64| VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: snap_id,
         kind: SnapshotKind::Prompt,
         last_use: 99,
@@ -8095,6 +8180,7 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
         max_evict_units_per_step: 4,
     });
     let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 88,
         kind: SnapshotKind::Turn,
         last_use: 1,
@@ -8200,6 +8286,7 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     // and return the rejected snapshot intact!
     let detached_dup = coord
         .record_vaulted_snapshot(VaultedSnapshot {
+            shared_prefix: None,
             snapshot_id: snap_id,
             kind: SnapshotKind::Turn,
             last_use: 2,
@@ -8270,6 +8357,7 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     stx2.poll(&mut vault, &mut fences)?;
     assert!(stx2.is_committed());
     let snap2 = coord.record_vaulted_snapshot(VaultedSnapshot {
+        shared_prefix: None,
         snapshot_id: 89,
         kind: SnapshotKind::Prompt,
         last_use: 1,
@@ -8302,5 +8390,316 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     assert_eq!(coord.retry_unreleased_vault_slots(&mut vault)?, 1);
     assert_eq!(coord.unreleased_vault_slot_count(), 0);
     assert_eq!(vault.vault_free_slots(0)?, 4);
+    Ok(())
+}
+
+/// `#53410` `[IMPORTANT] #3` + `[NIT] #10`:
+/// Claude `#53988` `[IMPORTANT] #2` & OCR `#5593` #4 + `[NIT] #5`:
+/// - Under BOTH `ReuseRule::EXACT` AND `ReuseRule::paged(64)`, a Turn sharing pages with its
+///   retained Prompt NEVER retires the Prompt (because Landing 1's vault only matches whole
+///   vaulted snapshots — retiring the Prompt would force regenerates and branches at the Prompt
+///   to miss cold!).
+/// - Once the Prompt is no longer sharing (e.g. replaced/evicted from the Prompt bank), the sole-
+///   owner Turn vaults cleanly across multi-step eviction, and a mid-eviction third-party fork
+///   rolls back cleanly without losing either snapshot.
+#[test]
+fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanly()
+-> Result<(), KvPagingError> {
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_store = |pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange {
+                addr: u64::from(pages[0]) * 4096,
+                bytes: 4096,
+            }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // Case 1 & 2: Under BOTH `ReuseRule::EXACT` and `ReuseRule::paged(64)`, evicting a Turn that
+    // shares pages with its Prompt MUST keep the Prompt intact so exact regenerate (with retained
+    // `After` logits!) AND branch at the Prompt both hit 100% of the Prompt.
+    for rule in [
+        cuteafd_core::prefix::ReuseRule::EXACT,
+        cuteafd_core::prefix::ReuseRule::paged(64),
+    ] {
+        let mut family = CpuTestFamily::new(64, 8);
+        family.layout.rule = rule;
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: true },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts)?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let prompt = seq_tokens(10, 64);
+        let mut turn = prompt.clone();
+        turn.extend(seq_tokens(11, 64));
+        let p = cache
+            .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        family.override_commit = Some(64);
+        assert!(
+            cache
+                .capture(
+                    &family,
+                    SnapshotKind::Prompt,
+                    &prompt,
+                    &p,
+                    After { logits: Some(std::sync::Arc::from([0.5f32, 1.5])), greedy: Some(7) },
+                )
+                .unwrap()
+        );
+        family.override_commit = Some(128);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        // Evict strictly from Turn bank: Prompt MUST NOT be dropped!
+        let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+        let turn_id = cache.oldest_entry_in_bank(SnapshotKind::Turn, None).unwrap();
+        assert_eq!((cache.pool().free(), cache.pool().refs(p.pages[0])), (6, 2));
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        let EvictOutcome::MovedToVault {
+            snapshot_id, evicted_entry, units_moved: 1, vault_lru_dropped: 0,
+        } = ev else {
+            panic!("expected one private Turn unit to move, got {ev:?}");
+        };
+        assert_eq!(evicted_entry, turn_id);
+        let snap = &coord.vaulted_snapshots()[&snapshot_id];
+        assert_eq!(snap.kind, SnapshotKind::Turn);
+        assert_eq!(snap.tokens, turn);
+        assert_eq!(snap.binding(), Some((anchor, 1)));
+        assert_eq!(snap.units.len(), 1);
+        assert_eq!(snap.units[0].logical_unit_idx, 1);
+        assert_eq!(vault.total_writes_submitted, 1);
+        assert_eq!(coord.accounting().card_clean_drops, 0);
+        assert_eq!(cache.pool().free(), 7);
+        assert_eq!(cache.pool().refs(p.pages[0]), 1);
+        assert_eq!(cache.pool().refs(p.pages[1]), 0);
+        assert_eq!(cache.oldest_entry_in_bank(SnapshotKind::Prompt, None), Some(anchor));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Prompt),
+            1,
+            "rule {rule:?}: Prompt must remain intact when Turn shares its pages"
+        );
+        // Exact regenerate of Prompt hits all 64 tokens (with retained logits!).
+        assert_eq!(cache.peek(&prompt, false), 64);
+        assert_eq!(cache.peek(&prompt, true), 64);
+        // Branch at Prompt hits all 64 tokens!
+        let mut branch = prompt.clone();
+        branch.push(999);
+        assert_eq!(cache.peek(&branch, false), 64);
+        let fork = cache.admit(&family, &branch, 128, false, |pages| CpuPlacement { pages }).unwrap();
+        assert_eq!(fork.resume, 64);
+        assert_eq!(fork.placement.pages[0], p.pages[0]);
+        cache.release(&family, &fork.placement.pages).unwrap();
+        assert_eq!(coord.drop_lru_vault_snapshot(&mut vault)?, Some(snapshot_id));
+        assert_eq!(vault.vault_free_slots(0)?, 8);
+        assert_eq!(cache.peek(&branch, false), 64, "dropping the Turn cannot retire its Prompt");
+
+        // Without a private page, an exact Turn cannot be vaulted or replace its Prompt.
+        family.override_commit = Some(64);
+        let p = cache.admit(&family, &branch, 128, false, |pages| CpuPlacement { pages }).unwrap().placement;
+        assert!(cache.capture(&family, SnapshotKind::Turn, &prompt, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache, &family, &mut vault, Some(SnapshotKind::Turn), None, &leg_specs, mk_store, 8,
+        )?;
+        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
+        assert_eq!(cache.oldest_entry_in_bank(SnapshotKind::Prompt, None), Some(anchor));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(vault.total_writes_submitted, 1);
+        assert_eq!(cache.peek(&branch, false), 64);
+        // Now the surviving Prompt is sole owner of its page and can vault cleanly under pressure!
+        let ev_prompt = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Prompt),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev_prompt, EvictOutcome::MovedToVault { units_moved: 1, .. }));
+        assert_eq!(cache.pool().free(), 8);
+    }
+
+    // Paged reuse keeps both Prompt frontiers. Only the final private unit moves,
+    // and a subsequent fork has to reclaim card room without losing its anchor.
+    {
+        let mut family = CpuTestFamily::new(64, 6);
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        ).unwrap();
+        let layouts = [KvVaultLayout::new(2, 1, plain_page(64, 64), 1).unwrap()];
+        let mem = Arc::new(Mutex::new(vec![0xA5; 6 * 4096]));
+        let mut vault = HostDdr5Vault::new(&layouts, true, Some(mem))?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5, native_unit_rows: 64, max_evict_units_per_step: 1,
+            ..Default::default()
+        });
+        let turn = seq_tokens(150, 192);
+        let build = |pages| CpuPlacement { pages };
+        let p = cache.admit_cold(&family, 192, 192, build).unwrap().placement;
+        for (len, kind) in [(64, SnapshotKind::Prompt), (128, SnapshotKind::Prompt), (192, SnapshotKind::Turn)] {
+            family.override_commit = Some(len);
+            assert!(cache.capture(&family, kind, &turn[..len], &p, After::default()).unwrap());
+        }
+        let system = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+        let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, Some(system)).unwrap();
+        cache.release(&family, &p.pages).unwrap();
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache, &family, &mut vault, Some(SnapshotKind::Turn), Some(anchor), &leg_specs, mk_store, 8,
+        )?;
+        let EvictOutcome::MovedToVault { snapshot_id, units_moved: 1, .. } = ev else { panic!("{ev:?}") };
+        assert_eq!(coord.vaulted_snapshots()[&snapshot_id].binding(), Some((anchor, 2)));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 2);
+        assert_eq!(cache.pool().free(), 4);
+
+        let fill = seq_tokens(900, 256);
+        let p2 = cache.admit_cold(&family, 256, 256, build).unwrap().placement;
+        family.override_commit = Some(256);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &fill, &p2, After::default()).unwrap());
+        cache.release(&family, &p2.pages).unwrap();
+        assert_eq!(cache.pool().free(), 0);
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+        let lease = reserve.lease(192, 64, 1, 384).unwrap();
+        let forked = coord.restore_then_fork_step(
+            &mut cache, &family, &mut reserve, &[], &lease, false, 212, snapshot_id,
+            192, 256, &mut vault, build,
+            |logical, frames, legs| {
+                assert_eq!(logical, 2);
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id, slot: legs[0].slot, generation: legs[0].generation,
+                    dst_ranges: vec![(0, DeviceRange { addr: u64::from(frames[0].0) * 4096, bytes: 4096 })],
+                    device_id: 0,
+                }]
+            }, 8,
+        )?.expect("reclaim filler for suffix");
+        assert_eq!(&forked[..2], &p.pages[..2]);
+        assert_eq!(forked.len(), 4);
+        assert!(cache.has_vault_prefix(anchor, 2));
+        cache.release(&family, &forked).unwrap();
+        assert_eq!(cache.pool().free(), 4);
+    }
+
+    // Case 3: Sole-owner Turn (after Prompt bank replaces/evicts its Prompt) vaults cleanly across
+    // multi-step eviction, rolling back cleanly on a mid-eviction fork and completing infallibly.
+    {
+        let mut family = CpuTestFamily::new(64, 8);
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts)?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            max_evict_units_per_step: 1, // 2-unit Turn takes 2 steps!
+            ..Default::default()
+        });
+
+        let turn = seq_tokens(30, 128);
+        let p = cache
+            .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        family.override_commit = Some(128);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        let ev1 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev1, EvictOutcome::InProgress { units_moved_total: 1, .. }));
+
+        // Third-party request forks unit 0 -> Step 2 MUST roll back keeping Turn on card!
+        let mut fork_q = turn[..64].to_vec();
+        fork_q.push(999);
+        let fork = cache
+            .admit(&family, &fork_q, 128, false, |pages| CpuPlacement { pages })
+            .unwrap();
+        let ev2 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev2, EvictOutcome::RolledBack { .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 1);
+        cache.release(&family, &fork.placement.pages).unwrap();
+
+        // Complete cleanly across 2 steps.
+        let ev3 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev3, EvictOutcome::InProgress { units_moved_total: 1, .. }));
+        let ev4 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev4, EvictOutcome::MovedToVault { units_moved: 2, .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(cache.pool().free(), 8, "all pages freed cleanly at final flip");
+    }
     Ok(())
 }

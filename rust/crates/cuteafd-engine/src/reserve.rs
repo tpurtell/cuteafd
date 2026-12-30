@@ -102,6 +102,11 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// A finished holder whose placement will not grow further and only waits to release its
+    /// currently held pages (for example a deferred KV-tier capture waiting for bank/mark room).
+    pub fn finished(rows: usize) -> Self {
+        Self { prompt: rows, step: 0, end: rows, lifetime: rows, allowance: rows }
+    }
     pub fn prompt(&self) -> usize { self.prompt }
     pub fn step(&self) -> usize { self.step }
     /// The request's logical capacity: it finishes with `length` here.

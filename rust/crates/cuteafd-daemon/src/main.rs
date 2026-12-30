@@ -1158,8 +1158,8 @@ mod media_defaults_tests {
         }
 
         // `serve-qwen4` fails closed on native MTP (`--mtp > 0`), warm DFlash2
-        // (`--qwen4-moe-prefix-draft`), and `--local-experts` under Spark modes; cold DFlash2
-        // or `--mtp 0` succeeds cleanly.
+        // (`--prefix-draft on`), and `--local-experts` under Spark modes; cold DFlash2
+        // (`--prefix-draft auto|off`) or `--mtp 0` succeeds cleanly.
         for mode in ["spark", "spark-ddr5", "host-ddr5"] {
             let mut mtp_argv = vec![
                 "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
@@ -1172,6 +1172,27 @@ mod media_defaults_tests {
             let mtp_err = super::validate_command_host_cache_placement(&mtp_cmd)
                 .expect_err("serve-qwen4 --mtp 3 with enabled KV_TIER must fail closed");
             assert!(format!("{mtp_err:#}").contains("#1521") && format!("{mtp_err:#}").contains("MTP"), "{mtp_err:#}");
+
+            let mut auto_argv = vec![
+                "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", mode, "--prefix-draft", "auto",
+            ];
+            if mode != "host-ddr5" {
+                auto_argv.extend(["--peers", "10.55.0.1:19441"]);
+            }
+            let auto_cmd = super::cli::Cli::try_parse_from(auto_argv)?.command;
+            super::validate_command_host_cache_placement(&auto_cmd)?;
+            let super::cli::Commands::ServeQwen4(args) = &auto_cmd else {
+                panic!("expected ServeQwen4 command");
+            };
+            assert!(
+                !args.prefix.keeps_draft_for("qwen4_moe"),
+                "serve-qwen4 --kv-tier {mode} --prefix-draft auto must resolve keeps_draft_for(qwen4_moe) == false"
+            );
+            assert!(
+                args.prefix.keeps_draft_for("lfm3"),
+                "LFM3 (rings vaulted in mark) keeps PREFIX_DRAFT=auto enabled under KV_TIER={mode}"
+            );
 
             let mut warm_argv = vec![
                 "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",

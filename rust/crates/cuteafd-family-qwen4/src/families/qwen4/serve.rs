@@ -191,7 +191,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
     engine_args.elastic_vmm_config = args.api.sidecar.elastic_vmm_config();
-    if args.prefix.keeps_draft() { engine_args.keep_rings()?; }
+    if args.prefix.keeps_draft_for(family) { engine_args.keep_rings()?; }
     if kv_tier_mode.is_enabled() {
         anyhow::ensure!(
             engine_args.mark_ring_bytes == 0,
@@ -617,6 +617,10 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
                 library: self.engine.library,
                 fallback_ddr5,
                 mark_host_ddr5,
+                explicit_host_budget: matches!(
+                    args.host_cache_bytes,
+                    crate::shared::prefix::budget::HostBudget::Bytes(_)
+                ),
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,
@@ -1110,5 +1114,48 @@ mod bucket_vision_intent_tests {
         assert!(requested_vision_off(Off, Some(Rtx(None))).is_err());
         assert!(requested_vision_off(Rtx(Some(0)), Some(Rtx(Some(1)))).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn qwen4_prefix_draft_auto_resolves_off_under_kv_tier_while_on_stays_enabled() {
+        use clap::Parser;
+        use cuteafd_core::prefix::PrefixDraft;
+        use cuteafd_daemon_shared::shared::prefix::{KvTierModeArg, PrefixArgs};
+
+        #[derive(Parser)]
+        struct PrefixCli {
+            #[command(flatten)]
+            prefix: PrefixArgs,
+        }
+
+        // Default Qwen4 MoE launch with KV_TIER=off keeps PREFIX_DRAFT=auto active.
+        let off = PrefixCli::parse_from(["serve-qwen4"]);
+        assert_eq!(off.prefix.kv_tier, KvTierModeArg::Off);
+        assert_eq!(off.prefix.prefix_draft, PrefixDraft::Auto);
+        assert!(off.prefix.keeps_draft_for("qwen4_moe"));
+
+        // With KV_TIER enabled, Qwen4 MoE (draft rings not vaulted) resolves PREFIX_DRAFT=auto to
+        // off (cold DFlash2) matching `cuteafd plan`, while explicit `on` still resolves true so
+        // startup validation fails closed.
+        for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+            let auto = PrefixCli::parse_from(["serve-qwen4", "--kv-tier", mode]);
+            assert_eq!(auto.prefix.prefix_draft, PrefixDraft::Auto);
+            assert!(
+                !auto.prefix.keeps_draft_for("qwen4_moe"),
+                "KV_TIER={mode} with default PREFIX_DRAFT=auto must resolve off for cold DFlash2"
+            );
+
+            let explicit_on = PrefixCli::parse_from([
+                "serve-qwen4",
+                "--kv-tier",
+                mode,
+                "--prefix-draft",
+                "on",
+            ]);
+            assert!(
+                explicit_on.prefix.keeps_draft_for("qwen4_moe"),
+                "KV_TIER={mode} with explicit PREFIX_DRAFT=on must stay true so startup fails closed"
+            );
+        }
     }
 }

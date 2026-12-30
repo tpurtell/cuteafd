@@ -3971,3 +3971,224 @@ fn staging_mark_slot_lifecycle_and_mark_bearing_kv_tier_spec_contract() {
     with_draft.draft_page_bytes = 1024;
     assert!(validate_family_kv_tier_spec(&spec, with_draft).is_err());
 }
+
+/// `#53410` `[IMPORTANT] #2, #3, #5` + `[NIT] #9` + `#53988` `[IMPORTANT] #2`:
+/// - `eviction_count()` matches `stats().evictions` in O(1); `note_capture_skip()` increments `capture_skips`.
+/// - `is_sole_entry_owner_at` handles `held_dma_pages`, missing DMA refs, prefix forks, and bounds.
+/// - `is_sole_owner_of_pages` rejects any Turn sharing pages with a retained Prompt under EVERY
+///   `ReuseRule` (`EXACT`, `V41`, and `paged(ROWS)`), preserving Prompts that the vault cannot serve,
+///   and accepts the Turn once it is the sole owner of its pages.
+/// - `set_kv_tier_active_eviction` / `set_kv_tier_defer_card_eviction` mark `settled() == false`
+///   and prevent `make_room_for` from evicting the in-flight eviction victim (or any snapshot while
+///   deferring card eviction).
+#[test]
+fn kv_tier_cache_helpers_ownership_superseded_rules_and_eviction_protection() {
+    // 1. `eviction_count()`, `note_capture_skip()`, and `is_sole_entry_owner_at` (including `held_dma_pages`).
+    {
+        let fake = Fake::new(16, 4, 8);
+        let mut pc = cache(&fake, 4, 0);
+        assert_eq!(pc.eviction_count(), 0);
+        let t1 = seq(10, 2 * ROWS);
+        let (_, _, p1) = serve(&mut pc, &fake, 0, &t1, &[], 4 * ROWS);
+        pc.release(&fake, &p1.pages).unwrap();
+        let victim = pc.freeing_victim_snapshot(None).expect("victim");
+        assert!(pc.is_sole_entry_owner_at(victim.id, &victim.pages, 0..2, &[]));
+        assert!(!pc.is_sole_entry_owner_at(victim.id, &victim.pages, 0..3, &[]));
+        assert!(!pc.is_sole_entry_owner_at(victim.id + 99, &victim.pages, 0..1, &[]));
+
+        // Retaining page 0 for live DMA adds 1 pool ref: `is_sole_entry_owner_at` MUST reject
+        // when `held_dma_pages` omits it and accept when `held_dma_pages` accounts for it!
+        pc.retain_pages_for_dma(&[victim.pages[0]]).unwrap();
+        assert!(
+            !pc.is_sole_entry_owner_at(victim.id, &victim.pages, 0..2, &[]),
+            "unaccounted DMA ref must fail sole-owner check"
+        );
+        assert!(
+            pc.is_sole_entry_owner_at(victim.id, &victim.pages, 0..2, &[victim.pages[0]]),
+            "explicitly accounted held_dma_pages must pass sole-owner check"
+        );
+
+        // A live request forking `victim` adds a third-party ref on page 0 -> MUST fail even with DMA accounted!
+        let mut t1_ext = t1.clone();
+        t1_ext.push(999);
+        let fork = pc
+            .admit(&fake, &t1_ext, 3 * ROWS, false, |pages| Placement {
+                pages,
+                ring: 1,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap();
+        assert_eq!(fork.resume, 2 * ROWS);
+        assert!(
+            !pc.is_sole_entry_owner_at(victim.id, &victim.pages, 0..1, &[victim.pages[0]]),
+            "live fork ref on unit 0 must immediately fail sole-owner check"
+        );
+        pc.release(&fake, &fork.placement.pages).unwrap();
+        pc.release_dma_pages(&fake, &[victim.pages[0]]).unwrap();
+        assert!(pc.is_sole_entry_owner_at(victim.id, &victim.pages, 0..2, &[]));
+
+        pc.note_capture_skip();
+        assert_eq!(pc.stats().capture_skips, 1);
+        assert!(pc.evict_snapshot(&fake, victim.id).unwrap());
+        assert_eq!(pc.eviction_count(), 1);
+        assert_eq!(pc.eviction_count(), pc.stats().evictions);
+    }
+
+    // 2. `is_sole_owner_of_pages`: EVERY `ReuseRule` (`EXACT`, `V41`, AND `paged(ROWS)`) must
+    //    keep Prompts intact — a Turn sharing pages with its Prompt is NOT sole owner until the
+    //    Prompt is no longer sharing those pages!
+    for (rule, markless) in [
+        (ReuseRule::EXACT, false),
+        (ReuseRule::V41, false),
+        (ReuseRule::paged(ROWS), true),
+    ] {
+        let mut fake = Fake::new(24, 4, if markless { 0 } else { 8 });
+        fake.rule = rule;
+        fake.markless = markless;
+        let mut pc = cache(&fake, 4, 0);
+        let prompt = seq(20, 2 * ROWS);
+        let reply = seq(21, ROWS);
+        let (_, _, p) = serve(&mut pc, &fake, 0, &prompt, &reply, 4 * ROWS);
+        pc.release(&fake, &p.pages).unwrap();
+        let turn_v = pc
+            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+            .expect("turn victim");
+        assert!(
+            !pc.is_sole_owner_of_pages(&turn_v, &turn_v.pages),
+            "rule {rule:?}: Turn sharing pages with retained Prompt must NOT claim sole ownership"
+        );
+        let prompt_v = pc
+            .freeing_victim_snapshot_in_bank(SnapshotKind::Prompt, None)
+            .expect("prompt victim");
+        assert!(pc.evict_snapshot(&fake, prompt_v.id).unwrap());
+        let turn_sole = pc
+            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+            .expect("sole turn victim");
+        assert!(
+            pc.is_sole_owner_of_pages(&turn_sole, &turn_sole.pages),
+            "rule {rule:?}: once Prompt is gone, Turn is sole owner of all its pages"
+        );
+        assert!(!pc.is_sole_owner_of_pages(&turn_sole, &[]));
+    }
+
+    // 4. Active-eviction protection and `kv_tier_defer_card_eviction` in `make_room_for` + `settled()`.
+    {
+        let fake = Fake::new(4, 4, 8);
+        let mut pc = cache(&fake, 4, 0);
+        let t1 = seq(60, 2 * ROWS);
+        let t2 = seq(70, 2 * ROWS);
+        let (_, _, p1) = serve(&mut pc, &fake, 0, &t1, &[], 2 * ROWS);
+        pc.release(&fake, &p1.pages).unwrap();
+        let (_, _, p2) = serve(&mut pc, &fake, 1, &t2, &[], 2 * ROWS);
+        pc.release(&fake, &p2.pages).unwrap();
+        assert_eq!(pc.pool().free(), 0);
+        assert!(pc.settled());
+
+        let oldest = pc.freeing_victim_snapshot(None).expect("oldest");
+        pc.set_kv_tier_active_eviction(Some(oldest.id));
+        assert!(!pc.settled(), "active KV-tier eviction marks cache non-settled");
+
+        // `make_room_for(2)` MUST skip `oldest` (evicting `t2` instead)!
+        assert!(pc.make_room(&fake, 2, None).unwrap());
+        assert!(
+            pc.evictable_snapshot_by_id(oldest.id).is_some(),
+            "protected active-eviction entry must stay intact when another victim frees room"
+        );
+        // Asking for 4 pages (more than free=2) MUST NOT evict `oldest` -> returns `Ok(false)`!
+        assert!(!pc.make_room(&fake, 4, None).unwrap());
+        assert!(pc.evictable_snapshot_by_id(oldest.id).is_some());
+
+        // With `kv_tier_defer_card_eviction = true`, `make_room` never evicts ANY entry.
+        pc.set_kv_tier_active_eviction(None);
+        assert!(pc.settled());
+        pc.set_kv_tier_defer_card_eviction(true);
+        assert!(!pc.settled());
+        assert!(pc.make_room(&fake, 2, None).unwrap(), "already-free pages still succeed");
+        assert!(!pc.make_room(&fake, 4, None).unwrap(), "short pages defer without evicting");
+        assert!(pc.evictable_snapshot_by_id(oldest.id).is_some());
+        pc.set_kv_tier_defer_card_eviction(false);
+        assert!(pc.settled());
+    }
+}
+
+#[test]
+fn vault_prefix_rebind_accepts_the_last_physical_page_with_reserved_ids() {
+    let fake = Fake::pooled(MARK_PAGES + 1, 2);
+    let mut pc = cache(&fake, 4, 0);
+    // Hold the low IDs until the prompt gets the highest one, then free them for its mark.
+    let build = |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 };
+    let held = pc.admit_cold(&fake, MARK_PAGES * ROWS, MARK_PAGES * ROWS, build).unwrap().placement;
+    let mut prompt = pc.admit_cold(&fake, ROWS, ROWS, build).unwrap().placement;
+    pc.release(&fake, &held.pages).unwrap();
+    let page = prompt.pages[0];
+    assert_eq!(page as usize, pc.pool().total_pages() - 1);
+    assert!(page as usize >= pc.pool().capacity());
+    let tokens = seq(100, ROWS);
+    fake.forward(&mut prompt, &tokens).unwrap();
+    assert!(pc.capture(&fake, SnapshotKind::Prompt, &tokens, &prompt, After::default()).unwrap());
+    pc.release(&fake, &prompt.pages).unwrap();
+    let owner = pc.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+    assert_eq!(pc.find_vault_prefix(&[(page, pc.pool().generation(page))]), Some(owner));
+    assert_eq!(pc.find_vault_prefix(&[(pc.pool().total_pages() as u32, 0)]), None);
+    pc.clear(&fake).unwrap();
+}
+
+#[test]
+fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() {
+    let mut fake = Fake::new(24, 4, 0);
+    fake.rule = ReuseRule::paged(ROWS);
+    fake.markless = true;
+    let mut pc = cache(&fake, 8, 0);
+    let root = seq(10, 2 * ROWS);
+    let a = [root.clone(), seq(100, 2 * ROWS)].concat();
+    let b = [root, seq(200, 2 * ROWS)].concat();
+    let (_, _, pa) = serve(&mut pc, &fake, 0, &a, &[], a.len());
+    pc.release(&fake, &pa.pages).unwrap();
+    let owner = pc.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+    let (resume, _, pb) = serve(&mut pc, &fake, 1, &b, &[], b.len());
+    assert_eq!(resume, 2 * ROWS);
+    let sibling = pc.oldest_entry_in_bank(SnapshotKind::Prompt, Some(owner)).unwrap();
+    let victim = pc.evictable_snapshot_by_id(owner).unwrap();
+    let plan = |pc: &PrefixCache<Shared>, width| {
+        let v = pc.evictable_snapshot_by_id(owner).unwrap();
+        pc.vault_move_plan(&v, &v.pages, width)
+    };
+    assert_eq!(&victim.pages[..2], &pb.pages[..2]);
+    assert_eq!(plan(&pc, 2), Some(Some((sibling, 2))));
+    assert!(plan(&pc, 4).is_none(), "cannot split a native unit");
+    pc.retain_pages_for_dma(&victim.pages[3..4]).unwrap();
+    assert!(plan(&pc, 2).is_none(), "DMA pins the private suffix");
+    pc.release_dma_pages(&fake, &victim.pages[3..4]).unwrap();
+    // Protect against an exact recapture during a store, even with spare bank slots.
+    pc.set_kv_tier_active_eviction(Some(owner));
+    pc.set_kv_tier_eviction_anchor(Some(sibling));
+    assert!(!pc.capture(&fake, SnapshotKind::Prompt, &b, &pb, After::default()).unwrap());
+    assert!(pc.has_vault_prefix(sibling, 2));
+    pc.set_kv_tier_active_eviction(None);
+    let frames: Vec<_> = pb.pages[..2].iter().map(|&p| (p, pc.pool().generation(p))).collect();
+    assert!(pc.find_vault_prefix(&frames).is_some());
+    let mut stale = frames.clone();
+    stale[1].1 = stale[1].1.wrapping_add(1);
+    assert_eq!(pc.find_vault_prefix(&stale), None, "every generation must match");
+    stale = frames.clone();
+    stale.reverse();
+    assert_eq!(pc.find_vault_prefix(&stale), None, "page order must match");
+    // Equal-sized siblings compete by recency, including traffic through the vault.
+    let third = [a[..2 * ROWS].to_vec(), seq(300, 2 * ROWS)].concat();
+    let (_, _, third_p) = serve(&mut pc, &fake, 2, &third, &[], third.len());
+    pc.release(&fake, &third_p.pages).unwrap();
+    let third_id = pc.retained_entry_ids().find(|&id| id != sibling && id != owner).unwrap();
+    assert_eq!(plan(&pc, 2), Some(Some((third_id, 2))));
+    assert!(!pc.has_vault_prefix(third_id, 5));
+    let restored = pc.admit_vault_restore(&fake, a.len(), a.len(), Some((sibling, 2)), |pages| Placement {
+        pages, ring: 3, len: 0, ring_from: 0,
+    }).unwrap().placement;
+    pc.release(&fake, &restored.pages).unwrap();
+    assert_eq!(plan(&pc, 2), Some(Some((sibling, 2))));
+    assert!(pc.evict_snapshot(&fake, third_id).unwrap());
+    assert!(pc.evict_snapshot(&fake, sibling).unwrap());
+    assert!(plan(&pc, 2).is_none(), "a running placement alone cannot anchor a restore");
+    pc.release(&fake, &pb.pages).unwrap();
+    assert_eq!(plan(&pc, 2), Some(None));
+}
