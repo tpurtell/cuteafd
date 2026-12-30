@@ -487,7 +487,7 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
         let cache = PrefixCache::new(
             layout,
             PrefixConfig {
-                entries: args.table_entries(&layout),
+                entries: args.table_entries(&layout, bank.mark_slots()),
                 mark_slots: bank.mark_slots(),
                 keep_logits: true,
                 min_tokens: args.prefix_cache_min_tokens,

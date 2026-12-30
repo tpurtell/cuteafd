@@ -558,7 +558,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(c, _)| c.bytes);
         let config = PrefixConfig {
-            entries: args.table_entries(&layout),
+            entries: args.table_entries(&layout, self.marks),
             mark_slots: self.marks,
             keep_logits: true,
             min_tokens: args.prefix_cache_min_tokens,

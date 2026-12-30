@@ -906,6 +906,88 @@ fn eviction_is_least_recent_prompt_first_and_admission_makes_room() {
     assert_eq!(cache.pool().free(), 20);
 }
 
+/// One request of a conversation, finished and released; what it resumed from.
+fn ask(cache: &mut PrefixCache<Shared>, fake: &Fake, prompt: &[u32], answer: &[u32]) -> usize {
+    let (resume, _, p) = serve(cache, fake, 0, prompt, answer, prompt.len() + answer.len());
+    cache.release(fake, &p.pages).unwrap();
+    resume
+}
+
+#[test]
+fn older_turns_and_the_unused_half_of_a_pair_go_before_what_a_conversation_needs() {
+    let (first, second, answer) = (seq(100, 20), seq(200, 20), seq(1000, 10));
+    let fake = Fake::new(256, 4, 4);
+    // Clients that leave the reasoning out go on from their prompts.
+    let mut kept = cache(&fake, 4, 0);
+    ask(&mut kept, &fake, &first, &answer);
+    ask(&mut kept, &fake, &second, &answer);
+    let next = [&first[..], &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &answer), 20);
+    let next = [&second[..], &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &answer), 20, "the second conversation kept its prompt, not its answer");
+    kept.clear(&fake).unwrap();
+    // One that sends it back goes on from its answers.
+    let mut kept = cache(&fake, 4, 0);
+    ask(&mut kept, &fake, &first, &answer);
+    let next = [&first[..], &answer, &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &answer), 30);
+    for base in [300, 400, 500] { ask(&mut kept, &fake, &seq(base, 20), &[]); }
+    let next = [&next[..], &answer, &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &[]), 45, "its last answer outlived its prompts");
+}
+
+#[test]
+fn an_older_turn_goes_before_another_conversations_only_mark() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 0);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    for base in [300, 100] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    assert_eq!(ask(&mut cache, &fake, &next(100), &[]), 20);
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut cache, &fake, &next(300), &[]), 20, "the least recently used mark is still there");
+}
+
+#[test]
+fn a_mark_that_two_conversations_use_is_not_an_older_turn() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 0);
+    let with = |base| [seq(100, 20), seq(base, 5)].concat();
+    ask(&mut cache, &fake, &seq(100, 20), &[]);
+    assert_eq!((ask(&mut cache, &fake, &with(200), &[]), ask(&mut cache, &fake, &with(300), &[])), (20, 20));
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(ask(&mut cache, &fake, &with(400), &[]), 20, "the shared start is still there");
+}
+
+#[test]
+fn an_edited_earlier_message_keeps_the_turn_it_goes_on_from() {
+    let fake = Fake::new(256, 4, 4);
+    let mut cache = cache(&fake, 4, 0);
+    let (prompt, answer) = (seq(100, 20), seq(1000, 10));
+    let edited = |base| [&prompt[..], &answer, &seq(base, 5)].concat();
+    ask(&mut cache, &fake, &prompt, &answer);
+    assert_eq!(ask(&mut cache, &fake, &edited(200), &answer), 30);
+    assert_eq!(ask(&mut cache, &fake, &edited(300), &[]), 30, "the first edit");
+    for base in [900, 950] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    assert_eq!(ask(&mut cache, &fake, &edited(400), &[]), 30, "another edit, after marks ran out");
+}
+
+#[test]
+fn nothing_goes_while_marks_and_places_are_free() {
+    let fake = Fake::new(256, 4, 12);
+    let mut cache = cache(&fake, 12, 0);
+    let mut prompts = [seq(100, 20), seq(200, 20)];
+    for turn in 0..3u32 {
+        for (sends_back, prompt) in prompts.iter_mut().enumerate() {
+            let answer = seq(1000 + 100 * turn, 10);
+            ask(&mut cache, &fake, prompt, &answer);
+            if sends_back == 1 { prompt.extend(answer); }
+            prompt.extend(seq(2000 + 100 * turn, 5));
+        }
+    }
+    assert_eq!((cache.stats().evictions, cache.arena().in_use()), (0, 12));
+}
+
 #[test]
 fn full_arena_and_full_banks_evict_the_victim() {
     let fake = Fake::new(128, 4, 2);

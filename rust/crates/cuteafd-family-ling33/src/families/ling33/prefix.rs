@@ -347,7 +347,7 @@ impl<'a> Kept<'a> {
             let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
             (prepared, host_bytes)
         };
-        let config = PrefixConfig { entries: args.table_entries(&self.layout), mark_slots: self.cards.marks(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
+        let config = PrefixConfig { entries: args.table_entries(&self.layout, self.cards.marks()), mark_slots: self.cards.marks(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
         Ok((PrefixCache::new(self.layout, config, host)?, reported_bytes))
     }
 

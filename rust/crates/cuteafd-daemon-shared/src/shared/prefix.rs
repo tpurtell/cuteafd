@@ -1,7 +1,7 @@
 //! The prefix cache's serving knobs and host tier setup, shared by every generic family
 //! (`cuteafd_engine::prefix` does the work; each family implements `PrefixFamily`).
 use anyhow::Result;
-use cuteafd_engine::prefix::{plan_shared_points, FamilyLayout, PointPlan, PointPolicy};
+use cuteafd_engine::prefix::{plan_shared_points, FamilyLayout, MarkStore, PointPlan, PointPolicy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 
 #[path = "prefix/budget.rs"]
@@ -349,17 +349,21 @@ impl PrefixArgs {
         }
     }
 
-    /// Snapshots per bank for the cache over `layout`, once its pool is sized: the number as set, or for an automatic one
-    /// what the pool can hold if that is more and the family has no marks ([`cuteafd_core::concurrency::table_entries`]).
-    /// Marks, plans and pools stay sized for [`Self::prefix_cache_entries`]. DeepSeek V4.1 does not ask: its plan
+    /// Snapshots per bank for the cache over `layout`, once its pool and its `mark_slots` are sized: the number as set. An
+    /// automatic one is raised to the marks there are, so that no mark stays unused, or without marks to what the pool can hold
+    /// ([`cuteafd_core::concurrency::table_entries`]). Marks, plans and pools stay sized for
+    /// [`Self::prefix_cache_entries`], and so do the vaults of `KV_TIER`. DeepSeek V4.1 does not ask: its plan
     /// reserves card memory per entry.
-    pub fn table_entries(&self, layout: &FamilyLayout) -> usize {
+    pub fn table_entries(&self, layout: &FamilyLayout, mark_slots: usize) -> usize {
         let entries = self.prefix_cache_entries;
-        if !self.entries_auto { return entries; }
-        let kept = cuteafd_core::concurrency::table_entries(entries as u64, layout.mark_bytes as u64,
-            layout.pages as u64 * layout.page_rows as u64) as usize;
+        if !self.entries_auto || entries == 0 { return entries; }
+        let kept = if layout.mark_bytes == 0 {
+            cuteafd_core::concurrency::table_entries(entries as u64, layout.pages as u64 * layout.page_rows as u64) as usize
+        } else if layout.mark_store == MarkStore::Arena && !self.kv_tier.into_mode().is_enabled() {
+            entries.max(mark_slots)
+        } else { entries };
         if kept > entries {
-            tracing::info!(entries = kept, sized_for = entries, "automatic prefix cache entries per bank follow the KV pool");
+            tracing::info!(entries = kept, sized_for = entries, "automatic prefix cache entries per bank follow the marks or the KV pool");
         }
         kept
     }
@@ -944,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_automatic_count_without_marks_follows_the_pool() {
+    fn only_an_automatic_count_follows_the_marks_or_the_pool() {
         let layout = |mark_bytes| FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 43_654,
             page_bytes: 65536, mark_bytes, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
             mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
@@ -954,11 +958,16 @@ mod tests {
             prefix
         };
         let auto = resolved(&[]);
-        assert_eq!((auto.table_entries(&layout(0)), auto.table_entries(&layout(4096))), (170, 40));
+        assert_eq!((auto.table_entries(&layout(0), 0), auto.table_entries(&layout(4096), 82)), (170, 82));
+        assert_eq!(auto.table_entries(&layout(4096), 2), 40, "two staging marks beside a host tier say nothing");
+        let pooled = FamilyLayout { mark_store: MarkStore::Pool { pages: 2, reserved: 2 }, ..layout(4096) };
+        assert_eq!(auto.table_entries(&pooled, 82), 40, "marks in pool pages have no slots");
+        assert_eq!(resolved(&["--kv-tier", "host-ddr5"]).table_entries(&layout(4096), 82), 40, "a KV tier sizes its vault by it");
         assert_eq!(auto.prefix_cache_entries, 40, "marks and plans keep their number");
-        assert_eq!(auto.clone().table_entries(&layout(0)), 170, "a family's copy of the options is still automatic");
+        assert_eq!(auto.clone().table_entries(&layout(0), 0), 170, "a family's copy of the options is still automatic");
         for set in [0, 12, 40, 300] {
-            assert_eq!(resolved(&["--prefix-cache-entries", &set.to_string()]).table_entries(&layout(0)), set);
+            let set_to = resolved(&["--prefix-cache-entries", &set.to_string()]);
+            assert_eq!((set_to.table_entries(&layout(0), 0), set_to.table_entries(&layout(4096), 602)), (set, set));
         }
     }
 

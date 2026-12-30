@@ -518,7 +518,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
             (host, host_bytes)
         };
         let layout = family.layout();
-        let cache = PrefixCache::new(layout, PrefixConfig { entries: args.table_entries(&layout),
+        let cache = PrefixCache::new(layout, PrefixConfig { entries: args.table_entries(&layout, family.mark_slots()),
             mark_slots: family.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64,
             Some((layout.pages * layout.page_rows) as u64), layout.pages as u64, &family.record_format().to_string(), host_bytes);
