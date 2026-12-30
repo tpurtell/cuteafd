@@ -67,6 +67,7 @@ pub(crate) struct Entry<M> {
     pub approximate_from: Option<usize>,
     pub draft: Option<super::DraftPageAttachment>,
     pub last_use: u64,
+    pub order: Order,
     /// The host tier's write-behind copy, when one was issued.
     pub ticket: Option<StoreTicket>,
     /// Host-only mark; if the host evicts this key, restoring it is a cache miss.
@@ -80,7 +81,37 @@ pub(crate) struct Entry<M> {
     pub identity: cuteafd_core::PrefixIdentity,
 }
 
+/// What the marks of one conversation say about each other, for the time when marks run out.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Order {
+    /// Spare while this snapshot is retained: the newer prompt of its conversation, or the better one of its pair.
+    pub yields_to: Option<EntryId>,
+    /// It yields to a newer prompt, not to the other one of its pair.
+    pub older_turn: bool,
+    /// When it was stored or a request last resumed from it. Unknown for a copy from the host of a snapshot long gone.
+    pub since: Option<u64>,
+    /// The longest it lay idle before a request resumed from it, until a prompt that goes on from it is stored. `None`:
+    /// no request did.
+    pub idle: Option<u64>,
+    /// A later prompt went on from here.
+    pub continued: bool,
+    /// More than one did (a system prompt, a fork, an edited message): never spare for being an older turn.
+    pub shared: bool,
+    /// The request of this prompt snapshot resumed from an answer, so the next one probably does too.
+    pub after_answer: bool,
+    /// The earlier copy of the same snapshot, until the marks that yield to it know this one.
+    pub replaces: Option<EntryId>,
+}
+
 impl<M> Entry<M> {
+    /// A request resumed from it at `clock`.
+    pub fn resumed(&mut self, clock: u64) {
+        if let Some(since) = self.order.since.replace(clock) { self.order.idle = self.order.idle.max(Some(clock - since)); }
+    }
+    /// The end of a request's prompt. A point inside one, or a cancelled prefill, has nothing that follows it.
+    pub fn ends_prompt(&self) -> bool {
+        self.kind == SnapshotKind::Prompt && self.after.serves(false)
+    }
     pub fn len(&self) -> usize {
         self.tokens.len()
     }

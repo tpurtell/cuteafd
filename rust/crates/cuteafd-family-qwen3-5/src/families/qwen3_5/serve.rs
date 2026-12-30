@@ -277,7 +277,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
                     .chain(self.mtp.iter().cloned().map(|mtp| mtp as Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner + 'a>))
                     .collect()).map(|copy| (config, copy))).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let config = PrefixConfig { entries: args.table_entries(&layout), mark_slots: family.slots(),
+        let config = PrefixConfig { entries: args.table_entries(&layout, family.slots()), mark_slots: family.slots(),
             keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
         let cache = PrefixCache::new(layout, config, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,

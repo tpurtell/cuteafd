@@ -906,6 +906,315 @@ fn eviction_is_least_recent_prompt_first_and_admission_makes_room() {
     assert_eq!(cache.pool().free(), 20);
 }
 
+/// One request of a conversation, finished and released; what it resumed from.
+fn ask(cache: &mut PrefixCache<Shared>, fake: &Fake, prompt: &[u32], answer: &[u32]) -> usize {
+    let (resume, _, p) = serve(cache, fake, 0, prompt, answer, prompt.len() + answer.len());
+    cache.release(fake, &p.pages).unwrap();
+    resume
+}
+
+#[test]
+fn older_turns_and_the_unused_half_of_a_pair_go_before_what_a_conversation_needs() {
+    let (first, second, answer) = (seq(100, 20), seq(200, 20), seq(1000, 10));
+    let fake = Fake::new(256, 4, 4);
+    // Clients that leave the reasoning out go on from their prompts.
+    let mut kept = cache(&fake, 4, 0);
+    ask(&mut kept, &fake, &first, &answer);
+    ask(&mut kept, &fake, &second, &answer);
+    let next = [&first[..], &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &answer), 20);
+    let next = [&second[..], &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &answer), 20, "the second conversation kept its prompt, not its answer");
+    kept.clear(&fake).unwrap();
+    // One that sends it back goes on from its answers.
+    let mut kept = patient(&fake, 4, 0);
+    ask(&mut kept, &fake, &first, &answer);
+    let next = [&first[..], &answer, &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &answer), 30);
+    for base in [300, 400, 500] { ask(&mut kept, &fake, &seq(base, 20), &[]); }
+    let next = [&next[..], &answer, &seq(2000, 5)].concat();
+    assert_eq!(ask(&mut kept, &fake, &next, &[]), 45, "its last answer outlived its prompts");
+}
+
+/// A cache whose follow-ups so far came at once, with `over` conversations that ended.
+fn used(fake: &Fake, places: usize, over: u32) -> PrefixCache<Shared> {
+    let mut cache = cache(fake, places, 0);
+    ask(&mut cache, fake, &seq(5000, 20), &[]);
+    assert_eq!(ask(&mut cache, fake, &[seq(5000, 20), seq(2000, 5)].concat(), &[]), 20);
+    for i in 0..over { ask(&mut cache, fake, &seq(6000 + 100 * i, 20), &[]); }
+    cache
+}
+
+/// A cache where a conversation came back late, so that idle marks look alive.
+fn patient(fake: &Fake, places: usize, host_bytes: u64) -> PrefixCache<Shared> {
+    let mut cache = cache(fake, places, host_bytes);
+    for i in 0..2 * places as u32 - 1 { ask(&mut cache, fake, &seq(5000 + 100 * i, 20), &[]); }
+    ask(&mut cache, fake, &[seq(5000, 20), seq(2000, 5)].concat(), &[]);
+    cache.clear(fake).unwrap();
+    cache
+}
+
+#[test]
+fn finished_conversations_go_before_the_answer_of_a_live_one() {
+    let fake = Fake::new(256, 4, 6);
+    let mut cache = used(&fake, 6, 4);
+    let mut prompts = [seq(100, 20), seq(200, 20)];
+    for turn in 0..3 {
+        for prompt in &mut prompts {
+            let resumed = ask(&mut cache, &fake, prompt, &seq(1000 + 100 * turn, 10));
+            assert_eq!(resumed, prompt.len() - if turn == 0 { 20 } else { 5 }, "turn {turn} goes on from the answer before");
+            prompt.extend([seq(1000 + 100 * turn, 10), seq(2000, 5)].concat());
+        }
+    }
+}
+
+#[test]
+fn the_prompt_before_a_tool_loop_outlives_the_answers_in_it() {
+    let fake = Fake::new(256, 4, 6);
+    let mut cache = patient(&fake, 6, 0);
+    let start = seq(100, 20);
+    let mut prompt = start.clone();
+    for step in 0..3 {
+        ask(&mut cache, &fake, &prompt, &seq(1000 + 100 * step, 10));
+        prompt = [&prompt[..], &seq(1000 + 100 * step, 10), &seq(2000, 5)].concat();
+    }
+    // Another conversation needs the place of one mark or two; then a new question drops the loop's reasoning.
+    ask(&mut cache, &fake, &seq(300, 20), &seq(1500, 10));
+    assert_eq!(ask(&mut cache, &fake, &[&start[..], &seq(3000, 5)].concat(), &[]), 20);
+}
+
+#[test]
+fn a_follow_up_whose_mark_was_gone_counts_as_a_long_wait() {
+    let fake = Fake::new(256, 4, 4);
+    let mut cache = used(&fake, 4, 1);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    // Five conversations do not fit: the first one comes back too late.
+    for base in [100, 200, 300, 400, 500] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    assert_eq!(ask(&mut cache, &fake, &next(100), &[]), 0);
+    // From now on an idle mark is no sign of a finished conversation, so the older turn goes instead of the oldest mark.
+    assert_eq!(ask(&mut cache, &fake, &next(500), &[]), 20);
+    ask(&mut cache, &fake, &seq(700, 20), &[]);
+    assert_eq!(ask(&mut cache, &fake, &next(400), &[]), 20);
+}
+
+#[test]
+fn an_older_turn_goes_before_another_conversations_only_mark() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = patient(&fake, 3, 0);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    for base in [300, 100] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    assert_eq!(ask(&mut cache, &fake, &next(100), &[]), 20);
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut cache, &fake, &next(300), &[]), 20, "the least recently used mark is still there");
+}
+
+#[test]
+fn a_follow_up_that_the_host_serves_counts_as_a_long_wait() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = patient(&fake, 3, 1 << 20);
+    assert_eq!(cache.stats().host_promotions, 1);
+    for base in [300, 100] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    ask(&mut cache, &fake, &[seq(100, 20), seq(2000, 5)].concat(), &[]);
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut cache, &fake, &[seq(300, 20), seq(2000, 5)].concat(), &[]), 20);
+    assert_eq!(cache.stats().host_promotions, 1, "the least recently used mark is still on the device");
+}
+
+#[test]
+fn a_follow_up_that_restored_nothing_is_no_quick_return() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 0);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    for base in [300, 100] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    fake.fail_restore.set(true);
+    assert_eq!(ask(&mut cache, &fake, &next(100), &[]), 0);
+    fake.fail_restore.set(false);
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut cache, &fake, &next(300), &[]), 20, "nobody came back yet, so no mark is known to be idle for long");
+}
+
+#[test]
+fn a_copy_from_the_host_of_a_mark_long_gone_is_no_quick_return() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 1 << 20);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    // The cache remembers three evicted marks, so not the first one's.
+    for i in 1..=8 { ask(&mut cache, &fake, &seq(100 * i, 20), &[]); }
+    assert_eq!((ask(&mut cache, &fake, &next(100), &[]), cache.stats().host_promotions), (20, 1));
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!((ask(&mut cache, &fake, &next(800), &[]), cache.stats().host_promotions), (20, 1), "still on the device");
+}
+
+/// `prompt` prefilled without a look at the cache (after repeated admission races) and stored.
+fn store_cold(cache: &mut PrefixCache<Shared>, fake: &Fake, prompt: &[u32]) {
+    let mut p = cache.admit_cold(fake, prompt.len(), prompt.len(), |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 }).unwrap().placement;
+    let logits = fake.forward(&mut p, prompt).unwrap();
+    assert!(cache.capture(fake, SnapshotKind::Prompt, prompt, &p, After::from_logits(&logits, true)).unwrap());
+    cache.release(fake, &p.pages).unwrap();
+}
+
+#[test]
+fn a_mark_of_unknown_age_gives_no_sample_after_it_went_again() {
+    let (first, second) = (seq(100, 20), [seq(100, 20), seq(2000, 5)].concat());
+    // With the longer mark, the shorter one of its conversation went at a known time.
+    for (mark, shorter_known) in [(&first, false), (&second, true)] {
+        let fake = Fake::new(18, 4, 3);
+        let mut cache = cache(&fake, 3, 1 << 20);
+        for prompt in [&first, mark] { store_cold(&mut cache, &fake, prompt); }
+        for i in 3..=8 { store_cold(&mut cache, &fake, &seq(100 * i, 20)); }
+        if shorter_known { assert_eq!(ask(&mut cache, &fake, &first, &[]), 20); }
+        assert!(cache.returns.recent.is_empty());
+        // It comes back from the host, but the pages of a running request leave no room to go on from it.
+        let place = |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 };
+        let running = cache.admit_cold(&fake, 32, 32, place).unwrap().placement;
+        let (promoted, next) = (cache.stats().host_promotions, [&mark[..], &seq(3000, 5)].concat());
+        assert!(cache.admit(&fake, &next, 44, false, place).is_err());
+        assert_eq!((cache.stats().host_promotions, cache.stats().fork_no_room), (promoted + 1, 1));
+        assert_eq!(cache.retained_entry_count(), 0, "it went again");
+        cache.release(&fake, &running.pages).unwrap();
+        store_cold(&mut cache, &fake, &next);
+        assert!(cache.returns.recent.is_empty(), "shorter known: {shorter_known}, samples {:?}", cache.returns.recent);
+    }
+}
+
+#[test]
+fn a_shorter_marks_time_does_not_stand_in_for_an_unknown_one() {
+    let (first, second) = (seq(100, 20), [seq(100, 20), seq(2000, 5)].concat());
+    let fake = Fake::new(256, 4, 12);
+    let mut cache = cache(&fake, 3, 1 << 20);
+    for prompt in [&first, &second] { store_cold(&mut cache, &fake, prompt); }
+    for i in 3..=8 { store_cold(&mut cache, &fake, &seq(100 * i, 20)); }
+    assert_eq!(ask(&mut cache, &fake, &first, &[]), 20);
+    // The longer mark comes back from the host, serves nothing and goes again.
+    let next = [&second[..], &seq(3000, 5)].concat();
+    fake.fail_restore.set(true);
+    let place = |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 };
+    let failed = cache.admit(&fake, &next, 30, false, place).unwrap();
+    fake.fail_restore.set(false);
+    cache.release(&fake, &failed.placement.pages).unwrap();
+    assert_eq!((failed.resume, cache.stats().host_promotions), (0, 2));
+    let longer = cache.retained_entry_ids().max().unwrap();
+    assert!(cache.evict_snapshot(&fake, longer).unwrap());
+    // The shorter one is resumed from by a request that stores nothing.
+    let other = cache.admit(&fake, &[&first[..], &seq(4000, 5)].concat(), 25, false, place).unwrap();
+    assert_eq!((other.resume, cache.stats().host_promotions), (20, 2), "from the retained mark");
+    cache.release(&fake, &other.placement.pages).unwrap();
+    store_cold(&mut cache, &fake, &next);
+    assert!(cache.returns.recent.is_empty(), "samples {:?}", cache.returns.recent);
+}
+
+#[test]
+fn an_idle_time_counts_for_one_return_only() {
+    let fake = Fake::new(256, 4, 12);
+    let mut cache = cache(&fake, 12, 0);
+    let (prompt, answer) = (seq(100, 20), seq(1000, 10));
+    ask(&mut cache, &fake, &prompt, &answer);
+    let turn = cache.retained_entry_ids().max().unwrap();
+    cache.evict_snapshot(&fake, turn).unwrap();
+    // It resumes from the prompt, and the sample is that of the answer.
+    assert_eq!(ask(&mut cache, &fake, &[&prompt[..], &answer, &seq(2000, 5)].concat(), &[]), 20);
+    assert_eq!(cache.returns.recent.len(), 1);
+    fake.fail_restore.set(true);
+    assert_eq!(ask(&mut cache, &fake, &[&prompt[..], &seq(3000, 5)].concat(), &[]), 0);
+    assert_eq!(cache.returns.recent.len(), 1, "nothing was resumed, so nothing is known");
+}
+
+#[test]
+fn equal_placeholders_of_other_images_are_no_older_turn() {
+    let (a, b) = colliding_keys();
+    // A longer prompt with the other image, and one that takes the place of an older turn.
+    for longer in [true, false] {
+        let fake = Fake::new(256, 4, 3);
+        let mut cache = patient(&fake, 3, 0);
+        let show = |cache: &mut PrefixCache<Shared>, key, n| {
+            let keys = media_keys(key, n);
+            let p = media_capture(cache, &fake, &keys, keys.tokens(), 0);
+            cache.release(&fake, &p.pages).unwrap();
+        };
+        ask(&mut cache, &fake, &seq(300, 20), &[]);
+        show(&mut cache, a, 8);
+        if longer {
+            show(&mut cache, b, 12);
+        } else {
+            show(&mut cache, a, 12);
+            show(&mut cache, b, 8);
+        }
+        ask(&mut cache, &fake, &seq(900, 20), &[]);
+        let next = media_keys(if longer { a } else { b }, 12);
+        assert_eq!(cache.peek_media(next.tokens(), next.spans(), false), 8, "longer: {longer}");
+    }
+}
+
+#[test]
+fn a_mark_that_two_conversations_use_is_not_an_older_turn() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 0);
+    let with = |base| [seq(100, 20), seq(base, 5)].concat();
+    ask(&mut cache, &fake, &seq(100, 20), &[]);
+    assert_eq!((ask(&mut cache, &fake, &with(200), &[]), ask(&mut cache, &fake, &with(300), &[])), (20, 20));
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(ask(&mut cache, &fake, &with(400), &[]), 20, "the shared start is still there");
+}
+
+#[test]
+fn an_edited_earlier_message_keeps_the_turn_it_goes_on_from() {
+    let fake = Fake::new(256, 4, 4);
+    let mut cache = cache(&fake, 4, 0);
+    let (prompt, answer) = (seq(100, 20), seq(1000, 10));
+    let edited = |base| [&prompt[..], &answer, &seq(base, 5)].concat();
+    ask(&mut cache, &fake, &prompt, &answer);
+    assert_eq!(ask(&mut cache, &fake, &edited(200), &answer), 30);
+    assert_eq!(ask(&mut cache, &fake, &edited(300), &[]), 30, "the first edit");
+    for base in [900, 950] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    assert_eq!(ask(&mut cache, &fake, &edited(400), &[]), 30, "another edit, after marks ran out");
+}
+
+/// The prompt mark once more, as the second of two equal requests that ran at the same time stores it.
+fn store_again(cache: &mut PrefixCache<Shared>, fake: &Fake, prompt: &[u32]) {
+    let admitted = cache.admit(fake, prompt, prompt.len(), false, |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 }).unwrap();
+    let after = admitted.after.expect("an exact hit");
+    assert!(cache.capture(fake, SnapshotKind::Prompt, prompt, &admitted.placement, after).unwrap());
+    cache.release(fake, &admitted.placement.pages).unwrap();
+}
+
+#[test]
+fn a_mark_that_is_stored_again_keeps_its_place_in_the_order() {
+    let fake = Fake::new(256, 4, 3);
+    let with = |start: u32, end: u32| [seq(start, 20), seq(end, 5)].concat();
+    let mut kept = patient(&fake, 3, 0);
+    ask(&mut kept, &fake, &seq(100, 20), &[]);
+    for end in [200, 300] { ask(&mut kept, &fake, &with(100, end), &[]); }
+    store_again(&mut kept, &fake, &seq(100, 20));
+    ask(&mut kept, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut kept, &fake, &with(100, 400), &[]), 20);
+    ask(&mut kept, &fake, &seq(950, 20), &[]);
+    assert_eq!(ask(&mut kept, &fake, &with(100, 500), &[]), 20, "the shared start is still shared");
+    kept.clear(&fake).unwrap();
+    let mut kept = patient(&fake, 3, 0);
+    for start in [300, 100] { ask(&mut kept, &fake, &seq(start, 20), &[]); }
+    ask(&mut kept, &fake, &with(100, 200), &[]);
+    store_again(&mut kept, &fake, &with(100, 200));
+    ask(&mut kept, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut kept, &fake, &with(300, 200), &[]), 20, "the older turn is still spare and went first");
+}
+
+#[test]
+fn nothing_goes_while_marks_and_places_are_free() {
+    let fake = Fake::new(256, 4, 12);
+    let mut cache = cache(&fake, 12, 0);
+    let mut prompts = [seq(100, 20), seq(200, 20)];
+    for turn in 0..3u32 {
+        for (sends_back, prompt) in prompts.iter_mut().enumerate() {
+            let answer = seq(1000 + 100 * turn, 10);
+            ask(&mut cache, &fake, prompt, &answer);
+            if sends_back == 1 { prompt.extend(answer); }
+            prompt.extend(seq(2000 + 100 * turn, 5));
+        }
+    }
+    assert_eq!((cache.stats().evictions, cache.arena().in_use()), (0, 12));
+}
+
 #[test]
 fn full_arena_and_full_banks_evict_the_victim() {
     let fake = Fake::new(128, 4, 2);

@@ -35,16 +35,19 @@
 //! prefill from that row on (and in all of its positional state). Pages wholly before it keep
 //! token-content host identities; a later partial restore that shares only pages before it is
 //! not tainted by it. Eviction is least
-//! recently used across both banks, prompt before turn at equal use ([`victim`]); `make_room`
+//! recently used across both banks, prompt before turn at equal use ([`victim`]). When marks or a
+//! bank's places run out, spare marks go first (`relate`): those of older turns, and of each
+//! prompt and answer the one its conversation did not resume from. `make_room`
 //! runs before every admission and capture that needs pages. A restore that cannot complete is a
 //! cache miss, never a request error.
 use super::chain::{content_id, identity_partition, page_chain_media};
 use crate::media::{round_frontier, snapshot_media, verify_media, MediaError, MediaSpan};
-use super::entry::{victim, After, Entry, EntryId, Mark};
+use super::entry::{victim, After, Entry, EntryId, Mark, Order};
 use super::family::{BoxError, CaptureTicket, Eviction, FamilyLayout, MarkStore, PageOwners, PrefixFamily, RestoreCandidate,
     RestoreContext, RestoreFidelity, RestorePlan};
 use super::marks::{MarkArena, MarkSlot};
 use super::pages::{Need, PoolExhausted, RefPagePool};
+use super::returns::{begins, Returns};
 use cuteafd_core::prefix::{Retention, SnapshotKind};
 use cuteafd_core::PrefixIdentity;
 use cuteafd_hostcache::cache::{
@@ -434,6 +437,7 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     arena: MarkArena,
     host: Option<HostCache<E, HostPayload<M>>>,
     clock: u64,
+    pub(super) returns: Returns,
     next_id: EntryId,
     /// Family copies were enqueued since the family last drained.
     dirty: bool,
@@ -517,6 +521,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             arena: MarkArena::new(slots, layout.mark_bytes),
             host,
             clock: 0,
+            returns: Returns::default(),
             next_id: 0,
             dirty: false,
             drain_epoch: 0,
@@ -1254,6 +1259,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             && self.entries.get(&hit.id).is_some_and(|e| e.mark.is_none() && e.host_mark.is_none()));
         self.stats.approximate_lineage_hits += u64::from(!replays && approximate_from.is_some());
         self.restored_session = session.clone();
+        let clock = self.clock;
+        if let Some(entry) = self.entries.get_mut(&hit.id) { entry.resumed(clock); }
         Ok(Some(Admitted {
             placement,
             resume,
@@ -1386,7 +1393,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .is_some_and(|e| e.kind == kind && e.tokens == tokens))
     }
 
-    fn publish_queued<F: PrefixFamily<M>>(&mut self, family: &F, kind: SnapshotKind, entry: Entry<M>)
+    fn publish_queued<F: PrefixFamily<M>>(&mut self, family: &F, kind: SnapshotKind, mut entry: Entry<M>)
         -> Result<(), PrefixError> {
         // A store can start between enqueue and completion. Keep the original page identity.
         if self.replaces_vault_anchor(kind, &entry.tokens) {
@@ -1396,6 +1403,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return self.give_back(family, entry.mark);
         }
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(&entry.tokens) {
+            entry.order = self.order_of_copy(old, &entry.media, &entry.identity);
             self.evict(family, old)?;
         }
         self.publish(family, kind, entry)
@@ -1453,20 +1461,14 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             self.stats.capture_skips += 1;
             return Ok(None);
         }
+        let mut order = Order::default();
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(tokens) {
+            order = self.order_of_copy(old, &snapshot_media(len, media), &family.record_format());
             self.evict(family, old)?;
         }
         let pending = self.pending.iter().filter(|p| p.kind == kind).count();
         while self.retained.bank(kind).entries() + pending >= self.config.entries {
-            let oldest = victim(
-                self.entries
-                    .iter()
-                    .filter(|(&id, e)| {
-                        e.kind == kind && !self.protected_by_vault(id)
-                    })
-                    .map(|(&id, e)| (id, e.kind, e.last_use)),
-            );
-            match oldest {
+            match self.spare_first(|id, e| e.kind == kind && !self.protected_by_vault(id)) {
                 Some(id) => self.evict(family, id)?,
                 None => break,
             }
@@ -1527,7 +1529,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         };
         let entry = Entry { session: self.capture_session.clone(), tokens: tokens.to_vec(),
             media: snapshot_media(len, media), kind, pages: fork_pages, mark, after, meta, approximate_from, draft,
-            last_use: 0, ticket: None, host_mark: None, host_mirrored: false, identity: family.record_format() };
+            last_use: 0, order, ticket: None, host_mark: None, host_mirrored: false, identity: family.record_format() };
         Ok(Some(Prepared { entry, copies }))
     }
 
@@ -1544,12 +1546,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }
         self.clock += 1;
         entry.last_use = self.clock;
+        entry.order.since = Some(self.clock);
         let id = self.next_id;
         self.next_id += 1;
         let tokens = entry.tokens.clone();
         self.entries.insert(id, entry);
         if let Some(evicted) = self.retained.bank_mut(kind).insert(&tokens, id) {
             self.evict(family, evicted)?;
+        }
+        if self.layout.mark_bytes > 0 {
+            self.returns.stored(&self.entries[&id]);
+            self.relate(id);
         }
         match kind {
             SnapshotKind::Prompt => self.stats.captures_prompt += 1,
@@ -2427,12 +2434,73 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     fn mark_victim_except(&self, keep: Option<EntryId>) -> Option<EntryId> {
-        victim(
-            self.entries
-                .iter()
-                .filter(|(&id, e)| Some(id) != keep && !self.protected_by_vault(id) && e.mark.is_some())
-                .map(|(&id, e)| (id, e.kind, e.last_use)),
-        )
+        self.spare_first(|id, e| Some(id) != keep && !self.protected_by_vault(id) && e.mark.is_some())
+    }
+
+    /// The least recently used of the snapshots that `may` go when it has been idle longer than any of the latest follow-ups
+    /// took: its conversation is over. Otherwise all of them look alive, and what no follow-up needs goes: the answers of
+    /// older turns, then every spare snapshot, each least recently used first.
+    fn spare_first(&self, may: impl Fn(EntryId, &Entry<M>) -> bool) -> Option<EntryId> {
+        let pick = |which: &dyn Fn(&Entry<M>) -> bool| victim(self.entries.iter().filter(|(&id, e)| may(id, e) && which(e))
+            .map(|(&id, e)| (id, e.kind, e.last_use)));
+        let oldest = pick(&|_| true)?;
+        if self.returns.overdue(self.clock - self.entries[&oldest].last_use) { return Some(oldest); }
+        let spare = |e: &Entry<M>| e.order.yields_to.is_some_and(|other| self.entries.contains_key(&other));
+        pick(&|e| spare(e) && e.order.older_turn && e.kind == SnapshotKind::Turn).or_else(|| pick(&spare)).or(Some(oldest))
+    }
+
+    /// What a snapshot that is stored again takes over from its earlier copy `old`. A point inside a prompt says nothing.
+    fn order_of_copy(&self, old: EntryId, media: &[MediaSpan], identity: &PrefixIdentity) -> Order {
+        self.entries.get(&old).filter(|e| (e.kind == SnapshotKind::Turn || e.ends_prompt()) && e.media == media && e.identity == *identity)
+            .map_or_else(Order::default, |e| Order { replaces: Some(old), ..e.order })
+    }
+
+    /// Tell the marks of the new snapshot's conversation which of them it makes spare. Only [`Self::spare_first`] asks.
+    ///
+    /// A new prompt goes on from older prompts and answers: those become spare, and so does the other one of the last
+    /// pair. One that another prompt went on from before does not. An answer and its prompt are a pair: the answer is spare,
+    /// unless the request itself resumed from an answer. A client that leaves out the reasoning of earlier turns never
+    /// matches an answer, and losing the wrong prompt costs the whole prompt, the wrong answer only its own tokens.
+    fn relate(&mut self, id: EntryId) {
+        if let Some(old) = self.entries.get_mut(&id).and_then(|e| e.order.replaces.take()) {
+            for e in self.entries.values_mut().filter(|e| e.order.yields_to == Some(old)) { e.order.yields_to = Some(id); }
+            // The same prompt again is no second one that goes on from its older turns.
+            if self.entries[&id].kind == SnapshotKind::Prompt { return; }
+        }
+        let new = &self.entries[&id];
+        let ends_prompt = new.ends_prompt();
+        if !ends_prompt && new.kind == SnapshotKind::Prompt { return; }
+        let mut before: Vec<(usize, EntryId)> = self.entries.iter().filter(|(_, e)| e.len() < new.len()
+            && (e.ends_prompt() || (ends_prompt && e.kind == SnapshotKind::Turn)) && begins(&e.tokens, &e.media, &e.identity, new))
+            .map(|(&id, e)| (e.len(), id)).collect();
+        before.sort_unstable();
+        if ends_prompt {
+            // How long this conversation took to come back, also when its last snapshot was gone by then.
+            // An evicted one of unknown age gives no sample; the retained one's belongs to this return in any case.
+            let gone = self.returns.longer(new, before.last().map_or(0, |&(len, _)| len));
+            let retained = before.last().and_then(|(_, last)| self.entries.get_mut(last).expect("retained").order.idle.take());
+            let idle = gone.map_or(retained, |since| since.map(|since| self.clock - since));
+            if let Some(idle) = idle { self.returns.came_back(idle, self.config.entries); }
+        }
+        let Some(&(_, last)) = before.last() else { return };
+        let parent = self.entries[&last].order;
+        let mut spare = |id: EntryId, to: EntryId| if let Some(e) = self.entries.get_mut(&id).filter(|e| !e.order.shared) {
+            (e.order.yields_to, e.order.older_turn) = (Some(to), ends_prompt);
+        };
+        if !ends_prompt {
+            // Another request's prompt when this one's own is gone.
+            if !parent.continued { if parent.after_answer { spare(last, id) } else { spare(id, last) } }
+            return;
+        }
+        for &(_, older) in &before { spare(older, id); }
+        if let Some(pair) = parent.yields_to.filter(|_| !parent.continued) { spare(pair, id); }
+        for &(_, older) in &before { self.entries.get_mut(&older).expect("retained").order.continued = true; }
+        let after_answer = self.entries[&last].kind == SnapshotKind::Turn;
+        self.entries.get_mut(&id).expect("just retained").order.after_answer = after_answer;
+        if parent.continued {
+            let fork = &mut self.entries.get_mut(&last).expect("retained").order;
+            (fork.shared, fork.yields_to) = (true, None);
+        }
     }
 
     fn staging_full(&self) -> bool {
@@ -2749,13 +2817,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                     "host snapshot copy did not drain; retaining device pages and positional mark".into())),
             }
         }
-        let entry = self.entries.remove(&id).expect("checked before release barrier");
+        let mut entry = self.entries.remove(&id).expect("checked before release barrier");
         if let (Some(key), Some(host)) = (entry.host_mark, self.host.as_mut().filter(|h| h.enabled())) { host.release_pin(key); }
         self.retained.bank_mut(entry.kind).remove_exact(&entry.tokens);
         self.stats.evictions += 1;
         self.release(family, &entry.pages)?;
         self.release_draft(family, entry.draft.as_ref())?;
-        self.give_back(family, entry.mark)
+        let mark = entry.mark.take();
+        if self.layout.mark_bytes > 0 && (entry.kind == SnapshotKind::Turn || entry.ends_prompt()) {
+            self.returns.evicted(entry, self.config.entries, self.layout.pages * self.layout.page_rows);
+        }
+        self.give_back(family, mark)
     }
 
     fn reconcile_draft<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
@@ -3123,8 +3195,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.next_id += 1;
         // Only a mark ties the entry to its host copy: a pages-only entry leaves it evictable.
         let host_mark = (self.layout.mark_bytes > 0).then_some(hit.key);
-        self.entries.insert(id, Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
-            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark, host_mirrored: true, identity });
+        let mut entry = Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
+            meta, approximate_from, draft, last_use: self.clock, order: Order::default(), ticket: None, host_mark, host_mirrored: true, identity };
+        entry.order.since = self.returns.stored(&entry);
+        self.entries.insert(id, entry);
         if let Some(key) = host_mark { self.host.as_mut().expect("promoted from the host").pin(key); }
         if let Some(evicted) = self.retained.bank_mut(hit.kind).insert(&snapshot_tokens, id) {
             self.evict(family, evicted)?;

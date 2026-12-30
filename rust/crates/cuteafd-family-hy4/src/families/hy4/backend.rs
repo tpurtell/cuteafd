@@ -404,7 +404,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         let cache = PrefixCache::new(
             layout,
             PrefixConfig {
-                entries: args.table_entries(&layout),
+                entries: args.table_entries(&layout, self.engine.borrow().mark_slots()),
                 // A BMS launch's open-page marks; the engine allocated them as admitted.
                 mark_slots: self.engine.borrow().mark_slots(),
                 keep_logits: true,

@@ -66,7 +66,7 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
             HostCopyEngine::registered_retained(self.library(), family.snapshot_owners(), family.snapshot_retained()).map(|copy| (config, copy)))
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let config = PrefixConfig { entries: args.table_entries(&layout), mark_slots: family.slots(),
+        let config = PrefixConfig { entries: args.table_entries(&layout, family.slots()), mark_slots: family.slots(),
             keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
         let cache = PrefixCache::new(layout, config, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, self.engine.max_pool_tokens_no_onboard, layout.pages as u64,
