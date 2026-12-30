@@ -285,6 +285,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         [d, e, p] => SparkLinks::DualDecode([*d, *e, *p]),
         _ => anyhow::bail!("invalid V4.1 decode lane count {lanes}"),
     };
+    let mut spark_waste = Vec::new();
     // Preserve the provisional encoder headroom, but only let the solved
     // expert suffix below commit native rank manifest and geometry failures.
     let mut sparks = if model.admits_expert_packages() && matches!(onboard, Onboard::Auto) {
@@ -292,7 +293,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             endpoints, &mut Vec::new(), &mut Vec::new())
     } else {
         spark_devices(report, model, input, options, SPARK, &working,
-            endpoints, &mut waste, &mut notes)
+            endpoints, &mut spark_waste, &mut notes)
     };
     // Ready-resident owners and the two typed per-GPU reserves. The pool bytes
     // and the routed-expert arenas are separate contract components.
@@ -652,7 +653,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     notes.push(format!("attention placement {}", placement.attention_placement));
     notes.push(format!("placement: {}", placement.summary()));
     notes.push(format!("{} routed backbone layers resident on RTX", placement.onboard_layers));
-    if working.spark_layers.is_empty() { sparks.clear(); }
+    if working.spark_layers.is_empty() {
+        sparks.clear();
+    } else {
+        waste.extend(spark_waste);
+    }
     for rank in encoder.spark_ranks() {
         ensure_tower_spark(&mut sparks, rank, options);
         let Some(device) = sparks.iter_mut().find(|device| device.index as usize == rank) else { continue };

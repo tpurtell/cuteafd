@@ -6299,18 +6299,25 @@ fn native_exl3_plans_warn_for_the_selected_target_or_draft() -> anyhow::Result<(
     std::fs::remove_dir_all(root.join(target).join("tp2-rank1"))?;
     let input = crate::plan::open(&target_snapshot)?;
     for ranks in [2, 4] {
-        for onboard in [Auto, Layers(40), Layers(12), Layers(0)] {
+        for (gpus, onboard) in [(2, Auto), (2, Layers(40)), (2, Layers(12)), (2, Layers(0)), (1, Auto)] {
             let mut options = v41_exl3_two_rtx(&manifest);
             options.placement = ExpertPlacement::Sparks { ranks };
-            options.layout.as_mut().unwrap().onboard = Some(onboard);
+            let layout = options.layout.as_mut().unwrap();
+            layout.onboard = Some(onboard);
+            layout.rtx_bytes.truncate(gpus);
+            layout.tp2_dspark_experts = gpus == 2;
             let report = input.plan(&options)?;
-            let local = matches!(onboard, Auto | Layers(40));
-            assert_eq!(report.executable(), local, "{ranks} Sparks, {onboard:?}: {:?}", report.hints);
+            let local = gpus == 2 && matches!(onboard, Auto | Layers(40));
+            assert_eq!(report.executable(), local, "{gpus} RTX, {ranks} Sparks, {onboard:?}: {:?}", report.hints);
             if local {
                 assert_eq!(report.onboard_layers, Some(40));
                 assert_eq!(report.spark_expert_world(), 0);
+                let waste = &report.memory_layout.as_ref().unwrap().waste;
+                assert!(!waste.iter().any(|w| w.device.starts_with("spark")), "{waste:?}");
             } else if ranks == 2 {
                 assert!(report.hints.iter().any(|h| h.what.contains("tp2-rank1")), "{:?}", report.hints);
+            } else {
+                assert!(report.hints.iter().any(|h| h.what.contains("even H128")), "{:?}", report.hints);
             }
         }
     }
