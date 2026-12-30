@@ -48,6 +48,7 @@ struct Writer {
 }
 
 impl Writer {
+    fn closed(&self) -> bool { self.sender.lock().unwrap_or_else(|p| p.into_inner()).is_none() }
     fn shutdown(&self) -> io::Result<()> {
         // Serialize shutdowns as well as sends; never join while holding sender.
         let mut thread = self.thread.lock().unwrap_or_else(|p| p.into_inner());
@@ -97,7 +98,11 @@ impl Trace {
         let file = OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
         let metadata = file.metadata()?;
         let id = (metadata.dev(), metadata.ino());
-        if let Some(writer) = writers.get(&id).and_then(Weak::upgrade) { return Ok(Self(writer)); }
+        if let Some(writer) = writers.get(&id).and_then(Weak::upgrade) {
+            if !writer.closed() { return Ok(Self(writer)); }
+            // Its file may be gone and the inode in use again. If not, its last records go before the new writer's.
+            writer.shutdown()?;
+        }
         writers.retain(|_, writer| writer.strong_count() != 0);
         let (sender, receiver) = mpsc::sync_channel::<Job>(CAPACITY);
         let thread = std::thread::Builder::new().name("speculation-trace".into()).spawn(move || {
@@ -248,5 +253,22 @@ mod tests {
         trace.0.shutdown().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"last\":true}\n");
         assert!(trace.write(record! { last: false }).is_err());
+    }
+
+    #[test]
+    fn a_closed_writer_isnt_handed_out_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let closed = Trace::open_path(&directory.path().join("old.jsonl")).unwrap();
+        closed.close_for_test().unwrap();
+        // The new file has the inode of the deleted one, while somebody still holds its writer.
+        let path = directory.path().join("new.jsonl");
+        let metadata = File::create(&path).unwrap().metadata().unwrap();
+        WRITERS.get().unwrap().lock().unwrap().insert((metadata.dev(), metadata.ino()), Arc::downgrade(&closed.0));
+        let trace = Trace::open_path(&path).unwrap();
+        assert!(!Arc::ptr_eq(&closed.0, &trace.0));
+        trace.write(record! { kept: true }).unwrap();
+        assert!(Arc::ptr_eq(&trace.0, &Trace::open_path(&path).unwrap().0), "an open writer is shared");
+        trace.close_for_test().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"kept\":true}\n");
     }
 }
