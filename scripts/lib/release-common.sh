@@ -2508,13 +2508,13 @@ release_host_shared_seed_lease() {
 }
 
 # Inspect live PeerSwarm resource status (only when a dual-use seed + companion
-# `-gpu` lock and a ticket are present) to detect 1/3 build-slot + GPU leases
-# that share the host with concurrent builds. When the ticket is absent from
-# SQLite (e.g. offline sandbox tests without a live scheduler DB), leaves the
-# seed unclassified so the `-gpu` companion check decides.
+# `-gpu` lock is present) to verify all-slot exclusive ownership of both `seed`
+# and `seed-gpu`. Fails closed by classifying a candidate seed as non-exclusive
+# (shared) whenever ticket metadata, `peerswarm --json resource status`, JSON
+# payload, resource rows, or matching holder/slot data is unavailable or
+# incomplete.
 _release_detect_non_exclusive_seeds() {
   RELEASE_LEASE_NON_EXCLUSIVE_SEEDS=()
-  [[ -n "${RELEASE_LEASE_TICKET:-}" ]] || return 0
   local -a candidates=()
   local seed_host
   for seed_host in ${RELEASE_LEASE_SEED_LOCKS[@]+"${RELEASE_LEASE_SEED_LOCKS[@]}"}; do
@@ -2523,60 +2523,84 @@ _release_detect_non_exclusive_seeds() {
     fi
   done
   ((${#candidates[@]} > 0)) || return 0
+
+  local mark_all_shared=0
   local ps_bin="${PEERSWARM_BIN:-}"
-  if [[ -z "$ps_bin" || ! -x "$ps_bin" ]]; then
+  if [[ -z "${RELEASE_LEASE_TICKET:-}" ]]; then
+    mark_all_shared=1
+  elif [[ -z "$ps_bin" || ! -x "$ps_bin" ]]; then
     if [[ -n "${PEERSWARM_ROOT:-}" && -x "${PEERSWARM_ROOT}/peerswarm/target/release/peerswarm" ]]; then
       ps_bin="${PEERSWARM_ROOT}/peerswarm/target/release/peerswarm"
     elif command -v peerswarm >/dev/null 2>&1; then
       ps_bin="$(command -v peerswarm)"
     else
-      return 0
+      mark_all_shared=1
     fi
   fi
-  local ps_root="${PEERSWARM_ROOT:-}"
-  if [[ -z "$ps_root" && -n "${repo_root:-}" && -f "${repo_root}/peerswarm.toml" ]]; then
-    ps_root="$repo_root"
-  fi
-  local -a ps_cmd=("$ps_bin")
-  [[ -z "$ps_root" ]] || ps_cmd+=(--root "$ps_root")
-  ps_cmd+=(--json resource status)
+
   local status_json=""
-  status_json="$("${ps_cmd[@]}" 2>/dev/null || true)"
-  [[ -n "$status_json" ]] || return 0
+  if ((!mark_all_shared)); then
+    local ps_root="${PEERSWARM_ROOT:-}"
+    if [[ -z "$ps_root" && -n "${repo_root:-}" && -f "${repo_root}/peerswarm.toml" ]]; then
+      ps_root="$repo_root"
+    fi
+    local -a ps_cmd=("$ps_bin")
+    [[ -z "$ps_root" ]] || ps_cmd+=(--root "$ps_root")
+    ps_cmd+=(--json resource status)
+    if ! status_json="$("${ps_cmd[@]}" 2>/dev/null)" || [[ -z "$status_json" ]]; then
+      mark_all_shared=1
+    fi
+  fi
+
+  if ((mark_all_shared)); then
+    for seed_host in "${candidates[@]}"; do
+      _release_append_unique RELEASE_LEASE_NON_EXCLUSIVE_SEEDS "$seed_host"
+    done
+    return 0
+  fi
+
   local shared_list=""
-  shared_list="$(STATUS_JSON="$status_json" python3 - "$RELEASE_LEASE_TICKET" "${candidates[@]}" <<'PYEXCL' 2>/dev/null || true
+  if ! shared_list="$(STATUS_JSON="$status_json" python3 - "$RELEASE_LEASE_TICKET" "${candidates[@]}" <<'PYEXCL' 2>/dev/null
 import json, os, sys
 ticket = sys.argv[1]
 seeds = sys.argv[2:]
 data = json.loads(os.environ.get("STATUS_JSON", ""))
-rows = {r.get("name"): r for r in data.get("resources", []) if isinstance(r, dict)}
+if not isinstance(data, dict) or not isinstance(data.get("resources"), list):
+    for seed in seeds:
+        print(seed)
+    raise SystemExit(0)
+rows = {r.get("name"): r for r in data["resources"] if isinstance(r, dict)}
+
+def _exclusive_row(row, expected_ticket):
+    if not isinstance(row, dict):
+        return False
+    cap = row.get("capacity")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        return False
+    holders = row.get("holders")
+    if not isinstance(holders, list) or len(holders) != 1:
+        return False
+    holder = holders[0]
+    if not isinstance(holder, dict) or str(holder.get("seq")) != expected_ticket:
+        return False
+    slots = holder.get("slots")
+    return (
+        isinstance(slots, list)
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in slots)
+        and sorted(slots) == list(range(cap))
+    )
+
 for seed in seeds:
-    srow = rows.get(seed)
-    grow = rows.get(f"{seed}-gpu")
-    if not isinstance(srow, dict) or not isinstance(grow, dict):
-        continue
-    sholders = [h for h in srow.get("holders", []) if str(h.get("seq")) == ticket]
-    gholders = [h for h in grow.get("holders", []) if str(h.get("seq")) == ticket]
-    if not sholders and not gholders:
-        continue
-    scap = srow.get("capacity")
-    gcap = grow.get("capacity")
-    s_excl = (
-        isinstance(scap, int) and scap >= 1
-        and len(srow.get("holders", [])) == 1
-        and len(sholders) == 1
-        and sorted(sholders[0].get("slots", [])) == list(range(scap))
-    )
-    g_excl = (
-        isinstance(gcap, int) and gcap >= 1
-        and len(grow.get("holders", [])) == 1
-        and len(gholders) == 1
-        and sorted(gholders[0].get("slots", [])) == list(range(gcap))
-    )
-    if not (s_excl and g_excl):
+    if not (_exclusive_row(rows.get(seed), ticket) and _exclusive_row(rows.get(f"{seed}-gpu"), ticket)):
         print(seed)
 PYEXCL
-  )"
+  )"; then
+    for seed_host in "${candidates[@]}"; do
+      _release_append_unique RELEASE_LEASE_NON_EXCLUSIVE_SEEDS "$seed_host"
+    done
+    return 0
+  fi
+
   local s
   while IFS= read -r s; do
     [[ -n "$s" ]] || continue

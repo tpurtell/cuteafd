@@ -337,6 +337,36 @@ def test_granted_spark_hosts_and_gpu_devices_fail_closed(monkeypatch):
     assert ps.extract_grant_env(excl_seed, base_env={})['PEERSWARM_SPARK_HOSTS'] == 'kakapo'
     assert ps.granted_spark_hosts(excl_seed, expected_count=1) == ['kakapo']
 
+    # #1681 R3 Finding 3: malformed companion `-gpu` or seed slot lists MUST be rejected even
+    # when non-empty or when `exclusive: True` is set!
+    for bad_slots in (
+        {'kakapo': [0, 1, 2], 'kakapo-gpu': [99]},
+        {'kakapo': [0, 1, 2], 'kakapo-gpu': [0, 0]},
+        {'kakapo': [0, 1, 2], 'kakapo-gpu': [True]},
+        {'kakapo': [0, 1, 2], 'kakapo-gpu': [False]},
+        {'kakapo': [0, 1, 2], 'kakapo-gpu': [0, 1]},
+        {'kakapo': [0, 1, 2], 'kakapo-gpu': []},
+        {'kakapo': [0, 1, 2]},
+        {'kakapo': [0, 1, 99], 'kakapo-gpu': [0]},
+        {'kakapo': [0, 0, 1], 'kakapo-gpu': [0]},
+        {'kakapo': [0, 1, True], 'kakapo-gpu': [0]},
+        {},
+        [0, 1, 2],
+    ):
+        for excl_flag in (False, True):
+            malformed_seed = {
+                'ticket_seq': 509,
+                'granted_locks': ['kakapo', 'kakapo-gpu'],
+                'pool_grants': {'sparks': ['kakapo']},
+                'env': {'PEERSWARM_SPARK_HOSTS': 'kakapo'},
+                'slots': bad_slots,
+                'exclusive': excl_flag,
+            }
+            assert ps.extract_grant_env(malformed_seed, base_env={})['PEERSWARM_SPARK_HOSTS'] == '', (bad_slots, excl_flag)
+            assert ps.granted_spark_hosts(malformed_seed) == [], (bad_slots, excl_flag)
+            with pytest.raises(ValueError, match='expected 1 granted Spark'):
+                ps.granted_spark_hosts(malformed_seed, expected_count=1)
+
 
 def test_live_peerswarm_dual_use_seed_exclusivity_for_serving_and_golden_run(tmp_path, monkeypatch):
     """#1681 R2 Findings 6 & 7: verify real `peerswarm` binary behavior across:

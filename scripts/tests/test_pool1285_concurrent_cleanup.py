@@ -1066,13 +1066,44 @@ def test_custom_rank6_spark_host_preserves_lane_under_managed_lease(tmp_path):
     assert set(live.keys()) == {"raptor", "kakapo"}
 
 
+def _write_fake_peerswarm_status(tmp_path: Path, name: str, payload_or_rc) -> Path:
+    """Create a stub peerswarm binary responding to `--json resource status`."""
+    script = tmp_path / name
+    if isinstance(payload_or_rc, int):
+        script.write_text(f"#!/usr/bin/env bash\nexit {payload_or_rc}\n", encoding="utf-8")
+    elif isinstance(payload_or_rc, str):
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            f"import sys\nsys.stdout.write({payload_or_rc!r})\n",
+            encoding="utf-8",
+        )
+    else:
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"print(json.dumps({payload_or_rc!r}))\n",
+            encoding="utf-8",
+        )
+    script.chmod(0o755)
+    return script
+
+
 def test_kakapo_and_cassowary_pool_lease_resolve_built_in_fabric_lanes_and_exclusive_checks(tmp_path):
     """#1681: A managed lease granting kakapo/cassowary + their -gpu companions via sparks:N
     resolves 10.55.0.7 / 10.55.0.8 automatically even on a 6-Spark config, and enforces full
-    foreign-worker collision detection just like ostrich..moa."""
+    foreign-worker collision detection just like ostrich..moa when status proves exclusivity."""
     repo, cfg, base_env, list_containers, _dlog, _ssh_log, _ident_dir = _build_cluster_sandbox(tmp_path)
+    ps_188 = _write_fake_peerswarm_status(tmp_path, "ps-188", {
+        "resources": [
+            {"name": "kakapo", "capacity": 3, "holders": [{"seq": 188, "slots": [0, 1, 2]}]},
+            {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 188, "slots": [0]}]},
+            {"name": "cassowary", "capacity": 3, "holders": [{"seq": 188, "slots": [0, 1, 2]}]},
+            {"name": "cassowary-gpu", "capacity": 1, "holders": [{"seq": 188, "slots": [0]}]},
+        ],
+    })
     # Stock 6-Spark config (no SPARK_6_HOST/SPARK_7_HOST) + managed lease granting kakapo,cassowary.
     env = base_env({
+        "PEERSWARM_BIN": str(ps_188),
         "PEERSWARM_RESOURCE_TICKET": "188",
         "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,cassowary,kakapo-gpu,cassowary-gpu",
         "PEERSWARM_SPARK_HOSTS": "kakapo,cassowary",
@@ -1089,9 +1120,16 @@ def test_kakapo_and_cassowary_pool_lease_resolve_built_in_fabric_lanes_and_exclu
     assert any(c.startswith("cuteafd-spark-expert-cassowary-") for c in live.get("cassowary", set()))
     assert set(live.keys()) == {"raptor", "kakapo", "cassowary"}
 
-    # With kakapo-gpu held (exclusive serving lease), a pre-existing foreign serving worker on
+    # With kakapo-gpu held AND verified all-slot exclusive, a pre-existing foreign serving worker on
     # kakapo MUST fail closed without --restart (while leaving WIP containers untouched).
+    ps_189 = _write_fake_peerswarm_status(tmp_path, "ps-189", {
+        "resources": [
+            {"name": "kakapo", "capacity": 3, "holders": [{"seq": 189, "slots": [0, 1, 2]}]},
+            {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 189, "slots": [0]}]},
+        ],
+    })
     env_second = base_env({
+        "PEERSWARM_BIN": str(ps_189),
         "PEERSWARM_RESOURCE_TICKET": "189",
         "PEERSWARM_LOCKS_HELD": "gpu1,kakapo,kakapo-gpu",
         "PEERSWARM_SPARK_HOSTS": "kakapo",
@@ -1107,11 +1145,17 @@ def test_kakapo_and_cassowary_pool_lease_resolve_built_in_fabric_lanes_and_exclu
 
 def test_kakapo_exclusive_vs_shared_managed_cleanup_paths(tmp_path):
     """#1681 R2 Finding 3: release_stop_all_worker_containers, release_stop_services, and
-    release_stop_wip_containers must distinguish exclusive serving leases (kakapo + kakapo-gpu)
-    from shared 1/3 build leases (kakapo without kakapo-gpu)."""
+    release_stop_wip_containers must distinguish exclusive serving leases (verified all-slot
+    kakapo + kakapo-gpu) from shared 1/3 build leases (kakapo without kakapo-gpu)."""
     repo, cfg, base_env, list_containers, _dlog, _ssh_log, _ident_dir = _build_cluster_sandbox(tmp_path)
     kd = tmp_path / "cluster-state" / "containers" / "kakapo"
     kd.mkdir(parents=True, exist_ok=True)
+    ps_220 = _write_fake_peerswarm_status(tmp_path, "ps-220", {
+        "resources": [
+            {"name": "kakapo", "capacity": 3, "holders": [{"seq": 220, "slots": [0, 1, 2]}]},
+            {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 220, "slots": [0]}]},
+        ],
+    })
 
     def _seed_kakapo_containers():
         (kd / "cuteafd-spark-expert-kakapo-20400").write_text(json.dumps({
@@ -1127,11 +1171,12 @@ def test_kakapo_exclusive_vs_shared_managed_cleanup_paths(tmp_path):
             "labels": {},
         }))
 
-    # 1. Exclusive serving lease (`gpu0,kakapo,kakapo-gpu`): `--restart --all` sweeps stale
-    #    foreign-ticket serving workers (ticket 101) while starting our new ticket 220 worker,
-    #    and leaves persistent WIP container untouched during run.sh.
+    # 1. Exclusive serving lease (`gpu0,kakapo,kakapo-gpu` verified 3/3 + 1/1): `--restart --all`
+    #    sweeps stale foreign-ticket serving workers (ticket 101) while starting our new ticket
+    #    220 worker, and leaves persistent WIP container untouched during run.sh.
     _seed_kakapo_containers()
     env_excl = base_env({
+        "PEERSWARM_BIN": str(ps_220),
         "PEERSWARM_RESOURCE_TICKET": "220",
         "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
         "PEERSWARM_SPARK_HOSTS": "kakapo",
@@ -1186,6 +1231,162 @@ def test_kakapo_exclusive_vs_shared_managed_cleanup_paths(tmp_path):
     assert "cuteafd-spark-expert-kakapo-20400" in list_containers().get("kakapo", set())
     wip_rec_shared = json.loads((kd / "cuteafd-spark-expert-wip").read_text())
     assert wip_rec_shared["running"] is True
+
+
+def test_release_common_seed_exclusivity_fails_closed_on_unavailable_or_incomplete_status(tmp_path):
+    """#1681 R3 Finding 1: `_release_detect_non_exclusive_seeds` MUST fail closed (classify
+    candidate seeds as SHARED) whenever `peerswarm --json resource status` fails, emits empty or
+    malformed JSON, omits the seed or companion `-gpu` resource/holder data, or lacks full slots;
+    and destructive cleanup (`stop.sh --all`) must spare concurrent workers and WIP containers."""
+    probe_sh = (
+        f'source "{COMMON}"; '
+        'release_resolve_managed_lease; '
+        'if release_host_shared_seed_lease kakapo; then echo SHARED; else echo EXCLUSIVE; fi'
+    )
+    cases = [
+        ("status-exit-1", 1),
+        ("status-empty", ""),
+        ("status-bad-json", "{not-json"),
+        ("status-bad-root", ["not-a-dict"]),
+        ("status-missing-resources", {"reaped": 0}),
+        ("status-missing-seed", {
+            "resources": [{"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 300, "slots": [0]}]}],
+        }),
+        ("status-missing-gpu", {
+            "resources": [{"name": "kakapo", "capacity": 3, "holders": [{"seq": 300, "slots": [0, 1, 2]}]}],
+        }),
+        ("status-missing-holders", {
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": []},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": []},
+            ],
+        }),
+        ("status-wrong-ticket", {
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [{"seq": 999, "slots": [0, 1, 2]}]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 999, "slots": [0]}]},
+            ],
+        }),
+        ("status-partial-seed-slots", {
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [{"seq": 300, "slots": [0]}]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 300, "slots": [0]}]},
+            ],
+        }),
+        ("status-bad-gpu-slots", {
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [{"seq": 300, "slots": [0, 1, 2]}]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 300, "slots": [99]}]},
+            ],
+        }),
+        ("status-bool-gpu-slots", {
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [{"seq": 300, "slots": [0, 1, 2]}]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 300, "slots": [True]}]},
+            ],
+        }),
+        ("status-second-holder", {
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [
+                    {"seq": 300, "slots": [0, 1]},
+                    {"seq": 301, "slots": [2]},
+                ]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 300, "slots": [0]}]},
+            ],
+        }),
+    ]
+    for label, spec in cases:
+        ps_stub = _write_fake_peerswarm_status(tmp_path, f"ps-{label}", spec)
+        res = subprocess.run(
+            ["bash", "-c", probe_sh],
+            env={
+                **minimal_env(),
+                "PEERSWARM_BIN": str(ps_stub),
+                "PEERSWARM_RESOURCE_TICKET": "300",
+                "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
+            },
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        assert res.stdout.strip() == "SHARED", (label, res.stdout, res.stderr)
+
+    # Missing ticket or missing peerswarm binary also fails closed to SHARED.
+    ps_ok = _write_fake_peerswarm_status(tmp_path, "ps-ok-300", {
+        "resources": [
+            {"name": "kakapo", "capacity": 3, "holders": [{"seq": 300, "slots": [0, 1, 2]}]},
+            {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 300, "slots": [0]}]},
+        ],
+    })
+    res_no_ticket = subprocess.run(
+        ["bash", "-c", probe_sh],
+        env={
+            **minimal_env(),
+            "PEERSWARM_BIN": str(ps_ok),
+            "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
+        },
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert res_no_ticket.stdout.strip() == "SHARED"
+
+    res_no_bin = subprocess.run(
+        ["bash", "-c", probe_sh],
+        env={
+            **minimal_env(),
+            "PATH": "/usr/bin:/bin",
+            "PEERSWARM_BIN": str(tmp_path / "does-not-exist"),
+            "PEERSWARM_ROOT": str(tmp_path / "empty-root"),
+            "PEERSWARM_RESOURCE_TICKET": "300",
+            "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
+        },
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert res_no_bin.stdout.strip() == "SHARED"
+
+    # Control: valid all-slot exclusive status for ticket 300 classifies as EXCLUSIVE.
+    res_ok = subprocess.run(
+        ["bash", "-c", probe_sh],
+        env={
+            **minimal_env(),
+            "PEERSWARM_BIN": str(ps_ok),
+            "PEERSWARM_RESOURCE_TICKET": "300",
+            "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
+        },
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert res_ok.stdout.strip() == "EXCLUSIVE"
+
+    # End-to-end cleanup check: when status fails, `stop.sh --all` with `kakapo,kakapo-gpu`
+    # MUST NOT stop concurrent build-slot WIP containers or foreign-ticket workers on kakapo!
+    repo, cfg, base_env, list_containers, _dlog, _ssh_log, _ident_dir = _build_cluster_sandbox(tmp_path / "cleanup")
+    kd = tmp_path / "cleanup" / "cluster-state" / "containers" / "kakapo"
+    kd.mkdir(parents=True, exist_ok=True)
+    (kd / "cuteafd-spark-expert-kakapo-20400").write_text(json.dumps({
+        "name": "cuteafd-spark-expert-kakapo-20400",
+        "id": "cid-foreign-build-worker",
+        "running": True,
+        "labels": {"io.peerswarm.ticket_seq": "101", "io.peerswarm.spark_host": "kakapo"},
+    }))
+    (kd / "cuteafd-spark-expert-wip").write_text(json.dumps({
+        "name": "cuteafd-spark-expert-wip",
+        "id": "cid-kakapo-wip",
+        "running": True,
+        "labels": {},
+    }))
+    ps_fail = _write_fake_peerswarm_status(tmp_path, "ps-fail-stop", 1)
+    res_stop = subprocess.run(
+        ["bash", str(repo / "stop.sh"), "--config", str(cfg), "--all"],
+        cwd=repo,
+        env=base_env({
+            "PEERSWARM_BIN": str(ps_fail),
+            "PEERSWARM_RESOURCE_TICKET": "300",
+            "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
+            "PEERSWARM_SPARK_HOSTS": "kakapo",
+            "PEERSWARM_GPU_DEVICES": "0",
+        }),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert res_stop.returncode == 0, res_stop.stderr
+    assert "cuteafd-spark-expert-kakapo-20400" in list_containers().get("kakapo", set())
+    assert json.loads((kd / "cuteafd-spark-expert-wip").read_text())["running"] is True
 
 
 def test_release_common_detects_live_non_exclusive_seed_plus_gpu_as_shared(tmp_path):

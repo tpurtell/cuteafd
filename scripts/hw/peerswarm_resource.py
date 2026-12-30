@@ -330,6 +330,18 @@ def _status_resources(env: Mapping[str, str] | None = None) -> dict[str, dict[st
         return None
 
 
+def _is_full_slot_list(slots: object, cap: int) -> bool:
+    """True iff `slots` is a list of strict ints (no bools) covering `0..cap-1` exactly."""
+    return (
+        isinstance(cap, int)
+        and not isinstance(cap, bool)
+        and cap >= 1
+        and isinstance(slots, list)
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in slots)
+        and sorted(slots) == list(range(cap))
+    )
+
+
 def _holder_exclusively_owns_resource(
     row: Mapping[str, object],
     ticket: str,
@@ -350,14 +362,7 @@ def _holder_exclusively_owns_resource(
         return False
     if check_lineage and not _lineage_allows_holder(holder):
         return False
-    slots = holder.get('slots')
-    if (
-        not isinstance(slots, list)
-        or not all(isinstance(s, int) and not isinstance(s, bool) for s in slots)
-        or sorted(slots) != list(range(cap))
-    ):
-        return False
-    return True
+    return _is_full_slot_list(holder.get('slots'), cap)
 
 
 def verified_exclusive_seeds(env: Mapping[str, str] | None = None) -> set[str]:
@@ -456,25 +461,21 @@ def _grant_exclusive_seeds(
 ) -> set[str]:
     """Return dual-use LAN seeds proven all-slot exclusive in a `--ready-file` grant payload."""
     slots = grant_data.get('slots')
-    has_slots = isinstance(slots, Mapping) and len(slots) > 0
+    has_slots_field = slots is not None
     is_excl = grant_data.get('exclusive') is True
     verified: set[str] = set()
     for seed in LAN_SEEDS:
         if seed not in concrete_locks or f'{seed}-gpu' not in concrete_locks:
             continue
-        if has_slots:
-            s_slots = slots.get(seed)
-            g_slots = slots.get(f'{seed}-gpu')
-            cap = resource_capacity(seed, root=root)
-            if (
-                isinstance(s_slots, list)
-                and len(s_slots) >= cap
-                and all(isinstance(x, int) and not isinstance(x, bool) for x in s_slots)
-                and sorted(s_slots) == list(range(cap))
-                and isinstance(g_slots, list)
-                and len(g_slots) >= 1
-            ):
-                verified.add(seed)
+        if has_slots_field:
+            if isinstance(slots, Mapping):
+                s_cap = resource_capacity(seed, root=root)
+                g_cap = resource_capacity(f'{seed}-gpu', root=root)
+                if (
+                    _is_full_slot_list(slots.get(seed), s_cap)
+                    and _is_full_slot_list(slots.get(f'{seed}-gpu'), g_cap)
+                ):
+                    verified.add(seed)
         elif is_excl:
             verified.add(seed)
     return verified

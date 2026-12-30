@@ -48,10 +48,28 @@ if "hold" in args:
     if counted:
         res_list = [host, f"{host}-gpu"] if (os.environ.get("COMPANION_GPU") == "1" and host in ("kakapo", "cassowary")) else [host]
         grant.update(resources=res_list,granted_locks=res_list,pool_grants={"sparks":[host]})
-        if os.environ.get("SLOTS_MODE") == "partial" and host in ("kakapo", "cassowary"):
-            grant["slots"] = {host: [0], f"{host}-gpu": [0]}
-        elif os.environ.get("SLOTS_MODE") == "full" and host in ("kakapo", "cassowary"):
-            grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [0]}
+        slots_mode = os.environ.get("SLOTS_MODE", "")
+        if host in ("kakapo", "cassowary"):
+            if slots_mode == "partial":
+                grant["slots"] = {host: [0], f"{host}-gpu": [0]}
+            elif slots_mode == "full":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [0]}
+            elif slots_mode == "non_dict":
+                grant["slots"] = [0, 1, 2]
+            elif slots_mode == "missing_gpu":
+                grant["slots"] = {host: [0, 1, 2]}
+            elif slots_mode == "missing_seed":
+                grant["slots"] = {f"{host}-gpu": [0]}
+            elif slots_mode == "bad_gpu":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [99]}
+            elif slots_mode == "dup_gpu":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [0, 0]}
+            elif slots_mode == "bool_gpu":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [True]}
+            elif slots_mode == "bad_seed":
+                grant["slots"] = {host: [0, 1, 9], f"{host}-gpu": [0]}
+            elif slots_mode == "bool_seed":
+                grant["slots"] = {host: [0, 1, True], f"{host}-gpu": [0]}
         if os.environ.get("BAD_GRANT")=="pool": grant["pool_grants"]["sparks"]=["dodo"]
     if os.environ.get("BAD_GRANT")=="1": grant["host"]="foreign"
     ready=pathlib.Path(args[args.index("--ready-file")+1])
@@ -946,9 +964,40 @@ def test_invalid_counted_grant_cannot_start_setup(fixture, overrides):
 
 
 @pytest.mark.parametrize("winner", ["kakapo", "cassowary"])
+@pytest.mark.parametrize("slots_mode", [
+    "",           # missing `slots` field entirely
+    "partial",    # 1/3 build slot
+    "non_dict",   # `slots` is a list instead of dict
+    "missing_gpu",
+    "missing_seed",
+    "bad_gpu",    # companion `[99]`
+    "dup_gpu",    # companion `[0, 0]`
+    "bool_gpu",   # companion `[True]`
+    "bad_seed",   # seed `[0, 1, 9]`
+    "bool_seed",  # seed `[0, 1, True]`
+])
+def test_counted_fabric_seed_grant_rejects_missing_or_malformed_slots(fixture, winner, slots_mode):
+    """#1681 R3 Finding 2: seed grants (`kakapo`/`cassowary`) must fail closed when `slots` is
+    absent, not a dict, or lacks exact `0..cap-1` integer slots for both `host` and `host-gpu`."""
+    result, trace = run(
+        fixture,
+        'wip_prepare_seed_access\nssh "$seed_host" setup',
+        REQUESTED="moa",
+        WINNER=winner,
+        COMPANION_GPU="1",
+        SLOTS_MODE=slots_mode,
+    )
+    assert result.returncode != 0, (winner, slots_mode, result.stdout, result.stderr)
+    assert trace[0] == "request sparks:1"
+    assert not any(line.startswith("ssh ") for line in trace), trace
+    assert not Path(fixture[0]["ACTIVE"]).exists()
+
+
+@pytest.mark.parametrize("winner", ["kakapo", "cassowary"])
 def test_counted_fabric_grant_accepts_seed_with_companion_gpu_and_full_slots(fixture, winner):
-    """#1681 R2 Finding 2: sparks:1 granting kakapo/cassowary requires [host, host-gpu] (and all 3 slots when reported),
-    while host-only grants for dedicated Sparks (ostrich..moa) continue to succeed."""
+    """#1681 R2 Finding 2 / R3 Finding 2: sparks:1 granting kakapo/cassowary requires
+    [host, host-gpu] AND exact full slot lists (`[0,1,2]` and `[0]`), while host-only grants
+    for dedicated Sparks (ostrich..moa) continue to succeed without `slots`."""
     result, trace = run(fixture, f'''
 trap wip_build_resource_release EXIT
 wip_prepare_seed_access

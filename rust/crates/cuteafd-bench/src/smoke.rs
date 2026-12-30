@@ -868,6 +868,195 @@ const SERVING_LOCK_ORDER: [&str; 9] = [
 ];
 const LEGACY_SPARK_HOSTS: [&str; 4] = ["ostrich", "dodo", "emu", "kiwi"];
 const FABRIC_SPARK_HOSTS: [&str; 6] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
+const LAN_SEED_HOSTS: [&str; 2] = ["kakapo", "cassowary"];
+
+fn seed_exclusive_token(host: &str) -> Option<&'static str> {
+    match host {
+        "kakapo" => Some("kakapo(exclusive)"),
+        "cassowary" => Some("cassowary(exclusive)"),
+        _ => None,
+    }
+}
+
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.iter().rposition(|&b| b == b')')?;
+    let tail = std::str::from_utf8(&raw[rparen + 1..]).ok()?;
+    tail.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+fn ancestor_pids() -> Vec<u32> {
+    let mut ancestors = Vec::new();
+    let mut pid = Some(std::process::id());
+    while let Some(p) = pid {
+        if p <= 1 || ancestors.contains(&p) {
+            break;
+        }
+        ancestors.push(p);
+        pid = proc_ppid(p);
+    }
+    ancestors
+}
+
+fn lineage_allows_holder(holder: &serde_json::Map<String, Value>, ancestors: &[u32]) -> bool {
+    let Some(holder_pid_u64) = holder.get("pid").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Ok(holder_pid) = u32::try_from(holder_pid_u64) else {
+        return false;
+    };
+    if holder_pid <= 1 {
+        return false;
+    }
+    if ancestors.contains(&holder_pid) {
+        return true;
+    }
+    if holder.get("command").and_then(Value::as_str) == Some("peerswarm resource hold") {
+        if let Some(holder_ppid) = proc_ppid(holder_pid) {
+            if holder_ppid == std::process::id() {
+                return true;
+            }
+            if ancestors.contains(&holder_ppid) {
+                if let Some(grandparent) = proc_ppid(holder_ppid) {
+                    if grandparent > 1 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn holder_exclusively_owns_resource(
+    row: &serde_json::Map<String, Value>,
+    ticket: u64,
+    ancestors: &[u32],
+) -> bool {
+    let Some(cap_u64) = row.get("capacity").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Ok(cap) = usize::try_from(cap_u64) else {
+        return false;
+    };
+    if cap < 1 {
+        return false;
+    }
+    let Some(holders) = row.get("holders").and_then(Value::as_array) else {
+        return false;
+    };
+    if holders.len() != 1 {
+        return false;
+    }
+    let Some(holder) = holders[0].as_object() else {
+        return false;
+    };
+    if holder.get("seq").and_then(Value::as_u64) != Some(ticket) {
+        return false;
+    }
+    if !lineage_allows_holder(holder, ancestors) {
+        return false;
+    }
+    let Some(raw_slots) = holder.get("slots").and_then(Value::as_array) else {
+        return false;
+    };
+    if raw_slots.len() != cap {
+        return false;
+    }
+    let mut slots: Vec<u64> = Vec::with_capacity(cap);
+    for v in raw_slots {
+        let Some(s) = v.as_u64() else {
+            return false;
+        };
+        slots.push(s);
+    }
+    slots.sort_unstable();
+    slots.iter().enumerate().all(|(idx, &val)| val == idx as u64)
+}
+
+fn verified_exclusive_seeds_from_status(
+    held: &[String],
+    ticket: Option<u64>,
+    status_json: Option<&Value>,
+    ancestors: &[u32],
+) -> Vec<&'static str> {
+    let Some(ticket) = ticket.filter(|&t| t > 0) else {
+        return Vec::new();
+    };
+    let has = |lock: &str| held.iter().any(|h| h == lock);
+    let candidates: Vec<&'static str> = LAN_SEED_HOSTS.iter().copied()
+        .filter(|seed| has(&format!("{seed}.lock")) && has(&format!("{seed}-gpu.lock")))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let Some(resources) = status_json
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("resources"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut by_name: HashMap<&str, &serde_json::Map<String, Value>> = HashMap::new();
+    for item in resources {
+        if let Some(obj) = item.as_object() {
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                by_name.insert(name, obj);
+            }
+        }
+    }
+    let mut verified = Vec::new();
+    for seed in candidates {
+        let gpu_name = format!("{seed}-gpu");
+        let seed_ok = by_name.get(seed)
+            .is_some_and(|row| holder_exclusively_owns_resource(row, ticket, ancestors));
+        let gpu_ok = by_name.get(gpu_name.as_str())
+            .is_some_and(|row| holder_exclusively_owns_resource(row, ticket, ancestors));
+        if seed_ok && gpu_ok {
+            verified.push(seed);
+        }
+    }
+    verified
+}
+
+fn query_peerswarm_status(ps: Option<&(PathBuf, PathBuf)>) -> Option<Value> {
+    let (ps_bin, ps_root) = ps?;
+    let out = Command::new(ps_bin)
+        .arg("--root").arg(ps_root)
+        .args(["--json", "resource", "status"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&out.stdout).ok()
+}
+
+fn parent_ticket() -> Option<u64> {
+    std::env::var("PEERSWARM_RESOURCE_TICKET").ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+}
+
+fn verified_exclusive_seeds_for_enclosing(
+    entries: &[Entry],
+    held: &[String],
+    ps: Option<&(PathBuf, PathBuf)>,
+    ticket: Option<u64>,
+) -> Vec<&'static str> {
+    let has = |lock: &str| held.iter().any(|h| h == lock);
+    let needs_seed_check = entries.iter()
+        .flat_map(|e| e.sparks.as_deref().unwrap_or(&[]))
+        .any(|h| LAN_SEED_HOSTS.contains(&h.as_str())
+            && has(&format!("{h}.lock"))
+            && has(&format!("{h}-gpu.lock")));
+    if !needs_seed_check {
+        return Vec::new();
+    }
+    let status = query_peerswarm_status(ps);
+    let ancestors = ancestor_pids();
+    verified_exclusive_seeds_from_status(held, ticket, status.as_ref(), &ancestors)
+}
 
 fn concrete_spark_lock(host: &str) -> Option<&'static str> {
     match host {
@@ -1102,8 +1291,19 @@ fn print_locks_line(entries: &[Entry]) -> String {
 /// Accepts concrete Spark locks (`ostrich.lock`, `dodo.lock`, `emu.lock`,
 /// `kiwi.lock`, ...) matching every requested Spark host as well as legacy
 /// `sparks.lock` covering `ostrich..kiwi`. Never infers full 4-Spark ownership
-/// from a partial concrete grant.
+/// from a partial concrete grant, and fails closed for dual-use LAN seeds
+/// (`kakapo`/`cassowary`) unless all-slot exclusive ownership of both `seed`
+/// and `seed-gpu` is authoritatively verified via `exclusive_seeds`.
+#[cfg(test)]
 fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
+    uncovered_locks_with_exclusive_seeds(entries, held, &[])
+}
+
+fn uncovered_locks_with_exclusive_seeds(
+    entries: &[Entry],
+    held: &[String],
+    exclusive_seeds: &[&str],
+) -> Vec<&'static str> {
     let has = |lock: &str| held.iter().any(|h| h == lock);
     let mut missing: Vec<&'static str> = Vec::new();
     let mut push_unique = |lock: &'static str| {
@@ -1115,6 +1315,7 @@ fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
     let mut pool_hosts: Vec<&'static str> = Vec::new();
     let mut gpus: Vec<u32> = Vec::new();
     let mut dedicated_hosts: Vec<&'static str> = Vec::new();
+    let mut seed_hosts: Vec<&'static str> = Vec::new();
     let held_gpus: Vec<u32> = [0u32, 1u32].into_iter()
         .filter(|g| has(&format!("gpu{g}.lock")))
         .collect();
@@ -1145,10 +1346,20 @@ fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
                 if !dedicated_hosts.contains(&lock) {
                     dedicated_hosts.push(lock);
                 }
-                if host == "kakapo" && !dedicated_hosts.contains(&"kakapo-gpu.lock") {
-                    dedicated_hosts.push("kakapo-gpu.lock");
-                } else if host == "cassowary" && !dedicated_hosts.contains(&"cassowary-gpu.lock") {
-                    dedicated_hosts.push("cassowary-gpu.lock");
+                if host == "kakapo" {
+                    if !dedicated_hosts.contains(&"kakapo-gpu.lock") {
+                        dedicated_hosts.push("kakapo-gpu.lock");
+                    }
+                    if !seed_hosts.contains(&"kakapo") {
+                        seed_hosts.push("kakapo");
+                    }
+                } else if host == "cassowary" {
+                    if !dedicated_hosts.contains(&"cassowary-gpu.lock") {
+                        dedicated_hosts.push("cassowary-gpu.lock");
+                    }
+                    if !seed_hosts.contains(&"cassowary") {
+                        seed_hosts.push("cassowary");
+                    }
                 }
             }
         }
@@ -1179,6 +1390,17 @@ fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
             push_unique(lock);
         }
     }
+    // For inherited leases, also verify all-slot exclusive ownership of both seed resources.
+    for seed in seed_hosts {
+        if has(&format!("{seed}.lock"))
+            && has(&format!("{seed}-gpu.lock"))
+            && !exclusive_seeds.contains(&seed)
+        {
+            if let Some(tok) = seed_exclusive_token(seed) {
+                push_unique(tok);
+            }
+        }
+    }
     missing
 }
 
@@ -1202,16 +1424,30 @@ fn parent_locks() -> Vec<String> {
 }
 
 fn check_nested_holds(entries: &[Entry]) -> Result<()> {
-    let held = parent_locks();
+    let ps = discover_peerswarm();
+    check_nested_holds_with(entries, &parent_locks(), ps.as_ref(), parent_ticket())
+}
+
+fn check_nested_holds_with(
+    entries: &[Entry],
+    held: &[String],
+    ps: Option<&(PathBuf, PathBuf)>,
+    ticket: Option<u64>,
+) -> Result<()> {
     if held.is_empty() {
         return Ok(());
     }
-    let missing = uncovered_locks(entries, &held);
+    let excl_seeds = verified_exclusive_seeds_for_enclosing(entries, held, ps, ticket);
+    let missing = uncovered_locks_with_exclusive_seeds(entries, held, &excl_seeds);
     if !missing.is_empty() {
         let wanted: Vec<&str> = run_locks(entries).iter().map(|lock| lock.trim_end_matches(".lock")).collect();
+        let needs_exclusive = entries.iter()
+            .flat_map(|e| e.sparks.as_deref().unwrap_or(&[]))
+            .any(|h| LAN_SEED_HOSTS.contains(&h.as_str()));
+        let excl_flag = if needs_exclusive { " --exclusive" } else { "" };
         bail!("nested resource lock: this run needs {missing:?} beyond enclosing locks (CUTEAFD_HW_LOCKS_HELD/PEERSWARM_LOCKS_HELD)={}; \
                an inner ticket cannot be granted while the outer hold waits; \
-               rerun under `peerswarm resource exec --locks {} -- ...`", held.join(","), wanted.join(","));
+               rerun under `peerswarm resource exec{excl_flag} --locks {} -- ...`", held.join(","), wanted.join(","));
     }
     Ok(())
 }
@@ -1385,10 +1621,20 @@ impl Locks {
         cancelled: &dyn Fn() -> Option<i32>, ps: Option<&(PathBuf, PathBuf)>,
         dir: &Path, parent: &[String],
     ) -> Result<bool> {
+        self.take_for_entry_with_ticket(entry, wait, wait_secs, cancelled, ps, dir, parent, parent_ticket())
+    }
+
+    fn take_for_entry_with_ticket(
+        &mut self, entry: &Entry, wait: bool, wait_secs: u64,
+        cancelled: &dyn Fn() -> Option<i32>, ps: Option<&(PathBuf, PathBuf)>,
+        dir: &Path, parent: &[String], ticket: Option<u64>,
+    ) -> Result<bool> {
         let names = locks_for(entry);
         if !parent.is_empty() {
             self.check_alive()?;
-            let missing = uncovered_locks(std::slice::from_ref(entry), parent);
+            let entries = std::slice::from_ref(entry);
+            let excl_seeds = verified_exclusive_seeds_for_enclosing(entries, parent, ps, ticket);
+            let missing = uncovered_locks_with_exclusive_seeds(entries, parent, &excl_seeds);
             if !missing.is_empty() {
                 bail!("nested resource lock: enclosing hold does not cover {missing:?}");
             }
@@ -1422,6 +1668,39 @@ impl Locks {
             .collect();
         wanted.sort_by_key(|n| SERVING_LOCK_ORDER.iter().position(|x| x == n).unwrap_or(usize::MAX));
         wanted.dedup();
+        if !parent.is_empty() {
+            let needed_seeds: Vec<&'static str> = LAN_SEED_HOSTS.iter().copied()
+                .filter(|seed| {
+                    let seed_lock = format!("{seed}.lock");
+                    let gpu_lock = format!("{seed}-gpu.lock");
+                    names.iter().any(|&n| n == seed_lock || n == gpu_lock)
+                })
+                .collect();
+            if !needed_seeds.is_empty() {
+                let status = query_peerswarm_status(ps);
+                let ancestors = ancestor_pids();
+                let excl = verified_exclusive_seeds_from_status(parent, parent_ticket(), status.as_ref(), &ancestors);
+                for seed in needed_seeds {
+                    let seed_lock = concrete_spark_lock(seed).unwrap();
+                    let gpu_lock = if seed == "kakapo" { "kakapo-gpu.lock" } else { "cassowary-gpu.lock" };
+                    let has_seed = parent.iter().any(|p| p == seed_lock);
+                    let has_gpu = parent.iter().any(|p| p == gpu_lock);
+                    if !has_seed && !wanted.contains(&seed_lock) {
+                        wanted.push(seed_lock);
+                    }
+                    if !has_gpu && !wanted.contains(&gpu_lock) {
+                        wanted.push(gpu_lock);
+                    }
+                    if has_seed && has_gpu && !excl.contains(&seed) {
+                        if let Some(tok) = seed_exclusive_token(seed) {
+                            if !wanted.contains(&tok) {
+                                wanted.push(tok);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if wanted.is_empty() {
             self.acquire_refs(names);
             return Ok(true);
@@ -4363,7 +4642,129 @@ while True:
         assert_eq!(locks_for(&seed_entry), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock", "kakapo-gpu.lock", "cassowary-gpu.lock"]);
         assert_eq!(run_locks(std::slice::from_ref(&seed_entry)), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock", "kakapo-gpu.lock", "cassowary-gpu.lock"]);
         assert_eq!(uncovered_locks(std::slice::from_ref(&seed_entry), &held(&["gpu0", "kakapo", "cassowary"])), vec!["kakapo-gpu.lock", "cassowary-gpu.lock"]);
-        assert!(uncovered_locks(std::slice::from_ref(&seed_entry), &held(&["gpu0", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu"])).is_empty());
+        // Unverified seed + -gpu lock names alone MUST fail closed (never assume all-slot exclusivity).
+        assert_eq!(
+            uncovered_locks(std::slice::from_ref(&seed_entry), &held(&["gpu0", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu"])),
+            vec!["kakapo(exclusive)", "cassowary(exclusive)"],
+        );
+        assert!(uncovered_locks_with_exclusive_seeds(
+            std::slice::from_ref(&seed_entry),
+            &held(&["gpu0", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu"]),
+            &["kakapo", "cassowary"],
+        ).is_empty());
+    }
+
+    #[test]
+    fn enclosing_seed_lease_requires_verified_all_slot_exclusivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ps_bin = dir.path().join("fake-peerswarm");
+        let ps = (ps_bin.clone(), root.clone());
+        let seed_entry = entry("seed-serve", &[0], &["kakapo"], 8005);
+        let parent: Vec<String> = ["gpu0", "kakapo", "kakapo-gpu"]
+            .into_iter().map(|n| format!("{n}.lock")).collect();
+        let my_pid = std::process::id();
+
+        let write_stub = |body: &str| {
+            std::fs::write(&ps_bin, body).unwrap();
+            std::fs::set_permissions(&ps_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+
+        // 1. 1/3 build-slot kakapo ([0]) + kakapo-gpu ([0]) enclosing lease MUST fail closed!
+        let partial_json = serde_json::json!({
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+            ]
+        });
+        write_stub(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", partial_json));
+        let mut locks = Locks::default();
+        let err = locks.take_for_entry_with_ticket(
+            &seed_entry, false, 0, &|| None, Some(&ps), dir.path(), &parent, Some(42),
+        ).unwrap_err();
+        assert!(err.to_string().contains("kakapo(exclusive)"), "{err:#}");
+        let nested_err = check_nested_holds_with(
+            std::slice::from_ref(&seed_entry), &parent, Some(&ps), Some(42),
+        ).unwrap_err();
+        assert!(nested_err.to_string().contains("kakapo(exclusive)"), "{nested_err:#}");
+        assert!(nested_err.to_string().contains("--exclusive"), "{nested_err:#}");
+
+        // 2. Unavailable, failing, malformed, incomplete, wrong-ticket, foreign-PID, or bad-slot status fails closed!
+        let err_no_ps = locks.take_for_entry_with_ticket(
+            &seed_entry, false, 0, &|| None, None, dir.path(), &parent, Some(42),
+        ).unwrap_err();
+        assert!(err_no_ps.to_string().contains("kakapo(exclusive)"), "{err_no_ps:#}");
+
+        for bad_script in [
+            "#!/bin/sh\nexit 1\n".to_string(),
+            "#!/bin/sh\nexit 0\n".to_string(),
+            "#!/bin/sh\necho '{not-json'\n".to_string(),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [0, 1, 2]}]},
+                ]
+            })),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 99, "pid": my_pid, "slots": [0, 1, 2]}]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 99, "pid": my_pid, "slots": [0]}]},
+                ]
+            })),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": 999_999_999, "slots": [0, 1, 2]}]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": 999_999_999, "slots": [0]}]},
+                ]
+            })),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [0, 1, 2]}]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [99]}]},
+                ]
+            })),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [0, 1, 2]}]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [true]}]},
+                ]
+            })),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [
+                        {"seq": 42, "pid": my_pid, "slots": [0, 1]},
+                        {"seq": 43, "pid": my_pid, "slots": [2]},
+                    ]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+                ]
+            })),
+        ] {
+            write_stub(&bad_script);
+            let err = locks.take_for_entry_with_ticket(
+                &seed_entry, false, 0, &|| None, Some(&ps), dir.path(), &parent, Some(42),
+            ).unwrap_err();
+            assert!(err.to_string().contains("kakapo(exclusive)"), "{bad_script} -> {err:#}");
+        }
+
+        // 3. Full 3/3 kakapo ([0,1,2]) + kakapo-gpu ([0]) owned by our ticket & process lineage IS accepted!
+        let full_json = serde_json::json!({
+            "resources": [
+                {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [2, 0, 1]}]},
+                {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+            ]
+        });
+        write_stub(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", full_json));
+        // Missing ticket still fails closed even with valid status!
+        assert!(locks.take_for_entry_with_ticket(
+            &seed_entry, false, 0, &|| None, Some(&ps), dir.path(), &parent, None,
+        ).is_err());
+        // Matching ticket + full slots + valid lineage succeeds without acquiring a new hold!
+        assert!(locks.take_for_entry_with_ticket(
+            &seed_entry, false, 0, &|| None, Some(&ps), dir.path(), &parent, Some(42),
+        ).unwrap());
+        check_nested_holds_with(
+            std::slice::from_ref(&seed_entry), &parent, Some(&ps), Some(42),
+        ).unwrap();
     }
 
     #[test]

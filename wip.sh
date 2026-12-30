@@ -1265,9 +1265,9 @@ PYHOLD
   wip_clock_resume
   # For an explicit fabric seed the resource is "sparks", not its hostname.
   # For a pool grant require exactly the winning resource and its host identity.
-  selected="$(python3 - "$wip_build_resource_dir/granted" "$requested" "$lock" "$pool" "${release_lan_seed_hosts[*]}" "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}" <<'PYGRANT'
-import json, sys
-path, requested, lock, pool, lan_seeds, fallback = sys.argv[1:]
+  selected="$(python3 - "$wip_build_resource_dir/granted" "$requested" "$lock" "$pool" "${release_lan_seed_hosts[*]}" "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}" "$(peerswarm_repo_root)" <<'PYGRANT'
+import json, pathlib, sys, tomllib
+path, requested, lock, pool, lan_seeds, fallback, ps_root = sys.argv[1:]
 grant = json.load(open(path))
 resources = grant.get("resources")
 host = grant.get("host")
@@ -1278,17 +1278,35 @@ if pool == "fabric":
     fabric = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary"}
     seed_set = set(lan_seeds.split())
     expected_resources = [host, f"{host}-gpu"] if host in seed_set else [host]
+    def _cap(name, default):
+        cfg = pathlib.Path(ps_root) / "peerswarm.toml"
+        if cfg.is_file():
+            try:
+                defs = tomllib.loads(cfg.read_text(encoding="utf-8")).get("resources", {}).get("definitions", {})
+                cap = defs.get(name, {}).get("capacity")
+                if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
+                    return cap
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
+                pass
+        return default
+    def _exact_slots(val, cap):
+        return (
+            isinstance(val, list)
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in val)
+            and sorted(val) == list(range(cap))
+        )
     slots = grant.get("slots")
     slots_ok = True
-    if host in seed_set and isinstance(slots, dict):
-        host_slots = slots.get(host)
-        gpu_slots = slots.get(f"{host}-gpu")
-        slots_ok = (
-            isinstance(host_slots, list)
-            and len(set(host_slots)) >= 3
-            and isinstance(gpu_slots, list)
-            and len(gpu_slots) >= 1
-        )
+    if host in seed_set:
+        if not isinstance(slots, dict):
+            slots_ok = False
+        else:
+            host_cap = _cap(host, 3)
+            gpu_cap = _cap(f"{host}-gpu", 1)
+            slots_ok = (
+                _exact_slots(slots.get(host), host_cap)
+                and _exact_slots(slots.get(f"{host}-gpu"), gpu_cap)
+            )
     if (host not in fabric
             or resources != expected_resources
             or not slots_ok
