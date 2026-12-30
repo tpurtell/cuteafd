@@ -306,7 +306,7 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
 
 /// Drop/teardown & wiring contract: `Host` routes Spark sends through shared `PrefillRequestPlanes::send`,
 /// `Backend` declares `host` before `engine`, and `Backend::terminate` quiesces QPs -> drains streams ->
-/// `fatal_drain` -> drains copies & releases RDMA MRs -> `fatal_drain` -> drops `spark` before `engine` drops.
+/// `fatal_drain_checked` -> drains copies & releases RDMA MRs -> `fatal_drain` -> drops `spark` before `engine` drops.
 #[test]
 fn teardown_quiesces_drains_and_releases_spark_before_engine_drops_waves() {
     let host = include_str!("host.rs");
@@ -327,11 +327,11 @@ fn teardown_quiesces_drains_and_releases_spark_before_engine_drops_waves() {
     );
     let term = backend_src.split("fn terminate(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
     let quiesce = term.find("terminal_quiesce()").unwrap();
-    let first_fatal = term.find("fatal_drain(drained").unwrap();
+    let first_fatal = term.find("fatal_drain_checked(drained").unwrap();
     let drain_copies = term.find("terminal_drain_copies()?").unwrap();
     let release = term.find("terminal_release()").unwrap();
     let second_fatal = term.find("fatal_drain(released").unwrap();
     let drop_spark = term.find("drop(spark)").unwrap();
     assert!(quiesce < first_fatal && first_fatal < drain_copies && drain_copies < release && release < second_fatal && second_fatal < drop_spark,
-        "GLM-5.4 terminate must quiesce -> drain/fatal_drain -> drain_copies -> release -> fatal_drain -> drop(spark)");
+        "GLM-5.4 terminate must quiesce -> drain/fatal_drain_checked -> drain_copies -> release -> fatal_drain -> drop(spark)");
 }
