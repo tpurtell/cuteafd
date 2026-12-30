@@ -376,6 +376,7 @@ struct Launch {
     config: PathBuf,
     log: PathBuf,
     lease_env: Option<LeaseEnv>,
+    spark_hosts: Option<Vec<String>>,
 }
 
 /// What a cancellation must undo, shared by the scheduler and entry threads:
@@ -425,13 +426,26 @@ impl Inflight {
     /// Starts `command` as entry `name`'s launcher, in its own process group
     /// so a cancellation can stop it and everything it started. Refused once
     /// cancelled: a launch never begins after the cancellation's snapshot.
+    #[cfg(test)]
     fn launch(&self, name: &str, command: &mut Command, config: &Path, log: &Path, lease_env: Option<LeaseEnv>) -> Result<()> {
+        self.launch_with_hosts(name, command, config, log, lease_env, None)
+    }
+
+    fn launch_with_hosts(
+        &self,
+        name: &str,
+        command: &mut Command,
+        config: &Path,
+        log: &Path,
+        lease_env: Option<LeaseEnv>,
+        spark_hosts: Option<Vec<String>>,
+    ) -> Result<()> {
         let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(signal) = self.cancelled() {
             return Err(Cancelled(signal).into());
         }
         let launcher = command.process_group(0).spawn().context("starting ./run.sh")?;
-        launches.insert(name.into(), Launch { launcher, config: config.into(), log: log.into(), lease_env });
+        launches.insert(name.into(), Launch { launcher, config: config.into(), log: log.into(), lease_env, spark_hosts });
         Ok(())
     }
 
@@ -476,8 +490,10 @@ impl Inflight {
         self.drained.store(true, Ordering::SeqCst);
         let hooks: Vec<(u32, Option<Vec<String>>)> = self.hooks.lock().unwrap_or_else(|e| e.into_inner())
             .iter().map(|(pid, cleanup)| (*pid, cleanup.clone())).collect();
-        let names: Vec<(String, PathBuf, PathBuf, Option<LeaseEnv>)> = self.launches.lock().unwrap_or_else(|e| e.into_inner())
-            .iter().map(|(name, launch)| (name.clone(), launch.config.clone(), launch.log.clone(), launch.lease_env.clone())).collect();
+        let names: Vec<(String, PathBuf, PathBuf, Option<LeaseEnv>, Option<Vec<String>>)> = self.launches.lock().unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(name, launch)| (name.clone(), launch.config.clone(), launch.log.clone(), launch.lease_env.clone(), launch.spark_hosts.clone()))
+            .collect();
         std::thread::scope(|scope| {
             for (pid, cleanup) in &hooks {
                 scope.spawn(move || {
@@ -485,7 +501,7 @@ impl Inflight {
                     hook_cleanup(cleanup);
                 });
             }
-            for (name, config, log, lease_env) in &names {
+            for (name, config, log, lease_env, spark_hosts) in &names {
                 scope.spawn(move || {
                     self.stop_launcher(name);
                     let mut log = match File::options().create(true).append(true).open(log) {
@@ -494,7 +510,15 @@ impl Inflight {
                     };
                     let _ = writeln!(log, "cancelled: tearing down {name}");
                     match read_config(config) {
-                        Ok(config) => match teardown_until_with_lease(name, &config, &mut log, &self.tools, Some(deadline), lease_env.as_ref()) {
+                        Ok(config) => match teardown_until_with_lease_and_hosts(
+                            name,
+                            &config,
+                            &mut log,
+                            &self.tools,
+                            Some(deadline),
+                            lease_env.as_ref(),
+                            spark_hosts.as_deref(),
+                        ) {
                             Ok(()) => self.finished(name),
                             Err(error) => {
                                 let _ = writeln!(log, "cancel teardown: {error:#}");
@@ -507,7 +531,7 @@ impl Inflight {
             }
         });
         let remaining = self.launches.lock().unwrap_or_else(|e| e.into_inner());
-        names.into_iter().map(|(name, _, _, _)| name).filter(|name| !remaining.contains_key(name)).collect()
+        names.into_iter().map(|(name, _, _, _, _)| name).filter(|name| !remaining.contains_key(name)).collect()
     }
 }
 
@@ -1560,26 +1584,6 @@ impl LeaseEnv {
     }
 }
 
-fn validate_entry_sparks_against_lease(
-    entry: &Entry,
-    config: &HashMap<String, String>,
-    lease: Option<&LeaseEnv>,
-    ps: Option<&(PathBuf, PathBuf)>,
-) -> Result<()> {
-    let env_count = std::env::var("SPARK_COUNT").ok();
-    let env_hosts = std::env::var("SPARK_HOSTS").ok();
-    validate_entry_sparks_against_lease_with(
-        entry,
-        config,
-        lease,
-        &parent_locks(),
-        ps,
-        parent_ticket(),
-        env_count.as_deref(),
-        env_hosts.as_deref(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn validate_entry_sparks_against_lease_with(
     entry: &Entry,
@@ -1657,7 +1661,7 @@ fn validate_entry_sparks_against_lease_with(
         } else if req.required_count > 0 {
             &req.indexed_hosts[..req.required_count.min(req.indexed_hosts.len())]
         } else {
-            &[]
+            req.indexed_hosts.as_slice()
         };
         for host in cfg_hosts {
             if let Some(&canonical) = LAN_SEED_HOSTS.iter().find(|&&s| s == host.as_str()) {
@@ -2936,38 +2940,193 @@ fn leased_sparks_from_env() -> Option<Vec<String>> {
     LeaseEnv::from_env().map(|env| env.verified_spark_hosts())
 }
 
-fn worker_hosts_with_lease(config: &HashMap<String, String>, leased: Option<&[String]>) -> Vec<String> {
-    let count: Option<usize> = config.get("SPARK_COUNT").and_then(|v| v.parse().ok());
-    let raw_hosts: Vec<String> = if let Some(csv) = config.get("SPARK_HOSTS").filter(|v| !v.trim().is_empty()) {
-        let mut hosts: Vec<String> = csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+/// Authoritative resolved Spark host list for an entry's preflight markers,
+/// worker log rotation, launch retention, normal teardown, `ServingCleanup`,
+/// and `Inflight::cancel_all`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ResolvedSparkHosts {
+    hosts: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Pure effective Spark host selection matching `scripts/lib/release-common.sh`
+/// (`release-common.sh:1886-1913,1985-2068`) and `run-family.sh:marker_launch_hosts`:
+/// - `EXPERT_BACKEND=local` or RTX-only families (`qwen3_5`, `lfm3`) -> `[]`.
+/// - Non-empty `SPARK_COUNT` / `SPARK_HOSTS` env overrides win over the config file.
+/// - Effective `SPARK_COUNT=0` -> `[]` (never widens to leased hosts).
+/// - Under a managed lease (`leased = Some(verified_leased_hosts)`):
+///   - Explicit `SPARK_HOSTS` -> those hosts present in `verified_leased_hosts`
+///     (truncated to `SPARK_COUNT` when set).
+///   - Otherwise -> `want_n = count.unwrap_or(verified_leased_hosts.len()).min(verified_leased_hosts.len())`,
+///     keeping `SPARK_0..want_n-1_HOST` when all are leased, else taking
+///     `verified_leased_hosts[..want_n]` (so unset count/CSV/indexed hosts
+///     default to ALL verified leased hosts, matching `release-common.sh:2008-2026`).
+/// - Without a managed lease (`leased = None`):
+///   - Explicit `SPARK_HOSTS`, else contiguous `SPARK_0_HOST..`, truncated to
+///     `SPARK_COUNT` when set.
+fn select_effective_spark_hosts(
+    config: &HashMap<String, String>,
+    family: Option<&str>,
+    env_spark_count: Option<&str>,
+    env_spark_hosts: Option<&str>,
+    leased: Option<&[String]>,
+) -> Vec<String> {
+    if config.get("EXPERT_BACKEND").map(String::as_str) == Some("local")
+        || matches!(family, Some("qwen3_5" | "lfm3"))
+    {
+        return Vec::new();
+    }
+    let count: Option<usize> = env_spark_count
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| config.get("SPARK_COUNT").map(|v| v.trim()).filter(|v| !v.is_empty()))
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse().ok());
+    if count == Some(0) {
+        return Vec::new();
+    }
+    let explicit_csv = env_spark_hosts
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| config.get("SPARK_HOSTS").map(|v| v.trim()).filter(|v| !v.is_empty()));
+    let explicit_hosts: Option<Vec<String>> = explicit_csv.map(|csv| {
+        let mut hosts: Vec<String> = csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
         if let Some(c) = count {
             hosts.truncate(c);
         }
         hosts
-    } else {
-        let n = count.unwrap_or(0);
-        (0..n).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST")).cloned()).collect()
-    };
+    });
+    let cfg_indexed: Vec<String> = (0..8)
+        .map_while(|rank| {
+            config
+                .get(&format!("SPARK_{rank}_HOST"))
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+
     let Some(leased_hosts) = leased else {
-        return raw_hosts;
+        let mut hosts = explicit_hosts.unwrap_or(cfg_indexed);
+        if let Some(c) = count {
+            hosts.truncate(c);
+        }
+        return hosts;
     };
-    if leased_hosts.is_empty() || count == Some(0) || config.get("EXPERT_BACKEND").map(String::as_str) == Some("local") {
+    if leased_hosts.is_empty() {
         return Vec::new();
     }
-    if config.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty()) {
-        return raw_hosts.into_iter().filter(|h| leased_hosts.iter().any(|l| l == h)).collect();
+    if let Some(hosts) = explicit_hosts {
+        return hosts
+            .into_iter()
+            .filter(|h| leased_hosts.iter().any(|l| l == h))
+            .collect();
     }
-    let want_n = count.unwrap_or_else(|| {
-        let has_any_cfg_host = (0..8).any(|r| config.get(&format!("SPARK_{r}_HOST")).is_some_and(|v| !v.is_empty()));
-        if has_any_cfg_host { leased_hosts.len() } else { 0 }
-    }).min(leased_hosts.len());
-    let all_cfg_leased = want_n > 0 && raw_hosts.len() >= want_n
-        && raw_hosts[..want_n].iter().all(|h| leased_hosts.iter().any(|l| l == h));
+    let want_n = count.unwrap_or(leased_hosts.len()).min(leased_hosts.len());
+    if want_n == 0 {
+        return Vec::new();
+    }
+    let all_cfg_leased = cfg_indexed.len() >= want_n
+        && cfg_indexed[..want_n]
+            .iter()
+            .all(|h| leased_hosts.iter().any(|l| l == h));
     if all_cfg_leased {
-        raw_hosts[..want_n].to_vec()
+        cfg_indexed[..want_n].to_vec()
     } else {
         leased_hosts[..want_n].to_vec()
     }
+}
+
+/// Fail-closed dual-use LAN seed (`kakapo`/`cassowary`) verification guard:
+/// never admit an unverified seed into launch markers or SSH teardown.
+fn filter_verified_spark_hosts(
+    candidates: &[String],
+    lease: Option<&LeaseEnv>,
+    held: &[String],
+    ps: Option<&(PathBuf, PathBuf)>,
+    ticket: Option<u64>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let mut verified_hosts = Vec::with_capacity(candidates.len());
+    for host in candidates {
+        if !is_lan_seed(host) {
+            verified_hosts.push(host.clone());
+            continue;
+        }
+        let verified = match lease {
+            Some(active_lease) => active_lease.exclusive_seeds.iter().any(|s| s == host),
+            None => {
+                let excl = verify_exclusive_seeds_for_candidates(&[host.as_str()], held, ps, ticket);
+                excl.contains(&host.as_str())
+            }
+        };
+        if verified {
+            verified_hosts.push(host.clone());
+        } else {
+            warnings.push(format!(
+                "refusing unscoped SSH worker removal on unverified dual-use seed {host} (all-slot exclusivity not verified)"
+            ));
+        }
+    }
+    verified_hosts
+}
+
+/// Single authoritative resolver for effective verified Spark hosts from
+/// `(config + env overrides, family, active_lease)`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_effective_verified_spark_hosts(
+    config: &HashMap<String, String>,
+    family: Option<&str>,
+    env_spark_count: Option<&str>,
+    env_spark_hosts: Option<&str>,
+    lease: Option<&LeaseEnv>,
+    held: &[String],
+    ps: Option<&(PathBuf, PathBuf)>,
+    ticket: Option<u64>,
+) -> ResolvedSparkHosts {
+    let mut warnings = Vec::new();
+    let effective_leased = lease.map(LeaseEnv::verified_spark_hosts);
+    if let Some(active_lease) = lease {
+        let dropped = active_lease.unverified_seeds();
+        if !dropped.is_empty() {
+            let req = config_spark_requirement(config, family, env_spark_count, env_spark_hosts);
+            let would_use_dropped = req.required_count > 0
+                || req.explicit_hosts.as_deref().unwrap_or(&[]).iter().any(|h| dropped.iter().any(|d| d == h))
+                || req.indexed_hosts.iter().any(|h| dropped.iter().any(|d| d == h));
+            if would_use_dropped {
+                warnings.push(format!(
+                    "skipping unscoped SSH worker removal on unverified dual-use seed(s) {dropped:?} (all-slot exclusivity not verified)"
+                ));
+            }
+        }
+    }
+    let selected = select_effective_spark_hosts(
+        config,
+        family,
+        env_spark_count,
+        env_spark_hosts,
+        effective_leased.as_deref(),
+    );
+    let hosts = filter_verified_spark_hosts(&selected, lease, held, ps, ticket, &mut warnings);
+    ResolvedSparkHosts { hosts, warnings }
+}
+
+fn launch_hosts_from_spark_hosts(spark_hosts: &[String]) -> BTreeSet<String> {
+    let mut hosts = BTreeSet::from(["raptor".to_string()]);
+    hosts.extend(spark_hosts.iter().cloned());
+    hosts
+}
+
+#[cfg(test)]
+fn worker_hosts_with_lease(config: &HashMap<String, String>, leased: Option<&[String]>) -> Vec<String> {
+    let env_count = std::env::var("SPARK_COUNT").ok();
+    let env_hosts = std::env::var("SPARK_HOSTS").ok();
+    select_effective_spark_hosts(config, None, env_count.as_deref(), env_hosts.as_deref(), leased)
 }
 
 #[cfg(test)]
@@ -2978,9 +3137,9 @@ fn worker_hosts(config: &HashMap<String, String>) -> Vec<String> {
 
 /// Rotate before launch, never during teardown: a cancellation can repeat teardown
 /// and the second attempt must not erase a complete log from the first one.
-fn rotate_worker_logs_with_lease(base: &Path, config: &HashMap<String, String>, leased: Option<&[String]>) -> Result<()> {
+fn rotate_worker_logs_for_hosts(base: &Path, hosts: &[String]) -> Result<()> {
     let generation = uuid::Uuid::new_v4().simple();
-    for host in worker_hosts_with_lease(config, leased) {
+    for host in hosts {
         let path = base.with_extension(format!("{host}.log"));
         // Archive even when the preceding run produced no complete log.
         for suffix in ["previous", "partial-1", "partial-2"] {
@@ -3001,8 +3160,8 @@ fn rotate_worker_logs_with_lease(base: &Path, config: &HashMap<String, String>, 
 
 #[cfg(test)]
 fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<()> {
-    let leased = leased_sparks_from_env();
-    rotate_worker_logs_with_lease(base, config, leased.as_deref())
+    let hosts = worker_hosts(config);
+    rotate_worker_logs_for_hosts(base, &hosts)
 }
 
 /// A transient SSH failure or an empty Docker response is recoverable only
@@ -3046,6 +3205,27 @@ fn collect_worker_log(path: &Path, deadline: Option<Instant>, logs: impl Fn() ->
 /// Removes the entry's coordinator and expert containers; the Spark workers in
 /// parallel with the coordinator. `cancelled` bounds every step (see
 /// [`CANCEL_TEARDOWN_S`]), including a graceful stop's own timeout.
+fn teardown_with_lease_and_hosts(
+    name: &str,
+    config: &HashMap<String, String>,
+    log: &mut File,
+    tools: &Tools,
+    cancelled: bool,
+    lease_env: Option<&LeaseEnv>,
+    retained_spark_hosts: Option<&[String]>,
+) -> Result<()> {
+    teardown_until_with_lease_and_hosts(
+        name,
+        config,
+        log,
+        tools,
+        cancelled.then(|| Instant::now() + Duration::from_secs(CANCEL_TEARDOWN_S)),
+        lease_env,
+        retained_spark_hosts,
+    )
+}
+
+#[cfg(test)]
 fn teardown_with_lease(
     name: &str,
     config: &HashMap<String, String>,
@@ -3054,25 +3234,18 @@ fn teardown_with_lease(
     cancelled: bool,
     lease_env: Option<&LeaseEnv>,
 ) -> Result<()> {
-    teardown_until_with_lease(
-        name,
-        config,
-        log,
-        tools,
-        cancelled.then(|| Instant::now() + Duration::from_secs(CANCEL_TEARDOWN_S)),
-        lease_env,
-    )
+    teardown_with_lease_and_hosts(name, config, log, tools, cancelled, lease_env, None)
 }
 
 #[cfg(test)]
 fn teardown(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools, cancelled: bool) -> Result<()> {
-    teardown_with_lease(name, config, log, tools, cancelled, None)
+    teardown_with_lease_and_hosts(name, config, log, tools, cancelled, None, None)
 }
 
 #[cfg(test)]
 fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools,
     deadline: Option<Instant>) -> Result<()> {
-    teardown_until_with_lease(name, config, log, tools, deadline, None)
+    teardown_until_with_lease_and_hosts(name, config, log, tools, deadline, None, None)
 }
 
 /// Under a managed lease, refuse to stop/remove a local coordinator container
@@ -3131,8 +3304,15 @@ fn coordinator_owned_by_lease(
     true
 }
 
-fn teardown_until_with_lease(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools,
-    deadline: Option<Instant>, lease_env: Option<&LeaseEnv>) -> Result<()> {
+fn teardown_until_with_lease_and_hosts(
+    name: &str,
+    config: &HashMap<String, String>,
+    log: &mut File,
+    tools: &Tools,
+    deadline: Option<Instant>,
+    lease_env: Option<&LeaseEnv>,
+    retained_spark_hosts: Option<&[String]>,
+) -> Result<()> {
     let stop_timeout = deadline.map(|_| STOP_S);
     let instance = config.get("INSTANCE").filter(|v| !v.is_empty());
     let coordinator = match instance {
@@ -3154,43 +3334,27 @@ fn teardown_until_with_lease(name: &str, config: &HashMap<String, String>, log: 
     let ps = tools.ps.clone().or_else(discover_peerswarm);
     let env_lease = if lease_env.is_none() { LeaseEnv::from_env_with(ps.as_ref()) } else { None };
     let active_lease = lease_env.or(env_lease.as_ref());
-    let effective_leased = active_lease.map(LeaseEnv::verified_spark_hosts);
-    if let Some(lease) = active_lease {
-        let dropped = lease.unverified_seeds();
-        if !dropped.is_empty() {
-            let req = config_spark_requirement(config, None, None, None);
-            let would_use_dropped = req.required_count > 0
-                || req.explicit_hosts.as_deref().unwrap_or(&[]).iter().any(|h| dropped.iter().any(|d| d == h))
-                || req.indexed_hosts.iter().any(|h| dropped.iter().any(|d| d == h));
-            if would_use_dropped {
-                log_warnings.lock().unwrap().push(format!(
-                    "skipping unscoped SSH worker removal on unverified dual-use seed(s) {dropped:?} (all-slot exclusivity not verified)"
-                ));
-            }
-        }
-    }
-    let teardown_hosts: Vec<String> = worker_hosts_with_lease(config, effective_leased.as_deref())
-        .into_iter()
-        .filter(|host| {
-            if !is_lan_seed(host) {
-                return true;
-            }
-            let verified = match active_lease {
-                Some(lease) => lease.exclusive_seeds.iter().any(|s| s == host),
-                None => {
-                    let held = parent_locks();
-                    let excl = verify_exclusive_seeds_for_candidates(&[host.as_str()], &held, ps.as_ref(), parent_ticket());
-                    excl.contains(&host.as_str())
-                }
-            };
-            if !verified {
-                log_warnings.lock().unwrap().push(format!(
-                    "refusing unscoped SSH worker removal on unverified dual-use seed {host} (all-slot exclusivity not verified)"
-                ));
-            }
-            verified
-        })
-        .collect();
+    let parent_held = parent_locks();
+    let ticket = parent_ticket();
+    let teardown_hosts: Vec<String> = if let Some(retained) = retained_spark_hosts {
+        let mut warnings = log_warnings.lock().unwrap();
+        filter_verified_spark_hosts(retained, active_lease, &parent_held, ps.as_ref(), ticket, &mut warnings)
+    } else {
+        let env_count = std::env::var("SPARK_COUNT").ok();
+        let env_hosts = std::env::var("SPARK_HOSTS").ok();
+        let resolved = resolve_effective_verified_spark_hosts(
+            config,
+            None,
+            env_count.as_deref(),
+            env_hosts.as_deref(),
+            active_lease,
+            &parent_held,
+            ps.as_ref(),
+            ticket,
+        );
+        log_warnings.lock().unwrap().extend(resolved.warnings);
+        resolved.hosts
+    };
     std::thread::scope(|scope| {
         for host in teardown_hosts {
             let log_warnings = &log_warnings;
@@ -3388,58 +3552,23 @@ fn prune_marker(marker: &Path, absent: &BTreeSet<(String, String)>, probed: Opti
 }
 
 /// The hosts a launch of `config` may use: raptor (its coordinator) plus every
-/// Spark it may select, a superset of the planner's pick. The same rule as
-/// run-family.sh's marker_launch_hosts (dense Qwen and LFM3 are RTX-only);
-/// SPARK_COUNT and SPARK_HOSTS from the environment win, as in the launcher.
-/// Under a managed serving lease, applies the same lease host substitution as
-/// the launcher while keeping `raptor` and superset semantics.
+/// Spark it may select, a superset of the planner's pick. Delegates to the
+/// single authoritative [`select_effective_spark_hosts`] resolver.
+#[cfg(test)]
 fn launch_hosts_with_lease(
     config: &HashMap<String, String>,
     family: Option<&str>,
     leased: Option<&[String]>,
 ) -> BTreeSet<String> {
-    let get = |key: &str| {
-        matches!(key, "SPARK_COUNT" | "SPARK_HOSTS").then(|| std::env::var(key).ok()).flatten()
-            .or_else(|| config.get(key).cloned()).filter(|value| !value.is_empty())
-    };
-    let mut hosts = BTreeSet::from(["raptor".to_string()]);
-    if get("EXPERT_BACKEND").as_deref() == Some("local") || matches!(family, Some("qwen3_5" | "lfm3")) {
-        return hosts;
-    }
-    let explicit_spark_hosts = get("SPARK_HOSTS");
-    let count: Option<usize> = get("SPARK_COUNT")
-        .filter(|c| c.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|c| c.parse().ok());
-    let mut listed: Vec<String> = match &explicit_spark_hosts {
-        Some(csv) => csv.split(',').filter(|host| !host.is_empty()).map(String::from).collect(),
-        None => (0..8).map_while(|rank| get(&format!("SPARK_{rank}_HOST"))).collect(),
-    };
-    if let Some(c) = count {
-        listed.truncate(c);
-    }
-    let Some(leased_hosts) = leased else {
-        hosts.extend(listed);
-        return hosts;
-    };
-    if leased_hosts.is_empty() || count == Some(0) {
-        return hosts;
-    }
-    if explicit_spark_hosts.is_some() {
-        hosts.extend(listed.into_iter().filter(|h| leased_hosts.iter().any(|l| l == h)));
-        return hosts;
-    }
-    let want_n = count.unwrap_or_else(|| {
-        if listed.is_empty() { 0 } else { leased_hosts.len() }
-    }).min(leased_hosts.len());
-    let all_cfg_leased = want_n > 0
-        && listed.len() >= want_n
-        && listed[..want_n].iter().all(|h| leased_hosts.iter().any(|l| l == h));
-    if all_cfg_leased {
-        hosts.extend(listed.into_iter().take(want_n));
-    } else {
-        hosts.extend(leased_hosts.iter().take(want_n).cloned());
-    }
-    hosts
+    let env_count = std::env::var("SPARK_COUNT").ok();
+    let env_hosts = std::env::var("SPARK_HOSTS").ok();
+    launch_hosts_from_spark_hosts(&select_effective_spark_hosts(
+        config,
+        family,
+        env_count.as_deref(),
+        env_hosts.as_deref(),
+        leased,
+    ))
 }
 
 #[cfg(test)]
@@ -3558,16 +3687,40 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
     let env_lease = if lease_env.is_none() { LeaseEnv::from_env_with(ps.as_ref()) } else { None };
     let active_lease = lease_env.or(env_lease.as_ref());
     let mut written_coord_name = coordinator_name(entry, parallel);
+    let mut retained_spark_hosts: Option<Vec<String>> = None;
     let result = (|| -> Result<Option<Report>> {
         let config_path = write_config_with_lease(entry, repo, configs, parallel, active_lease)?;
         let config = read_config(&config_path)?;
         if let Some(inst) = config.get("INSTANCE").filter(|v| !v.is_empty()) {
             written_coord_name = format!("cuteafd-coordinator-{inst}");
         }
-        validate_entry_sparks_against_lease(entry, &config, active_lease, ps.as_ref())?;
-        let effective_leased = active_lease.map(LeaseEnv::verified_spark_hosts);
-        check_cleanup_markers(&inflight.tools, &launch_hosts_with_lease(&config, entry.family.as_deref(), effective_leased.as_deref()))?;
-        rotate_worker_logs_with_lease(&log_path, &config, effective_leased.as_deref())?;
+        let env_spark_count = std::env::var("SPARK_COUNT").ok();
+        let env_spark_hosts = std::env::var("SPARK_HOSTS").ok();
+        let parent_held = parent_locks();
+        let ticket = parent_ticket();
+        validate_entry_sparks_against_lease_with(
+            entry,
+            &config,
+            active_lease,
+            &parent_held,
+            ps.as_ref(),
+            ticket,
+            env_spark_count.as_deref(),
+            env_spark_hosts.as_deref(),
+        )?;
+        let resolved_spark_hosts = resolve_effective_verified_spark_hosts(
+            &config,
+            entry.family.as_deref(),
+            env_spark_count.as_deref(),
+            env_spark_hosts.as_deref(),
+            active_lease,
+            &parent_held,
+            ps.as_ref(),
+            ticket,
+        );
+        retained_spark_hosts = Some(resolved_spark_hosts.hosts.clone());
+        check_cleanup_markers(&inflight.tools, &launch_hosts_from_spark_hosts(&resolved_spark_hosts.hosts))?;
+        rotate_worker_logs_for_hosts(&log_path, &resolved_spark_hosts.hosts)?;
         let port = entry.port(&config);
         let mut command = Command::new(repo.join("run.sh"));
         command.arg("--config").arg(&config_path).arg("--restart").args(entry.run_args.clone().unwrap_or_default())
@@ -3595,8 +3748,16 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
                 }
             }
         }
-        // Registered before it starts: a cancellation tears down what it launches.
-        inflight.launch(&entry.name, &mut command, &config_path, &log_path, active_lease.cloned())?;
+        // Registered before it starts: a cancellation tears down the exact
+        // effective verified hosts resolved for preflight and launch.
+        inflight.launch_with_hosts(
+            &entry.name,
+            &mut command,
+            &config_path,
+            &log_path,
+            active_lease.cloned(),
+            Some(resolved_spark_hosts.hosts.clone()),
+        )?;
         launcher_started = true;
         let timeout = Duration::from_secs(entry.timeout_s.unwrap_or(900));
         // run.sh waits for readiness itself; poll /health too in case it returns early.
@@ -3847,7 +4008,15 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
     if launcher_started && inflight.cancelled().is_none() {
         inflight.stop_launcher(&entry.name);
         let cleaned = read_config(&configs.join(format!("{}.config", entry.name)))
-            .and_then(|config| teardown_with_lease(&entry.name, &config, &mut log, &inflight.tools, true, active_lease));
+            .and_then(|config| teardown_with_lease_and_hosts(
+                &entry.name,
+                &config,
+                &mut log,
+                &inflight.tools,
+                true,
+                active_lease,
+                retained_spark_hosts.as_deref(),
+            ));
         match cleaned {
             Ok(()) => inflight.finished(&entry.name),
             Err(error) => {
@@ -5936,6 +6105,400 @@ while True:
             json!({"build_identity": {}}),
         ] {
             assert!(verify_build_identity(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn effective_verified_spark_hosts_matches_release_common_across_unset_override_and_explicit_zero() {
+        let verified_kakapo = LeaseEnv {
+            ticket: Some(42),
+            locks_held: vec!["gpu0".into(), "kakapo".into(), "kakapo-gpu".into()],
+            spark_hosts: vec!["kakapo".into()],
+            gpu_devices: vec![0],
+            exclusive_seeds: vec!["kakapo".into()],
+            rejected_seeds: vec![],
+        };
+        let partial_kakapo = LeaseEnv {
+            ticket: Some(42),
+            locks_held: vec!["gpu0".into(), "kakapo".into(), "kakapo-gpu".into()],
+            spark_hosts: vec![],
+            gpu_devices: vec![0],
+            exclusive_seeds: vec![],
+            rejected_seeds: vec!["kakapo".into()],
+        };
+        let empty_cfg = config_of(&[("ADDR", "0.0.0.0:8000"), ("EXPERT_PORT", "19441")]);
+        let zero_cfg = config_of(&[("ADDR", "0.0.0.0:8000"), ("EXPERT_PORT", "19441"), ("SPARK_COUNT", "0")]);
+        let one_cfg = config_of(&[("ADDR", "0.0.0.0:8000"), ("EXPERT_PORT", "19441"), ("SPARK_COUNT", "1")]);
+
+        // (a) No SPARK_COUNT / SPARK_HOSTS / SPARK_i_HOST + verified exclusive kakapo -> defaults to all leased hosts.
+        let unset = resolve_effective_verified_spark_hosts(
+            &empty_cfg, Some("glm5_flash"), None, None, Some(&verified_kakapo), &[], None, Some(42),
+        );
+        assert_eq!(unset.hosts, vec!["kakapo".to_string()]);
+        assert!(unset.warnings.is_empty());
+        assert_eq!(launch_hosts_from_spark_hosts(&unset.hosts), hosts(&["raptor", "kakapo"]));
+
+        // Partial unverified kakapo with same empty config -> never selected.
+        let unset_partial = resolve_effective_verified_spark_hosts(
+            &empty_cfg, Some("glm5_flash"), None, None, Some(&partial_kakapo), &[], None, Some(42),
+        );
+        assert!(unset_partial.hosts.is_empty());
+
+        // Local backend / RTX-only family still yields zero Sparks even under verified kakapo lease.
+        let local_cfg = config_of(&[("EXPERT_BACKEND", "local")]);
+        assert!(resolve_effective_verified_spark_hosts(
+            &local_cfg, Some("glm5_flash"), None, None, Some(&verified_kakapo), &[], None, Some(42),
+        ).hosts.is_empty());
+        assert!(resolve_effective_verified_spark_hosts(
+            &empty_cfg, Some("lfm3"), None, None, Some(&verified_kakapo), &[], None, Some(42),
+        ).hosts.is_empty());
+
+        // (b) File SPARK_COUNT=0 overridden by env SPARK_COUNT=1 + verified exclusive kakapo -> resolves kakapo.
+        let overridden = resolve_effective_verified_spark_hosts(
+            &zero_cfg, Some("glm5_flash"), Some("1"), None, Some(&verified_kakapo), &[], None, Some(42),
+        );
+        assert_eq!(overridden.hosts, vec!["kakapo".to_string()]);
+        assert!(overridden.warnings.is_empty());
+        assert_eq!(launch_hosts_from_spark_hosts(&overridden.hosts), hosts(&["raptor", "kakapo"]));
+
+        // Same override with partial unverified kakapo -> empty + warning (never sweeps kakapo).
+        let overridden_partial = resolve_effective_verified_spark_hosts(
+            &zero_cfg, Some("glm5_flash"), Some("1"), None, Some(&partial_kakapo), &[], None, Some(42),
+        );
+        assert!(overridden_partial.hosts.is_empty());
+        assert!(overridden_partial.warnings.iter().any(|w| w.contains("unverified dual-use seed")), "{:?}", overridden_partial.warnings);
+
+        // (c) Explicit file SPARK_COUNT=0 without env override + verified exclusive kakapo -> zero Sparks.
+        let explicit_zero = resolve_effective_verified_spark_hosts(
+            &zero_cfg, Some("glm5_flash"), None, None, Some(&verified_kakapo), &[], None, Some(42),
+        );
+        assert!(explicit_zero.hosts.is_empty());
+        assert!(explicit_zero.warnings.is_empty());
+        assert_eq!(launch_hosts_from_spark_hosts(&explicit_zero.hosts), hosts(&["raptor"]));
+
+        // Env SPARK_COUNT=0 overrides file SPARK_COUNT=1 down to zero Sparks.
+        assert!(resolve_effective_verified_spark_hosts(
+            &one_cfg, Some("glm5_flash"), Some("0"), None, Some(&verified_kakapo), &[], None, Some(42),
+        ).hosts.is_empty());
+
+        // Env SPARK_HOSTS overrides file SPARK_HOSTS.
+        let csv_cfg = config_of(&[("SPARK_HOSTS", "ostrich")]);
+        assert_eq!(
+            resolve_effective_verified_spark_hosts(
+                &csv_cfg, Some("glm5_flash"), None, Some("kakapo"), Some(&verified_kakapo), &[], None, Some(42),
+            ).hosts,
+            vec!["kakapo".to_string()],
+        );
+    }
+
+    #[test]
+    fn effective_verified_spark_hosts_retained_across_preflight_launch_teardown_and_cancellation() {
+        const MODE: &str = "CUTEAFD_TEST_EFFECTIVE_SPARK_MODE";
+        const ROOT: &str = "CUTEAFD_TEST_EFFECTIVE_SPARK_ROOT";
+        if let (Some(mode), Some(root_raw)) = (std::env::var(MODE).ok(), std::env::var_os(ROOT)) {
+            let root = PathBuf::from(root_raw);
+            let repo = root.join("repo");
+            let configs = root.join("configs");
+            let logs = root.join("logs");
+            let ps_bin = root.join("fake-peerswarm");
+            let my_pid = std::process::id();
+            let write_stub = |json: Value| {
+                std::fs::write(&ps_bin, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", json)).unwrap();
+                std::fs::set_permissions(&ps_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            };
+            let verified_status = serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [0, 1, 2]}]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+                ]
+            });
+            let partial_status = serde_json::json!({
+                "resources": [
+                    {"name": "kakapo", "capacity": 3, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+                    {"name": "kakapo-gpu", "capacity": 1, "holders": [{"seq": 42, "pid": my_pid, "slots": [0]}]},
+                ]
+            });
+            let write_run_sh = |script: &str| {
+                std::fs::write(repo.join("run.sh"), script).unwrap();
+                std::fs::set_permissions(repo.join("run.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            };
+            let marker_entry = serde_json::json!([{"host": "kakapo", "container": "cuteafd-spark-expert-kakapo-28400"}]);
+            let assert_kakapo_teardown = |trace: &str, expect_kakapo: bool, label: &str| {
+                let hit = trace.lines().any(|l| {
+                    l.starts_with("ssh ")
+                        && l.contains("kakapo")
+                        && l.contains("docker rm -f")
+                        && l.contains("cuteafd-spark-expert-kakapo-28400")
+                });
+                assert_eq!(hit, expect_kakapo, "{label}: {trace}");
+                assert!(trace.contains("docker rm -f cuteafd-coordinator-ps-t42"), "{label}: {trace}");
+            };
+            let run_cancelled = |entry: &Entry, case: &str, lease: Option<&LeaseEnv>, use_drop: bool, expect_kakapo: bool| {
+                let calls = root.join(format!("cancel-{case}.calls"));
+                let pid_file = root.join(format!("cancel-{case}.pid"));
+                let _ = std::fs::remove_file(&pid_file);
+                write_run_sh(&format!(
+                    "#!/bin/sh\necho $$ > '{}'\ntrap 'exit 143' TERM\nwhile :; do sleep 0.05; done\n",
+                    pid_file.display(),
+                ));
+                let inflight = Arc::new(Inflight { tools: fake_tools(&root, &calls), ..Inflight::default() });
+                let worker = {
+                    let (entry, repo, configs, logs, inflight, lease) = (
+                        entry.clone(), repo.clone(), configs.clone(), logs.clone(), inflight.clone(), lease.cloned(),
+                    );
+                    std::thread::spawn(move || {
+                        run_entry(&entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &inflight, lease.as_ref())
+                    })
+                };
+                wait_until(case, || pid_file.exists() && inflight.launches.lock().unwrap().contains_key(&entry.name));
+                let retained = inflight.launches.lock().unwrap().get(&entry.name).unwrap().spark_hosts.clone();
+                let expected_hosts = if expect_kakapo { vec!["kakapo".to_string()] } else { Vec::new() };
+                assert_eq!(retained, Some(expected_hosts), "{case}: Launch must retain effective verified hosts");
+                if use_drop {
+                    drop(ServingCleanup(inflight.clone()));
+                    let outcome = worker.join().unwrap();
+                    assert_eq!(outcome.status, "cancelled", "{case}");
+                } else {
+                    inflight.cancel(signal_hook::consts::SIGTERM);
+                    let outcome = worker.join().unwrap();
+                    assert_eq!(outcome.status, "cancelled", "{case}");
+                    assert_eq!(inflight.cancel_all(), vec![entry.name.clone()], "{case}");
+                }
+                let trace = std::fs::read_to_string(&calls).unwrap();
+                assert_kakapo_teardown(&trace, expect_kakapo, case);
+            };
+
+            if mode == "no-env-override" {
+                write_stub(verified_status.clone());
+                let verified_lease = LeaseEnv::from_env().unwrap();
+                assert_eq!(verified_lease.verified_spark_hosts(), vec!["kakapo".to_string()]);
+
+                // Case (a): Config with NO SPARK_COUNT, SPARK_HOSTS, or SPARK_i_HOST + verified exclusive kakapo.
+                let unset_entry = Entry {
+                    name: "unset-sparks".into(),
+                    family: Some("glm5_flash".into()),
+                    config: Some("unset.config".into()),
+                    gpus: Some(vec![0]),
+                    sparks: None,
+                    ..Entry::default()
+                };
+                let unset_cfg = effective_entry_config(&unset_entry, Some(&repo));
+                assert_eq!(worker_hosts(&unset_cfg), vec!["kakapo".to_string()]);
+                assert_eq!(launch_hosts(&unset_cfg, unset_entry.family.as_deref()), hosts(&["raptor", "kakapo"]));
+
+                // Preflight marker check MUST see kakapo and refuse launch when kakapo has an unconfirmed container!
+                let preflight_calls = root.join("unset-preflight.calls");
+                let preflight_tools = fake_tools(&root, &preflight_calls);
+                std::fs::write(&preflight_tools.ssh, "#!/bin/sh\necho stuck123\n").unwrap();
+                let marker = write_marker(&preflight_tools, marker_entry.clone());
+                let ran_flag = root.join("unset-preflight.ran");
+                write_run_sh(&format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", ran_flag.display()));
+                let preflight_inflight = Arc::new(Inflight { tools: preflight_tools, ..Inflight::default() });
+                let refused = run_entry(
+                    &unset_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &preflight_inflight, Some(&verified_lease),
+                );
+                assert_eq!(refused.status, "failed");
+                assert!(refused.error.as_deref().unwrap().contains("kakapo"), "{:?}", refused.error);
+                assert!(!ran_flag.exists(), "preflight must block run.sh when kakapo marker is active");
+                std::fs::remove_file(&marker).unwrap();
+
+                // Normal teardown + worker log rotation MUST target kakapo!
+                let old_worker_log = logs.join("unset-sparks.kakapo.log");
+                std::fs::write(&old_worker_log, "prior kakapo log\n").unwrap();
+                let td_calls = root.join("unset-teardown.calls");
+                write_run_sh("#!/bin/sh\nexit 1\n");
+                let td_inflight = Arc::new(Inflight { tools: fake_tools(&root, &td_calls), ..Inflight::default() });
+                let outcome = run_entry(
+                    &unset_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &td_inflight, Some(&verified_lease),
+                );
+                assert_eq!(outcome.status, "failed");
+                assert_eq!(std::fs::read_to_string(logs.join("unset-sparks.kakapo.log.previous")).unwrap(), "prior kakapo log\n");
+                assert_kakapo_teardown(&std::fs::read_to_string(&td_calls).unwrap(), true, "unset-normal-teardown");
+
+                // Cancellation (cancel_all and ServingCleanup::drop) MUST tear down kakapo!
+                run_cancelled(&unset_entry, "unset-cancel-all", Some(&verified_lease), false, true);
+                run_cancelled(&unset_entry, "unset-serving-cleanup", Some(&verified_lease), true, true);
+
+                // Contrast: partial unverified kakapo with same empty Spark config NEVER touches kakapo!
+                write_stub(partial_status.clone());
+                let partial_lease = LeaseEnv::from_env().unwrap();
+                assert!(partial_lease.verified_spark_hosts().is_empty());
+                let partial_calls = root.join("unset-partial.calls");
+                let partial_env_dump = root.join("unset-partial.env");
+                write_run_sh(&format!("#!/bin/sh\nenv | sort > '{}'\nexit 1\n", partial_env_dump.display()));
+                let partial_inflight = Arc::new(Inflight { tools: fake_tools(&root, &partial_calls), ..Inflight::default() });
+                let partial_outcome = run_entry(
+                    &unset_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &partial_inflight, Some(&partial_lease),
+                );
+                assert_eq!(partial_outcome.status, "failed");
+                assert!(std::fs::read_to_string(&partial_env_dump).unwrap().contains("PEERSWARM_SPARK_HOSTS=\n"));
+                assert!(!std::fs::read_to_string(&partial_calls).unwrap().contains("ssh "));
+                run_cancelled(&unset_entry, "unset-partial-cancel", Some(&partial_lease), false, false);
+
+                // Case (c): Explicit config SPARK_COUNT=0 WITHOUT env override + verified exclusive kakapo -> 0 Sparks!
+                write_stub(verified_status);
+                let zero_entry = Entry {
+                    name: "explicit-zero".into(),
+                    family: Some("glm5_flash".into()),
+                    config: Some("zero.config".into()),
+                    gpus: Some(vec![0]),
+                    sparks: None,
+                    ..Entry::default()
+                };
+                let zero_cfg = effective_entry_config(&zero_entry, Some(&repo));
+                assert!(worker_hosts(&zero_cfg).is_empty());
+                assert_eq!(launch_hosts(&zero_cfg, zero_entry.family.as_deref()), hosts(&["raptor"]));
+
+                // Unconfirmed kakapo marker must NOT block explicit SPARK_COUNT=0 launch, and teardown must NOT SSH kakapo!
+                let zero_calls = root.join("zero-normal.calls");
+                let zero_tools = fake_tools(&root, &zero_calls);
+                std::fs::write(&zero_tools.ssh, format!(
+                    "#!/bin/sh\necho \"ssh $*\" >> '{}'\necho stuck123\n",
+                    zero_calls.display(),
+                )).unwrap();
+                let zero_marker = write_marker(&zero_tools, marker_entry);
+                let zero_ran = root.join("zero-normal.ran");
+                write_run_sh(&format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", zero_ran.display()));
+                let untouched_worker_log = logs.join("explicit-zero.kakapo.log");
+                std::fs::write(&untouched_worker_log, "must stay untouched\n").unwrap();
+                let zero_inflight = Arc::new(Inflight { tools: zero_tools, ..Inflight::default() });
+                let zero_outcome = run_entry(
+                    &zero_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &zero_inflight, Some(&verified_lease),
+                );
+                assert_eq!(zero_outcome.status, "failed");
+                assert!(zero_ran.exists(), "explicit SPARK_COUNT=0 must not be blocked by kakapo marker");
+                assert!(untouched_worker_log.is_file(), "explicit SPARK_COUNT=0 must not rotate kakapo log");
+                let zero_trace = std::fs::read_to_string(&zero_calls).unwrap();
+                assert_kakapo_teardown(&zero_trace, false, "explicit-zero-normal");
+                std::fs::remove_file(&zero_marker).unwrap();
+
+                // Cancellation (cancel_all and ServingCleanup::drop) for explicit SPARK_COUNT=0 -> 0 SSH!
+                run_cancelled(&zero_entry, "explicit-zero-cancel-all", Some(&verified_lease), false, false);
+                run_cancelled(&zero_entry, "explicit-zero-serving-cleanup", Some(&verified_lease), true, false);
+            } else if mode == "env-spark-count-1" {
+                // Case (b): Config file SPARK_COUNT=0 overridden by process env SPARK_COUNT=1 + verified exclusive kakapo!
+                assert_eq!(std::env::var("SPARK_COUNT").as_deref(), Ok("1"));
+                write_stub(verified_status);
+                let verified_lease = LeaseEnv::from_env().unwrap();
+                assert_eq!(verified_lease.verified_spark_hosts(), vec!["kakapo".to_string()]);
+
+                let env_entry = Entry {
+                    name: "env-override-zero".into(),
+                    family: Some("glm5_flash".into()),
+                    config: Some("zero.config".into()),
+                    gpus: Some(vec![0]),
+                    sparks: None,
+                    ..Entry::default()
+                };
+                let file_cfg = effective_entry_config(&env_entry, Some(&repo));
+                assert_eq!(file_cfg.get("SPARK_COUNT").map(String::as_str), Some("0"));
+                assert_eq!(worker_hosts(&file_cfg), vec!["kakapo".to_string()]);
+                assert_eq!(launch_hosts(&file_cfg, env_entry.family.as_deref()), hosts(&["raptor", "kakapo"]));
+                check_nested_holds(std::slice::from_ref(&env_entry), Some(&repo)).unwrap();
+
+                // Preflight marker check MUST see kakapo and refuse launch!
+                let pf_calls = root.join("env-preflight.calls");
+                let pf_tools = fake_tools(&root, &pf_calls);
+                std::fs::write(&pf_tools.ssh, "#!/bin/sh\necho stuck123\n").unwrap();
+                let pf_marker = write_marker(&pf_tools, marker_entry);
+                let pf_ran = root.join("env-preflight.ran");
+                write_run_sh(&format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", pf_ran.display()));
+                let pf_inflight = Arc::new(Inflight { tools: pf_tools, ..Inflight::default() });
+                let refused = run_entry(
+                    &env_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &pf_inflight, Some(&verified_lease),
+                );
+                assert_eq!(refused.status, "failed");
+                assert!(refused.error.as_deref().unwrap().contains("kakapo"), "{:?}", refused.error);
+                assert!(!pf_ran.exists(), "preflight must block env-overridden SPARK_COUNT=1 when kakapo marker is active");
+                std::fs::remove_file(&pf_marker).unwrap();
+
+                // Normal teardown + worker log rotation MUST target kakapo even though written config file has SPARK_COUNT=0!
+                let old_log = logs.join("env-override-zero.kakapo.log");
+                std::fs::write(&old_log, "prior env-override kakapo log\n").unwrap();
+                let td_calls = root.join("env-teardown.calls");
+                write_run_sh("#!/bin/sh\nexit 1\n");
+                let td_inflight = Arc::new(Inflight { tools: fake_tools(&root, &td_calls), ..Inflight::default() });
+                let outcome = run_entry(
+                    &env_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &td_inflight, Some(&verified_lease),
+                );
+                assert_eq!(outcome.status, "failed");
+                let written_cfg = read_config(&configs.join("env-override-zero.config")).unwrap();
+                assert_eq!(written_cfg.get("SPARK_COUNT").map(String::as_str), Some("0"), "config file itself keeps SPARK_COUNT=0");
+                assert_eq!(std::fs::read_to_string(logs.join("env-override-zero.kakapo.log.previous")).unwrap(), "prior env-override kakapo log\n");
+                assert_kakapo_teardown(&std::fs::read_to_string(&td_calls).unwrap(), true, "env-override-normal-teardown");
+
+                // Cancellation (cancel_all and ServingCleanup::drop) MUST tear down kakapo!
+                run_cancelled(&env_entry, "env-override-cancel-all", Some(&verified_lease), false, true);
+                run_cancelled(&env_entry, "env-override-serving-cleanup", Some(&verified_lease), true, true);
+
+                // Direct fallback teardown_with_lease (without retained hosts) ALSO honors env SPARK_COUNT=1!
+                let fb_calls = root.join("env-fallback.calls");
+                let fb_tools = fake_tools(&root, &fb_calls);
+                let mut fb_log = File::create(logs.join("env-fallback.log")).unwrap();
+                teardown_with_lease("env-fallback", &written_cfg, &mut fb_log, &fb_tools, true, None).unwrap();
+                assert_kakapo_teardown(&std::fs::read_to_string(&fb_calls).unwrap(), true, "env-override-fallback-teardown");
+
+                // Contrast: partial unverified kakapo with file SPARK_COUNT=0 + env SPARK_COUNT=1 fails closed before run.sh!
+                write_stub(partial_status);
+                let partial_lease = LeaseEnv::from_env().unwrap();
+                assert!(partial_lease.verified_spark_hosts().is_empty());
+                let partial_ran = root.join("env-partial.ran");
+                let partial_calls = root.join("env-partial.calls");
+                write_run_sh(&format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", partial_ran.display()));
+                let partial_inflight = Arc::new(Inflight { tools: fake_tools(&root, &partial_calls), ..Inflight::default() });
+                let partial_err = run_entry(
+                    &env_entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &partial_inflight, Some(&partial_lease),
+                );
+                assert_eq!(partial_err.status, "failed");
+                assert!(partial_err.error.as_deref().unwrap().contains("kakapo(exclusive)"), "{:?}", partial_err.error);
+                assert!(!partial_ran.exists(), "partial kakapo must fail closed before run.sh under env SPARK_COUNT=1");
+                assert!(!std::fs::read_to_string(&partial_calls).unwrap_or_default().contains("ssh "));
+            } else {
+                panic!("unexpected test mode: {mode}");
+            }
+            return;
+        }
+
+        for (mode, env_spark_count) in [("no-env-override", None), ("env-spark-count-1", Some("1"))] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            let configs = root.path().join("configs");
+            let logs = root.path().join("logs");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir_all(&configs).unwrap();
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(root.path().join("peerswarm.toml"), "[workspace]\n").unwrap();
+            std::fs::write(repo.join("unset.config"), "ADDR=0.0.0.0:8000\nEXPERT_PORT=19441\n").unwrap();
+            std::fs::write(repo.join("zero.config"), "ADDR=0.0.0.0:8000\nEXPERT_PORT=19441\nSPARK_COUNT=0\n").unwrap();
+            let ps_bin = root.path().join("fake-peerswarm");
+            std::fs::write(&ps_bin, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&ps_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+            let mut child = rerun_test("effective_verified_spark_hosts_retained_across_preflight_launch_teardown_and_cancellation");
+            for (key, _) in std::env::vars_os() {
+                if key.to_str().is_some_and(|k| {
+                    k.starts_with("CUTEAFD_") || k.starts_with("PEERSWARM_") || k == "SPARK_COUNT" || k == "SPARK_HOSTS"
+                }) {
+                    child.env_remove(key);
+                }
+            }
+            child
+                .env(MODE, mode)
+                .env(ROOT, root.path())
+                .env("PEERSWARM_ROOT", root.path())
+                .env("PEERSWARM_BIN", &ps_bin)
+                .env("PEERSWARM_RESOURCE_TICKET", "42")
+                .env("PEERSWARM_LOCKS_HELD", "gpu0,kakapo,kakapo-gpu")
+                .env("PEERSWARM_SPARK_HOSTS", "kakapo")
+                .env("PEERSWARM_GPU_DEVICES", "0")
+                .env("PEERSWARM_GPU_LOCKS", "gpu0");
+            if let Some(val) = env_spark_count {
+                child.env("SPARK_COUNT", val);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stdout.contains("1 passed"), "mode={mode}\n{stdout}\n{stderr}");
         }
     }
 }
