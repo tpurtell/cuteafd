@@ -53,8 +53,16 @@ fn is_empty_assistant(message: &Value) -> bool {
     let no_content = match message.get("content") {
         None | Some(Value::Null) => true,
         Some(Value::String(text)) => text.is_empty(),
-        Some(Value::Array(chunks)) => chunks.iter().all(|chunk| {
-            chunk["type"] == "text" && chunk["text"].as_str().is_some_and(str::is_empty)
+        Some(Value::Array(chunks)) => chunks.iter().all(|chunk| match chunk["type"].as_str() {
+            Some("text") => chunk["text"].as_str().is_some_and(str::is_empty),
+            Some("thinking") => match chunk.get("thinking") {
+                Some(Value::String(text)) => text.is_empty(),
+                Some(Value::Array(items)) => items.iter().all(|item| {
+                    item["type"] == "text" && item["text"].as_str().is_some_and(str::is_empty)
+                }),
+                _ => false,
+            },
+            _ => false,
         }),
         _ => false,
     };

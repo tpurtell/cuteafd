@@ -37,6 +37,8 @@ fn empty_assistant_in_history_is_dropped_while_reasoning_and_trailing_stay_stric
         ("missing_content", json!({"role": "assistant"})),
         ("empty_array", json!({"role": "assistant", "content": []})),
         ("empty_text_chunk", json!({"role": "assistant", "content": [{"type": "text", "text": ""}]})),
+        ("empty_thinking_chunk", json!({"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]})),
+        ("empty_thinking_list_chunk", json!({"role": "assistant", "content": [{"type": "thinking", "thinking": [{"type": "text", "text": ""}]}, {"type": "text", "text": ""}]})),
         ("empty_reasoning_content", json!({"role": "assistant", "content": "", "reasoning_content": ""})),
         ("empty_reasoning_and_calls", json!({"role": "assistant", "content": null, "reasoning": "", "reasoning_content": null, "tool_calls": []})),
     ];
@@ -135,6 +137,7 @@ fn empty_assistant_in_history_is_dropped_while_reasoning_and_trailing_stay_stric
             // Malformed assistant messages must still fail closed.
             ("assistant_image_url", vec![user("Q1"), json!({"role": "assistant", "content": [img.clone()]}), user("Q2")]),
             ("assistant_non_string_content", vec![user("Q1"), json!({"role": "assistant", "content": 42}), user("Q2")]),
+            ("assistant_bad_thinking_chunk", vec![user("Q1"), json!({"role": "assistant", "content": [{"type": "thinking", "thinking": 42}]}), user("Q2")]),
             ("assistant_bad_tool_calls", vec![user("Q1"), json!({"role": "assistant", "content": "", "tool_calls": "bad"}), user("Q2")]),
         ] {
             assert!(render(&history).is_err(), "{kind}/{name} must be rejected");
@@ -221,6 +224,8 @@ fn openai_build_accepts_historical_empty_and_reasoning_only_assistants_for_all_m
             ("missing_content", json!({"role": "assistant"})),
             ("empty_array", json!({"role": "assistant", "content": []})),
             ("empty_text_chunk", json!({"role": "assistant", "content": [{"type": "text", "text": ""}]})),
+            ("empty_thinking_chunk", json!({"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]})),
+            ("empty_thinking_list_and_text_chunks", json!({"role": "assistant", "content": [{"type": "thinking", "thinking": [{"type": "text", "text": ""}]}, {"type": "text", "text": ""}]})),
             ("empty_tool_calls", json!({"role": "assistant", "content": "", "tool_calls": []})),
             ("null_and_empty_tool_calls", json!({"role": "assistant", "content": null, "tool_calls": []})),
         ] {
