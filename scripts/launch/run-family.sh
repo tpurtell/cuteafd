@@ -2383,7 +2383,7 @@ if [[ "$wip_slot" != __none__ ]]; then
   wip_cp "slots/$wip_slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/" ||
     die "WIP slot $wip_slot lacks docker/release-entrypoint.sh"
   if [[ "$expected_exl3" != none ]]; then
-    actual_exl3="$(LC_ALL=C; cat "$raw"/exl3/exl3-v41-k*-mul1/manifest.json | sha256sum)" ||
+    actual_exl3="$(cd "$raw/exl3" && export LC_ALL=C && sha256sum exl3-v41-k*-mul1/manifest.json | sha256sum)" ||
       die "missing Spark MUL1 package inventory"
     [[ "${actual_exl3%% *}" == "$expected_exl3" ]] || die "Spark MUL1 package differs from coordinator planning metadata"
   elif [[ -e "$raw/spark-exl3.json" ]]; then
