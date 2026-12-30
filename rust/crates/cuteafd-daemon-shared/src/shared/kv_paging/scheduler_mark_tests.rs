@@ -3508,3 +3508,257 @@ fn real_scheduler_deferred_capture_waiters_backpressure_and_complete() -> anyhow
     assert!(telemetry.lock().unwrap().shutdown_completed);
     Ok(())
 }
+
+/// Claude `#5651` `[IMPORTANT]` (`scheduler.rs:3287`): reproduces the exact 4-step hang sequence
+/// when `|| !deferred_capture_waiters.is_empty()` was included in `busy`:
+/// 1. Waiter `W` waits in `deferred_capture_waiters` for deferred capture `C`; request `B` sits in
+///    `kv_waiter`.
+/// 2. `C` finishes (`deferred_captures` empty), `B` wakes, starts a multi-unit eviction of `C`'s
+///    turn (unit 0 commits, `active_eviction` parks with `next_unit_idx = 1`), and `B` parks again
+///    in `kv_waiter` with the current `release_epoch`.
+/// 3. At the next tick start, that in-progress eviction rolls back/aborts quiescently with ZERO
+///    card pages released (`release_epoch` strictly unchanged).
+/// 4. `kv_waiter` MUST NOT stay `Blocked` forever behind `W`: `B` wakes, retries, and completes,
+///    and `W` then wakes from `deferred_capture_waiters` and completes cleanly!
+#[test]
+fn real_scheduler_kv_waiter_does_not_hang_behind_deferred_capture_waiter_after_rollback(
+) -> anyhow::Result<()> {
+    struct TickStartRollbackVault {
+        inner: DelayedMarkVault,
+        ctrl: VaultControl,
+        trigger_at_submits: usize,
+        injected: Arc<AtomicBool>,
+        rollback_epoch: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl<E: cuteafd_hostcache::copy::CopyEngine, M: Clone + Default> ServingVault<E, M>
+        for TickStartRollbackVault
+    {
+        fn backing_tier(&self) -> BackingTier {
+            self.inner.tier()
+        }
+
+        fn access_vault(
+            &mut self,
+            cache: &mut PrefixCache<E, M>,
+            f: &mut dyn FnMut(&mut dyn BackingVault),
+        ) -> Result<(), KvPagingError> {
+            if self.ctrl.seal_submits.load(Ordering::Acquire) >= self.trigger_at_submits
+                && !self.injected.swap(true, Ordering::AcqRel)
+            {
+                self.rollback_epoch
+                    .store(cache.pool().release_epoch(), Ordering::Release);
+                return Err(KvPagingError::Transport {
+                    quiescent: true,
+                    reason: "injected quiescent eviction rollback at next tick start".into(),
+                });
+            }
+            f(&mut self.inner);
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(
+        device,
+        4 * TEST_VOCAB * 4,
+        Tag::workspace("test/kv-waiter-deferred-waiter-hang-head"),
+    )?;
+    let dir = exact_byte_tokenizer();
+    let (pages, marks, slots) = (8, 4, 4);
+    let sim = MarkSimState::new(pages, marks, slots);
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let ctrl = VaultControl::default();
+    let ctrl_client = ctrl.clone();
+    let injected = Arc::new(AtomicBool::new(false));
+    let injected_tick = Arc::clone(&injected);
+    let injected_verify = Arc::clone(&injected);
+    let rollback_epoch = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let rollback_epoch_tick = Arc::clone(&rollback_epoch);
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_client = Arc::clone(&ticks);
+    let ticks_since_rollback = Arc::new(AtomicUsize::new(0));
+    let ticks_since_rollback_tick = Arc::clone(&ticks_since_rollback);
+
+    let sim_builder = Arc::clone(&sim);
+    let ctrl_builder = ctrl.clone();
+    let telemetry_builder = Arc::clone(&telemetry);
+    let injected_builder = Arc::clone(&injected);
+    let rollback_epoch_builder = Arc::clone(&rollback_epoch);
+    let runtime_builder: MarkRuntimeBuilder<'_> = Box::new(move |prefix, _family, _cache| {
+        if prefix.kv_tier == KvTierModeArg::Off {
+            return Ok(None);
+        }
+        let layouts = [
+            KvVaultLayout::new(
+                64,
+                1,
+                plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64),
+                1,
+            )?,
+            KvVaultLayout::new(
+                64,
+                1,
+                plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64),
+                1,
+            )?,
+        ];
+        let host_vault =
+            HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&sim_builder.kv_mem)))?;
+        let delayed =
+            DelayedMarkVault::new(host_vault, Arc::clone(&sim_builder), ctrl_builder.clone());
+        // Exact store submits before B's eviction of Turn C parks after unit 0:
+        // Prompt Y (2 units * 2 legs = 4) + Turn X (3 units * 2 legs = 6)
+        // + Turn C unit 0 (1 unit * 2 legs = 2) == 12 submits!
+        let vault = TickStartRollbackVault {
+            inner: delayed,
+            ctrl: ctrl_builder.clone(),
+            trigger_at_submits: 12,
+            injected: Arc::clone(&injected_builder),
+            rollback_epoch: Arc::clone(&rollback_epoch_builder),
+        };
+        let mark_vault = sim_builder.make_mark_vault(32);
+        let rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 1,
+            },
+            Box::new(vault),
+            None,
+            Box::new(MarkDualBankMapper::new()),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?
+        .with_max_poll_rounds_per_step(8)
+        .with_mark_vault(Box::new(mark_vault))
+        .with_telemetry_observer(Arc::clone(&telemetry_builder));
+        Ok(Some(rt))
+    });
+
+    let mut backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        pages,
+        marks,
+        1024,
+        256,
+        slots,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        runtime_builder,
+    );
+    backend.on_tick = Some(Rc::new(move |cache, _family| {
+        ticks.fetch_add(1, Ordering::SeqCst);
+        if injected_tick.load(Ordering::Acquire) {
+            let post = ticks_since_rollback_tick.fetch_add(1, Ordering::SeqCst) + 1;
+            let rb_ep = rollback_epoch_tick.load(Ordering::Acquire);
+            if post > 200 {
+                anyhow::bail!(
+                    "scheduler livelocked: kv_waiter stayed Blocked behind deferred_capture_waiters for {post} ticks after rollback at release_epoch={rb_ep} (current={})",
+                    cache.pool().release_epoch()
+                );
+            }
+        }
+        Ok(())
+    }));
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let mut prefix = make_prefix_args(1, KvTierModeArg::HostDdr5);
+    prefix.reserve.kv_decode_reserve_chunk = PAGE_ROWS;
+
+    let sched_res = std::thread::scope(|scope| {
+        let client = scope.spawn(move || {
+            // Seed sole-owner Prompt Y (2p) and Turn X (3p) on card (free = 3p of 8p).
+            let (rx1, ev_x) = native_request(&make_prompt(80, 128), 2);
+            tx.blocking_send(rx1).unwrap();
+            assert!(collect_request(ev_x).finished);
+            let (ry, ev_y) = native_request(&make_prompt(81, 128), 1);
+            tx.blocking_send(ry).unwrap();
+            assert!(collect_request(ev_y).finished);
+
+            // Step 1: Freeze stores and finish C (3p) so C parks in `deferred_captures` behind
+            // Prompt Y's held store (free = 0p, available room = 8 - 3 = 5p).
+            ctrl_client.hold_seals.store(true, Ordering::Release);
+            let pc = make_prompt(82, 128);
+            let (rc, ev_c) = native_request(&pc, 2);
+            tx.blocking_send(rc).unwrap();
+            let oc = collect_request(ev_c);
+            assert!(oc.finished && oc.error.is_none());
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ctrl_client.in_flight_seals.load(Ordering::Acquire) == 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            // Enqueue waiter W (extends C -> parks in `deferred_capture_waiters`) and request B
+            // (320 prompt tokens + 1 output -> needs 6p > 5p available room -> parks in
+            // `kv_waiter`).
+            let pw = format!("{pc}{}{}", oc.generated_text, make_prompt(95, 8));
+            let (rw, ev_w) = native_request(&pw, 1);
+            let (rb, ev_b) = native_request(&make_prompt(83, 320), 1);
+            tx.blocking_send(rw).unwrap();
+            tx.blocking_send(rb).unwrap();
+
+            // Wait until the scheduler has ticked and dequeued both W and B before releasing stores.
+            let t0 = ticks_client.load(Ordering::Acquire);
+            while ticks_client.load(Ordering::Acquire) < t0 + 8 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            // Step 2 & 3: Release stores -> Y vaults, X vaults, C finishes (`deferred_captures`
+            // empty), B wakes and starts evicting Turn C (unit 0 commits, B re-parks in
+            // `kv_waiter` with current `release_epoch`), and the next tick start aborts Turn C's
+            // eviction with zero pages released (`release_epoch` unchanged).
+            ctrl_client.hold_seals.store(false, Ordering::Release);
+
+            // Step 4: Both B and W MUST wake and complete cleanly (no hang)!
+            let ob = collect_request(ev_b);
+            let ow = collect_request(ev_w);
+            drop(tx);
+            (ob, ow)
+        });
+        let sched = run_mark_scheduler_no_loop_abort(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            slots,
+            &prefix,
+        );
+        let (ob, ow) = client.join().unwrap();
+        (sched, ob, ow)
+    });
+
+    let (sched, ob, ow) = sched_res;
+    sched?;
+    assert!(
+        injected_verify.load(Ordering::Acquire),
+        "test must have exercised the tick-start eviction rollback after B re-parked in kv_waiter"
+    );
+    assert!(
+        ob.finished && ob.error.is_none() && ob.generated_text.len() == 1,
+        "request B must wake from kv_waiter and complete cleanly: {ob:?}"
+    );
+    assert!(
+        ow.finished && ow.error.is_none() && ow.generated_text.len() == 1,
+        "waiter W must wake from deferred_capture_waiters and complete cleanly: {ow:?}"
+    );
+    assert!(telemetry.lock().unwrap().shutdown_completed);
+    Ok(())
+}

@@ -3284,7 +3284,6 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty()
                 || !in_flight_restores.is_empty()
                 || !deferred_captures.is_empty()
-                || !deferred_capture_waiters.is_empty()
                 || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
             let kv = kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
                 |ready| {

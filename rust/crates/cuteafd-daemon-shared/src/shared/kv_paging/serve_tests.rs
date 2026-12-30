@@ -9000,12 +9000,17 @@ mod mark_side_payload_tests {
         };
         family.live_slot_marks.lock().unwrap()[1].fill(0xCC);
 
-        // 4. Step tick-by-tick: pin S2's frame with a transient GPU fence around each rolled-back
-        //    store so every tick parks a fresh rollback in `pending_cleanup` and the next tick's
-        //    Step 1 drains it cleanly (`drained_clean == 1`); the stall guard MUST still trigger
-        //    within `MAX_MARK_SLOT_EVICT_STALLS` ticks and emit `Ready`!
+        // 4. Step tick-by-tick: pin S2's frame with a transient GPU fence around odd-tick
+        //    rolled-back stores so odd ticks park a fresh rollback in `pending_cleanup` and even
+        //    ticks' Step 1 drains it cleanly (`drained_clean == 1`); stalls MUST still accumulate
+        //    monotonically without resetting on `drained_clean == 1`, and once S2 hits the
+        //    per-snapshot `MAX_EVICT_STORE_FAILURES` (= 3) bound (including `PendingCleanup`
+        //    rollbacks per Claude `#5651` `[NIT 3/4]`), S2 drops cleanly on card, freeing its
+        //    `MarkSlot` and emitting `Ready`!
         let s2_frame = (p2.pages[0], u64::from(cache.pool().generation(p2.pages[0])));
-        let max_ticks = crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS + 2;
+        let expected_ready_tick = crate::shared::kv_paging::serve::MAX_EVICT_STORE_FAILURES
+            .min(crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS);
+        let max_ticks = expected_ready_tick + 2;
         let mut ticks_to_ready = None;
         let mut ready_meta = None;
         let mut drained_clean_ticks = 0usize;
@@ -9034,14 +9039,19 @@ mod mark_side_payload_tests {
                         break;
                     }
                     RestoreCompletion::Failed { reason, .. } => {
-                        panic!("expected Ready via stall-guard fallback, got Failed: {reason}");
+                        panic!("expected Ready via bounded retry/stall fallback, got Failed: {reason}");
                     }
                 }
             }
             assert_eq!(
                 rt.pending_ready_mark_restore_count(),
                 1,
-                "tick {tick} must keep S1 parked until stall bound is reached"
+                "tick {tick} must keep S1 parked until retry/stall bound is reached"
+            );
+            assert_eq!(
+                rt.mark_slot_evict_stalls(),
+                tick,
+                "tick {tick}: drained_clean == 1 must never reset mark_slot_evict_stalls"
             );
             assert!(rt.has_blocking_work());
             if tick % 2 == 1 {
@@ -9057,17 +9067,16 @@ mod mark_side_payload_tests {
         }
 
         let ready_tick = ticks_to_ready.expect(
-            "parked mark-bearing restore must break out via MAX_MARK_SLOT_EVICT_STALLS despite repeated drained_clean == 1",
+            "parked mark-bearing restore must break out at MAX_EVICT_STORE_FAILURES despite repeated drained_clean == 1",
         );
         assert_eq!(
             ready_tick,
-            crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS,
-            "stall guard must fire right at MAX_MARK_SLOT_EVICT_STALLS ticks"
+            expected_ready_tick,
+            "breakout must fire right at min(MAX_EVICT_STORE_FAILURES, MAX_MARK_SLOT_EVICT_STALLS) ticks"
         );
         assert!(ready_tick <= max_ticks);
         assert!(
-            drained_clean_ticks
-                >= (crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize) / 2,
+            drained_clean_ticks >= (expected_ready_tick as usize) / 2,
             "expected repeated cleanup drains on even ticks, observed {drained_clean_ticks}"
         );
         assert_eq!(rt.pending_ready_mark_restore_count(), 0);
@@ -9347,10 +9356,14 @@ mod mark_side_payload_tests {
         //      leaving `mark_slot_evict_stalls` UNCHANGED at `k - 1` (never reset on restart!),
         //      while Step 1 drains the prior even tick's parked unit-1 cleanup (`drained_clean == 1`).
         //    - Even tick `2*k`: unit 1 fails quiescently under a transient GPU fence, rolling back
-        //      and parking cleanup, advancing stalls to `k`.
-        //    - On tick `2 * MAX_MARK_SLOT_EVICT_STALLS`, breakout fires deterministically!
+        //      and parking cleanup, advancing stalls & per-snapshot failures to `k`.
+        //    - On tick `2 * min(MAX_EVICT_STORE_FAILURES, MAX_MARK_SLOT_EVICT_STALLS)` (= 6 with
+        //      `MAX_EVICT_STORE_FAILURES == 3` and `PendingCleanup` rollbacks counted per Claude
+        //      `#5651` `[NIT 3/4]`), S2 drops cleanly on card and breakout fires deterministically!
         let s2_unit1_frame = (p2.pages[1], u64::from(cache.pool().generation(p2.pages[1])));
-        let expected_ready_tick = 2 * crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS;
+        let bound_cycles = crate::shared::kv_paging::serve::MAX_EVICT_STORE_FAILURES
+            .min(crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS);
+        let expected_ready_tick = 2 * bound_cycles;
         let max_ticks = expected_ready_tick + 4;
         let mut ticks_to_ready = None;
         let mut ready_meta = None;
@@ -9378,14 +9391,14 @@ mod mark_side_payload_tests {
                         break;
                     }
                     RestoreCompletion::Failed { reason, .. } => {
-                        panic!("expected Ready via stall-guard fallback, got Failed: {reason}");
+                        panic!("expected Ready via bounded retry/stall fallback, got Failed: {reason}");
                     }
                 }
             }
             assert_eq!(
                 rt.pending_ready_mark_restore_count(),
                 1,
-                "tick {tick} must keep S1 parked until stall bound is reached"
+                "tick {tick} must keep S1 parked until retry/stall bound is reached"
             );
             assert!(rt.has_blocking_work());
             if tick % 2 == 1 {
@@ -9429,21 +9442,21 @@ mod mark_side_payload_tests {
         );
         assert_eq!(
             ready_tick, expected_ready_tick,
-            "stall guard must fire right at 2 * MAX_MARK_SLOT_EVICT_STALLS ticks"
+            "breakout must fire right at 2 * min(MAX_EVICT_STORE_FAILURES, MAX_MARK_SLOT_EVICT_STALLS) ticks"
         );
         assert_eq!(
             unit0_seals.load(Ordering::SeqCst),
-            crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize,
+            bound_cycles as usize,
             "unit 0 must have committed once per restart cycle"
         );
         assert_eq!(
             delayed_seals.load(Ordering::SeqCst),
-            crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize,
+            bound_cycles as usize,
             "unit 1 must have rolled back once per restart cycle"
         );
         assert_eq!(
             drained_clean_ticks,
-            (crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize) - 1,
+            (bound_cycles as usize) - 1,
             "ticks 3, 5, ..., {} each drained the prior rollback cleanup",
             expected_ready_tick - 1
         );
@@ -9957,9 +9970,10 @@ mod mark_side_payload_tests {
             cache.release(&family, &adm.placement.pages)?;
             assert_eq!(cache.pool().free(), 3);
 
-            // Inject `MAX_EVICT_STORE_FAILURES` consecutive transient store failures while the
-            // vault remains `Active`.
+            // Inject `MAX_EVICT_STORE_FAILURES` (= 3) consecutive transient store failures while
+            // the vault remains `Active`.
             let max_failures = crate::shared::kv_paging::serve::MAX_EVICT_STORE_FAILURES;
+            assert_eq!(max_failures, 3, "MAX_EVICT_STORE_FAILURES must be 3 per Claude #5651 [NIT 3]");
             for attempt in 1..=max_failures {
                 if inject_reject {
                     ctrl.lock().unwrap().push_fault(HostVaultFault::RejectNextSubmit {
@@ -10005,6 +10019,582 @@ mod mark_side_payload_tests {
                     );
                     assert_eq!(cache.pool().free(), 4);
                     assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+                    assert!(rt.coordinator().tier_health(BackingTier::HostDdr5).is_active());
+                }
+            }
+            let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+            assert_eq!(cache.pool().free(), 4);
+        }
+        Ok(())
+    }
+
+    /// Claude `#5651` `[NIT 1]`: `evict_store_failures` MUST be tracked per card snapshot
+    /// (`EntryId`), never as a single global counter — so victim A failing twice never causes a
+    /// different victim B to be dropped on B's first transient failure, successful/dropped
+    /// victims clear their entry, and tier failover clears the map.
+    #[test]
+    fn kv_tier_evict_store_failures_are_tracked_per_snapshot() -> anyhow::Result<()> {
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let vault = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let ctrl = vault.shared();
+        let family = SimulatedKvFamily::new(4, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: 4,
+                mark_slots: 0,
+                keep_logits: false,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 4,
+            },
+            Box::new(vault),
+            None,
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        // Capture two distinct sole-owner snapshots: A (older) and B (newer).
+        let tok_a: Vec<u32> = (10..74).collect();
+        let adm_a = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64,
+            slot: 0,
+            pages,
+            verified_tokens: tok_a.clone(),
+        })?;
+        assert!(cache.capture_media(
+            &family,
+            SnapshotKind::Turn,
+            &tok_a,
+            &[],
+            &adm_a.placement,
+            After::default(),
+        )?);
+        cache.release(&family, &adm_a.placement.pages)?;
+        let id_a = cache.freeing_victim_snapshot(None).expect("victim A").id;
+
+        let tok_b: Vec<u32> = (100..164).collect();
+        let adm_b = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64,
+            slot: 0,
+            pages,
+            verified_tokens: tok_b.clone(),
+        })?;
+        assert!(cache.capture_media(
+            &family,
+            SnapshotKind::Turn,
+            &tok_b,
+            &[],
+            &adm_b.placement,
+            After::default(),
+        )?);
+        cache.release(&family, &adm_b.placement.pages)?;
+        let id_b = cache.freeing_victim_snapshot(Some(id_a)).expect("victim B").id;
+        assert_ne!(id_a, id_b);
+        assert_eq!(cache.pool().free(), 2);
+
+        // Fail victim A twice (2 < MAX = 3).
+        for attempt in 1..=2 {
+            ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+                vault_id: 0,
+                after_drives: 1,
+                quiescent: true,
+                reason: format!("victim A transient fail #{attempt}"),
+            });
+            let res = rt.ensure_free_halves_step(&mut cache, &family, [4, 0], None)?;
+            assert!(matches!(res, EvictStepResult::RolledBack { .. }));
+        }
+        assert_eq!(rt.evict_store_failure_count(id_a), 2);
+        assert_eq!(rt.evict_store_failure_count(id_b), 0);
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 0);
+
+        // Now fail victim B ONCE (protecting A via `keep = Some(id_a)`): B MUST NOT be dropped on
+        // its first failure even though A already accumulated 2 failures!
+        ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+            vault_id: 0,
+            after_drives: 1,
+            quiescent: true,
+            reason: "victim B first transient fail".into(),
+        });
+        let res_b1 = rt.ensure_free_halves_step(&mut cache, &family, [4, 0], Some(id_a))?;
+        assert!(
+            matches!(res_b1, EvictStepResult::RolledBack { .. }),
+            "victim B must NOT be dropped on its first failure after victim A failed twice (got {res_b1:?})"
+        );
+        assert_eq!(cache.pool().free(), 2, "both A and B must remain on card");
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 0);
+        assert_eq!(rt.evict_store_failure_count(id_a), 2);
+        assert_eq!(rt.evict_store_failure_count(id_b), 1);
+
+        // Third failure on A drops ONLY A cleanly and clears A's counter, leaving B intact at 1.
+        ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+            vault_id: 0,
+            after_drives: 1,
+            quiescent: true,
+            reason: "victim A third transient fail".into(),
+        });
+        let res_a3 = rt.ensure_free_halves_step(&mut cache, &family, [3, 0], None)?;
+        assert_eq!(res_a3, EvictStepResult::Sufficient);
+        assert_eq!(cache.pool().free(), 3);
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+        assert_eq!(rt.evict_store_failure_count(id_a), 0);
+        assert_eq!(rt.evict_store_failure_count(id_b), 1);
+
+        // Healthy vault move on B clears B's counter as well.
+        let res_b_ok = rt.ensure_free_halves_step(&mut cache, &family, [4, 0], None)?;
+        assert_eq!(res_b_ok, EvictStepResult::Sufficient);
+        assert_eq!(cache.pool().free(), 4);
+        assert_eq!(rt.evict_store_failure_count(id_b), 0);
+        assert_eq!(rt.evict_store_failures_len(), 0);
+
+        // Capture C, accumulate 1 failure, then trigger tier failover -> map clears.
+        let tok_c: Vec<u32> = (200..264).collect();
+        let adm_c = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64,
+            slot: 0,
+            pages,
+            verified_tokens: tok_c.clone(),
+        })?;
+        assert!(cache.capture_media(
+            &family,
+            SnapshotKind::Turn,
+            &tok_c,
+            &[],
+            &adm_c.placement,
+            After::default(),
+        )?);
+        cache.release(&family, &adm_c.placement.pages)?;
+        let id_c = cache.freeing_victim_snapshot(None).expect("victim C").id;
+        ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+            vault_id: 0,
+            after_drives: 1,
+            quiescent: true,
+            reason: "victim C transient fail".into(),
+        });
+        assert!(matches!(
+            rt.ensure_free_halves_step(&mut cache, &family, [4, 0], None)?,
+            EvictStepResult::RolledBack { .. }
+        ));
+        assert_eq!(rt.evict_store_failure_count(id_c), 1);
+        let _ = rt.handle_tier_failure(&mut cache, &family, BackingTier::HostDdr5, true, "failover", &[], &[]);
+        assert_eq!(rt.evict_store_failures_len(), 0);
+
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        Ok(())
+    }
+
+    /// Claude `#5651` `[NIT 2]` + `#1622` seam: non-fault card-side eviction rollbacks —
+    /// including `"eviction victim changed or acquired a new reference between steps"`
+    /// (`manager.rs:1640`), `keep == Some(entry_id)` (when an anchor's eviction is already in
+    /// progress), and a missing/disappeared anchor entry — MUST NOT increment
+    /// `evict_store_failures` or trigger the retry-limit clean drop.
+    #[test]
+    fn kv_tier_card_race_rollbacks_do_not_increment_evict_store_failures() -> anyhow::Result<()> {
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 6 * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(16, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let vault = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let ctrl = vault.shared();
+        let family = SimulatedKvFamily::new(6, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: 4,
+                mark_slots: 0,
+                keep_logits: false,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        // `max_evict_units_per_step = 1` so a 2-page snapshot parks mid-eviction between steps!
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 1,
+            },
+            Box::new(vault),
+            None,
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        let tok_a: Vec<u32> = (10..138).collect(); // 128 tokens = 2 pages/units
+        let adm_a = cache.admit_cold(&family, 128, 128, |pages| ServingPlacement {
+            len: 128,
+            slot: 0,
+            pages,
+            verified_tokens: tok_a.clone(),
+        })?;
+        assert!(cache.capture_media(
+            &family,
+            SnapshotKind::Turn,
+            &tok_a,
+            &[],
+            &adm_a.placement,
+            After::default(),
+        )?);
+        cache.release(&family, &adm_a.placement.pages)?;
+        let id_a = cache.freeing_victim_snapshot(None).expect("victim A").id;
+        assert_eq!(cache.pool().free(), 4);
+
+        // (a) Repeat > MAX_EVICT_STORE_FAILURES (= 3) times: victim acquires a new live reference
+        //     between steps -> `manager.rs:1640` `EvictRollbackKind::CardRace`!
+        let mut fork_q = tok_a.clone();
+        fork_q.extend(500..508);
+        for round in 1..=5 {
+            let step1 = rt.ensure_free_halves_step(&mut cache, &family, [6, 0], None)?;
+            assert_eq!(step1, EvictStepResult::InProgress, "round {round}: unit 0 parked");
+            assert_eq!(rt.coordinator().active_eviction().map(|a| a.entry_id), Some(id_a));
+
+            // Acquire a live reference on A between eviction steps!
+            let forked = cache.admit_media(&family, &fork_q, &[], 136, true, |pages| ServingPlacement {
+                len: 0,
+                slot: 0,
+                pages,
+                verified_tokens: Vec::new(),
+            })?;
+            let step2 = rt.ensure_free_halves_step(&mut cache, &family, [6, 0], None)?;
+            assert!(
+                matches!(
+                    &step2,
+                    EvictStepResult::RolledBack { reason }
+                        if reason.contains("eviction victim changed or acquired a new reference between steps")
+                ),
+                "round {round}: expected card-race rollback (got {step2:?})"
+            );
+            assert_eq!(
+                rt.evict_store_failure_count(id_a),
+                0,
+                "round {round}: card-race rollback MUST NOT increment evict_store_failures"
+            );
+            assert_eq!(rt.coordinator().accounting().card_clean_drops, 0);
+            assert!(cache.snapshot_entry_meta(id_a).is_some(), "A must stay intact on card");
+            cache.release(&family, &forked.placement.pages)?;
+        }
+
+        // (b) Repeat > MAX_EVICT_STORE_FAILURES times: `keep == Some(id_a)` while A's eviction is
+        //     in progress (`#1622` anchor keep seam) -> MUST NOT increment `evict_store_failures`!
+        for round in 1..=5 {
+            let step1 = rt.ensure_free_halves_step(&mut cache, &family, [6, 0], None)?;
+            assert_eq!(step1, EvictStepResult::InProgress, "keep round {round}: unit 0 parked");
+            assert_eq!(rt.coordinator().active_eviction().map(|a| a.entry_id), Some(id_a));
+
+            let step2 = rt.ensure_free_halves_step(&mut cache, &family, [6, 0], Some(id_a))?;
+            assert!(
+                matches!(step2, EvictStepResult::RolledBack { .. }),
+                "keep round {round}: expected keep card-race rollback (got {step2:?})"
+            );
+            assert_eq!(
+                rt.evict_store_failure_count(id_a),
+                0,
+                "keep round {round}: keep == entry_id rollback MUST NOT increment evict_store_failures"
+            );
+            assert_eq!(rt.coordinator().accounting().card_clean_drops, 0);
+            assert!(cache.snapshot_entry_meta(id_a).is_some(), "protected keep entry must stay intact");
+        }
+
+        // (c) Direct helper check for missing/gone anchor classification (`#1622` seam).
+        assert!(crate::shared::kv_paging::serve::is_card_race_rollback(
+            EvictRollbackKind::CardRace,
+            Some(id_a),
+            None,
+            false,
+            "eviction victim changed or acquired a new reference between steps",
+        ));
+        assert!(crate::shared::kv_paging::serve::is_card_race_rollback(
+            EvictRollbackKind::StoreFailure,
+            Some(id_a),
+            Some(id_a),
+            false,
+            "protected anchor",
+        ));
+        assert!(crate::shared::kv_paging::serve::is_card_race_rollback(
+            EvictRollbackKind::StoreFailure,
+            Some(id_a),
+            None,
+            true,
+            "missing entry",
+        ));
+        assert!(crate::shared::kv_paging::serve::is_card_race_rollback(
+            EvictRollbackKind::StoreFailure,
+            Some(id_a),
+            None,
+            false,
+            "vault restore anchor disappeared",
+        ));
+        assert!(!crate::shared::kv_paging::serve::is_card_race_rollback(
+            EvictRollbackKind::StoreFailure,
+            Some(id_a),
+            None,
+            false,
+            "persistent quiescent store fail",
+        ));
+
+        // (d) Victim disappears from cache mid-eviction after 1 prior real store failure ->
+        //     card-race rollback prunes the stale failure counter and does not double-drop.
+        ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+            vault_id: 0,
+            after_drives: 1,
+            quiescent: true,
+            reason: "real transient store fail".into(),
+        });
+        assert!(matches!(
+            rt.ensure_free_halves_step(&mut cache, &family, [6, 0], None)?,
+            EvictStepResult::RolledBack { .. }
+        ));
+        assert_eq!(rt.evict_store_failure_count(id_a), 1);
+
+        assert_eq!(
+            rt.ensure_free_halves_step(&mut cache, &family, [6, 0], None)?,
+            EvictStepResult::InProgress
+        );
+        assert!(cache.evict_snapshot(&family, id_a)?);
+        let gone_res = rt.ensure_free_halves_step(&mut cache, &family, [7, 0], None)?;
+        assert!(matches!(gone_res, EvictStepResult::RolledBack { .. }));
+        assert_eq!(rt.evict_store_failure_count(id_a), 0);
+        assert_eq!(rt.evict_store_failures_len(), 0);
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 0);
+
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(cache.pool().free(), 6);
+        Ok(())
+    }
+
+    /// Claude `#5651` `[NIT 4]`: BOTH non-card-race `PendingCleanup` store rollbacks AND
+    /// persistent `MarkSideVault::capture_mark` `Rejected` errors MUST count toward the
+    /// per-snapshot `MAX_EVICT_STORE_FAILURES` (= 3) limit and cleanly drop the blocked card
+    /// snapshot on attempt #3 without prematurely recycling pinned DMA pages.
+    #[test]
+    fn kv_tier_pending_cleanup_and_mark_vault_rejected_hit_retry_limit() -> anyhow::Result<()> {
+        let max_failures = crate::shared::kv_paging::serve::MAX_EVICT_STORE_FAILURES;
+        assert_eq!(max_failures, 3);
+
+        // Part 1: Non-card-race `CancelOutcome::PendingCleanup` store rollbacks (pinned by an
+        //         in-flight GPU consumer step fence) hit the 3-failure clean-drop fallback while
+        //         keeping DMA pages safely pinned until the consumer step retires and drains!
+        {
+            let dev_mem = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+            let layouts = [
+                KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+                KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+            ];
+            let vault = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+                &layouts,
+                true,
+                Some(Arc::clone(&dev_mem)),
+            )?);
+            let ctrl = vault.shared();
+            let family = SimulatedKvFamily::new(4, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+            let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> =
+                PrefixCache::new(
+                    family.layout(),
+                    PrefixConfig {
+                        entries: 4,
+                        mark_slots: 0,
+                        keep_logits: false,
+                        min_tokens: 64,
+                    },
+                    None,
+                )?;
+            let mut rt = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::HostDdr5,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 4,
+                    max_evict_units_per_step: 4,
+                },
+                Box::new(vault),
+                None,
+                Box::new(DualBankMapper::new(0, 0)),
+                None,
+                WakeSignal::new(),
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(AtomicBool::new(false)),
+            )?;
+
+            let tokens: Vec<u32> = (10..74).collect();
+            let adm = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+                len: 64,
+                slot: 0,
+                pages,
+                verified_tokens: tokens.clone(),
+            })?;
+            let page = adm.placement.pages[0];
+            assert!(cache.capture_media(
+                &family,
+                SnapshotKind::Turn,
+                &tokens,
+                &[],
+                &adm.placement,
+                After::default(),
+            )?);
+            cache.release(&family, &adm.placement.pages)?;
+            let victim_id = cache.freeing_victim_snapshot(None).expect("victim").id;
+            let page_gen = u64::from(cache.pool().generation(page));
+
+            for attempt in 1..=max_failures {
+                // Hold a GPU consumer step fence on `page` so the store rollback parks in
+                // `CancelOutcome::PendingCleanup` instead of `DrainedClean`.
+                let ev = rt.pin_gpu_step(0, vec![(page, page_gen)])?;
+                ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+                    vault_id: 0,
+                    after_drives: 1,
+                    quiescent: true,
+                    reason: format!("pending-cleanup store fail #{attempt}"),
+                });
+                let res = rt.ensure_free_halves_step(&mut cache, &family, [4, 0], None)?;
+                assert!(
+                    rt.coordinator().pending_cleanup_holding_card_pages_count() > 0,
+                    "attempt {attempt}: rollback must have parked in PendingCleanup while GPU step holds fence"
+                );
+                if attempt < max_failures {
+                    assert!(
+                        matches!(res, EvictStepResult::RolledBack { .. }),
+                        "attempt {attempt} < MAX must surface RolledBack (got {res:?})"
+                    );
+                    assert_eq!(rt.evict_store_failure_count(victim_id), attempt);
+                    assert!(cache.snapshot_entry_meta(victim_id).is_some());
+                    assert_eq!(cache.pool().refs(page), 2, "snapshot + pending_cleanup DMA ref");
+                    rt.retire_gpu_step(ev);
+                    let _ = rt.poll_and_step(&mut cache, &family)?;
+                    assert_eq!(rt.coordinator().pending_cleanup_holding_card_pages_count(), 0);
+                    assert_eq!(cache.pool().refs(page), 1, "snapshot ref remains after cleanup drain");
+                } else {
+                    // Attempt 3 drops the card snapshot cleanly while `pending_cleanup` STILL
+                    // protects `page` at refcount 1 until the GPU consumer step retires!
+                    assert_eq!(
+                        res,
+                        EvictStepResult::InProgress,
+                        "attempt #3 drops card entry cleanly while page waits for PendingCleanup drain"
+                    );
+                    assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+                    assert_eq!(rt.evict_store_failure_count(victim_id), 0);
+                    assert!(cache.snapshot_entry_meta(victim_id).is_none());
+                    assert_eq!(
+                        cache.pool().refs(page),
+                        1,
+                        "page must remain pinned at refs=1 by pending_cleanup until consumer fence retires"
+                    );
+                    rt.retire_gpu_step(ev);
+                    let _ = rt.poll_and_step(&mut cache, &family)?;
+                    assert_eq!(rt.coordinator().pending_cleanup_holding_card_pages_count(), 0);
+                    assert_eq!(cache.pool().free(), 4, "page frees cleanly once pending_cleanup drains");
+                }
+            }
+            let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+            assert_eq!(cache.pool().free(), 4);
+        }
+
+        // Part 2: MarkSideVault `capture_mark` returning `KvPagingError::Rejected` while remaining
+        //         `Active` counts toward `MAX_EVICT_STORE_FAILURES` (= 3) and drops the blocked
+        //         mark-bearing card snapshot cleanly on attempt #3!
+        {
+            let family = MarkSimFamily::new(4, 2, 1, OpenPageRows::NoBmsPages);
+            let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+                family.layout(),
+                PrefixConfig {
+                    entries: 4,
+                    mark_slots: 2,
+                    keep_logits: false,
+                    min_tokens: 64,
+                },
+                None,
+            )?;
+            let reject_marks = Arc::new(AtomicBool::new(true));
+            let reject_r = Arc::clone(&reject_marks);
+            let mem_r = Arc::clone(&family.mark_arena_mem);
+            let mem_w = Arc::clone(&family.mark_arena_mem);
+            let mark_vault = InMemoryMarkSideVault::new(
+                MARK_BYTES,
+                (4 * MARK_BYTES) as u64,
+                move |range| {
+                    if reject_r.load(Ordering::Acquire) {
+                        return Err(KvPagingError::Rejected(
+                            "injected persistent mark capture reject".into(),
+                        ));
+                    }
+                    let off = (range.addr - MARK_BASE) as usize;
+                    let g = mem_r.lock().unwrap();
+                    Ok(g[off..off + range.bytes].to_vec())
+                },
+                move |range, data| {
+                    let off = (range.addr - MARK_BASE) as usize;
+                    let mut g = mem_w.lock().unwrap();
+                    g[off..off + range.bytes].copy_from_slice(data);
+                    Ok(())
+                },
+            )?;
+            let mut rt = build_mark_runtime(&family, 8, mark_vault);
+
+            let tokens: Vec<u32> = (10..74).collect();
+            let adm = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+                len: 64,
+                slot: 0,
+                pages,
+                verified_tokens: tokens.clone(),
+            })?;
+            assert!(cache.capture_media(
+                &family,
+                SnapshotKind::Turn,
+                &tokens,
+                &[],
+                &adm.placement,
+                After::default(),
+            )?);
+            cache.release(&family, &adm.placement.pages)?;
+            let victim_id = cache.freeing_victim_snapshot(None).expect("mark victim").id;
+            assert_eq!(cache.pool().free(), 3);
+            assert_eq!(cache.mark_arena_free(), 1);
+
+            for attempt in 1..=max_failures {
+                let res = rt.ensure_free_halves_step(&mut cache, &family, [4, 0], None);
+                if attempt < max_failures {
+                    assert!(
+                        matches!(&res, Err(KvPagingError::Rejected(msg)) if msg.contains("mark capture reject")),
+                        "attempt {attempt} < MAX must surface mark-vault Rejected (got {res:?})"
+                    );
+                    assert_eq!(rt.evict_store_failure_count(victim_id), attempt);
+                    assert_eq!(cache.pool().free(), 3);
+                    assert_eq!(cache.mark_arena_free(), 1);
+                } else {
+                    assert_eq!(
+                        res?,
+                        EvictStepResult::Sufficient,
+                        "attempt #3 must drop blocked mark-bearing card snapshot cleanly"
+                    );
+                    assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+                    assert_eq!(rt.evict_store_failure_count(victim_id), 0);
+                    assert_eq!(cache.pool().free(), 4);
+                    assert_eq!(cache.mark_arena_free(), 2);
                     assert!(rt.coordinator().tier_health(BackingTier::HostDdr5).is_active());
                 }
             }

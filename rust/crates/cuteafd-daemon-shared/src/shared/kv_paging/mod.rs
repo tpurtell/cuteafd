@@ -61,10 +61,10 @@ pub use driver::{
     WakeSignal, DEFAULT_SHUTDOWN_TIMEOUT, MAX_DRIVER_TIMEOUT,
 };
 pub use manager::{
-    ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting,
-    KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError, RestoreAdmission, RestoreState,
-    RestoringConversation, TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding,
-    VaultedSnapshot, VaultedUnit,
+    ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, EvictRollbackKind,
+    ExclusiveAccounting, KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError,
+    RestoreAdmission, RestoreState, RestoringConversation, TierFailureReport, UnreleasedVaultSlot,
+    VaultSlotBinding, VaultedSnapshot, VaultedUnit,
 };
 pub use marks::{
     desired_mark_slots_for_host_budget, partition_host_budget_with_marks, size_spark_mark_budget,

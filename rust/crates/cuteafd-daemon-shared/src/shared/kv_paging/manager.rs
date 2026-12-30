@@ -190,6 +190,18 @@ pub struct ActiveEviction {
     pub total_vault_lru_dropped: usize,
 }
 
+/// Classifies why an eviction rolled back so callers distinguish non-fault card-side races
+/// (protected `keep` anchor, new shared reference, mark-slot/generation change, or disappeared
+/// card entry) from genuine backing-vault store failures without brittle string matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictRollbackKind {
+    /// Non-fault card-side race: victim matched `keep`, disappeared/became unfreeable, acquired a
+    /// new reference or consumer pin, or changed bank/mark-slot/generation mid-eviction.
+    CardRace,
+    /// Backing-vault store transaction failed or rolled back while writing units to the vault.
+    StoreFailure,
+}
+
 /// Outcome of evicting one inactive snapshot under card pool pressure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvictOutcome {
@@ -220,6 +232,7 @@ pub enum EvictOutcome {
     /// Move-out transaction rolled back (cleanly drained, parked in `pending_cleanup`, or
     /// permanently quarantined); source stayed valid on card.
     RolledBack {
+        kind: EvictRollbackKind,
         outcome: CancelOutcome,
         reason: String,
     },
@@ -1432,12 +1445,14 @@ impl KvTierCoordinator {
             let (victim, expected_mark_slot) = if let Some((entry_id, expected_slot)) = selected {
                 if Some(entry_id) == keep {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim matches protected keep entry".into(),
                     });
                 }
                 let Some(victim) = cache.evictable_snapshot_by_id(entry_id) else {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim disappeared or is no longer freeable"
                             .into(),
@@ -1445,6 +1460,7 @@ impl KvTierCoordinator {
                 };
                 if bank.is_some_and(|kind| victim.kind != kind) {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim bank mismatch".into(),
                     });
@@ -1452,6 +1468,7 @@ impl KvTierCoordinator {
                 let live_slot = cache.snapshot_entry_mark_slot(entry_id);
                 if has_marks && live_slot != expected_slot {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim mark slot changed before store started"
                             .into(),
@@ -1636,6 +1653,7 @@ impl KvTierCoordinator {
                 self.release_or_park_cache_pages(cache, family, pages, held_frames, active.tier)?;
             }
             return Ok(EvictOutcome::RolledBack {
+                kind: EvictRollbackKind::CardRace,
                 outcome,
                 reason: "eviction victim changed or acquired a new reference between steps".into(),
             });
@@ -1948,7 +1966,11 @@ impl KvTierCoordinator {
                         let bad_pages: Vec<u32> = frames.iter().map(|&(p, _)| p).collect();
                         cache.unlink_snapshots_referencing_pages(family, &bad_pages);
                     }
-                    return Ok(EvictOutcome::RolledBack { outcome, reason });
+                    return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::StoreFailure,
+                        outcome,
+                        reason,
+                    });
                 }
                 UnitEvictResult::ErrorWithRelease {
                     err,
@@ -2010,6 +2032,7 @@ impl KvTierCoordinator {
                 CancelOutcome::DrainedClean
             };
             return Ok(EvictOutcome::RolledBack {
+                kind: EvictRollbackKind::CardRace,
                 outcome,
                 reason: "eviction frames became pinned or shared before final ownership flip"
                     .into(),
@@ -2061,6 +2084,7 @@ impl KvTierCoordinator {
                     Ok(())
                 });
                 Ok(EvictOutcome::RolledBack {
+                    kind: EvictRollbackKind::CardRace,
                     outcome: CancelOutcome::DrainedClean,
                     reason: "eviction victim disappeared before final card eviction".into(),
                 })

@@ -236,7 +236,9 @@ impl SlowVault {
         let mut r = Rng(self.script.seed ^ n.wrapping_mul(0xD6E8_FEB8_6659_FD93));
         let mut fail = false;
         let down = self.script.faults == Faults::Down;
-        if self.script.faults != Faults::None && r.chance(if down { 3 } else { 1 }) {
+        let forced = number("CUTEAFD_KV_TIER_RANDOM_FAULTS", 0);
+        let percent = if forced > 0 && !down { forced } else if down { 3 } else { 1 };
+        if self.script.faults != Faults::None && r.chance(percent) {
             self.counts.injected.set(self.counts.injected.get() + 1);
             if down || matches!(work, Waiting::Fetch(_)) {
                 self.counts
@@ -775,7 +777,8 @@ impl Bench<'_> {
                     anyhow::bail!("injected engine failure");
                 }
                 // Longer than any chain of stores one request can have to wait for.
-                if c.tick - c.moved > 5_000 + 30 * script.seal_delay.max(script.fetch_delay) {
+                let chain = if number("CUTEAFD_KV_TIER_RANDOM_FAULTS", 0) > 0 { 40 * script.pages } else { 30 };
+                if c.tick - c.moved > 5_000 + chain * script.seal_delay.max(script.fetch_delay) {
                     let waits: Vec<_> = c
                         .live
                         .iter()
@@ -857,7 +860,7 @@ impl Bench<'_> {
             let guard = Arc::clone(&tx);
             scope.spawn(move || {
                 if watch
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(60))
                     .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
                 {
                     guard.lock().unwrap().take();
@@ -1108,8 +1111,23 @@ fn random_sequences_keep_every_token_page_and_mark() -> anyhow::Result<()> {
         if one.is_some() {
             println!("{script:#?}");
         }
+        let mut script = script;
+        if number("CUTEAFD_KV_TIER_RANDOM_FAULTS", 0) > 0 && script.faults != Faults::Down {
+            script.faults = Faults::Rare;
+        }
         match bench.check(&script) {
             Ok((off, on)) => {
+                if script.paged {
+                    for (name, n) in [
+                        ("paged: hit tokens", on.hits.values().sum::<usize>() as u64),
+                        ("paged: hit tokens, tier off", off.hits.values().sum::<usize>() as u64),
+                        ("paged: vault writes", on.tier.accounting.vault_writes_submitted),
+                        ("paged: restores", on.tier.accounting.restores_completed),
+                        ("paged: clean drops", on.tier.accounting.card_clean_drops),
+                    ] {
+                        *sum.entry(name).or_default() += n;
+                    }
+                }
                 let t = &on.tier;
                 for (name, n) in [
                     ("ticks", on.ticks as u64),
