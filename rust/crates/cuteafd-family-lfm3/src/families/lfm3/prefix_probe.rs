@@ -327,6 +327,8 @@ pub(super) fn check(
             "LFM3 qualification needs a full real-token verify batch"
         );
     }
+    // Exclude startup captures and launches from the real-token gate.
+    let warm = (check_graphs && sweep_widths).then(device::snapshots);
     let mut swept_rows = 0;
     let mut max_verified_rows = 0;
     for range in pieces {
@@ -396,8 +398,8 @@ pub(super) fn check(
                 digest.update(expected);
             }
             if sweep_widths {
-                ensure!(input.len() == 128 && direct.len() == 128 && !bms && !check_graphs,
-                    "width sweep requires one eager non-BMS M128 continuation");
+                ensure!(input.len() == 128 && direct.len() == 128 && !bms,
+                    "width sweep requires one non-BMS M128 continuation");
                 swept_rows = sweep::check(engine, prefix, &mut pool, &source, input, &direct)?;
             }
             max_verified_rows = max_verified_rows.max(input.len());
@@ -436,6 +438,24 @@ pub(super) fn check(
             let Some(counts) = counts else {
                 anyhow::bail!("missing LFM3 decode graph telemetry for device {gpu}")
             };
+            let mut counts = *counts;
+            if let Some(warm) = &warm {
+                let before = warm.iter().find(|s| s.device == gpu)
+                    .and_then(|s| s.cycles.get(&Cycle::Decode))
+                    .ok_or_else(|| anyhow::anyhow!("missing prewarm telemetry for device {gpu}"))?;
+                // Each width runs exactly one whole-step graph per rank for
+                // verify and one for decode, including the outer M128 verify.
+                let steps = 2 * head_rows as u64;
+                ensure!(
+                    counts.hits == before.hits + steps
+                        && counts.segments_launched == before.segments_launched + steps
+                        && counts.captures == before.captures,
+                    "LFM3 expected {steps} prewarmed replays on device {gpu}: before={before:?}, after={counts:?}"
+                );
+                counts.hits -= before.hits;
+                counts.segments_launched -= before.segments_launched;
+                counts.captures -= before.captures;
+            }
             ensure!(
                 counts.hits > 0 && counts.segments_launched > 0,
                 "no decode graph replay on device {gpu}: {counts:?}"

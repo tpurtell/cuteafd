@@ -49,7 +49,8 @@ pub struct Args {
     /// heads and short SM peer reductions without changing default goldens.
     #[arg(long, default_value_t = 1)]
     head_rows: usize,
-    /// Compare eager verify and mixed-context decode at every width through 128.
+    /// Compare verify and mixed-context decode at every width through 128.
+    /// With --check-decode-graphs, require prewarmed replay at every width.
     #[arg(long, requires = "prefix_check_at")]
     sweep_widths: bool,
     /// Replay the restored continuation through decode graphs and require real cache hits on every rank.
@@ -146,18 +147,31 @@ fn unit_capacity(chunk: usize, control_rows: usize, compiled_rows: usize) -> Res
     Ok(rows)
 }
 
-fn check_head_capacity(rows: usize, compiled_heads: usize, graphs: bool, bms: bool) -> Result<()> {
+fn check_head_capacity(rows: usize, compiled_heads: usize, graphs: bool, sweep: bool, bms: bool) -> Result<()> {
     ensure!(rows <= compiled_heads, "LFM3 head rows exceed the exported decode capacity {compiled_heads}");
+    ensure!(!sweep || rows == 128, "LFM3 width sweep requires --head-rows 128");
     if rows > 64 {
         ensure!(
-            compiled_heads == 128 && !graphs && !bms,
-            "LFM3 wide qualification requires an M128 role, eager execution and non-BMS KV"
+            compiled_heads == 128 && (!graphs || sweep) && !bms,
+            "LFM3 wide qualification requires an M128 role, non-BMS KV and --sweep-widths for graphs"
         );
     }
     Ok(())
 }
 
+fn check_sweep_prewarm(ranks: usize) -> Result<()> {
+    ensure!(
+        crate::shared::decode_graph::sites::keeps(super::graphs::spans(ranks)),
+        "LFM3 TP1 decode graph sweep requires GRAPH_PREWARM=on"
+    );
+    Ok(())
+}
+
 pub fn run(args: Args) -> Result<()> {
+    let graph_sweep = args.sweep_widths && args.check_decode_graphs;
+    if graph_sweep {
+        check_sweep_prewarm(1 + usize::from(args.split_device.is_some()))?;
+    }
     ensure!(
         args.prefill_chunk > 0 && args.prefill_chunk <= 262144,
         "invalid LFM3 step size"
@@ -221,7 +235,10 @@ pub fn run(args: Args) -> Result<()> {
     let checkpoint = Checkpoint::open(&args.snapshot)?;
     let manifest = super::programs::manifest(&args.manifest)?;
     let (compiled_rows, compiled_heads) = super::programs::capacities(&manifest["families"]["lfm3"])?;
-    check_head_capacity(args.head_rows, compiled_heads, args.check_decode_graphs, formats.full.bms_layout().is_some())?;
+    check_head_capacity(
+        args.head_rows, compiled_heads, args.check_decode_graphs, args.sweep_widths,
+        formats.full.bms_layout().is_some(),
+    )?;
     // SAFETY: explicitly selected native coordinator library from the reviewed development build.
     let library = unsafe { NativeLibrary::load(&args.native_lib) }?;
     library.cuda_set_device(args.device)?;
@@ -232,7 +249,6 @@ pub fn run(args: Args) -> Result<()> {
     let chunk = args.prefill_chunk.min(context);
     ensure!(args.head_rows <= chunk, "LFM3 golden head rows exceed the reference window");
     let extra = if args.sweep_widths {
-        ensure!(args.head_rows == 128, "LFM3 width sweep requires --head-rows 128");
         let frontier = args.prefix_check_at.context("width sweep requires a prefix")?;
         ensure!(frontier > 0 && frontier <= context.saturating_sub(args.head_rows),
             "width sweep requires 128 continuation tokens");
@@ -249,8 +265,11 @@ pub fn run(args: Args) -> Result<()> {
             snapshot, ranks: devices.len(), context_slots: sequences, sequences: batch_sequences(sequences), fp8: None,
             kv_cache: args.draft_kv_cache, prefix_rings: true, sms: library.sm_count()? })
     }).transpose()?;
+    // Short vendor windows still need the requested split workspace for
+    // live attention. Only the allocation grows, never the input span.
+    let workspace = if graph_sweep { args.prefill_chunk } else { chunk };
     let cap = Capacity {
-        rows: unit_capacity(chunk, control.as_ref().map_or(0, |c| c.rows()), compiled_rows)?,
+        rows: unit_capacity(workspace, control.as_ref().map_or(0, |c| c.rows()), compiled_rows)?,
         pages: extra + context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
         sequences,
         marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
@@ -272,6 +291,9 @@ pub fn run(args: Args) -> Result<()> {
     let ffn = control.as_ref().map(|c| c.compare(&engine)).transpose()?;
     if let Some(result) = &ffn {
         eprintln!("LFM3 FFN control {result}");
+    }
+    if graph_sweep {
+        engine.prewarm_with_verify_limit(cap.head_rows, cap.head_rows)?;
     }
     let prefix = engine.prefix()?;
     let prefix_check = args
@@ -346,7 +368,7 @@ pub fn run(args: Args) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"window":win.id,"set_sha256":set.set_sha256,"reference":set.checkpoint,"reference_revision":set.reference_snapshot.snapshot_revision,
-        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"workspace_rows":cap.rows,"head_rows":args.head_rows,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
+        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"workspace_rows":cap.rows,"head_rows":args.head_rows,"live_buckets":live,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
         "swa_kv_cache":formats.sliding().label(),"generated_rows":score.rows,"full_vocab_kl":score.kl/n,
         "max_kl":score.max_kl,"top1":score.agree as f64/n,"nll":score.nll/n,"reference_nll":score.reference_nll/n})
     );
@@ -375,15 +397,25 @@ mod tests {
     }
 
     #[test]
-    fn wide_verify_requires_matching_eager_role() -> Result<()> {
-        check_head_capacity(64, 64, true, true)?;
+    fn graph_sweep_requires_startup_capture() {
+        let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+        assert!(check_sweep_prewarm(1).is_err());
+        assert!(check_sweep_prewarm(2).is_ok());
+    }
+
+    #[test]
+    fn wide_verify_requires_matching_role_and_swept_graphs() -> Result<()> {
+        check_head_capacity(64, 64, true, false, true)?;
         for rows in 65..=128 {
-            check_head_capacity(rows, 128, false, false)?;
-            assert!(check_head_capacity(rows, 64, false, false).is_err());
-            assert!(check_head_capacity(rows, 128, true, false).is_err());
-            assert!(check_head_capacity(rows, 128, false, true).is_err());
+            check_head_capacity(rows, 128, false, false, false)?;
+            assert!(check_head_capacity(rows, 64, false, false, false).is_err());
+            assert!(check_head_capacity(rows, 128, true, false, false).is_err());
+            assert!(check_head_capacity(rows, 128, false, false, true).is_err());
         }
-        assert!(check_head_capacity(129, 128, false, false).is_err());
+        assert!(check_head_capacity(127, 128, true, true, false).is_err());
+        check_head_capacity(128, 128, true, true, false)?;
+        assert!(check_head_capacity(128, 128, true, true, true).is_err());
+        assert!(check_head_capacity(129, 128, false, false, false).is_err());
         Ok(())
     }
 

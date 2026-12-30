@@ -43,6 +43,14 @@ fn compare<'a>(
     Ok(())
 }
 
+fn verify_widths(lane: usize, capacity: usize) -> std::ops::Range<usize> {
+    if lane == 1 {
+        1..capacity
+    } else {
+        1..1
+    }
+}
+
 pub(super) fn check(
     engine: &Engine<'_>,
     prefix: &Prefix<'_>,
@@ -76,28 +84,51 @@ pub(super) fn check(
             .restore(Some(MarkSlot(0)), &mut lane, frontier)
             .map_err(anyhow::Error::from_boxed)?;
 
-        // The enclosing probe already checks the full-width verify and its final mark.
-        if width < input.len() {
-            let tokens = &input[..width];
-            let (unit, tables, _) = build_unit(engine, &lane, tokens, true)?;
+        let cycle = engine.graphs_enabled().then_some(Cycle::Decode);
+        // Use serving's sentinel padding and pass the physical bucket to
+        // the graph key, but only the real token count to the live header.
+        let run = |width: usize, batch: &[(&Placement, &[u32])]| -> Result<Vec<u8>> {
+            let bucket = if cycle.is_some() {
+                engine.step_rows(width, rank.work.head_rows)
+            } else {
+                width
+            };
+            let (live, units, tables, tokens) = pack_rows(
+                cache,
+                rank.work.context,
+                rank.work.context,
+                batch,
+                Some(pool),
+                true,
+                bucket,
+                cycle,
+            )?;
+            ensure!(
+                live == width,
+                "LFM3 sweep packed {live} rows at width {width}"
+            );
             let logits = engine.verify_and_head(
                 &tables,
-                tokens,
-                &[unit],
-                0..width,
-                width,
-                None,
+                &tokens,
+                &units,
+                0..bucket,
+                bucket,
+                cycle,
                 "decode",
-                1,
-                width,
+                batch.len(),
+                live,
                 false,
             )?;
-            compare(
-                "verify",
-                width,
-                &bytes(engine, 0, logits)?,
-                direct[..width].iter(),
-            )?;
+            let rows = crate::shared::prefix::view(logits, 0, live * 128000 * 4)?;
+            bytes(engine, 0, rows)
+        };
+        // Group the verifies on the first fork before advancing any decode
+        // lanes. Consecutive steps flip TP2 reduction slots, so both passes
+        // exercise both parities within every intermediate graph bucket.
+        // The enclosing probe already checked the full-width verify.
+        for width in verify_widths(width, input.len()) {
+            let actual = run(width, &[(&lane, &input[..width])])?;
+            compare("verify", width, &actual, direct[..width].iter())?;
             // Discard the speculative suffix. KV rows beyond the committed
             // frontier are invisible and overwritten as the lane advances.
             prefix
@@ -106,32 +137,10 @@ pub(super) fn check(
         }
         lanes.push(lane);
         let members = members(&lanes, frontier, &input[..width])?;
-        let (_, units, tables, tokens) = pack_rows(
-            cache,
-            rank.work.context,
-            rank.work.context,
-            &members,
-            Some(pool),
-            true,
-            width,
-            None,
-        )?;
-        let logits = engine.verify_and_head(
-            &tables,
-            &tokens,
-            &units,
-            0..width,
-            width,
-            None,
-            "decode",
-            width,
-            width,
-            false,
-        )?;
         compare(
             "decode",
             width,
-            &bytes(engine, 0, logits)?,
+            &run(width, &members)?,
             direct[..width].iter().rev(),
         )?;
         for lane in &mut lanes {
@@ -145,6 +154,30 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_hits_both_tp2_parities_per_bucket() {
+        for live in [false, true] {
+            let mut seen = std::collections::BTreeMap::new();
+            let mut steps = 0;
+            let mut record = |width, single| {
+                let bucket = super::super::super::live_rows::step_rows(width, 128, live);
+                *seen.entry((bucket, single)).or_insert(0u8) |= 1 << (steps % 2);
+                steps += 1;
+            };
+            record(128, true);
+            for lane in 1..=128 {
+                for width in verify_widths(lane, 128) {
+                    record(width, true);
+                }
+                record(lane, lane == 1);
+            }
+            assert_eq!(steps, 256);
+            for (key, mask) in seen {
+                assert_eq!(mask, 3, "live={live} key={key:?}");
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires the sealed LFM3 vendor own-text set"]

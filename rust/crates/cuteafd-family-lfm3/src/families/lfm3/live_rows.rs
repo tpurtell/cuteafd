@@ -251,6 +251,10 @@ mod tests {
         assert!(error.contains("full attention") && error.contains("32-row groups"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, narrow).unwrap());
         assert!(resolve(DecodeGraphBuckets::On, false, true, 32, || Ok(requirements(Vec::new(), 512, 32))).unwrap());
+        for (capacity, allowed) in [(1920, false), (2048, true), (4096, true)] {
+            let probe = || Ok(requirements(Vec::new(), capacity, 128));
+            assert_eq!(resolve(DecodeGraphBuckets::On, false, true, 128, probe).is_ok(), allowed);
+        }
         // A malformed twin is an error under `on`; `auto` keeps the padded ladder.
         let malformed = || anyhow::bail!("lfm3_tp1_ffn_live: geometry max_rows differs from lfm3_tp1_ffn");
         let error = resolve(DecodeGraphBuckets::On, false, true, 64, malformed).unwrap_err().to_string();
@@ -266,7 +270,7 @@ mod tests {
         assert_eq!(ladder(64), ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
         assert_eq!(ladder(1), [1]);
-        for max_rows in 1..=64 {
+        for max_rows in 1..=128 {
             check_bucket_thresholds(&ladder(max_rows), &route_thresholds())
                 .unwrap_or_else(|error| panic!("max_rows={max_rows}: {error:#}"));
             for rows in 1..=max_rows {
