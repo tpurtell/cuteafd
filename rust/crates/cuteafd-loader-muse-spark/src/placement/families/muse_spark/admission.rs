@@ -599,6 +599,12 @@ impl<'a> ProductionInput<'a> {
 
         components.extend(buffer("muse.partial_planes".into(), Location::coordinator(0), planes,
             Lifetime::RESIDENT, Category::Transport, "Muse Spark partial reply planes", maximum_pages));
+        // SparkIntake::with_waves allocates one equal-sized backing per rank,
+        // with all of that rank's waves sharing the same export range.
+        if spark_ranks > 0 {
+            components.extend(request_list_tail("muse.partial_planes", Location::coordinator(0),
+                Lifetime::RESIDENT, vec![planes / spark_ranks as u64; spark_ranks], maximum_pages)?);
+        }
         // The drafter is not a fixed owner: it borrows the target head (its
         // weights, embedding and taps), so its home is a declared domain.
         for (index, demand) in fixed.iter().enumerate() {
