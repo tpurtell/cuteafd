@@ -436,7 +436,8 @@ mod tests {
     fn real_v41_fitq2_target_deployment() -> Result<()> {
         use cuteafd_loader_plan::plan::{self, ExpertPlacement, MediaMode, PlanInput, PlanOptions,
             layout::LayoutOptions, spec::DraftOwnership, testing::SimulatedHost};
-        use cuteafd_loader_placement::serving_capacity::spark_memory;
+        use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::drafter::{first_difference, is_draft_tensor},
+            serving_capacity::spark_memory};
         let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").context("PROGRAMS.json")?);
         let host = SimulatedHost::raptor();
         let drafter = std::path::PathBuf::from(std::env::var_os("CUTEAFD_V41_DRAFTER_SNAPSHOT").context("the official V4.1 snapshot")?);
@@ -445,6 +446,15 @@ mod tests {
             let snapshot = std::path::PathBuf::from(std::env::var_os(key).context(key)?);
             // Two builds, one per package, do as well as the combined export.
             let manifest = std::env::var_os(format!("{key}_PROGRAMS")).map_or_else(|| manifest.clone(), std::path::PathBuf::from);
+            // The engine's catalog: the target without draft tensors, and the drafter the package was quantized with.
+            let drafter_path = drafter.to_str().context("path")?;
+            let serve = |extra: &[&str]| super::super::open_catalog(&super::super::exl3_start_tests::serve_args(&snapshot, extra)?);
+            let catalog = serve(&["--dspark", "--drafter-snapshot", drafter_path])?;
+            assert_eq!(catalog.external_drafter().context("drafter")?.tensors().len(), 2401);
+            assert!(!catalog.has_tensor_matching(is_draft_tensor), "the package's BF16 copy is still in the target");
+            let plain = serve(&[])?;
+            assert!(plain.external_drafter().is_none() && plain.has_tensor_matching(is_draft_tensor));
+            assert_eq!(first_difference(&plain, catalog.draft())?, None);
             let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;
             let mut options = PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(4),

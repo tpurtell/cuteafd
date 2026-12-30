@@ -1672,7 +1672,7 @@ fn exl3_spark_selection_names_int8_prefill_only_when_it_runs() -> Result<()> {
     Ok(())
 }
 
-fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::NativeServeArgs> {
+pub(super) fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::NativeServeArgs> {
     use clap::Parser;
     let base = ["cuteafd", "serve-native", "--snapshot", snapshot.to_str().context("path")?, "--native-lib", "/unused.so",
         "--peers", "10.55.0.1:19441,10.55.0.2:19441", "--prefill-batch-tokens", "2752"];

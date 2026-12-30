@@ -6160,6 +6160,9 @@ mod tests {
         };
         let (model, revision) = (("SPECULATOR_MODEL_ID", "someone/drafter"), ("SPECULATOR_MODEL_REVISION", "abc"));
 
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
+        assert_eq!(draft_ownership("deepseek_v41", "dspark", &official), DraftOwnership::BundledDspark);
+        assert_eq!(draft_ownership("deepseek_v41", "dspark", &fitq), DraftOwnership::None, "the package's own copy is not read");
         assert_eq!(resolve("dspark", &official, &[], None).unwrap(), None);
         for (keys, launcher) in [(&[model][..], None), (&[revision][..], None), (&[][..], Some("/drafter"))] {
             let error = resolve("dspark", &official, keys, launcher).unwrap_err();
