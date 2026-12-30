@@ -1803,8 +1803,8 @@ def test_ling33_published_qualification_scopes_without_local_weights(monkeypatch
     monkeypatch.setattr(release, "scopes_module", lambda repo: wip)
     monkeypatch.setattr(wip, "checkpoint_snapshot", lambda values: None)
     registry = wip._load_fitq_aot_registry()
-    pins = {2: ("b905f8354be8aada1c3989eeaea73f4137f017ef", "M"),
-            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "X")}
+    pins = {2: ("f78b2e2ac20f2be625be2769e4263cfcb3ee728c", "M"),
+            4: ("d2cce50ec4e5444227e3de2d3407719bfbc4fdba", "X")}
     for bits, size, rtx, sparks in ((2, "min", 2, 0), (2, "max", 2, 2), (4, "min", 1, 4), (4, "max", 2, 4)):
         entry = {"config": f"examples/configs/ling33-fitq2-{bits}bpw-{size}.config", "set": {}}
         family, values, scopes = release.entry_scopes(ROOT, entry, {})
