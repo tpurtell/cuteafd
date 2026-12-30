@@ -1934,7 +1934,7 @@ in swaps per second as a second word.
 the two ways to prefill partially cached layers. Leave it alone in normal use: the engine is meant to balance this by itself
 (#1649). It says who computes an expert in prefill when the card and the Sparks both hold it, and needs NemoChonk with
 `EXPERT_SWAP_BOUNDARY=static` or `on`; everything else is refused. It is an option of `cuteafd plan` and the daemon, like
-the one above.
+`EXPERT_SWAP_BOUNDARY`.
 
 - `none`: the Sparks compute the whole prefill wave of these layers. The card uses its experts in decode only.
 - `all`: the card computes every expert it holds, the Sparks the others, and the two sums are added in FP32. This takes
@@ -1946,7 +1946,17 @@ the one above.
   A wave that uses none of the card's experts still starts the card's program, which then adds zero.
 
 The two values may give logits that differ in the last bits, because the split rounds the card's part to BF16 once more.
-Which one is faster depends on the number of Sparks and has not been measured yet (#1645).
+
+Neither value is faster in every case (#1645, NemoChonk-Flash, 1 RTX + 2 Sparks):
+
+- With `none`, the card waits for the Sparks in almost every prefill wave, about 4 ms in a wave of 2,752 rows and 6 ms in a
+  prompt of 1,000 tokens. `all` helps most there: a short prompt alone is one wave.
+- With `all`, the card no longer waits in full waves, because three are in flight. It is then the slower side, so more
+  experts on the card cost time, and so does a lower clock. `all` also makes the card draw more power: under sustained
+  prefill it reaches its temperature limit and slows down, and `all` can then be slower than `none`.
+
+The best share therefore depends on the rows of a wave, the waves in flight, the experts the card holds and its clock at that
+moment. That is a choice for the running engine (#1649), not for this switch.
 
 ## Memory and pools
 
