@@ -1555,13 +1555,17 @@ pub(super) mod tests {
             assert_eq!(resolved.vision, mode);
         }
 
-        // 2. So does explicit `--vision rtx` (#1616). `--vision spark` needs Sparks, which ragged packages refuse (#1615).
+        // 2. Explicit `--vision rtx` (#1616) and `--vision spark` with Sparks (#1615) both resolve;
+        //    `--vision spark` without Sparks still fails closed.
         let flags = |vision| parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", vision]);
         let on_card = resolve_for_checkpoint_view(&flags("rtx"), &cfg, &view, true, 0, &routed)
             .unwrap_or_else(|e| panic!("--mtp 0 --vision rtx: {e}"));
         assert_eq!(on_card.vision, MediaMode::Rtx(None));
-        let err = resolve_for_checkpoint_view(&flags("spark"), &cfg, &view, true, 2, &routed).unwrap_err();
-        assert!(matches!(err, OptionError::RaggedSparkUnsupported(_)), "got {err:?}");
+        let on_spark = resolve_for_checkpoint_view(&flags("spark"), &cfg, &view, true, 2, &routed)
+            .unwrap_or_else(|e| panic!("--mtp 0 --vision spark (2 sparks): {e}"));
+        assert_eq!(on_spark.vision, MediaMode::Spark(None));
+        let err = resolve_for_checkpoint_view(&flags("spark"), &cfg, &view, true, 0, &routed).unwrap_err();
+        assert!(matches!(err, OptionError::VisionPlacement(_)), "got {err:?}");
 
         // 3. Omitted `--mtp` defaults to MTP on (`3`) and explicit `--mtp 1|2|3` resolves cleanly
         //    even when `mtp_layers.0` quantizes `indexer.wk` / `routed_expert_down_proj` (#1629).
