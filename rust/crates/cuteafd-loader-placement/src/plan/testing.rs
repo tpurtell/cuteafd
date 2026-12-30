@@ -2058,10 +2058,17 @@ pub fn write_mistral_large4_snapshot(dir: &Path, expert_layers: Option<&[usize]>
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
     use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
     let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
-    let ship_a8 = book.is_fitq() && bits == FITQ_SPLIT_TIERS;
+    install_qwen4_moe_exl3_exports(manifest, book, bits, book.is_fitq() && bits == FITQ_SPLIT_TIERS);
+}
+
+/// Include a single Spark rank for MUL1 A8 to exercise zero RTX onboarding.
+pub fn install_qwen4_moe_exl3_exports(manifest: &Path, book: cuteafd_loader_io::Exl3Codebook, bits: [usize; 2], ship_a8: bool) {
+    let codebook = book.marker();
     let package = book.package_name("qwen4moe", &bits);
-    for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
-        let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
+    let mul1_a8 = ship_a8 && book == cuteafd_loader_io::Exl3Codebook::Mul1;
+    let spark = mul1_a8.then_some(("tp1-rank0", 512));
+    for (layout, intermediate) in [("rtx-tp1", 512u64), ("rtx-tp2", 256)].into_iter().chain(spark) {
+        let root = manifest.parent().unwrap().join(format!("exl3/{package}/{layout}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {
             let mut exports = vec![(format!("m{capacity}"), None)];
             if ship_a8 && capacity > u64::from(super::fitq_prefill::ROUTED_DECODE_ROWS) {
@@ -2078,6 +2085,15 @@ pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits:
                 if codebook != "mcg" { value["codebook"] = json!(codebook); }
                 if book.is_fitq() { value["fitq_abi"] = json!(1); }
                 if let Some(activations) = activations { value["activations"] = json!(activations); }
+                if mul1_a8 && activations.is_some() {
+                    value["a8_form"] = json!(super::fitq_prefill::MUL1_A8_FORM);
+                }
+                if layout == "tp1-rank0" {
+                    value["compute"] = json!([12, 1]);
+                    value["physical_sms"] = json!(48);
+                    value["sms"] = json!(48);
+                    value["output_dtype"] = json!("bf16");
+                }
                 fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&value).unwrap()).unwrap();
             }
         }
