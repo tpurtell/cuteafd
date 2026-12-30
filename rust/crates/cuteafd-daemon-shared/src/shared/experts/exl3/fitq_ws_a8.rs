@@ -1055,4 +1055,50 @@ mod tests {
         assert!(err.contains("stray bits"), "{err}");
         Ok(())
     }
+
+    /// Why INT8 prefill of a partial layer with online swaps needs whole-layer facts (#1645): a shift certified
+    /// over the residents of the first bind admits a sum above `i32::MAX` once an expert with larger scales comes
+    /// in. The shift over all experts holds for every resident set.
+    #[test]
+    fn a_shift_over_the_first_residents_does_not_certify_a_later_expert() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
+        let (hidden, inter, top_k) = (1536usize, 7168usize, 10usize);
+        let factor = fitq_fixed_factor(FITQ_Q3K2P5).map(f32::from_bits);
+        let svh = vec![0x3c00u16; 3 * hidden];
+        let bound = |rows: &[f32], descriptor: [i32; 3]| {
+            let srow: Vec<f32> = rows.iter().flat_map(|&row| std::iter::repeat_n(row, hidden)).collect();
+            let map = [descriptor; 3].concat();
+            effective_w2_bound_slots(&ScaleTables {
+                hidden,
+                bits: [FITQ_Q3K2P5, ABSENT_CODE, ABSENT_CODE, ABSENT_CODE],
+                q_factors: [factor, None, None, None],
+                w2_srow: [&srow, &[], &[], &[]],
+                down_svh: &svh,
+                descriptor: &map,
+                total_experts: 3,
+                descriptor_bits: 9,
+            })
+        };
+        // The level of NemoChonk-Flash 2.75bpw (0.0085 to 0.0128), then an expert of twice that level.
+        let residents = bound(&[0.0085, 0.0128], [0, 1, -1])?;
+        let all = bound(&[0.0085, 0.0128, 0.0256], [0, 1, 2])?;
+        let worst = |shift: i32| top_k as f64 * 2.0 * 128f64.sqrt() * inter as f64 * 127.0 * all * FP32_SAFETY * 2f64.powi(shift);
+        let (first, whole) = (accum_shift(inter, top_k, residents)?, accum_shift(inter, top_k, all)?);
+        assert_eq!((first, whole), (8, 7));
+        assert!(worst(first) > f64::from(i32::MAX) && worst(whole) + top_k as f64 <= f64::from(i32::MAX));
+        Ok(())
+    }
+
+    /// One-SUH programs read table row 0 for every route (`suh_rows = 1` in SparkInfer), but the resident check
+    /// starts at the first resident row and passes while expert 0 is cold and row 0 is zero (#1645).
+    #[test]
+    fn the_resident_suh_check_does_not_cover_row_0_of_a_cold_expert_0() -> Result<()> {
+        assert!(include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq2_slots_ws_a8.py")
+            .contains("suh_rows = Int64(1) if cutlass.const_expr(self.broadcast_suh)"));
+        let mask = cuteafd_core::expert_cache::build_resident_bitset(4, &[2, 3])?;
+        let table = [[0u16; 2], [0; 2], [0x3c00, 0xbc00], [0x3c00, 0xbc00]].concat();
+        assert_eq!(uniform_single_suh_resident("up", &table, 2, Some(&mask))?, 2);
+        assert_eq!(table[..2], [0, 0], "the row the kernel reads");
+        Ok(())
+    }
 }
