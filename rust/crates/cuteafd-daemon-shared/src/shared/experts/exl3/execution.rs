@@ -1122,9 +1122,8 @@ impl Manifest {
         Ok((pointers, values))
     }
 
-    /// Which form binds this layer (DESIGN-1053 1.4): a slot-class binary binds only slot-ABI
-    /// residencies whose codes all lie in its class menu and whose ragged mode matches; every
-    /// other export binds only uniform two-tier residencies. Refused by name before any other check.
+    /// Check the layer's storage against its program. Only FITQ slot programs
+    /// use the single-copy descriptor stride and can bind ragged layers.
     fn check_fitq2_abi(&self, layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::exl3_storage::bits_tag;
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
@@ -1159,6 +1158,12 @@ impl Manifest {
                     contract.class.name(), contract.kernel, cuteafd_loader_io::formats::fitq2::slots::SlotClass::for_codes(
                         layout.tiers.iter().copied()).map_or("(none)", |class| class.name()));
                 Ok(Some(contract))
+            }
+            (_, Fitq2RoutedAbi::NativeSlots) => {
+                ensure!(self.exl3_slots.is_some() && slots.is_none() && !self.a8_decode
+                    && !self.ragged && !layout_ragged,
+                    "native EXL3 layer {:?} ({}) requires a standalone A16 slot program", layout.layer, codes());
+                Ok(None)
             }
             (Some(contract), Fitq2RoutedAbi::Paired) => anyhow::bail!(
                 "FITQ 2.0 slot class {} export cannot bind layer {:?}, which has the two-tier layout \
@@ -4847,6 +4852,30 @@ mod tests {
         layout.buffers[0].initial_words[2 * experts] = 0;
         layout.tiers[1] = tiers[0];
         assert!(meta.validate_residency(&layout, geometry).is_err(), "duplicate tiers");
+        layout.fitq2_abi = cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::NativeSlots;
+        layout.tiers = layout.codebook.native_slot_menu().unwrap()[..4].to_vec();
+        let mut counts = vec![[0; 3]; 4];
+        let mut descriptors = vec![-1; 12 * experts];
+        let shift = if experts <= 512 { 9 } else { 10 };
+        for row in 0..3 {
+            for expert in 0..experts {
+                let slot = (expert + row) % 4;
+                descriptors[4 * experts * row + expert] = ((slot << shift) | counts[slot][row]) as i32;
+                counts[slot][row] += 1;
+            }
+        }
+        layout.projection_counts = counts;
+        layout.buffers[0].initial_words = descriptors;
+        layout.buffers[0].bytes = 48 * experts;
+        if meta.a8_decode {
+            assert!(meta.validate_residency(&layout, geometry).is_err());
+        } else {
+            meta.validate_residency(&layout, geometry)?;
+            bind_slot_tiers(experts, &layout, |_| Ok(fake(0x3000, 16)), guard, &mut pointers, &mut values)?;
+            assert_eq!(values["total_experts"], (4 * experts) as i32);
+            assert_eq!(values["route_num_experts"], experts as i32);
+            assert_eq!(values["tier3_code"], layout.tiers[3] as i32);
+        }
         Ok(())
     }
 

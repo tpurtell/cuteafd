@@ -81,8 +81,7 @@ pub struct V41Exl3Residency {
     /// and zero unit-major startup transform.
     #[serde(skip_serializing_if = "false_value")]
     pub ergo_spark_grouped: bool,
-    /// `Slots` for FITQ 2.0 (#1053): binds the general kernel's slot ABI (per-layer
-    /// tiers, `3 x E` descriptors, one rotation set); `Paired` everything else, as before.
+    /// Whether the layer binds a pair, native EXL3 slots, or FITQ 2.0 slots.
     #[serde(skip_serializing_if = "crate::formats::fitq2::Fitq2RoutedAbi::is_paired")]
     pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     /// Step 2 (#1520): true iff this slot-ABI layer holds a strict subset of experts
@@ -107,6 +106,16 @@ pub struct V41Exl3Residency {
 }
 
 impl V41Exl3Residency {
+    /// Resolve a standalone package by its full menu even if this rank's first
+    /// layer uses only one slot. Paired layers retain their fixed decoder tiers.
+    pub fn package_tiers(&self) -> Result<&[usize]> {
+        if self.fitq2_abi == crate::formats::fitq2::Fitq2RoutedAbi::NativeSlots {
+            self.codebook.native_slot_menu().context("native EXL3 slots require MCG or MUL1")
+        } else {
+            Ok(&self.tiers)
+        }
+    }
+
     /// Installed code follows the storage contract, not a directory-name guess.
     pub fn aot_layout(&self) -> String {
         let compact = if self.unit_map.is_some() { "-compact" } else { "" };
@@ -501,6 +510,8 @@ impl V41Exl3Manifest {
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped EXL3 requires compact TP6 storage");
             return Ok(plan);
         }
+        ensure!(plan.fitq2_abi != crate::formats::fitq2::Fitq2RoutedAbi::NativeSlots,
+            "native EXL3 slots require even H128 partitions, got TP{world}");
         ensure!(!self.codebook.is_fitq(),
             "compact EXL3 residency does not carry FITQ row scales (TP{world} splits {} H128 units unevenly); \
              FITQ routed experts need an even partition", self.experts.intermediate / 128);
@@ -650,8 +661,9 @@ impl V41Exl3Manifest {
         let is_ergo = shape.geometry()?.family() == Some("ergo");
         let ergo_unit_major = is_ergo && !ergo_spark_grouped;
         let layer_tiers = self.tiers_for(draft);
-        let slots = (if draft { self.draft_fitq2_abi } else { self.fitq2_abi })
-            == crate::formats::fitq2::Fitq2RoutedAbi::Slots;
+        use crate::formats::fitq2::Fitq2RoutedAbi;
+        let abi = if draft { self.draft_fitq2_abi } else { self.fitq2_abi };
+        let slots = abi == Fitq2RoutedAbi::Slots;
         let tiers = if is_ergo {
             ensure!(self.codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                 && projections.iter().flatten().all(|projection| projection.bits == 4),
@@ -664,6 +676,14 @@ impl V41Exl3Manifest {
             } else {
                 vec![4]
             }
+        } else if abi == Fitq2RoutedAbi::NativeSlots {
+            ensure!(self.codebook.native_slot_menu() == Some(layer_tiers),
+                "native EXL3 slot layer {layer:?} requires its complete codebook menu");
+            let codes = projections.iter().flatten().map(|p| p.bits).collect::<BTreeSet<_>>();
+            let tiers = layer_tiers.iter().copied().filter(|b| codes.contains(b)).collect::<Vec<_>>();
+            ensure!(tiers.len() == codes.len() && self.codebook.accepts_native_tiers(&tiers),
+                "native EXL3 slot layer {layer:?} cannot bind {codes:?}");
+            tiers
         } else if slots {
             // Slot ABI: the layer's own codes, every slot resident (DESIGN-1053 1.4(i)).
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
@@ -675,7 +695,7 @@ impl V41Exl3Manifest {
             ensure!(!self.codebook.is_fitq(), "FITQ 2.0 routed experts bind the slot layout");
             layer_tiers.to_vec()
         };
-        // Descriptor and rotation copies: E x T on the two-tier layout, one E-row set in the slot ABI.
+        // Ordinary EXL3 keeps an E x T stride. FITQ 2.0 uses one E-row set.
         let copies = if slots { 1 } else { tiers.len() };
         let partition = projections[0][0].intermediate_partition(world, rank)?;
         let width = partition.end - partition.start;
@@ -843,7 +863,7 @@ impl V41Exl3Manifest {
             codebook: self.codebook,
             ergo_unit_major,
             ergo_spark_grouped,
-            fitq2_abi: if slots { crate::formats::fitq2::Fitq2RoutedAbi::Slots } else { Default::default() },
+            fitq2_abi: abi,
             partial_residency: false,
             resident_bitset: None,
             intermediate_start: partition.start,

@@ -2989,7 +2989,7 @@ mod tests {
             ModelAdmissionResponse, RuntimeSample, SparkRuntimeDetail, SparkRuntimeInventory,
         };
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
-            flash_params_json, write_mc_mul1_snapshot_with_sha,
+            flash_params_json, write_mc_mul1_snapshot_with_sha, write_mc_mul1_snapshot_with_widths,
             write_synthetic_nemochonk_sm121_exl3_package,
         };
         use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
@@ -3163,6 +3163,20 @@ mod tests {
             pre_export_msg.contains("missing Spark package recipe"),
             "expected pre-export MissingPackage refusal after EXL3 companion acceptance, got: {pre_export_msg}"
         );
+
+        // A native menu has a valid slot ABI, but NemoChonk has no exported EXL3 family yet.
+        let mixed = tempfile::tempdir()?;
+        write_mc_mul1_snapshot_with_widths(
+            mixed.path(), &flash_params_json(), None, &sha,
+            cuteafd_loader_nemochonk::families::nemochonk::core::MtpLinear::Bf16, &[2, 3, 4],
+        );
+        let mixed_view = CheckpointView::select(mixed.path(), CoreView::Original)?;
+        let mixed_input = PlanInput::open_view_with_families(&mixed_view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let err = SparkAdmission::plan_view(
+            &mixed_view, geom, Some(mixed_input.expert_catalog()?), &working, 2, model.clone(),
+        ).err().context("unexported three-width NemoChonk EXL3 plan_view must fail closed")?;
+        let message = format!("{err:#}");
+        assert!(message.contains("missing Spark package recipe") && message.contains("k22p53456-mul1"), "{message}");
 
         let admission = SparkAdmission::plan_pre_export_exl3_for_test(
             &view,

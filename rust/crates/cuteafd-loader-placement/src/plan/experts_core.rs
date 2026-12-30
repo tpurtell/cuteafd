@@ -271,17 +271,26 @@ pub fn pre_export_nemochonk_exl3_policy(
     (policy, exact_worlds, intermediate)
 }
 
+fn native_slot_codebook(format: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
+    use cuteafd_loader_io::Exl3Codebook;
+    if !format.starts_with("exl3-k2") { return None; }
+    [Exl3Codebook::Mul1, Exl3Codebook::Mcg].into_iter()
+        .find(|book| book.native_slot_format().as_deref() == Some(format))
+}
+
 /// Whether `package` (`family:format`) is backed by an exported entry in
 /// `scripts/build/spark-package-ranges.json` rather than a pre-export layout policy.
 pub fn has_exported_spark_package(package: &str) -> bool {
     let key = package.split_whitespace().next().unwrap_or(package);
     let Some((family, format)) = key.split_once(':') else { return false; };
+    if native_slot_codebook(format).is_some() { return false; }
     let normalized = if format.starts_with("exl3-") { "exl3" } else if format == "nvfp4a4" { "nvfp4" } else { format };
     !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{normalized}"))["native_layout"].is_null()
 }
 
-/// Exported recipes admitted for Spark serving execution. Unlike `spark_recipe`,
-/// provisional pre-export sizing policies are refused until package exports land.
+/// Native menus of registered EXL3 families have exact H128 cuts. Placement
+/// and worker startup validate their installed rank manifests separately.
+/// A pre-export sizing policy alone cannot authorize serving.
 pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) -> Result<SparkRecipe, SparkRecipeRefusal> {
     if package.contains(" + ") {
         let mut packages = package.split(" + ");
@@ -298,7 +307,12 @@ pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) ->
     let recipe = spark_recipe(package, intermediate, world)?;
     if !recipe.exported {
         let key = package.split_whitespace().next().unwrap_or(package);
-        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+        let registered_menu = key.split_once(':').is_some_and(|(family, format)| {
+            native_slot_codebook(format).is_some() && has_exported_spark_package(&format!("{family}:exl3"))
+        });
+        if !registered_menu {
+            return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+        }
     }
     Ok(recipe)
 }
@@ -350,6 +364,29 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     // Qwen4 MoE MC MCG/MUL1 K2/K3 packages have Spark exports but no Spark layouts.
     if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1") {
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
+    }
+    // Standalone native packages have no compact or row-addressed variants.
+    // A paired export of the same family does not attest a native menu.
+    if let Some(book) = native_slot_codebook(format) {
+        let geometry = cuteafd_core::ExpertGeometry::by_package_family(family)
+            .ok_or_else(|| SparkRecipeRefusal::UnknownPackage(package.into()))?;
+        if geometry.partial_replies() || geometry.fp32_combined_reply()
+            || (matches!(family, "v41" | "hy4" | "hy4f") && book != cuteafd_loader_io::Exl3Codebook::Mul1)
+            || (!matches!(family, "nemochonk_nano" | "nemochonk_flash")
+                && !has_exported_spark_package(&format!("{family}:exl3"))) {
+            return Err(SparkRecipeRefusal::UnknownPackage(package.into()));
+        }
+        if !TRANSPORT_WORLDS.contains(&world) || intermediate != geometry.intermediate as usize
+            || intermediate % (128 * world) != 0 {
+            return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block: 128 });
+        }
+        let widths = vec![intermediate / world; world];
+        return Ok(SparkRecipe {
+            slicing: Slicing::Blocks(128), stored_widths: widths.clone(), widths,
+            rule: cuteafd_core::tp_units::UnitRule::Contiguous,
+            required_layouts: (0..world).map(|rank| format!("tp{world}-rank{rank}")).collect(),
+            native_artifacts: Vec::new(), exported: false,
+        });
     }
     // Slot packages use their own class menu and one alias per physical
     // rank. Even a ragged world has no compact lookups or layer rotation.
@@ -498,6 +535,37 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
 mod tests {
     use super::*;
     use crate::formats::fp8_experts::Slicing;
+
+    #[test]
+    fn native_exl3_menus_require_exact_even_layouts_without_claiming_paired_exports() {
+        for (package, intermediate, worlds) in [
+            ("v41:exl3-k22p53456-mul1", 2304, vec![1, 2, 3, 6]),
+            ("glmf:exl3-k23456", 2048, vec![1, 2, 4, 8]),
+        ] {
+            assert_eq!(spark_worlds(package, intermediate), worlds);
+            let recipe = spark_recipe(package, intermediate, 2).unwrap();
+            assert_eq!(recipe.required_layouts, ["tp2-rank0", "tp2-rank1"]);
+            assert_eq!(recipe.widths, [intermediate / 2; 2]);
+            assert!(!recipe.exported && !has_exported_spark_package(package));
+            let serving = spark_serving_recipe(&format!("{package} (expertd-native)"), intermediate, 2).unwrap();
+            assert!(serving.same_ownership(&recipe) && !serving.exported);
+            assert!(spark_serving_recipe(package, intermediate, 5).is_err());
+        }
+        for (family, width) in [("nemochonk_nano", 4096), ("nemochonk_flash", 7168)] {
+            for format in ["exl3-k22p53456-mul1", "exl3-k23456"] {
+                let package = format!("{family}:{format}");
+                for world in [1, 2, 4] {
+                    assert!(!spark_recipe(&package, width, world).unwrap().exported);
+                    assert!(matches!(spark_serving_recipe(&package, width, world),
+                        Err(SparkRecipeRefusal::MissingPackage { .. })));
+                }
+            }
+        }
+        for package in ["glmf:exl3-k234", "glmf:exl3-k23456-mul1", "v41:exl3-k23456",
+            "muse:exl3-k23456", "ernie55f:exl3-k22p53456-mul1"] {
+            assert!(matches!(spark_recipe(package, 2048, 2), Err(SparkRecipeRefusal::UnknownPackage(_))));
+        }
+    }
 
     #[test]
     fn v41_fitq2_slot_recipes_are_contiguous_and_unpadded() {

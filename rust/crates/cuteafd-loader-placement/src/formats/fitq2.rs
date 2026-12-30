@@ -255,6 +255,8 @@ impl RoutedWordTransform {
 /// How a routed EXL3 residency is laid out for its native programs.
 ///
 /// - `Paired`: the two-tier programs of MCG and MUL1. Descriptors and rotation tables are strided `E x T`.
+/// - `NativeSlots`: a full-menu MCG or MUL1 program. Each layer binds its own 1..=4 codes in
+///   menu order while retaining the ordinary EXL3 descriptor and rotation stride `E x T`.
 /// - `Slots`: the slot ABI, which every FITQ 2.0 layer binds (#1053, #1477). Tiers are the rank's own distinct
 ///   codes (1..=4, ascending tile bytes, every slot resident), descriptors `3 x E` and one `E`-row set of rotation
 ///   tables (`total_experts = E`).
@@ -264,6 +266,7 @@ pub enum Fitq2RoutedAbi {
     #[default]
     Paired,
     Slots,
+    NativeSlots,
 }
 
 impl Fitq2RoutedAbi {

@@ -334,7 +334,7 @@ impl<'a> Weights<'a> {
                     .for_rank(config.spark_world()?, config.rank)?;
                     return Ok(Execution::Exl3(execution));
                 }
-                let directory = modules.exl3_directory(config, plan);
+                let directory = config.exl3_resident_directory(plan)?;
                 let execution = Exl3Worker::with_modules_and_extent(
                     library,
                     weights.clone(),

@@ -1904,3 +1904,132 @@ fn v41_mul1_decode_startup_owners_match_placement() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn native_exl3_startup_warns_only_for_selected_slot_programs() -> Result<()> {
+    use cuteafd_loader_placement::plan::testing::{V41_EXL3_NATIVE, V41_EXL3_NATIVE_DRAFT};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::prelude::*;
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if event.metadata().target() != cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET { return; }
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() != "message" { return; }
+                let message = format!("{value:?}");
+                if message.contains("area=native_exl3_a16") {
+                    self.0.lock().unwrap().push(message);
+                }
+            });
+        }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    for gpu in 0..2 { fixture.configure_memory(&library, gpu, 101_970_345_984)?; }
+    let lib = library.artifact_root().join("libcuteafd_native.so");
+    for (quant, dspark, role) in [(V41_EXL3_NATIVE, false, Some("target")),
+        (V41_EXL3_NATIVE_DRAFT, true, Some("draft")), (V41_EXL3_NATIVE_DRAFT, false, None),
+        (V41_EXL3_MIN, true, None)] {
+        let home = tempfile::tempdir()?;
+        let catalog = catalog(home.path(), quant, dspark)?;
+        let args = start_args(V41_EXL3_MAX, catalog.snapshot(), &lib, dspark)?;
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        cuteafd_core::test_tracing::with_default(subscriber, || admission::prepare_preweight(&library, &catalog, &args))?;
+        let observed = warnings.0.lock().unwrap();
+        assert_eq!(observed.len(), usize::from(role.is_some()), "{} dspark={dspark}: {observed:?}", quant.name);
+        if let Some(role) = role {
+            assert!(observed[0].starts_with(&format!(
+                "[UNQUALIFIED_WORK] area=native_exl3_a16 family=deepseek_v41 cell={role}/exl3-k22p53456-mul1:"
+            )), "{observed:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_exl3_a16_startup_owners_match_placement() -> Result<()> {
+    use crate::shared::experts::exl3::{execution::{Exl3Exports, Exl3Epilogue, Exl3InputFormat, Exl3Prefill}, worker::Exl3Worker};
+    use cuteafd_loader_plan::plan::{PlanInput, decode_rows::DecodeRowsSetting, layout};
+    use cuteafd_loader_placement::plan::{fitq_prefill::{Policy, Request}, testing::{install_v41_native_slots, V41_EXL3_NATIVE}};
+    use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
+    let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
+    let root = library.artifact_root();
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_NATIVE);
+    let mut args = start_args(V41_EXL3_NATIVE, &snapshot, &root.join("libcuteafd_native.so"), false)?;
+    let catalog = super::open_catalog(&args)?;
+    for (file, value) in [("PROGRAMS.json", json!({"programs": []})), ("V41_FP8_AOT.json", json!({}))] {
+        std::fs::write(root.join(file), serde_json::to_vec(&value)?)?;
+    }
+    let one = exl3_package(root, &catalog, 1)?;
+    let two = exl3_package(root, &catalog, 2)?;
+    assert!(one.ends_with("exl3/exl3-v41-k22p53456-mul1/rtx-tp1"));
+    for (dir, width) in [(&one, 2304), (&two, 1152)] {
+        write_package(dir, [25, 3], 384, 6, width)?;
+        install_v41_native_slots(dir, false);
+    }
+    for (reserve, unit, slots, decode, lanes) in SHAPES {
+        let _server = server_rows_for_test(decode);
+        let prefill = Exl3Prefill::from(Policy::Exact);
+        let live = cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?;
+        let slot = LocalExpertWave::exl3_device_bytes(&one, live, prefill)?;
+        let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode, Policy::Exact)?, prefill)?;
+        let arena = |rows, unit, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, step, Policy::Exact);
+        let tp2 = arena(reserve, unit, Step::Prefill)? + usize::from(lanes) * arena(decode, decode, Step::Decode)?;
+        for request in [Request::Auto, Request::Exact] {
+            for (ranks, exact) in [(1, slot * slots + lane * usize::from(lanes)), (2, tp2)] {
+                admission::verify_expert_charges(&catalog, &args.native_lib, 188, ranks, unit, slots, u64::from(reserve),
+                    decode, lanes, request, Default::default(), exact as u64)?;
+            }
+        }
+    }
+
+    // No worker packages exist yet. Attached peers are idle for a local backbone.
+    assert_eq!(args.peers.len(), 2);
+    assert!(admission::plan_sparks(&args, &catalog, 40, 2048, false, false)?.is_none());
+
+    // Compare all remote owners, including both decode lanes, on both ranks.
+    args.decode_rows = DecodeRowsSetting::explicit(64);
+    args.decode_lanes = Some(2);
+    let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;
+    let options = layout::LayoutOptions { workspace_manifest: Some(root.join("PROGRAMS.json")), decode_rows: 64,
+        decode_lanes: 2, prefill_unit_rows: Some(2048), prefill_waves: 1, ..Default::default() };
+    let executions = layout::spark_executions(&input, "deepseek_v41", &options, 2)?;
+    let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+        rtx_layers: vec![], spark_layers: (0..40).collect(), spark_ranks: 2, prefill_lanes: 1 };
+    for rank in 0..2 {
+        let spark = one.parent().unwrap().join(format!("tp2-rank{rank}"));
+        let price = || -> Result<u64> {
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: 121 << 30,
+                worker_budget_bytes: 108 << 30, items: vec![], kv_tokens: 0 };
+            layout::spark_slots::charge_installed_executions(&mut device, &input, &working, "deepseek_v41", &executions, &options)?;
+            Ok(device.items.iter().find(|item| item.group == "execution owners").context("execution owners")?.bytes)
+        };
+        let missing = price().unwrap_err();
+        assert!(format!("{missing:#}").contains("require installed"), "{missing:#}");
+        write_package(&spark, [25, 3], 384, 6, 1152)?;
+        assert!(price().is_err(), "paired rank cannot implement a native menu");
+        install_v41_native_slots(&spark, true);
+        let path = spark.join("m2048/v41_exl3.json");
+        let valid = std::fs::read(&path)?;
+        for (field, bad) in [("capacity", json!(1024)), ("intermediate", json!(2304)), ("compute", json!([12, 0]))] {
+            let mut invalid: Value = serde_json::from_slice(&valid)?;
+            invalid[field] = bad;
+            std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+            assert!(price().is_err(), "accepted invalid {field}");
+        }
+        std::fs::write(&path, valid)?;
+        let runtime = executions.owners().map(|ext| Exl3Worker::plan_for_extent(&spark, ext.capacity, Exl3Exports::default(),
+            Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32, Some(ext))).collect::<Result<Vec<_>>>()?;
+        assert_eq!(price()?, runtime.iter().sum::<usize>() as u64);
+    }
+    let served = admission::plan_sparks(&args, &catalog, 0, 2048, false, false)?.context("Spark admission")?;
+    assert_eq!(served.selection_for_test().model().context("worker model")?.executions, executions);
+    Ok(())
+}

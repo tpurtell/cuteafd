@@ -298,11 +298,9 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
 
 /// Size the same standalone native A16 rank that the reduction plan and
 /// resident slot binder accept. A paired rank may still use MUL1 INT8 decode.
-fn check_native_rtx_rank(manifests: &[serde_json::Value], geometry: cuteafd_core::ExpertGeometry,
+pub fn check_native_rtx_rank(manifests: &[serde_json::Value], geometry: cuteafd_core::ExpertGeometry,
     tiers: &[usize]) -> Result<()> {
-    let Some(book) = crate::plan::fitq_decode::native_a16_package(manifests)? else { return Ok(()) };
-    ensure!(book.accepts_native_tiers(tiers),
-        "native {} RTX slots cannot bind resident tiers {tiers:?}", book.marker());
+    let Some(book) = crate::plan::fitq_decode::native_a16_for_tiers(manifests, Some(tiers))? else { return Ok(()) };
     for m in manifests {
         ensure!(m["compute"] == serde_json::json!([12, 0]) && m["output_dtype"] == "fp32"
             && m["top_k"] == geometry.topk
@@ -340,6 +338,8 @@ mod tests {
                 })
             });
             check_native_rtx_rank(&rank, geometry, &tiers)?;
+            check_native_rtx_rank(&rank, geometry, menu)?;
+            assert!(check_native_rtx_rank(&[json!({"bits": tiers})], geometry, menu).is_err());
             assert!(check_native_rtx_rank(&rank, geometry, &[2, 2]).is_err());
             for (key, bad) in [("compute", json!([12, 1])), ("output_dtype", json!("bf16")),
                 ("top_k", json!(1)), ("activation", json!("situ")), ("swiglu_limit", json!(null)),

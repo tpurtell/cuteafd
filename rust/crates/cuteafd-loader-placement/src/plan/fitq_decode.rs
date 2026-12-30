@@ -544,6 +544,22 @@ pub fn native_a16_package(manifests: &[serde_json::Value]) -> Result<Option<Exl3
     Ok(Some(book))
 }
 
+/// A catalog can require the standalone menu or supply ordinary resident tiers for
+/// an explicitly installed slot export. A paired program cannot serve a full menu.
+pub fn native_a16_for_tiers(manifests: &[serde_json::Value], tiers: Option<&[usize]>) -> Result<Option<Exl3Codebook>> {
+    let book = native_a16_package(manifests)?;
+    if let Some(tiers) = tiers {
+        if let Some(native) = book {
+            ensure!(native.native_slot_menu() == Some(tiers) || native.accepts_native_tiers(tiers),
+                "native {} slots cannot bind tiers {tiers:?}", native.marker());
+        } else {
+            ensure!(![Exl3Codebook::Mul1, Exl3Codebook::Mcg].iter().any(|b| b.native_slot_menu() == Some(tiers)),
+                "EXL3 menu {tiers:?} requires standalone native A16 exports");
+        }
+    }
+    Ok(book)
+}
+
 /// Whether an EXL3 export is a routed INT8 decode program (`a8_decode`). A record that contradicts itself is an error,
 /// so placement never sizes an export the engine rejects at startup.
 pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {

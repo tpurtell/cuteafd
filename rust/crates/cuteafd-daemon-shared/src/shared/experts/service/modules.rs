@@ -369,12 +369,6 @@ impl<'a> WarmModules<'a> {
         }
     }
 
-    /// The package an execution slot builds its EXL3 execution from.
-    pub(super) fn exl3_directory(&self, config: &NativeExpertServiceConfig,
-        plan: &cuteafd_loader_placement::V41Exl3Residency) -> std::path::PathBuf {
-        config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout())
-    }
-
     /// The single-pass FITQ 2.0 staged layers & rank plan built during module warmup.
     pub(super) fn take_fitq2_plan(&mut self) -> Result<Fitq2PreparedRank> {
         match self {
