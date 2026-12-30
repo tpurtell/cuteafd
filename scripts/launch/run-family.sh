@@ -3080,9 +3080,11 @@ for i in "${spark_worker_ranks[@]}"; do
   fi
 done
 
-# Check all pending ranks each round so a slow rank cannot mask another's exit.
+# Bootstrap-ready workers can still exit while waiting for coordinator selection.
+# Keep inspecting every rank until all are ready, reading each marker only once.
 # A connect-and-close probe is an invalid selection frame and kills the worker.
-while ((${#worker_ready_markers[@]})); do
+while true; do
+  workers_ready=1
   for i in "${!worker_ready_markers[@]}"; do
     host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
     # Only a successful inspect can establish terminal state. Retry transport
@@ -3090,7 +3092,9 @@ while ((${#worker_ready_markers[@]})); do
     if worker_state="$(release_ssh "$host" "
       state=\$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' '$remote') || exit 1
       case \$state in
-        running:*) docker logs '$remote' 2>&1 | grep -q '${worker_ready_markers[i]}' ;;
+        running:*)
+          [ -z '${worker_ready_markers[i]}' ] || docker logs '$remote' 2>&1 | grep -q '${worker_ready_markers[i]}'
+          ;;
         exited:*|dead:*) echo \"\$state\" ;;
         *) exit 1 ;;
       esac" 2>/dev/null)"; then
@@ -3100,13 +3104,16 @@ while ((${#worker_ready_markers[@]})); do
         release_ssh "$host" "docker logs --tail 100 '$remote'" >&2 || true
         release_die "$worker_failure"
       fi
-      unset 'worker_ready_markers[i]'
+      worker_ready_markers[i]=''
     elif ((SECONDS >= deadline)); then
       release_ssh "$host" "docker logs --tail 100 '$remote'" >&2 || true
       release_die "$host native expert did not become ready"
+    else
+      workers_ready=0
     fi
   done
-  ((${#worker_ready_markers[@]} == 0)) || sleep 1
+  ((workers_ready)) && break
+  sleep 1
 done
 
 start_coordinator

@@ -215,6 +215,15 @@ if args[0] == "logs":
     p = _find_container(name)
     if p is not None and p.is_file():
         rec = json.loads(p.read_text())
+        if os.environ.get("FAKE_WORKER_EXIT_AFTER_READY") and name.startswith("cuteafd-spark-expert"):
+            if host == "ostrich" and not rec.get("delayed"):
+                rec.update(delayed=True)
+                p.write_text(json.dumps(rec))
+                print("still loading")
+                sys.exit(0)
+            if host == "dodo" and rec["running"]:
+                # Return the bootstrap marker once, then exit before the next inspect.
+                p.write_text(json.dumps(dict(rec, running=False, logs="worker selection timed out")))
         print(rec.get("logs", "native worker bootstrap ready\n"))
     else:
         print("native worker bootstrap ready")
@@ -2754,15 +2763,19 @@ def test_v41_worker_exit_before_coordinator(tmp_path):
         "FAKE_FAMILY": "deepseek_v41",
     })
     cmd = ["bash", str(repo / "run.sh"), "--config", str(cfg)]
-    # Rank 0 stays running without a marker. Rank 1 exits before readiness.
-    failed = subprocess.run(cmd, cwd=repo, env={**env, "FAKE_WORKER_OOM": "1"},
-                            capture_output=True, text=True, timeout=60)
-    assert failed.returncode != 0
-    assert "dodo native expert rank 1 exited during startup (exit code 1)" in failed.stderr
-    assert "cudaSetDevice failed: out of memory" in failed.stderr
-    assert not list_containers()
-    assert not (ident_dir / "t460.json").exists()
-    assert not any("run -d" in line and "--name cuteafd-coordinator" in line for line in docker_log.read_text().splitlines())
+    # Rank 0 is still loading when rank 1 exits, either before or after its marker.
+    for scenario, diagnostic in (
+        ("FAKE_WORKER_OOM", "cudaSetDevice failed: out of memory"),
+        ("FAKE_WORKER_EXIT_AFTER_READY", "worker selection timed out"),
+    ):
+        failed = subprocess.run(cmd, cwd=repo, env={**env, scenario: "1"},
+                                capture_output=True, text=True, timeout=60)
+        assert failed.returncode != 0
+        assert "dodo native expert rank 1 exited during startup (exit code 1)" in failed.stderr
+        assert diagnostic in failed.stderr
+        assert not list_containers()
+        assert not (ident_dir / "t460.json").exists()
+        assert not any("run -d" in line and "--name cuteafd-coordinator" in line for line in docker_log.read_text().splitlines())
 
     # A transient SSH failure during readiness should only delay startup.
     drop = tmp_path / "drop-once"
