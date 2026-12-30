@@ -831,7 +831,7 @@ GLM54_FITQ2_2 = "wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw"
 GLM54_FITQ2_K4 = "wrldsuksgo2mars/GLM-5.4-FITQ2-K4"
 LING33_FITQ2_4 = "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw"
 LING33_FITQ2_2 = "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw"
-HY41_FITQ2_4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw"
+HY41_FITQ2_4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5"
 HY41_FITQ2_K4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4"
 NEMOCHONK_FLASH = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
 NEMOCHONK_NANO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
@@ -1802,13 +1802,13 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
 
 
 @pytest.mark.parametrize("variant,size,rtx,model_id,revision", [
-    ("4bpw", "min", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
-    ("4bpw", "max", "2", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
-    ("4bpw", "1rtx-1spark", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
+    ("4bpw", "min", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5", "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8"),
+    ("4bpw", "max", "2", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5", "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8"),
+    ("4bpw", "1rtx-1spark", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5", "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8"),
     ("k4", "min", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4", "8ab5aa979c8e5c3a5dc2fa8e96fd5f84f189be0f"),
 ])
 def test_hy41_flash_fitq2_configs_pin_the_published_package(variant, size, rtx, model_id, revision) -> None:
-    """#1237 / #1625: the packages are published; release-scope.py knows the same revisions."""
+    """#1237 / #1602 / #1625: the packages are published; release-scope.py knows the same revisions."""
     name = f"hy4.1-flash-fitq2-{variant}-{size}.config"
     text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
     assert (values["MODEL_ID"], values["MODEL_REVISION"], values["RTX_GPUS"], values["SPARK_COUNT"]) == (
@@ -1818,7 +1818,7 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(variant, size, rtx, 
     # It carries its own Engram tables.
     assert not {"FAMILY", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
     tested = {
-        ("4bpw", "min"): "Tested with this layout, text only",
+        ("4bpw", "min"): "Tested with this layout, text and native fq6 vision",
         ("4bpw", "max"): "This layout is not tested yet",
         ("4bpw", "1rtx-1spark"): "This layout is not tested yet",
         ("k4", "min"): "This layout is not tested yet",
@@ -2256,6 +2256,16 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     assert ling2_entry["set"]["RTX_GPUS"] == "2" and ling2_entry["set"]["SPARK_COUNT"] == "0"
     ling2_row, = [row for row in published["cells"] if row["checkpoint"] == LING33_FITQ2_2]
     assert ling2_row["1rtx"]["status"] == "na" and ling2_row["2rtx"]["status"] == "pending"
+
+    # Ask #464 / #1625: Hy4.1-flash 4bpw v10 cards pin cal-v5 (matching example configs).
+    hy41_rev = "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8"
+    for profile in ("min", "max"):
+        entry = next(e for e in v10["entries"] if e["name"] == f"hy4.1-flash-fitq2-4bpw-{profile}")
+        assert entry["set"]["MODEL_ID"] == HY41_FITQ2_4 == keys(ROOT / entry["config"])["MODEL_ID"]
+        assert entry["set"]["MODEL_REVISION"] == hy41_rev == keys(ROOT / entry["config"])["MODEL_REVISION"]
+    hy41_row, = [row for row in published["cells"] if row["checkpoint"] == HY41_FITQ2_4]
+    assert hy41_row["family"] == "hy4_flash"
+    assert hy41_row["1rtx"]["status"] == hy41_row["2rtx"]["status"] == "pending"
 
     # Exact TJ #53406 supplemental comparisons:
     # - Hy4.1-flash K4 vs 4bpw: 1x RTX ONLY (NO 2x RTX supplemental)

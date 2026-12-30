@@ -135,7 +135,7 @@
     },
     {
       "family": "hy4_flash",
-      "checkpoint": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw",
+      "checkpoint": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5",
       "1rtx": {
         "status": "pending",
         "reason": "v10 release card pending (#1625)"
@@ -950,7 +950,7 @@
     {
       "family": "hy4_flash",
       "checkpoint": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4",
-      "compare_to": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw",
+      "compare_to": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5",
       "spark_ranks": 0,
       "1rtx": {
         "status": "pending",

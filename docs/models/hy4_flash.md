@@ -152,41 +152,33 @@ their config, never by their name. What differs:
   the page cache keeps as many of them as host memory allows. Keep the package on a fast local disk.
 - **Reasoning effort:** the chat template knows `no_think` and `high`, not `max`.
 
-[`wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw) is the published FITQ 2.0 package,
-209.88 GB in all. The example configs pin its `main` at `7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779`. It needs CuteAFD newer
-than v9.0.0 and is tested on 1 RTX PRO 6000 without Sparks, text only, with room for 1.21 million tokens of KV cache
-beside the drafter. Two RTX, Sparks and image input are not tested yet. On text that the model wrote itself, its mean KL
-from the BF16 original is 0.0058 in decode and in prefill; the [model card](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw)
-has the conditions and the results on other text.
+[`wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5`](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5) is the current published FITQ 2.0 `4.00 bpw` package (`207.91 GB` total including `118.02 GiB` of BF16 Engram tables and a native `fq6` vision tower, replacing the earlier `wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw` @ `7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779` for v10 release cards and example configs, #1602, #1625). The example configs pin its `main` at `9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8`. It needs CuteAFD newer than v9.0.0 and is tested on 1 RTX PRO 6000 without Sparks with text and native `fq6` vision, leaving room for 1.44 million tokens of KV cache beside the `DFly2.1` drafter and vision tower. Two RTX and Spark layouts are not tested yet. On text that the model wrote itself (`hy4.1-flash-v1_20261225_own-text-bf16-f32`), its mean KL from the BF16 original is `0.0062` in decode (`97.0%` top-1) and `0.0061` in prefill (`96.9%` top-1); the [model card](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5) has the full calibration provenance and quantization details.
 
-In `main`, the experts of layers 1 to 3 have 2 bits. The branch
-[`fitq-allocation`](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw/tree/fitq-allocation) has the 0.5 to
-1.75 bits that FITQ chose for them. It is 1.43 GB smaller, which leaves room for 1.38 million tokens instead of 1.21 on
-one card. In return it is further from the original on plain text without the chat format, though `main` does not predict
-the real text measurably better, and on answers the two are practically equal. To use it, set `MODEL_REVISION` to the
-branch's commit. Speed is measured on `fitq-allocation` only; the model card has the first figures.
+Three dense attention projections (`layers.2.self_attn.q_b_proj`, `layers.3.self_attn.o_proj`, and `layers.3.self_attn.q_b_proj`) use `fq5p5`. Complete release builds include all `FITQ_DENSE_CODES` (`fq5p5` included); when building a targeted WIP slot from the example configs, set `CUTEAFD_WIP_FITQ_DENSE_CODES=fq5p5`.
 
 Build a slot with the selected config. For a Spark layout, replace the host and address placeholders and
 use `--role both`. The package needs no second checkpoint.
 
 ```bash
 config=examples/configs/hy4.1-flash-fitq2-4bpw-min.config
-./wip.sh --slot SLOT --role coordinator --config "$config"
+CUTEAFD_WIP_FITQ_DENSE_CODES=fq5p5 ./wip.sh --slot SLOT --role coordinator --config "$config"
 ./run.sh --config "$config" --wip SLOT --dry-run
 ./run.sh --config "$config" --wip SLOT
 ```
 
 | Layout | Starting config |
 |---|---|
-| 1 RTX PRO 6000, no Sparks (4bpw) | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
-| 2 RTX PRO 6000, no Sparks (4bpw) | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
-| 1 RTX PRO 6000 + 1 Spark (4bpw) | [One Spark](../../examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config) |
+| 1 RTX PRO 6000, no Sparks (`4bpw-cal-v5`) | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
+| 2 RTX PRO 6000, no Sparks (`4bpw-cal-v5`) | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
+| 1 RTX PRO 6000 + 1 Spark (`4bpw-cal-v5`) | [One Spark](../../examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config) |
 | 1 RTX PRO 6000, no Sparks (`FITQ2-K4`, rev `8ab5aa979c8e5c3a5dc2fa8e96fd5f84f189be0f`, v10 1× RTX comparison) | [K4 Min](../../examples/configs/hy4.1-flash-fitq2-k4-min.config) |
 
 ## Vision
 
 `VISION=auto` serves the checkpoint's bundled 27-layer ViT (`vit.*`, 441 BF16
-tensors, 0.87 GiB). It is a SigLIP2-So400m body: patch-16 biased conv
+tensors, 0.87 GiB; FITQ 2.0 packages quantized with `--vision fq6`, such as
+`Hy4.1-flash-FITQ2-4bpw-cal-v5`, store the 162 2D ViT linear weights in `fq6`
+at 0.39 GiB and serve natively). It is a SigLIP2-So400m body: patch-16 biased conv
 embedding, a learned 128x128 position grid resized per image, 16 heads x 72,
 exact GELU, then RMSNorm and a 2x2 conv merger to the 3072-wide LM. The
 checkpoint's `image_newline` closes every merged row, so an `h x w` patch grid
