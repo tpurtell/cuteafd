@@ -504,7 +504,7 @@ mod tests {
     fn census_phases_isolate_context_and_retained_modules() {
         let source = include_str!("local.rs");
         let phases = ["census.sample(\"before_native_library\"", "let library = Arc::new(unsafe { NativeLibrary::load",
-            "media_probe.mark(\"before_context_bind\"", "census.sample(\"before_context\"", "library.cuda_set_device(library.cuda_get_device()?)?",
+            "media_probe.mark(\"before_context_bind\"", "census.sample(\"before_context\"", "library.cuda_bind_first_context(library.cuda_get_device()?)?",
             "library.cuda_device_synchronize()?", "media_probe.mark(\"after_context_sync\"",
             "census.sample(\"after_context_before_media\"", "media_probe.read(\"pre_media\"",
             "crate::shared::vision::worker::start_encoders(", "media_probe.mark(\"before_staging_release\"",

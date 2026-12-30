@@ -958,6 +958,18 @@ impl Fixture {
         Ok(())
     }
 
+    /// Status of the binds that [`Self::configure_bind_after`] refuses.
+    pub fn configure_bind_status(&self, library: &NativeLibrary, status: i32) -> Result<()> {
+        // SAFETY: this export belongs to the CPU-only fixture loaded above.
+        unsafe { library.lib.get::<unsafe extern "C" fn(i32)>(b"fixture_configure_bind_status")?(status); }
+        Ok(())
+    }
+
+    pub fn bind_calls(&self, library: &NativeLibrary) -> Result<i32> {
+        // SAFETY: this export belongs to the CPU-only fixture loaded above.
+        Ok(unsafe { library.lib.get::<unsafe extern "C" fn() -> i32>(b"fixture_bind_calls")?() })
+    }
+
     pub fn drain(&self, library: &NativeLibrary) -> Result<()> {
         // SAFETY: the fixture's stream synchronizer accepts a null stream and
         // performs no CUDA work. Only use with this fixture's NativeLibrary.
