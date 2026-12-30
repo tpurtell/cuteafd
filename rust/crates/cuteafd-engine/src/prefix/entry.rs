@@ -92,6 +92,8 @@ pub(crate) struct Order {
     pub shared: bool,
     /// The request of this prompt snapshot resumed from an answer, so the next one probably does too.
     pub after_answer: bool,
+    /// The earlier copy of the same snapshot, until the marks that yield to it know this one.
+    pub replaces: Option<EntryId>,
 }
 
 impl<M> Entry<M> {

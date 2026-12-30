@@ -1380,7 +1380,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .is_some_and(|e| e.kind == kind && e.tokens == tokens))
     }
 
-    fn publish_queued<F: PrefixFamily<M>>(&mut self, family: &F, kind: SnapshotKind, entry: Entry<M>)
+    fn publish_queued<F: PrefixFamily<M>>(&mut self, family: &F, kind: SnapshotKind, mut entry: Entry<M>)
         -> Result<(), PrefixError> {
         // A store can start between enqueue and completion. Keep the original page identity.
         if self.replaces_vault_anchor(kind, &entry.tokens) {
@@ -1390,6 +1390,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return self.give_back(family, entry.mark);
         }
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(&entry.tokens) {
+            entry.order = self.order_of_copy(old);
             self.evict(family, old)?;
         }
         self.publish(family, kind, entry)
@@ -1447,7 +1448,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             self.stats.capture_skips += 1;
             return Ok(None);
         }
+        let mut order = Order::default();
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(tokens) {
+            order = self.order_of_copy(old);
             self.evict(family, old)?;
         }
         let pending = self.pending.iter().filter(|p| p.kind == kind).count();
@@ -1513,7 +1516,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         };
         let entry = Entry { session: self.capture_session.clone(), tokens: tokens.to_vec(),
             media: snapshot_media(len, media), kind, pages: fork_pages, mark, after, meta, approximate_from, draft,
-            last_use: 0, order: Order::default(), ticket: None, host_mark: None, host_mirrored: false, identity: family.record_format() };
+            last_use: 0, order, ticket: None, host_mark: None, host_mirrored: false, identity: family.record_format() };
         Ok(Some(Prepared { entry, copies }))
     }
 
@@ -2425,6 +2428,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         pick(true).or_else(|| pick(false))
     }
 
+    /// What a snapshot that is stored again takes over from its earlier copy `old`. A point inside a prompt says nothing.
+    fn order_of_copy(&self, old: EntryId) -> Order {
+        self.entries.get(&old).filter(|e| e.kind == SnapshotKind::Turn || e.ends_prompt())
+            .map_or_else(Order::default, |e| Order { replaces: Some(old), ..e.order })
+    }
+
     /// Tell the marks of the new snapshot's conversation which of them it makes spare. Only [`Self::spare_first`] asks.
     ///
     /// A new prompt goes on from older prompts and answers: those become spare, and so does the other one of the last
@@ -2432,6 +2441,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// unless the request itself resumed from an answer. A client that leaves out the reasoning of earlier turns never
     /// matches an answer, and losing the wrong prompt costs the whole prompt, the wrong answer only its own tokens.
     fn relate(&mut self, id: EntryId) {
+        if let Some(old) = self.entries.get_mut(&id).and_then(|e| e.order.replaces.take()) {
+            for e in self.entries.values_mut().filter(|e| e.order.yields_to == Some(old)) { e.order.yields_to = Some(id); }
+            // The same prompt again is no second one that goes on from its older turns.
+            if self.entries[&id].kind == SnapshotKind::Prompt { return; }
+        }
         let new = &self.entries[&id];
         let ends_prompt = new.ends_prompt();
         if !ends_prompt && new.kind == SnapshotKind::Prompt { return; }

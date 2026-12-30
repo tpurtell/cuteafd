@@ -972,6 +972,35 @@ fn an_edited_earlier_message_keeps_the_turn_it_goes_on_from() {
     assert_eq!(ask(&mut cache, &fake, &edited(400), &[]), 30, "another edit, after marks ran out");
 }
 
+/// The prompt mark once more, as the second of two equal requests that ran at the same time stores it.
+fn store_again(cache: &mut PrefixCache<Shared>, fake: &Fake, prompt: &[u32]) {
+    let admitted = cache.admit(fake, prompt, prompt.len(), false, |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 }).unwrap();
+    let after = admitted.after.expect("an exact hit");
+    assert!(cache.capture(fake, SnapshotKind::Prompt, prompt, &admitted.placement, after).unwrap());
+    cache.release(fake, &admitted.placement.pages).unwrap();
+}
+
+#[test]
+fn a_mark_that_is_stored_again_keeps_its_place_in_the_order() {
+    let fake = Fake::new(256, 4, 3);
+    let with = |start: u32, end: u32| [seq(start, 20), seq(end, 5)].concat();
+    let mut kept = cache(&fake, 3, 0);
+    ask(&mut kept, &fake, &seq(100, 20), &[]);
+    for end in [200, 300] { ask(&mut kept, &fake, &with(100, end), &[]); }
+    store_again(&mut kept, &fake, &seq(100, 20));
+    ask(&mut kept, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut kept, &fake, &with(100, 400), &[]), 20);
+    ask(&mut kept, &fake, &seq(950, 20), &[]);
+    assert_eq!(ask(&mut kept, &fake, &with(100, 500), &[]), 20, "the shared start is still shared");
+    kept.clear(&fake).unwrap();
+    let mut kept = cache(&fake, 3, 0);
+    for start in [300, 100] { ask(&mut kept, &fake, &seq(start, 20), &[]); }
+    ask(&mut kept, &fake, &with(100, 200), &[]);
+    store_again(&mut kept, &fake, &with(100, 200));
+    ask(&mut kept, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut kept, &fake, &with(300, 200), &[]), 20, "the older turn is still spare and went first");
+}
+
 #[test]
 fn nothing_goes_while_marks_and_places_are_free() {
     let fake = Fake::new(256, 4, 12);
