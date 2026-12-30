@@ -743,32 +743,49 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
                 stall::tick();
                 Ok(scores)
             })();
-            if replay.is_err() { pass.discard(&mut batch)?; }
-            replay
+            finish_packed_replay(lib, replay, || pass.discard(&mut batch))
         })();
-        match result {
-            Ok(scores) => {
-                let mut scores = scores.into_iter();
-                let completion = prefill_packing::finish_members(indices.len(), |_| scores.next()
-                    .context("missing packed member scores"), &mut |member, scores| {
-                        // A member whose client left keeps its scores too: its own chunk
-                        // answers it (`queue::chunk`) after the pass drained.
-                        out.insert(indices[member], Ok(scores));
-                        Ok(Ok(()))
-                    });
-                for (&i, result) in indices.iter().zip(prefill_packing::member_outcomes(indices.len(), completion)) {
-                    if let Err(error) = result { out.insert(i, Err(error)); }
-                }
-            }
-            Err(error) => {
-                for (&i, result) in indices.iter().zip(prefill_packing::member_outcomes(indices.len(), Err(error))) {
-                    out.insert(i, result.and_then(|_| Err(anyhow::anyhow!("missing packed result"))));
-                }
-            }
+        if record_packed_group(lib, indices, result, &mut out)?.is_break() {
+            // Leave later groups untouched until recover_packed resets the links.
+            break;
         }
         report_packed(admitted, indices, &out);
     }
     Ok(out)
+}
+
+fn finish_packed_replay<T>(lib: &NativeLibrary, replay: Result<T>, discard: impl FnOnce() -> Result<()>) -> Result<T> {
+    let result = lanes::check_drain(lib, replay).map_err(|error|
+        finish_decode_pass(Err(error), discard).expect_err("cleanup preserves the replay error"));
+    lanes::check_drain(lib, result)
+}
+
+fn record_packed_group(lib: &NativeLibrary, indices: &[usize], result: Result<Vec<RetainedScores>>,
+    out: &mut std::collections::BTreeMap<usize, Result<RetainedScores>>) -> Result<std::ops::ControlFlow<()>> {
+    use crate::shared::prefill_packing;
+    // Check encoder and replay failures before member_outcomes erases typed errors.
+    let completion = match lanes::check_drain(lib, result) {
+        Err(error) if error.is::<lanes::UnprovenDrain>() => return Err(error),
+        Err(error) => Err(error),
+        Ok(scores) => {
+            let mut scores = scores.into_iter();
+            prefill_packing::finish_members(indices.len(), |_| scores.next()
+                .context("missing packed member scores"), &mut |member, scores| {
+                    // A member whose client left keeps its scores too: its own chunk
+                    // answers it (queue::chunk) after the pass drained.
+                    out.insert(indices[member], Ok(scores));
+                    Ok(Ok(()))
+                })
+        }
+    };
+    let mut next = std::ops::ControlFlow::Continue(());
+    for (&i, result) in indices.iter().zip(prefill_packing::member_outcomes(indices.len(), completion)) {
+        if let Err(error) = result {
+            out.insert(i, Err(error));
+            next = std::ops::ControlFlow::Break(());
+        }
+    }
+    Ok(next)
 }
 
 /// Reports a packed pass of the prompts `indices` to the probe of each it left scores for: one
@@ -3586,6 +3603,37 @@ fn commit_lane<'w, 'a>(lib: &'a NativeLibrary, lane: usize,
 mod sampling_tests {
     use super::*;
     use crate::families::deepseek_v41::v41_native_serve::scores::{ROW_BYTES, VOCAB};
+
+    #[test]
+    fn packed_failure_stops_before_another_group_or_link_reuse() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        let mut out = std::collections::BTreeMap::new();
+        let mut discards = 0;
+        for indices in [[1, 3], [4, 6]] {
+            let replay = finish_packed_replay(&lib, Err(anyhow::anyhow!("rejected")), || {
+                discards += 1;
+                Ok(())
+            });
+            if record_packed_group(&lib, &indices, replay, &mut out)?.is_break() { break; }
+        }
+        assert_eq!(discards, 1);
+        assert_eq!(out.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        assert!(out.values().all(|result| result.is_err()));
+        assert!(!lib.is_quarantined_after_failed_drain());
+
+        let replay = finish_packed_replay(&lib, Err(anyhow::anyhow!("commit rejected")), ||
+            anyhow::bail!("discard failed"));
+        let fatal = record_packed_group(&lib, &[4, 6], replay, &mut out).unwrap_err();
+        assert!(fatal.is::<lanes::UnprovenDrain>());
+        assert!(format!("{fatal:#}").contains("discard failed"));
+        assert!(lib.is_quarantined_after_failed_drain());
+        assert_eq!(out.len(), 2);
+        let latched = finish_packed_replay::<()>(&lib, Err(anyhow::anyhow!("replay failed")),
+            || panic!("discard after unproven drain")).unwrap_err();
+        assert!(latched.is::<lanes::UnprovenDrain>());
+        Ok(())
+    }
 
     #[test]
     fn single_lane_discard_failure_requires_quarantine() {

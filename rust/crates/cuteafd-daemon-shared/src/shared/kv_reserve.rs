@@ -110,6 +110,7 @@ impl<E: CopyEngine, M: Clone + Default, F: PrefixFamily<M>, A: Reserving<Placeme
     End: FnMut(&mut PrefixCache<E, M>, A)> Ledger for Glue<'_, '_, '_, '_, E, M, F, A, End> {
     fn room(&self) -> Room { self.cache.room(self.family) }
     fn settled(&self) -> bool { self.cache.settled() }
+    fn aborted(&self) -> bool { self.error.is_some() }
     fn demands(&self) -> (Vec<Demand<'_>>, Vec<bool>) {
         let decoding = self.decoding.iter().map(|(a, _)| {
             let pages = self.family.pages(a.placement());
@@ -299,7 +300,7 @@ mod tests {
     const ROWS: usize = 64;
 
     /// A paged family whose kernels read the placement's page list each round (GLM, MiMo).
-    struct Paged { pages: usize }
+    struct Paged { pages: usize, fail_extend: bool }
     struct Placed { pages: Vec<u32> }
     impl PrefixFamily for Paged {
         type Placement = Placed;
@@ -312,6 +313,7 @@ mod tests {
         }
         fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
         fn extend_pages(&self, placement: &mut Placed, pages: &[u32]) -> Result<(), BoxError> {
+            if self.fail_extend { return Err("terminal extension failure".into()); }
             placement.pages.extend_from_slice(pages);
             Ok(())
         }
@@ -336,7 +338,7 @@ mod tests {
     }
 
     fn setup(pages: usize, chunk: usize, buffer: usize, early: i64) -> (Paged, PrefixCache<StubCopyEngine>, Reserve) {
-        let family = Paged { pages };
+        let family = Paged { pages, fail_extend: false };
         let cache = PrefixCache::new(family.layout(), PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false,
             min_tokens: 64 }, None).unwrap();
         let config = ReserveConfig::new(chunk, buffer, early, 1 << 20).unwrap();
@@ -365,6 +367,24 @@ mod tests {
         // 100 + 1200 + 4 = 1304 rows: 1088 would leave 216 < 512, so the whole lifetime (21 pages).
         let tail = admit(&mut reserve, &mut cache, &family, &[long], &[], 100, 1200).unwrap();
         assert_eq!(tail.placement.pages.len(), 21);
+    }
+
+    #[test]
+    fn terminal_extension_error_does_not_retire_or_stall_decoders() {
+        let (mut family, mut cache, mut reserve) = setup(64, 640, 0, -1);
+        let mut active = Vec::new();
+        let mut stalled = Vec::new();
+        for _ in 0..2 {
+            let request = admit(&mut reserve, &mut cache, &family, &active, &stalled, 64, 1400).unwrap();
+            active.push(request);
+        }
+        decode(&mut active, 640 - 3);
+        family.fail_extend = true;
+        let error = reserve.round(&mut cache, &family, &mut active, &mut stalled, &[], |_, _|
+            panic!("terminal extension error treated as a deadlock")).unwrap_err();
+        assert!(format!("{error:#}").contains("terminal extension failure"));
+        assert_eq!((active.len(), stalled.len()), (2, 0));
+        assert_eq!(reserve.stats().refused_grants, 0);
     }
 
     #[test]
