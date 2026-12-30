@@ -1286,7 +1286,7 @@ fn non_slot_zero_prefill_pass_rejects_target_head_execution_and_capture() -> Res
 
         let token_map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
         let pipeline = unsafe { cuteafd_loader_placement::EngramPipeline::new(
-            library, catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(rows, 2, 1)?, 0)? };
+            library, catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(rows, 2, 1)?, cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0))? };
         let mut requests = Requests::new(library, pipeline, 2, [4, 4, 4, 8], BackboneCache::device_bytes(2, [4, 4, 4, 8])?)?;
         let lease = requests.admit(0, 1)?;
         let mut batch = requests.prepare(&[RequestTokens { lease, tokens: &[0, 1], image_mask: None, kind: ExpertV2SourceKind::Prefill }])?;
@@ -1354,7 +1354,7 @@ fn non_slot_zero_prefill_pass_rejects_target_head_execution_and_capture() -> Res
 
         let token_map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
         let pipeline = unsafe { cuteafd_loader_placement::EngramPipeline::new(
-            library, catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(rows, 2, 1)?, 0)? };
+            library, catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(rows, 2, 1)?, cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0))? };
         let mut requests = Requests::new_distributed(
             library, pipeline, 2, [4, 4, 4, 8], map, BackboneCache::distributed_device_bytes(map, 2, [4, 4, 4, 8])?)?;
         let lease = requests.admit(0, 2)?;

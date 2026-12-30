@@ -266,6 +266,10 @@ pub struct LayoutOptions {
     pub engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
     /// V4.1 Engram background page-cache warm (`--engram-warm`, `ENGRAM_WARM`).
     pub engram_warm: bool,
+    /// Mapped-table preload policy forwarded from `PlanOptions::mapped_scale_preload`.
+    pub mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
+    /// Optional host budget override forwarded from `PlanOptions::mapped_scale_host_budget_bytes`.
+    pub mapped_scale_host_budget_bytes: Option<u64>,
     /// Shared requested reply policy. Omission preserves Muse NVFP4/combined BF16.
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
     /// Shared requested reply transform (`SPARK_REPLY_TRANSFORM`), resolved per phase by Ergo.
@@ -683,6 +687,8 @@ impl Default for LayoutOptions {
             kv_tier: cuteafd_core::prefix::KvTierPlanMode::Off,
             engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Auto,
             engram_warm: false,
+            mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::Auto,
+            mapped_scale_host_budget_bytes: None,
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
             spark_reply_transform: cuteafd_core::spark_reply::requested_transform(),
             media_cache_bytes: None,
@@ -1585,8 +1591,13 @@ pub fn mapped_table_note(report: &PlanReport, notes: &mut Vec<String>) {
     let p = &report.mapped_placement;
     if p.mapped + p.preloaded > 0 {
         let what = if p.tables_preloaded() { "table" } else { "scale" };
-        notes.push(format!("{}; {} host-resident {what} bytes charged against {} available bytes (cap {} bytes)",
-            p.label(), p.preloaded_bytes, p.host_budget_bytes, p.cap_bytes));
+        let cap = if p.auto_scale_preload {
+            format!("auto ({} bytes)", p.cap_bytes)
+        } else {
+            format!("{} bytes", p.cap_bytes)
+        };
+        notes.push(format!("{}; {} host-resident {what} bytes charged against {} available bytes (cap {})",
+            p.label(), p.preloaded_bytes, p.host_budget_bytes, cap));
     }
     let mapped: u64 = report.components.iter().filter(|c| c.component == Component::MappedTable).map(|c| c.bytes).sum::<u64>()
         .saturating_sub(p.preloaded_bytes);

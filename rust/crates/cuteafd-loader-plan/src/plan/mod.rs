@@ -644,9 +644,12 @@ pub struct PlanOptions {
     /// Explicit `DRAFT_LENGTH` bound for `DECODE_ROWS` validation; None uses the family's native draft block.
     pub draft_length: Option<u32>,
     pub attention_precision: attention_precision::AttentionPrecision,
-    /// Host RAM cap for mapped tables: every table (rows and scales) when all fit,
-    /// else the separate per-row scales when they fit; 0 keeps all mapped.
-    pub mapped_scale_preload_bytes: u64,
+    /// Host RAM preload policy for mapped tables: `Auto` (default: 8 GiB cap for
+    /// separate split per-row scales when local, host has >= 64 GB RAM installed
+    /// (`MemTotal >= 60 GiB`), and scales fit after fixed host owners and local
+    /// host cache) or an explicit byte cap (`CapBytes(0)` keeps all mapped;
+    /// positive cap takes every table when all fit, else separate per-row scales).
+    pub mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
     /// Available host budget override for offline planning; live cgroup-aware sample otherwise.
     pub mapped_scale_host_budget_bytes: Option<u64>,
     /// Resolved target-checkpoint draft ownership; absent keeps family defaults.
@@ -685,7 +688,7 @@ impl Default for PlanOptions {
             decode_rows: None,
             draft_length: None,
             attention_precision: Default::default(),
-            mapped_scale_preload_bytes: cuteafd_loader_io::formats::mapped_preload::DEFAULT_CAP_BYTES,
+            mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::Auto,
             mapped_scale_host_budget_bytes: None,
             draft_ownership: None,
             qwen_auto_mtp: false,
@@ -752,9 +755,67 @@ impl PlanOptions {
     }
 }
 
+/// CLI/config setting for `MAPPED_SCALE_PRELOAD_GIB` / `--mapped-scale-preload-gib`:
+/// `auto` (default) or an explicit non-negative finite GiB cap (`0` disables preload).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ScalePreloadSetting {
+    #[default]
+    Auto,
+    Gib(f64),
+}
+
+impl ScalePreloadSetting {
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn is_explicit_nonzero(self) -> bool {
+        matches!(self, Self::Gib(gib) if gib > 0.0)
+    }
+
+    pub fn to_policy(
+        self,
+    ) -> Result<cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy, PlanError> {
+        match self {
+            Self::Auto => Ok(cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::Auto),
+            Self::Gib(gib) => mapped_scale_preload_bytes(gib)
+                .map(cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes),
+        }
+    }
+}
+
+impl std::str::FromStr for ScalePreloadSetting {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let gib: f64 = trimmed.parse::<f64>().map_err(|error| {
+            format!("must be 'auto' or a non-negative finite GiB value ({error})")
+        })?;
+        mapped_scale_preload_bytes(gib).map_err(|error| error.to_string())?;
+        Ok(Self::Gib(gib))
+    }
+}
+
+impl std::fmt::Display for ScalePreloadSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Gib(gib) => write!(f, "{gib}"),
+        }
+    }
+}
+
 /// A scale preload cap accepts zero to disable it, unlike device budgets.
 pub fn mapped_scale_preload_bytes(gib: f64) -> Result<u64, PlanError> {
-    if gib == 0.0 { Ok(0) } else { budget_bytes("--mapped-scale-preload-gib", gib) }
+    if gib == 0.0 && !gib.is_sign_negative() {
+        Ok(0)
+    } else {
+        budget_bytes("--mapped-scale-preload-gib", gib)
+    }
 }
 
 
@@ -1892,17 +1953,36 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     report.mapped_placement = if let Some(mapped) = mapped_only {
         mapped.clone()
     } else {
-        let host_budget = if scales == 0 && table_bytes == 0 { 0 } else {
-            options.mapped_scale_host_budget_bytes.unwrap_or_else(|| {
+        let (host_total, host_budget) = if scales == 0 && table_bytes == 0 {
+            (0, 0)
+        } else {
+            let need_host_sample = options.mapped_scale_host_budget_bytes.is_none()
+                || (options.mapped_scale_preload.is_auto() && scales > 0);
+            let sampled_host = if need_host_sample {
                 let defaults = options.inventory_layout();
-                layout::planner_host_memory(options.layout.as_ref().unwrap_or(&defaults).host_memory,
-                    layout::HostMemorySample::Raw)
-                    .map_or(0, |(total, available)| available.saturating_sub(total / 10))
-            })
+                layout::planner_host_memory(
+                    options.layout.as_ref().unwrap_or(&defaults).host_memory,
+                    layout::HostMemorySample::Raw,
+                )
+                .ok()
+            } else {
+                None
+            };
+            let total = sampled_host.map_or(0, |(total, _)| total);
+            let budget = options.mapped_scale_host_budget_bytes.unwrap_or_else(|| {
+                sampled_host.map_or(0, |(total, available)| available.saturating_sub(total / 10))
+            });
+            (total, budget)
         };
-        cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(
-            mapped_names, scales, scale_bytes, options.mapped_scale_preload_bytes, host_budget)
-            .admit_tables(table_bytes)
+        cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve_with_policy(
+            mapped_names,
+            scales,
+            scale_bytes,
+            options.mapped_scale_preload,
+            host_budget,
+            host_total,
+        )
+        .admit_tables(table_bytes)
     };
     if report.mapped_placement.preloaded_bytes > 0 {
         report.bytes_by_owner.insert("host-preloaded".into(), report.mapped_placement.preloaded_bytes);
@@ -1982,6 +2062,8 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     if let Some(layout_options) = &options.layout {
         let mut layout_options = layout_options.clone();
         layout_options.lfm3_kv = options.lfm3_kv;
+        layout_options.mapped_scale_preload = options.mapped_scale_preload;
+        layout_options.mapped_scale_host_budget_bytes = options.mapped_scale_host_budget_bytes;
         if !ownership.uses_checkpoint() { layout_options.native_mtp_layers = 0; }
         if matches!(family.id(), "hy4" | "hy4_flash") {
             layout_options.hy4_dfly2 = ownership == spec::DraftOwnership::BundledDfly2;
@@ -2629,8 +2711,13 @@ pub fn render(report: &PlanReport) -> String {
     }
     if report.mapped_placement.mapped + report.mapped_placement.preloaded > 0 {
         let p = &report.mapped_placement;
-        let _ = writeln!(out, "{}; scales {} bytes / cap {} bytes; host preload {} bytes / budget {} bytes ({})",
-            p.label(), p.scale_bytes, p.cap_bytes, p.preloaded_bytes, p.host_budget_bytes, p.reason);
+        let cap = if p.auto_scale_preload {
+            format!("auto ({} bytes)", p.cap_bytes)
+        } else {
+            format!("{} bytes", p.cap_bytes)
+        };
+        let _ = writeln!(out, "{}; scales {} bytes / cap {}; host preload {} bytes / budget {} bytes ({})",
+            p.label(), p.scale_bytes, cap, p.preloaded_bytes, p.host_budget_bytes, p.reason);
     }
     if let Some(host_cache) = &report.host_cache_placement {
         let _ = writeln!(

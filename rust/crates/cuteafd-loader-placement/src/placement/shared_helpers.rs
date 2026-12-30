@@ -381,7 +381,8 @@ pub fn engram_mapped_placement(
     headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
     shape: crate::EngramStagingShape,
     host_budget: u64,
-    preload_cap: u64,
+    host_total: u64,
+    preload_policy: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
 ) -> Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
     let row_bytes = engram_row_bytes_from_headers(headers)?;
     let table_headers = headers
@@ -399,12 +400,13 @@ pub fn engram_mapped_placement(
         .map(|h| h.byte_length)
         .sum();
     let table_bytes = table_headers.iter().map(|h| h.byte_length).sum();
-    Ok(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(
+    Ok(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve_with_policy(
         table_headers.len(),
         scales,
         scale_bytes,
-        preload_cap,
+        preload_policy,
         shape.preload_budget(host_budget, row_bytes),
+        host_total,
     )
     .admit_tables(table_bytes))
 }
@@ -415,7 +417,8 @@ pub fn engram_mapped_placement_from_fitq2_manifest(
     manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
     shape: crate::EngramStagingShape,
     host_budget: u64,
-    preload_cap: u64,
+    host_total: u64,
+    preload_policy: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
 ) -> Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
     let row_bytes = engram_row_bytes_from_fitq2_manifest(manifest)?;
     let mut tables = 0usize;
@@ -439,12 +442,13 @@ pub fn engram_mapped_placement_from_fitq2_manifest(
             }
         }
     }
-    Ok(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(
+    Ok(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve_with_policy(
         tables,
         scales,
         scale_bytes,
-        preload_cap,
+        preload_policy,
         shape.preload_budget(host_budget, row_bytes),
+        host_total,
     )
     .admit_tables(table_bytes))
 }
@@ -457,13 +461,18 @@ pub fn engram_mapped_placement_for_checkpoint(
     fitq2_manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
     shape: crate::EngramStagingShape,
     host_budget: u64,
-    preload_cap: u64,
+    host_total: u64,
+    preload_policy: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
 ) -> Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
     match fitq2_manifest {
-        Some(manifest) => {
-            engram_mapped_placement_from_fitq2_manifest(manifest, shape, host_budget, preload_cap)
-        }
-        None => engram_mapped_placement(headers, shape, host_budget, preload_cap),
+        Some(manifest) => engram_mapped_placement_from_fitq2_manifest(
+            manifest,
+            shape,
+            host_budget,
+            host_total,
+            preload_policy,
+        ),
+        None => engram_mapped_placement(headers, shape, host_budget, host_total, preload_policy),
     }
 }
 
@@ -503,11 +512,27 @@ mod tests {
         ];
         let int8_refs: Vec<_> = int8_headers.iter().collect();
         assert_eq!(engram_row_bytes_from_headers(&int8_refs)?, 258);
-        let int8_mp = engram_mapped_placement(&int8_refs, shape, budget, 0)?;
+        let off = cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0);
+        let auto = cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::Auto;
+        let int8_mp = engram_mapped_placement(&int8_refs, shape, budget, budget, off)?;
         assert_eq!(int8_mp.mapped, 4);
         assert_eq!(int8_mp.scale_bytes, (r0 + r1) * 2);
         assert_eq!(int8_mp.table_bytes, (r0 + r1) * 258);
         assert_eq!(int8_mp.host_budget_bytes, shape.preload_budget(budget, 258));
+        // Under `auto`, hosts with MemTotal >= 60 GiB (64 GB installed, e.g. 60 / 62.5 / 63.9 GiB)
+        // preload the ~1.43 GiB F16 scales only; 48 GiB / 59.9 GiB stay mapped.
+        for below in [48u64 << 30, (60u64 << 30) - (100 << 20)] {
+            let int8_auto_off = engram_mapped_placement(&int8_refs, shape, below, below, auto)?;
+            assert_eq!((int8_auto_off.mapped, int8_auto_off.preloaded, int8_auto_off.preloaded_bytes), (4, 0, 0));
+        }
+        for at_or_above in [60u64 << 30, (62u64 << 30) + (512 << 20), (64u64 << 30) - (100 << 20)] {
+            let int8_auto_on = engram_mapped_placement(&int8_refs, shape, 55u64 << 30, at_or_above, auto)?;
+            assert_eq!(
+                (int8_auto_on.mapped, int8_auto_on.preloaded, int8_auto_on.preloaded_bytes, int8_auto_on.cap_bytes),
+                (2, 2, (r0 + r1) * 2, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)
+            );
+            assert!(!int8_auto_on.tables_preloaded());
+        }
 
         // 2. FITQ 2.0 packedrow fq6 (Morrowmake 2.60bpw): U32 [R, 48] + 1-D F16 [R] -> 194 B/row.
         let fq6_headers = vec![
@@ -518,23 +543,34 @@ mod tests {
         ];
         let fq6_refs: Vec<_> = fq6_headers.iter().collect();
         assert_eq!(engram_row_bytes_from_headers(&fq6_refs)?, 194);
-        let fq6_mp = engram_mapped_placement(&fq6_refs, shape, budget, 0)?;
+        let fq6_mp = engram_mapped_placement(&fq6_refs, shape, budget, budget, off)?;
         assert_eq!(fq6_mp.mapped, 4);
         assert_eq!(fq6_mp.scale_bytes, (r0 + r1) * 2);
         assert_eq!(fq6_mp.table_bytes, (r0 + r1) * 194);
         assert_eq!(fq6_mp.host_budget_bytes, shape.preload_budget(budget, 194));
+        let fq6_auto_on = engram_mapped_placement(&fq6_refs, shape, 60u64 << 30, 64u64 << 30, auto)?;
+        assert_eq!((fq6_auto_on.mapped, fq6_auto_on.preloaded, fq6_auto_on.preloaded_bytes), (2, 2, (r0 + r1) * 2));
+        assert!(!fq6_auto_on.tables_preloaded());
 
         // 3. Official FP8 (264), StridedPLE (264), and NVFP4 (144) remain exact.
         let fp8_headers = vec![
             meta("layers.1.engram.embed.weight", DType::F8E4M3, vec![r0 as usize, 256], r0 * 256),
             meta("layers.1.engram.embed.scale", DType::F8E8M0, vec![r0 as usize, 8], r0 * 8),
         ];
-        assert_eq!(engram_row_bytes_from_headers(&fp8_headers.iter().collect::<Vec<_>>())?, 264);
+        let fp8_refs: Vec<_> = fp8_headers.iter().collect();
+        assert_eq!(engram_row_bytes_from_headers(&fp8_refs)?, 264);
+        let fp8_auto_on = engram_mapped_placement(&fp8_refs, shape, 512u64 << 30, 512u64 << 30, auto)?;
+        assert_eq!((fp8_auto_on.mapped, fp8_auto_on.preloaded, fp8_auto_on.preloaded_bytes), (1, 1, r0 * 8));
+        assert!(!fp8_auto_on.tables_preloaded());
         let strided_headers = vec![
             meta("layers.1.engram.embed.strided_0", DType::U8, vec![1024, 264], 1024 * 264),
             meta("layers.1.engram.embed.strided_1", DType::U8, vec![2048, 264], 2048 * 264),
         ];
-        assert_eq!(engram_row_bytes_from_headers(&strided_headers.iter().collect::<Vec<_>>())?, 264);
+        let strided_refs: Vec<_> = strided_headers.iter().collect();
+        assert_eq!(engram_row_bytes_from_headers(&strided_refs)?, 264);
+        let strided_auto = engram_mapped_placement(&strided_refs, shape, 512u64 << 30, 512u64 << 30, auto)?;
+        assert_eq!((strided_auto.mapped, strided_auto.preloaded, strided_auto.preloaded_bytes), (2, 0, 0));
+        assert!(!strided_auto.tables_preloaded());
         let nvfp4_headers = vec![
             meta("layers.1.engram.embed.weight", DType::U8, vec![r0 as usize, 128], r0 * 128),
             meta("layers.1.engram.embed.scale", DType::F8E4M3, vec![r0 as usize, 16], r0 * 16),
@@ -612,12 +648,23 @@ mod tests {
                 Some(&manifest),
                 shape,
                 budget,
-                0,
+                budget,
+                off,
             )?;
             assert_eq!(mp.mapped, 4);
             assert_eq!(mp.scale_bytes, (r0 + r1) * 2);
             assert_eq!(mp.table_bytes, (r0 + r1) * expected_w as u64);
             assert_eq!(mp.host_budget_bytes, shape.preload_budget(budget, expected_w));
+            let mp_auto = engram_mapped_placement_for_checkpoint(
+                &opaque_headers,
+                Some(&manifest),
+                shape,
+                budget,
+                512u64 << 30,
+                auto,
+            )?;
+            assert_eq!((mp_auto.mapped, mp_auto.preloaded, mp_auto.preloaded_bytes), (2, 2, (r0 + r1) * 2));
+            assert!(!mp_auto.tables_preloaded());
         }
         Ok(())
     }

@@ -234,6 +234,7 @@ pub fn configure_engram_tables_with_placement(
     let elapsed = started.elapsed();
     tracing::info!(placement = %placement.label(), scale_bytes, table_bytes,
         preloaded_bytes = placement.preloaded_bytes, cap_bytes = preload_cap,
+        auto_scale_preload = placement.auto_scale_preload,
         host_budget_bytes = host_budget, reason = %placement.reason,
         engram_placement_requested = %engram_placement.requested,
         engram_placement_resolved = %engram_placement.resolved,
@@ -274,19 +275,22 @@ impl EngramPipeline {
         catalog: &OfficialV41Catalog,
         token_map: EngramTokenMap,
         shape: crate::EngramStagingShape,
-        preload_cap: u64,
+        preload_policy: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
     ) -> Result<Self> {
         let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
-        let budget = cuteafd_loader_io::formats::mapped_preload::host_budget_bytes().unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot admit mapped table preload; keeping all tables mapped");
-            0
-        });
+        let (host_total, budget) = cuteafd_loader_io::formats::mapped_preload::host_memory()
+            .map(|(total, available)| (total, available.saturating_sub(total / 10)))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot admit mapped table preload; keeping all tables mapped");
+                (0, 0)
+            });
         let placement = crate::placement::shared_helpers::engram_mapped_placement_for_checkpoint(
             &headers,
             catalog.selected_view().and_then(|view| view.fitq2()),
             shape,
             budget,
-            preload_cap,
+            host_total,
+            preload_policy,
         )?;
         // SAFETY: forwarded immutable checkpoint contract.
         unsafe { Self::new_admitted(library, catalog, token_map, shape, placement) }

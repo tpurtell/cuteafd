@@ -607,10 +607,10 @@ pub fn reject_peer_expert_ranges(text: &str) -> Result<bool, String> {
     Err("GPU1 whole-layer expert ranges were replaced by TP2 halves (v3 P4); drop --peer-expert-ranges".into())
 }
 
-pub fn parse_scale_preload_gib(value: &str) -> Result<f64, String> {
-    let gib: f64 = value.parse::<f64>().map_err(|error| error.to_string())?;
-    cuteafd_loader_plan::plan::mapped_scale_preload_bytes(gib).map_err(|error| error.to_string())?;
-    Ok(gib)
+pub fn parse_scale_preload_gib(
+    value: &str,
+) -> Result<cuteafd_loader_plan::plan::ScalePreloadSetting, String> {
+    value.parse::<cuteafd_loader_plan::plan::ScalePreloadSetting>()
 }
 
 #[cfg(any(test, feature = "test-support"))]

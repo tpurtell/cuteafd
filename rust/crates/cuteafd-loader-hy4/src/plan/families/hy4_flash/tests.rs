@@ -663,7 +663,7 @@ fn hy4_flash_shared_inventory_admission_and_geometry_contracts() -> anyhow::Resu
     let catalog = input.expert_catalog()?;
     let model = Model::open(checkpoint)?;
     let report = input.plan(&PlanOptions {
-        mapped_scale_preload_bytes: 128 << 30,
+        mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(128 << 30),
         mapped_scale_host_budget_bytes: Some(256 << 30),
         ..Default::default()
     })?;

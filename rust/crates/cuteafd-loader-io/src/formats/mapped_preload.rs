@@ -4,8 +4,70 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-/// Off by default: #419 measured flat decode tok/s with all V4.1 scales preloaded.
+/// Minimum host `MemTotal` (`60 GiB`, representing `64 GB` of RAM installed
+/// after Linux firmware/kernel reservations, e.g. `~62.5 GiB` on a 64 GB host)
+/// required for `MAPPED_SCALE_PRELOAD_GIB=auto` to preload separate split
+/// mapped-table scale tensors into anonymous host RAM (`ResidentBytes`) when
+/// mapped tables stay local (Item #1684, TJ #55453/#55476).
+pub const AUTO_HOST_RAM_THRESHOLD_BYTES: u64 = 60 << 30;
+
+/// Default scale-only preload cap (8 GiB) applied under `MAPPED_SCALE_PRELOAD_GIB=auto`
+/// when mapped tables stay local and `host_total >= 60 GiB` (64 GB installed)
+/// (Item #1684, TJ #55476).
+pub const AUTO_SCALE_PRELOAD_CAP_BYTES: u64 = 8 << 30;
+
+/// Explicit disabled cap (0 bytes); CLI/planner default is [`ScalePreloadPolicy::Auto`].
 pub const DEFAULT_CAP_BYTES: u64 = 0;
+
+/// Policy for preloading mapped lookup tables / separate per-row scale tensors
+/// into anonymous host RAM (`ResidentBytes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScalePreloadPolicy {
+    /// Default (`auto`): when mapped tables stay local and `host_total >= 60 GiB`
+    /// (`64 GB` of RAM installed), applies an effective `8 GiB` cap
+    /// (`AUTO_SCALE_PRELOAD_CAP_BYTES`) to preload ONLY separate split per-row
+    /// scale tensors (`scales > 0`, `scale_bytes <= 8 GiB`, and `scale_bytes <=
+    /// host_budget_bytes` as well as remaining host headroom after fixed owners
+    /// and local host cache). Never promotes full row tables in
+    /// [`MappedPlacement::admit_tables`], never blocks `ENGRAM_PLACEMENT=auto`
+    /// Spark offload, never pushes `HOST_CACHE_PLACEMENT=auto` to Sparks, and is
+    /// allowed alongside explicit `ENGRAM_PLACEMENT=spark`.
+    #[default]
+    Auto,
+    /// Explicit host-RAM cap in bytes: `0` keeps all tables mapped; `N > 0`
+    /// preloads every table (rows and scales) when all fit `N` and available
+    /// host RAM, else all separate per-row scales when they fit `N`.
+    CapBytes(u64),
+}
+
+impl ScalePreloadPolicy {
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub const fn explicit_cap_bytes(self) -> Option<u64> {
+        match self {
+            Self::Auto => None,
+            Self::CapBytes(bytes) => Some(bytes),
+        }
+    }
+
+    pub const fn explicit_nonzero_cap_bytes(self) -> Option<u64> {
+        match self {
+            Self::CapBytes(bytes) if bytes > 0 => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ScalePreloadPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::CapBytes(bytes) => write!(f, "{bytes} B"),
+        }
+    }
+}
 
 /// Positioned readers a preload runs, one table at a time.
 pub const PRELOAD_READERS: usize = 8;
@@ -17,6 +79,12 @@ pub struct MappedPlacement {
     pub scale_bytes: u64,
     pub preloaded_bytes: u64,
     pub cap_bytes: u64,
+    /// True when resolved under `MAPPED_SCALE_PRELOAD_GIB=auto` (scale-only
+    /// auto preload when local and `host_total >= 60 GiB` / `64 GB` installed;
+    /// never promotes full row tables in [`Self::admit_tables`]). Omitted when
+    /// false to keep JSON output backwards compatible for explicit numeric caps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_scale_preload: bool,
     /// Every table's bytes, rows and scales, where the runtime can preload
     /// them all ([`Self::admit_tables`]) or reports a mapped-only payload; 0 otherwise.
     #[serde(default)]
@@ -27,23 +95,84 @@ pub struct MappedPlacement {
 
 impl MappedPlacement {
     pub fn resolve(tables: usize, scales: usize, scale_bytes: u64, cap_bytes: u64, host_budget_bytes: u64) -> Self {
-        let reason = if scales == 0 { "no separate per-row scales" }
-            else if cap_bytes == 0 { "disabled" }
-            else if scale_bytes > cap_bytes { "all scale tensors exceed preload cap" }
-            else if scale_bytes > host_budget_bytes { "all scale tensors exceed available host budget" }
-            else { "all scale tensors admitted" };
-        let preloaded = if scales > 0 && cap_bytes > 0 && scale_bytes <= cap_bytes && scale_bytes <= host_budget_bytes { scales } else { 0 };
-        Self { mapped: tables - preloaded, preloaded, scale_bytes,
-            preloaded_bytes: if preloaded > 0 { scale_bytes } else { 0 }, cap_bytes, table_bytes: 0,
-            host_budget_bytes, reason: reason.into() }
+        Self::resolve_with_policy(
+            tables,
+            scales,
+            scale_bytes,
+            ScalePreloadPolicy::CapBytes(cap_bytes),
+            host_budget_bytes,
+            0,
+        )
+    }
+
+    pub fn resolve_with_policy(
+        tables: usize,
+        scales: usize,
+        scale_bytes: u64,
+        policy: ScalePreloadPolicy,
+        host_budget_bytes: u64,
+        host_total_bytes: u64,
+    ) -> Self {
+        match policy {
+            ScalePreloadPolicy::CapBytes(cap_bytes) => {
+                let reason = if scales == 0 { "no separate per-row scales" }
+                    else if cap_bytes == 0 { "disabled" }
+                    else if scale_bytes > cap_bytes { "all scale tensors exceed preload cap" }
+                    else if scale_bytes > host_budget_bytes { "all scale tensors exceed available host budget" }
+                    else { "all scale tensors admitted" };
+                let preloaded = if scales > 0 && cap_bytes > 0 && scale_bytes <= cap_bytes && scale_bytes <= host_budget_bytes { scales } else { 0 };
+                Self {
+                    mapped: tables.saturating_sub(preloaded),
+                    preloaded,
+                    scale_bytes,
+                    preloaded_bytes: if preloaded > 0 { scale_bytes } else { 0 },
+                    cap_bytes,
+                    auto_scale_preload: false,
+                    table_bytes: 0,
+                    host_budget_bytes,
+                    reason: reason.into(),
+                }
+            }
+            ScalePreloadPolicy::Auto => {
+                let (preloaded, cap_bytes, reason) = if scales == 0 || scale_bytes == 0 {
+                    (0, 0, "no separate per-row scales")
+                } else if host_total_bytes < AUTO_HOST_RAM_THRESHOLD_BYTES {
+                    (0, 0, "host MemTotal below 60 GiB (64 GB installed) auto scale preload threshold")
+                } else if scale_bytes > AUTO_SCALE_PRELOAD_CAP_BYTES {
+                    (0, AUTO_SCALE_PRELOAD_CAP_BYTES, "all scale tensors exceed 8 GiB auto scale preload cap")
+                } else if scale_bytes > host_budget_bytes {
+                    (0, AUTO_SCALE_PRELOAD_CAP_BYTES, "all scale tensors exceed available host budget")
+                } else {
+                    (scales, AUTO_SCALE_PRELOAD_CAP_BYTES, "auto scale preload admitted (8 GiB cap, host MemTotal >= 60 GiB / 64 GB installed)")
+                };
+                Self {
+                    mapped: tables.saturating_sub(preloaded),
+                    preloaded,
+                    scale_bytes,
+                    preloaded_bytes: if preloaded > 0 { scale_bytes } else { 0 },
+                    cap_bytes,
+                    auto_scale_preload: true,
+                    table_bytes: 0,
+                    host_budget_bytes,
+                    reason: reason.into(),
+                }
+            }
+        }
     }
 
     /// Preload every table instead, rows and scales (`table_bytes` in all), when
-    /// they fit the same cap and the host budget. Otherwise the scale decision
-    /// stands; a cap that holds the tables but a budget that does not says so.
+    /// they fit the same explicit cap and the host budget. Under
+    /// [`ScalePreloadPolicy::Auto`], full row tables are never promoted; only
+    /// `table_bytes` is recorded and the scale decision stands. Otherwise a cap
+    /// that holds the tables but a budget that does not says so.
     pub fn admit_tables(mut self, table_bytes: u64) -> Self {
         self.table_bytes = table_bytes;
-        if self.cap_bytes == 0 || table_bytes == 0 || table_bytes > self.cap_bytes || self.mapped + self.preloaded == 0 {
+        if self.auto_scale_preload
+            || self.cap_bytes == 0
+            || table_bytes == 0
+            || table_bytes > self.cap_bytes
+            || self.mapped + self.preloaded == 0
+        {
             return self;
         }
         if table_bytes > self.host_budget_bytes {
@@ -58,7 +187,11 @@ impl MappedPlacement {
 
     /// Every table (rows and scales) is held in host memory.
     pub fn tables_preloaded(&self) -> bool {
-        self.table_bytes > 0 && self.mapped == 0 && self.preloaded > 0 && self.preloaded_bytes == self.table_bytes
+        !self.auto_scale_preload
+            && self.table_bytes > 0
+            && self.mapped == 0
+            && self.preloaded > 0
+            && self.preloaded_bytes == self.table_bytes
     }
 
     pub fn label(&self) -> String {
@@ -247,5 +380,197 @@ mod tests {
             ),
             (4, 0, 0, "suppressed by ENGRAM_PLACEMENT=spark")
         );
+    }
+
+    #[test]
+    fn auto_policy_preloads_only_separate_scales_up_to_8_gib_at_or_above_60_gib() {
+        let (scales, tables) = (6u64 << 30, 189u64 << 30);
+        let host_48g = 48u64 << 30;
+        let below_60g = AUTO_HOST_RAM_THRESHOLD_BYTES - (100 << 20); // ~59.9 GiB
+        let exact_60g = AUTO_HOST_RAM_THRESHOLD_BYTES;
+        let real_64gb_host = (62u64 << 30) + (512 << 20); // ~62.5 GiB MemTotal on a 64 GB machine
+        let host_63_9g = (64u64 << 30) - (100 << 20);
+        let host_512g = 512u64 << 30;
+
+        // Below 60 GiB (48 GiB, 59.9 GiB, and 60 GiB - 1 B): stays mapped-only with cap_bytes = 0.
+        for total in [host_48g, below_60g, exact_60g - 1] {
+            let p = MappedPlacement::resolve_with_policy(
+                4,
+                2,
+                scales,
+                ScalePreloadPolicy::Auto,
+                total,
+                total,
+            )
+            .admit_tables(tables);
+            assert!(p.auto_scale_preload);
+            assert_eq!((p.mapped, p.preloaded, p.preloaded_bytes, p.cap_bytes, p.table_bytes), (4, 0, 0, 0, tables));
+            assert!(!p.tables_preloaded());
+            assert_eq!(p.reason, "host MemTotal below 60 GiB (64 GB installed) auto scale preload threshold");
+        }
+
+        // At 60 GiB, real 64 GB host (~62.5 GiB MemTotal), and 63.9 GiB: effective cap is 8 GiB,
+        // admitting 6 GiB separate scale tensors only.
+        for total in [exact_60g, real_64gb_host, host_63_9g] {
+            let admitted = MappedPlacement::resolve_with_policy(
+                4,
+                2,
+                scales,
+                ScalePreloadPolicy::Auto,
+                50u64 << 30,
+                total,
+            )
+            .admit_tables(tables);
+            assert!(admitted.auto_scale_preload);
+            assert_eq!(
+                (admitted.mapped, admitted.preloaded, admitted.preloaded_bytes, admitted.cap_bytes, admitted.table_bytes),
+                (2, 2, scales, AUTO_SCALE_PRELOAD_CAP_BYTES, tables)
+            );
+            assert!(!admitted.tables_preloaded());
+            assert_eq!(admitted.reason, "auto scale preload admitted (8 GiB cap, host MemTotal >= 60 GiB / 64 GB installed)");
+        }
+
+        // Exact 8 GiB scale boundary is admitted; 8 GiB + 1 B and 9 GiB scales are REJECTED by
+        // the 8 GiB auto cap even on a 512 GiB host, while an explicit 12 GiB cap admits them.
+        let exact_8g = MappedPlacement::resolve_with_policy(
+            4,
+            2,
+            AUTO_SCALE_PRELOAD_CAP_BYTES,
+            ScalePreloadPolicy::Auto,
+            460u64 << 30,
+            host_512g,
+        )
+        .admit_tables(tables);
+        assert_eq!(
+            (exact_8g.mapped, exact_8g.preloaded, exact_8g.preloaded_bytes, exact_8g.cap_bytes),
+            (2, 2, AUTO_SCALE_PRELOAD_CAP_BYTES, AUTO_SCALE_PRELOAD_CAP_BYTES)
+        );
+        for oversize_scales in [AUTO_SCALE_PRELOAD_CAP_BYTES + 1, 9u64 << 30] {
+            let rejected = MappedPlacement::resolve_with_policy(
+                4,
+                2,
+                oversize_scales,
+                ScalePreloadPolicy::Auto,
+                460u64 << 30,
+                host_512g,
+            )
+            .admit_tables(tables);
+            assert!(rejected.auto_scale_preload);
+            assert_eq!(
+                (rejected.mapped, rejected.preloaded, rejected.preloaded_bytes, rejected.cap_bytes),
+                (4, 0, 0, AUTO_SCALE_PRELOAD_CAP_BYTES)
+            );
+            assert_eq!(rejected.reason, "all scale tensors exceed 8 GiB auto scale preload cap");
+
+            let explicit_12g = MappedPlacement::resolve_with_policy(
+                4,
+                2,
+                oversize_scales,
+                ScalePreloadPolicy::CapBytes(12u64 << 30),
+                460u64 << 30,
+                host_512g,
+            )
+            .admit_tables(tables);
+            assert!(!explicit_12g.auto_scale_preload);
+            assert_eq!(
+                (explicit_12g.mapped, explicit_12g.preloaded, explicit_12g.preloaded_bytes),
+                (2, 2, oversize_scales)
+            );
+        }
+
+        // Even on 512 GiB host RAM (and even when total table_bytes < 8 GiB!), `auto` NEVER
+        // promotes full row tables in `admit_tables`.
+        for small_or_large_tables in [7u64 << 30, tables] {
+            let ample_512g = MappedPlacement::resolve_with_policy(
+                4,
+                2,
+                scales,
+                ScalePreloadPolicy::Auto,
+                460u64 << 30,
+                host_512g,
+            )
+            .admit_tables(small_or_large_tables);
+            assert!(ample_512g.auto_scale_preload);
+            assert_eq!(
+                (ample_512g.mapped, ample_512g.preloaded, ample_512g.preloaded_bytes, ample_512g.table_bytes),
+                (2, 2, scales, small_or_large_tables)
+            );
+            assert!(!ample_512g.tables_preloaded());
+        }
+        let ample_512g = MappedPlacement::resolve_with_policy(
+            4,
+            2,
+            scales,
+            ScalePreloadPolicy::Auto,
+            460u64 << 30,
+            host_512g,
+        )
+        .admit_tables(tables);
+
+        // Host >= 60 GiB but available budget cannot hold scales: stays mapped-only.
+        let tight_budget = MappedPlacement::resolve_with_policy(
+            4,
+            2,
+            scales,
+            ScalePreloadPolicy::Auto,
+            scales - 1,
+            exact_60g,
+        )
+        .admit_tables(tables);
+        assert_eq!(
+            (tight_budget.mapped, tight_budget.preloaded, tight_budget.preloaded_bytes),
+            (4, 0, 0)
+        );
+        assert_eq!(tight_budget.reason, "all scale tensors exceed available host budget");
+
+        // Interleaved format (`scales == 0`, e.g. StridedPLE): stays mapped-only even on 512 GiB.
+        let interleaved = MappedPlacement::resolve_with_policy(
+            2,
+            0,
+            0,
+            ScalePreloadPolicy::Auto,
+            460u64 << 30,
+            host_512g,
+        )
+        .admit_tables(tables);
+        assert_eq!(
+            (interleaved.mapped, interleaved.preloaded, interleaved.preloaded_bytes, interleaved.table_bytes),
+            (2, 0, 0, tables)
+        );
+        assert_eq!(interleaved.reason, "no separate per-row scales");
+        assert!(!interleaved.tables_preloaded());
+
+        // Explicit CapBytes(0) disables even on 512 GiB host.
+        let disabled = MappedPlacement::resolve_with_policy(
+            4,
+            2,
+            scales,
+            ScalePreloadPolicy::CapBytes(0),
+            460u64 << 30,
+            host_512g,
+        )
+        .admit_tables(tables);
+        assert!(!disabled.auto_scale_preload);
+        assert_eq!((disabled.mapped, disabled.preloaded, disabled.preloaded_bytes), (4, 0, 0));
+        assert_eq!(disabled.reason, "disabled");
+
+        // Suppress clears auto preload cleanly.
+        let mut suppressed = ample_512g.clone();
+        suppressed.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
+        assert_eq!(
+            (suppressed.mapped, suppressed.preloaded, suppressed.preloaded_bytes),
+            (4, 0, 0)
+        );
+
+        // Serde backwards compatibility: explicit JSON omits `auto_scale_preload`; old JSON without
+        // it deserializes with `auto_scale_preload == false`; auto JSON roundtrips cleanly.
+        let explicit_json = serde_json::to_value(&disabled).unwrap();
+        assert!(explicit_json.get("auto_scale_preload").is_none());
+        let restored_explicit: MappedPlacement = serde_json::from_value(explicit_json).unwrap();
+        assert_eq!(restored_explicit, disabled);
+        let auto_json = serde_json::to_value(&ample_512g).unwrap();
+        assert_eq!(auto_json["auto_scale_preload"], serde_json::Value::Bool(true));
+        let restored_auto: MappedPlacement = serde_json::from_value(auto_json).unwrap();
+        assert_eq!(restored_auto, ample_512g);
     }
 }

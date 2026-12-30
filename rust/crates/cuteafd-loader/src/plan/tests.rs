@@ -470,7 +470,8 @@ fn report_census_reuses_only_checkpoint_facts_across_options() {
             let options = PlanOptions { vision: media,
                 audio: if media == MediaMode::Auto { MediaMode::Auto } else { MediaMode::Off },
                 draft_ownership: Some(draft),
-                mapped_scale_host_budget_bytes: Some(64 << 30), mapped_scale_preload_bytes: reserve,
+                mapped_scale_host_budget_bytes: Some(64 << 30),
+                mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(reserve),
                 layout: Some(layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                     host_cache_bytes: Some(0), pool_tokens: Some(4096), prefill_reserve_rows: Some(reserve),
                     glm5_drafter_disabled: true, glmf_drafter_disabled: true, ..Default::default() }),
@@ -2583,7 +2584,8 @@ fn strided_engram_preload_plan_counts_two_logical_maps_and_all_part_bytes() {
     let bytes = 2 * 10 * 264;
     for (cap, host, count) in [(0, bytes, 0), (bytes - 1, bytes, 0),
         (bytes, bytes - 1, 0), (bytes, bytes, 2)] {
-        let report = plan(dir.path(), &PlanOptions { mapped_scale_preload_bytes: cap,
+        let report = plan(dir.path(), &PlanOptions {
+            mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(cap),
             mapped_scale_host_budget_bytes: Some(host), ..Default::default() }).unwrap();
         let p = &report.mapped_placement;
         assert_eq!((p.mapped, p.preloaded, p.scale_bytes, p.table_bytes), (2 - count, count, 0, bytes));
@@ -6217,7 +6219,8 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
         + cuteafd_loader_io::formats::mapped_table::TABLE_REACTOR_WORKSPACE_BYTES) as u64;
     let tables = local.mapped_placement.table_bytes;
     for (budget, all) in [(future + tables - 1, false), (future + tables, true)] {
-        let options = PlanOptions { mapped_scale_preload_bytes: tables,
+        let options = PlanOptions {
+            mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(tables),
             mapped_scale_host_budget_bytes: Some(budget), ..two_local() };
         let report = input.plan_spark_count(&options, 6, Some(4)).unwrap();
         assert_eq!(report.mapped_placement.host_budget_bytes, shape.preload_budget(budget, 264));
@@ -7544,7 +7547,8 @@ fn mapped_scale_plan_is_all_or_nothing_and_charges_host_bytes() {
         t("layers.14.engram.embed.scale", "F8_E8M0", &[16, 2]),
     ]);
     for (cap, host, preloaded) in [(64, 64, 2), (63, 64, 0), (64, 63, 0), (0, 64, 0)] {
-        let report = plan(dir.path(), &PlanOptions { mapped_scale_preload_bytes: cap,
+        let report = plan(dir.path(), &PlanOptions {
+            mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(cap),
             mapped_scale_host_budget_bytes: Some(host), ..Default::default() }).unwrap();
         let p = &report.mapped_placement;
         assert_eq!((p.mapped, p.preloaded, p.scale_bytes), (4 - preloaded, preloaded, 64));
@@ -7552,6 +7556,61 @@ fn mapped_scale_plan_is_all_or_nothing_and_charges_host_bytes() {
         assert_eq!(report.bytes_by_owner.get("host-preloaded").copied().unwrap_or(0), p.preloaded_bytes);
         assert!(render(&report).contains(&p.label()));
     }
+    // Default `Auto` policy applies an 8 GiB cap to the 2 separate scale tensors when
+    // host_total >= 60 GiB (64 GB installed, e.g. ~62.5 GiB MemTotal) and budget fits, stays
+    // mapped-only below 60 GiB (48 GiB / 59.9 GiB), never promotes full row tables even when
+    // total table bytes < 8 GiB on a 512 GiB host, and rejects scale tensors > 8 GiB unless an
+    // explicit numeric cap covers them.
+    for below in [48u64 << 30, (60u64 << 30) - (100 << 20)] {
+        let auto_below = super::plan(dir.path(), &PlanOptions {
+            inventory_host_memory: Some((below, below)),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!((auto_below.mapped_placement.mapped, auto_below.mapped_placement.preloaded, auto_below.mapped_placement.preloaded_bytes, auto_below.mapped_placement.cap_bytes), (4, 0, 0, 0));
+        assert!(auto_below.mapped_placement.auto_scale_preload);
+    }
+    for (total, avail) in [
+        (60u64 << 30, 56u64 << 30),
+        ((62u64 << 30) + (512 << 20), 58u64 << 30),
+        ((64u64 << 30) - (100 << 20), 58u64 << 30),
+        (512u64 << 30, 460u64 << 30),
+    ] {
+        let auto_on = super::plan(dir.path(), &PlanOptions {
+            inventory_host_memory: Some((total, avail)),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(
+            (auto_on.mapped_placement.mapped, auto_on.mapped_placement.preloaded, auto_on.mapped_placement.preloaded_bytes, auto_on.mapped_placement.cap_bytes),
+            (2, 2, 64, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)
+        );
+        assert!(!auto_on.mapped_placement.tables_preloaded());
+        assert!(render(&auto_on).contains(&format!("cap auto ({} bytes)", cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)));
+    }
+
+    // Synthetic > 8 GiB scale tensors (9 GiB total across 2 layers) are rejected under `Auto`
+    // even on 512 GiB host RAM, while an explicit 12 GiB cap admits them.
+    let rows_for_4_5g_scale = (4_500usize << 20) / 8; // 4.5 GiB per layer -> 9 GiB scales total
+    let big_scale_dir = snapshot(v41_config(), &[
+        t("layers.1.engram.embed.weight", "F8_E4M3", &[rows_for_4_5g_scale, 256]),
+        t("layers.1.engram.embed.scale", "F8_E8M0", &[rows_for_4_5g_scale, 8]),
+        t("layers.14.engram.embed.weight", "F8_E4M3", &[rows_for_4_5g_scale, 256]),
+        t("layers.14.engram.embed.scale", "F8_E8M0", &[rows_for_4_5g_scale, 8]),
+    ]);
+    let big_auto = super::plan(big_scale_dir.path(), &PlanOptions {
+        inventory_host_memory: Some((512u64 << 30, 460u64 << 30)),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(big_auto.mapped_placement.preloaded, 0);
+    assert_eq!(big_auto.mapped_placement.preloaded_bytes, 0);
+    assert_eq!(big_auto.mapped_placement.cap_bytes, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES);
+    assert!(big_auto.mapped_placement.reason.contains("8 GiB auto scale preload cap"), "{}", big_auto.mapped_placement.reason);
+    let big_explicit = super::plan(big_scale_dir.path(), &PlanOptions {
+        mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(12u64 << 30),
+        inventory_host_memory: Some((512u64 << 30, 460u64 << 30)),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(big_explicit.mapped_placement.preloaded, 2);
+    assert_eq!(big_explicit.mapped_placement.preloaded_bytes, (rows_for_4_5g_scale as u64) * 8 * 2);
 }
 
 #[test]
@@ -7570,7 +7629,8 @@ fn ple_plan_counts_row_spaces_not_shards_or_global_scale() {
     assert_eq!(report.mapped_placement.label(), "PLE 2 mapped");
     assert_eq!(report.mapped_placement.scale_bytes, 0);
     // Qwen's runtime keeps its rows mapped: even a cap that holds them preloads nothing.
-    let report = plan(dir.path(), &PlanOptions { mapped_scale_preload_bytes: 1 << 40,
+    let report = plan(dir.path(), &PlanOptions {
+        mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(1 << 40),
         mapped_scale_host_budget_bytes: Some(1 << 40), ..Default::default() }).unwrap();
     assert_eq!(report.mapped_placement.label(), "PLE 2 mapped");
     assert_eq!(report.mapped_placement.table_bytes, 0);
@@ -7588,7 +7648,8 @@ fn mapped_table_plan_preloads_every_v41_table_when_the_cap_holds_them() {
     // (cap, host budget) -> preloaded tables and bytes: all four, the two scale tables, or none.
     for (cap, host, preloaded, bytes) in [(tables, tables, 4, tables), (tables - 1, tables, 2, scales),
         (tables, tables - 1, 2, scales), (0, tables, 0, 0)] {
-        let report = plan(dir.path(), &PlanOptions { mapped_scale_preload_bytes: cap,
+        let report = plan(dir.path(), &PlanOptions {
+            mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(cap),
             mapped_scale_host_budget_bytes: Some(host), ..Default::default() }).unwrap();
         let p = &report.mapped_placement;
         assert_eq!((p.mapped, p.preloaded, p.preloaded_bytes, p.table_bytes), (4 - preloaded, preloaded, bytes, tables));

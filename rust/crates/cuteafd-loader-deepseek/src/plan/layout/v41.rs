@@ -349,19 +349,18 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let host_cache_mode = options.host_cache_placement;
     let engram_placement = options.engram_placement;
     let engram_warm = options.engram_warm;
-    let preload_cap = report.mapped_placement.cap_bytes;
-    let preload_budget = Some(report.mapped_placement.host_budget_bytes);
+    let preload_policy = options.mapped_scale_preload;
+    let preload_budget = options.mapped_scale_host_budget_bytes;
     if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && exl3 {
         anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::SPARK_ENGRAM_UNSUPPORTED);
     }
     if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && engram_warm {
         anyhow::bail!("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on");
     }
-    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && preload_cap > 0 {
-        return Err(admission::SparkEngramPreloadConflict {
-            preload_cap_bytes: preload_cap,
+    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark {
+        if let Some(preload_cap_bytes) = preload_policy.explicit_nonzero_cap_bytes() {
+            return Err(admission::SparkEngramPreloadConflict { preload_cap_bytes }.into());
         }
-        .into());
     }
     let spark_host_cache_explicit =
         host_cache_mode == cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
@@ -503,10 +502,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         prefix_enabled,
         256 << 20,
         host,
-        preload_cap,
+        preload_policy,
         preload_budget,
         base_extra_host_bytes,
         host_cache_mode,
+        engram_placement,
     )?;
     let probe_admitted = solve_v41(&probe_host, encoders.clone())?;
     let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &probe_admitted.solved).context("missing admitted encoder")?;
@@ -565,7 +565,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             prefix_enabled,
             256 << 20,
             host,
-            preload_cap,
+            preload_policy,
             preload_budget,
             final_extra_host_bytes,
             host_cache_mode,
@@ -594,6 +594,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             );
         }
         refined
+    } else if host_facts.mapped.preloaded_bytes != probe_host.mapped.preloaded_bytes {
+        // Under `MAPPED_SCALE_PRELOAD_GIB=auto`, the onboarding probe defers optional scale
+        // preload so tight host RAM or active media cache cannot reject the probe or drop an
+        // encoder; re-solve once with the admitted `host_facts` whenever final auto preload
+        // was admitted so `admitted.host_ledger` and `report.mapped_placement` agree byte-for-byte.
+        solve_v41(&host_facts, vec![encoder.clone()])?
     } else {
         probe_admitted
     };

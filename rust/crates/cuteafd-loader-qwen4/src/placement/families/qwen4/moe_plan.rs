@@ -5461,7 +5461,7 @@ pub mod tests {
             let report = cuteafd_loader_plan::plan::PlanInput::from_checkpoint_with_families(synthetic_qwen4_moe_checkpoint()?, crate::FAMILIES)
                 .plan(&cuteafd_loader_plan::plan::PlanOptions {
                     placement: cuteafd_loader_plan::plan::ExpertPlacement::from_spark_ranks(0),
-                    mapped_scale_preload_bytes: cap,
+                    mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(cap),
                     mapped_scale_host_budget_bytes: Some(expected.table_bytes),
                     ..Default::default()
                 })?;
@@ -5539,7 +5539,7 @@ pub mod tests {
             assert!(Qwen4MoeFp8::from_checkpoint(&checkpoint).is_err(), "{case}: admission must reject");
             let report = cuteafd_loader_plan::plan::PlanInput::from_checkpoint_with_families(checkpoint, crate::FAMILIES).plan(&cuteafd_loader_plan::plan::PlanOptions {
                 placement: cuteafd_loader_plan::plan::ExpertPlacement::from_spark_ranks(0),
-                mapped_scale_preload_bytes: 64 << 30,
+                mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(64 << 30),
                 mapped_scale_host_budget_bytes: Some(64 << 30),
                 ..Default::default()
             })?;

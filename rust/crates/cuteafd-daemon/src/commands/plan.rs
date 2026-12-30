@@ -153,8 +153,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         Some(samples.gpus.iter().map(|g| explicit_cap.map_or(g.total_bytes, |cap| cap.min(g.total_bytes))).collect::<Vec<_>>())
     } else { None };
     let primary_coordinator_bytes = sampled_rtx_bytes.as_ref().and_then(|v| v.first().copied()).unwrap_or_else(|| coordinator_bytes(args));
-    let mapped_scale_preload_bytes =
-        cuteafd_loader_plan::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
+    let mapped_scale_preload = args.mapped_scale_preload_gib.to_policy()?;
     if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
         && args.engram_warm
     {
@@ -163,16 +162,16 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
             reason: "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on".into(),
         });
     }
-    if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
-        && mapped_scale_preload_bytes > 0
-    {
-        return Err(PlanError::InvalidOption {
-            option: "--mapped-scale-preload-gib",
-            reason: cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::SparkEngramPreloadConflict {
-                preload_cap_bytes: mapped_scale_preload_bytes,
-            }
-            .to_string(),
-        });
+    if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark {
+        if let Some(preload_cap_bytes) = mapped_scale_preload.explicit_nonzero_cap_bytes() {
+            return Err(PlanError::InvalidOption {
+                option: "--mapped-scale-preload-gib",
+                reason: cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::SparkEngramPreloadConflict {
+                    preload_cap_bytes,
+                }
+                .to_string(),
+            });
+        }
     }
     let mut options = PlanOptions {
         lfm3_kv: args.kv.lfm3,
@@ -183,7 +182,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         decode_rows: args.decode_rows.as_option(),
         draft_length: args.draft_length,
         attention_precision: args.attention.attention_precision,
-        mapped_scale_preload_bytes,
+        mapped_scale_preload,
         mapped_scale_host_budget_bytes: None,
         draft_ownership: None,
         qwen_auto_mtp: false,
@@ -2948,7 +2947,7 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
     }
     let spark_engram = spark && match args.engram_placement {
         crate::cli::EngramPlacementArg::Spark => true,
-        crate::cli::EngramPlacementArg::Auto => !args.engram_warm && args.mapped_scale_preload_gib == 0.0,
+        crate::cli::EngramPlacementArg::Auto => !args.engram_warm && !args.mapped_scale_preload_gib.is_explicit_nonzero(),
         crate::cli::EngramPlacementArg::Local => false,
     };
     if spark_engram {
@@ -7084,7 +7083,7 @@ mod tests {
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             draft_context_window: 0,
             expert_partial_bf16_max_rows: cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
-            mapped_scale_preload_gib: 0.0,
+            mapped_scale_preload_gib: cuteafd_loader_plan::plan::ScalePreloadSetting::Auto,
             vision_replicas: 1,
             vision: cuteafd_loader_plan::plan::MediaMode::Auto,
             audio: cuteafd_loader_plan::plan::MediaMode::Off,
@@ -10368,13 +10367,25 @@ mod tests {
         a.memory.spark_memory_cap = None;
         a.engram_placement = crate::cli::EngramPlacementArg::Spark;
         a.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
-        a.mapped_scale_preload_gib = 0.0;
+        a.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
         let opts = options(&a).unwrap();
+        assert_eq!(
+            opts.mapped_scale_preload,
+            cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::Auto
+        );
         let layout = opts.layout.as_ref().unwrap();
         assert_eq!(layout.engram_placement, EngramPlacementMode::Spark);
         assert_eq!(layout.host_cache_placement, HostCachePlacementMode::Spark);
         assert_eq!(layout.spark_capacity_parts(4).len(), 4);
         assert!(layout.spark_capacity_parts(4)[1].1 > 0, "dodo census carveout should be nonzero");
+
+        // 1b. Explicit --engram-placement spark + --mapped-scale-preload-gib 0 also succeeds.
+        let mut explicit_zero = a.clone();
+        explicit_zero.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(0.0);
+        assert_eq!(
+            options(&explicit_zero).unwrap().mapped_scale_preload,
+            cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0)
+        );
 
         // 2. --spark-carveout off zeroes every rank's carveout without changing available bytes.
         let mut carveout_off = a.clone();
@@ -10391,9 +10402,9 @@ mod tests {
         let capped_layout = options(&capped).unwrap().layout.unwrap();
         assert_eq!(capped_layout.spark_capacity_parts(4), vec![(100u64 << 30, 0); 4]);
 
-        // 4. Explicit --engram-placement spark + nonzero --mapped-scale-preload-gib refuses cleanly.
+        // 4. Explicit --engram-placement spark + explicit nonzero --mapped-scale-preload-gib refuses cleanly.
         let mut conflict = a.clone();
-        conflict.mapped_scale_preload_gib = 6.0;
+        conflict.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(6.0);
         let err = options(&conflict).unwrap_err();
         assert!(
             err.to_string().contains("ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB"),

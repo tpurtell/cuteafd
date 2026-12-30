@@ -1958,11 +1958,19 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 # ENGRAM_WARM (on|off; default off): after readiness, read both Engram tables once
 # into the page cache on a background thread (serve-native --engram-warm), for hosts
 # with RAM for the tables whose checkpoint store has slow random reads.
-# MAPPED_SCALE_PRELOAD_GIB (GiB; default 0) caps host memory for preloaded Engram
-# tables: a cap that holds every table, rows and scales (about 189 GiB for the official
-# checkpoint), loads them all before readiness, so no row is read from storage again;
-# a smaller cap that holds the scales (about 6 GiB) preloads those alone.
-v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
+# MAPPED_SCALE_PRELOAD_GIB (auto or GiB; default auto) controls host memory preload for
+# mapped Engram tables: `auto` applies an 8 GiB cap to preload ONLY separate split
+# per-row scale tensors when Engram stays local, the host has at least 64 GB of RAM
+# installed (MemTotal >= 60 GiB), and scales fit after fixed host owners and local host
+# cache (never preloads full row tables, never pushes HOST_CACHE_PLACEMENT=auto to
+# Sparks, lets ENGRAM_PLACEMENT=auto promote to Sparks, and is allowed with
+# ENGRAM_PLACEMENT=spark); explicit `0` disables preload; an explicit positive GiB cap
+# that holds every table (about 189 GiB for the official checkpoint) loads them all
+# before readiness, while a smaller positive cap that holds the scales (~6 GiB /
+# ~1.43 GiB FITQ 2.0) preloads those alone.
+v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB auto)"
+[[ "$v41_mapped_scale_preload_gib" == auto || "$v41_mapped_scale_preload_gib" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
+  release_die "MAPPED_SCALE_PRELOAD_GIB must be auto or a non-negative number ($v41_mapped_scale_preload_gib)"
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
 # ENGRAM_PLACEMENT (auto|local|spark; default auto): auto is fit-driven across all Spark
@@ -1972,13 +1980,13 @@ case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or 
 # coordinator RDMA endpoint, and every Spark commits (staying local on shortfall/ABI/routing
 # limits, or falling back to mapped-only local on Spark decline; verified 1x RTX 96 GB + 4x Spark
 # FP8/StridedPLE cells promote silently, unverified cells emit [UNQUALIFIED_WORK]). Explicit spark
-# refuses ENGRAM_WARM=on, SPARK_COUNT=0, and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #810).
+# refuses ENGRAM_WARM=on, SPARK_COUNT=0, and explicit nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #810, #1684).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
   release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
-[[ "$v41_engram_placement" != spark || "$v41_mapped_scale_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
-  release_die "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB ($v41_mapped_scale_preload_gib); set MAPPED_SCALE_PRELOAD_GIB=0"
+[[ "$v41_engram_placement" != spark || "$v41_mapped_scale_preload_gib" == auto || "$v41_mapped_scale_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
+  release_die "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB ($v41_mapped_scale_preload_gib); set MAPPED_SCALE_PRELOAD_GIB=0 or auto"
 [[ "$v41_engram_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
 case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2" ;; esac
@@ -2738,7 +2746,7 @@ fi
 
 start_coordinator() {
 echo "== starting native RTX coordinator =="
-local -a args=(--vision "$serve_vision" --audio "$AUDIO" serve-native "${attention_precision_args[@]}" "${vision_args[@]}" --snapshot "$v41_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so --rtx-gpus "$RELEASE_RTX_GPUS" --embedding-placement "$EMBEDDING" --listen "$ADDR" --prefill-batch-tokens "$PREFILL_BATCH_TOKENS" --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --max-context-tokens "$MAX_CONTEXT_TOKENS" --max-output-tokens "$MAX_OUTPUT_TOKENS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
+local -a args=(--vision "$serve_vision" --audio "$AUDIO" serve-native "${attention_precision_args[@]}" "${vision_args[@]}" --snapshot "$v41_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so --rtx-gpus "$RELEASE_RTX_GPUS" --embedding-placement "$EMBEDDING" --listen "$ADDR" --prefill-batch-tokens "$PREFILL_BATCH_TOKENS" --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --max-context-tokens "$MAX_CONTEXT_TOKENS" --max-output-tokens "$MAX_OUTPUT_TOKENS" --mapped-scale-preload-gib "$v41_mapped_scale_preload_gib")
 [[ -z "$peers" ]] || args+=(--peers "$peers")
 case "$(get EXPERT_USAGE on)" in
   on) args+=(--expert-usage) ;;
@@ -5051,7 +5059,10 @@ audio_encoder_hash=""
     # Subtract that explicit used-memory term from the CUDA/logical capacity.
     plan_cap="$(python3 -c 'import sys;f,t,b=map(int,sys.argv[1:]);print(max(1,b-(t-f)*2**20))' "$free_mib" "$total_mib" "$profile_cap")"
   fi
-  plan_draft_args=(--draft-context-window "$draft_context_window" --concurrency "$effective_concurrency" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
+  mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB auto)"
+  [[ "$mapped_scale_preload_gib" == auto || "$mapped_scale_preload_gib" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
+    release_die "MAPPED_SCALE_PRELOAD_GIB must be auto or a non-negative number ($mapped_scale_preload_gib)"
+  plan_draft_args=(--draft-context-window "$draft_context_window" --concurrency "$effective_concurrency" --mapped-scale-preload-gib "$mapped_scale_preload_gib")
   if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == muse_glimmer || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
     plan_draft_args+=(--tp2-dflash "$tp2_dflash_bool")
   fi
