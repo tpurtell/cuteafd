@@ -513,9 +513,25 @@ impl<'a> ProductionInput<'a> {
                 let bytes = ByteCurve::fixed(owner.bytes, maximum_pages);
                 components.push(Component::allocation(owner, bytes, false, maximum_pages));
             }
-            components.extend(buffer(format!("muse.rings.{gpu}"), location, rings,
-                Lifetime::RESIDENT, Category::Kv,
-                &format!("sliding rings, {slots} sequences x {} layers", cfg.sliding_layers()), maximum_pages));
+            // Each fixed rank buffer is a single CUDA request, including all
+            // waves or mark slots. The FP8 scale view shares the ring backing.
+            let mut rank_buffer = |name: &str, bytes, category, group: &str| -> Result<(), Refusal> {
+                let id = format!("muse.{name}.{gpu}");
+                components.extend(buffer(id.clone(), location, bytes, Lifetime::RESIDENT, category, group, maximum_pages));
+                components.extend(request_list_tail(&id, location, Lifetime::RESIDENT, vec![bytes], maximum_pages)?);
+                Ok(())
+            };
+            rank_buffer("rings", rings, Category::Kv,
+                &format!("sliding rings, {slots} sequences x {} layers", cfg.sliding_layers()))?;
+            if mark_slots > 0 {
+                let raw = mark_arena_bytes(marks, mark_slots)?;
+                rank_buffer("marks", raw, Category::Prefix,
+                    &format!("Muse exact sliding marks, {mark_slots} slots"))?;
+            }
+            rank_buffer("lane_planes", lane, Category::Workspace, "Muse lane planes")?;
+            rank_buffer("attention_scratch", attention_scratch, Category::Workspace,
+                "Muse attention split scratch")?;
+            rank_buffer("step_tables", tables, Category::Workspace, "Muse step metadata")?;
             if let cuteafd_core::GqaRowServingLayout::Fp8 = sliding_format {
                 let payload = cuteafd_core::GqaRowKvLayout::Fp8.payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
                 let rank_record = cache.sliding_record_bytes;
@@ -526,18 +542,6 @@ impl<'a> ProductionInput<'a> {
                     ByteCurve::fixed(rows * rank_record - payload, maximum_pages),
                     ByteCurve::fixed(rows, maximum_pages), maximum_pages));
             }
-            if mark_slots > 0 {
-                let raw = mark_arena_bytes(marks, mark_slots)?;
-                components.extend(buffer(format!("muse.marks.{gpu}"), location, raw,
-                    Lifetime::RESIDENT, Category::Prefix,
-                    &format!("Muse exact sliding marks, {mark_slots} slots"), maximum_pages));
-            }
-            components.extend(buffer(format!("muse.lane_planes.{gpu}"), location, lane, Lifetime::RESIDENT,
-                Category::Workspace, "Muse lane planes", maximum_pages));
-            components.extend(buffer(format!("muse.attention_scratch.{gpu}"), location, attention_scratch,
-                Lifetime::RESIDENT, Category::Workspace, "Muse attention split scratch", maximum_pages));
-            components.extend(buffer(format!("muse.step_tables.{gpu}"), location, tables, Lifetime::RESIDENT,
-                Category::Workspace, "Muse step metadata", maximum_pages));
             if let Some(scratch) = &projections[gpu].scratch {
                 let bytes = scratch.bytes().map_err(anyhow_refusal)? as u64;
                 components.extend(buffer(format!("muse.projections.{gpu}"), location, bytes,
@@ -591,6 +595,9 @@ impl<'a> ProductionInput<'a> {
         components.extend(buffer("muse.head_logits".into(), Location::coordinator(head_gpu),
             (stored + trimmed) as u64, Lifetime::RESIDENT, Category::Workspace, "Muse head logits",
             maximum_pages));
+        // The head allocates the stored and trimmed planes separately.
+        components.extend(request_list_tail("muse.head_logits", Location::coordinator(head_gpu),
+            Lifetime::RESIDENT, vec![stored as u64, trimmed as u64], maximum_pages)?);
         if global.head.is_none() {
             components.extend(buffer("muse.head_workspace".into(), Location::coordinator(head_gpu),
                 cuteafd_loader_placement::serving_capacity::GLMF_HEAD_WORKSPACE, Lifetime::RESIDENT,
