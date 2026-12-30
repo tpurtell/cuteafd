@@ -1969,12 +1969,12 @@ impl<'a> RoutedExperts<'a> {
             workspace.rows,
             cache.workspace_rows
         );
+        // INT8 and 16-bit slot programs both skip a cold expert's rows (`-1` routes). FITQ WS A8
+        // prefill never launches on a partial layer: `Exl3Execution::launch_rows_into` refuses it.
         let policy = workspace.policy;
         ensure!(
-            policy.prefill == fitq_prefill::Policy::Exact
-                && policy.decode == fitq_prefill::Policy::Exact
-                && !policy.c6_decode,
-            "NemoChonk FITQ 2.0 partial slot experts run A16 only (got {})",
+            !policy.c6_decode,
+            "NemoChonk FITQ 2.0 partial slot experts have no C6 decode program (got {})",
             policy.label()
         );
         let mut selected = Vec::with_capacity(cache.rtx_layers.len());

@@ -1809,7 +1809,7 @@ pub(super) fn with_runtime<T>(
                             cache.workspace_rows,
                             geom,
                             rtx_selection,
-                            Exl3Prefill::A16,
+                            trunk_prefill,
                         )
                     })
                     .transpose()?;
@@ -6054,10 +6054,11 @@ mod tests {
                 assert!(plan(&exact).is_err() && gate(&exact).is_err(), "{label}: 16 bits without its prefill programs");
             }
         }
-        // The trunk's two preloads and multi-package select take the resolved prefill; the drafter's binds decode programs only.
+        // The trunk's two preloads, partial-cache select and multi-package select take the resolved prefill; the drafter's
+        // binds decode programs only.
         let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
         assert_eq!(startup.matches("_with_prefill(").count(), 2);
-        assert_eq!(startup.matches("                        trunk_prefill,\n").count(), 3);
+        assert_eq!(startup.matches("                        trunk_prefill,\n").count(), 4);
         Ok(())
     }
 
