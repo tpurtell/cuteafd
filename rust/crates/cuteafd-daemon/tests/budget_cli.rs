@@ -1273,6 +1273,12 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let name = example.file_name().unwrap().to_str().unwrap();
         let model = config["MODEL_ID"];
         let revision = config.get("MODEL_REVISION").copied();
+        let relative = example.strip_prefix(root).unwrap().to_str().unwrap();
+        if is_retired_deleted_v9_example_config(relative, model, revision) {
+            eprintln!("{name}: exempt: retired deleted v9 checkpoint {model}@{revision:?}");
+            exempt.lock().unwrap().push(name.to_owned());
+            return;
+        }
         let Some(snapshot) = installed_example_snapshot(model, revision, &hf_home) else {
             assert!(revision.is_none(), "{name}: required checkpoint not installed: {model}@{revision:?}");
             eprintln!("{name}: exempt: {model} unpinned draft checkpoint is not installed");
@@ -1290,7 +1296,7 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         }
         let capture = [
             (&["step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
-            (&["glm53-flash-exl3-k4-mc-mul1-min.config", "glm53-flash-exl3-k4-mc-mul1-max.config"][..],
+            (&["glm53-flash-fitq2-4bpw-auto-min.config", "glm53-flash-fitq2-4bpw-auto-max.config"][..],
               "capture_glm_flash_real_planner_launch"),
             (&["qwen35-9b-bf16-min.config", "qwen38-27b-bf16-min.config",
               "qwen38-27b-fp8-min.config"][..], "capture_qwen_real_planner_launch"),
@@ -1449,6 +1455,34 @@ fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<Str
         .map(|entry| entry["config"].as_str().unwrap().to_owned()).collect()
 }
 
+/// Retired v9 GLM-5.3-Flash EXL3 checkpoints deleted from SparkNest (#54863, #1668;
+/// replaced in v10 by GLM-5.3-Flash-FITQ2-4bpw-auto). Their example configs stay
+/// tracked for historical v7/example-config tests and placement selection hashes,
+/// so installed sweeps exempt them only at their exact retired (config, model, revision)
+/// pins (even when a metadata-only directory remains in the cache).
+const RETIRED_DELETED_V9_EXAMPLE_CONFIGS: &[(&str, &str, &str)] = &[
+    (
+        "examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config",
+        "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
+        "1bca67feffab2747e0e489e571185bc06336ee26",
+    ),
+    (
+        "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
+        "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
+        "1bca67feffab2747e0e489e571185bc06336ee26",
+    ),
+    (
+        "examples/configs/glm53-flash-exl3-k325-mc-fp8-max.config",
+        "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
+        "175fb98fab962a07f9ec77d51c0f7505eb0091b6",
+    ),
+];
+
+fn is_retired_deleted_v9_example_config(relative: &str, model: &str, revision: Option<&str>) -> bool {
+    let Some(revision) = revision else { return false };
+    RETIRED_DELETED_V9_EXAMPLE_CONFIGS.contains(&(relative, model, revision))
+}
+
 fn live_release_entries(root: &std::path::Path, matrix: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut entries = Vec::new();
     let supplemental = matrix["supplemental"].as_array().into_iter().flatten();
@@ -1577,7 +1611,9 @@ fn installed_mc_views_cover_executable_projection_manifests() {
     for (model, revision) in [
         ("Muse-Spark-Open-EXL3-K4-MC", "cc5dc2537083177e3f02ea0b2d9dfc179d40425c"),
         ("GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e"),
-        ("GLM-5.3-Flash-EXL3-K4-MC-MUL1", "1bca67feffab2747e0e489e571185bc06336ee26"),
+        ("Hy4-EXL3-K4-MC", "67346c4bdee2d8694606b4b4db9a96442e8667b7"),
+        ("Inkling-2-Small-EXL3-K4-MC", "6caa0ba08eb564ddc88b98df06ac73e853cc559e"),
+        ("Ergo-EXL3-K4-MC", "d3406adb334406347a1360670d5501c3f89fb84d"),
         ("Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4"),
         ("Kimi-K3.1-Pro-EXL3-K2-MC", "1455b31b0acc53f36df916864fb541d9f536b3f8"),
     ] {
@@ -1795,6 +1831,11 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
         let raw = std::fs::read_to_string(example).unwrap();
         let config = raw.lines().filter(|line| !line.trim_start().starts_with('#')).filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
         let revision = config.get("MODEL_REVISION").copied();
+        let relative = example.strip_prefix(&root).unwrap().to_str().unwrap();
+        if is_retired_deleted_v9_example_config(relative, config["MODEL_ID"], revision) {
+            eprintln!("{name}: skipping retired deleted v9 checkpoint {}@{revision:?}", config["MODEL_ID"]);
+            continue;
+        }
         require_installed_snapshot(&name, config["MODEL_ID"], revision, &hf_home);
         let mut options: Vec<&'static [&'static str]> = vec![&["--speculator", "off"], &[]];
         if config["RTX_GPUS"] == "2" {
@@ -1953,6 +1994,33 @@ fn installed_inventory_filters_retired_examples_but_keeps_live_release_cells() {
 
     std::fs::write(report.join("report.json"), r#"{"server":{"revision":""}}"#).unwrap();
     assert!(std::panic::catch_unwind(|| live_release_entries(root.path(), &matrix)).is_err());
+}
+
+#[test]
+fn retired_deleted_v9_exemption_matches_only_exact_deleted_glm53_flash_pins() {
+    for (config, model, revision) in [
+        ("examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config",
+            "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1", "1bca67feffab2747e0e489e571185bc06336ee26"),
+        ("examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
+            "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1", "1bca67feffab2747e0e489e571185bc06336ee26"),
+        ("examples/configs/glm53-flash-exl3-k325-mc-fp8-max.config",
+            "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC", "175fb98fab962a07f9ec77d51c0f7505eb0091b6"),
+    ] {
+        assert!(is_retired_deleted_v9_example_config(config, model, Some(revision)));
+        assert!(!is_retired_deleted_v9_example_config(config, model, None));
+        assert!(!is_retired_deleted_v9_example_config(config, model, Some("0000000000000000000000000000000000000000")));
+    }
+    // Live v10 main-card checkpoints are never exempt.
+    assert!(!is_retired_deleted_v9_example_config(
+        "examples/configs/glm54-fitq2-3.25bpw-max.config",
+        "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
+        Some("7b071cf34c70d23d9783f1adf40b6d1cd6ce5970"),
+    ));
+    assert!(!is_retired_deleted_v9_example_config(
+        "examples/configs/glm53-flash-fitq2-4bpw-auto-min.config",
+        "wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto",
+        Some("85c792a3c4798ea453ea621cba9c46cfd12b8af5"),
+    ));
 }
 
 #[test]
