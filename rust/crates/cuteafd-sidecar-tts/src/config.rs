@@ -355,23 +355,17 @@ impl Qwen3TtsConfig {
             },
         }
     }
+}
 
-    pub fn validate(&self) -> Result<()> {
-        let r = &self.root;
+impl Qwen3TtsRootConfig {
+    pub(crate) fn validate_talker(&self) -> Result<()> {
+        let r = self;
         let t = &r.talker_config;
         let cp = &t.code_predictor_config;
-        let st = &self.speech_tokenizer;
-        let d = &st.decoder_config;
-
         ensure!(r.model_type == "qwen3_tts", "expected model_type='qwen3_tts', got {:?}", r.model_type);
         ensure!(
-            r.tts_model_type == "custom_voice",
-            "PR 1 supports tts_model_type='custom_voice', got {:?}",
-            r.tts_model_type
-        );
-        ensure!(
             r.tts_model_size == "0b6",
-            "PR 1 supports tts_model_size='0b6', got {:?}",
+            "expected tts_model_size='0b6', got {:?}",
             r.tts_model_size
         );
         ensure!(
@@ -402,29 +396,6 @@ impl Qwen3TtsConfig {
                 && cp.num_code_groups == 16
                 && cp.vocab_size == 2048,
             "unsupported Qwen3-TTS Code Predictor geometry"
-        );
-        ensure!(
-            st.output_sample_rate == 24_000
-                && st.decode_upsample_rate == 1920
-                && d.latent_dim == 1024
-                && d.codebook_dim == 512
-                && d.codebook_size == 2048
-                && d.decoder_dim == 1536
-                && d.hidden_size == 512
-                && d.intermediate_size == 1024
-                && d.head_dim == 64
-                && d.num_attention_heads == 16
-                && d.num_key_value_heads == 16
-                && d.num_hidden_layers == 8
-                && d.num_quantizers == 16
-                && d.sliding_window == 72
-                && d.upsample_rates == [8, 5, 4, 3]
-                && d.upsampling_ratios == [2, 2],
-            "unsupported Qwen3-TTS 12Hz decoder geometry"
-        );
-        ensure!(
-            !t.spk_id.is_empty(),
-            "CustomVoice checkpoint must declare non-empty talker_config.spk_id"
         );
         let codec_vocab = i32::try_from(t.vocab_size).context("talker vocab_size exceeds i32")?;
         for (name, id) in [
@@ -468,6 +439,45 @@ impl Qwen3TtsConfig {
                 "{name} ({id}) must be in 0..{text_vocab}"
             );
         }
+        Ok(())
+    }
+}
+
+impl Qwen3TtsConfig {
+    pub fn validate(&self) -> Result<()> {
+        let r = &self.root;
+        ensure!(
+            r.tts_model_type == "custom_voice",
+            "serving requires tts_model_type='custom_voice', got {:?}",
+            r.tts_model_type
+        );
+        r.validate_talker()?;
+        let st = &self.speech_tokenizer;
+        let d = &st.decoder_config;
+
+        ensure!(
+            st.output_sample_rate == 24_000
+                && st.decode_upsample_rate == 1920
+                && d.latent_dim == 1024
+                && d.codebook_dim == 512
+                && d.codebook_size == 2048
+                && d.decoder_dim == 1536
+                && d.hidden_size == 512
+                && d.intermediate_size == 1024
+                && d.head_dim == 64
+                && d.num_attention_heads == 16
+                && d.num_key_value_heads == 16
+                && d.num_hidden_layers == 8
+                && d.num_quantizers == 16
+                && d.sliding_window == 72
+                && d.upsample_rates == [8, 5, 4, 3]
+                && d.upsampling_ratios == [2, 2],
+            "unsupported Qwen3-TTS 12Hz decoder geometry"
+        );
+        ensure!(
+            !r.talker_config.spk_id.is_empty(),
+            "CustomVoice checkpoint must declare non-empty talker_config.spk_id"
+        );
         let g = &self.generation;
         ensure!(
             g.repetition_penalty.is_finite() && g.repetition_penalty > 0.0,

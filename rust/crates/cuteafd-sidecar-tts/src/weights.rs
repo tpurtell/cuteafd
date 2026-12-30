@@ -19,6 +19,8 @@ use cuteafd_ffi::tts::{
 };
 use serde::Deserialize;
 
+pub mod base;
+
 const ALIGN: u64 = 256;
 const UPLOAD_CHUNK_BYTES: usize = 8 << 20; // 8 MiB streaming chunk buffer
 
@@ -143,7 +145,14 @@ pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, Saf
     let mut raw = vec![0u8; header_len as usize];
     file.read_exact(&mut raw)
         .with_context(|| format!("reading safetensors header from {}", path.display()))?;
-    let mut map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&raw)
+    let out = parse_safetensors_header(path, &raw)?;
+    validate_safetensors_layout(path, data_start, Some(file_len), &out)?;
+    Ok((data_start, out))
+}
+
+/// Decode a raw JSON header without requiring a local copy of the tensor payload.
+pub fn parse_safetensors_header(path: &Path, raw: &[u8]) -> Result<BTreeMap<String, SafetensorMeta>> {
+    let mut map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(raw)
         .with_context(|| format!("parsing safetensors JSON header in {}", path.display()))?;
     map.remove("__metadata__");
     let mut out = BTreeMap::new();
@@ -152,111 +161,55 @@ pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, Saf
             .with_context(|| format!("parsing tensor entry {name:?} in {}", path.display()))?;
         out.insert(name, meta);
     }
-    validate_safetensors_layout(path, data_start, Some(file_len), &out)?;
-    Ok((data_start, out))
+    Ok(out)
 }
 
-/// Build the validated 256B-aligned static arena plan from `model.safetensors`
-/// and `speech_tokenizer/model.safetensors` inside `snapshot`.
-pub fn build_weight_plan(snapshot: &Path) -> Result<Qwen3TtsWeightPlan> {
-    let main_path = snapshot.join("model.safetensors");
-    let tok_path = snapshot.join("speech_tokenizer/model.safetensors");
-    let (main_base, main_hdr) = read_safetensors_header(&main_path)?;
-    let (tok_base, tok_hdr) = read_safetensors_header(&tok_path)?;
-    build_weight_plan_from_headers(&main_path, main_base, &main_hdr, &tok_path, tok_base, &tok_hdr)
+fn checked_tensor<'a>(
+    file: &Path,
+    hdr: &'a BTreeMap<String, SafetensorMeta>,
+    name: &str,
+    expected_dtype: &str,
+    expected_shape: &[usize],
+) -> Result<(&'a SafetensorMeta, u64)> {
+    let meta = hdr
+        .get(name)
+        .with_context(|| format!("missing required tensor {name:?} in {}", file.display()))?;
+    ensure!(
+        meta.dtype == expected_dtype,
+        "tensor {name:?} has dtype {:?}, expected {expected_dtype:?}",
+        meta.dtype
+    );
+    ensure!(
+        meta.shape == expected_shape,
+        "tensor {name:?} has shape {:?}, expected {expected_shape:?}",
+        meta.shape
+    );
+    let elem_bytes: u64 = match expected_dtype {
+        "BF16" => 2,
+        "F32" => 4,
+        other => bail!("unsupported dtype {other:?}"),
+    };
+    let expected_bytes: u64 = expected_shape
+        .iter()
+        .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d as u64))
+        .context("tensor byte size overflow")?;
+    let actual_bytes = meta.data_offsets[1]
+        .checked_sub(meta.data_offsets[0])
+        .context("invalid safetensors data_offsets")?;
+    ensure!(
+        actual_bytes == expected_bytes,
+        "tensor {name:?} has {actual_bytes} bytes, expected {expected_bytes}"
+    );
+    Ok((meta, actual_bytes))
 }
 
-/// Pure-metadata builder testable without multi-GB weights on disk.
-pub fn build_weight_plan_from_headers(
+fn plan_talker(
+    spec: &mut TtsSpec,
     main_path: &Path,
     main_base: u64,
     main_hdr: &BTreeMap<String, SafetensorMeta>,
-    tok_path: &Path,
-    tok_base: u64,
-    tok_hdr: &BTreeMap<String, SafetensorMeta>,
-) -> Result<Qwen3TtsWeightPlan> {
-    validate_safetensors_layout(main_path, main_base, None, main_hdr)?;
-    validate_safetensors_layout(tok_path, tok_base, None, tok_hdr)?;
-
-    let mut spec = TtsSpec::default();
-    let mut uploads = Vec::with_capacity(EXPECTED_TOTAL_TENSORS);
-    let mut cursor = 0u64;
-    let mut total_payload_bytes = 0u64;
-
-    let mut omitted_encoder_tensors = 0usize;
-    let mut omitted_encoder_bytes = 0u64;
-    for (name, meta) in tok_hdr {
-        if name.starts_with("encoder.") {
-            omitted_encoder_tensors += 1;
-            omitted_encoder_bytes = omitted_encoder_bytes
-                .checked_add(
-                    meta.data_offsets[1]
-                        .checked_sub(meta.data_offsets[0])
-                        .context("invalid encoder tensor data_offsets")?,
-                )
-                .context("omitted encoder byte count overflow")?;
-        }
-    }
-
-    let mut take = |file: &Path,
-                    base: u64,
-                    hdr: &BTreeMap<String, SafetensorMeta>,
-                    name: &str,
-                    expected_dtype: &str,
-                    expected_shape: &[usize]|
-     -> Result<u64> {
-        let meta = hdr
-            .get(name)
-            .with_context(|| format!("missing required tensor {name:?} in {}", file.display()))?;
-        ensure!(
-            meta.dtype == expected_dtype,
-            "tensor {name:?} has dtype {:?}, expected {expected_dtype:?}",
-            meta.dtype
-        );
-        ensure!(
-            meta.shape == expected_shape,
-            "tensor {name:?} has shape {:?}, expected {expected_shape:?}",
-            meta.shape
-        );
-        let elem_bytes: u64 = match expected_dtype {
-            "BF16" => 2,
-            "F32" => 4,
-            other => bail!("unsupported dtype {other:?}"),
-        };
-        let expected_bytes: u64 = expected_shape
-            .iter()
-            .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d as u64))
-            .context("tensor byte size overflow")?;
-        let actual_bytes = meta.data_offsets[1]
-            .checked_sub(meta.data_offsets[0])
-            .context("invalid safetensors data_offsets")?;
-        ensure!(
-            actual_bytes == expected_bytes,
-            "tensor {name:?} has {actual_bytes} bytes, expected {expected_bytes}"
-        );
-        let file_data_offset = base
-            .checked_add(meta.data_offsets[0])
-            .with_context(|| format!("start offset overflow for tensor {name:?}"))?;
-        let _file_data_end = base
-            .checked_add(meta.data_offsets[1])
-            .with_context(|| format!("end offset overflow for tensor {name:?}"))?;
-        let arena_offset = cursor;
-        cursor = cursor
-            .checked_add(align256_checked(actual_bytes)?)
-            .context("weight arena size overflow")?;
-        total_payload_bytes = total_payload_bytes
-            .checked_add(actual_bytes)
-            .context("total weight payload size overflow")?;
-        uploads.push(TensorUploadEntry {
-            file: file.to_path_buf(),
-            tensor_name: name.to_owned(),
-            file_data_offset,
-            byte_len: actual_bytes,
-            arena_offset,
-        });
-        Ok(arena_offset)
-    };
-
+    mut take: impl FnMut(&Path, u64, &BTreeMap<String, SafetensorMeta>, &str, &str, &[usize]) -> Result<u64>,
+) -> Result<()> {
     // --- Talker (402 BF16 tensors) ---
     spec.talker_text_embedding = take(
         main_path, main_base, main_hdr, "talker.model.text_embedding.weight", "BF16", &[151_936, 2048],
@@ -336,6 +289,87 @@ pub fn build_weight_plan_from_headers(
             &[2048, 1024],
         )?;
     }
+    Ok(())
+}
+
+/// Build the validated 256B-aligned static arena plan from `model.safetensors`
+/// and `speech_tokenizer/model.safetensors` inside `snapshot`.
+pub fn build_weight_plan(snapshot: &Path) -> Result<Qwen3TtsWeightPlan> {
+    let main_path = snapshot.join("model.safetensors");
+    let tok_path = snapshot.join("speech_tokenizer/model.safetensors");
+    let (main_base, main_hdr) = read_safetensors_header(&main_path)?;
+    let (tok_base, tok_hdr) = read_safetensors_header(&tok_path)?;
+    build_weight_plan_from_headers(&main_path, main_base, &main_hdr, &tok_path, tok_base, &tok_hdr)
+}
+
+/// Pure-metadata builder testable without multi-GB weights on disk.
+pub fn build_weight_plan_from_headers(
+    main_path: &Path,
+    main_base: u64,
+    main_hdr: &BTreeMap<String, SafetensorMeta>,
+    tok_path: &Path,
+    tok_base: u64,
+    tok_hdr: &BTreeMap<String, SafetensorMeta>,
+) -> Result<Qwen3TtsWeightPlan> {
+    validate_safetensors_layout(main_path, main_base, None, main_hdr)?;
+    ensure!(
+        !main_hdr.keys().any(|name| name.starts_with("speaker_encoder.")),
+        "Base speaker encoder weights cannot be loaded by the CustomVoice runtime"
+    );
+    validate_safetensors_layout(tok_path, tok_base, None, tok_hdr)?;
+
+    let mut spec = TtsSpec::default();
+    let mut uploads = Vec::with_capacity(EXPECTED_TOTAL_TENSORS);
+    let mut cursor = 0u64;
+    let mut total_payload_bytes = 0u64;
+
+    let mut omitted_encoder_tensors = 0usize;
+    let mut omitted_encoder_bytes = 0u64;
+    for (name, meta) in tok_hdr {
+        if name.starts_with("encoder.") {
+            omitted_encoder_tensors += 1;
+            omitted_encoder_bytes = omitted_encoder_bytes
+                .checked_add(
+                    meta.data_offsets[1]
+                        .checked_sub(meta.data_offsets[0])
+                        .context("invalid encoder tensor data_offsets")?,
+                )
+                .context("omitted encoder byte count overflow")?;
+        }
+    }
+
+    let mut take = |file: &Path,
+                    base: u64,
+                    hdr: &BTreeMap<String, SafetensorMeta>,
+                    name: &str,
+                    expected_dtype: &str,
+                    expected_shape: &[usize]|
+     -> Result<u64> {
+        let (meta, actual_bytes) = checked_tensor(file, hdr, name, expected_dtype, expected_shape)?;
+        let file_data_offset = base
+            .checked_add(meta.data_offsets[0])
+            .with_context(|| format!("start offset overflow for tensor {name:?}"))?;
+        let _file_data_end = base
+            .checked_add(meta.data_offsets[1])
+            .with_context(|| format!("end offset overflow for tensor {name:?}"))?;
+        let arena_offset = cursor;
+        cursor = cursor
+            .checked_add(align256_checked(actual_bytes)?)
+            .context("weight arena size overflow")?;
+        total_payload_bytes = total_payload_bytes
+            .checked_add(actual_bytes)
+            .context("total weight payload size overflow")?;
+        uploads.push(TensorUploadEntry {
+            file: file.to_path_buf(),
+            tensor_name: name.to_owned(),
+            file_data_offset,
+            byte_len: actual_bytes,
+            arena_offset,
+        });
+        Ok(arena_offset)
+    };
+
+    plan_talker(&mut spec, main_path, main_base, main_hdr, &mut take)?;
 
     // --- 12Hz Speech Tokenizer Decoder (271 F32 tensors; encoder.* omitted) ---
     spec.rvq_first_input_proj = take(
