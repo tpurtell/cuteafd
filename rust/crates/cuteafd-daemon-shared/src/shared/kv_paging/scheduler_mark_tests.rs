@@ -1771,8 +1771,7 @@ fn real_scheduler_mark_restore_with_media_requeue_reclaims_mark_and_completes()
 ///   `quarantined_frames == 0`).
 /// - Subcase A2 (non-quiescent): triggers real scheduler exit WHILE A2's fetch stays permanently
 ///   stuck (`hold_fetches == true` throughout shutdown), proving `shutdown_kv_tier` returns `Err`
-///   and quarantines GPU owners rather than freeing unproven DMA memory, while still notifying
-///   the client with an error (zero hang).
+///   and the scheduler quarantines GPU owners before notifying the client of that same failure.
 /// - Subcase B: direct `rt.shutdown(...)` WITH BOTH a completed restore parked in
 ///   `pending_ready_mark_restores` (`mark_arena_free() == 0`) AND a delayed store parked in
 ///   `active_eviction.inflight_tx` (`seal_delay_drives = 12 > 8` polls), verifying clean cancel +
@@ -1835,6 +1834,7 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
         let fetch_submits = Arc::clone(&ctrl.fetch_submits);
         let stop_flag_c = Arc::clone(&stop_flag);
         let stop_notify_c = Arc::clone(&stop_notify);
+        let client_library = &library;
 
         let (sched_res, a2_outcome) = std::thread::scope(|scope| {
             let client = scope.spawn(move || {
@@ -1874,6 +1874,11 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
                     stop_notify_c.notify_one();
                 }
                 let out = collect_request(ev_a2);
+                assert_eq!(
+                    client_library.is_quarantined_after_failed_drain(),
+                    !release_gate_before_shutdown,
+                    "shutdown must establish drain or quarantine before waking the parked client"
+                );
                 drop(tx);
                 out
             });
@@ -1886,30 +1891,22 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
             !a2_outcome.finished,
             "release_gate={release_gate_before_shutdown}: parked restore MUST be cancelled by shutdown, not finish normally"
         );
-        let err_msg = format!(
-            "{:?}",
-            a2_outcome
-                .error
-                .as_ref()
-                .expect("parked restore client must receive shutdown error")
-        );
-        assert!(
-            err_msg.contains("scheduler shutting down during KV tier restore"),
-            "unexpected shutdown client error: {err_msg}"
-        );
+        let Some(NativeFailure::Worker(message)) = a2_outcome.error else {
+            panic!("expected parked restore shutdown Worker error, got {:?}", a2_outcome.error);
+        };
         let fin = telemetry.lock().unwrap().clone();
         assert!(fin.shutdown_completed);
         let marks = fin.marks.expect("mark telemetry");
         assert_eq!(marks.used_slots, 0, "shutdown must release all host mark slots");
         if release_gate_before_shutdown {
             assert!(sched_res.is_ok(), "quiescent parked-restore shutdown must return Ok: {sched_res:?}");
+            assert_eq!(message, "scheduler shutting down during KV tier restore");
             assert_eq!(fin.pending_cleanup, 0);
             assert_eq!(fin.quarantined_frames, 0);
         } else {
-            assert!(
-                sched_res.is_err(),
-                "non-quiescent stuck parked-restore shutdown MUST return Err to quarantine GPU owners"
-            );
+            let error = sched_res.expect_err("stuck parked restore must fail shutdown");
+            assert!(message.starts_with("kv_tier shutdown non-quiescent"), "{message}");
+            assert_eq!(message, format!("{error:#}"));
             assert!(fin.pending_cleanup >= 1);
             // Release gate after verifying quarantine so nothing blocks drop.
             ctrl.hold_fetches.store(false, Ordering::Release);
