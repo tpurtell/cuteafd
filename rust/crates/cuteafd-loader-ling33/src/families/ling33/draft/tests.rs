@@ -597,12 +597,13 @@ fn the_plan_has_the_drafters_part_of_every_prefix_mark() -> anyhow::Result<()> {
 }
 
 /// `#1571`: verifies `routed::expert_swap_unqualified_warning` AND real `PlanInput::plan`
-/// behavior across qualified (`1xRTX+2xSpark` `static`, `static+dSpark`, `on` without `dSpark`)
-/// and still-unqualified (`1xRTX+2xSpark` `on+dSpark`, `sparks != 2`, `gpus != 1`) cells.
+/// behavior across qualified (`1xRTX+2xSpark`; `on+dSpark` with the 2-bit package since `#1651`) and still-unqualified
+/// (`on+dSpark` with the 4-bit package, `sparks != 2`, `gpus != 1`) cells.
 #[test]
 fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
     use crate::families::ling33::routed::expert_swap_unqualified_warning;
     use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, Family, PlanInput, PlanOptions};
 
     // 1) Pure helper matrix covering `gpus != 1`, `sparks != 2`, `off`, `static`, `on`, and `dspark`.
@@ -615,19 +616,20 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
         (ExpertSwapBoundary::Static, 1, 2, true),
         (ExpertSwapBoundary::On, 1, 2, false),
     ] {
-        assert!(
-            expert_swap_unqualified_warning(mode, gpus, sparks, dspark).is_none(),
-            "qualified/off cell ({mode}, gpus={gpus}, sparks={sparks}, dspark={dspark}) must emit no [UNQUALIFIED_WORK]"
-        );
+        for class in [SlotClass::M, SlotClass::X] {
+            assert!(
+                expert_swap_unqualified_warning(mode, gpus, sparks, dspark, Some(class)).is_none(),
+                "qualified/off cell ({mode}, gpus={gpus}, sparks={sparks}, dspark={dspark}) must emit no [UNQUALIFIED_WORK]"
+            );
+        }
     }
-
-    let on_dspark = expert_swap_unqualified_warning(ExpertSwapBoundary::On, 1, 2, true)
-        .expect("1xRTX+2xSpark on + dSpark must retain [UNQUALIFIED_WORK] until #1520 Step 4 R_t qual");
-    assert_eq!(on_dspark.area, "expert_swap_boundary");
-    assert_eq!(on_dspark.family, "ling33");
-    assert_eq!(on_dspark.cell, "boundary=on/1xRTX+2xSpark+dspark");
-    assert!(on_dspark.detail.contains("#1520") && on_dspark.detail.contains("R_t"), "{}", on_dspark.detail);
-    assert!(on_dspark.detail.contains("#1571"), "{}", on_dspark.detail);
+    let on_dspark = |class| expert_swap_unqualified_warning(ExpertSwapBoundary::On, 1, 2, true, class);
+    assert!(on_dspark(Some(SlotClass::M)).is_none(), "the 2-bit package has run");
+    for class in [Some(SlotClass::X), None] {
+        let w = on_dspark(class).expect("only the 2-bit package has run");
+        assert_eq!((w.area, w.family, w.cell.as_str()), ("expert_swap_boundary", "ling33", "boundary=on/1xRTX+2xSpark+dspark"));
+        assert!(w.detail.contains("#1651") && w.detail.contains("#1659"), "{}", w.detail);
+    }
 
     for (mode, gpus, sparks, dspark) in [
         (ExpertSwapBoundary::Static, 1, 1, false),
@@ -646,25 +648,23 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
         (ExpertSwapBoundary::On, 2, 2, false),
         (ExpertSwapBoundary::On, 2, 2, true),
     ] {
-        let w = expert_swap_unqualified_warning(mode, gpus, sparks, dspark)
+        let w = expert_swap_unqualified_warning(mode, gpus, sparks, dspark, Some(SlotClass::M))
             .expect("unmeasured topology/combination must emit [UNQUALIFIED_WORK]");
         assert_eq!((w.area, w.family), ("expert_swap_boundary", "ling33"));
         assert_eq!(
             w.cell,
             format!("boundary={mode}/{gpus}xRTX+{sparks}xSpark{}", if dspark { "+dspark" } else { "" })
         );
-        assert!(w.detail.contains("#1571"), "{}", w.detail);
-        if mode.is_online() && dspark {
-            assert!(w.detail.contains("#1520") && w.detail.contains("R_t"), "{}", w.detail);
-        }
+        assert!(w.detail.contains("#1571") && w.detail.contains("#1651"), "{}", w.detail);
     }
 
     // 2) End-to-end `PlanInput::plan` with and without a real dSpark drafter snapshot on 2, 3, and 4 Sparks.
     static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
-    let case = Case::new(false);
-    let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
-    let run = |sparks: usize, mode: ExpertSwapBoundary, dspark: bool| {
-        input
+    let cases = [false, true].map(Case::new);
+    let inputs = cases.each_ref().map(|case| PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap());
+    let run_with = |two_bit: bool, sparks: usize, mode: ExpertSwapBoundary, dspark: bool| {
+        let case = &cases[usize::from(two_bit)];
+        inputs[usize::from(two_bit)]
             .plan(&PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(sparks),
                 vision: MediaMode::Off,
@@ -684,8 +684,9 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
             })
             .unwrap()
     };
+    let run = |sparks, mode, dspark| run_with(false, sparks, mode, dspark);
 
-    // Qualified 1xRTX+2xSpark cells (`off`, `static`, `static+dSpark`, `on` without `dSpark`): 0 warnings!
+    // Qualified 1xRTX+2xSpark cells: 0 warnings!
     for (mode, dspark) in [
         (ExpertSwapBoundary::Off, false),
         (ExpertSwapBoundary::Off, true),
@@ -702,14 +703,13 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
         );
     }
 
-    // 1xRTX+2xSpark `on + dSpark`: emits 1 `expert_swap_boundary` warning citing `#1520` Step 4 `R_t` + `#1571`.
-    let rep_2_on_draft = run(2, ExpertSwapBoundary::On, true);
-    assert!(rep_2_on_draft.fits, "{:?}", rep_2_on_draft.hints);
-    assert_eq!(rep_2_on_draft.unqualified_work_warnings.len(), 1);
-    let w = &rep_2_on_draft.unqualified_work_warnings[0];
-    assert_eq!((w.area, w.family), ("expert_swap_boundary", "ling33"));
-    assert_eq!(w.cell, "boundary=on/1xRTX+2xSpark+dspark");
-    assert!(w.detail.contains("#1520") && w.detail.contains("R_t") && w.detail.contains("#1571"), "{}", w.detail);
+    // 1xRTX+2xSpark `on + dSpark`: the 2-bit package has run, the 4-bit one has not.
+    for (two_bit, warnings) in [(true, 0), (false, 1)] {
+        let rep = run_with(two_bit, 2, ExpertSwapBoundary::On, true);
+        assert!(rep.fits, "{:?}", rep.hints);
+        assert_eq!(rep.unqualified_work_warnings.len(), warnings, "two_bit={two_bit}: {:?}", rep.unqualified_work_warnings);
+        assert!(rep.unqualified_work_warnings.iter().all(|w| w.area == "expert_swap_boundary" && w.detail.contains("#1659")));
+    }
 
     // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
     for sparks in [3usize, 4] {
@@ -734,10 +734,7 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
                     w.cell,
                     format!("boundary={mode}/1xRTX+{sparks}xSpark{}", if dspark { "+dspark" } else { "" })
                 );
-                assert!(w.detail.contains("#1571"), "{}", w.detail);
-                if mode.is_online() && dspark {
-                    assert!(w.detail.contains("#1520") && w.detail.contains("R_t"), "{}", w.detail);
-                }
+                assert!(w.detail.contains("#1571") && w.detail.contains("#1651"), "{}", w.detail);
             }
         }
     }

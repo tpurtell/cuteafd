@@ -23,7 +23,7 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::formats::{
     exl3_storage::Exl3Codebook,
-    fitq2::slots::SlotKernel,
+    fitq2::slots::{SlotClass, SlotKernel},
 };
 use cuteafd_loader_placement::formats::fitq2::{
     plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms,
@@ -610,36 +610,28 @@ pub fn startup_fill_specs(
 }
 
 /// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
-/// Ling-3.3-flash for unmeasured cells.
+/// Ling-3.3-flash in a combination that has not run.
 ///
-/// `1×RTX + 2×Sparks` (`gpus == 1 && sparks == 2`) passed live GPU qualification in `#1571` for
-/// `static` (with or without `dSpark`, including strict bitwise `spec == decode`) and `on`
-/// (without `dSpark`), returning `None`. Untested topologies (`gpus != 1 || sparks != 2`) and
-/// `on + dSpark` continue emitting `[UNQUALIFIED_WORK]` until `#1520` Step 4 live GPU
-/// fixed-snapshot `R_t` verify-vs-serial-decode qualification clears them.
+/// `1×RTX + 2×Sparks` ran `static` with and without `dSpark` and `on` without it in `#1571`. `on + dSpark` ran in `#1651`
+/// with the 2-bit package, whose expert programs are of `class` `M`: every kept row of a verify step had the bits of
+/// serial decode on the expert map of that step. The 4-bit package (`X`) waits for `#1659`.
 pub fn expert_swap_unqualified_warning(
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     gpus: usize,
     sparks: usize,
     dspark: bool,
+    class: Option<SlotClass>,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     if !boundary.is_enabled() {
         return None;
     }
-    let qualified_topology = gpus == 1 && sparks == 2;
-    if qualified_topology && !(boundary.is_online() && dspark) {
-        return None;
-    }
-    let suffix = if dspark { "+dspark" } else { "" };
-    let detail = if boundary.is_online() && dspark {
-        if qualified_topology {
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on + dSpark is implemented under #1520 Step 4 (Option C3) and pending live GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1571 qualified static with/without dSpark and on without dSpark on 1xRTX+2xSpark)"
-        } else {
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without on+dSpark (#1571); this topology and on+dSpark combination await live GPU fixed-snapshot R_t qualification (#1520 Step 4)"
-        }
-    } else {
-        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark (#1571); this topology is unmeasured"
+    let detail = match gpus == 1 && sparks == 2 {
+        true if boundary.is_online() && dspark && class != Some(SlotClass::M) =>
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on + dSpark is qualified on 1xRTX+2xSpark with the 2-bit package only (#1651); the 4-bit package waits for #1659",
+        true => return None,
+        false => "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark only (#1571, #1651); this topology is unmeasured",
     };
+    let suffix = if dspark { "+dspark" } else { "" };
     Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         crate::plan::ID,
