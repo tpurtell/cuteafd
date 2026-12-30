@@ -51,6 +51,16 @@ use crate::families::nemochonk::{
     workspace::{self, RankStep},
 };
 
+pub mod spark_pool;
+
+fn spark_weights(layers: &[RoutedLayer], rank: usize) -> Packed {
+    let mut packed = Packed::default();
+    for layer in layers {
+        packed.extend(layer.spark[rank]);
+    }
+    packed
+}
+
 pub const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 
 /// 1 RTX keeps every block whole on GPU 0; 2 RTX splits GDP heads and dense/shared FFNs
@@ -449,6 +459,8 @@ pub struct AdmittedFitq2Boundary {
     /// or when fallback to whole-layer `off` occurs).
     pub partial_expert_cache:
         Option<cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
+    /// Complete Spark ownership and the available overlap for finite-pool planning.
+    pub spark_pool: Option<spark_pool::SparkPool>,
     /// Exact cause when an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off`.
     pub partial_cache_fallback: Option<PartialCacheFallback>,
 }
@@ -1734,10 +1746,7 @@ pub fn contract(
                         &activation,
                     ));
                 }
-                let mut packed = Packed::default();
-                for layer in &inv.routed[count..] {
-                    packed.extend(layer.spark[rank]);
-                }
+                let packed = spark_weights(&inv.routed[count..], rank);
                 let bytes = WeightArenaLayout::spark_backing_bytes(packed.bytes()).map_err(refusal)?;
                 let id = format!("nemochonk.spark{rank}.experts.{count}");
                 components.extend(when(
@@ -2240,10 +2249,7 @@ pub fn expected_spark_assignments(
     let geom = geometry(cfg);
     (0..inv.sparks)
         .map(|rank| {
-            let mut packed = Packed::default();
-            for layer in &inv.routed[onboard..] {
-                packed.extend(layer.spark[rank]);
-            }
+            let packed = spark_weights(&inv.routed[onboard..], rank);
             let io = working
                 .rank_endpoints_io(rank, geom, &endpoints, rings)
                 .map_err(|error| invalid(format!("NemoChonk Spark assignment I/O: {error:?}")))?;
@@ -2551,6 +2557,7 @@ pub fn admit_with_boundary(
             encoder,
             placement,
             partial_expert_cache: None,
+            spark_pool: None,
             partial_cache_fallback: None,
         });
     }
@@ -2614,6 +2621,7 @@ pub fn admit_with_boundary(
         encoder: pass1_encoder.clone(),
         placement: pass1_placement.clone(),
         partial_expert_cache: None,
+        spark_pool: None,
         partial_cache_fallback: Some(reason),
     };
     if ref_off_onboard_layers >= inv.routed.len() {
@@ -2662,10 +2670,7 @@ pub fn admit_with_boundary(
                     let Ok(avail) = budget.available() else {
                         return false;
                     };
-                    let mut packed = Packed::default();
-                    for layer in &inv.routed[p..] {
-                        packed.extend(layer.spark[rank]);
-                    }
+                    let packed = spark_weights(&inv.routed[p..], rank);
                     let Ok(experts) = WeightArenaLayout::spark_backing_bytes(packed.bytes()) else {
                         return false;
                     };
@@ -2957,6 +2962,24 @@ pub fn admit_with_boundary(
                     sizing,
                     expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
                 });
+                let spark_pool = spark_pool::SparkPool::complete(
+                    cfg, inv, &plan, &layer_specs, swap.ranking.as_ref(),
+                )?;
+                // The current loader must have full backing on every rank. Never
+                // publish a proposed card-only assignment as confirmed ownership.
+                let caps = (0..inv.sparks)
+                    .map(|rank| {
+                        let id = format!("nemochonk.spark{rank}.experts.{pinned_p}");
+                        solved.facts.allocations.iter().find(|a| a.id == id)
+                            .map(|a| a.bytes).with_context(|| format!("missing {id}"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let complete = spark_pool.propose(&caps)?;
+                ensure!(
+                    complete.card_only.is_empty()
+                        && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
+                    "NemoChonk Spark expert charges must match complete backing"
+                );
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
                 return Ok(AdmittedFitq2Boundary {
                     settings: pass2_settings,
@@ -2964,6 +2987,7 @@ pub fn admit_with_boundary(
                     no_onboard,
                     encoder,
                     placement,
+                    spark_pool: Some(spark_pool),
                     partial_expert_cache: Some(Fitq2PartialCacheAdmission {
                         plan,
                         rtx_layers: all_rtx_layers,
