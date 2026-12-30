@@ -111,7 +111,7 @@ pub(super) fn strides(layout: &Layout, ranks: usize) -> impl Iterator<Item = usi
 }
 
 pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usize)>, native_mtp: bool)
-    -> Result<(Vec<(usize, usize)>, Option<Vec<NativeEntry>>)> {
+    -> Result<(Vec<(usize, usize)>, Option<Vec<NativeEntry>>, bool)> {
     let (target, native) = proposal(ranks, placement, native_mtp)?.map(|p| (p.entries, p.native_entries)).unwrap_or_default();
     let entries = select(layout, ranks, target);
     if entries.is_empty() && native_mtp {
@@ -120,12 +120,13 @@ pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usiz
         tracing::warn!(ranks, ?placement, "GLM-5.4 native MTP has no matching target trace, warming all target strides");
         let buckets = effective_zero_waste_row_buckets(layout.decode_rows);
         let shapes = strides(layout, ranks).flat_map(|columns| buckets.iter().map(move |&rows| (rows, columns))).collect();
-        return Ok((shapes, native));
+        let bootstrap = native.is_none();
+        return Ok((shapes, native, bootstrap));
     }
     if entries.is_empty() {
         tracing::warn!(ranks, ?placement, native_mtp, "GLM-5.4 has no matching graph trace, warming minimum target stride");
     }
-    Ok((with_baseline(layout, ranks, entries), native))
+    Ok((with_baseline(layout, ranks, entries), native, false))
 }
 
 fn with_baseline(layout: &Layout, ranks: usize, entries: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -213,8 +214,8 @@ mod tests {
     fn native_mtp_without_trace_warms_target_verify_through_the_context_cap() {
         let layout = Layout { history_pages: 271, context: 257 * PAGE_ROWS, topk: 2048, decode_rows: 64 };
         for (ranks, placement) in [(1, Some((2, 9))), (2, Some((4, 11)))] {
-            let (target, native) = plan(&layout, ranks, placement, true).unwrap();
-            assert!(native.is_none());
+            let (target, native, bootstrap) = plan(&layout, ranks, placement, true).unwrap();
+            assert!(bootstrap && native.is_none());
             let mut expected = std::collections::BTreeSet::new();
             for pages in 1..=257 {
                 for rows in effective_zero_waste_row_buckets(layout.decode_rows) {

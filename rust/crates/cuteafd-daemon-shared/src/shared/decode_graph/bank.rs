@@ -401,6 +401,11 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
         self.entries.insert(key, Entry { exec, cached: Some((id, pinned)), pinned_slot, token });
     }
 
+    pub(super) fn retain_during_prewarm(&self) -> Option<super::device::WarmBank> {
+        let binding = self.device.as_ref()?;
+        super::device::WarmBank::enter(&binding.cache, binding.bank)
+    }
+
     pub fn cache_attached(&self) -> bool { self.device.is_some() }
 
     /// This bank's site, device and currently attributed cycle, if attached:
