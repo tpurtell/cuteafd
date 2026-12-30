@@ -707,6 +707,16 @@ pub(crate) struct PlanArgs {
     /// charge the graph working set of the mode their engines resolve this to.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
+    /// KV tokens a request reserves past its prompt at admission and per top-up
+    /// (matches serving's `--kv-decode-reserve-chunk`, `KV_DECODE_RESERVE_CHUNK`;
+    /// default 16384).
+    #[arg(
+        long,
+        env = "CUTEAFD_KV_DECODE_RESERVE_CHUNK",
+        default_value_t = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub(crate) kv_decode_reserve_chunk: u64,
     /// Prefill arithmetic used by Qwen live-row qualification and placement.
     #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]
     pub(crate) prefill_packing: crate::shared::prefill_packing::PackingMode,

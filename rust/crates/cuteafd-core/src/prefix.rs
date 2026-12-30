@@ -16,6 +16,11 @@ use std::collections::BTreeMap;
 /// Shortest snapshot retained by the default host prefix tier.
 pub const DEFAULT_HOST_CACHE_MIN_TOKENS: u32 = 512;
 
+/// Default `--kv-decode-reserve-chunk` / `KV_DECODE_RESERVE_CHUNK` (tokens), shared by
+/// `cuteafd-engine::reserve::KvReserve`, offline planning, and Qwen4 MoE heads exact-row
+/// decode-graph reserve sizing.
+pub const DEFAULT_KV_DECODE_RESERVE_CHUNK: usize = 16_384;
+
 /// Bounded retained-prefix host quota, independent of currently free RAM.
 pub const fn default_host_cache_bytes(total: u64) -> u64 {
     let quarter = total / 4;

@@ -238,6 +238,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 expert_swap_boundary: args.expert_swap_boundary,
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
+                kv_decode_reserve_chunk: args.kv_decode_reserve_chunk,
                 prefill_rows: args.prefill_rows,
                 bf16_target_head: args.target_head.unwrap_or_else(crate::shared::target_head::TargetHead::configured).blas_head(true),
                 expert_usage: args.expert_usage.unwrap_or(true),
@@ -7125,6 +7126,7 @@ mod tests {
             exchange_f32: false,
             attention_placement: "auto".into(),
             context_tokens: Some(262144),
+            kv_decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             prefill_rows: 0, expert_usage: Some(false),
             prefill_waves: 0, prefill_span_rows: 0, decode_lanes: None,
             decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO, draft_length: None,
@@ -10904,7 +10906,27 @@ mod tests {
             let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
             let opts = options(&parsed).unwrap();
             assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, expected);
+            assert_eq!(
+                opts.layout.as_ref().unwrap().kv_decode_reserve_chunk,
+                cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+            );
         }
+
+        // CLI `--kv-decode-reserve-chunk` threads into `LayoutOptions` and rejects zero.
+        for chunk in [1_024u64, 4_096, 32_768] {
+            let text = chunk.to_string();
+            let cli = crate::cli::Cli::try_parse_from([
+                "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
+                "--kv-decode-reserve-chunk", &text,
+            ]).unwrap();
+            let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
+            let opts = options(&parsed).unwrap();
+            assert_eq!(opts.layout.as_ref().unwrap().kv_decode_reserve_chunk, chunk);
+        }
+        assert!(crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
+            "--kv-decode-reserve-chunk", "0",
+        ]).is_err());
 
         // Unsupported family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
         // rather than silently planning `off`.

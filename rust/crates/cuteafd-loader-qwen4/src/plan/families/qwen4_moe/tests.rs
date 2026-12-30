@@ -521,6 +521,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
                 host_cache_bytes: Some(0),
                 mount_mode: crate::placement::families::qwen4::moe_plan::MountMode::DirectMount,
                 kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             };
             let moe_budgets = || {
                 use cuteafd_loader_placement::placement::planner::{Baseline, Budget, Device, Domain, Location, Phase};
@@ -1379,6 +1380,40 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
             && measured_heads.unqualified_work_warnings.iter().all(|w| w.area != "decode_graph_reserve"),
         "heads exact-row plan at C=16, ctx=4096 must not emit decode_graph_reserve warning: {:?}",
         measured_heads.unqualified_work_warnings
+    );
+
+    // Custom `KV_DECODE_RESERVE_CHUNK` propagates through `LayoutOptions -> build_shape -> QwenMoe`
+    // and changes the admitted heads exact-row graph reserve at 64K context (`chunk=1024 < 16384 < 32768`).
+    let heads_graph_bytes = |chunk: u64| -> anyhow::Result<[u64; 2]> {
+        let mut opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+        let layout = opts.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 1;
+        layout.context_tokens = 65_536;
+        layout.kv_decode_reserve_chunk = chunk;
+        opts.draft_ownership = None;
+        let rep = input.plan(&opts)?;
+        assert!(rep.fits && rep.native_serving_admitted, "chunk={chunk}: {:?}", rep.hints);
+        let mem = rep.memory_layout.as_ref().expect("heads memory layout");
+        let graph_for = |gpu: u32| -> u64 {
+            mem.devices
+                .iter()
+                .find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx && d.index == gpu)
+                .expect("rtx device")
+                .items
+                .iter()
+                .filter(|item| item.group.contains("graph"))
+                .map(|item| item.bytes)
+                .sum()
+        };
+        Ok([graph_for(0), graph_for(1)])
+    };
+    let g_small = heads_graph_bytes(1_024)?;
+    let g_default = heads_graph_bytes(16_384)?;
+    let g_large = heads_graph_bytes(32_768)?;
+    assert!(
+        g_small[0] < g_default[0] && g_default[0] < g_large[0]
+            && g_small[1] < g_default[1] && g_default[1] < g_large[1],
+        "expected heads exact graph reserve to grow with KV_DECODE_RESERVE_CHUNK at 64K: small={g_small:?} default={g_default:?} large={g_large:?}"
     );
 
     for onboard in [0usize, 20] {
