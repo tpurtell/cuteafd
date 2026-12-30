@@ -34,6 +34,9 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000`. They carry no Engram tables: those come
   from the official checkpoint (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be
   downloaded too. `ENGRAM_PLACEMENT=spark` and split query/output projections are refused.
+- FITQ 2.0 packages of `1214`: `Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw` and
+  `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`. They run in INT8 for prefill and decode, with their own
+  Engram tables and vision tower, and draft with the official checkpoint's dSpark ([below](#fitq-20-drafter)).
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
   and activations with E4M3 group-16 scales). The coordinator sends BF16
   hidden rows; Sparks quantize each routed row to FP4 before the MMA.
@@ -176,6 +179,29 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 | `MAPPED_SCALE_PRELOAD_GIB` | `auto` (`8 GiB` scale-only cap when Engram stays `local` and host has ≥ `64 GB` RAM installed (`MemTotal ≥ 60 GiB`); `0` below `60 GiB` `MemTotal`) | Host-RAM preload policy (`auto`, `0`, or explicit GiB cap). `auto` preloads only separate split per-row scales up to `8 GiB` (`~5.72 GiB` official FP8+UE8M0, `~1.43 GiB` FITQ 2.0 `int8row`/`fq6`) into anonymous RAM (`ResidentBytes`) when Engram stays local and scales fit both the available host budget and remaining host RAM after fixed host owners and the resolved local host cache quota (never refusing a start or pushing `HOST_CACHE_PLACEMENT=auto` to Sparks); never promotes full row tables, stays `0` on interleaved `StridedPLE` tables, and lets `ENGRAM_PLACEMENT=auto` offload to Sparks (`preloaded_bytes=0`, staying mapped-only if a Spark later declines during startup). Explicit `0` disables preload; explicit positive `N` preloads scales or all tables (`≥ 189 GiB`). |
 | `HOST_CACHE_PLACEMENT` | `auto` (prefers coordinator-local pinned RAM whenever host admission fits `HOST_CACHE_BYTES` — local pinned RAM needs no network/RDMA traffic while matching Spark restore bandwidth, and Spark KV restores are not yet proven stall-free: earlier `1×6` runs restored 5 MiB at `21–23 GB/s`, while `#17665` observed a 124 ms stall on a 25 MiB `2×6` transfer, tracked separately; promotes to Spark `remote-arena/kv` when host admission cannot fit the quota locally, Spark attic fits after protecting `ENGRAM_PLACEMENT=auto`, all Spark peers share one coordinator RDMA endpoint, and every GPU passes `GpuLandingProbe::usable()`, emitting `[UNQUALIFIED_WORK]` `area="host_cache_placement"`) | Prefix-cache host tier placement (`auto`, `local`, `spark`). Explicit `local`/`spark` and `auto -> local` keep 2 device staging marks; `auto -> spark` reserves the full host-off device mark count (at least 2) so on live Spark setup or attach failure under `auto` (before Spark commit or after confirmed all-rank Spark cleanup), startup falls back cleanly to `off` (no host tier, retaining full GPU prefix snapshots, republishing `host-cache-placement=off`). Explicit `spark` preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`) and fails closed without Sparks, RDMA, usable GPUDirect dma-buf, sufficient Spark RAM, or live commit. |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
+
+## FITQ 2.0 drafter
+
+The packages store the dSpark drafter dequantized to BF16 (28.46 GB). The engine runs the drafter in the FP8 and MXFP4
+storage of the official checkpoint, so it takes it from there. Sampled weights of the two are the same numbers. The
+package's copy is neither read nor charged. Unset, `auto` and `dspark` all draft, on one and two RTX; `SPECULATOR=off`
+serves without.
+
+- The default source is `deepseek-ai/DeepSeek-V4.1-Flash-1214` at its pinned revision. `SPECULATOR_MODEL_ID` and
+  `SPECULATOR_MODEL_REVISION` name another one, which must store its dSpark as the official checkpoint does.
+- Five files (7.93 GB) are enough:
+
+  ```bash
+  hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 config.json model.safetensors.index.json \
+    model-00044-of-00048.safetensors model-00045-of-00048.safetensors model-00046-of-00048.safetensors \
+    --revision 8108c1f477ea07125394e8be834696f6f9b13cfe
+  ```
+
+- A missing file refuses the launch by name, before a restart stops anything. A drafter of another geometry is refused;
+  one whose norms differ from the package's own copy is reported in the log, since it was not trained for this target.
+- The drafter reads the target's embedding and vocabulary head, which these packages quantize, so its accept length can
+  differ from the official checkpoint's.
+- It loads by the route of its own snapshot, pushed or from the mount, whatever the package does.
 
 ## EXL3 fidelity
 

@@ -2247,18 +2247,15 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     mia_max, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MAX]
     assert mia_max["1rtx"]["status"] == "na"
     assert mia_max["2rtx"]["status"] == "current" and mia_max["2rtx"]["report"].endswith("-v41-flash-1214-exl3-max")
-    # #1625 / #1563: V4.1 FITQ 2.0 entries are target-only (SPECULATOR=off in entry["set"]),
-    # while the shared official min/max configs and FP8/EXL3 entries keep SPECULATOR=dspark.
+    # #1658: every V4.1 entry drafts with dSpark, the FITQ 2.0 ones with the official checkpoint's (the default source).
     v10_by_name = {entry["name"]: entry for entry in v10["entries"]}
     for name in (
         "v41-flash-1214-fitq2-2.60bpw-min",
         "v41-flash-1214-fitq2-2.60bpw-max",
         "v41-flash-1214-fitq2-3.25bpw-min",
         "v41-flash-1214-fitq2-3.25bpw-max",
+        "v41-flash-1214-min", "v41-flash-1214-max", "v41-flash-1214-exl3-max",
     ):
-        assert v10_by_name[name]["set"]["SPECULATOR"] == "off", name
-        assert _effective(v10_by_name[name], v10)["SPECULATOR"] == "off", name
-    for name in ("v41-flash-1214-min", "v41-flash-1214-max", "v41-flash-1214-exl3-max"):
         assert v10_by_name[name]["set"]["SPECULATOR"] == "dspark", name
         assert _effective(v10_by_name[name], v10)["SPECULATOR"] == "dspark", name
     for cfg_name in ("v41-flash-1214-min.config", "v41-flash-1214-max.config"):
