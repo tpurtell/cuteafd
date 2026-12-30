@@ -9317,6 +9317,39 @@ mod tests {
 
     /// `EXL3_DECODE` over every kind of launch (#1128): what decodes, why it's 16 bits where `auto` can't run int8, and
     /// that partial builds are refused. A setting by name starts or is refused.
+    // Until the whole MoE decode slot supports two INT8 launches, reject a wide
+    // request before auto can retry the core or the routed experts at 16 bits.
+    #[test]
+    fn fitq2_refuses_wide_decode_before_precision_and_paging_selection() -> Result<()> {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary::{Off, On, Static};
+        use cuteafd_loader_plan::plan::PlanError;
+
+        let snap = tempfile::tempdir()?;
+        let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        write_qwen4_fitq2_snapshot(snap.path(), &spec)?;
+        let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+        for boundary in [Off, Static, On] {
+            for request in [fitq_decode::Request::AUTO, fitq_decode::Request::INT8] {
+                let mut layout = make_layout_options(vec![96 << 30], 128 << 30, None);
+                layout.expert_swap_boundary = boundary;
+                layout.fitq_decode = request;
+                let mut options = PlanOptions {
+                    placement: ExpertPlacement::from_spark_ranks(2),
+                    fitq_decode: request,
+                    layout: Some(layout),
+                    ..Default::default()
+                };
+                for rows in [65, 128] {
+                    options.decode_rows = Some(rows);
+                    let error = input.plan(&options).unwrap_err();
+                    assert!(matches!(&error, PlanError::UnsupportedDecodeRows { value, capacity: 64, family, .. }
+                        if *value == rows && family == "qwen4_moe"), "{boundary:?} {request:?}: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn exl3_decode_runs_int8_by_default_and_refuses_partial_builds() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::{add_int8_decode_cores, add_int8_decode_experts,
