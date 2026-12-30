@@ -360,6 +360,54 @@ fn transfers_keep_the_pace_in_bytes_and_save_up_one_at_most() {
     }
 }
 
+#[test]
+fn waves_read_together_count_like_waves_one_by_one() {
+    let (mut single, mut block) = (UseWindow::new(1, 64), UseWindow::new(1, 64));
+    for waves in [1, 7, 60, 600, 2] {
+        // Expert 3 in every wave, expert 4 in half of them.
+        (0..waves).for_each(|wave| single.observe(0, 1, &[(3, 1), (4, wave % 2)]));
+        block.observe(0, waves, &[(3, waves), (4, waves / 2)]);
+        let (single, block) = (&single.layers[0], &block.layers[0]);
+        let near = |a: f64, b: f64, by: f64| (a - b).abs() < by;
+        assert!(near(single.waves, block.waves, 1e-9) && near(single.uses[3], block.uses[3], 1e-9), "{waves} waves");
+        assert!(near(single.uses[4], block.uses[4], 1.0), "{waves} waves: {} {}", single.uses[4], block.uses[4]);
+        assert!(near(block.uses[3], block.waves, 1e-9), "in every wave");
+    }
+    let before = (block.layers[0].waves, block.layers[0].uses[3]);
+    block.observe(0, 0, &[]);
+    assert_eq!(before, (block.layers[0].waves, block.layers[0].uses[3]), "no waves, no change");
+}
+
+#[test]
+fn a_failed_expert_stays_out_of_the_plans_for_five_seconds() {
+    let mut residency = residency(|_| 0, 1);
+    use_of(&mut residency, 200, &[40]);
+    plan(&mut residency, 0, &ALL);
+    assert_eq!(plan(&mut residency, 2 * SECOND_NS, &ALL), [(40, 0)]);
+    let at = 2 * SECOND_NS + 1;
+    assert_eq!(residency.take(at, at + 1).len(), 1);
+    use_of(&mut residency, 200, &[40, 41]);
+    residency.failed(at, 0, 40);
+    assert_eq!(plan(&mut residency, 4 * SECOND_NS, &ALL), [(41, 0)], "the others go on, its victim is free");
+    assert_eq!(plan(&mut residency, 6 * SECOND_NS, &ALL), [(41, 0)]);
+    assert_eq!(plan(&mut residency, 8 * SECOND_NS, &ALL).len(), 2);
+}
+
+#[test]
+fn a_swap_that_cannot_start_does_not_hold_up_the_others() {
+    let mut residency = residency(|_| 0, 1);
+    use_of(&mut residency, 200, &[40, 41, 42]);
+    plan(&mut residency, 0, &ALL);
+    let now = 2 * SECOND_NS;
+    let planned = plan(&mut residency, now, &ALL);
+    assert_eq!(planned.len(), 3);
+    let next = |residency: &mut Residency, refused: usize| residency.next(now, now + 9, |swap| swap.admit != refused);
+    assert_eq!(next(&mut residency, planned[0].0).map(|swap| swap.admit), Some(planned[1].0));
+    assert_eq!(residency.waiting(), 2);
+    assert_eq!(next(&mut residency, 64).map(|swap| swap.admit), Some(planned[0].0), "it kept its place");
+    assert!(next(&mut residency, planned[2].0).is_none());
+}
+
 // ---- Against the replay the rules were found with (`two4.py` of #1648, a small input).
 
 #[derive(serde::Deserialize)]
