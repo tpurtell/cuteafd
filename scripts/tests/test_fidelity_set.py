@@ -150,12 +150,14 @@ def test_repo_files_match_wire_free_recipe_and_exist_on_disk():
         assert resolved.is_file(), f"REPO_FILES entry missing on disk: {path}"
 
 
-@pytest.fixture
-def nemo_arm():
+@pytest.fixture(params=["flash", "nano"])
+def nemo_arm(request):
     import runpy
     sources = runpy.run_path(str(ROOT / "python/reference/families/nemochonk/sources.py"))
-    pin = dict(checkpoint=sources["CHECKPOINT"], snapshot_revision=sources["REVISION"],
-               tokenizer_sha256=sources["TEKKEN"], config_sha256=sources["PARAMS"], tokenizer_kind="tekken")
+    revision = sources["REVISION" if request.param == "flash" else "NANO_REVISION"]
+    checkpoint, params, _ = sources["CHECKPOINTS"][revision]
+    pin = dict(checkpoint=checkpoint, snapshot_revision=revision,
+               tokenizer_sha256=sources["TEKKEN"], config_sha256=params, tokenizer_kind="tekken")
     arm = dict(**pin, head="bf16",
                activations="family_native", kv="family_native", state="family_native",
                speculation=False, prefix_cache=False, core_view="original")

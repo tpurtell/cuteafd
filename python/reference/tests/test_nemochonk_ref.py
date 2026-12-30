@@ -1565,13 +1565,14 @@ def test_routed_branch_pieces_compose_forward_routed_in_any_row_split(variant: s
         assert torch.equal(mtp_layer.forward_ffn(mixed, mtp_layer.mlp.forward_routed(mtp_routed_in)), ffn_out)
 
 
-def test_flash_layer_major_f32_matches_whole_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("variant", ["flash", "nano"])
+def test_layer_major_f32_matches_whole_model(tmp_path, monkeypatch, variant):
     """Use the existing checkpoint generator to exercise the actual block bindings and head."""
     import json
     from families.nemochonk import golden
 
     monkeypatch.setattr(golden.layer_major, "DEVICE", "cpu")
-    raw = _tiny_params(variant="flash")
+    raw = _tiny_params(variant=variant)
     (tmp_path / "params.json").write_text(json.dumps(raw))
     source = NemoChonkForConditionalGeneration(NemoChonkConfig.from_dict(raw))
     _init_random_model(source, seed=400)
@@ -1581,6 +1582,7 @@ def test_flash_layer_major_f32_matches_whole_model(tmp_path, monkeypatch):
     (tmp_path / "consolidated.safetensors.index.json").write_text(
         json.dumps({"weight_map": {k: shard for k in tensors}}))
     family = golden.Family(tmp_path)
+    assert family.config.has_mxfp8_core == (variant == "nano") and family.config.core_numerics == "bf16"
     assert not family.config.dsa.fp8_indexer and not family.config.dsa.fp8_kv_cache
     whole = NemoChonkForCausalLM(family.config)
     whole.load_state_dict(source.language_model.state_dict())
@@ -1597,3 +1599,25 @@ def test_flash_layer_major_f32_matches_whole_model(tmp_path, monkeypatch):
         assert torch.equal(family.final(hidden[0]), expected)
         torch.testing.assert_close(family.official_final(hidden[0]), expected)
         family.release_final()
+
+
+def test_reference_sources_pin_both_official_checkpoints(tmp_path):
+    from families.nemochonk import golden, sources
+
+    assert [blocks for _, _, blocks in sources.CHECKPOINTS.values()] == [52, 40]
+    flash, nano = (sources.root_arithmetic(revision) for revision in sources.CHECKPOINTS)
+    assert "Flash" in flash["source"] and "Nano" in nano["source"] and "qscale_weight" in nano["arithmetic"]
+    with pytest.raises(ValueError, match="unknown NemoChonk snapshot revision"):
+        sources.root_arithmetic("0" * 40)
+    with pytest.raises(ValueError, match="unknown NemoChonk snapshot revision"):
+        sources.identity(tmp_path)
+    snapshot = tmp_path / sources.NANO_REVISION
+    snapshot.mkdir()
+    for name in ("params.json", "tekken.json"):
+        (snapshot / name).write_text("{}")
+    with pytest.raises(ValueError, match="NemoChonk-Nano-95B-A7B-Preview"):
+        sources.identity(snapshot)
+    family = object.__new__(golden.Family)
+    family.revision = sources.NANO_REVISION
+    assert family.provenance()["checkpoint"] == sources.NANO_CHECKPOINT
+    assert family.golden_meta()["root_arithmetic"] == nano

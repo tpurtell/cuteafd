@@ -1,4 +1,4 @@
-"""Layer-major F32 text reference for the official NemoChonk Flash checkpoint."""
+"""Layer-major F32 text reference for the official NemoChonk Flash and Nano checkpoints."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import layer_major
 import shape_invariant
 from families.nemochonk import config, model, ops
-from families.nemochonk.sources import CHECKPOINT, REVISION, identity
+from families.nemochonk.sources import CHECKPOINTS, REVISION, identity, root_arithmetic
 from fidelity_windows import load_set, validate_text_source, verify_snapshot
 
 EMBED = "tok_embeddings.weight"
@@ -31,15 +31,17 @@ class Family:
                            "same GDP chunk 64 and sparse MQA geometry")
     compare_official_head = True
 
-    def __init__(self, snapshot):
+    def __init__(self, snapshot, revision=REVISION):
+        self.revision = revision
         self.summary = model.verify_checkpoint_headers(snapshot)
         self.checkpoint = model.Checkpoint(snapshot)
         self.checkpoint.index = json.loads((snapshot / "consolidated.safetensors.index.json").read_bytes())["weight_map"]
         self.checkpoint.read_bytes = self.checkpoint.read_seconds = 0
         c = self.checkpoint.config
-        if (c.quantization or not c.packed_mxfp4_routed_experts
+        # Nano also stores scales for an optional MXFP8 core. The BF16 core never applies them.
+        if (c.core_numerics != "bf16" or not c.packed_mxfp4_routed_experts
                 or any(b.is_dsa and not b.has_indexer for b in c.blocks)):
-            raise ValueError("expected Flash BF16 core, MXFP4 experts and independent DSA indexers")
+            raise ValueError("expected BF16 core, MXFP4 experts and independent DSA indexers")
         # No dynamic activation, indexer or KV rounding in the F32 reference.
         self.config = replace(c, dsa=replace(c.dsa, fp8_indexer=False, fp8_kv_cache=False))
         self.layers = c.num_blocks
@@ -60,7 +62,7 @@ class Family:
                 "cudnn_tf32": torch.backends.cudnn.allow_tf32}
 
     def provenance(self):
-        return {"checkpoint": CHECKPOINT, "revision": REVISION,
+        return {"checkpoint": CHECKPOINTS[self.revision][0], "revision": self.revision,
                 **{Path(p).stem + "_sha256": layer_major.digest(p) for p in
                    (__file__, model.__file__, ops.__file__, config.__file__, layer_major.__file__, shape_invariant.__file__)}}
 
@@ -161,9 +163,7 @@ class Family:
 
     def golden_meta(self):
         return {"reference": "CuteAFD NemoChonk PyTorch reference, fixed-M128 linears, GDP chunk 64",
-                "root_arithmetic": {"source": "Official NemoChonk Flash consolidated BF16/MXFP4 weights",
-                    "arithmetic": "F32 upcast BF16 core and exact MXFP4 E2M1 x E8M0 expert dequantization. "
-                    "F32 activations, GDP, DSA indexer, KV, residuals and head. No TF32, MTP or cache."}}
+                "root_arithmetic": root_arithmetic(self.revision)}
 
 
 def main():
@@ -175,17 +175,18 @@ def main():
     parser.add_argument("--prefix-only", action="store_true")
     a = parser.parse_args()
     pin = identity(a.snapshot)
-    family = Family(a.snapshot)
-    if family.layers != 52:
-        parser.error("expected all 52 Flash blocks")
+    checkpoint, _, blocks = CHECKPOINTS[pin["snapshot_revision"]]
+    family = Family(a.snapshot, pin["snapshot_revision"])
+    if family.layers != blocks:
+        parser.error(f"expected all {blocks} blocks of {checkpoint}")
     if a.windows:
         panel = load_set(a.windows, family.name)
         validate_text_source(panel)
-        if panel["checkpoint"] != CHECKPOINT or panel["model"] != CHECKPOINT:
-            raise ValueError("requires NemoChonk Flash own-text panel")
+        if panel["checkpoint"] != checkpoint or panel["model"] != checkpoint:
+            raise ValueError(f"requires the own-text panel of {checkpoint}")
         if (verify_snapshot(panel, a.snapshot) != pin or panel.get("tokenizer_sha256") != pin["tokenizer_sha256"]
                 or any(panel.get("reference_snapshot", panel["generation_arm"]).get(k) != v for k, v in pin.items())):
-            raise ValueError("panel must bind the exact Flash tokenizer, revision and params")
+            raise ValueError("panel must bind the exact tokenizer, revision and params")
     if a.check_only:
         family.configure()
         for i in range(family.layers):

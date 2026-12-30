@@ -1486,16 +1486,16 @@ def main(argv=None):
     if not a.retokenize_text and any((a.legacy_source, a.legacy_source_sha256, a.legacy_source_revision)):
         p.error("legacy extension inputs require --retokenize-text")
     if a.family == "nemochonk":
-        from families.nemochonk.sources import CHECKPOINT, identity
-        if (a.backend != "probe" or a.checkpoint != CHECKPOINT or a.model != CHECKPOINT
-                or not a.legacy_reference or a.media_fixtures or a.pinned_text or a.retokenize_text):
-            p.error("NemoChonk requires the official Flash probe and a scored legacy reference")
+        from families.nemochonk.sources import identity
         pin = identity(a.tokenizer.parent)
+        if (a.backend != "probe" or a.checkpoint != pin["checkpoint"] or a.model != pin["checkpoint"]
+                or not a.legacy_reference or a.media_fixtures or a.pinned_text or a.retokenize_text):
+            p.error("NemoChonk requires the official checkpoint's probe and a scored legacy reference")
         legacy_input_doc = json.loads(a.legacy_reference.read_bytes())
         if (legacy_input_doc.get("schema") != "cuteafd.bench.reference/1"
                 or legacy_input_doc.get("tokenizer_sha256") != pin["tokenizer_sha256"]
                 or legacy_input_doc.get("source", {}).get("snapshot_identity") != pin):
-            p.error("expected a scored legacy reference from the pinned Flash checkpoint")
+            p.error("expected a scored legacy reference from the pinned NemoChonk checkpoint")
     if a.retokenize_text:
         from tokenizers import Tokenizer
         if (not a.source_tokenizer or not a.source_sha256 or a.pinned_text or a.media_fixtures
@@ -1544,9 +1544,9 @@ def main(argv=None):
     else:
         arm = json.loads(a.arm_manifest.read_text())
         if a.family == "nemochonk":
-            arm_policy(arm, CHECKPOINT)
+            arm_policy(arm, pin["checkpoint"])
             if any(arm.get(k, v) != v for k, v in pin.items()):
-                p.error("generation arm differs from the official Flash snapshot")
+                p.error("generation arm differs from the official NemoChonk snapshot")
             arm.update(pin)
         if a.family == "nemochonk" and a.recipe == "v2":
             probe = NemoChonkProbe(a.base_url, a.bench_token, a.timeout, arm, pin, a.topup_b)

@@ -65,6 +65,9 @@ pub const MUSE_GLIMMER_MANIFEST_SHA256: &str = "3796ceeb44bbe50f60b43e593d656eb7
 pub const NEMOCHONK_REVISION: &str = "66b91261e0ecf8ca6fd70165ef5657596fb8e43e";
 pub const NEMOCHONK_CONFIG: &str = "nemochonk-flash-v2_20261222_own-text-mxfp4-f32";
 pub const NEMOCHONK_MANIFEST_SHA256: &str = "1f1132ec0570ea5ef0671c01ffc2071392fa418543a94eae3972625d359f4931";
+pub const NEMOCHONK_NANO_REVISION: &str = "e6414089b5373c2cecf4fa58aa7a637b5831d686";
+pub const NEMOCHONK_NANO_CONFIG: &str = "nemochonk-nano-v2_20261230_own-text-mxfp4-f32";
+pub const NEMOCHONK_NANO_MANIFEST_SHA256: &str = "e788eaba28a82555d3f3ab710e2863aae22ab1a32de93782b81652d0a029e9c7";
 pub const GLM54_REVISION: &str = "662d576afa625bb1ba822b8bc27114dcfa8a429b";
 pub const GLM54_CONFIG: &str = "glm54-v2_20261224_own-text-bf16-f32";
 pub const GLM54_MANIFEST_SHA256: &str = "298ed90913f1c8c447718de1982261391701dd6aaf41864aa9da3c03dce7a9fa";
@@ -424,6 +427,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
         (MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG) => Some(MUSE_GLIMMER_MANIFEST_SHA256),
         (NEMOCHONK_REVISION, NEMOCHONK_CONFIG) => Some(NEMOCHONK_MANIFEST_SHA256),
+        (NEMOCHONK_NANO_REVISION, NEMOCHONK_NANO_CONFIG) => Some(NEMOCHONK_NANO_MANIFEST_SHA256),
         (GLM54_REVISION, GLM54_CONFIG) => Some(GLM54_MANIFEST_SHA256),
         (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG) => Some(MISTRAL_LARGE4_MANIFEST_SHA256),
         (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG) => Some(MINIMAX_M3_MANIFEST_SHA256),
@@ -1099,36 +1103,70 @@ fn ernie55_flash_reference_sources(provenance: &Value, manifest: &Value) -> bool
 
 pub(crate) const NEMOCHONK_ROOT: &str = "mistralai/NemoChonk-Flash-422B-A24B-Preview";
 const NEMOCHONK_ROOT_REVISION: &str = "418b84aa0a1f4c912fe220f544f515a44b259389";
+pub(crate) const NEMOCHONK_NANO_ROOT: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+const NEMOCHONK_NANO_ROOT_REVISION: &str = "734979ee6f2e51b194a223139ce58b00f7a6dde2";
+
+/// What differs between the published references of the two official checkpoints.
+struct NemochonkRoot {
+    id: &'static str,
+    revision: &'static str,
+    params_sha256: &'static str,
+    layers: usize,
+    harness_commit: &'static str,
+    golden_sha256: &'static str,
+    layer_major_sha256: &'static str,
+}
+
+const NEMOCHONK_ROOTS: [NemochonkRoot; 2] = [
+    NemochonkRoot {
+        id: NEMOCHONK_ROOT,
+        revision: NEMOCHONK_ROOT_REVISION,
+        params_sha256: "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65",
+        layers: 52,
+        harness_commit: "a15d08b42a7141836e548e0e3550c6791dcc0b1e",
+        golden_sha256: "a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b",
+        layer_major_sha256: "2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d",
+    },
+    NemochonkRoot {
+        id: NEMOCHONK_NANO_ROOT,
+        revision: NEMOCHONK_NANO_ROOT_REVISION,
+        params_sha256: "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+        layers: 40,
+        harness_commit: "6e083d862e5292971f5f0d23a9460fa08c9f0678",
+        golden_sha256: "7d9ce4fada8f74d1907c0ac00bedc6b4ee5a21489dcd575cff56b5b6cc404bc9",
+        layer_major_sha256: "c3895c68bb873b1776fb202346cf09519ba26fa49037437217e33a2434b19588",
+    },
+];
 
 /// The standalone reference runs BF16 core and MXFP4 routed weights in F32.
 /// The source config pin names config.py. The snapshot config pin names params.json.
 fn nemochonk_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    let Some(root) = NEMOCHONK_ROOTS.iter().find(|root| manifest["root_checkpoint"]["id"] == root.id) else { return false };
     let identity = &provenance["snapshot_identity"];
     let source = &provenance["source_pin"];
     let gates = &provenance["gates"];
     let forward = &provenance["official_forward"];
     let files = [
         ("config_sha256", "cbf5cbffefc5f4a2da0ce7c54ff6f325e19d23b4aa36a028c25d3697aae4cc70"),
-        ("golden_sha256", "a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b"),
-        ("layer_major_sha256", "2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d"),
+        ("golden_sha256", root.golden_sha256),
+        ("layer_major_sha256", root.layer_major_sha256),
         ("model_sha256", "eea04ec470493ffba9be978fc979c516b55a16010d9eaa5ee000caf68ec01dd7"),
         ("ops_sha256", "024d238fa163e4f86aadf3b531acc447017c3fdc998712a66d3a3a58027fc710"),
         ("shape_invariant_sha256", "c53d3932e2cb4d1d010c984320dc9f39544923071bf6864db8468f40ea0eaf03"),
     ];
-    manifest["root_checkpoint"]["id"] == NEMOCHONK_ROOT
-        && manifest["root_checkpoint"]["revision"] == NEMOCHONK_ROOT_REVISION
-        && manifest["checkpoint"] == NEMOCHONK_ROOT && manifest["vocab"] == 262144
+    manifest["root_checkpoint"]["revision"] == root.revision
+        && manifest["checkpoint"] == root.id && manifest["vocab"] == 262144
         && identity["tokenizer_kind"] == "tekken"
         && identity["tokenizer_sha256"] == "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
-        && identity["config_sha256"] == "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65"
-        && source["checkpoint"] == NEMOCHONK_ROOT && source["revision"] == NEMOCHONK_ROOT_REVISION
+        && identity["config_sha256"] == root.params_sha256
+        && source["checkpoint"] == root.id && source["revision"] == root.revision
         && files.iter().all(|(key, digest)| source[*key] == *digest)
-        && provenance["harness_commit"] == "a15d08b42a7141836e548e0e3550c6791dcc0b1e"
+        && provenance["harness_commit"] == root.harness_commit
         && gates["fixed_rows"] == 128 && gates["arithmetic"]["dtype"] == "float32"
         && gates["arithmetic"]["matmul_precision"] == "highest"
         && gates["arithmetic"]["torch_matmul_tf32"] == false && gates["arithmetic"]["cudnn_tf32"] == false
         && gates["official_forward"] == *forward && forward["passed"] == true
-        && forward["layers"].as_array().is_some_and(|layers| layers.len() == 52)
+        && forward["layers"].as_array().is_some_and(|layers| layers.len() == root.layers)
         && forward["top1"].as_f64().is_some_and(|x| (0.99..=1.0).contains(&x))
         && forward["kl"].as_f64().is_some_and(|x| (0.0..=1e-4).contains(&x))
         && forward["relative_logit_l2"].as_f64().is_some_and(|x| (0.0..=0.01).contains(&x))
@@ -3804,24 +3842,116 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_reference_refuses_the_other_checkpoints_evidence() {
+        // What the two published datasets record, each value under every path that repeats it.
+        const ID: &[&str] = &["/manifest/root_checkpoint/id", "/manifest/checkpoint",
+            "/qualification/reference_provenance/snapshot_identity/checkpoint",
+            "/qualification/prefix_qualification/snapshot_identity/checkpoint",
+            "/qualification/reference_provenance/source_pin/checkpoint"];
+        const REVISION: &[&str] = &["/manifest/root_checkpoint/revision",
+            "/qualification/reference_provenance/snapshot_identity/snapshot_revision",
+            "/qualification/prefix_qualification/snapshot_identity/snapshot_revision",
+            "/qualification/reference_provenance/source_pin/revision"];
+        const PARAMS: &[&str] = &["/qualification/reference_provenance/snapshot_identity/config_sha256",
+            "/qualification/prefix_qualification/snapshot_identity/config_sha256"];
+        const LAYERS: &[&str] = &["/qualification/reference_provenance/official_forward/layers",
+            "/qualification/reference_provenance/gates/official_forward/layers"];
+        const HARNESS: &[&str] = &["/qualification/reference_provenance/harness_commit"];
+        const GOLDEN: &[&str] = &["/qualification/reference_provenance/source_pin/golden_sha256"];
+        const LAYER_MAJOR: &[&str] = &["/qualification/reference_provenance/source_pin/layer_major_sha256"];
+        let layers = |n: usize| json!((0..n).map(|layer| json!({"layer": layer})).collect::<Vec<_>>());
+        let flash = [
+            (ID, json!("mistralai/NemoChonk-Flash-422B-A24B-Preview")),
+            (REVISION, json!("418b84aa0a1f4c912fe220f544f515a44b259389")),
+            (PARAMS, json!("3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65")),
+            (LAYERS, layers(52)),
+            (HARNESS, json!("a15d08b42a7141836e548e0e3550c6791dcc0b1e")),
+            (GOLDEN, json!("a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b")),
+            (LAYER_MAJOR, json!("2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d")),
+        ];
+        let nano = [
+            (ID, json!("mistralai/NemoChonk-Nano-95B-A7B-Preview")),
+            (REVISION, json!("734979ee6f2e51b194a223139ce58b00f7a6dde2")),
+            (PARAMS, json!("71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297")),
+            (LAYERS, layers(40)),
+            (HARNESS, json!("6e083d862e5292971f5f0d23a9460fa08c9f0678")),
+            (GOLDEN, json!("7d9ce4fada8f74d1907c0ac00bedc6b4ee5a21489dcd575cff56b5b6cc404bc9")),
+            (LAYER_MAJOR, json!("c3895c68bb873b1776fb202346cf09519ba26fa49037437217e33a2434b19588")),
+        ];
+        // The evidence that both references share.
+        let (mut qualification, mut manifest) = kimi_reference_qualification();
+        manifest["family"] = json!("nemochonk");
+        manifest["vocab"] = json!(262144);
+        qualification["prefix_qualification"]["vocab"] = json!(262144);
+        for path in ["reference_provenance", "prefix_qualification"] {
+            let identity = &mut qualification[path]["snapshot_identity"];
+            identity["tokenizer_kind"] = json!("tekken");
+            identity["tokenizer_sha256"] = json!("27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c");
+        }
+        let provenance = &mut qualification["reference_provenance"];
+        provenance["source_pin"] = json!({"checkpoint": null, "revision": null, "golden_sha256": null, "layer_major_sha256": null,
+            "config_sha256": "cbf5cbffefc5f4a2da0ce7c54ff6f325e19d23b4aa36a028c25d3697aae4cc70",
+            "model_sha256": "eea04ec470493ffba9be978fc979c516b55a16010d9eaa5ee000caf68ec01dd7",
+            "ops_sha256": "024d238fa163e4f86aadf3b531acc447017c3fdc998712a66d3a3a58027fc710",
+            "shape_invariant_sha256": "c53d3932e2cb4d1d010c984320dc9f39544923071bf6864db8468f40ea0eaf03"});
+        provenance["harness_commit"] = Value::Null;
+        provenance["official_forward"] = json!({"passed": true, "top1": 1.0, "kl": 1.0e-10, "relative_logit_l2": 2.3e-6, "layers": null});
+        provenance["gates"] = json!({"fixed_rows": 128, "official_forward": provenance["official_forward"],
+            "arithmetic": {"dtype": "float32", "matmul_precision": "highest", "torch_matmul_tf32": false, "cudnn_tf32": false}});
+        manifest["checkpoint"] = Value::Null;
+        let shared = json!({"manifest": manifest, "qualification": qualification});
+        let set = |evidence: &mut Value, paths: &[&str], value: &Value| for path in paths {
+            *evidence.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = value.clone();
+        };
+        let label = |evidence: &Value| qualification_label(&evidence["qualification"], &evidence["manifest"]);
+        for (own, other) in [(&flash, &nano), (&nano, &flash)] {
+            let mut evidence = shared.clone();
+            for (paths, value) in own { set(&mut evidence, paths, value); }
+            assert_eq!(label(&evidence).unwrap(), "reference", "{}", own[0].1);
+            let refused = |paths: &[&str], value: &Value| {
+                let mut changed = evidence.clone();
+                set(&mut changed, paths, value);
+                let error = label(&changed).expect_err(&format!("{} accepted {paths:?} of the other checkpoint", own[0].1));
+                // The checkpoint rule itself refused it, not a check of the evidence against itself.
+                assert_eq!(error.to_string(), "incomplete reference-only provenance", "{paths:?}");
+            };
+            for (paths, value) in other { refused(paths, value); }
+            // The source pin alone may name the other checkpoint, too.
+            for (paths, value) in &other[..2] { refused(&paths[paths.len() - 1..], value); }
+        }
+    }
+
+    #[test]
     #[ignore = "requires the locally staged NemoChonk Flash reference"]
     fn prepared_nemochonk_reference() {
-        let root = PathBuf::from(std::env::var_os("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG").unwrap());
+        check_prepared_nemochonk("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG",
+            (NEMOCHONK_REVISION, NEMOCHONK_CONFIG, NEMOCHONK_MANIFEST_SHA256), 38, [13900, 13722]);
+    }
+
+    #[test]
+    #[ignore = "requires the locally staged NemoChonk Nano reference"]
+    fn prepared_nemochonk_nano_reference() {
+        check_prepared_nemochonk("CUTEAFD_NEMOCHONK_NANO_REFERENCE_CONFIG",
+            (NEMOCHONK_NANO_REVISION, NEMOCHONK_NANO_CONFIG, NEMOCHONK_NANO_MANIFEST_SHA256), 32, [10982, 10693]);
+    }
+
+    fn check_prepared_nemochonk(variable: &str, (revision, config, sha256): (&str, &str, &str), half: usize, generated: [usize; 2]) {
+        let root = PathBuf::from(std::env::var_os(variable).unwrap());
         let bytes = std::fs::read(root.join("manifest.json")).unwrap();
-        assert_eq!(digest(&bytes), NEMOCHONK_MANIFEST_SHA256);
-        assert_eq!(pinned_manifest_sha256(REPOSITORY, NEMOCHONK_REVISION, NEMOCHONK_CONFIG), Some(NEMOCHONK_MANIFEST_SHA256));
+        assert_eq!(digest(&bytes), sha256);
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, revision, config), Some(sha256));
         let manifest: Value = serde_json::from_slice(&bytes).unwrap();
         let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
         let reference = load(&root, &manifest).unwrap();
-        assert_eq!(reference.windows.len(), 76);
+        assert_eq!(reference.windows.len(), 2 * half);
         assert_eq!(quick_windows(&reference).unwrap().len(), 8);
-        for (shape, expected) in [("decode", 13900), ("prefill", 13722)] {
+        for (shape, expected) in ["decode", "prefill"].into_iter().zip(generated) {
             let windows = standard_windows(&reference, shape, true).unwrap();
-            assert_eq!(windows.len(), 38);
-            let generated = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
+            assert_eq!(windows.len(), half);
+            let rows = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
                 .filter(|role| *role == "gen").count();
-            assert_eq!(generated, expected);
+            assert_eq!(rows, expected);
         }
         for field in ["source_pin/shape_invariant_sha256", "gates/arithmetic/torch_matmul_tf32",
             "snapshot_identity/tokenizer_kind", "official_forward/passed", "harness_commit"] {
@@ -4435,6 +4565,7 @@ mod tests {
             (KIMI_K3_REVISION, KIMI_K3_CONFIG),
             (KIMI_K31_REVISION, KIMI_K31_CONFIG),
             (NEMOCHONK_REVISION, NEMOCHONK_CONFIG),
+            (NEMOCHONK_NANO_REVISION, NEMOCHONK_NANO_CONFIG),
             (GLM54_REVISION, GLM54_CONFIG),
             (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG),
             (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),

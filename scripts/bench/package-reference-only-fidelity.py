@@ -369,8 +369,9 @@ def reference_precision(meta, panel):
             raise ValueError('invalid Ling-3.3 root arithmetic')
         return 'official FP8 block-128 release (F32 computation with BF16 M-RoPE phases)'
     if panel.get('family') == 'nemochonk':
-        if meta.get('root_arithmetic') != golden_root('nemochonk'):
-            raise ValueError('invalid NemoChonk Flash root arithmetic')
+        from families.nemochonk.sources import root_arithmetic
+        if meta.get('root_arithmetic') != root_arithmetic(meta['snapshot_identity']['snapshot_revision']):
+            raise ValueError('invalid NemoChonk root arithmetic')
         return 'official BF16 core and MXFP4 routed experts (F32 computation)'
     # Its golden module imports Torch, so it stays out of ROOT_PRECISIONS, which every family walks through.
     if panel.get('family') == 'glm54':

@@ -227,7 +227,10 @@ For arm A (candidate) and B (checkpoint precision) scored on the same set:
 The bar is evaluated on `gen` positions (assistant reasoning, content, tool
 calls). `ctx` positions (system, user, tool results, pasted code) are scored
 and reported per bucket; they measure context modeling and long-context
-numerics but are not what the engine emits.
+numerics but are not what the engine emits. KL and top-1 on these non-answer
+rows do not measure a quant: on NemoChonk Nano, PyTorch at BF16 with an FP8 KV
+cache reached a KL of up to about 1.7 nat against its own F32 run there. The
+engine's KL on the answer rows of the same set was 0.004.
 
 Both paths matter. The decode-shaped pass (verify steps of ≤ 8 rows, as
 `probe::score` does today) is the primary bar because C1 decode is the
