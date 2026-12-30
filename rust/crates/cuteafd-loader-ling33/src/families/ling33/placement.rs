@@ -1167,7 +1167,9 @@ impl Ling33Inputs {
             true,
             maximum,
         ));
-        let streams = 3 + u64::from(self.gpus() == 2) + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;
+        // The online expert cache repacks on a stream of its own (`experts/cache`).
+        let streams = 3 + u64::from(self.gpus() == 2) + cuteafd_loader_placement::push_load::COPY_STREAMS as u64
+            + u64::from(gpu == 0 && self.partial_expert_cache.as_ref().is_some_and(|pc| pc.online.is_some()));
         out.extend(physical_allowance(
             location,
             cuda_stream_slab_bytes(streams)?,
