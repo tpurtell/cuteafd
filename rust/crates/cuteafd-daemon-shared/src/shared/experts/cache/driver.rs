@@ -12,9 +12,9 @@ use super::{
     WaveRouteObserver,
 };
 use crate::shared::experts::{exl3::fitq2::residency_for_fitq2_layer, pull::now_ns, pull_attach};
-use crate::shared::memory::{HostAllocation, Tag};
+use crate::shared::memory::{device::Allocation, HostAllocation, Tag};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{CuteafdHostBuffer, NativeLibrary};
+use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
     V41Exl3Layer,
@@ -85,6 +85,16 @@ pub struct ExpertMapState {
     pub host: BTreeMap<usize, String>,
     /// What the card holds; empty if not asked for.
     pub card: BTreeMap<usize, String>,
+}
+
+/// The `bytes` of one table at `offset` of `bitsets`.
+fn table_at(bitsets: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
+    ensure!(
+        offset.checked_add(bytes).is_some_and(|end| end <= bitsets.bytes),
+        "expert bitset of {bytes} B at {offset} outside its buffer of {} B",
+        bitsets.bytes
+    );
+    Ok(CuteafdDeviceBuffer { ptr: bitsets.ptr.wrapping_byte_add(offset), bytes, ..bitsets })
 }
 
 /// Reusable online step-boundary expert swap driver for one single-GPU coordinator lane.
@@ -421,14 +431,18 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     /// The map for diagnosis, read without moving it. Tables on the card change only in `begin_step`, so after a step
-    /// they are the ones it used. `bitsets` is the buffer of `begin_step`. With `card` its stream must be drained;
-    /// without, this reads host memory only and waits for nothing.
+    /// they are the ones it used. `bitsets` owns the buffer of `begin_step`; one that does not hold every table is
+    /// refused. With `card` this waits for all work on that card, then reads the tables there; without, it reads host
+    /// memory only and waits for nothing.
     pub fn map_state(
         &self,
-        bitsets: cuteafd_ffi::CuteafdDeviceBuffer,
+        bitsets: &Allocation<'_>,
         share: Option<&PrefillShare>,
         card: bool,
     ) -> Result<ExpertMapState> {
+        if card {
+            bitsets.device.run(|| self.library.cuda_device_synchronize())?;
+        }
         let t = self.coordinator.telemetry();
         let mut state = ExpertMapState {
             epoch: t.current_epoch,
@@ -446,20 +460,21 @@ impl<'a> OnlineStepDriver<'a> {
             let mut bits = vec![0u8; resident.bitset_bytes()];
             resident.write_bitset_le(&mut bits)?;
             let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
-            let at = |offset| bitsets.ptr.wrapping_byte_add(offset);
-            let mut tables = vec![(descriptor, slots), (at(resident.bitset_device_offset), bits)];
-            tables.extend(prefill.map(|(offset, table)| (at(offset), table)));
+            let at = |offset, table: &[u8]| table_at(bitsets.buffer, offset, table.len()).with_context(|| format!("layer {layer}"));
+            // The upload at startup checked that the descriptor table holds this many bytes.
+            let descriptor = CuteafdDeviceBuffer { ptr: descriptor, bytes: slots.len(), ..bitsets.buffer };
+            let mut tables = vec![(descriptor, slots), (at(resident.bitset_device_offset, &bits)?, bits)];
+            if let Some((offset, table)) = prefill {
+                tables.push((at(offset, &table)?, table));
+            }
             let (mut host, mut held) = (Sha256::new(), Sha256::new());
-            for (ptr, table) in tables {
+            for (source, table) in tables {
                 host.update(&table);
                 if !card {
                     continue;
                 }
                 let mut read = vec![0u8; table.len()];
-                self.library.copy_d2h_quiescent(
-                    &mut read,
-                    cuteafd_ffi::CuteafdDeviceBuffer { ptr, bytes: table.len(), ..bitsets },
-                )?;
+                bitsets.device.run(|| self.library.copy_d2h_quiescent(&mut read, source))?;
                 held.update(&read);
             }
             let hex = |hash: Sha256| hash.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -784,5 +799,17 @@ impl Drop for OnlineStepDriver<'_> {
             "EXPERT_SWAP_BOUNDARY=on driver drop summary"
         );
         // `self.step_events` (`StepEventRing`) destroys all CUDA ordering events automatically on drop.
+    }
+}
+
+#[test]
+fn a_bitset_table_lies_inside_its_buffer() {
+    let bitsets = CuteafdDeviceBuffer { ptr: 4096 as *mut c_void, bytes: 32, ..Default::default() };
+    for (offset, bytes) in [(0, 16), (16, 16), (0, 32)] {
+        let table = table_at(bitsets, offset, bytes).unwrap();
+        assert_eq!((table.ptr as usize, table.bytes), (4096 + offset, bytes));
+    }
+    for (offset, bytes) in [(16, 17), (24, 16), (33, 0), (usize::MAX - 7, 16)] {
+        assert!(table_at(bitsets, offset, bytes).is_err(), "{bytes} B at {offset}");
     }
 }

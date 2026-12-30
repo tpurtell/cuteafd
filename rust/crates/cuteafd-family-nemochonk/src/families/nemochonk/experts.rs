@@ -2278,7 +2278,7 @@ impl<'a> RoutedExperts<'a> {
     pub fn expert_map_state(&self, card: bool) -> Result<Option<ExpertMapState>> {
         let Some(partial) = &self.partial else { return Ok(None) };
         let Some(online) = &partial.online else { return Ok(None) };
-        online.map_state(partial.bitsets.buffer, partial.prefill.as_ref().map(|p| &p.share), card).map(Some)
+        online.map_state(&partial.bitsets, partial.prefill.as_ref().map(|p| &p.share), card).map(Some)
     }
 
     /// Whether a prefill wave of any layer may use card slots of partial layers (#1645).
@@ -3541,9 +3541,10 @@ mod tests {
             reference_off_arena_bytes: 0,
         };
         let int8 = fitq_prefill::Policy::Int8;
+        // INT8 last: its online case ends with a card that runs its work late, for the rest of the process.
         for (programs, export) in [
-            (RoutedPrograms { prefill: int8, decode: int8, c6_decode: false }, "m64-a8-decode"),
             (RoutedPrograms::from(fitq_prefill::Policy::Exact), "m80"),
+            (RoutedPrograms { prefill: int8, decode: int8, c6_decode: false }, "m64-a8-decode"),
         ] {
             let package = tempfile::tempdir_in(fixture.directory())?;
             let root = package.path().join("rtx-tp1");
@@ -3748,6 +3749,21 @@ mod tests {
                     set?;
                     let map = experts.expert_map_state(true)?.unwrap();
                     assert_ne!(map.host, map.card, "{label}: the card still has the old set");
+                    // A buffer that ends inside the prefill table, or inside the resident one, is refused before any read.
+                    {
+                        let partial = experts.partial.as_ref().unwrap();
+                        let (driver, share) = (partial.online.as_ref().unwrap(), &partial.prefill.as_ref().unwrap().share);
+                        let table = total.div_ceil(64) * 8;
+                        for (bytes, share, fits) in
+                            [(2 * table, Some(share), true), (2 * table - 1, Some(share), false), (table, None, true), (table - 1, None, false)]
+                        {
+                            let bitsets = Allocation::new(device, bytes, Tag::workspace("test"))?;
+                            for card in [false, true] {
+                                let state = driver.map_state(&bitsets, share, card);
+                                assert_eq!(state.is_ok(), fits, "{label}: {bytes} B, card={card}");
+                            }
+                        }
+                    }
                     wave(&mut experts, &held, &format!("{label}, before the boundary"))?;
                     step(&mut experts)?;
                     wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, one expert"))?;
@@ -3791,6 +3807,13 @@ mod tests {
                     experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1])))?;
                     step(&mut experts)?;
                     wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, after failures"))?;
+
+                    // The tables of the last step are still on their way to the card: reading the card waits for them.
+                    fixture.queued_experts(&library)?;
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&held))?;
+                    step(&mut experts)?;
+                    let state = experts.expert_map_state(true)?.unwrap();
+                    assert_eq!(state.host, state.card, "{label}: read before the copies ended");
                 }
                 assert_eq!(decode_hits(), before, "split prefill waves count in decode's hit rate");
             }
