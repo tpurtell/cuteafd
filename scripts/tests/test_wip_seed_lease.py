@@ -48,6 +48,10 @@ if "hold" in args:
     if counted:
         res_list = [host, f"{host}-gpu"] if (os.environ.get("COMPANION_GPU") == "1" and host in ("kakapo", "cassowary")) else [host]
         grant.update(resources=res_list,granted_locks=res_list,pool_grants={"sparks":[host]})
+        if os.environ.get("SLOTS_MODE") == "partial" and host in ("kakapo", "cassowary"):
+            grant["slots"] = {host: [0], f"{host}-gpu": [0]}
+        elif os.environ.get("SLOTS_MODE") == "full" and host in ("kakapo", "cassowary"):
+            grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [0]}
         if os.environ.get("BAD_GRANT")=="pool": grant["pool_grants"]["sparks"]=["dodo"]
     if os.environ.get("BAD_GRANT")=="1": grant["host"]="foreign"
     ready=pathlib.Path(args[args.index("--ready-file")+1])
@@ -608,10 +612,14 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
         "HOME": str(tmp_path),
     }
     if "allocatable = true" in safe_toml:
-        subprocess.run(
+        en = subprocess.run(
             [str(ps_bin), "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
             env=base_env, capture_output=True, text=True, check=False,
         )
+        if en.returncode != 0:
+            detail = (en.stderr or en.stdout or "").lower()
+            if not (en.returncode == 2 and "pool-mode" in detail and "unrecognized subcommand" in detail):
+                raise AssertionError(f"pool-mode enable failed (rc={en.returncode}): {en.stderr or en.stdout}")
 
     gpu_ready = tmp_path / "gpu0.ready"
     hol_ready = tmp_path / "hol.ready"
@@ -807,10 +815,14 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
         "CUTEAFD_WIP_SEED_MAX_RUN_S": "6",
     }
     if "allocatable = true" in safe_toml:
-        subprocess.run(
+        en = subprocess.run(
             [str(ps_bin), "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
             env=base_env, capture_output=True, text=True, check=False,
         )
+        if en.returncode != 0:
+            detail = (en.stderr or en.stdout or "").lower()
+            if not (en.returncode == 2 and "pool-mode" in detail and "unrecognized subcommand" in detail):
+                raise AssertionError(f"pool-mode enable failed (rc={en.returncode}): {en.stderr or en.stdout}")
     real_prelude = (
         PRELUDE
         .replace('peerswarm_bin() { command -v peerswarm; }', f'peerswarm_bin() {{ echo "{ps_bin}"; }}')
@@ -921,7 +933,9 @@ wip_read_seed_artifact slots/target/receipt "$state_dir/receipt"
 
 
 @pytest.mark.parametrize("overrides", [{"DENIED": "sparks:1"}, {"BAD_GRANT": "pool"},
-                                       {"BAD_GRANT": "1"}, {"WINNER": "maxq"}])
+                                       {"BAD_GRANT": "1"}, {"WINNER": "maxq"},
+                                       {"WINNER": "kakapo"}, {"WINNER": "cassowary"},
+                                       {"WINNER": "kakapo", "COMPANION_GPU": "1", "SLOTS_MODE": "partial"}])
 def test_invalid_counted_grant_cannot_start_setup(fixture, overrides):
     result, trace = run(fixture, 'wip_prepare_seed_access\nssh "$seed_host" setup',
                         REQUESTED="moa", **overrides)
@@ -931,17 +945,19 @@ def test_invalid_counted_grant_cannot_start_setup(fixture, overrides):
     assert not Path(fixture[0]["ACTIVE"]).exists()
 
 
-def test_counted_fabric_grant_accepts_kakapo_with_companion_gpu_lock(fixture):
-    """#1681: sparks:1 granting kakapo with companion [kakapo, kakapo-gpu] succeeds cleanly."""
-    result, trace = run(fixture, r'''
+@pytest.mark.parametrize("winner", ["kakapo", "cassowary"])
+def test_counted_fabric_grant_accepts_seed_with_companion_gpu_and_full_slots(fixture, winner):
+    """#1681 R2 Finding 2: sparks:1 granting kakapo/cassowary requires [host, host-gpu] (and all 3 slots when reported),
+    while host-only grants for dedicated Sparks (ostrich..moa) continue to succeed."""
+    result, trace = run(fixture, f'''
 trap wip_build_resource_release EXIT
 wip_prepare_seed_access
-[[ "$seed_host" == kakapo && "$wip_counted_seed" == kakapo ]]
+[[ "$seed_host" == {winner} && "$wip_counted_seed" == {winner} ]]
 ssh "$seed_host" setup
 wip_build_resource_release explicit
-''', REQUESTED="ostrich", WINNER="kakapo", COMPANION_GPU="1")
+''', REQUESTED="ostrich", WINNER=winner, COMPANION_GPU="1", SLOTS_MODE="full")
     assert result.returncode == 0, (result.stderr, trace)
-    assert trace[:4] == ["request sparks:1", "grant kakapo", "ssh kakapo setup", "release kakapo"]
+    assert trace[:4] == ["request sparks:1", f"grant {winner}", f"ssh {winner} setup", f"release {winner}"]
 
 
 def test_counted_distribution_rejects_replaced_slot_and_stops_seed(fixture):

@@ -30,6 +30,7 @@ FABRIC_SPARK_HOSTS = (*SINGLE_SLOT_SPARK_HOSTS, *LAN_SEEDS)
 DEDICATED_SPARK_HOSTS = ('rhea', 'moa', *LAN_SEEDS)
 ALL_SPARK_HOSTS = FABRIC_SPARK_HOSTS
 SEED_GPUS = tuple(f'{seed}-gpu' for seed in LAN_SEEDS)  # one slot each; the seed locks count builds
+DEFAULT_RESOURCE_CAPACITIES = {seed: 3 for seed in LAN_SEEDS}
 GPU_LOCKS = ('gpu0', 'gpu1')
 POOL_LIMITS = {'sparks': 8, 'gpu': 2}
 POOL_ORDER = ('sparks', 'gpu')
@@ -239,8 +240,252 @@ def held_locks(env: Mapping[str, str] | None = None) -> list[str]:
     return tokens
 
 
+def resource_capacity(name: str, root: Path | None = None) -> int:
+    """Return configured slot capacity for `name` from `peerswarm.toml`, failing closed for LAN_SEEDS."""
+    cfg_path = (root or repo_root()) / 'peerswarm.toml'
+    if cfg_path.is_file():
+        try:
+            data = tomllib.loads(cfg_path.read_text(encoding='utf-8'))
+            resources = data.get('resources') if isinstance(data, Mapping) else None
+            defs = resources.get('definitions') if isinstance(resources, Mapping) else None
+            entry = defs.get(name) if isinstance(defs, Mapping) else None
+            if isinstance(entry, Mapping):
+                cap = entry.get('capacity')
+                if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
+                    return cap
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            pass
+    return DEFAULT_RESOURCE_CAPACITIES.get(name, 1)
+
+
+def _proc_ppid(pid: int) -> int | None:
+    try:
+        raw = Path(f'/proc/{int(pid)}/stat').read_bytes()
+        return int(raw.rsplit(b')', 1)[-1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _ancestor_pids() -> set[int]:
+    ancestors: set[int] = set()
+    pid: int | None = os.getpid()
+    while pid is not None and pid > 1 and pid not in ancestors:
+        ancestors.add(pid)
+        pid = _proc_ppid(pid)
+    return ancestors
+
+
+def _lineage_allows_holder(holder: Mapping[str, object]) -> bool:
+    """Verify a SQLite lease holder PID belongs to this process's enclosing exec or hold lineage."""
+    holder_pid = holder.get('pid')
+    if isinstance(holder_pid, bool) or not isinstance(holder_pid, int) or holder_pid <= 1:
+        return False
+    ancestors = _ancestor_pids()
+    if holder_pid in ancestors:
+        return True
+    if holder.get('command') == 'peerswarm resource hold':
+        holder_ppid = _proc_ppid(holder_pid)
+        if holder_ppid == os.getpid():
+            return True
+        if holder_ppid is not None and holder_ppid in ancestors:
+            grandparent = _proc_ppid(holder_ppid)
+            if grandparent is not None and grandparent > 1:
+                return True
+    return False
+
+
+def _status_resources(env: Mapping[str, str] | None = None) -> dict[str, dict[str, object]] | None:
+    """Query `peerswarm --json resource status` and return a map of resource name -> row, or None."""
+    source = os.environ if env is None else env
+    sub_env = _base_env()
+    for key in ('PEERSWARM_BIN', 'PEERSWARM_ROOT', 'PEERSWARM_STATE_DIR', 'CUTEAFD_LOCK_DIR', 'PATH'):
+        val = source.get(key)
+        if val:
+            sub_env[key] = val
+    if 'PEERSWARM_STATE_DIR' not in source and source.get('CUTEAFD_LOCK_DIR'):
+        sub_env['PEERSWARM_STATE_DIR'] = source['CUTEAFD_LOCK_DIR']
+    root_val = sub_env.get('PEERSWARM_ROOT')
+    root_path = Path(root_val).resolve() if root_val and (Path(root_val) / 'peerswarm.toml').is_file() else repo_root()
+    ps_bin = sub_env.get('PEERSWARM_BIN')
+    if not (ps_bin and os.access(ps_bin, os.X_OK)):
+        try:
+            ps_bin = peerswarm_bin()
+        except FileNotFoundError:
+            return None
+    try:
+        res = subprocess.run(
+            [ps_bin, '--root', str(root_path), '--json', 'resource', 'status'],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        payload = json.loads(res.stdout)
+        rows = payload.get('resources')
+        if not isinstance(rows, list):
+            return None
+        return {str(row['name']): row for row in rows if isinstance(row, Mapping) and 'name' in row}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _holder_exclusively_owns_resource(
+    row: Mapping[str, object],
+    ticket: str,
+    *,
+    check_lineage: bool = True,
+) -> bool:
+    """True iff `ticket` is the sole holder owning every slot `0..capacity-1` of `row`."""
+    cap = row.get('capacity')
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        return False
+    holders = row.get('holders')
+    if not isinstance(holders, list) or len(holders) != 1:
+        return False
+    holder = holders[0]
+    if not isinstance(holder, Mapping):
+        return False
+    if str(holder.get('seq')) != ticket:
+        return False
+    if check_lineage and not _lineage_allows_holder(holder):
+        return False
+    slots = holder.get('slots')
+    if (
+        not isinstance(slots, list)
+        or not all(isinstance(s, int) and not isinstance(s, bool) for s in slots)
+        or sorted(slots) != list(range(cap))
+    ):
+        return False
+    return True
+
+
+def verified_exclusive_seeds(env: Mapping[str, str] | None = None) -> set[str]:
+    """Return dual-use LAN seeds (`kakapo`/`cassowary`) verified as all-slot exclusive serving leases.
+
+    Holding `kakapo` + `kakapo-gpu` by name alone can still be a 1/3 build slot + GPU
+    (leaving 2 build slots open to concurrent builds). Verify against `peerswarm resource status`
+    that our enclosing ticket holds ALL slots (`0..capacity-1`) of both `seed` and `seed-gpu`
+    exclusively (which holds for both `--exclusive --locks seed,seed-gpu` and `sparks:N`).
+    Fails closed (`set()`) whenever no live exclusive ticket can be verified.
+    """
+    source = os.environ if env is None else env
+    held_set = set(held_locks(source))
+    candidates = [s for s in LAN_SEEDS if s in held_set and f'{s}-gpu' in held_set]
+    if not candidates:
+        return set()
+    ticket = (source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
+    if not re.fullmatch(r'[1-9][0-9]*', ticket):
+        return set()
+    resources = _status_resources(source)
+    if not resources:
+        return set()
+    verified: set[str] = set()
+    for seed in candidates:
+        seed_row = resources.get(seed)
+        gpu_row = resources.get(f'{seed}-gpu')
+        if (
+            seed_row is not None
+            and gpu_row is not None
+            and _holder_exclusively_owns_resource(seed_row, ticket)
+            and _holder_exclusively_owns_resource(gpu_row, ticket)
+        ):
+            verified.add(seed)
+    return verified
+
+
+def require_exclusive_enclosing_locks(
+    locks: Iterable[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    spark_hosts: Iterable[str] = (),
+) -> None:
+    """Verify the enclosing PeerSwarm ticket exclusively holds all slots of every lock in `locks`.
+
+    For any dual-use seed (`kakapo`/`cassowary`) in `locks` or `spark_hosts`, requires all slots
+    of both `seed` (`0..capacity-1`) and its companion `seed-gpu`. Accepts both explicit
+    `--exclusive` leases and `sparks:N` counted pool leases (which allocate all 3/3 slots + `-gpu`),
+    while rejecting 1/3 build-slot + GPU leases fail-closed.
+    """
+    source = os.environ if env is None else env
+    lock_list: list[str] = []
+    for raw in locks:
+        clean = str(raw).strip().removesuffix('.lock')
+        if clean and clean not in lock_list:
+            lock_list.append(clean)
+    for host in spark_hosts:
+        h = str(host).strip()
+        if h in LAN_SEEDS:
+            if h not in lock_list:
+                lock_list.append(h)
+            if f'{h}-gpu' not in lock_list:
+                lock_list.append(f'{h}-gpu')
+    for tok in list(lock_list):
+        if tok in LAN_SEEDS and f'{tok}-gpu' not in lock_list:
+            lock_list.append(f'{tok}-gpu')
+
+    hint = f'exclusive run needs a verified enclosing --exclusive (or sparks:N) lease for {",".join(lock_list)}'
+    ticket = (source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
+    if not re.fullmatch(r'[1-9][0-9]*', ticket):
+        raise ValueError(hint)
+    resources = _status_resources(source)
+    if resources is None:
+        raise ValueError(f'{hint} (failed to query peerswarm resource status)')
+
+    check_locks: list[str] = []
+    for lock in lock_list:
+        if lock == 'sparks' and 'sparks' not in resources:
+            targets = [h for h in spark_hosts if h in LEGACY_SPARK_HOSTS] or list(LEGACY_SPARK_HOSTS)
+            for t in targets:
+                if t not in check_locks:
+                    check_locks.append(t)
+        elif lock not in check_locks:
+            check_locks.append(lock)
+
+    for lock in check_locks:
+        row = resources.get(lock)
+        if row is None or not _holder_exclusively_owns_resource(row, ticket):
+            raise ValueError(f'{hint} (ticket {ticket} does not exclusively hold all slots of {lock} for this process)')
+
+
+def _grant_exclusive_seeds(
+    grant_data: Mapping[str, object],
+    concrete_locks: set[str],
+    *,
+    root: Path | None = None,
+) -> set[str]:
+    """Return dual-use LAN seeds proven all-slot exclusive in a `--ready-file` grant payload."""
+    slots = grant_data.get('slots')
+    has_slots = isinstance(slots, Mapping) and len(slots) > 0
+    is_excl = grant_data.get('exclusive') is True
+    verified: set[str] = set()
+    for seed in LAN_SEEDS:
+        if seed not in concrete_locks or f'{seed}-gpu' not in concrete_locks:
+            continue
+        if has_slots:
+            s_slots = slots.get(seed)
+            g_slots = slots.get(f'{seed}-gpu')
+            cap = resource_capacity(seed, root=root)
+            if (
+                isinstance(s_slots, list)
+                and len(s_slots) >= cap
+                and all(isinstance(x, int) and not isinstance(x, bool) for x in s_slots)
+                and sorted(s_slots) == list(range(cap))
+                and isinstance(g_slots, list)
+                and len(g_slots) >= 1
+            ):
+                verified.add(seed)
+        elif is_excl:
+            verified.add(seed)
+    return verified
+
+
 def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None:
-    """Resolve leased Spark hostnames under managed PeerSwarm execution, else None."""
+    """Resolve leased serving Spark hostnames under managed PeerSwarm execution, else None.
+
+    Dual-use LAN seeds (`kakapo`/`cassowary`) are included ONLY when all-slot exclusivity
+    (all build slots + `-gpu` companion) is authoritatively verified via `verified_exclusive_seeds`.
+    """
     source = os.environ if env is None else env
     managed = any(
         (key in source and (key in ('PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS') or bool((source.get(key) or '').strip())))
@@ -251,10 +496,14 @@ def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None
         return None
     if 'PEERSWARM_SPARK_HOSTS' in source:
         raw = source['PEERSWARM_SPARK_HOSTS'].strip()
-        return [h.strip() for h in raw.split(',') if h.strip()] if raw else []
+        parsed = [h.strip() for h in raw.split(',') if h.strip()] if raw else []
+        if any(h in LAN_SEEDS for h in parsed):
+            excl = verified_exclusive_seeds(source)
+            return [h for h in parsed if h not in LAN_SEEDS or h in excl]
+        return parsed
     hosts: list[str] = []
     held = held_locks(source)
-    held_set = set(held)
+    excl_seeds: set[str] | None = None
     for tok in held:
         if tok == 'sparks':
             for h in LEGACY_SPARK_HOSTS:
@@ -262,8 +511,11 @@ def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None
                     hosts.append(h)
         elif tok in SINGLE_SLOT_SPARK_HOSTS and tok not in hosts:
             hosts.append(tok)
-        elif tok in LAN_SEEDS and f'{tok}-gpu' in held_set and tok not in hosts:
-            hosts.append(tok)
+        elif tok in LAN_SEEDS:
+            if excl_seeds is None:
+                excl_seeds = verified_exclusive_seeds(source)
+            if tok in excl_seeds and tok not in hosts:
+                hosts.append(tok)
     return hosts
 
 
@@ -309,6 +561,7 @@ def locks_cover_layout(
     spark_count: int | None = None,
     gpu_count: int | None = None,
     extra_locks: Iterable[str] = (),
+    exclusive_seeds: Iterable[str] | None = None,
 ) -> list[str]:
     """Return missing lock/host names not covered by `held`.
 
@@ -317,7 +570,11 @@ def locks_cover_layout(
     supports additive counted pool requirements (`spark_count`, `gpu_count`, and
     `sparks:N` / `gpu:N` tokens in `extra_locks`), which require distinct held
     members beyond all explicitly pinned hosts/GPUs.
-    Never infers full 4-Spark ownership from a partial concrete grant.
+    Dual-use LAN seeds (`kakapo`/`cassowary`) satisfy serving Spark requirements
+    (`spark_hosts` or `spark_count`) ONLY when both `seed` and `seed-gpu` are
+    held AND `seed` is in `exclusive_seeds` (authoritatively verified all-slot
+    ownership via `sparks:N` or `--exclusive`). Never infers full 4-Spark
+    ownership from a partial concrete grant or seed exclusivity from lock names.
     """
     if spark_count is not None:
         if isinstance(spark_count, bool) or not isinstance(spark_count, int) or not 1 <= spark_count <= POOL_LIMITS['sparks']:
@@ -327,10 +584,15 @@ def locks_cover_layout(
             raise ValueError(f'gpu_count out of range: {gpu_count!r} (must be 1..{POOL_LIMITS["gpu"]})')
 
     held_set = {str(h).strip().removesuffix('.lock') for h in held if str(h).strip()}
+    verified_seeds = {
+        str(s).strip().removesuffix('.lock')
+        for s in (exclusive_seeds or ())
+        if str(s).strip().removesuffix('.lock') in LAN_SEEDS
+    }
     held_sparks = (
         (set(LEGACY_SPARK_HOSTS) if 'sparks' in held_set else set())
         | (held_set & set(SINGLE_SLOT_SPARK_HOSTS))
-        | {s for s in LAN_SEEDS if s in held_set and f'{s}-gpu' in held_set}
+        | {s for s in LAN_SEEDS if s in held_set and f'{s}-gpu' in held_set and s in verified_seeds}
     )
     held_gpus = {tok for tok in held_set if _GPU_LOCK_RE.fullmatch(tok)}
     missing: list[str] = []
@@ -346,6 +608,14 @@ def locks_cover_layout(
             continue
         if h in FABRIC_SPARK_HOSTS:
             explicit_fabric_sparks.add(h)
+        if h in LAN_SEEDS:
+            if h not in held_set:
+                _add(h)
+            if f'{h}-gpu' not in held_set:
+                _add(f'{h}-gpu')
+            if h in held_set and f'{h}-gpu' in held_set and h not in verified_seeds:
+                _add(f'{h}(exclusive)')
+            continue
         if h in held_set:
             continue
         # Legacy `sparks` covers the 4-Spark legacy pool and generic non-dedicated
@@ -415,6 +685,7 @@ def require_held_locks(
     otherwise returns concrete `held`, `spark_hosts`, and `gpu_devices`.
     """
     held = held_locks(env)
+    excl_seeds = verified_exclusive_seeds(env)
     missing = locks_cover_layout(
         held,
         gpus=gpus,
@@ -422,6 +693,7 @@ def require_held_locks(
         spark_count=spark_count,
         gpu_count=gpu_count,
         extra_locks=required,
+        exclusive_seeds=excl_seeds,
     )
     if missing:
         held_desc = ','.join(held) if held else 'none'
@@ -465,14 +737,22 @@ def granted_spark_hosts(
     env_map = grant_data.get('env') if isinstance(grant_data.get('env'), Mapping) else {}
     pool_grants = grant_data.get('pool_grants') if isinstance(grant_data.get('pool_grants'), Mapping) else {}
     raw_spark_env = env_map.get('PEERSWARM_SPARK_HOSTS')
+    raw_claimed: list[str] = []
     if isinstance(raw_spark_env, str):
         raw_tokens = [h.strip() for h in raw_spark_env.split(',') if h.strip()]
         if len(set(raw_tokens)) != len(raw_tokens):
             raise ValueError(f'duplicate Spark hosts in grant payload: {raw_tokens!r}')
+        raw_claimed = raw_tokens
     else:
         raw_pool = _extract_pool_members(pool_grants.get('sparks'))
         if len(set(raw_pool)) != len(raw_pool):
             raise ValueError(f'duplicate Spark hosts in grant pool_grants: {raw_pool!r}')
+        raw_claimed = raw_pool
+    for claimed in raw_claimed:
+        if ':' in claimed:
+            raise ValueError(f'non-concrete Spark host in grant payload: {claimed!r}')
+        if claimed not in concrete and not (claimed in LEGACY_SPARK_HOSTS and 'sparks' in concrete):
+            raise ValueError(f'granted Spark host {claimed!r} is not backed by granted locks {sorted(concrete)!r}')
     propagated = extract_grant_env(grant_data, base_env={})
     raw = propagated.get('PEERSWARM_SPARK_HOSTS', '').strip()
     hosts = [h.strip() for h in raw.split(',') if h.strip()] if raw else []
@@ -594,6 +874,12 @@ def extract_grant_env(
     merged_locks = ','.join(canonical(merged_lock_list)) if all(t in ORDER for t in merged_lock_list) else ','.join(merged_lock_list)
 
     # 2. PEERSWARM_SPARK_HOSTS
+    # Dual-use LAN seeds (kakapo/cassowary) are only promoted to serving Spark hosts when
+    # the grant proves all-slot exclusivity (`slots` covers all capacity slots + `-gpu`
+    # companion, or `exclusive: true` + `-gpu` companion). Real `peerswarm` still populates
+    # `pool_grants.sparks` and `env.PEERSWARM_SPARK_HOSTS` for 1-slot build holds because
+    # kakapo/cassowary are pool members, so filter all sources through `grant_excl_seeds`.
+    grant_excl_seeds = _grant_exclusive_seeds(grant_data, set(granted_locks))
     spark_hosts: list[str] = []
     for h in (leased_spark_hosts(source) or ()):
         if h and h not in spark_hosts:
@@ -602,14 +888,19 @@ def extract_grant_env(
     if isinstance(env_map.get('PEERSWARM_SPARK_HOSTS'), str):
         for h in env_map['PEERSWARM_SPARK_HOSTS'].split(','):
             h = h.strip()
-            if h and h not in spark_hosts:
-                spark_hosts.append(h)
+            if not h or h in spark_hosts:
+                continue
+            if h in LAN_SEEDS and h not in grant_excl_seeds:
+                continue
+            spark_hosts.append(h)
     else:
         for h in _extract_pool_members(pool_grants.get('sparks')):
-            if h not in spark_hosts:
-                spark_hosts.append(h)
+            if h in spark_hosts:
+                continue
+            if h in LAN_SEEDS and h not in grant_excl_seeds:
+                continue
+            spark_hosts.append(h)
         combined_locks = [*granted_locks, *new_locks]
-        combined_set = set(combined_locks)
         for tok in combined_locks:
             if tok == 'sparks':
                 for h in LEGACY_SPARK_HOSTS:
@@ -617,7 +908,7 @@ def extract_grant_env(
                         spark_hosts.append(h)
             elif tok in SINGLE_SLOT_SPARK_HOSTS and tok not in spark_hosts:
                 spark_hosts.append(tok)
-            elif tok in LAN_SEEDS and f'{tok}-gpu' in combined_set and tok not in spark_hosts:
+            elif tok in LAN_SEEDS and tok in grant_excl_seeds and tok not in spark_hosts:
                 spark_hosts.append(tok)
 
     # 3. PEERSWARM_GPU_LOCKS & PEERSWARM_GPU_DEVICES

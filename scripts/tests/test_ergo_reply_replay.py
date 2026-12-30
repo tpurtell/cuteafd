@@ -1210,6 +1210,89 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         targets = runner.resolve_targets("kakapo,cassowary", None, 19900, "s1681")
         self.assertEqual([(t.host, t.fabric_ip) for t in targets], [("kakapo", "10.55.0.7"), ("cassowary", "10.55.0.8")])
 
+    def test_kakapo_and_cassowary_require_exclusive_lease_command_and_enclosing_check(self) -> None:
+        """#1681 R2 Finding 4: kakapo/cassowary replay plans emit --exclusive and verify enclosing exclusivity."""
+        base_argv = [
+            "--coordinator-bin", "/opt/bin/ergo-reply-replay",
+            "--coordinator-native-lib", "/opt/lib/libcuteafd_native.so",
+            "--spark-bin", "/opt/bin/arm64/ergo-reply-replay",
+            "--spark-native-lib", "/opt/lib/arm64/libcuteafd_native.so",
+            "--output-dir", "/tmp/ergo-out",
+        ]
+        plan_std = runner.build_fleet_plan(
+            runner.build_parser().parse_args(["--hosts", "ostrich,dodo", *base_argv]),
+            "s-std",
+        )
+        self.assertNotIn("--exclusive", plan_std.lease_command)
+
+        plan_seed = runner.build_fleet_plan(
+            runner.build_parser().parse_args(["--hosts", "ostrich,kakapo", *base_argv]),
+            "s-seed",
+        )
+        self.assertIn("--exclusive", plan_seed.lease_command)
+        self.assertIn("sparks,gpu0,kakapo,kakapo-gpu", plan_seed.lease_command)
+
+        # Missing companion lock fails closed.
+        with self.assertRaisesRegex(RuntimeError, "kakapo-gpu.*--exclusive"):
+            runner.check_enclosing_lease(["gpu0", "kakapo", "kakapo-gpu"], env={"PEERSWARM_LOCKS_HELD": "gpu0,kakapo"})
+
+        # Lock names alone without a verified exclusive ticket fail closed.
+        with self.assertRaisesRegex(RuntimeError, "not verified exclusive.*--exclusive"):
+            runner.check_enclosing_lease(
+                ["gpu0", "kakapo", "kakapo-gpu"],
+                env={"PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu"},
+            )
+
+        # Live peerswarm binary check: 1-slot kakapo+kakapo-gpu is REJECTED,
+        # while --exclusive kakapo+kakapo-gpu and sparks:8 are ACCEPTED!
+        ps = runner._load_peerswarm_resource()
+        ps_bin = ps.peerswarm_bin()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ws_root = td_path / "ws"
+            state_dir = td_path / "state"
+            ws_root.mkdir()
+            state_dir.mkdir()
+            raw_toml = (Path(__file__).resolve().parents[2] / "peerswarm.toml").read_text(encoding="utf-8")
+            stripped = "\n".join(l for l in raw_toml.splitlines() if not l.lstrip().startswith("coordinator_host")) + "\n"
+            (ws_root / "peerswarm.toml").write_text(stripped, encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PEERSWARM_", "CUTEAFD_HW_"))}
+            env["PEERSWARM_BIN"] = ps_bin
+            env["PEERSWARM_ROOT"] = str(ws_root)
+            env["PEERSWARM_STATE_DIR"] = str(state_dir)
+            en = subprocess.run(
+                [ps_bin, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            if en.returncode != 0 and "unrecognized subcommand" in (en.stderr or "").lower():
+                self.skipTest("installed peerswarm binary predates pool-mode")
+            self.assertEqual(en.returncode, 0, en.stderr)
+
+            script = (
+                f"import importlib.util, sys; "
+                f"spec = importlib.util.spec_from_file_location('r', {str(SCRIPT_PATH)!r}); "
+                f"m = importlib.util.module_from_spec(spec); sys.modules['r'] = m; spec.loader.exec_module(m); "
+                f"m.check_enclosing_lease(['gpu0', 'kakapo', 'kakapo-gpu'], spark_hosts=['kakapo'])"
+            )
+            r_nonexcl = subprocess.run(
+                [ps_bin, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,kakapo,kakapo-gpu", "--", sys.executable, "-c", script],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(r_nonexcl.returncode, 0, "1-slot non-exclusive kakapo+gpu must be rejected")
+            self.assertIn("not verified exclusive", r_nonexcl.stderr)
+
+            r_excl = subprocess.run(
+                [ps_bin, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,kakapo,kakapo-gpu", "--exclusive", "--", sys.executable, "-c", script],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_excl.returncode, 0, r_excl.stderr)
+
+            r_pool = subprocess.run(
+                [ps_bin, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,sparks:8", "--", sys.executable, "-c", script],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_pool.returncode, 0, r_pool.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

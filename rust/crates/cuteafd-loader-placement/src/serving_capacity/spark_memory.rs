@@ -488,8 +488,40 @@ mod tests {
         assert_eq!(measured_bytes("10.55.0.2:19441").unwrap(), measured_bytes("dodo").unwrap());
         assert_ne!(measured_bytes("ostrich").unwrap(), measured_bytes("rhea").unwrap());
         assert!(measured_bytes("unknown").is_err());
-        assert!(measured_bytes("kakapo").is_err());
-        assert!(measured_bytes("cassowary").is_err());
+        assert_eq!(measured_parts_for("kakapo", 6, 8).unwrap(), (120_641_936 * 1024, 0));
+        assert_eq!(measured_parts_for("cassowary", 7, 8).unwrap(), (120_800_452 * 1024, 0));
+    }
+
+    #[test]
+    fn kakapo_and_cassowary_resolve_as_serving_ranks_by_host_and_fabric_ip() {
+        let kakapo_bytes = 120_641_936u64 * 1024;
+        let cassowary_bytes = 120_800_452u64 * 1024;
+
+        for alias in ["kakapo", "KAKAPO:19441", "10.55.0.7:19441", "10.55.1.7:19541", "[10.55.1.7]:19541"] {
+            assert_eq!(measured_parts_for(alias, 6, 8).unwrap(), (kakapo_bytes, 0), "{alias}");
+            assert_eq!(measured_bytes_for(alias, 6, 8).unwrap(), kakapo_bytes, "{alias}");
+            assert_eq!(census_parts(alias).unwrap(), (kakapo_bytes, 0), "{alias}");
+        }
+        for alias in ["cassowary", "CASSOWARY:19441", "10.55.0.8:19441", "10.55.1.8:19541", "[10.55.1.8]:19541"] {
+            assert_eq!(measured_parts_for(alias, 7, 8).unwrap(), (cassowary_bytes, 0), "{alias}");
+            assert_eq!(measured_bytes_for(alias, 7, 8).unwrap(), cassowary_bytes, "{alias}");
+            assert_eq!(census_parts(alias).unwrap(), (cassowary_bytes, 0), "{alias}");
+        }
+
+        let peers = vec![
+            "10.55.0.7:19441".to_owned(),
+            "10.55.1.8:19541".to_owned(),
+            "kakapo".to_owned(),
+            "cassowary".to_owned(),
+        ];
+        assert_eq!(
+            runtime_parts_with(&peers, None, None, &[]).unwrap(),
+            vec![(kakapo_bytes, 0), (cassowary_bytes, 0), (kakapo_bytes, 0), (cassowary_bytes, 0)]
+        );
+        assert_eq!(
+            runtime_bytes_with(&peers, None, None, &[]).unwrap(),
+            vec![kakapo_bytes, cassowary_bytes, kakapo_bytes, cassowary_bytes]
+        );
     }
 
     #[test]

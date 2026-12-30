@@ -60,7 +60,7 @@
       "name": "gpu0-lan-seeds-kakapo-cassowary",
       "gpus": [0],
       "sparks": ["kakapo", "cassowary"],
-      "locks": ["gpu0.lock", "kakapo.lock", "cassowary.lock"]
+      "locks": ["gpu0.lock", "kakapo.lock", "cassowary.lock", "kakapo-gpu.lock", "cassowary-gpu.lock"]
     }
   ]
 }

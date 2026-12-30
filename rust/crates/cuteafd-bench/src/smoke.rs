@@ -853,12 +853,18 @@ fn locks_for(entry: &Entry) -> Vec<&'static str> {
             locks.push(lock);
         }
     }
+    for (host, gpu_lock) in [("kakapo", "kakapo-gpu.lock"), ("cassowary", "cassowary-gpu.lock")] {
+        if hosts.iter().any(|h| h == host) {
+            locks.push(gpu_lock);
+        }
+    }
     locks
 }
 
 /// Canonical order of the serving locks a run takes (`locks_for`'s order).
-const SERVING_LOCK_ORDER: [&str; 7] = [
-    "sparks.lock", "gpu0.lock", "gpu1.lock", "rhea.lock", "moa.lock", "kakapo.lock", "cassowary.lock",
+const SERVING_LOCK_ORDER: [&str; 9] = [
+    "sparks.lock", "gpu0.lock", "gpu1.lock", "rhea.lock", "moa.lock",
+    "kakapo.lock", "cassowary.lock", "kakapo-gpu.lock", "cassowary-gpu.lock",
 ];
 const LEGACY_SPARK_HOSTS: [&str; 4] = ["ostrich", "dodo", "emu", "kiwi"];
 const FABRIC_SPARK_HOSTS: [&str; 6] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
@@ -1138,6 +1144,11 @@ fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
             } else if let Some(lock) = concrete_spark_lock(host) {
                 if !dedicated_hosts.contains(&lock) {
                     dedicated_hosts.push(lock);
+                }
+                if host == "kakapo" && !dedicated_hosts.contains(&"kakapo-gpu.lock") {
+                    dedicated_hosts.push("kakapo-gpu.lock");
+                } else if host == "cassowary" && !dedicated_hosts.contains(&"cassowary-gpu.lock") {
+                    dedicated_hosts.push("cassowary-gpu.lock");
                 }
             }
         }
@@ -1427,9 +1438,13 @@ impl Locks {
             let ready_file = ready_dir.path().join("granted.json");
             let stderr = File::create(ready_dir.path().join("stderr.log"))?;
             let wait_secs = if wait { wait_secs } else { 0 };
-            let child = Command::new(ps_bin)
-                .arg("--root").arg(ps_root).args(["resource", "hold", "--locks", &lock_csv,
-                    "--wait", &wait_secs.to_string(), "--owner", "cuteafd-bench-smoke", "--ready-file"])
+            let needs_exclusive = wanted.iter().any(|n| matches!(*n, "kakapo.lock" | "cassowary.lock"));
+            let mut cmd = Command::new(ps_bin);
+            cmd.arg("--root").arg(ps_root).args(["resource", "hold", "--locks", &lock_csv]);
+            if needs_exclusive {
+                cmd.arg("--exclusive");
+            }
+            let child = cmd.args(["--wait", &wait_secs.to_string(), "--owner", "cuteafd-bench-smoke", "--ready-file"])
                 // The holder must survive a signal to the smoke process group
                 // until ServingCleanup has stopped the hardware it protects.
                 .arg(&ready_file).process_group(0).stderr(Stdio::from(stderr)).spawn()
@@ -4343,10 +4358,12 @@ while True:
             launch_hosts_with_lease(&default_cfg, Some("glm5_flash"), Some(&[])),
             BTreeSet::from(["raptor".to_string()])
         );
-        // locks_for / run_locks include kakapo and cassowary in canonical SERVING_LOCK_ORDER.
+        // locks_for / run_locks include kakapo and cassowary plus their -gpu companions in canonical SERVING_LOCK_ORDER.
         let seed_entry = entry("seed", &[0], &["kakapo", "cassowary"], 8004);
-        assert_eq!(locks_for(&seed_entry), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock"]);
-        assert_eq!(run_locks(std::slice::from_ref(&seed_entry)), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock"]);
+        assert_eq!(locks_for(&seed_entry), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock", "kakapo-gpu.lock", "cassowary-gpu.lock"]);
+        assert_eq!(run_locks(std::slice::from_ref(&seed_entry)), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock", "kakapo-gpu.lock", "cassowary-gpu.lock"]);
+        assert_eq!(uncovered_locks(std::slice::from_ref(&seed_entry), &held(&["gpu0", "kakapo", "cassowary"])), vec!["kakapo-gpu.lock", "cassowary-gpu.lock"]);
+        assert!(uncovered_locks(std::slice::from_ref(&seed_entry), &held(&["gpu0", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu"])).is_empty());
     }
 
     #[test]

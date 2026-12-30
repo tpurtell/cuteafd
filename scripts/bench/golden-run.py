@@ -1423,16 +1423,25 @@ def enclosing_lease_missing(state, env=None):
 
     Accepts concrete Spark locks matching the requested Spark hosts as well as
     legacy `sparks` and counted pool specs (`sparks:N`, `gpu:N`); never infers
-    full 4-Spark ownership from a partial grant.
+    full 4-Spark ownership from a partial grant or dual-use seed exclusivity
+    from lock names alone.
     """
     held = hwlock.held_locks(env)
+    excl_seeds = hwlock.verified_exclusive_seeds(env)
     if state.get('sm121'):
         host = state['sm121'].get('host')
         if host is None and state['sm121'].get('pool_spec') == 'sparks:1':
-            return hwlock.locks_cover_layout(held, spark_count=1)
+            return hwlock.locks_cover_layout(held, spark_count=1, exclusive_seeds=excl_seeds)
         if host not in hwlock.LAN_SEEDS:
-            return hwlock.locks_cover_layout(held, spark_hosts=(host,))
-        return hwlock.locks_cover_layout(held, extra_locks=state['locks'])
+            return hwlock.locks_cover_layout(held, spark_hosts=(host,), exclusive_seeds=excl_seeds)
+        if state.get('timing'):
+            return hwlock.locks_cover_layout(
+                held,
+                spark_hosts=(host,),
+                extra_locks=state['locks'],
+                exclusive_seeds=excl_seeds,
+            )
+        return hwlock.locks_cover_layout(held, extra_locks=state['locks'], exclusive_seeds=excl_seeds)
     gpus = state.get('gpus') or ()
     gpu_count = state.get('gpu_count') if not gpus else None
     sparks = state.get('sparks')
@@ -1444,6 +1453,7 @@ def enclosing_lease_missing(state, env=None):
         gpu_count=gpu_count,
         spark_hosts=spark_hosts,
         spark_count=spark_count,
+        exclusive_seeds=excl_seeds,
     )
 
 
@@ -1612,38 +1622,9 @@ def ensure_rtx_power_mode(state):
         raise
 
 
-def require_exclusive_parent(locks, *, spark_hosts=()):
+def require_exclusive_parent(locks, *, spark_hosts=(), env=None):
     """A lock name alone cannot distinguish a shared build slot from an exclusive seed."""
-    ticket = os.environ.get('PEERSWARM_RESOURCE_TICKET', '')
-    hint = f'timed Spark run needs a verified enclosing --exclusive lease for {",".join(locks)} or no outer locks'
-    if not re.fullmatch(r'[1-9][0-9]*', ticket):
-        raise ValueError(hint)
-    try:
-        result = run([hwlock.peerswarm_bin(), '--root', str(hwlock.repo_root()), '--json', 'resource', 'status'],
-                     timeout=30)
-        resources = {row['name']: row for row in json.loads(result.stdout)['resources']}
-        # resource exec owns the ticket while its command (possibly wrapped
-        # in a shell) runs. Reject ticket IDs belonging to unrelated processes.
-        parents = set()
-        pid = os.getppid()
-        while pid > 1 and pid not in parents:
-            parents.add(pid)
-            pid = int(Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[-1].split()[1])
-        check_locks = []
-        for lock in locks:
-            if lock == 'sparks' and 'sparks' not in resources:
-                targets = [h for h in spark_hosts if h in hwlock.LEGACY_SPARK_HOSTS] or list(hwlock.LEGACY_SPARK_HOSTS)
-                check_locks.extend(targets)
-            else:
-                check_locks.append(lock)
-        for lock in check_locks:
-            row = resources[lock]
-            holder, = row['holders']
-            if (str(holder['seq']) != ticket or holder['pid'] not in parents or holder['exclusive'] is not True
-                    or row['capacity'] < 1 or sorted(holder['slots']) != list(range(row['capacity']))):
-                raise ValueError(f'ticket {ticket} does not exclusively hold {lock} for this process')
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as error:
-        raise ValueError(f'{hint} ({error})') from error
+    hwlock.require_exclusive_enclosing_locks(locks, env=env, spark_hosts=spark_hosts)
 
 
 def timed_memory(hosts, limits, samples=None):
@@ -3807,14 +3788,15 @@ def main(argv=None):
     if held and missing:
         # As wip-cards and smoke (#2364): an inner ticket for the rest would wait
         # on locks the enclosing hold itself has, so it could never be granted.
-        suggested = list(dict.fromkeys([*held, *missing]))
+        suggested = list(dict.fromkeys([*held, *(m.removesuffix('(exclusive)') for m in missing)]))
         try:
             suggested_csv = ','.join(hwlock.canonical(suggested))
         except ValueError:
             suggested_csv = ','.join(state['locks'])
-        print(f"golden-run: needs {','.join(state['locks'])}, but the enclosing lease holds "
+        excl_flag = ' --exclusive' if exclusive or any(m.endswith('(exclusive)') for m in missing) else ''
+        print(f"golden-run: needs {','.join(state['locks'])}{excl_flag}, but the enclosing lease holds "
               f"{','.join(held)} (missing: {','.join(missing)}); rerun under peerswarm resource exec --locks "
-              f"{suggested_csv}", file=sys.stderr)
+              f"{suggested_csv}{excl_flag}", file=sys.stderr)
         return 2
     records = []
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGTERM, signal.SIGHUP)}

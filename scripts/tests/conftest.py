@@ -131,6 +131,39 @@ def _resolve_real_peerswarm_bin() -> str | None:
     return shutil.which("peerswarm")
 
 
+def _is_unsupported_pool_mode_error(res) -> bool:
+    detail = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+    return (
+        res.returncode == 2
+        and "pool-mode" in detail
+        and ("unrecognized subcommand" in detail or "unknown subcommand" in detail)
+    )
+
+
+def _enable_isolated_pool_mode(ps_bin: str, ws_root: Path, lock_dir: Path) -> bool:
+    """Enable unified pool mode in an isolated test root; fail loudly on unexpected errors."""
+    import subprocess
+    init_env = dict(os.environ)
+    init_env["PEERSWARM_ROOT"] = str(ws_root)
+    init_env["PEERSWARM_STATE_DIR"] = str(lock_dir)
+    init_env.pop("PEERSWARM_HOST_ROLE", None)
+    res = subprocess.run(
+        [ps_bin, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+        env=init_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        return True
+    if _is_unsupported_pool_mode_error(res):
+        return False
+    detail = (res.stderr or res.stdout or "").strip()
+    raise RuntimeError(
+        f"peerswarm resource pool-mode enable failed (rc={res.returncode}) in {ws_root}: {detail}"
+    )
+
+
 @pytest.fixture(scope="session", autouse=True)
 def isolated_lock_dir(tmp_path_factory, no_live_cache):
     """Point every lock user at a private directory for the whole session.
@@ -151,18 +184,7 @@ def isolated_lock_dir(tmp_path_factory, no_live_cache):
     patch.setenv("PEERSWARM_STATE_DIR", str(lock_dir))
     patch.delenv("PEERSWARM_HOST_ROLE", raising=False)
     if ps_bin and "allocatable = true" in (ws_root / "peerswarm.toml").read_text(encoding="utf-8"):
-        import subprocess
-        init_env = dict(os.environ)
-        init_env["PEERSWARM_ROOT"] = str(ws_root)
-        init_env["PEERSWARM_STATE_DIR"] = str(lock_dir)
-        init_env.pop("PEERSWARM_HOST_ROLE", None)
-        subprocess.run(
-            [ps_bin, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
-            env=init_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        _enable_isolated_pool_mode(ps_bin, ws_root, lock_dir)
     # A run launched under a held lease (cpu-gate holds `cpu-gate`) must not hand that
     # grant, or tickets from the real scheduler, to the code under test.
     for name in LEASE_VARIABLES:

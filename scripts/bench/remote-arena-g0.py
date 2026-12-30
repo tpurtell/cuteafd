@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,8 @@ from typing import Iterable, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_SPARK_HOSTS: tuple[str, ...] = ("ostrich", "dodo", "emu", "kiwi", "rhea", "moa")
+LAN_SEEDS: tuple[str, ...] = ("kakapo", "cassowary")
+LEGACY_SPARK_HOSTS: tuple[str, ...] = ("ostrich", "dodo", "emu", "kiwi")
 SPARK_FABRIC_IPS: dict[str, str] = {
     "ostrich": "10.55.0.1",
     "dodo": "10.55.0.2",
@@ -164,22 +167,73 @@ def required_hardware_locks(hosts: Sequence[str], cuda_device: int) -> list[str]
     return [lock for lock in CANONICAL_LOCK_ORDER if lock in locks]
 
 
-def check_enclosing_lease(required_locks: Sequence[str], env: dict[str, str] | None = None) -> None:
-    """Verifies `PEERSWARM_LOCKS_HELD` covers every required hardware lock."""
+def _load_peerswarm_resource():
+    path = REPO_ROOT / "scripts" / "hw" / "peerswarm_resource.py"
+    spec = importlib.util.spec_from_file_location("_remote_arena_g0_peerswarm_resource", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load peerswarm_resource helper from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_enclosing_lease(
+    required_locks: Sequence[str],
+    env: dict[str, str] | None = None,
+    *,
+    spark_hosts: Sequence[str] = (),
+) -> None:
+    """Verifies `PEERSWARM_LOCKS_HELD` covers every required hardware lock, including verified
+    all-slot exclusivity for any dual-use LAN seed (`kakapo`/`cassowary`)."""
     environ = os.environ if env is None else env
+    raw = environ.get("PEERSWARM_LOCKS_HELD") or environ.get("CUTEAFD_HW_LOCKS_HELD") or ""
     held = {
-        tok.strip()
-        for tok in environ.get("PEERSWARM_LOCKS_HELD", "").split(",")
+        tok.strip().removesuffix(".lock")
+        for tok in raw.split(",")
         if tok.strip()
     }
-    missing = [lock for lock in required_locks if lock not in held]
+    required_list = list(required_locks)
+    for host in spark_hosts:
+        if host in LAN_SEEDS:
+            if host not in required_list:
+                required_list.append(host)
+            if f"{host}-gpu" not in required_list:
+                required_list.append(f"{host}-gpu")
+    for lock in list(required_list):
+        if lock in LAN_SEEDS and f"{lock}-gpu" not in required_list:
+            required_list.append(f"{lock}-gpu")
+
+    legacy_needed = [h for h in spark_hosts if h in LEGACY_SPARK_HOSTS] or list(LEGACY_SPARK_HOSTS)
+    missing: list[str] = []
+    for lock in required_list:
+        if lock in held:
+            continue
+        if lock == "sparks" and set(legacy_needed) <= held:
+            continue
+        missing.append(lock)
+
+    seed_locks = [lock for lock in required_list if lock in LAN_SEEDS]
+    excl_flag = " --exclusive" if seed_locks else ""
     if missing:
-        locks_csv = ",".join(required_locks)
+        locks_csv = ",".join(required_list)
         raise RuntimeError(
             f"missing required PeerSwarm hardware locks {missing} in PEERSWARM_LOCKS_HELD "
             f"(held={sorted(held)}). Run inside: "
-            f"peerswarm resource exec --locks {locks_csv} --max-run 1800 -- ..."
+            f"peerswarm resource exec --locks {locks_csv}{excl_flag} --max-run 1800 -- ..."
         )
+
+    if seed_locks:
+        ps = _load_peerswarm_resource()
+        excl_check_locks = [tok for s in seed_locks for tok in (s, f"{s}-gpu")]
+        try:
+            ps.require_exclusive_enclosing_locks(excl_check_locks, env=environ, spark_hosts=spark_hosts)
+        except ValueError as exc:
+            locks_csv = ",".join(required_list)
+            raise RuntimeError(
+                f"enclosing PeerSwarm lease for dual-use seed(s) {seed_locks} is not verified exclusive "
+                f"({exc}). Run inside: "
+                f"peerswarm resource exec --locks {locks_csv} --exclusive --max-run 1800 -- ..."
+            ) from exc
 
 
 def resolve_hosts_and_targets(
@@ -681,12 +735,14 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
     if args.skip_gpu_probe:
         self_argv.append("--skip-gpu-probe")
 
+    needs_exclusive = any(t.host in LAN_SEEDS for t in targets)
     lease_cmd = [
         "peerswarm",
         "resource",
         "exec",
         "--locks",
         ",".join(locks),
+        *(["--exclusive"] if needs_exclusive else []),
         "--max-run",
         str(args.max_run_seconds),
         "--",
@@ -1075,7 +1131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if plan.mode == "rdma" and not args.allow_unleased:
-        check_enclosing_lease(plan.required_locks)
+        check_enclosing_lease(plan.required_locks, spark_hosts=[t.host for t in plan.targets])
 
     def _on_signal(signum: int, _frame) -> None:
         raise KeyboardInterrupt(f"received signal {signum}")

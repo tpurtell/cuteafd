@@ -161,13 +161,17 @@ def _isolated_workspace(tmp_path: Path, monkeypatch, ps, state_name: str) -> tup
     monkeypatch.delenv('PEERSWARM_HOST_ROLE', raising=False)
     if 'allocatable = true' in stripped:
         init_env = {**minimal_env(), 'PEERSWARM_ROOT': str(ws_root), 'PEERSWARM_STATE_DIR': str(state_dir)}
-        subprocess.run(
+        res = subprocess.run(
             [ps_bin, '--root', str(ws_root), 'resource', 'pool-mode', 'enable', '--by', 'pytest'],
             env=init_env,
             capture_output=True,
             text=True,
             check=False,
         )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or '').lower()
+            if not (res.returncode == 2 and 'pool-mode' in detail and 'unrecognized subcommand' in detail):
+                raise AssertionError(f'pool-mode enable failed (rc={res.returncode}): {res.stderr or res.stdout}')
     return ws_root, state_dir
 
 
@@ -258,6 +262,38 @@ def test_golden_run_takes_a_seed_gpu_lock():
     assert golden.sm121_locks('kakapo') == ['kakapo', 'kakapo-gpu']
     assert golden.sm121_locks('cassowary') == ['cassowary', 'cassowary-gpu']
     assert golden.sm121_locks('rhea') == ['rhea']
+
+
+def test_conftest_enable_isolated_pool_mode_surfaces_errors_and_handles_unsupported(tmp_path):
+    """#1681 R2 Finding 1: pool-mode enable errors must fail loudly with stderr, never be swallowed."""
+    conftest = _load_script('conftest_pool_mode_check', REPO / 'scripts' / 'tests' / 'conftest.py')
+    ws_root = tmp_path / 'ws'
+    lock_dir = tmp_path / 'locks'
+    ws_root.mkdir()
+    lock_dir.mkdir()
+
+    def _make_stub(name: str, body: str) -> str:
+        p = tmp_path / name
+        p.write_text('#!/usr/bin/env bash\n' + body + '\n', encoding='utf-8')
+        p.chmod(0o755)
+        return str(p)
+
+    ok_bin = _make_stub('ps-ok', 'echo "enabled"; exit 0')
+    assert conftest._enable_isolated_pool_mode(ok_bin, ws_root, lock_dir) is True
+
+    old_bin = _make_stub(
+        'ps-old',
+        'echo "error: unrecognized subcommand \'pool-mode\'" >&2; exit 2',
+    )
+    assert conftest._enable_isolated_pool_mode(old_bin, ws_root, lock_dir) is False
+
+    fail_bin = _make_stub('ps-fail', 'echo "database is locked: boom" >&2; exit 1')
+    with pytest.raises(RuntimeError, match=r'rc=1.*database is locked: boom'):
+        conftest._enable_isolated_pool_mode(fail_bin, ws_root, lock_dir)
+
+    bad_flag_bin = _make_stub('ps-bad-flag', 'echo "error: unexpected argument \'--by\'" >&2; exit 2')
+    with pytest.raises(RuntimeError, match=r'rc=2.*unexpected argument'):
+        conftest._enable_isolated_pool_mode(bad_flag_bin, ws_root, lock_dir)
 
 
 def test_golden_run_consolidated_mistral_snapshot(tmp_path):

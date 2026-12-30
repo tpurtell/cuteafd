@@ -1276,9 +1276,22 @@ if not isinstance(ticket, int) or isinstance(ticket, bool) or ticket <= 0:
     raise SystemExit("invalid Spark grant ticket")
 if pool == "fabric":
     fabric = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary"}
-    expected_resources = [host, f"{host}-gpu"] if host in lan_seeds.split() else [host]
+    seed_set = set(lan_seeds.split())
+    expected_resources = [host, f"{host}-gpu"] if host in seed_set else [host]
+    slots = grant.get("slots")
+    slots_ok = True
+    if host in seed_set and isinstance(slots, dict):
+        host_slots = slots.get(host)
+        gpu_slots = slots.get(f"{host}-gpu")
+        slots_ok = (
+            isinstance(host_slots, list)
+            and len(set(host_slots)) >= 3
+            and isinstance(gpu_slots, list)
+            and len(gpu_slots) >= 1
+        )
     if (host not in fabric
-            or (resources != [host] and resources != expected_resources)
+            or resources != expected_resources
+            or not slots_ok
             or grant.get("granted_locks", resources) != resources
             or grant.get("pool_grants", {}).get("sparks", [host]) != [host]):
         raise SystemExit("invalid counted Spark grant")

@@ -1105,6 +1105,133 @@ def test_kakapo_and_cassowary_pool_lease_resolve_built_in_fabric_lanes_and_exclu
     assert "already has serving worker container(s)" in res_collide.stderr
 
 
+def test_kakapo_exclusive_vs_shared_managed_cleanup_paths(tmp_path):
+    """#1681 R2 Finding 3: release_stop_all_worker_containers, release_stop_services, and
+    release_stop_wip_containers must distinguish exclusive serving leases (kakapo + kakapo-gpu)
+    from shared 1/3 build leases (kakapo without kakapo-gpu)."""
+    repo, cfg, base_env, list_containers, _dlog, _ssh_log, _ident_dir = _build_cluster_sandbox(tmp_path)
+    kd = tmp_path / "cluster-state" / "containers" / "kakapo"
+    kd.mkdir(parents=True, exist_ok=True)
+
+    def _seed_kakapo_containers():
+        (kd / "cuteafd-spark-expert-kakapo-20400").write_text(json.dumps({
+            "name": "cuteafd-spark-expert-kakapo-20400",
+            "id": "cid-stale-foreign-worker",
+            "running": True,
+            "labels": {"io.peerswarm.ticket_seq": "101", "io.peerswarm.spark_host": "kakapo"},
+        }))
+        (kd / "cuteafd-spark-expert-wip").write_text(json.dumps({
+            "name": "cuteafd-spark-expert-wip",
+            "id": "cid-kakapo-wip",
+            "running": True,
+            "labels": {},
+        }))
+
+    # 1. Exclusive serving lease (`gpu0,kakapo,kakapo-gpu`): `--restart --all` sweeps stale
+    #    foreign-ticket serving workers (ticket 101) while starting our new ticket 220 worker,
+    #    and leaves persistent WIP container untouched during run.sh.
+    _seed_kakapo_containers()
+    env_excl = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "220",
+        "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu",
+        "PEERSWARM_SPARK_HOSTS": "kakapo",
+        "PEERSWARM_GPU_DEVICES": "0",
+    })
+    res_restart = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart", "--all"],
+        cwd=repo, env=env_excl, capture_output=True, text=True, timeout=60,
+    )
+    assert res_restart.returncode == 0, res_restart.stderr
+    live_after_restart = list_containers()
+    assert "cuteafd-spark-expert-kakapo-20400" not in live_after_restart.get("kakapo", set())
+    assert any(c.startswith("cuteafd-spark-expert-kakapo-") for c in live_after_restart.get("kakapo", set()))
+    assert "cuteafd-spark-expert-wip" in live_after_restart.get("kakapo", set())
+
+    # 2. Exclusive serving lease + `stop.sh` (without --all): `release_stop_services` sweeps
+    #    stale foreign-ticket serving workers on kakapo cleanly (just like ostrich..moa).
+    _seed_kakapo_containers()
+    res_stop = subprocess.run(
+        ["bash", str(repo / "stop.sh"), "--config", str(cfg)],
+        cwd=repo, env=env_excl, capture_output=True, text=True, timeout=60,
+    )
+    assert res_stop.returncode == 0, res_stop.stderr
+    assert "cuteafd-spark-expert-kakapo-20400" not in list_containers().get("kakapo", set())
+
+    # 3. Exclusive serving lease + `stop.sh --all`: stops persistent WIP container AND sweeps
+    #    all foreign serving workers on kakapo.
+    _seed_kakapo_containers()
+    res_stop_all_excl = subprocess.run(
+        ["bash", str(repo / "stop.sh"), "--config", str(cfg), "--all"],
+        cwd=repo, env=env_excl, capture_output=True, text=True, timeout=60,
+    )
+    assert res_stop_all_excl.returncode == 0, res_stop_all_excl.stderr
+    assert "cuteafd-spark-expert-kakapo-20400" not in list_containers().get("kakapo", set())
+    wip_rec = json.loads((kd / "cuteafd-spark-expert-wip").read_text())
+    assert wip_rec["running"] is False
+
+    # 4. Shared build lease (`gpu0,kakapo`, NO `kakapo-gpu`): `stop.sh --all` MUST spare
+    #    foreign-ticket workers AND keep persistent WIP container running!
+    _seed_kakapo_containers()
+    env_shared = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "221",
+        "PEERSWARM_LOCKS_HELD": "gpu0,kakapo",
+        "PEERSWARM_SPARK_HOSTS": "kakapo",
+        "PEERSWARM_GPU_DEVICES": "0",
+    })
+    res_stop_all_shared = subprocess.run(
+        ["bash", str(repo / "stop.sh"), "--config", str(cfg), "--all"],
+        cwd=repo, env=env_shared, capture_output=True, text=True, timeout=60,
+    )
+    assert res_stop_all_shared.returncode == 0, res_stop_all_shared.stderr
+    assert "cuteafd-spark-expert-kakapo-20400" in list_containers().get("kakapo", set())
+    wip_rec_shared = json.loads((kd / "cuteafd-spark-expert-wip").read_text())
+    assert wip_rec_shared["running"] is True
+
+
+def test_release_common_detects_live_non_exclusive_seed_plus_gpu_as_shared(tmp_path):
+    """#1681 R2 Findings 3 & 7: Under a REAL `peerswarm resource exec`, a 1-slot
+    `kakapo,kakapo-gpu` lease must classify kakapo as SHARED, while `--exclusive kakapo,kakapo-gpu`
+    and `sparks:8` classify kakapo as EXCLUSIVE."""
+    ps = _load_mod("ps_rel_live", ROOT / "scripts/hw/peerswarm_resource.py")
+    ps_bin = ps.peerswarm_bin()
+    ws_root = tmp_path / "ws"
+    state_dir = tmp_path / "state"
+    ws_root.mkdir()
+    state_dir.mkdir()
+    raw_toml = (ROOT / "peerswarm.toml").read_text(encoding="utf-8")
+    stripped = "\n".join(l for l in raw_toml.splitlines() if not l.lstrip().startswith("coordinator_host")) + "\n"
+    (ws_root / "peerswarm.toml").write_text(stripped, encoding="utf-8")
+    env = {
+        **minimal_env(),
+        "PEERSWARM_BIN": ps_bin,
+        "PEERSWARM_ROOT": str(ws_root),
+        "PEERSWARM_STATE_DIR": str(state_dir),
+    }
+    en = subprocess.run(
+        [ps_bin, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if en.returncode != 0 and "unrecognized subcommand" in (en.stderr or "").lower():
+        pytest.skip("installed peerswarm binary predates pool-mode")
+    assert en.returncode == 0, en.stderr
+
+    probe_sh = (
+        f'source "{COMMON}"; '
+        'release_resolve_managed_lease; '
+        'if release_host_shared_seed_lease kakapo; then echo SHARED; else echo EXCLUSIVE; fi'
+    )
+    for flags, expected in [
+        (["--locks", "kakapo,kakapo-gpu"], "SHARED"),
+        (["--locks", "kakapo,kakapo-gpu", "--exclusive"], "EXCLUSIVE"),
+        (["--locks", "sparks:8"], "EXCLUSIVE"),
+    ]:
+        res = subprocess.run(
+            [ps_bin, "--root", str(ws_root), "resource", "exec", *flags, "--", "bash", "-c", probe_sh],
+            env=env, capture_output=True, text=True, timeout=30, check=True,
+        )
+        assert res.stdout.strip() == expected, (flags, res.stdout, res.stderr)
+
+
 def test_extract_grant_env_preserves_pre3b_parent_locks():
     ps = _load_mod("ps_1285_merge", ROOT / "scripts/hw/peerswarm_resource.py")
     parent_env = {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}

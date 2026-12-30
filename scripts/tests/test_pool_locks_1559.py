@@ -152,13 +152,34 @@ def test_locks_cover_layout_and_require_held_locks_counted_pools():
     assert ps.locks_cover_layout(['gpu0', 'moa', 'rhea'], gpu_count=1, spark_count=2) == []
     assert ps.locks_cover_layout(['gpu0', 'moa'], gpu_count=1, spark_count=2) == ['sparks:2']
     assert ps.locks_cover_layout(['moa', 'rhea'], gpu_count=1, spark_count=2) == ['gpu:1']
-    # A 1/3 build slot on kakapo (without kakapo-gpu companion) never satisfies serving Spark count,
-    # while an exclusive grant holding kakapo + kakapo-gpu (from sparks:N) DOES satisfy it.
+    # A 1/3 build slot on kakapo (with or without kakapo-gpu companion) never satisfies
+    # serving Spark count unless all-slot exclusivity is authoritatively verified via
+    # `exclusive_seeds` (sparks:N or --exclusive).
     assert ps.locks_cover_layout(['gpu0', 'kakapo', 'moa'], gpu_count=1, spark_count=2) == ['sparks:2']
-    assert ps.locks_cover_layout(['gpu0', 'kakapo', 'kakapo-gpu', 'moa'], gpu_count=1, spark_count=2) == []
+    assert ps.locks_cover_layout(['gpu0', 'kakapo', 'kakapo-gpu', 'moa'], gpu_count=1, spark_count=2) == ['sparks:2']
+    assert ps.locks_cover_layout(
+        ['gpu0', 'kakapo', 'kakapo-gpu', 'moa'],
+        gpu_count=1,
+        spark_count=2,
+        exclusive_seeds=['kakapo'],
+    ) == []
     assert ps.locks_cover_layout(
         ['ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'kakapo', 'kakapo-gpu', 'cassowary', 'cassowary-gpu'],
         spark_count=8,
+    ) == ['sparks:8']
+    assert ps.locks_cover_layout(
+        ['ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'kakapo', 'kakapo-gpu', 'cassowary', 'cassowary-gpu'],
+        spark_count=8,
+        exclusive_seeds=['kakapo', 'cassowary'],
+    ) == []
+    # Explicit spark_hosts on kakapo requires both kakapo-gpu AND verified exclusivity.
+    assert ps.locks_cover_layout(['gpu0', 'kakapo'], gpus=[0], spark_hosts=['kakapo']) == ['kakapo-gpu']
+    assert ps.locks_cover_layout(['gpu0', 'kakapo', 'kakapo-gpu'], gpus=[0], spark_hosts=['kakapo']) == ['kakapo(exclusive)']
+    assert ps.locks_cover_layout(
+        ['gpu0', 'kakapo', 'kakapo-gpu'],
+        gpus=[0],
+        spark_hosts=['kakapo'],
+        exclusive_seeds=['kakapo'],
     ) == []
     # Legacy bare `sparks` covers up to 4 fabric sparks, never 5.
     assert ps.locks_cover_layout(['gpu0', 'sparks'], spark_count=4) == []
@@ -279,6 +300,153 @@ def test_granted_spark_hosts_and_gpu_devices_fail_closed(monkeypatch):
     }
     with pytest.raises(ValueError, match='duplicate granted GPU'):
         ps.granted_gpu_devices(dup_gpu)
+
+    # #1681 R2 Finding 7: 1-slot non-exclusive kakapo + kakapo-gpu MUST NOT be promoted to a serving Spark
+    # even when peerswarm's ready-file populates pool_grants.sparks / env.PEERSWARM_SPARK_HOSTS!
+    non_excl_seed = {
+        'ticket_seq': 506,
+        'granted_locks': ['kakapo', 'kakapo-gpu'],
+        'pool_grants': {'sparks': ['kakapo']},
+        'env': {'PEERSWARM_SPARK_HOSTS': 'kakapo'},
+        'slots': {'kakapo': [0], 'kakapo-gpu': [0]},
+        'exclusive': False,
+    }
+    assert ps.extract_grant_env(non_excl_seed, base_env={})['PEERSWARM_SPARK_HOSTS'] == ''
+    assert ps.granted_spark_hosts(non_excl_seed) == []
+    with pytest.raises(ValueError, match='expected 1 granted Spark'):
+        ps.granted_spark_hosts(non_excl_seed, expected_count=1)
+
+    # All-slot sparks:1 grant on kakapo (slots=[0,1,2], exclusive=False) and explicit --exclusive grant BOTH qualify!
+    sparks_pool_seed = {
+        'ticket_seq': 507,
+        'granted_locks': ['kakapo', 'kakapo-gpu'],
+        'pool_grants': {'sparks': ['kakapo']},
+        'env': {'PEERSWARM_SPARK_HOSTS': 'kakapo'},
+        'slots': {'kakapo': [0, 1, 2], 'kakapo-gpu': [0]},
+        'exclusive': False,
+    }
+    assert ps.extract_grant_env(sparks_pool_seed, base_env={})['PEERSWARM_SPARK_HOSTS'] == 'kakapo'
+    assert ps.granted_spark_hosts(sparks_pool_seed, expected_count=1) == ['kakapo']
+
+    excl_seed = {
+        'ticket_seq': 508,
+        'granted_locks': ['kakapo', 'kakapo-gpu'],
+        'slots': {'kakapo': [0, 1, 2], 'kakapo-gpu': [0]},
+        'exclusive': True,
+    }
+    assert ps.extract_grant_env(excl_seed, base_env={})['PEERSWARM_SPARK_HOSTS'] == 'kakapo'
+    assert ps.granted_spark_hosts(excl_seed, expected_count=1) == ['kakapo']
+
+
+def test_live_peerswarm_dual_use_seed_exclusivity_for_serving_and_golden_run(tmp_path, monkeypatch):
+    """#1681 R2 Findings 6 & 7: verify real `peerswarm` binary behavior across:
+    1. 1-slot `gpu0,kakapo,kakapo-gpu` (non-exclusive) -> REJECTED by peerswarm_resource & golden-run
+    2. `--exclusive --locks gpu0,kakapo,kakapo-gpu` -> ACCEPTED
+    3. `--locks gpu0,sparks:8` (counted pool, all 3/3 slots on seeds) -> ACCEPTED
+    """
+    ps = _load_mod('ps_1681_live_excl', 'scripts/hw/peerswarm_resource.py')
+    gr = _load_mod('gr_1681_live_excl', 'scripts/bench/golden-run.py')
+    ps_bin = ps.peerswarm_bin()
+    ws_root = _write_pool_workspace(tmp_path)
+    state_dir = tmp_path / 'ps-excl-state'
+    monkeypatch.setenv('PEERSWARM_BIN', ps_bin)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
+    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
+    monkeypatch.delenv('PEERSWARM_HOST_ROLE', raising=False)
+    for k in ps.PROPAGATED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+
+    base_env = {
+        **minimal_env(),
+        'PEERSWARM_BIN': ps_bin,
+        'PEERSWARM_ROOT': str(ws_root),
+        'PEERSWARM_STATE_DIR': str(state_dir),
+    }
+    en = subprocess.run(
+        [ps_bin, '--root', str(ws_root), 'resource', 'pool-mode', 'enable', '--by', 'pytest'],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    if en.returncode != 0 and 'unrecognized subcommand' in (en.stderr or '').lower():
+        pytest.skip('live peerswarm binary predates pool-mode')
+    assert en.returncode == 0, en.stderr
+
+    pinned_state = {'gpus': [0], 'sparks': {'hosts': ['kakapo']}, 'locks': ['gpu0', 'kakapo', 'kakapo-gpu']}
+    counted_state = {'gpus': [0], 'sparks': {'hosts': None, 'requested_count': 1}, 'locks': ['gpu0', 'sparks:1']}
+
+    # 1. Direct hold() with 1-slot kakapo,kakapo-gpu (non-exclusive): REJECTED for serving!
+    with ps.hold(['gpu0', 'kakapo', 'kakapo-gpu'], wait=10, owner='pytest-1slot', exclusive=False) as g_shared:
+        assert ps.granted_spark_hosts(g_shared) == []
+        assert os.environ['PEERSWARM_SPARK_HOSTS'] == ''
+        assert ps.leased_spark_hosts() == []
+        assert ps.verified_exclusive_seeds() == set()
+        with pytest.raises(ValueError, match='sparks:1'):
+            ps.require_held_locks(['gpu:1', 'sparks:1'])
+        with pytest.raises(ValueError, match=r'kakapo\(exclusive\)'):
+            ps.require_held_locks(gpus=[0], spark_hosts=['kakapo'])
+        assert gr.enclosing_lease_missing(pinned_state) == ['kakapo(exclusive)']
+        assert gr.enclosing_lease_missing(counted_state) == ['sparks:1']
+        with pytest.raises(ValueError, match='does not exclusively hold all slots of kakapo'):
+            gr.require_exclusive_parent(['gpu0', 'kakapo', 'kakapo-gpu'], spark_hosts=['kakapo'])
+
+    # 2. Direct hold() with --exclusive kakapo,kakapo-gpu: ACCEPTED!
+    with ps.hold(['gpu0', 'kakapo', 'kakapo-gpu'], wait=10, owner='pytest-excl', exclusive=True) as g_excl:
+        assert ps.granted_spark_hosts(g_excl, expected_count=1) == ['kakapo']
+        assert os.environ['PEERSWARM_SPARK_HOSTS'] == 'kakapo'
+        assert ps.leased_spark_hosts() == ['kakapo']
+        assert ps.verified_exclusive_seeds() == {'kakapo'}
+        assert ps.require_held_locks(['gpu:1', 'sparks:1'])['spark_hosts'] == ['kakapo']
+        assert ps.require_held_locks(gpus=[0], spark_hosts=['kakapo'])['spark_hosts'] == ['kakapo']
+        assert gr.enclosing_lease_missing(pinned_state) == []
+        assert gr.enclosing_lease_missing(counted_state) == []
+        gr.require_exclusive_parent(['gpu0', 'kakapo', 'kakapo-gpu'], spark_hosts=['kakapo'])
+
+    # 3. Direct hold() with gpu0,sparks:8: ACCEPTED (both kakapo and cassowary hold all 3/3 slots)!
+    with ps.hold(['gpu0', 'sparks:8'], wait=10, owner='pytest-s8') as g_s8:
+        assert len(ps.granted_spark_hosts(g_s8, expected_count=8)) == 8
+        assert ps.verified_exclusive_seeds() == {'kakapo', 'cassowary'}
+        assert ps.require_held_locks(['gpu:1', 'sparks:8'])['gpu_devices'] == [0]
+        assert gr.enclosing_lease_missing(pinned_state) == []
+        assert gr.enclosing_lease_missing(counted_state) == []
+        gr.require_exclusive_parent(['gpu0', 'kakapo', 'kakapo-gpu'], spark_hosts=['kakapo'])
+
+    # 4. Real `peerswarm resource exec` subprocess verification (where real peerswarm exports
+    #    PEERSWARM_SPARK_HOSTS=kakapo even for 1-slot non-exclusive kakapo,kakapo-gpu!):
+    probe_py = (
+        f"import importlib.util, sys; "
+        f"s1 = importlib.util.spec_from_file_location('ps', {str(REPO / 'scripts/hw/peerswarm_resource.py')!r}); "
+        f"ps = importlib.util.module_from_spec(s1); sys.modules['ps'] = ps; s1.loader.exec_module(ps); "
+        f"s2 = importlib.util.spec_from_file_location('gr', {str(REPO / 'scripts/bench/golden-run.py')!r}); "
+        f"gr = importlib.util.module_from_spec(s2); sys.modules['gr'] = gr; s2.loader.exec_module(gr); "
+        f"st = {{'gpus': [0], 'sparks': {{'hosts': ['kakapo']}}, 'locks': ['gpu0', 'kakapo', 'kakapo-gpu']}}; "
+        f"print('LEAS:', ps.leased_spark_hosts()); "
+        f"print('MISS:', gr.enclosing_lease_missing(st)); "
+        f"ps.require_held_locks(gpus=[0], spark_hosts=['kakapo']); "
+        f"gr.require_exclusive_parent(st['locks'], spark_hosts=['kakapo'])"
+    )
+    r_1slot = subprocess.run(
+        [ps_bin, '--root', str(ws_root), 'resource', 'exec', '--locks', 'gpu0,kakapo,kakapo-gpu', '--', sys.executable, '-c', probe_py],
+        env=base_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_1slot.returncode != 0
+    assert 'LEAS: []' in r_1slot.stdout
+    assert "MISS: ['kakapo(exclusive)']" in r_1slot.stdout
+
+    r_excl_exec = subprocess.run(
+        [ps_bin, '--root', str(ws_root), 'resource', 'exec', '--locks', 'gpu0,kakapo,kakapo-gpu', '--exclusive', '--', sys.executable, '-c', probe_py],
+        env=base_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_excl_exec.returncode == 0, (r_excl_exec.stdout, r_excl_exec.stderr)
+    assert "LEAS: ['kakapo']" in r_excl_exec.stdout
+    assert 'MISS: []' in r_excl_exec.stdout
+
+    r_s8_exec = subprocess.run(
+        [ps_bin, '--root', str(ws_root), 'resource', 'exec', '--locks', 'gpu0,sparks:8', '--', sys.executable, '-c', probe_py],
+        env=base_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_s8_exec.returncode == 0, (r_s8_exec.stdout, r_s8_exec.stderr)
+    assert 'MISS: []' in r_s8_exec.stdout
 
 
 def test_live_peerswarm_counted_pool_hold_and_exec(tmp_path, monkeypatch):

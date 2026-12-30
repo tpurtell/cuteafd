@@ -1196,12 +1196,14 @@ def layout_locks(layouts):
     """The locks a serving turn needs, from resolved (GPUs, Spark hosts) layouts.
 
     Mirrors smoke.rs locks_for: every coordinator GPU the layout resolves to,
-    `sparks` only when a pool host (ostrich/dodo/emu/kiwi) is attached, and
-    rhea/moa only when those out-of-pool hosts are used (they have their own
-    locks). `exclusive` is a scheduling rule inside one smoke run (V4.1 runs
-    alone), not a claim on both GPUs: it never widens this set (#2364). GPU0
-    no longer implies `sparks`; card_layout resolves SPARK_COUNT and the hosts
-    explicitly, so a zero-Spark layout takes no pool lock.
+    `sparks` only when a pool host (ostrich/dodo/emu/kiwi) is attached,
+    rhea/moa when those out-of-pool hosts are used, and dual-use build seeds
+    (kakapo/cassowary) together with their `-gpu` companion locks so serving
+    cards exclude standalone GPU leases (and acquire `--exclusive` to block
+    concurrent build slots). `exclusive` is a scheduling rule inside one smoke
+    run (V4.1 runs alone), not a claim on both GPUs: it never widens this set
+    (#2364). GPU0 no longer implies `sparks`; card_layout resolves SPARK_COUNT
+    and the hosts explicitly, so a zero-Spark layout takes no pool lock.
     """
     names = set()
     for gpus, hosts in layouts:
@@ -1209,6 +1211,8 @@ def layout_locks(layouts):
             names.add('sparks')
         names.update(f'gpu{gpu}' for gpu in gpus)
         names.update(set(hosts) & {'rhea', 'moa', *SEED_HOSTS})
+        for seed in set(hosts) & set(SEED_HOSTS):
+            names.add(f'{seed}-gpu')
     return hwlock.canonical(names)
 
 
@@ -1486,7 +1490,7 @@ def held_by_ancestor(env=None):
     return hwlock.held_locks(env)
 
 
-def serving_turn_missing(jobs, held):
+def serving_turn_missing(jobs, held, env=None):
     """Return concrete locks/hosts needed by `jobs` that are not covered by `held`."""
     gpus = []
     sparks = []
@@ -1499,7 +1503,8 @@ def serving_turn_missing(jobs, held):
         for h in (entry.get('sparks') or []):
             if h not in sparks:
                 sparks.append(h)
-    return hwlock.locks_cover_layout(held, gpus=gpus, spark_hosts=sparks)
+    excl_seeds = hwlock.verified_exclusive_seeds(env) if env is not None else ()
+    return hwlock.locks_cover_layout(held, gpus=gpus, spark_hosts=sparks, exclusive_seeds=excl_seeds)
 
 
 @contextlib.contextmanager
@@ -1516,28 +1521,32 @@ def serving_turn(jobs, env, wait, budget):
     Under an enclosing PeerSwarm/hwlock hold (`PEERSWARM_LOCKS_HELD` /
     `CUTEAFD_HW_LOCKS_HELD`), the turn's layout must already be covered (either
     by legacy `sparks` or by concrete Spark/GPU locks covering every requested
-    host/GPU; never inferring full 4-Spark ownership from a partial grant): an
-    inner ticket for a lock the outer hold does not cover queues behind tickets
-    waiting on the outer hold itself and cannot be granted (#2364). Fail at once instead.
+    host/GPU; never inferring full 4-Spark ownership from a partial grant or
+    dual-use seed exclusivity from lock names alone): an inner ticket for a
+    lock the outer hold does not cover queues behind tickets waiting on the
+    outer hold itself and cannot be granted (#2364). Fail at once instead.
     """
     parent = held_by_ancestor(env)
     locks = serving_locks(jobs)
+    needs_exclusive = any(seed in locks for seed in SEED_HOSTS)
     if parent:
-        missing = serving_turn_missing(jobs, parent)
+        missing = serving_turn_missing(jobs, parent, env=env)
         if missing:
+            excl_flag = ' --exclusive' if needs_exclusive else ''
             raise ValueError(
-                f'serving turn needs {",".join(locks)}, but the enclosing hwlock holds {",".join(parent)}: '
+                f'serving turn needs {",".join(locks)}{excl_flag}, but the enclosing hwlock holds {",".join(parent)}: '
                 f'an inner ticket for {",".join(missing)} cannot be granted while the outer hold waits. '
-                f'Rerun under: hwlock.py --locks {",".join(locks)}')
+                f'Rerun under: peerswarm resource exec --locks {",".join(locks)}{excl_flag} -- ...')
         wanted = []
     else:
         wanted = list(locks)
     with contextlib.ExitStack() as stack:
         grant = None
         if wanted:
-            grant = stack.enter_context(hwlock.hold(wanted, wait, 'wip-cards arms/repeats',
-                                                    cancelled=lambda: STOP['signal'] is not None,
-                                                    max_run=budget['max_run_s']))
+            hold_kwargs = dict(cancelled=lambda: STOP['signal'] is not None, max_run=budget['max_run_s'])
+            if needs_exclusive:
+                hold_kwargs['exclusive'] = True
+            grant = stack.enter_context(hwlock.hold(wanted, wait, 'wip-cards arms/repeats', **hold_kwargs))
         elif locks and budget['override'] is not None:
             raise ValueError('--max-run cannot change an enclosing lease; set it on the outer resource hold')
         if isinstance(grant, dict):
@@ -8070,8 +8079,10 @@ def _main(run_stack):
                 f"uncapped_s={budget['uncapped_s']} max_run_s={budget['max_run_s']}"
                 + (f" max_pairs={plan['max_pairs']}" if 'max_pairs' in plan else '')
             )
+            turn_locks = serving_locks(jobs)
+            excl_note = ' --exclusive' if any(seed in turn_locks for seed in SEED_HOSTS) else ''
             print('# single serving turn after all builds/seals: hwlock --locks ' +
-                  ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
+                  ','.join(turn_locks) + excl_note + ' --wait ' + str(args.wait) +
                   ' --max-run ' + str(budget['max_run_s']) +
                   '; held through all arms/repeats and final teardown')
             def _shown_path(raw):

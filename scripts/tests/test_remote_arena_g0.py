@@ -340,3 +340,82 @@ def test_kakapo_and_cassowary_fabric_ips_and_companion_locks(tmp_path: Path):
         ("cassowary", "10.55.0.8"),
     ]
 
+
+def test_kakapo_and_cassowary_require_exclusive_lease_command_and_enclosing_check(tmp_path: Path):
+    """#1681 R2 Finding 5: kakapo/cassowary G0 plans emit --exclusive and reject 1-slot enclosing leases."""
+    import os
+    import subprocess
+    import sys
+
+    mod = load_module()
+    base_argv = [
+        "--wip-slot", "s1",
+        "--cache-root", "/caches",
+        "--arena-bytes", str(1 << 30),
+        "--output-dir", str(tmp_path / "out"),
+    ]
+    plan_std = mod.build_fleet_plan(mod.build_parser().parse_args(["--hosts", "ostrich,moa", *base_argv]), "s-std")
+    assert "--exclusive" not in plan_std.lease_command
+
+    plan_seed = mod.build_fleet_plan(mod.build_parser().parse_args(["--hosts", "moa,cassowary", *base_argv]), "s-seed")
+    assert "--exclusive" in plan_seed.lease_command
+    assert "gpu0,moa,cassowary,cassowary-gpu" in plan_seed.lease_command
+
+    # Missing companion lock fails closed.
+    with pytest.raises(RuntimeError, match=r"cassowary-gpu.*--exclusive"):
+        mod.check_enclosing_lease(["gpu0", "cassowary", "cassowary-gpu"], env={"PEERSWARM_LOCKS_HELD": "gpu0,cassowary"})
+
+    # Lock names alone without a verified exclusive ticket fail closed.
+    with pytest.raises(RuntimeError, match=r"not verified exclusive.*--exclusive"):
+        mod.check_enclosing_lease(
+            ["gpu0", "cassowary", "cassowary-gpu"],
+            env={"PEERSWARM_LOCKS_HELD": "gpu0,cassowary,cassowary-gpu"},
+        )
+
+    # Live peerswarm binary check: 1-slot cassowary+gpu rejected; --exclusive and sparks:8 accepted!
+    ps = mod._load_peerswarm_resource()
+    ps_bin = ps.peerswarm_bin()
+    ws_root = tmp_path / "ws"
+    state_dir = tmp_path / "state"
+    ws_root.mkdir()
+    state_dir.mkdir()
+    raw_toml = (mod.REPO_ROOT / "peerswarm.toml").read_text(encoding="utf-8")
+    stripped = "\n".join(l for l in raw_toml.splitlines() if not l.lstrip().startswith("coordinator_host")) + "\n"
+    (ws_root / "peerswarm.toml").write_text(stripped, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PEERSWARM_", "CUTEAFD_HW_"))}
+    env["PEERSWARM_BIN"] = ps_bin
+    env["PEERSWARM_ROOT"] = str(ws_root)
+    env["PEERSWARM_STATE_DIR"] = str(state_dir)
+    en = subprocess.run(
+        [ps_bin, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if en.returncode != 0 and "unrecognized subcommand" in (en.stderr or "").lower():
+        pytest.skip("installed peerswarm binary predates pool-mode")
+    assert en.returncode == 0, en.stderr
+
+    script = (
+        f"import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('g0', {str(mod.REPO_ROOT / 'scripts/bench/remote-arena-g0.py')!r}); "
+        f"m = importlib.util.module_from_spec(spec); sys.modules['g0'] = m; spec.loader.exec_module(m); "
+        f"m.check_enclosing_lease(['gpu0', 'cassowary', 'cassowary-gpu'], spark_hosts=['cassowary'])"
+    )
+    r_nonexcl = subprocess.run(
+        [ps_bin, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,cassowary,cassowary-gpu", "--", sys.executable, "-c", script],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_nonexcl.returncode != 0
+    assert "not verified exclusive" in r_nonexcl.stderr
+
+    r_excl = subprocess.run(
+        [ps_bin, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,cassowary,cassowary-gpu", "--exclusive", "--", sys.executable, "-c", script],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_excl.returncode == 0, r_excl.stderr
+
+    r_pool = subprocess.run(
+        [ps_bin, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,sparks:8", "--", sys.executable, "-c", script],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_pool.returncode == 0, r_pool.stderr
+
