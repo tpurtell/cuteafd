@@ -51,14 +51,11 @@ pub struct Named<'a> {
 /// launcher's check before a restart and the server all decide here. Without a named HF home the drafter comes from the
 /// hub cache that holds `target`.
 pub fn choose(target: &Path, fitq2: bool, drafts: bool, named: Named) -> Result<Option<PathBuf>> {
-    if !drafts {
-        ensure!(named.snapshot.is_none(), "--drafter-snapshot needs dSpark, and {} does not draft", target.display());
-        return Ok(None);
-    }
-    if !fitq2 {
+    if !fitq2 || !drafts {
+        // A drafter that would never run is a mistake in the config.
         ensure!(named.snapshot.is_none() && named.model.is_none() && named.revision.is_none(),
-            "{} drafts with its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION (--drafter-snapshot)",
-            target.display());
+            "{} {}; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION (--drafter-snapshot)", target.display(),
+            if drafts { "drafts with its own dSpark" } else { "does not draft with SPECULATOR=off" });
         return Ok(None);
     }
     if let Some(snapshot) = named.snapshot { return Ok(Some(snapshot.to_path_buf())); }
@@ -309,14 +306,16 @@ mod tests {
     #[test]
     fn a_target_with_its_own_dspark_or_without_one_takes_no_drafter() -> Result<()> {
         let target = Path::new("target");
-        assert_eq!((choose(target, false, true, Named::default())?, choose(target, true, false, Named::default())?), (None, None));
+        for (fitq2, drafts) in [(false, true), (false, false), (true, false)] {
+            assert_eq!(choose(target, fitq2, drafts, Named::default())?, None);
+        }
         for named in [Named { snapshot: Some(target), ..Default::default() }, Named { model: Some("a/b"), ..Default::default() },
             Named { revision: Some("abc"), ..Default::default() }] {
-            assert!(choose(target, false, true, named).unwrap_err().to_string().contains("its own dSpark"), "{named:?}");
-        }
-        for fitq2 in [false, true] {
-            let named = Named { snapshot: Some(target), ..Default::default() };
-            assert!(choose(target, fitq2, false, named).unwrap_err().to_string().contains("does not draft"));
+            for (fitq2, drafts, reason) in [(false, true, "drafts with its own dSpark"),
+                (false, false, "does not draft with SPECULATOR=off"), (true, false, "does not draft with SPECULATOR=off")] {
+                let error = choose(target, fitq2, drafts, named).unwrap_err().to_string();
+                assert!(error.contains(reason) && error.contains("unset SPECULATOR_MODEL_ID"), "{named:?}: {error}");
+            }
         }
         Ok(())
     }

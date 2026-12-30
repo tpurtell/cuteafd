@@ -2066,11 +2066,13 @@ v41_quant_method="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
 [[ "$SPECULATOR" != auto ]] || SPECULATOR=dspark
 # A FITQ 2.0 package stores its drafter in BF16, which the engine does not run.
-if [[ "$v41_quant_method" != fitq ]]; then
-  [[ -z "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]] ||
-    release_die "$RELEASE_MODEL_ID has its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION"
-elif [[ "$SPECULATOR" == dspark ]]; then
+if [[ "$v41_quant_method" == fitq && "$SPECULATOR" == dspark ]]; then
   v41_drafter_select "$RELEASE_MODEL_ID"
+elif [[ -n "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]]; then
+  # A drafter that would never run is a mistake in the config; the planner refuses it with the same words.
+  v41_no_drafter="drafts with its own dSpark"
+  [[ "$SPECULATOR" == dspark ]] || v41_no_drafter="does not draft with SPECULATOR=$SPECULATOR"
+  release_die "$RELEASE_MODEL_ID $v41_no_drafter; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION"
 fi
 # An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
 if [[ "$v41_quant_method" == exl3 ]]; then

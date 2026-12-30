@@ -6255,8 +6255,11 @@ mod tests {
         assert_eq!(draft_ownership("deepseek_v41", "dspark", &fitq), DraftOwnership::None, "the package's own copy is not read");
         assert_eq!(resolve("dspark", &official, &[], None).unwrap(), None);
         for (keys, launcher) in [(&[model][..], None), (&[revision][..], None), (&[][..], Some("/drafter"))] {
-            let error = resolve("dspark", &official, keys, launcher).unwrap_err();
-            assert!(error.contains("target drafts with its own dSpark; unset SPECULATOR_MODEL_ID"), "{error}");
+            for (speculator, config, reason) in [("dspark", &official, "drafts with its own dSpark"),
+                ("off", &official, "does not draft with SPECULATOR=off"), ("off", &fitq, "does not draft with SPECULATOR=off")] {
+                let error = resolve(speculator, config, keys, launcher).unwrap_err();
+                assert!(error.contains(&format!("target {reason}; unset SPECULATOR_MODEL_ID")), "{error}");
+            }
         }
 
         let error = resolve("dspark", &fitq, &[], None).unwrap_err();

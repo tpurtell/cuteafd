@@ -3688,7 +3688,10 @@ V41_DRAFTER_FILES = (f"hf download {V41_DRAFTER[0]} config.json model.safetensor
     (V41_FITQ_CONFIG, "", "the geometry", "pairing mismatch: hidden_size"),
     (V41_FITQ_CONFIG, "SPECULATOR_MODEL_ID=../drafter\n", None, "SPECULATOR_MODEL_ID must be a Hugging Face repo id"),
     (V41_FITQ_CONFIG, "SPECULATOR_MODEL_REVISION=main\n", None, "SPECULATOR_MODEL_REVISION must be 40..64 lowercase hex"),
-    ({"model_type": "deepseek_v41"}, "SPECULATOR_MODEL_ID=test/drafter\n", None, "has its own dSpark; unset SPECULATOR_MODEL_ID"),
+    ({"model_type": "deepseek_v41"}, "SPECULATOR_MODEL_ID=test/drafter\n", None, "drafts with its own dSpark; unset SPECULATOR_MODEL_ID"),
+    *[(config, f"SPECULATOR=off\n{key}\n", None, "does not draft with SPECULATOR=off; unset SPECULATOR_MODEL_ID")
+      for config in (V41_FITQ_CONFIG, {"model_type": "deepseek_v41"})
+      for key in ("SPECULATOR_MODEL_ID=test/drafter", f"SPECULATOR_MODEL_REVISION={'a' * 40}")],
 ])
 def test_v41_refuses_an_unusable_drafter_before_a_restart_stops_anything(tmp_path, config, keys, broken, error):
     drafter = _v41_drafter(tmp_path) if broken else None

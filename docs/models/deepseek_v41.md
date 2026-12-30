@@ -184,11 +184,12 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 
 The packages store the dSpark drafter dequantized to BF16 (28.46 GB). The engine runs the drafter in the FP8 and MXFP4
 storage of the official checkpoint, so it takes it from there. Sampled weights of the two are the same numbers. The
-package's copy is neither read nor charged. Unset, `auto` and `dspark` all draft, on one and two RTX; `SPECULATOR=off`
-serves without.
+package's copy never serves and takes no GPU memory; the start reads only its small tensors (up to 64 KiB each), to
+compare them with the drafter. Unset, `auto` and `dspark` all draft, on one and two RTX; `SPECULATOR=off` serves without.
 
 - The default source is `deepseek-ai/DeepSeek-V4.1-Flash-1214` at its pinned revision. `SPECULATOR_MODEL_ID` and
-  `SPECULATOR_MODEL_REVISION` name another one, which must store its dSpark as the official checkpoint does.
+  `SPECULATOR_MODEL_REVISION` name another one, which must store its dSpark as the official checkpoint does. With
+  `SPECULATOR=off`, or for a V4.1 checkpoint that runs its own dSpark, naming one is refused.
 - Five files (7.93 GB) are enough:
 
   ```bash
@@ -203,16 +204,54 @@ serves without.
   differ from the official checkpoint's.
 - It loads by the route of its own snapshot, pushed or from the mount, whatever the package does.
 
-Drafts do not change a reply. Checked on 2026-12-31 with the 2.60 bpw package on 1 RTX + 3 Sparks (17 expert layers on
-the RTX, build `a34db5c11b`): 16 requests at once, drafts on against off, gave the same tokens and the same 2,048 rows
-bit for bit. This held for cold prompts, for prompts resumed from the prefix cache with `PREFILL_PACKING=exact`, and with
-`DECODE_GRAPHS=off`.
+Drafts do not change a reply. Checked on 2026-12-31 with both packages on 1 RTX + 3 Sparks and on 2 RTX + 6 Sparks (build
+`a34db5c11b`): 16 requests at once, drafts on against off, gave the same tokens and the same 2,048 rows bit for bit. This
+held for cold prompts and for prompts resumed from the prefix cache with `PREFILL_PACKING=exact`, and for requests one at
+a time. `DECODE_GRAPHS=off` gave the same rows as graphs (not run for 3.25 bpw on 1 RTX).
+
+### FITQ 2.0 speed and fidelity
+
+Same build and date, all with dSpark, 425 W per RTX. Two starts per value. The official checkpoint on 1 RTX ran the same
+night on v9.0.0 with the same prompts. On 2 RTX its column is the published v9 card of 2026-12-17, one start, which is a
+less direct comparison.
+
+| 1 RTX + 3 Sparks | FITQ 2.60 bpw | FITQ 3.25 bpw | Official 1214 |
+| --- | --- | --- | --- |
+| Expert layers on the RTX | 17 | 14 | 9 |
+| Code / prose / JSON, start 1, tok/s | 179.4 / 83.7 / 199.3 | 142.8 / 74.5 / 170.7 | 148.8 / 61.8 / 151.4 |
+| Code / prose / JSON, start 2, tok/s | 198.2 / 82.4 / 199.0 | 144.7 / 75.2 / 171.7 | 142.9 / 57.9 / 149.2 |
+| 4 requests, tok/s | 176.0, 175.3 | 150.3, 156.8 | 127.2, 123.2 |
+| 8 requests, tok/s | 243.9, 248.3 | 210.1, 207.9 | 161.9, 160.8 |
+| 16 requests, tok/s | 318.9, 319.7 | 276.8, 282.3 | 210.2, 208.6 |
+| 8K prefill, tok/s | 10,020, 10,065 | 10,127, 10,120 | 8,057, 8,082 |
+| Fidelity on the card's 2,223 rows, KL / top-1 | 0.0248 / 95.0% | 0.0156 / 96.0% | 0.0119 / 96.4% |
+
+| 2 RTX + 6 Sparks | FITQ 2.60 bpw | FITQ 3.25 bpw | Official 1214 (v9 card) |
+| --- | --- | --- | --- |
+| Expert layers on the RTX | 36 | 29 | |
+| Code / prose / JSON, start 1, tok/s | 246.8 / 93.7 / 248.2 | 254.4 / 93.4 / 236.8 | 253.2 / 102.5 / 247.2 |
+| Code / prose / JSON, start 3, tok/s | 245.2 / 92.2 / 247.4 | 243.5 / 90.7 / 230.9 | |
+| 4 requests, tok/s | 248.1, 240.8 | 230.3, 214.2 | 231.3 |
+| 8 requests, tok/s | 389.0, 388.8 | 351.5, 328.2 | 323.1 |
+| 16 requests, tok/s | 558.5, 558.0 | 503.4, 505.1 (1) | 422.5 |
+| 8K prefill, tok/s | 11,811, 11,786 | 11,612, 11,494 (1) | 10,426 |
+| Fidelity on the card's 2,223 rows, KL / top-1 | 0.0258 / 95.0% | 0.0153 / 95.5% | 0.0108 / 96.6% |
+
+(1) In start 3, a host had 7 to 10 Gb/s of SparkNest traffic during these points.
+
+- Start 2 on 2 RTX is left out. With 2.60 bpw it ran beside build jobs on the coordinator and was up to 13% slower than
+  start 1 at 1 to 8 requests. With 3.25 bpw it had SparkNest traffic during most points and gave similar speeds.
+- **One request at a time on 2 RTX is not faster than the official checkpoint.** Fewer drafted tokens are accepted: 5.50
+  (2.60 bpw) and 6.13 (3.25 bpw) tokens per cycle on code against 6.25, and 1.73 and 1.84 on prose against 2.02.
+- With drafts off, two more expert layers fit on the RTX. On another set of prompts, dSpark gave 2.5 to 3.4 times the speed
+  at 1 request, 1.6 to 2.3 times at 8, and 1.1 to 1.9 times at 16.
 
 ## FITQ 2.0 packed prompts
 
 Short prompts that arrive together share one prefill unit, and a FITQ 2.0 reply can then differ from that of the same
 prompt sent alone. The likely cause is that INT8 prefill uses other programs in wider steps
-([details](../options.md#fitq-int8-prefill)); it was not traced to a program here. Measured on the first output row of 320 prompts of about 1,100 tokens, packed in pairs against alone (same setup as above):
+([details](../options.md#fitq-int8-prefill)); it was not traced to a program here. Measured on the first output row of 320 prompts of
+about 1,100 tokens, packed in pairs against alone (2.60 bpw, 1 RTX + 3 Sparks):
 
 | Place in the unit | KL, median / 95% / max | Log-prob of the best token, change in nats, median / 95% / max | Other first token |
 | --- | --- | --- | --- |
@@ -224,6 +263,8 @@ prompt sent alone. The likely cause is that INT8 prefill uses other programs in 
 - The neighbour's text does not matter. With another neighbour of the same length, the saved state and the first row were
   identical (160 of 160).
 - The official MXFP4 checkpoint gave identical first rows packed and alone (320 of 320, v9.0.0).
+- The other three cards behave alike: another first token for 16 of 320 (3.25 bpw, 1 RTX), 7 of 320 (2.60 bpw, 2 RTX) and
+  14 of 320 prompts (3.25 bpw, 2 RTX), with a largest KL of 0.195, 0.187 and 0.206.
 - `PREFILL_PACKING=exact` prefills each prompt alone and avoids the difference.
 
 ## EXL3 fidelity
