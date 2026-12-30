@@ -47,9 +47,9 @@ def _make_tts_sizing() -> dict:
     rpc = 8_454_144
     proc = 1_596_606_464
 
-    def price(existing_worker: bool, has_blas: bool) -> dict:
+    def price(existing_worker: bool, has_blas: bool, has_lt: bool = False) -> dict:
         blas_init = 0 if has_blas else bi
-        runtime = (0 if has_blas else blt) + host
+        runtime = (0 if has_lt else blt) + host
         resident = 0 if existing_worker else proc
         return {
             "native_ledger_bytes": native,
@@ -72,7 +72,8 @@ def _make_tts_sizing() -> dict:
         },
         "spark": {
             "solo_existing_worker": price(True, False),
-            "shared_blas_existing_worker": price(True, True),
+            "shared_gemm_existing_worker": price(True, True),
+            "shared_blas_existing_worker": price(True, True, True),
             "sidecar_only_new_worker": price(False, False),
         },
     }
@@ -419,7 +420,8 @@ def test_tts_admit_spark_placement_idle_shared_and_cohosted(tmp_path: Path) -> N
     pin0_data = json.loads(pin0.stdout)
     assert pin0_data["spark_rank"] == 0
     assert picked["blas_bytes"] - pin0_data["blas_bytes"] == 158_674_944
-    assert pin0_data["estimated_bytes"] == TTS_SIZING["spark"]["shared_blas_existing_worker"]["total_bytes"]
+    assert pin0_data["estimated_bytes"] == TTS_SIZING["spark"]["shared_gemm_existing_worker"]["total_bytes"]
+    assert pin0_data["estimated_bytes"] == picked["estimated_bytes"] - 158_674_944
 
 
 def test_tts_admit_reclaims_replaced_container_pid(tmp_path: Path) -> None:
@@ -881,6 +883,10 @@ def test_sidecar_tts_and_asr_cohosted_and_spread_across_sparks_with_hub_mounts(t
     assert c_argv[c_argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
     assert c_argv[c_argv.index("--sidecar-asr-peer") + 1] == "10.0.0.2:9103"
     assert c_argv[c_argv.index("--sidecar-tts-revision") + 1] == tts_rev
+    def audio_deductions(argv):
+        return sum(int(argv[argv.index(f"--sidecar-{role}-deduction-bytes") + 1]) for role in ("tts", "asr"))
+
+    assert audio_deductions(c_argv) == 6_574_992_560
     tts_hash = c_argv[c_argv.index("--sidecar-tts-plan-hash") + 1]
     asr_hash = c_argv[c_argv.index("--sidecar-asr-plan-hash") + 1]
     assert tts_hash == asr_hash and len(tts_hash) == 64
@@ -926,6 +932,7 @@ def test_sidecar_tts_and_asr_cohosted_and_spread_across_sparks_with_hub_mounts(t
     s_argv = _extract_serve_argv(spread_res, "serve-glmf")
     assert s_argv[s_argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
     assert s_argv[s_argv.index("--sidecar-asr-peer") + 1] == "10.0.0.3:9103"
+    assert audio_deductions(s_argv) - audio_deductions(c_argv) == 158_674_944 + 201_461_760
     s_tts_hash = s_argv[s_argv.index("--sidecar-tts-plan-hash") + 1]
     s_asr_hash = s_argv[s_argv.index("--sidecar-asr-plan-hash") + 1]
     assert s_tts_hash == s_asr_hash and len(s_tts_hash) == 64

@@ -2023,9 +2023,9 @@ if "--sidecar-tts" in args:
     tts_host = 203_751_424
     tts_rpc = 8_454_144
     tts_proc = 1_596_606_464
-    def _tts_price(existing_worker, has_blas):
+    def _tts_price(existing_worker, has_blas, has_lt=False):
         bi = 0 if has_blas else tts_bi
-        ro = (0 if has_blas else tts_blt) + tts_host
+        ro = (0 if has_lt else tts_blt) + tts_host
         pr = 0 if existing_worker else tts_proc
         return dict(
             native_ledger_bytes=tts_native,
@@ -2042,7 +2042,8 @@ if "--sidecar-tts" in args:
         owner_bytes=dict(weights=2_268_872_960, kv=474_284_032, workspace=102_811_648, graphs=0),
         spark=dict(
             solo_existing_worker=_tts_price(True, False),
-            shared_blas_existing_worker=_tts_price(True, True),
+            shared_gemm_existing_worker=_tts_price(True, True),
+            shared_blas_existing_worker=_tts_price(True, True, True),
             sidecar_only_new_worker=_tts_price(False, False),
         ),
     )

@@ -1,6 +1,7 @@
 //! Common API policy for every serving family.
 use cuteafd_api::openai::{auth::{ApiKey, Auth}, health::HealthWitness, ModelProfile};
 use anyhow::Context;
+use cuteafd_loader_plan::plan::sidecar::SidecarKind;
 use std::{future::IntoFuture, path::PathBuf, sync::Arc};
 mod loading;
 pub use loading::LoadingListener;
@@ -287,6 +288,54 @@ impl SidecarArgs {
 
     pub fn tts_remote_enabled(&self) -> bool {
         self.tts_peer.is_some()
+    }
+
+    /// Direct CLI launches may omit the launcher's deductions. On one worker,
+    /// match any supplied costs against the two placement orders, preferring
+    /// the planner's TTS-first order when neither role identifies the owner.
+    pub fn spark_audio_charges(&self, kind: SidecarKind) -> anyhow::Result<(Option<u64>, Option<u64>)> {
+        use cuteafd_loader_plan::plan::sidecar::{
+            price_spark_sidecar, qwen3_asr_native_ledger_bytes, SparkBlas, TTS_NATIVE_LEDGER_BYTES,
+        };
+        let supplied = match kind {
+            SidecarKind::Asr => (self.asr_deduction_bytes, self.asr_blas_bytes),
+            SidecarKind::Tts => (self.tts_deduction_bytes, self.tts_blas_bytes),
+            SidecarKind::Lfm3 => anyhow::bail!("LFM3 is not an audio sidecar"),
+        };
+        if matches!(supplied, (Some(_), Some(_)))
+            || !self.asr_remote_enabled() || !self.tts_remote_enabled()
+            || self.asr_spark_rank != self.tts_spark_rank
+        {
+            return Ok(supplied);
+        }
+        let asr_native = match self.asr_native_ledger_bytes {
+            Some(bytes) => bytes,
+            None => qwen3_asr_native_ledger_bytes(self.asr_pool_tokens)?,
+        };
+        let tts_native = self.tts_native_ledger_bytes.unwrap_or(TTS_NATIVE_LEDGER_BYTES);
+        let mut candidates = Vec::with_capacity(4);
+        for first in [SparkBlas::Cold, SparkBlas::Gemm] {
+            let shared = SparkBlas::GemmAndLt;
+            for (asr, tts) in [(shared, first), (first, shared)] {
+                let asr = price_spark_sidecar(SidecarKind::Asr, asr_native, true, asr)?;
+                let tts = price_spark_sidecar(SidecarKind::Tts, tts_native, true, tts)?;
+                if self.asr_deduction_bytes.is_none_or(|v| v == asr.total_bytes)
+                    && self.tts_deduction_bytes.is_none_or(|v| v == tts.total_bytes)
+                    && self.asr_blas_bytes.is_none_or(|v| v == asr.total_blas_bytes())
+                    && self.tts_blas_bytes.is_none_or(|v| v == tts.total_blas_bytes())
+                {
+                    let price = if kind == SidecarKind::Asr { asr } else { tts };
+                    return Ok((Some(price.total_bytes), Some(price.total_blas_bytes())));
+                }
+                candidates.push((asr.total_bytes, tts.total_bytes, asr.total_blas_bytes(), tts.total_blas_bytes()));
+            }
+        }
+        anyhow::bail!(
+            "cannot infer {} charges on Spark rank {:?} from shared audio flags \
+             (asr_deduction, tts_deduction, asr_blas, tts_blas) = {:?}, expected one of {candidates:?}",
+            kind.label(), self.asr_spark_rank,
+            (self.asr_deduction_bytes, self.tts_deduction_bytes, self.asr_blas_bytes, self.tts_blas_bytes),
+        )
     }
 
     pub fn elastic_vmm_enabled(&self) -> bool {
@@ -1279,6 +1328,38 @@ fn profile_with_health(mut profile: ModelProfile) -> ModelProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_audio_fallback_preserves_one_lt_plan() -> anyhow::Result<()> {
+        let mut args = SidecarArgs {
+            asr_peer: Some("127.0.0.1:9103".into()), tts_peer: Some("127.0.0.1:9103".into()),
+            asr_spark_rank: Some(0), tts_spark_rank: Some(0), ..Default::default()
+        };
+        use cuteafd_loader_plan::plan::sidecar::{SM121_CUBLAS_INIT_BYTES, SM121_CUBLAS_THREAD_BYTES};
+        use SidecarKind::{Asr, Tts};
+        let thread = Some(SM121_CUBLAS_THREAD_BYTES);
+        let first = Some(SM121_CUBLAS_THREAD_BYTES + SM121_CUBLAS_INIT_BYTES);
+        // Native arenas, page tables, thread, host runtime and RPC per role.
+        // ASR also pays cuFFT. TTS owns GEMM and Lt first use by default.
+        assert_eq!(args.spark_audio_charges(Asr)?, (Some(3_055_822_208), thread));
+        assert_eq!(args.spark_audio_charges(Tts)?, (Some(3_519_170_352), first));
+        args.asr_deduction_bytes = Some(3_415_958_912);
+        assert_eq!(args.spark_audio_charges(Tts)?, (Some(3_159_033_648), thread));
+        args.asr_deduction_bytes = Some(3_257_283_968); // GEMM-only media, ASR owns Lt.
+        assert_eq!(args.spark_audio_charges(Asr)?, (args.asr_deduction_bytes, thread));
+        assert_eq!(args.spark_audio_charges(Tts)?, (Some(3_159_033_648), thread));
+
+        // Complete TTS flags stand alone, but ambiguous ASR flags must be diagnosable.
+        args.tts_deduction_bytes = Some(3_519_170_352);
+        args.tts_blas_bytes = first;
+        assert_eq!(args.spark_audio_charges(Tts)?, (args.tts_deduction_bytes, first));
+        let message = args.spark_audio_charges(Asr).unwrap_err().to_string();
+        assert!(message.contains("Some(3257283968)") && message.contains("Some(3519170352)"));
+        assert!(message.contains("3055822208") && message.contains("expected one of"));
+        args.tts_spark_rank = Some(1);
+        assert_eq!(args.spark_audio_charges(Asr)?, (args.asr_deduction_bytes, None));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn every_serving_profile_publishes_draft_totals_and_startup_layout() {
         use axum::{body::Body, http::Request};
