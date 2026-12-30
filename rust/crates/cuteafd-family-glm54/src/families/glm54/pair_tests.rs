@@ -179,6 +179,8 @@ impl Machine {
                 let sum = planes.get(own)?.iter().zip(&self.gpus[n].joins[turn]).map(|(a, b)| a.wrapping_add(*b));
                 let out = match join { Join::Experts { .. } => sum.collect(), Join::Matrix { layer, matrix } => sum.map(|x| egress(layer, matrix, x)).collect() };
                 planes.rows.insert(output, out);
+                // Encoded O reuses the dead attention plane for its FP32 sum.
+                if matches!(join, Join::Matrix { matrix: Matrix::O, .. }) { planes.rows.remove(&Buf::Attention); }
                 // Both halves of the next join come from a launch of its own.
                 planes.rows.remove(&own);
                 return Ok(());

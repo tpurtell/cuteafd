@@ -136,8 +136,8 @@ impl StepShape {
         add("activated", inter * 2);
         add("router_logits", cfg.experts * 4);
         if self.gpus == 2 {
-            // Each card runs half of the inputs of `o_proj` and `down_proj`, one of them at a time. The halves go over in
-            // BF16 and are added up in FP32.
+            // Encoded O sends reduction directly and sums into the dead attention plane.
+            // Other projections send half and use reduction for the FP32 sum.
             add("half", cfg.hidden * 2);
             add("reduction", cfg.hidden * 4);
         }
@@ -225,6 +225,7 @@ mod tests {
         // It computes its half of the experts from its own rows.
         assert_eq!(two.waves[0].1.view("wire").unwrap().bytes(), one.waves[0].1.view("wire").unwrap().bytes());
         assert_eq!(two.step.view("reduction").unwrap().bytes(), 2752 * 6144 * 4);
+        assert!(two.step.view("attention").unwrap().bytes() >= two.step.view("reduction").unwrap().bytes());
         assert!(one.step.view("reduction").is_none());
         // Every uploaded table has its place on the card, under the same name and size.
         for (from, to) in two.uploads.iter().zip(&two.waves) {

@@ -385,7 +385,7 @@ fn the_exchange_and_the_joined_selections_by_hand() {
     let owners = owners(&solved);
     let rows = 2752;
     for gpu in 0..2 {
-        for slot in 0..2 { assert_eq!(owners[format!("glm54.peer.{gpu}.recv.{slot}").as_str()], rows * 6144 * 2); }
+        for slot in 0..2 { assert_eq!(owners[format!("glm54.peer.{gpu}.recv.{slot}").as_str()], rows * 6144 * 4); }
         assert_eq!(owners[format!("glm54.scratch.{gpu}").as_str()], INDEX_PREFILL_SCRATCH as u64);
         // The check keeps 8 routes of 8 bytes per row, unit and call. All of these layers are called twice.
         let held = placement.onboard_layers;

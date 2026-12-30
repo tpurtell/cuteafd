@@ -35,6 +35,17 @@ fn sum(arena: &WeightArenaLayout, select: impl Fn(&str) -> bool) -> usize {
 }
 
 #[test]
+fn tp2_slots_only_widen_for_encoded_o() {
+    let programs = testing::dense_programs();
+    for (mixed, bytes) in [(false, 2), (true, 4)] {
+        let package = package(|name| name.ends_with(".self_attn.o_proj.weight")
+            && !(mixed && name.ends_with(".layers.2.self_attn.o_proj.weight")));
+        let two = package.resolve(2, INT8, &programs).unwrap();
+        assert!(two.cards.iter().all(|card| card.partial_bytes() == bytes));
+    }
+}
+
+#[test]
 fn every_dense_weight_is_charged_once_per_card() {
     let package = package(|_| false);
     let programs = testing::dense_programs();

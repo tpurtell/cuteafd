@@ -559,9 +559,8 @@ impl Glm54Inputs {
             }
         }
         if self.gpus() == 2 {
-            // What a card receives of the other, in BF16: its half of `o_proj`, or of a dense MLP, or its shared and routed
-            // experts together. The two buffers take turns.
-            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 2, peer_wait_diagnostics()).map_err(refusal)?;
+            // Either turn can receive an encoded O partial, including at full prefill capacity.
+            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * card.partial_bytes(), peer_wait_diagnostics()).map_err(refusal)?;
             for (name, bytes) in [("recv.0", peer.receive_bytes), ("recv.1", peer.receive_bytes), ("control", peer.control_bytes),
                 ("progress", peer.progress_bytes), ("abort", 256)] {
                 add(format!("glm54.peer.{gpu}.{name}"), location, bytes, Category::Transport, "exchange of the two cards' halves");
