@@ -22,14 +22,19 @@ struct Bench<'f, 'a> {
 }
 
 fn bench(gpus: usize, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<()> {
+    bench_with_graphs(gpus, false, run)
+}
+
+fn bench_with_graphs(gpus: usize, graphs: bool, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
-    let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
+    let options = ["--draft-sequences", "2", "--decode-graphs", if graphs { "true" } else { "false" }];
+    let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &options].concat())?;
     let (args, planned) = (&deployment.args, &deployment.planned);
     // The fixture has no kernel for taps, so the drafter gets the states without their contents.
     with_programs(&deployment, true, &[], |fixture, library, programs, engine, mut host| {
         fixture.accept_fp8_linear(library)?;
         let admitted = &planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
-        let drafter = Drafter::start(library, programs, admitted, &engine, &host, |load| load())?;
+        let drafter = Drafter::start(library, programs, admitted, &engine, &host, args.decode_graphs, |load| load())?;
         host.drafter = Some(drafter);
         let sizes = planned.sizes()?;
         let window = engine.window_pool(sizes.slots)?;
@@ -37,7 +42,11 @@ fn bench(gpus: usize, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<(
         let pages = pool.alloc(4).context("no pages")?;
         let selector = TokenSelector::new(library, args.token_io.token_select, engine.cfg.vocab_size, sizes.decode_rows)?;
         let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
-        let backend = Backend::new(engine, host, window, images(), sizes, memory, args.prefill_packing);
+        let mut backend = Backend::new(engine, host, window, images(), sizes, memory, args.prefill_packing);
+        if graphs {
+            fixture.configure_capture_nodes(library, 3)?;
+            backend.record_graphs(&planned.inputs.graph_reserve, None)?;
+        }
         ensure!(backend.host.borrow().drafter.as_ref().is_some_and(|drafter| drafter.common.is_remote()) == (gpus == 2));
         run(Bench { fixture, library, backend, selector, pool, pages })
     })
@@ -80,6 +89,75 @@ impl Bench<'_, '_> {
     }
 
     fn launches(&self) -> Result<usize> { Ok(self.fixture.program_launches(self.library)?.len()) }
+}
+
+/// Three slots require two chunks. Neither the second chunk nor a draft-free
+/// step ages the target. The single-sequence tail can replay on another slot.
+#[test]
+fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
+    use crate::shared::decode_graph::{device::snapshots, sections::testing::GRAPHS, testing::prewarm_off_on_this_thread};
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    let _lazy = prewarm_off_on_this_thread();
+    for gpus in [1, 2] {
+        bench_with_graphs(gpus, true, |mut bench| {
+            let cycles = || snapshots().into_iter().map(|gpu| gpu.epochs.cycles).collect::<Vec<_>>();
+            let mut expected = vec![[0, 0]; gpus];
+            let mut slots = Vec::new();
+            for slot in 0..3 {
+                let pages = bench.pool.alloc(4).context("no draft pages")?;
+                let mut placement = bench.backend.placement(pages, slot);
+                let mut draft = DraftState::default();
+                bench.prefill(&mut placement, &mut draft, 40)?;
+                slots.push((placement, draft));
+            }
+            bench.fixture.trace_program_launches(bench.library)?;
+            {
+                let (backend, selector) = (&bench.backend, &mut bench.selector);
+                let mut submit = |depth| {
+                    let mut seqs = slots.iter_mut().map(|(placement, seq)| DraftSeq { placement, seq, depth }).collect::<Vec<_>>();
+                    backend.draft(&mut seqs, &mut DraftTiming::default(), selector)
+                };
+                submit(0)?;
+                backend.eagerly(|| submit(3))?;
+                ensure!(bench.fixture.graph_launches(bench.library)?.is_empty());
+                ensure!(cycles() == expected);
+                for _ in 0..2 {
+                    submit(3)?;
+                    expected[gpus - 1][1] += 1;
+                    ensure!(cycles() == expected);
+                }
+            }
+            let launches = bench.fixture.graph_launches(bench.library)?;
+            ensure!(launches.len() == 4 && launches[0] != launches[1] && launches[..2] == launches[2..],
+                "expected the same two draft graphs for both rounds, got {launches:?}");
+            let (placement, draft) = &mut slots[0];
+            bench.round(placement, draft)?;
+            ensure!(bench.fixture.graph_launches(bench.library)?.get(4) == Some(&launches[1]),
+                "slot 0 should replay the single-sequence graph captured for slot 2");
+            expected[gpus - 1][1] += 1;
+            for epoch in &mut expected { epoch[0] += 1; }
+            ensure!(cycles() == expected);
+            let ran = bench.backend.host.borrow().drafter.as_ref().unwrap().graphs.as_ref().context("no draft bank")?.bank.ran.get();
+            ensure!(ran == [3, 2, 0], "draft replay, capture, eager: {ran:?}");
+            {
+                let drafter = bench.backend.drafter()?;
+                let cfg = &drafter.common.cfg;
+                let rows = drafter.common.gqa_graph_outputs(1)?;
+                let home = drafter.common.context_readers()?[0].device;
+                ensure!(rows.iter().all(|(_, view)| view.device_id == home));
+                ensure!(rows.map(|(_, view)| view.bytes) == [
+                    cfg.block * cfg.hidden * 2, cfg.block * cfg.vocab * 4,
+                    cfg.drafts() * 64, cfg.drafts() * 64, cfg.drafts() * 16, cfg.drafts() * 4,
+                ]);
+                ensure!(drafter.common.gqa_graph_outputs(0).is_err());
+                ensure!(drafter.common.gqa_graph_outputs(3).is_err());
+            }
+            bench.backend.terminate();
+            ensure!(bench.backend.host.borrow().drafter.as_ref().unwrap().graphs.is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// A request ends while the drafter still reads its states, and the next one gets its slot. Nobody waits for the drafter in
@@ -137,11 +215,12 @@ fn nothing_runs_after_a_failed_draft() -> Result<()> {
         // No embedding has a row for it.
         draft.anchor = Some(u32::MAX);
         bench.draft(&placement, &mut draft).err().context("a draft of a token that does not exist")?;
+        ensure!(bench.backend.failed.get() && bench.drafter_state().contains("Drained"), "{}", bench.drafter_state());
         bench.backend.cancel(&placement)?;
         let (mut placement, mut draft) = (bench.place(), DraftState::default());
         let launches = bench.launches()?;
         let error = format!("{:#}", bench.prefill(&mut placement, &mut draft, 40).err().context("a step after the failed draft")?);
-        ensure!(error.contains("Aborting"), "{error}");
+        ensure!(error.contains("has stopped after an error"), "{error}");
         ensure!(bench.launches()? == launches, "the refused step launched something");
         ensure!(bench.backend.require_live().is_err());
         bench.backend.terminate();
@@ -154,6 +233,15 @@ fn nothing_runs_after_a_failed_draft() -> Result<()> {
 #[test]
 fn one_gpu_goes_on_after_a_failed_update() -> Result<()> {
     bench(1, |bench| {
+        ensure!(bench.backend.drafter()?.common.gqa_graph_outputs(1).is_err());
+        bench.backend.configure_draft_scores(false, true);
+        let fail = || -> Result<()> {
+            let _scores = bench.backend.trace_draft_scores()?;
+            assert_eq!(bench.backend.drafter()?.common.selector_readback(), (true, true));
+            anyhow::bail!("early exit")
+        };
+        assert_eq!(fail().unwrap_err().to_string(), "early exit");
+        assert_eq!(bench.backend.drafter()?.common.selector_readback(), (false, true));
         let lost = Placement { slot: 99, len: 5, ..Default::default() };
         bench.backend.prefill_draft(&lost, 0, &[9; 5], Some(9), &mut DraftState::default()).err().context("the drafter has no slot 99")?;
         bench.backend.require_live()

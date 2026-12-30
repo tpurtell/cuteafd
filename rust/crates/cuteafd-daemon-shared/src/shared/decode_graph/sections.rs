@@ -26,10 +26,11 @@ struct Bank<'a, K> {
 }
 
 impl<'a, K: Hash + Eq + Copy + Debug> Bank<'a, K> {
-    fn new(names: Names, stream: &Stream<'a>, reserve: Resolved) -> Result<Self> {
+    fn new(names: Names, stream: &Stream<'a>, reserve: Resolved, lane: usize) -> Result<Self> {
         let device = stream.device;
         let mut graphs = GraphBank::with_family(names.family);
         graphs.attach_device(device.library, device.id, reserve.bytes, names.site)?;
+        if lane != 0 { graphs.cache_lane_owner(lane); }
         super::device::set_reserve_policy(device.id, reserve)?;
         Ok(Self { device: device.id, graphs: RefCell::new(graphs), refused: RefCell::default() })
     }
@@ -72,10 +73,17 @@ pub struct SectionGraphs<'a, K> {
 impl<'a, K: Hash + Eq + Copy + Debug> SectionGraphs<'a, K> {
     /// `streams` and `reserves` by GPU.
     pub fn new<'s>(names: Names, streams: impl Iterator<Item = &'s Stream<'a>> + Clone, reserves: &[Resolved]) -> Result<Self> where 'a: 's {
-        let banks = streams.clone().zip(reserves).map(|(stream, &reserve)| stream.device.run(|| Bank::new(names, stream, reserve))).collect::<Result<Vec<_>>>()?;
+        Self::on_lane(names, streams, reserves, 0)
+    }
+
+    /// A separate serial producer needs its own clock, even on a shared GPU.
+    /// Each participating device has exactly one owner for this lane.
+    pub fn on_lane<'s>(names: Names, streams: impl Iterator<Item = &'s Stream<'a>> + Clone, reserves: &[Resolved], lane: usize) -> Result<Self> where 'a: 's {
+        ensure!(lane < 2 && streams.clone().count() == reserves.len(), "invalid graph lane or stream count");
+        let banks = streams.clone().zip(reserves).map(|(stream, &reserve)| stream.device.run(|| Bank::new(names, stream, reserve, lane))).collect::<Result<Vec<_>>>()?;
         let owners = streams.clone().map(|stream| (stream.device.id, stream.raw)).collect::<Vec<_>>();
         let library = streams.clone().next().context("graphs without a GPU")?.device.library;
-        Ok(Self { names, banks, cycles: RefCell::new(EventCycles::new(library, &owners)?), ran: Default::default(), paused: Default::default() })
+        Ok(Self { names, banks, cycles: RefCell::new(EventCycles::on_lane(library, &owners, lane)?), ran: Default::default(), paused: Default::default() })
     }
 
     /// Counts what is recorded or run from now on as `cycle`. Costs nothing while the cycle stays the same.
@@ -85,39 +93,67 @@ impl<'a, K: Hash + Eq + Copy + Debug> SectionGraphs<'a, K> {
 
     /// Counts what `work` records or runs as the start's, not as a request's, and what follows as decode steps.
     pub fn prewarm<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        struct Restore<'s, 'a, K: Hash + Eq + Copy + Debug>(&'s SectionGraphs<'a, K>);
+        impl<K: Hash + Eq + Copy + Debug> Drop for Restore<'_, '_, K> {
+            fn drop(&mut self) { self.0.count_as(Cycle::Decode); }
+        }
         self.count_as(Cycle::Other);
-        let result = work();
-        self.count_as(Cycle::Decode);
-        result
+        let _restore = Restore(self);
+        work()
+    }
+
+    /// Settle a sibling's outstanding events even when it has no more work.
+    pub fn poll(&self) -> Result<()> {
+        self.cycles.borrow_mut().poll()?;
+        for bank in &self.banks {
+            // SAFETY: the graphs hold only buffers that live as long as the engine.
+            unsafe { bank.graphs.borrow_mut().cache_evict_persistent(); }
+        }
+        Ok(())
+    }
+
+    /// One startup geometry, including the last one before serving begins.
+    pub fn warm_cycle(&self, step: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.cycle(step)?;
+        self.cycles.borrow_mut().settle_startup()
     }
 
     /// One decode step, whose launches `step` queues. Graphs that the cache gives up are freed in front of it, once the steps
     /// that ran them have ended.
     pub fn cycle(&self, step: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut cycles = self.cycles.borrow_mut();
-        let (site, spans) = (self.names.site.name, self.names.site.spans_devices);
-        // SAFETY: the graphs hold only buffers that live as long as the engine.
-        unsafe { cycles.begin_persistent(|visit| self.banks.iter().try_for_each(|bank| visit(bank.device, site, spans, &mut *bank.graphs.borrow_mut())))?; }
-        if let Err(error) = step() {
-            cycles.abandon();
-            return Err(error);
+        struct Active<'s, 'a> { cycles: &'s mut EventCycles<'a>, armed: bool }
+        impl Drop for Active<'_, '_> {
+            fn drop(&mut self) { if self.armed { self.cycles.abandon(); } }
         }
+        self.poll()?;
+        let mut cycles = self.cycles.borrow_mut();
+        let mut active = Active { cycles: &mut cycles, armed: true };
+        active.cycles.begin();
+        step()?;
         for bank in &self.banks { bank.graphs.borrow_mut().cache_tick(); }
-        // SAFETY: both streams live, and everything of this step is queued.
-        unsafe { cycles.complete() }
+        // SAFETY: all owner streams live, and everything of this step is queued.
+        let result = unsafe { active.cycles.complete() };
+        active.armed = false;
+        result
     }
 
     /// Queues `launches`, a section on GPU `n`, as the graph of `key` or, if the cache takes none for it now, as they are.
     pub fn run(&self, n: usize, stream: &Stream<'a>, key: K, mut launches: impl FnMut() -> Result<()>) -> Result<()> {
+        self.run_with_bound(n, stream, key, |_| launches())
+    }
+
+    /// The capture uses the key's upper bound. An eager fallback can keep the
+    /// exact work bound computed from this call's live inputs.
+    pub(crate) fn run_with_bound(&self, n: usize, stream: &Stream<'a>, key: K, mut launches: impl FnMut(bool) -> Result<()>) -> Result<()> {
         let bank = &self.banks[n];
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
             let old = found.is_some();
-            let made = found.map_or_else(|| bank.record(self.names, stream, key, &mut launches), |raw| Ok(Some(raw)))?;
+            let made = found.map_or_else(|| bank.record(self.names, stream, key, || launches(true)), |raw| Ok(Some(raw)))?;
             let mut ran = self.ran.get();
             ran[if old { 0 } else if made.is_some() { 1 } else { 2 }] += 1;
             self.ran.set(ran);
-            let Some(raw) = made else { return launches() };
+            let Some(raw) = made else { return launches(false) };
             // SAFETY: as for the recording; the bank or the driver keeps the graph until its launch has passed.
             unsafe { super::launch(stream.device.library, raw, stream.raw, bank.graphs.borrow().launch_tally()) }
         })

@@ -1104,6 +1104,7 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `DRAFT_CONTEXT_SLOTS` | `max(20, DRAFT_SEQUENCES, ceil(5/4 × concurrency))` | at least `CONCURRENCY` when speculating (each concurrent request uses its own state slot as its drafter ring slot; smaller values are refused at start-up) |
 | `DECODE_ROWS` | 64 | up to 128; up to 64 with `i4m` and `i4m:i8` KV |
 | `DECODE_GRAPHS` | `off` | `off`, `on` |
+| `GRAPH_TRACE` | off | Absolute path in an existing directory. Writes a schema-2 snapshot per coordinator GPU with decode, verify and DFlash2 graph activity. |
 | `EXPERT_USAGE` | `on` | `on`, `off`; layers that run twice count in one row, see [its page](models/glm54.md#use-of-the-experts) |
 | `EMBEDDING` | `gpu` | `gpu` |
 | `PREFILL_PACKING` | `unrestricted` | Short prompts can share one prefill unit on one or two RTX cards. On two cards their histories must fit each card’s staging space. `exact` prefills one request at a time. |
@@ -1114,6 +1115,11 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 
 The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
 Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, including `off`, before deployment.
+
+For an additional `glm54-golden` check, pass `--check-draft-graphs --draft SNAPSHOT --decode-graphs true`.
+This uses four draft sequences and a spare ring slot. It restores real prefill rings into cleared slots and requires
+bitwise equality with eager drafts on replay, including the wrapped window, top-16 IDs, scores and confidence.
+The check exercises the drafter independently of the target prefix cache. Serving still starts the drafter cold after a prefix hit.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
 tokens, and video is refused. For FITQ 2.0 native packed `kv_a` and vision execution (`FITQ2_NATIVE_NON128=on` / `--fitq2-native-non128`, default `off`, pending live SM120/SM121 GPU verification), see [Optional performance levers](#optional-performance-levers).

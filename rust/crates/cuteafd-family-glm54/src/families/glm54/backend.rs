@@ -240,22 +240,34 @@ impl<'a, M> Backend<'a, M> {
     /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
     pub fn record_graphs(&mut self, reserves: &[Resolved], placement: Option<(usize, usize)>) -> Result<()> {
         self.first_step().context("GLM-5.4's first step")?;
-        self.engine.record_graphs(reserves, placement)
+        if let Some(draft) = &mut self.host.get_mut().drafter { draft.attach_graphs(&self.engine, reserves)?; }
+        self.engine.record_graphs(reserves, placement)?;
+        if let Some(draft) = &self.host.get_mut().drafter { draft.warm_graphs(&self.engine, placement)?; }
+        Ok(())
     }
 
     /// Runs `steps` without graphs.
     pub(super) fn eagerly<T>(&self, steps: impl FnOnce() -> Result<T>) -> Result<T> {
         let Some(graphs) = &self.engine.graphs else { return steps() };
-        graphs.paused.set(true);
-        let done = steps();
-        graphs.paused.set(false);
-        done
+        // Both sites consult the target pause flag, including nested golden checks.
+        struct Restore<'s>(&'s Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(&graphs.paused, graphs.paused.replace(true));
+        steps()
     }
 
     /// How many graphs ran again.
     pub(super) fn replayed(&self) -> u64 { self.engine.graphs.as_ref().map_or(0, |graphs| graphs.ran.get()[0] as u64) }
 
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
+
+    /// Borrow the live drafter between golden steps. Release before the next submission.
+    pub(super) fn drafter(&self) -> Result<std::cell::Ref<'_, super::draft::Drafter<'a>>> {
+        std::cell::Ref::filter_map(self.host.borrow(), |host| host.drafter.as_ref())
+            .map_err(|_| anyhow::anyhow!("GLM-5.4 has no drafter"))
+    }
 
     /// How many pages of BMS records commits have completed since the last time.
     #[cfg(test)]
@@ -283,7 +295,20 @@ impl<'a, M> Backend<'a, M> {
         let others = experts.into_iter().chain(drafter).collect::<Vec<_>>();
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
-        crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
+        if crate::shared::decode_graph::fatal_drain_checked(drained, "GLM-5.4") {
+            // The joint drain includes the GPU 1 bridge. Settle the final
+            // markers while both sites and their operands still exist.
+            if let Some(graphs) = host.drafter.as_mut().and_then(|draft| draft.graphs.take()) {
+                if let Err(error) = graphs.bank.poll().and_then(|_| self.engine.graphs.as_ref().map_or(Ok(()), |target| target.poll())) {
+                    tracing::warn!(%error, "GLM-5.4 final graph sample failed after drain");
+                }
+                graphs.bank.clear();
+            }
+        } else {
+            // A non-aborting fault policy still cannot free unproved graph
+            // operands or destroy the remote stream underneath its launches.
+            std::mem::forget(host.drafter.take());
+        }
         let repack_drained = self.engine.lead().stream.device.run(|| host.drain_online_repack_shutdown());
         if repack_drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(repack_drained, "GLM-5.4 online repack");
@@ -392,6 +417,11 @@ impl<'a, M> Backend<'a, M> {
         for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool)?; }
         reserve(&mut self.window.borrow_mut(), &sequences.iter().map(|(p, tokens)| (p.slot, p.len, tokens.len())).collect::<Vec<_>>())?;
         self.guarded(|host| {
+            // This step can follow the final draft of a request. Retire its
+            // proved-idle owners even when later rounds only decode.
+            if let Some(graphs) = host.drafter.as_ref().and_then(|draft| draft.graphs.as_ref()) {
+                graphs.bank.poll()?;
+            }
             let mut first = 0;
             let parts = sequences.iter().map(|(placement, tokens)| {
                 let rows = first..first + tokens.len();
@@ -439,6 +469,21 @@ impl<'a, M> Backend<'a, M> {
 }
 
 impl<'a, M: Media> Backend<'a, M> {
+    /// Enable both selector readbacks for the golden check without borrowing the host across submissions.
+    pub(super) fn trace_draft_scores(&self) -> Result<impl Drop + use<'_, 'a, M>> {
+        use scheduler::Backend as _;
+        struct Restore<'r, 'a, M: Media>(&'r Backend<'a, M>, (bool, bool));
+        impl<M: Media> Drop for Restore<'_, '_, M> {
+            fn drop(&mut self) {
+                let (traced, scored) = self.1;
+                self.0.configure_draft_scores(traced, scored);
+            }
+        }
+        let restore = Restore(self, self.drafter()?.common.selector_readback());
+        self.configure_draft_scores(true, true);
+        Ok(restore)
+    }
+
     /// Prefills `tokens` and hands over the logits of all of them, in parts, each with the number of its first row.
     pub(super) fn prefill_scored(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool,
         mut each: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
@@ -675,32 +720,51 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
 
     fn draft(&self, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
         let started = std::time::Instant::now();
-        let host = self.host.borrow();
-        let drafter = &host.drafter.as_ref().context("GLM-5.4 has no drafter")?.common;
-        let mut wanted = Vec::new();
-        for (n, seq) in sequences.iter_mut().enumerate() {
-            seq.seq.confidence.clear();
-            if seq.depth == 0 { continue; }
-            ensure!(seq.seq.ready, "GLM-5.4 drafts for slot {} without a context", seq.placement.slot);
-            wanted.push((n, DflashSeq { slot: seq.placement.slot, anchor: seq.seq.anchor.context("no token to draft from")?,
-                position: seq.placement.len, valid_from: seq.seq.valid_from }));
-        }
-        let mut out = vec![Vec::new(); sequences.len()];
-        for batch in wanted.chunks(drafter.max_batch_sequences()) {
-            let drafts = drafter.draft_device(&batch.iter().map(|&(_, seq)| seq).collect::<Vec<_>>(), self.engine.lead().weights.embedding()?,
-                host.target_head(&self.engine))?;
-            ensure!(drafts.len() == batch.len(), "{} drafts for {} sequences", drafts.len(), batch.len());
-            for (&(n, _), mut draft) in batch.iter().zip(drafts) {
-                let depth = sequences[n].depth;
-                ensure!(draft.tokens.len() >= depth, "a draft of {} tokens instead of {depth}", draft.tokens.len());
-                draft.tokens.truncate(depth);
-                draft.confidence.truncate(depth);
-                (sequences[n].seq.confidence, out[n]) = (draft.confidence, draft.tokens);
+        self.guarded(|host| {
+            let draft = host.drafter.as_ref().context("GLM-5.4 has no drafter")?;
+            let mut wanted = Vec::new();
+            for (n, seq) in sequences.iter_mut().enumerate() {
+                seq.seq.confidence.clear();
+                if seq.depth == 0 { continue; }
+                ensure!(seq.seq.ready, "GLM-5.4 drafts for slot {} without a context", seq.placement.slot);
+                wanted.push((n, DflashSeq { slot: seq.placement.slot, anchor: seq.seq.anchor.context("no token to draft from")?,
+                    position: seq.placement.len, valid_from: seq.seq.valid_from }));
             }
-            timing.steps += 1;
-        }
-        timing.seconds += started.elapsed().as_secs_f64();
-        Ok(out)
+            let mut out = vec![Vec::new(); sequences.len()];
+            // Zero-depth calls still contribute elapsed time without starting a graph cycle.
+            let target = self.engine.graphs.as_ref().filter(|graphs| !wanted.is_empty() && !graphs.paused.get());
+            let graphs = target.and(draft.graphs.as_ref());
+            let mut batches = || -> Result<()> {
+                let lead = self.engine.lead();
+                for batch in wanted.chunks(draft.common.max_batch_sequences()) {
+                    let seqs = batch.iter().map(|&(_, seq)| seq).collect::<Vec<_>>();
+                    let head = host.target_head(&self.engine);
+                    let drafts = match graphs {
+                        Some(graphs) => draft.common.draft_graphed(&seqs, lead.weights.embedding()?, head, graphs, &lead.stream)?,
+                        None => draft.common.draft_device(&seqs, lead.weights.embedding()?, head)?,
+                    };
+                    ensure!(drafts.len() == batch.len(), "{} drafts for {} sequences", drafts.len(), batch.len());
+                    for (&(n, _), mut draft) in batch.iter().zip(drafts) {
+                        let depth = sequences[n].depth;
+                        ensure!(draft.tokens.len() >= depth, "a draft of {} tokens instead of {depth}", draft.tokens.len());
+                        draft.tokens.truncate(depth);
+                        draft.confidence.truncate(depth);
+                        (sequences[n].seq.confidence, out[n]) = (draft.confidence, draft.tokens);
+                    }
+                    timing.steps += 1;
+                }
+                Ok(())
+            };
+            if let Some(graphs) = graphs {
+                // One event cycle covers every chunk, independent of batch capacity.
+                if let Some(target) = target { target.poll()?; }
+                graphs.bank.cycle(batches)?;
+            } else {
+                batches()?;
+            }
+            timing.seconds += started.elapsed().as_secs_f64();
+            Ok(out)
+        })
     }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         self.host.borrow().drafter.as_ref().map_or(cuteafd_core::HeadScore::None, |drafter| drafter.common.score_source())

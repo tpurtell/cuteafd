@@ -8136,6 +8136,18 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert sum("cuteafd expertd-native" in line for line in result.stderr.splitlines()) == sparks
 
 
+def test_glm54_graph_trace_reaches_only_the_coordinator(tmp_path):
+    result, serve, plan = _glm54_launch(
+        tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=4\nVISION=off\nDECODE_GRAPHS=on\nGRAPH_TRACE={tmp_path}/graph.json\n",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"{tmp_path}:/run/cuteafd-graph-trace" in serve
+    assert "CUTEAFD_GRAPH_TRACE=/run/cuteafd-graph-trace/graph.json" in serve
+    assert "CUTEAFD_GRAPH_TRACE" not in plan
+    workers = [line for line in result.stderr.splitlines() if "cuteafd expertd-native" in line]
+    assert workers and all("CUTEAFD_GRAPH_TRACE" not in line for line in workers)
+
+
 def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
     result, serve, plan = _glm54_launch(tmp_path, (
         "RTX_GPUS=1\nSPARK_COUNT=4\nMLA_KV_CACHE=i4:i8\nDRAFT_KV_CACHE=i8\nPREFILL_ROWS=1024\nPREFILL_WAVES=2\n"

@@ -156,6 +156,106 @@
           },
           "selected_capture_bytes": 220200960
         }
+      ],
+      "drafts": [
+        {
+          "profile": {
+            "home": 0,
+            "representation": "FP8",
+            "kv": "fp8",
+            "mode": "w8a16",
+            "block": 8,
+            "max_sequences": 16,
+            "ladder": [
+              256,
+              768,
+              1536,
+              2056
+            ]
+          },
+          "entries": [
+            {
+              "sequences": 1,
+              "bound": 256,
+              "replay_hits": 678
+            },
+            {
+              "sequences": 4,
+              "bound": 2056,
+              "replay_hits": 79
+            },
+            {
+              "sequences": 1,
+              "bound": 768,
+              "replay_hits": 75
+            },
+            {
+              "sequences": 1,
+              "bound": 2056,
+              "replay_hits": 30
+            },
+            {
+              "sequences": 3,
+              "bound": 2056,
+              "replay_hits": 25
+            },
+            {
+              "sequences": 1,
+              "bound": 1536,
+              "replay_hits": 21
+            },
+            {
+              "sequences": 4,
+              "bound": 768,
+              "replay_hits": 16
+            },
+            {
+              "sequences": 2,
+              "bound": 768,
+              "replay_hits": 13
+            },
+            {
+              "sequences": 4,
+              "bound": 256,
+              "replay_hits": 13
+            },
+            {
+              "sequences": 4,
+              "bound": 1536,
+              "replay_hits": 12
+            },
+            {
+              "sequences": 2,
+              "bound": 2056,
+              "replay_hits": 10
+            },
+            {
+              "sequences": 2,
+              "bound": 1536,
+              "replay_hits": 9
+            },
+            {
+              "sequences": 2,
+              "bound": 256,
+              "replay_hits": 6
+            },
+            {
+              "sequences": 3,
+              "bound": 768,
+              "replay_hits": 4
+            },
+            {
+              "sequences": 3,
+              "bound": 256,
+              "replay_hits": 3
+            },
+            {
+              "sequences": 3,
+              "bound": 1536,
+              "replay_hits": 3
+            }
+          ]
+        }
       ]
     },
     {
@@ -351,6 +451,106 @@
             "eager_runs": 0
           },
           "selected_capture_bytes": 379584512
+        }
+      ],
+      "drafts": [
+        {
+          "profile": {
+            "home": 1,
+            "representation": "FP8",
+            "kv": "fp8",
+            "mode": "w8a16",
+            "block": 8,
+            "max_sequences": 16,
+            "ladder": [
+              256,
+              768,
+              1536,
+              2056
+            ]
+          },
+          "entries": [
+            {
+              "sequences": 1,
+              "bound": 256,
+              "replay_hits": 656
+            },
+            {
+              "sequences": 1,
+              "bound": 768,
+              "replay_hits": 50
+            },
+            {
+              "sequences": 1,
+              "bound": 1536,
+              "replay_hits": 28
+            },
+            {
+              "sequences": 1,
+              "bound": 2056,
+              "replay_hits": 19
+            },
+            {
+              "sequences": 4,
+              "bound": 768,
+              "replay_hits": 13
+            },
+            {
+              "sequences": 2,
+              "bound": 768,
+              "replay_hits": 12
+            },
+            {
+              "sequences": 2,
+              "bound": 256,
+              "replay_hits": 11
+            },
+            {
+              "sequences": 2,
+              "bound": 2056,
+              "replay_hits": 9
+            },
+            {
+              "sequences": 4,
+              "bound": 256,
+              "replay_hits": 9
+            },
+            {
+              "sequences": 4,
+              "bound": 1536,
+              "replay_hits": 8
+            },
+            {
+              "sequences": 2,
+              "bound": 1536,
+              "replay_hits": 7
+            },
+            {
+              "sequences": 3,
+              "bound": 2056,
+              "replay_hits": 6
+            },
+            {
+              "sequences": 3,
+              "bound": 256,
+              "replay_hits": 5
+            },
+            {
+              "sequences": 3,
+              "bound": 768,
+              "replay_hits": 4
+            },
+            {
+              "sequences": 3,
+              "bound": 1536,
+              "replay_hits": 4
+            },
+            {
+              "sequences": 4,
+              "bound": 2056,
+              "replay_hits": 2
+            }
+          ]
         }
       ]
     }

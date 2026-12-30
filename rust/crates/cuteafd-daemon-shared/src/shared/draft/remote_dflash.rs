@@ -3,7 +3,7 @@
 //! (`shared::draft::remote`): taps, input rows, hidden rows and logits. GLM
 //! Flash taps the mean of its mHC streams, GLM 5.3 and Mistral Large 4 their
 //! plain residual rows; both write only target-side staging on the target stream.
-use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, DflashDrafter, ReplayDrafter, Rotary, TargetHead, TargetProjection, TAP_ROWS};
+use crate::shared::speculation::dflash::{ContextRow, Draft, DraftGraphs, DraftInput, DraftSeq, DflashDrafter, ReplayDrafter, Rotary, TargetHead, TargetProjection, TAP_ROWS};
 use crate::shared::draft::remote::{Prepared, RemoteBridge};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner};
 use crate::shared::peer_split::RankDevice;
@@ -142,6 +142,9 @@ impl<'a> RemoteDflash<'a> {
 
     pub fn require_live(&self) -> Result<()> { self.bridge.require_live() }
 
+    /// The bridge stream used to record and replay the draft graph.
+    pub(super) fn graph_stream(&self) -> &crate::shared::memory::device::Stream<'a> { &self.bridge.stream }
+
     /// The drafter's stream on its own GPU.
     pub fn draft_stream(&self) -> *mut c_void { self.bridge.stream.raw }
 
@@ -251,23 +254,24 @@ impl<'a> RemoteDflash<'a> {
 
     pub fn draft_device(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_device_from(sequences, None, embedding, head, true)
+        self.draft_device_from(sequences, None, embedding, head, true, None)
     }
 
     /// [`Self::draft_device`] for sequences whose block rows stand `shifts` ahead of their places in the sequence for
     /// the rotary embedding.
     pub fn draft_device_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_device_from(sequences, Some(shifts), embedding, head, true)
+        self.draft_device_from(sequences, Some(shifts), embedding, head, true, None)
     }
 
     pub fn draft_device_diagnostic(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_device_from(sequences, None, embedding, head, false)
+        self.draft_device_from(sequences, None, embedding, head, false, None)
     }
 
-    fn draft_device_from(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, embedding: &TokenEmbedding<'_>,
-        head: TargetHead<'_>, serving: bool) -> Result<Vec<Draft>> {
+    pub(super) fn draft_device_from(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, embedding: &TokenEmbedding<'_>,
+        head: TargetHead<'_>, serving: bool, graphs: Option<&DraftGraphs<'a>>) -> Result<Vec<Draft>> {
+        ensure!(graphs.is_none() || (serving && shifts.is_none()), "remote graph outside ordinary serving");
         self.checked(|| {
             let input = |ids: &[u32], out: CuteafdDeviceBuffer, stream: *mut c_void| {
                 ensure!(stream == self.bridge.stream.raw && ids.len() <= self.rows, "remote draft input capacity/stream");
@@ -283,9 +287,11 @@ impl<'a> RemoteDflash<'a> {
                     |hidden, logits, stream| self.launch_head_at(&head, hidden, logits, rows, serving, stream),
                     self.target.logits.buffer.ptr.cast_const(), logits.cast(), rows * self.draft.cfg.vocab * 4)
             };
-            self.draft.device.run(|| match shifts {
-                None => self.draft.draft_device_with(sequences, &input, TargetHead::Launch(Box::new(launch))),
-                Some(shifts) => self.draft.draft_device_with_rotary(sequences, shifts, &input, TargetHead::Launch(Box::new(launch))),
+            self.draft.device.run(|| match (shifts, graphs) {
+                (_, Some(graphs)) => self.draft.draft_graphed(sequences, DraftInput::Launch(&input),
+                    TargetHead::Launch(Box::new(launch)), graphs, &self.bridge.stream),
+                (None, None) => self.draft.draft_device_with(sequences, &input, TargetHead::Launch(Box::new(launch))),
+                (Some(shifts), None) => self.draft.draft_device_with_rotary(sequences, shifts, &input, TargetHead::Launch(Box::new(launch))),
             })
         })
     }

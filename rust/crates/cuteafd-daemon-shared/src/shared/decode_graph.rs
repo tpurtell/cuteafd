@@ -160,9 +160,17 @@ pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ff
     let (error, ended) = match unsafe { begin_capture(library, stream, ticket) } {
         Err(error) => (error, None),
         Ok(()) => {
-            let recorded = record();
-            // SAFETY: this capture began above; it ends here whether or not recording succeeded.
+            let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(record));
+            // SAFETY: this capture began above. End it even on unwind, before
+            // the ticket is cancelled and the submission guard drains the stream.
             let source = unsafe { library.cuda_graph_capture_source(stream) };
+            let recorded = match recorded {
+                Ok(result) => result,
+                Err(payload) => {
+                    drop(source);
+                    std::panic::resume_unwind(payload)
+                }
+            };
             if ticket.spans_devices() && source.is_ok() {
                 census::startup_phase(library, "recorded", std::ptr::null_mut());
             }

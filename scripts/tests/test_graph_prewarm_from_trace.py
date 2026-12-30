@@ -2552,3 +2552,100 @@ def test_glm54_single_request_capture_is_not_a_replay_or_a_cold_startup_key():
         dict(rows=16, columns=256, replay_hits=0, unreplayed_captures=1),
     ]
     assert proposal["arenas"][0]["selected_capture_bytes"] == 110376
+
+
+def test_glm54_draft_profile_and_target_only_merge(tmp_path):
+    shape = ('DraftKey { profile: DraftProfile { home: 1, representation: "FP8", kv: "fp8", '
+             'mode: "w8a16", block: 8, max_sequences: 16, ladder: [256, 768, 1536, 2056] }, '
+             'sequences: 3, bound: 768 }')
+    profile, key = MODULE.glm54_draft_identity(shape)
+    assert key == (3, 768)
+    assert profile == dict(home=1, representation="FP8", kv="fp8", mode="w8a16", block=8,
+                           max_sequences=16, ladder=[256, 768, 1536, 2056])
+    for wrong in (shape.replace("sequences: 3", "sequences: 17"), shape.replace("bound: 768", "bound: 512"),
+                  shape.replace("block: 8", "block: 4"), shape.replace("1536", "1024")):
+        with pytest.raises(ValueError, match="GLM-5.4 draft"):
+            MODULE.glm54_draft_identity(wrong)
+    path = tmp_path / "prewarm.json"
+    target = dict(ranks=2, spark_ranks=2, onboard_layers=0, entries=[])
+    for kv in ("fp8", "bf16"):
+        row = dict(target, drafts=[dict(profile=dict(profile, kv=kv), entries=[])])
+        MODULE.merge_glm54_layout(path, row)
+    MODULE.merge_glm54_layout(path, target)
+    layouts = json.loads(path.read_text())["layouts"]
+    assert len(layouts) == 1
+    assert sorted(d["profile"]["kv"] for d in layouts[0]["drafts"]) == ["bf16", "fp8"]
+    with pytest.raises(ValueError, match="measured draft replays"):
+        MODULE.merge_glm54_layout(path, target, draft_only=True)
+    with pytest.raises(ValueError, match="existing placement"):
+        MODULE.merge_glm54_layout(path, dict(row, onboard_layers=1), draft_only=True)
+    assert json.loads(path.read_text())["layouts"] == layouts
+
+
+def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkeypatch):
+    import gzip
+
+    # Each mounted trace retains every draft key and one target table reader
+    # per rank. These probes cannot replace the measured target inventories.
+    fixture = SCRIPT.parents[1] / "tests/fixtures/glm54-draft-prewarm.json.gz"
+    evidence = json.loads(gzip.decompress(fixture.read_bytes()))
+    installed = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm54/src/families/glm54/prewarm.json"
+    document = json.loads(installed.read_text())
+    target = copy.deepcopy(document)
+    for layout in target["layouts"]:
+        layout.pop("drafts", None)
+    path = tmp_path / "prewarm.json"
+    path.write_text(json.dumps(target))
+
+    def merged(ranks):
+        layouts = json.loads(path.read_text())["layouts"]
+        layout, = [p for p in layouts if p["ranks"] == ranks and p["spark_ranks"] == 4]
+        draft, = layout["drafts"]
+        return {(e["sequences"], e["bound"]): e["replay_hits"] for e in draft["entries"]}
+
+    expected = [
+        # Job, TP, onboard layers, request replays, replayed keys.
+        (41905, 1, 0, 822, 12), (41920, 2, 11, 775, 13),
+        (41957, 1, 0, 832, 13), (41958, 2, 11, 789, 14),
+        (41987, 1, 0, 833, 15), (41988, 2, 11, 787, 15),
+        (42118, 1, 0, 421, 5),
+    ]
+    through_c4 = {(n, b) for n in range(1, 5) for b in MODULE.GLM54_DRAFT_BOUNDS}
+    for sample, (job, ranks, onboard, hits, keys) in zip(evidence, expected, strict=True):
+        assert (sample["job"], sample["onboard_layers"]) == (job, onboard)
+        row = MODULE.generate_glm54(sample["traces"], ranks, 4, onboard)
+        draft, = row["drafts"]
+        assert draft["profile"]["home"] == ranks - 1
+        assert len(draft["entries"]) == keys
+        assert sum(e["replay_hits"] for e in draft["entries"]) == hits
+        assert all(e["replay_hits"] > 0 for e in draft["entries"])
+        argv = [str(SCRIPT), "--family", "glm54", "--ranks", str(ranks), "--spark-ranks", "4",
+                "--onboard-layers", str(onboard), "--merge", str(path)]
+        for rank, trace in enumerate(sample["traces"]):
+            source = tmp_path / f"rank-{rank}.json"
+            source.write_text(json.dumps(trace))
+            argv.extend(["--trace", str(source)])
+        monkeypatch.setattr("sys.argv", argv)
+        MODULE.main()
+        if job == 41958:
+            # A lone capture in each of two launches still proves no replay.
+            assert merged(1)[2, 768] == 2
+            assert through_c4 - merged(1).keys() == {(3, 1536), (3, 768), (4, 2056)}
+            assert through_c4 - merged(2).keys() == {(2, 768), (3, 768)}
+        if job == 41988:
+            # TP2 alone has replayed this key. TP1 needs its own trace.
+            assert through_c4 - merged(1).keys() == {(4, 2056)}
+            assert merged(2).keys() == through_c4
+            assert merged(2)[4, 2056] == 2
+    assert merged(1).keys() == merged(2).keys() == through_c4
+    assert (merged(1)[4, 2056], merged(2)[4, 2056]) == (79, 2)
+    assert json.loads(path.read_text()) == document
+
+    # Reapplying overlapping snapshots must not inflate per-key peaks.
+    for sample in reversed(evidence):
+        traces = sample["traces"]
+        row = MODULE.generate_glm54(traces, len(traces), 4, sample["onboard_layers"])
+        MODULE.merge_glm54_layout(path, row, draft_only=True)
+    assert json.loads(path.read_text()) == document
+    with pytest.raises(ValueError, match="wrong GLM-5.4 draft home"):
+        MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)

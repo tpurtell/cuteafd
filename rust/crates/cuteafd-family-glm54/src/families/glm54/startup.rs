@@ -467,7 +467,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     )?;
     host.usage = planned.usage(args, &library)?;
     if let Some(draft) = &planned.inputs.draft {
-        let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;
+        let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, args.decode_graphs, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;
         host.drafter = Some(drafter);
         let lead = u8::from(draft.drafter.home == DraftHome::Gpu1);
         let placed = if lead == 1 { report::Placement::Remote } else { report::Placement::Whole };

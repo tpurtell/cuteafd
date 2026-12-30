@@ -6,6 +6,7 @@ needed to exercise its per-head arithmetic and block attention contract.
 """
 import ctypes as C
 import importlib.util
+import json
 import os
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from draft_kv_selftest import pack, plane_bytes, unpack
+from draft_kv_selftest import i8_plane_bytes, pack, plane_bytes, unpack
 
 P, I, S = C.c_void_p, C.c_int32, C.c_float
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +26,7 @@ def native():
     if not path:
         pytest.skip("set CUTEAFD_DFLASH_LIBRARY to the native CUDA library")
     lib = C.CDLL(path)
-    for suffix in ("", "_fp8"):
+    for suffix in ("", "_fp8", "_i8"):
         fn = getattr(lib, "cuteafd_glm_dflash_qk_rope_d64" + suffix)
         fn.argtypes, fn.restype = [P] * 8 + [I] * 3 + [S] * 2 + [P], I
         fn = getattr(lib, "cuteafd_glm_dflash_attention_d64" + suffix)
@@ -148,9 +149,8 @@ def test_attention_reference_and_row_invariance(native, context, window, amplitu
         one = torch.empty_like(q[s:s+1])
         launch(q[s:s+1], kb[s:s+1], vb[s:s+1], slots[s:s+1], lengths[s:s+1],
                ends[s:s+1], one, 1, True)
-        # The existing shared WMMA path chooses partitions from concurrency.
-        # Check exact row stability within a fixed launch shape; cross-shape
-        # invariance is a separate shared defect, not changed by this port.
+        # Repeat each shape here. The GLM-5.4 replay test below also changes
+        # the launch bound between the singleton and mixed batch.
         again = torch.empty_like(one)
         launch(q[s:s+1], kb[s:s+1], vb[s:s+1], slots[s:s+1], lengths[s:s+1],
                ends[s:s+1], again, 1, True)
@@ -173,3 +173,79 @@ def test_attention_reference_and_row_invariance(native, context, window, amplitu
         delta = out[s].double() - ref
         relative = (delta.square().mean() / ref.square().mean().clamp_min(1e-20)).sqrt()
         assert delta.abs().max() < .025 and relative < .01
+
+
+@pytest.mark.parametrize("suffix", ["_fp8", "", "_i8"], ids=["fp8", "bf16", "i8"])
+def test_glm54_attention_graph_replays_changed_ring_tables(native, suffix):
+    """A frozen launch bound must cover each new table without changing eager row bits."""
+    torch.manual_seed(1266)
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader-glm54/tests/428b7939-dflash2-config.json").read_text())
+    layer = config["transformer_layer_config"]
+    heads, kvh, dim = layer["num_attention_heads"], layer["num_key_value_heads"], layer["head_dim"]
+    block, ring, sequences = config["block_size"], layer["sliding_window"], 3
+    assert dim == 64 and heads // kvh * block == 64 and config["sliding_window_non_causal"]
+    q = torch.randn(sequences, block, heads, dim, device="cuda").bfloat16()
+    kb = torch.randn(sequences, block, kvh, dim, device="cuda").bfloat16()
+    vb = torch.randn_like(kb)
+
+    # Use the serving writer to populate the three physical ring formats.
+    stride = {"": 2 * kvh * dim, "_fp8": plane_bytes(kvh, dim), "_i8": i8_plane_bytes(kvh, dim)}[suffix]
+    kr = torch.empty(sequences * ring, stride, device="cuda", dtype=torch.uint8)
+    vr = torch.empty_like(kr)
+    kv = torch.randn(sequences * ring, 2 * kvh, dim, device="cuda").bfloat16()
+    positions = torch.arange(sequences * ring, device="cuda", dtype=torch.int64)
+    norm = torch.ones(dim, device="cuda", dtype=torch.bfloat16)
+    writer = getattr(native, "cuteafd_glm_dflash_qk_rope_d64" + suffix)
+    assert writer(kv.data_ptr(), norm.data_ptr(), norm.data_ptr(), positions.data_ptr(), None, None,
+                  kr.data_ptr(), vr.data_ptr(), sequences * ring, 0, kvh,
+                  layer["rope_parameters"]["rope_theta"], layer["rms_norm_eps"], stream()) == 0
+
+    size = native.cuteafd_glm_dflash_attention_workspace_d64(sequences, kvh, ring + block)
+    assert size > 0
+    scratch = torch.empty(size + 256, device="cuda", dtype=torch.uint8)
+    tables = torch.empty(3, sequences, device="cuda", dtype=torch.int32)
+    eager, replay, single = (torch.empty_like(q) for _ in range(3))
+    attention = getattr(native, "cuteafd_glm_dflash_attention_d64" + suffix)
+
+    def launch(out, max_keys, start=0, count=sequences):
+        rows = slice(start, start + count)
+        slots, lengths, ends = tables[:, rows]
+        assert attention(q[rows].data_ptr(), kb[rows].data_ptr(), vb[rows].data_ptr(),
+                         kr.data_ptr(), vr.data_ptr(), slots.data_ptr(), lengths.data_ptr(), ends.data_ptr(),
+                         out[rows].data_ptr(), scratch.data_ptr(), count, block, heads, kvh, ring,
+                         max_keys, 0, 0, dim ** -.5, stream()) == 0
+
+    # Keep the original partition-aligned coverage. Also replay the coarser
+    # serving graph across both sides of every 256-key edge inside its bound.
+    original = [*range(256, ring + block, 256), ring + block]
+    serving = [256, 768, 1536, 2056]
+    assert serving[-1] == ring + block
+    cases = dict.fromkeys((first, bound) for ladder in (original, serving)
+                          for first, bound in zip([0] + ladder, ladder))
+    for first, bound in cases:
+        low, high = max(0, first + 1 - block), bound - block
+        tables.copy_(tables.new_tensor([[0, 1, 2], [0, 0, low], [3, ring, ring + 1]]))
+        launch(replay, bound)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch(replay, bound)
+        changes = [([2, 0, 1], [low, min(33, low), 0], [2 * ring + 7, ring + 3, 1])]
+        for edge in range(first + 256, bound, 256):
+            last = edge - block
+            changes.extend([
+                ([0, 2, 1], [0, last, last - 1], [ring, 2 * ring + 3, ring + 1]),
+                ([2, 1, 0], [last + 1, 1, last], [3 * ring + 5, 1, 2 * ring + 1]),
+            ])
+        changes.append(([1, 2, 0], [1, high, high - 1], [ring, 3 * ring - 1, 2 * ring + 2]))
+        for slots, lengths, ends in changes:
+            tables.copy_(tables.new_tensor([slots, lengths, ends]))
+            launch(eager, max(lengths) + block)
+            for i, length in enumerate(lengths):
+                launch(single, length + block, i, 1)
+            scratch.fill_(173)
+            replay.fill_(float("nan"))
+            graph.replay()
+            assert torch.isfinite(replay).all()
+            assert torch.equal(replay.view(torch.int16), eager.view(torch.int16)), (bound, lengths)
+            assert torch.equal(replay.view(torch.int16), single.view(torch.int16)), (bound, lengths)
+            assert torch.all(scratch[size:] == 173)
