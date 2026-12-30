@@ -118,6 +118,22 @@ for bf16_family in "${bf16_family_list[@]}"; do
   [[ ";$expert_families;" == *";$bf16_family:fp8;"* ]] ||
     { echo "CUTEAFD_RELEASE_FP8_MOE_BF16_FAMILIES=$bf16_family needs $bf16_family:fp8 in CUTEAFD_RELEASE_EXPERT_FAMILIES" >&2; exit 2; }
 done
+# Default FITQ ragged routed-expert packages when NemoChonk-Flash FITQ experts
+# are in scope (both coordinator and Spark). `${VAR-default}` preserves an
+# explicitly empty override (`CUTEAFD_RELEASE_FITQ_RAGGED=""`) and keeps
+# narrowed scopes without NemoChonk-Flash FITQ experts empty.
+default_fitq_ragged=""
+nemochonk_fitq_pattern=';nemochonk_flash:exl3-k[^;]*-fitq;'
+if [[ ";$expert_families;" =~ $nemochonk_fitq_pattern ]]; then
+  default_fitq_ragged="nemochonk_flash"
+fi
+fitq_ragged="${CUTEAFD_RELEASE_FITQ_RAGGED-$default_fitq_ragged}"
+fitq_ragged="${fitq_ragged//,/;}"
+fitq_ragged_pattern='^(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash|ling33_unclamped|ling33_clamp10)(;(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash|ling33_unclamped|ling33_clamp10))*$'
+[[ -z "$fitq_ragged" || "$fitq_ragged" =~ $fitq_ragged_pattern ]] || {
+  echo "CUTEAFD_RELEASE_FITQ_RAGGED must be a semicolon or comma list of FITQ 2.0 routed geometries, got: $fitq_ragged" >&2
+  exit 2
+}
 # Package each supported checkpoint decoder family, including K4/K5.
 [[ "$cuda_arch" =~ ^[0-9]+$ ]] || {
   echo "CUDA_ARCH must be numeric" >&2
@@ -287,8 +303,8 @@ cmake \
   -DCUTEAFD_ENABLE_GLM_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_GLM_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_GLM54_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_GLM54_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LING33_AOT="$( [[ "$role" == coordinator ]] && echo "$ling33_aot" || echo OFF)" \
-  -DCUTEAFD_FITQ_DENSE_CODES="$( [[ "$role" != coordinator ]] || echo "${CUTEAFD_RELEASE_FITQ_DENSE_CODES:-}")" \
-  -DCUTEAFD_FITQ_RAGGED="${CUTEAFD_RELEASE_FITQ_RAGGED:-}" \
+  -DCUTEAFD_FITQ_DENSE_CODES="$( [[ "$role" != coordinator ]] || { d=""; [[ "${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" != ON ]] || d="fq4p5;fq5;fq5p5"; v="${CUTEAFD_RELEASE_FITQ_DENSE_CODES-$d}"; echo "${v//,/;}" ; } )" \
+  -DCUTEAFD_FITQ_RAGGED="$fitq_ragged" \
   -DCUTEAFD_CONTEXT_SPLIT_AOT="$( [[ "$role" == coordinator && ( "${CUTEAFD_RELEASE_GLM_AOT:-OFF}" == ON || "${CUTEAFD_RELEASE_GLM54_AOT:-OFF}" == ON || "${CUTEAFD_RELEASE_GLMF_AOT:-OFF}" == ON || "${CUTEAFD_RELEASE_DSV4_AOT:-ON}" == ON || "${CUTEAFD_RELEASE_ML4_AOT:-OFF}" == ON ) ]] && echo "${CUTEAFD_RELEASE_CONTEXT_SPLIT_AOT:-ON}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MIMO_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_MIMO_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_MIMO_GEOMETRIES="$(g="${CUTEAFD_RELEASE_MIMO_GEOMETRIES:-mimo,mimo2,mimop,mimop2}"; echo "${g//,/;}")" \

@@ -164,6 +164,27 @@ case "$audio_aot" in ON|OFF) ;; *) release_die "CUTEAFD_RELEASE_AUDIO_AOT must b
 bf16_family_pattern='^(mimo|mimop|mimof|glm|glmf|qwen4)(;(mimo|mimop|mimof|glm|glmf|qwen4))*$'
 [[ -z "$bf16_families" || "$bf16_families" =~ $bf16_family_pattern ]] ||
   release_die "CUTEAFD_RELEASE_FP8_MOE_BF16_FAMILIES must be a semicolon list of mimo, mimop, mimof, glm, glmf or qwen4"
+# Default FITQ ragged routed-expert packages when NemoChonk-Flash FITQ experts
+# are in scope (both coordinator and Spark). `${VAR-default}` preserves an
+# explicitly empty override (`CUTEAFD_RELEASE_FITQ_RAGGED=""`) and leaves
+# scopes without NemoChonk-Flash FITQ experts empty.
+default_fitq_ragged=""
+all_release_experts="${CUTEAFD_RELEASE_EXPERT_FAMILIES:-}"
+if [[ -n "${CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES:-}" ]]; then
+  all_release_experts+="${all_release_experts:+;}$CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"
+fi
+nemochonk_fitq_pattern=';nemochonk_flash:exl3-k[^;]*-fitq;'
+if [[ ";$all_release_experts;" =~ $nemochonk_fitq_pattern ]]; then
+  default_fitq_ragged="nemochonk_flash"
+fi
+fitq_ragged="${CUTEAFD_RELEASE_FITQ_RAGGED-$default_fitq_ragged}"
+fitq_ragged="${fitq_ragged//,/;}"
+fitq_ragged_pattern='^(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash|ling33_unclamped|ling33_clamp10)(;(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash|ling33_unclamped|ling33_clamp10))*$'
+[[ -z "$fitq_ragged" || "$fitq_ragged" =~ $fitq_ragged_pattern ]] ||
+  release_die "CUTEAFD_RELEASE_FITQ_RAGGED must be a semicolon or comma list of FITQ 2.0 routed geometries (glm, glmf, qwen4moe, hy4f, v41, nemochonk_nano, nemochonk_flash, ling33_unclamped, ling33_clamp10), got: $fitq_ragged"
+export CUTEAFD_RELEASE_FITQ_RAGGED="$fitq_ragged"
+printf -v release_fitq_ragged_assignment 'export CUTEAFD_RELEASE_FITQ_RAGGED=%q' "$fitq_ragged"
+release_scope_exports+=$'\n'"$release_fitq_ragged_assignment"
 
 
 release_load_config "$config"
@@ -740,6 +761,7 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   -e "CUTEAFD_RELEASE_GLM54_AOT=${CUTEAFD_RELEASE_GLM54_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_LING33_AOT=${CUTEAFD_RELEASE_LING33_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_FITQ_DENSE_CODES=${CUTEAFD_RELEASE_FITQ_DENSE_CODES:-}" \
+  -e "CUTEAFD_RELEASE_FITQ_RAGGED=${CUTEAFD_RELEASE_FITQ_RAGGED:-}" \
   -e "CUTEAFD_RELEASE_CONTEXT_SPLIT_AOT=${CUTEAFD_RELEASE_CONTEXT_SPLIT_AOT:-ON}" \
   -e "CUTEAFD_RELEASE_MIMO_AOT=${CUTEAFD_RELEASE_MIMO_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_MIMO_GEOMETRIES=${CUTEAFD_RELEASE_MIMO_GEOMETRIES:-mimo,mimo2,mimop,mimop2}" \
@@ -979,6 +1001,7 @@ docker run --rm --name "$export_container" \
   -e "CUTEAFD_RELEASE_QWEN4_MOE_AOT=${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_NEMOCHONK_AOT=${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_MUSE_GLIMMER_AOT=${CUTEAFD_RELEASE_MUSE_GLIMMER_AOT:-OFF}" \
+  -e "CUTEAFD_RELEASE_FITQ_RAGGED=${CUTEAFD_RELEASE_FITQ_RAGGED:-}" \
   ${native_build_env_args[@]+"${native_build_env_args[@]}"} \
   ${release_build_root_args[@]+"${release_build_root_args[@]}"} \
   -v "$remote_dir:/source:ro" \
