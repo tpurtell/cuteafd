@@ -15,7 +15,7 @@ const FEWEST_WAVES: u64 = 20;
 const SPREAD_GAIN: f64 = 0.3;
 /// Bytes per second on one port: about a tenth of a 100 Gb/s port, so routes and replies keep the rest. In
 /// bytes, so it holds for experts of every size.
-const PACE: u64 = 1_200_000_000;
+pub(super) const PACE: u64 = 1_200_000_000;
 
 /// Where one expert can lie, and what it costs to move there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -195,14 +195,16 @@ impl Run<'_> {
 
 pub struct Outcome {
     /// Per step: seconds, phase, wave time of all layers in us, share of the used experts on the card, layers
-    /// whose share changed, target.
-    pub steps: Vec<(f64, usize, f64, f64, usize, f64)>,
+    /// whose share changed.
+    pub steps: Vec<(f64, usize, f64, f64, usize)>,
+    /// As handed out, and when each transfer really started.
     pub swaps: Vec<Swap>,
+    pub starts: Vec<u64>,
     pub spread: f64,
 }
 
 impl Outcome {
-    fn mean(&self, of: impl Fn(&(f64, usize, f64, f64, usize, f64)) -> f64, from: f64, to: f64) -> f64 {
+    fn mean(&self, of: impl Fn(&(f64, usize, f64, f64, usize)) -> f64, from: f64, to: f64) -> f64 {
         let picked: Vec<f64> = self.steps.iter().filter(|s| (from..to).contains(&s.0)).map(of).collect();
         picked.iter().sum::<f64>() / picked.len() as f64
     }
@@ -214,10 +216,6 @@ impl Outcome {
 
     pub fn on_card(&self, from: f64, to: f64) -> f64 {
         self.mean(|step| step.3, from, to)
-    }
-
-    pub fn target(&self, from: f64, to: f64) -> f64 {
-        self.mean(|step| step.5, from, to)
     }
 
     /// Changed layers per second.
@@ -238,10 +236,13 @@ pub fn set_share(share: &mut Share, want: f64, window: &UseWindow, layers: &[Pla
 const DELAY_STEPS: usize = 5;
 const MEASURED_EVERY: usize = 4;
 const TRANSFER_NS: u64 = SECOND_NS / 20;
+const EXPERT_BYTES: u64 = 7_500_000;
+/// Time of one expert on the port, the least between two starts.
+pub const PORT_NS: u64 = EXPERT_BYTES * SECOND_NS / residency::PACE;
 
 pub fn run(run: &Run, routes: &[Step]) -> Outcome {
     let mut rng = Rng(99);
-    let mut residency = Residency::new(vec![vec![Expert { pool: 0, bytes: 7_500_000 }; EXPERTS]; LAYERS]);
+    let mut residency = Residency::new(vec![vec![Expert { pool: 0, bytes: EXPERT_BYTES }; EXPERTS]; LAYERS]);
     let mut share = Share::new(LAYERS, EXPERTS);
     let held = [u64::MAX; EXPERTS / 64];
     let mut resident: Vec<Vec<u64>> = (0..LAYERS)
@@ -253,7 +254,7 @@ pub fn run(run: &Run, routes: &[Step]) -> Outcome {
         .collect();
     let mut late: std::collections::VecDeque<(usize, Observation)> = Default::default();
     let mut moving: Vec<Swap> = Vec::new();
-    let mut outcome = Outcome { steps: Vec::new(), swaps: Vec::new(), spread: 0.0 };
+    let mut outcome = Outcome { steps: Vec::new(), swaps: Vec::new(), starts: Vec::new(), spread: 0.0 };
     for (index, step) in routes.iter().enumerate() {
         let (now, seconds) = (step.at_ns, step.at_ns as f64 * 1e-9);
         let (mut total, mut all, mut card) = (0.0, 0, 0);
@@ -299,8 +300,13 @@ pub fn run(run: &Run, routes: &[Step]) -> Outcome {
         let next = routes.get(index + 1).map_or(now, |next| next.at_ns);
         let started = residency.take(now, next);
         outcome.swaps.extend(&started);
-        // A transfer can't start before it is handed out, whatever credit the port has.
-        moving.extend(started.into_iter().map(|swap| Swap { start_ns: swap.start_ns.max(now), ..swap }));
+        for swap in started {
+            // Not before it is handed out, whatever credit the port has, and not before the port is free.
+            let free = outcome.starts.last().map_or(0, |last| last + PORT_NS);
+            let start_ns = swap.start_ns.max(now).max(free);
+            outcome.starts.push(start_ns);
+            moving.push(Swap { start_ns, ..swap });
+        }
         let changed = match run.share {
             Sharing::All => 0,
             Sharing::Loop => share.step(now, step.requests, residency.window(), &layers).len(),
@@ -311,7 +317,7 @@ pub fn run(run: &Run, routes: &[Step]) -> Outcome {
                 0
             }
         };
-        outcome.steps.push((seconds, step.phase, total, card as f64 / all as f64, changed, share.target));
+        outcome.steps.push((seconds, step.phase, total, card as f64 / all as f64, changed));
     }
     outcome.spread = residency.spread;
     outcome

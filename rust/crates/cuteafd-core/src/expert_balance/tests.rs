@@ -1,4 +1,4 @@
-use super::machine::{routes, run, set_share, Outcome, Phase, Run, Sharing, Step, LAYERS};
+use super::machine::{routes, run, set_share, Outcome, Phase, Run, Sharing, Step, PORT_NS};
 use super::*;
 use std::sync::OnceLock;
 
@@ -584,8 +584,9 @@ fn loop_keeps_what_it_knows_over_idle_time() {
     assert!(time < 1.03 * before, "{time} us in bursts, {before} without pauses");
     assert!(bursts.spread < 1.5 * steady.spread, "{} {}", bursts.spread, steady.spread);
     assert!(bursts.swaps.len() as f64 > 0.7 * steady.swaps.len() as f64);
-    for pair in bursts.swaps.windows(2) {
-        assert!(pair[1].start_ns >= pair[0].start_ns + 6 * MS, "7.5 MB take 6.25 ms");
+    let planned: Vec<u64> = bursts.swaps.iter().map(|swap| swap.start_ns).collect();
+    for starts in [&planned, &bursts.starts] {
+        assert!(starts.windows(2).all(|pair| pair[1] >= pair[0] + PORT_NS), "one transfer after another");
     }
 }
 
