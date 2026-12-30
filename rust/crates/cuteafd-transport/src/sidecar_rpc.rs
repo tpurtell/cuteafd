@@ -2970,6 +2970,7 @@ mod tests {
         fatal_code: Arc<Mutex<Option<(i32, String)>>>,
         trigger_sticky_cuda: Arc<AtomicBool>,
         last_pcm_sum: Arc<Mutex<Option<f64>>>,
+        last_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     }
 
     impl PhaseMockHandler {
@@ -2990,6 +2991,7 @@ mod tests {
                 fatal_code: Arc::new(Mutex::new(None)),
                 trigger_sticky_cuda: Arc::new(AtomicBool::new(false)),
                 last_pcm_sum: Arc::new(Mutex::new(None)),
+                last_cancelled: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -3070,6 +3072,7 @@ mod tests {
             pcm_16k: Vec<f32>,
             cancelled: Arc<AtomicBool>,
         ) -> std::result::Result<SidecarAsrResponse, SidecarAsrExecutionError> {
+            *self.last_cancelled.lock().unwrap() = Some(Arc::clone(&cancelled));
             if meta.inject_prelaunch_alloc_failure {
                 return Err(SidecarAsrExecutionError::Recoverable(
                     "injected pre-launch allocation failure (context clean)".into(),
@@ -3419,6 +3422,41 @@ mod tests {
         Ok(())
     }
 
+    /// Abort an in-flight client request while `PhaseMockHandler` is parked inside a compute
+    /// phase and wait deterministically until the server's EOF/FIN cancel watcher flips the
+    /// handler's `cancelled` flag. Always releases `release_gate` before panicking so dropping
+    /// `SidecarRpcServer` never deadlocks on a parked `spawn_blocking` handler.
+    async fn abort_and_wait_for_server_cancel<T>(
+        req: tokio::task::JoinHandle<T>,
+        last_cancelled: &Mutex<Option<Arc<AtomicBool>>>,
+        release_gate: &AtomicBool,
+        phase_label: &str,
+        timeout: Duration,
+    ) {
+        let server_cancelled = last_cancelled.lock().unwrap().clone().unwrap_or_else(|| {
+            release_gate.store(true, Ordering::Release);
+            req.abort();
+            panic!("handler did not publish cancelled flag before {phase_label}");
+        });
+        if server_cancelled.load(Ordering::Acquire) {
+            release_gate.store(true, Ordering::Release);
+            req.abort();
+            panic!("server cancelled flag already set before client abort during {phase_label}");
+        }
+        req.abort();
+        let _ = req.await;
+        let deadline = Instant::now() + timeout;
+        while !server_cancelled.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                release_gate.store(true, Ordering::Release);
+                panic!(
+                    "timed out after {timeout:?} waiting for server EOF/FIN cancel watcher during {phase_label}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     #[tokio::test]
     async fn all_four_cancel_phases_and_split_wire_vs_drain_observability() -> Result<()> {
         let (secret, plan_hash, plan_hex) = test_secret_and_hash();
@@ -3477,6 +3515,7 @@ mod tests {
             let release = Arc::new(AtomicBool::new(false));
             mock.encode_entered = Some(Arc::clone(&entered));
             mock.encode_release = Some(Arc::clone(&release));
+            let last_cancelled = Arc::clone(&mock.last_cancelled);
             let prefill_calls = Arc::clone(&mock.prefill_calls);
             let server = SidecarRpcServer::start(
                 SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
@@ -3506,13 +3545,24 @@ mod tests {
                 req.abort();
                 panic!("timed out waiting for encode entry");
             }
-            // Drop client while inside AuT encode!
-            req.abort();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Drop client while inside AuT encode and wait until the server EOF/FIN watcher
+            // observes the disconnect before releasing encode to check its phase boundary!
+            abort_and_wait_for_server_cancel(
+                req,
+                &last_cancelled,
+                &release,
+                "encode",
+                Duration::from_secs(5),
+            )
+            .await;
             release.store(true, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(5);
             while server.cancel_metrics().snapshot().post_encode == 0 {
-                assert!(Instant::now() < deadline);
+                assert!(
+                    Instant::now() < deadline,
+                    "post_encode metric stayed 0: {:?}",
+                    server.cancel_metrics().snapshot()
+                );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(prefill_calls.load(Ordering::Relaxed), 0);
@@ -3525,6 +3575,7 @@ mod tests {
             let release = Arc::new(AtomicBool::new(false));
             mock.prefill_entered = Some(Arc::clone(&entered));
             mock.prefill_release = Some(Arc::clone(&release));
+            let last_cancelled = Arc::clone(&mock.last_cancelled);
             let decode_steps = Arc::clone(&mock.decode_steps);
             let server = SidecarRpcServer::start(
                 SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
@@ -3554,12 +3605,22 @@ mod tests {
                 req.abort();
                 panic!("timed out waiting for prefill entry");
             }
-            req.abort();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            abort_and_wait_for_server_cancel(
+                req,
+                &last_cancelled,
+                &release,
+                "prefill",
+                Duration::from_secs(5),
+            )
+            .await;
             release.store(true, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(5);
             while server.cancel_metrics().snapshot().post_prefill == 0 {
-                assert!(Instant::now() < deadline);
+                assert!(
+                    Instant::now() < deadline,
+                    "post_prefill metric stayed 0: {:?}",
+                    server.cancel_metrics().snapshot()
+                );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(decode_steps.load(Ordering::Relaxed), 0);
@@ -3572,6 +3633,7 @@ mod tests {
             let release = Arc::new(AtomicBool::new(false));
             mock.decode_step_entered = Some(Arc::clone(&entered));
             mock.decode_release = Some(Arc::clone(&release));
+            let last_cancelled = Arc::clone(&mock.last_cancelled);
             let decode_steps = Arc::clone(&mock.decode_steps);
             let server = SidecarRpcServer::start(
                 SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
@@ -3601,12 +3663,22 @@ mod tests {
                 req.abort();
                 panic!("timed out waiting for decode step entry");
             }
-            req.abort();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            abort_and_wait_for_server_cancel(
+                req,
+                &last_cancelled,
+                &release,
+                "decode",
+                Duration::from_secs(5),
+            )
+            .await;
             release.store(true, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(5);
             while server.cancel_metrics().snapshot().mid_decode == 0 {
-                assert!(Instant::now() < deadline);
+                assert!(
+                    Instant::now() < deadline,
+                    "mid_decode metric stayed 0: {:?}",
+                    server.cancel_metrics().snapshot()
+                );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(decode_steps.load(Ordering::Relaxed), 2);
