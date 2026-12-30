@@ -4,6 +4,7 @@
   manifest's exact keys and ``meta`` rules, its digest fields typed only; every record's exact keys, codes, units,
   rotations (128 x 128), sign links and part names; every shard's size, header, alignment, padding and tensor
   extents against its records; the index.
+- ``meta.required_features``: the experts' own widths (their header) and exact matrices with block scales (their records).
 - The file layout rule (``file_layout``): one stack (``meta.shards[].group``) per shard, at most one shard per layer
   and stack.
 - ``cuteafd.json``: schema, source, ``base.weights_sha256`` equal to the manifest's stored field (never
@@ -40,7 +41,12 @@ import numpy as np
 from . import fitq2, fitq_reference as reference, naming
 
 META_KEYS = {"names", "partial", "snapshot", "a8_block_size", "model", "shards", "tensor_sha256", "weights_sha256",
-             "signature", "required_features", "optional_extensions", "source_files", "trim"}
+             "signature", "required_features", "optional_extensions", "source_files", "trim", "ragged_expert_intermediate"}
+RAGGED, BLOCK_FLOAT = FEATURES = ("ragged_expert_intermediate", "exact_block_float")
+ITEM_BYTES = {**fitq2.ITEM_BYTES, "F8_E8M0": 1}     # F8_E8M0 only for the scales of a block-float matrix
+# ``block_float.format``: the dtypes of the stored matrix and the values in one of its bytes.
+BLOCK_FORMATS = {"fp8": ({"F8_E4M3", "F8_E5M2"}, 1), "fp4": ({"I8", "U8"}, 2)}
+BLOCK_SCALES = {"F8_E8M0", "U8", "F32", "F16", "BF16"}
 KIND_KEYS = {"packed": {"code", "effort", "unit", "rot_in", "rot_out", "sign_in", "tile_order"},
              "plain8": {"rot_in", "rot_out", "sign_in"}, "int8row": set(), "exact": {"dtype"}, "signs": {"n", "block"}}
 COMMON = {"kind", "layer", "role", "shape", "parts", "shard"}
@@ -95,7 +101,7 @@ def read_header(path):
         if key == "__metadata__":
             continue
         if not (isinstance(entry, dict) and set(entry) == {"dtype", "shape", "data_offsets"}
-                and isinstance(entry["dtype"], str) and entry["dtype"] in fitq2.ITEM_BYTES
+                and isinstance(entry["dtype"], str) and entry["dtype"] in ITEM_BYTES
                 and isinstance(entry["shape"], list)
                 and all(type(d) is int and d >= 0 for d in entry["shape"])
                 and isinstance(entry["data_offsets"], list) and len(entry["data_offsets"]) == 2
@@ -113,7 +119,7 @@ def extents(check, label, header, data_size):
     for key, entry in rows:
         start, end = entry["data_offsets"]
         ok &= check(start == cursor, f"{label}: {key} leaves a gap or overlaps")
-        ok &= check(end - start == math.prod(entry["shape"]) * fitq2.ITEM_BYTES[entry["dtype"]],
+        ok &= check(end - start == math.prod(entry["shape"]) * ITEM_BYTES[entry["dtype"]],
                     f"{label}: {key} spans {end - start} bytes, not its {entry['dtype']} {entry['shape']}")
         cursor = max(cursor, end)
     ok &= check(cursor == data_size, f"{label}: tensors end at {cursor}, data is {data_size} bytes")
@@ -163,13 +169,71 @@ def _part_spec(name, r):
     return {f: (name + suffix, dtype, shape(n, k, words)) for f, (suffix, dtype, shape) in fitq2.PARTS[kind].items()}
 
 
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _shape(value):
+    return isinstance(value, list) and all(map(_positive, value))
+
+
+def _block_floats(check, tensors, announced):
+    """Exact matrices with block scales: the key ``block_float`` names the format, the block and the exact record of the
+    scales, which belongs to one matrix. ``exact_block_float`` is announced if and only if there is one. Their values
+    are not read: a non-finite one is not found here."""
+    owners, found = {}, False
+    for name, r in sorted(tensors.items()):
+        if not isinstance(r, dict) or r.get("kind") != "exact" or "block_float" not in r:
+            continue
+        found, form, shape = True, r["block_float"], r.get("shape")
+        if not check(isinstance(form, dict) and set(form) == {"format", "block", "scale"},
+                     f"{name}: block_float needs exactly format, block and scale"):
+            continue
+        dtypes, values = BLOCK_FORMATS.get(form["format"], ((), 0)) if isinstance(form["format"], str) else ((), 0)
+        if not (check(r.get("dtype") in dtypes, f"{name}: {r.get('dtype')} is no block_float format {form['format']!r}")
+                and check(_shape(form["block"]) and len(form["block"]) == 2, f"{name}: block_float.block")
+                and check(_shape(shape) and len(shape) == 2, f"{name}: block_float shape {shape}")):
+            continue
+        link = form["scale"]
+        scale = tensors.get(link) if isinstance(link, str) else None
+        if not check(isinstance(scale, dict) and scale.get("kind") == "exact" and "block_float" not in scale
+                     and scale.get("dtype") in BLOCK_SCALES, f"{name}: block_float.scale {link!r} is no exact scale record"):
+            continue
+        (rows, columns), (n, k) = form["block"], (shape[0], shape[1] * values)
+        count = math.ceil(n / rows) * math.ceil(k / columns)
+        check(_shape(scale.get("shape")) and math.prod(scale["shape"]) == count,
+              f"{name}: {link} has shape {scale.get('shape')} for {count} blocks")
+        check((scale.get("role"), scale.get("layer")) == (r.get("role"), r.get("layer")),
+              f"{name}: {link} has another role or layer")
+        check(owners.setdefault(link, name) == name, f"{name}: {link} belongs to {owners[link]} already")
+    check(found == announced, f"meta.required_features and the records disagree about {BLOCK_FLOAT}")
+    for name, r in sorted(tensors.items()):
+        if isinstance(r, dict) and r.get("dtype") == "F8_E8M0":
+            check(name in owners, f"{name}: F8_E8M0 is a dtype of block scales only")
+
+
+def _ragged(check, meta, announced):
+    """The header of experts with their own widths, present if and only if the feature is announced."""
+    if not check((RAGGED in meta) == announced, f"meta.required_features and meta.{RAGGED} disagree") or not announced:
+        return
+    ragged = meta[RAGGED]
+    layers = ragged.get("layers") if isinstance(ragged, dict) else None
+    check(isinstance(layers, dict) and layers and ragged.get("block") == fitq2.ROTATION
+          and _positive(ragged.get("align_blocks")) and all(
+              isinstance(row, dict) and _positive(row.get("full_blocks")) and row["full_blocks"] <= 4095
+              and _shape(row.get("blocks")) and row["blocks"]
+              and all(b <= row["full_blocks"] and b % ragged["align_blocks"] == 0 for b in row["blocks"])
+              for row in layers.values()), f"meta.{RAGGED}")
+
+
 def _records(check, tensors):
     for name, r in sorted(tensors.items()):
         kind = r.get("kind") if isinstance(r, dict) else None
         if not check(isinstance(kind, str) and kind in KIND_KEYS, f"{name}: kind {kind!r} is not one this writer "
                                                                   "emits"):
             continue
-        if not check(set(r) == COMMON | KIND_KEYS[kind], f"{name}: keys {sorted(set(r) ^ (COMMON | KIND_KEYS[kind]))} "
+        keys = COMMON | KIND_KEYS[kind] | ({"block_float"} & set(r) if kind == "exact" else set())
+        if not check(set(r) == keys, f"{name}: keys {sorted(set(r) ^ keys)} "
                                                          "differ from a v2 record"):
             continue
         check(type(r["layer"]) is int and isinstance(r["role"], str), f"{name}: layer or role")
@@ -201,7 +265,7 @@ def _records(check, tensors):
                          f"{name}: int8row shape {shape}"):
                 continue
         else:
-            if not check(isinstance(r["dtype"], str) and r["dtype"] in fitq2.ITEM_BYTES and isinstance(shape, list)
+            if not check(isinstance(r["dtype"], str) and r["dtype"] in ITEM_BYTES and isinstance(shape, list)
                          and shape and all(type(d) is int and d > 0 for d in shape), f"{name}: exact dtype or shape"):
                 continue
         if check(isinstance(r["parts"], dict), f"{name}: parts"):
@@ -217,7 +281,11 @@ def _meta(check, meta, tensors):
     check("partial" in meta and meta["partial"] is None, "meta.partial must be null")
     check(meta.get("trim") is None, "meta.trim marks an incomplete checkpoint")
     check(isinstance(meta.get("snapshot"), str) and meta["snapshot"], "meta.snapshot")
-    check(meta.get("required_features", []) == [], "meta.required_features must be empty for this engine")
+    features = meta.get("required_features", [])
+    if check(isinstance(features, list) and all(isinstance(f, str) and f in FEATURES for f in features)
+             and len(set(features)) == len(features), f"meta.required_features {features!r}: this engine knows {FEATURES}"):
+        _ragged(check, meta, RAGGED in features)
+        _block_floats(check, tensors, BLOCK_FLOAT in features)
     check(meta.get("a8_block_size", 128) == fitq2.A8_BLOCK, "meta.a8_block_size: this writer records 128")
     model = meta.get("model")
     check(isinstance(model, dict) and set(model) == {"model_type", "config_sha256"}
@@ -279,7 +347,7 @@ def _shard(check, path, row, assigned, index, headers=None):
             name, field, dtype, shape = owner
             claimed.add(key)
             check(entry["dtype"] == dtype and entry["shape"] == shape
-                  and nbytes == math.prod(shape) * fitq2.ITEM_BYTES[dtype], f"{path.name}: {key} extent")
+                  and nbytes == math.prod(shape) * ITEM_BYTES[dtype], f"{path.name}: {key} extent")
             if nbytes >= fitq2.ALIGN or field in ("streams", "u8", "s_row", "scale"):
                 check(start % fitq2.ALIGN == 0, f"{path.name}: {key} is not 256-byte aligned")
     return claimed
@@ -477,7 +545,7 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
         check.done("package name")
     if planner is not None:
         # Use validated part extents. Shard file sizes include headers and padding.
-        stored = sum(math.prod(shape) * fitq2.ITEM_BYTES[dtype] for _, _, dtype, shape in index.values())
+        stored = sum(math.prod(shape) * ITEM_BYTES[dtype] for _, _, dtype, shape in index.values())
         report["loader"] = _loader_inventory(output, planner, stored)
     report["decode"] = _decode_sample(output, tensors, shards, sample=sample, fork_decode=fork_decode, oracle=oracle,
                                       headers=headers)
