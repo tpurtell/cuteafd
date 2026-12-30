@@ -4322,12 +4322,13 @@ mod tests {
             (&[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "i8")], "requires integer records on both MLA and SWA layers"),
             (&[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "i8")], "requires integer records on both MLA and SWA layers"),
             (&[("MLA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers"),
-            (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers"),
-            (&[("MLA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "i8"), ("RTX_GPUS", "2"), ("ATTENTION_PLACEMENT", "heads")],
-                "2-GPU ATTENTION_PLACEMENT=heads"),
-            (&[("MLA_KV_CACHE", "i4:i8"), ("SWA_KV_CACHE", "i8"), ("RTX_GPUS", "2"), ("ATTENTION_PLACEMENT", "heads")],
-                "2-GPU ATTENTION_PLACEMENT=heads")] {
+            (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers")] {
             assert!(error("hy4_flash", config, on).contains(message), "{config:?}: {}", error("hy4_flash", config, on));
+        }
+        for (mla, layouts) in [("i8", (Mla::I8, Mla::I8)), ("i4:i8", (Mla::I4RopeI8, Mla::I8RopeI8))] {
+            let config = [("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", "i8"), ("RTX_GPUS", "2"), ("ATTENTION_PLACEMENT", "heads")];
+            let kv = resolved_kv_with("hy4_flash", &config, on).unwrap().kv.hy4_flash;
+            assert_eq!((kv.dsa, kv.swa), layouts, "{config:?}");
         }
         assert!(error("hy4_flash", &[("SWA_KV_CACHE", "i8")], off).contains("hy4_flash SWA-512 MLA KV cache i8 needs the K2 kernels"));
     }
