@@ -774,7 +774,7 @@ mod graph_cycle_contract_tests {
     #[test]
     fn prefill_never_overlaps_the_joined_decode_lane_set() {
         let scheduler = include_str!("../scheduler.rs");
-        assert!(scheduler.find("prefills.round_with(").unwrap() < scheduler.find("P::decode_round(").unwrap());
+        assert!(scheduler.find("slot_prefill::round(").unwrap() < scheduler.find("P::decode_round(").unwrap());
         let independent = include_str!("independent.rs");
         assert!(independent.contains("runtime.block_on(drive_lanes("));
         let lanes = crate::shared::source_paths::read_shared_source("serve/lanes.rs");
