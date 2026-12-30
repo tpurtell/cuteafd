@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Prefix cache qualification over the OpenAI-compatible API (MiMo V2, GLM 5.3 Flash, GLM 5.3, Qwen 3.8, DeepSeek V4, NemoChonk).
 
+  nemo-shared  Untimed after the timed pair, on an idle NemoChonk Spark server with MTP,
+             PREFILL_WAVES=2 and prefix caching enabled. Compare 64 generated logit rows
+             across an unaligned shared start. Uses the bench API and CUTEAFD_API_KEY if set.
   reference  Run the conversation set on a cache-off server (PREFIX_CACHE_ENTRIES=0) and save
              every greedy reply.
   check      Run the same set on a cache-on server. A repeated prompt must report
@@ -31,7 +34,10 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import random
+import re
+import secrets
 import sys
 import threading
 import time
@@ -303,6 +309,108 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
     return dict(results=results, idle=idle, problems=problems, notes=notes)
 
 
+def nemo_shared_start(prompt_ids: list[int]) -> int:
+    # Both Preview checkpoints use Tekken v15 [INST] = 3 and 64-row KV pages.
+    cut = prompt_ids.index(3)
+    if cut % 64 == 0:
+        raise ValueError(f"shared start at {cut} is page aligned")
+    return cut
+
+
+def nemo_prompts() -> tuple[str, str, str]:
+    # Keep a fixed number of decimal tokens but avoid hits from earlier runs.
+    docs = system_prompt(TOPICS[0])
+    system = f"Review {secrets.randbelow(10**18):018d}.\n{docs}"
+    user = f"{TURNS[1]}\nProvide a detailed implementation and tests for the following files.\n{docs}"
+    return system, TURNS[0], user
+
+
+def nemo_rows(probe: dict) -> list[str]:
+    """Require every raw f32 vocabulary row, including the prefill prediction."""
+    start = len(probe["prompt_ids"])
+    if len(probe["generated"]) != 64 or len(probe["rows"]) != 64:
+        raise ValueError("need 64 generated tokens and 64 logit rows")
+    hashes = []
+    for position, row in enumerate(probe["rows"], start):
+        if row["position"] != position or not row["finite"] or not re.fullmatch("[0-9a-f]{16}", row["hash"]):
+            raise ValueError(f"missing or invalid logit row at position {position}")
+        hashes.append(row["hash"])
+    return hashes
+
+
+def nemo_shared(args, report: dict) -> None:
+    def request(path, payload=None):
+        headers = {"Content-Type": "application/json"}
+        if key := os.environ.get("CUTEAFD_API_KEY"):
+            headers["Authorization"] = f"Bearer {key}"
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(args.base_url.rstrip("/") + path, data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=1800 if data else 30) as response:
+            return json.load(response)
+
+    config = request("/v1/console/snapshot")["config"]
+    settings = {s["name"]: s["value"] for s in request("/v1/bench/status")["settings"] if s["source"] == "resolved"}
+    if (config["family"] != "nemochonk" or config["extra"]["spark_routed_layers"] <= 0
+            or int(settings["mtp"]) <= 0 or int(settings["prefill-waves"]) != 2):
+        raise ValueError("need NemoChonk with Spark expert layers, MTP and two prefill waves")
+    unit = int(settings["prefill-rows"])
+    if unit <= 0:
+        raise ValueError("missing prefill unit size")
+    report.update(model=config["model"], mtp=int(settings["mtp"]), waves=2, unit_rows=unit,
+                  spark_routed_layers=config["extra"]["spark_routed_layers"])
+
+    def run(label, user, cold=False, count=64):
+        messages = [dict(role="system", content=system), dict(role="user", content=user)]
+        prompt = dict(body(args, messages), max_tokens=count)
+        spec = dict(cold=cold, no_speculation=False, pair_exempt=True, record_rows=count)
+        if args.model == "default":
+            del prompt["model"]  # The probe defaults to the primary served model.
+        before = request("/v1/stats")
+        if before["active"] or before["prefilling"]:
+            raise ValueError("qualification needs an idle server")
+        probe = request("/v1/bench/probe", dict(body=prompt, spec=spec))["probe"]
+        if (probe["error"] or probe["engine"] != "nemochonk" or probe["cold"] != cold
+                or probe["no_speculation"]):
+            raise ValueError(f"{label}: probe failed or flags ignored ({probe['error']})")
+        # SSE can finish just before scheduler retirement publishes verify totals.
+        deadline = time.monotonic() + 5
+        while True:
+            after = request("/v1/stats")
+            if after["requests"] == before["requests"] + 1 and not after["active"] and not after["prefilling"]:
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f"{label}: could not isolate one retired request")
+            time.sleep(0.1)
+        drafts = after["verify"]["drafted_tokens"] - before["verify"]["drafted_tokens"]
+        report[label] = dict(cached_tokens=probe["cached_tokens"], prompt_tokens=len(probe["prompt_ids"]),
+                             prefill_steps=probe["prefill_steps"], drafted_tokens=drafts)
+        if count > 1:
+            if drafts <= 0:
+                raise ValueError(f"{label}: no drafts proposed")
+            report[label]["hashes"] = nemo_rows(probe)
+        return probe
+
+    system, first, user = nemo_prompts()
+    seed = run("seed", first, count=1)
+    cut = nemo_shared_start(seed["prompt_ids"])
+    report["shared_start"] = cut
+    if seed["cached_tokens"] or max(seed["prefill_steps"]) <= unit:
+        raise ValueError("need a fresh two-wave seed")
+    cold = run("cold", user, cold=True)
+    warm = run("restored", user)
+    if (cold["cached_tokens"] or warm["cached_tokens"] != cut or cold["prompt_ids"] != warm["prompt_ids"]
+            or cold["prompt_ids"][:cut + 1] != seed["prompt_ids"][:cut + 1]
+            or cold["prompt_ids"] == seed["prompt_ids"]):
+        raise ValueError("cold and restored prompts must agree and restore exactly to the first user header")
+    steps = warm["prefill_steps"]
+    if (max(steps) <= unit or sum(steps) != len(warm["prompt_ids"]) - cut
+            or sum(cold["prefill_steps"]) != len(cold["prompt_ids"]) or cold["prefill_steps"][-len(steps):] != steps):
+        raise ValueError("need matching two-wave suffix steps after the shared cut")
+    for i, (a, b) in enumerate(zip(report["cold"]["hashes"], report["restored"]["hashes"])):
+        if a != b or cold["generated"][i] != warm["generated"][i]:
+            raise ValueError(f"cold and restored logits or token differ at generated offset {i}")
+
+
 def _default_base_url(fallback: str = "http://127.0.0.1:8000") -> str:
     import sys
     hw_dir = next((p / "hw" for p in Path(__file__).resolve().parents if (p / "hw" / "peerswarm_resource.py").is_file()), None)
@@ -316,7 +424,7 @@ def _default_base_url(fallback: str = "http://127.0.0.1:8000") -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=["reference", "check", "torture"])
+    parser.add_argument("mode", choices=["reference", "check", "torture", "nemo-shared"])
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default="default")
     parser.add_argument("--output", type=Path, required=True)
@@ -339,6 +447,11 @@ def main(argv: list[str] | None = None) -> int:
         args.base_url = _default_base_url()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report: dict = dict(mode=args.mode, base_url=args.base_url, problems=[], notes=[])
+    if args.mode == "nemo-shared":
+        try:
+            nemo_shared(args, report)
+        except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException) as error:
+            report["problems"].append(f"NemoChonk shared start: {error}")
     reference = json.loads(args.reference.read_text())["conversations"] if args.reference else None
     if args.mode in ("check", "torture"):
         report["prefix_cache_before"] = stats(args.base_url).get("prefix_cache") or {}
