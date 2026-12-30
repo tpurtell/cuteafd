@@ -2674,8 +2674,8 @@ mod tests {
             },
             FamilyCase {
                 name: "ergo",
-                snapshot: "models--Amazon-FMR--Ergo/snapshots/746d7568105afa62f08e88f7632cef007897e1be",
-                profile: |s| ModelProfile::new("Amazon-FMR/Ergo", ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(s).unwrap()))),
+                snapshot: "models--wrldsuksgo2mars--Ergo-EXL3-K4-MC/snapshots/d3406adb334406347a1360670d5501c3f89fb84d",
+                profile: |s| ModelProfile::new("wrldsuksgo2mars/Ergo-EXL3-K4-MC", ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<ctrl100>", "<ctrl0>", "<ctrl3>", "<ctrl4>", "<eos>"],
                 output_grammar: &[],
                 schema_grammar: true,
@@ -3252,7 +3252,7 @@ mod tests {
         };
         let hub = std::path::PathBuf::from(hf_home).join("hub");
         let snapshots = [
-            "models--Amazon-FMR--Ergo/snapshots/746d7568105afa62f08e88f7632cef007897e1be",
+            "models--wrldsuksgo2mars--Ergo-EXL3-K4-MC/snapshots/d3406adb334406347a1360670d5501c3f89fb84d",
             "models--Amazon-FMR--Ergo-bf16/snapshots/f47e685ec4b5095a0880e05cc514a4026859f9ed",
         ];
         for rel in snapshots {

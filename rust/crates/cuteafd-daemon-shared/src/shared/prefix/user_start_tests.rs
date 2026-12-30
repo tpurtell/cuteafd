@@ -101,7 +101,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("deepseek-ai--DeepSeek-V4-Flash-0731", DEEPSEEK_USER, deepseek),
         ("deepseek-ai--DeepSeek-V4-Pro-0813", DEEPSEEK_USER, deepseek),
         ("deepseek-ai--DeepSeek-V4-Flash-Vision-Exp", DEEPSEEK_USER, deepseek),
-        ("Amazon-FMR--Ergo", ERGO_USER, ergo),
+        ("wrldsuksgo2mars--Ergo-EXL3-K4-MC", ERGO_USER, ergo),
     ];
     for (repo, header, load) in checkpoints {
         let (profile, snapshot) = served(Path::new(&home), repo, load)?;

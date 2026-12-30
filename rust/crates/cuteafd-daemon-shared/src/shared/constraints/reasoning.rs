@@ -79,8 +79,8 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
             "364b3b03fed2477aa0953fe855a2c4c8c48ee3cc",
         ),
         (
-            "Amazon-FMR--Ergo",
-            "746d7568105afa62f08e88f7632cef007897e1be",
+            "wrldsuksgo2mars--Ergo-EXL3-K4-MC",
+            "d3406adb334406347a1360670d5501c3f89fb84d",
         ),
         (
             "baidu--ERNIE-5.5-Flash-Preview-BF16",
@@ -120,7 +120,7 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
                 Encoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(p)?)),
                 "</think>",
             ),
-            "Amazon-FMR--Ergo" => (
+            "wrldsuksgo2mars--Ergo-EXL3-K4-MC" => (
                 Encoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(p)?)),
                 "<ctrl2>",
             ),
