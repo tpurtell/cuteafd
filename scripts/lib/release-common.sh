@@ -4219,6 +4219,12 @@ release_stage_wip_tree() {
       return 1
     }
   fi
+  if [[ -d "$raw/spark-exl3" ]]; then
+    mv "$raw/spark-exl3" "$dest/share/exl3" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage Spark EXL3 planning metadata for WIP slot $slot"
+      return 1
+    }
+  fi
   if [[ -d "$raw/fp8" ]]; then
     mv "$raw/fp8" "$dest/lib/fp8" || {
       RELEASE_WIP_STAGE_ERROR="failed to stage fp8 libraries for WIP slot $slot ($role)"

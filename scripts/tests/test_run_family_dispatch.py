@@ -1381,7 +1381,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                     '  done\n'
                     '  if [[ $# -ge 4 && "$2" == bash && "$3" == -s && "$4" == -- ]]; then\n'
                     '    shift 4\n'
-                    '    if [[ $# -eq 14 && "$6" != __none__ && "${14}" == 0 ]]; then\n'
+                    '    if [[ $# -eq 15 && "$6" != __none__ && "${14}" == 0 && "${15}" =~ ^(none|[0-9a-f]{64})$ ]]; then\n'
                     '      printf \'WIP_STAGED_LAYOUT_SLOT=%s@0123456789abcdef\\n\' "$8"\n'
                     '    elif [[ $# -eq 8 && "$5" != __none__ ]]; then\n'
                     '      printf \'WIP_STAGED_LAYOUT_SLOT=%s@0123456789abcdef\\n\' "$5"\n'

@@ -131,6 +131,18 @@ install -m 0644 \
   "$build_output/ARTIFACT_SHA256SUMS" \
   "$incoming/workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS"
 
+# Keep SM121 planning inputs outside the verified RTX binary package. Include
+# both the worker receipt and its installed coordinator files in their seals.
+artifacts="$incoming/workspace/.cuteafd-wip"
+if [[ "$role" == spark-expert && "${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" == ON ]]; then
+  python3 "$source_dir/scripts/build/spark-exl3-metadata.py" "$artifacts/exl3" "$artifacts/spark-exl3.json"
+  (cd "$artifacts" && sha256sum spark-exl3.json >>ARTIFACT_SHA256SUMS)
+elif [[ "$role" == coordinator && -n "${CUTEAFD_WIP_SPARK_EXL3_RECEIPT:-}" ]]; then
+  python3 "$source_dir/scripts/build/spark-exl3-metadata.py" "$artifacts/exl3" \
+    "$CUTEAFD_WIP_SPARK_EXL3_RECEIPT" --install "$artifacts/spark-exl3"
+  (cd "$artifacts" && find spark-exl3 -type f | LC_ALL=C sort | xargs sha256sum >>ARTIFACT_SHA256SUMS)
+fi
+
 python3 "$source_dir/scripts/build/verify-release-source-manifest.py" \
   --source "$incoming/workspace" \
   --write "$incoming/SOURCE_SHA256SUMS"

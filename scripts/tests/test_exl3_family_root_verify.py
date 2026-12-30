@@ -14,9 +14,12 @@ root, so both layouts must be handled, strictly:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
+import subprocess
 
 import pytest
 
@@ -66,7 +69,6 @@ def test_default_profiles_follow_checkpoint_package_ranges(geometry):
 
 @pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "kimik3", "ernie55f", "v41"])
 def test_cmake_spark_profiles_exist_in_production_package(tmp_path, geometry):
-    import subprocess
     tool = load_tool()
     script = tmp_path / 'profiles.cmake'
     output = tmp_path / 'profiles.txt'
@@ -536,3 +538,184 @@ def test_exl3_m128_cooperative_decode_contract_across_sm120_and_sm121():
         assert tool.spark_decode_cell(geometry, 'spark', profile, 256, list(bits)) is None
 
 
+
+
+@pytest.fixture
+def mul1_packages(tmp_path):
+    package = load_tool()
+    helper = runpy.run_path(str(REPO / "scripts/build/spark-exl3-metadata.py"))
+    worker, coordinator, dest = (tmp_path / part for part in ("worker", "coordinator", "share"))
+    capacities = package.package_capacities("v41", "1,16,80,128,256,1024,2048,2752,4096")
+    for tiers, bits in (("34", [3, 4]), ("2p53", [25, 3])):
+        name = f"exl3-v41-k{tiers}-mul1"
+        layouts, variants, files = [], [], {}
+        for _, width, _, _, _, names in package.profiles_for_role("spark", "v41"):
+            for layout in names:
+                if not layout.startswith("tp2-rank"):
+                    continue
+                layouts.append(layout)
+                exports = package.slot_exports("v41", "spark", width, "mul1", capacities, a8_decode=True)
+                for rows in capacities:
+                    exports.append((rows, None, {"bits": bits, "intermediate": width}))
+                    if package.mul1_a8_export("v41", "mul1", bits, False, width, rows, role="spark"):
+                        exports.append((rows, "a8", package.mul1_a8_options(
+                            {}, geometry="v41", role="spark", width=width, capacity=rows)))
+                segments = package.segment_export_options("v41", "spark", width, codebook="mul1", world=2, bits=bits)
+                if segments:
+                    exports.append((package.SEGMENT_MAX_ROWS, "segments", segments))
+                for rows, schedule, options in exports:
+                    directory = f"{layout}/m{rows}" + (f"-{schedule}" if schedule else "")
+                    variants.append({"directory": directory, "capacity": rows})
+                    rel = f"{directory}/v41_exl3.json"
+                    path = worker / name / rel
+                    path.parent.mkdir(parents=True)
+                    data = json.dumps(dict(options, capacity=rows)).encode()
+                    path.write_bytes(data)
+                    files[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        common = dict(schema="cuteafd.exl3-package.v1", geometry="v41", codebook="mul1",
+                      sparkinfer_revision="shared", mul1_a8_decode=True, requested_capacities=capacities)
+        (worker / name / "manifest.json").write_text(json.dumps(dict(
+            common, role="spark", compute=[12, 1], requested_layouts=layouts, variants=variants, files=files)))
+        (coordinator / name).mkdir(parents=True)
+        (coordinator / name / "manifest.json").write_text(json.dumps(dict(common, role="coordinator", compute=[12, 0])))
+    return helper, worker, coordinator, dest
+
+
+def test_spark_mul1_planning_metadata(mul1_packages):
+    helper, worker, coordinator, dest = mul1_packages
+    receipt = helper["pack"](worker)
+    digest = helper["inventory_digest"]
+    assert digest(dest, dest) == "none"
+    with pytest.raises(ValueError, match="missing MUL1"):
+        digest(coordinator, dest)
+    dest.mkdir()
+    with pytest.raises(ValueError, match="missing MUL1"):
+        digest(coordinator, dest)
+    helper["install"](receipt, coordinator, dest)
+    assert (dest / f"exl3-v41-k34-mul1/tp2-rank1/m{load_tool().SEGMENT_MAX_ROWS}-segments/v41_exl3.json").is_file()
+    assert (dest / "exl3-v41-k2p53-mul1/tp2-rank0/m4096-a8/v41_exl3.json").is_file()
+    for path in worker.rglob("*.json"):
+        assert (dest / path.relative_to(worker)).read_bytes() == path.read_bytes()
+    assert not list(coordinator.rglob("tp2-rank*"))
+    # Exercise the exact remote preflight including its shell glob and ordering.
+    launcher = (REPO / "scripts/launch/run-family.sh").read_text()
+    start = launcher.index('  if [[ "$expected_exl3" != none ]]')
+    check = launcher[start:launcher.index("\n  fi", start) + 5]
+    (worker.parent / "exl3").symlink_to(worker)
+
+    def preflight():
+        return subprocess.run(["bash", "-euo", "pipefail", "-c",
+                               'raw=$1 expected_exl3=$2; die() { echo "$*" >&2; exit 2; }\n' + check,
+                               "_", worker.parent, digest(coordinator, dest)], capture_output=True, text=True)
+
+    assert preflight().returncode == 0
+    (worker / "exl3-v41-k34-mul1").rename(worker / "exl3-v41-k35-mul1")
+    assert "differs from coordinator" in preflight().stderr
+    stale = next(dest.rglob("v41_exl3.json"))
+    stale.write_bytes(stale.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="v41_exl3.json"):
+        digest(coordinator, dest)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing-capacity", "decode-only", "empty-capacities", "duplicate-layout", "duplicate-variant",
+    "leading-zero", "compact-only", "missing-rank", "missing-opt-in", "size", "sha256",
+])
+def test_mul1_invalid_worker_rejected_at_pack_and_install(mul1_packages, fault):
+    helper, worker, coordinator, dest = mul1_packages
+    receipt = helper["pack"](worker)
+    name = "exl3-v41-k34-mul1"
+    manifest = json.loads(receipt[name]["manifest"])
+    layouts, variants = manifest["requested_layouts"], manifest["variants"]
+    if fault == "missing-capacity":
+        variants.remove(next(v for v in variants if v["directory"].endswith("/m4096")))
+    elif fault == "decode-only":
+        variants[:] = [v for v in variants if v["directory"].endswith("-a8-decode")]
+    elif fault == "empty-capacities":
+        manifest["requested_capacities"] = []
+    elif fault == "duplicate-layout":
+        layouts.append(layouts[0])
+    elif fault == "duplicate-variant":
+        variants.append(variants[0])
+    elif fault == "leading-zero":
+        layouts.append("tp2-rank00")
+    elif fault == "compact-only":
+        layouts[:] = [layout.replace("-rank", "-compact-rank") for layout in layouts]
+    elif fault == "missing-rank":
+        layouts.pop()
+    elif fault == "missing-opt-in":
+        del manifest["mul1_a8_decode"]
+    elif fault == "size":
+        next(iter(manifest["files"].values()))["bytes"] += 1
+    else:
+        next(iter(manifest["files"].values()))["sha256"] = "wrong"
+    receipt[name]["manifest"] = json.dumps(manifest)
+    (worker / name / "manifest.json").write_text(receipt[name]["manifest"])
+    with pytest.raises(ValueError):
+        helper["pack"](worker)
+    with pytest.raises(ValueError):
+        helper["install"](receipt, coordinator, dest)
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("fault", ["sparkinfer_revision", "mul1_a8_decode", "schema", "requested_capacities",
+                                   "missing-package", "missing-file", "extra-file", "altered-file"])
+def test_mul1_mismatched_receipt_is_never_installed(mul1_packages, fault):
+    helper, worker, coordinator, dest = mul1_packages
+    receipt = helper["pack"](worker)
+    name = "exl3-v41-k34-mul1"
+    files = receipt[name]["files"]
+    if fault == "missing-package":
+        del receipt[name]
+    elif fault == "missing-file":
+        files.popitem()
+    elif fault == "extra-file":
+        files["extra"] = "unexpected"
+    elif fault == "altered-file":
+        files[next(iter(files))] += " "
+    else:
+        path = coordinator / name / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest[fault] = [1] if fault == "requested_capacities" else "wrong"
+        path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError):
+        helper["install"](receipt, coordinator, dest)
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("role,hosts,leg,rebuild,retained,source,expected", [
+    ("coordinator", 0, 0, 1, False, "", ""),
+    ("coordinator", 2, 0, 1, True, "", "missing"),
+    ("coordinator", 2, 1, 1, True, "", "read"),
+    ("coordinator", 2, 1, 1, True, "parent", "read"),
+    ("expert", 2, 1, 0, False, "", ""),
+    ("expert", 2, 1, 0, True, "", "read attach"),
+    ("expert", 2, 1, 0, True, "parent", "read attach"),
+    ("both", 2, 1, 1, False, "", "read"),
+    ("both", 2, 1, 0, True, "", "read attach"),
+])
+def test_mul1_wip_receipt_paths(tmp_path, role, hosts, leg, rebuild, retained, source, expected):
+    script = (REPO / "wip.sh").read_text()
+    start = script.index("wip_prepare_spark_exl3() {")
+    fn = script[start:script.index("\n}", start) + 2]
+    if retained:
+        (tmp_path / "slots/current/coordinator").mkdir(parents=True)
+    result = subprocess.run(["bash", "-eu", "-c", fn + r'''
+role=$1 SPARK_COUNT=$2 wip_spark_leg=$3 wip_build_coordinator=$4 from_slot=$5
+slot=current state_dir=$PWD staging_dir=$PWD wip_generation=abc
+release_die() { echo "$*" >&2; exit 2; }
+wip_read_seed_artifact() {
+  [[ $1 == slots/current/spark-expert/workspace/.cuteafd-wip/spark-exl3.json ]] || exit 3
+  echo read
+}
+wip_slot_writer() {
+  [[ $2 == attach-spark-exl3 && $6 == current && $8 == abc ]] || exit 4
+  echo attach
+}
+wip_prepare_spark_exl3
+''', "_", role, str(hosts), str(leg), str(rebuild), source], cwd=tmp_path, text=True, capture_output=True)
+    if expected == "missing":
+        assert result.returncode == 2 and "sealed Spark counterpart" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == expected.split()
