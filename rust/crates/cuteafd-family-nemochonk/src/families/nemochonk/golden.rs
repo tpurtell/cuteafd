@@ -978,6 +978,9 @@ fn run_map_lossless(
         let mut lanes = Vec::with_capacity(width);
         for (i, entry) in group.iter().enumerate() {
             let cap = entry.input_ids.len() + steps + mtp_depth + PAGE_ROWS;
+            // Every prefill ends with a tick that may commit swaps, and a split prefill computes on the map
+            // (EXPERT_PREFILL_ON_CARD=all, #1645): the three copies need the same one.
+            harness.adapter.begin_expert_round()?;
             let mut open = |slot| -> Result<(Placement, Vec<f32>)> {
                 let mut p = harness.open_cold(slot, cap)?;
                 let logits = harness.prefill_last_host(&mut p, &entry.input_ids)?;
@@ -986,6 +989,7 @@ fn run_map_lossless(
             let (verify, first) = open(i)?;
             let (serial, same) = open(width + i)?;
             let (control, also) = open(2 * width + i)?;
+            harness.adapter.end_expert_round();
             ensure!(
                 logits_bitwise_equal(&first, &same).is_none() && logits_bitwise_equal(&first, &also).is_none(),
                 "map-lossless {}: prefill isn't repeatable, nothing after it can be compared",
