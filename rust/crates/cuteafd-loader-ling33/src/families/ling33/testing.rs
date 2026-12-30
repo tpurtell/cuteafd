@@ -3238,6 +3238,14 @@ mod tests {
                 assert!(classes[1].decode_only);
                 assert_eq!(further_code(&admitted.solved), 2 << 20);
             }
+            // The online cache repacks on one more stream than `static` runs. Seven and eight streams take the same slabs.
+            let streams = |solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan| -> u64 {
+                let slabs = "ling33/driver-stream-slabs/gpu0 (";
+                let source = solved.facts.allowances.iter().find_map(|a| a.source.strip_prefix(slabs)).unwrap();
+                source.strip_suffix(" streams)").unwrap().parse().unwrap()
+            };
+            assert_eq!(streams(&st.solved), streams(&off.solved));
+            assert_eq!(streams(&on.solved), streams(&st.solved) + 1);
             let class = |class, decode_only| crate::families::ling33::routed::CardClass { class, decode_only };
             let [plain, clamped] = ActivationClass::ALL;
             let every = [class(plain, false), class(clamped, false)];
@@ -3333,6 +3341,20 @@ mod tests {
 
             if sparks == 4 {
                 spark_charges_4 = launch.spark_charges().unwrap();
+
+                // A card with room for every expert still completes no layer, so no fill binds more programs than the
+                // dry pass counted when it set the cache's budget (#1659).
+                let mut roomy = base_inputs.clone();
+                let budget = roomy.budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
+                (budget.physical_bytes, budget.logical_bytes) = (400 << 30, 400 << 30);
+                for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                    let (_, full) = admit_with_boundary(&launch, roomy.clone(), Onboard::Layers(0), replies,
+                        &ExpertSwapOptions { boundary, ..Default::default() }).unwrap();
+                    let cache = full.partial_expert_cache.as_ref().unwrap();
+                    assert_eq!(cache.rtx_layers.len(), 68);
+                    assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.resident_count() == 511 && !plan.runs_ws_a8_prefill()));
+                    assert_eq!(cache.online.is_some(), boundary == ExpertSwapBoundary::On);
+                }
             }
 
             // 5) Spark-tight `on` falls back cleanly to `Off` preserving `SparkCapacityShortfall`,

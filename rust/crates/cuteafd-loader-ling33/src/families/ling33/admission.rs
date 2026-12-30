@@ -9,7 +9,7 @@ use super::{
         spark_links, spark_links_with_masks, spark_location, Admitted, Draft, Ling33Inputs,
         Ling33Vision, PartialCacheContract, PartialCacheFallback, Shortfall,
     },
-    routed,
+    routed::{self, CardClass},
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::memory_layout::Category;
@@ -644,6 +644,7 @@ pub fn admit_with_boundary(
         split: Fitq2SplitWorkSizing,
         online_sizing: Option<OnlinePullPlanSizing>,
         whole_staged: Vec<(usize, RoutedLayerStaging)>,
+        dry_classes: Vec<CardClass>,
         dry_admitted: Admitted,
         dry_omitted_online: bool,
     }
@@ -656,10 +657,11 @@ pub fn admit_with_boundary(
             } else {
                 launch.shape.most_rows()
             };
-            // Upper bound on the programs bound on GPU 0 (Pass 2 recounts them for `all_rtx_layers`). Without the online
-            // owners this pass stands only if every cached layer fills completely, and those prefill on the card.
+            // Upper bound on the programs bound on GPU 0 (Pass 2 recounts them for `all_rtx_layers`): the cache may hold
+            // every class, but only the pinned layers prefill. It never completes a layer, having too few slots for one.
+            const { assert!(V1_MAX_LOCAL_SLOTS_PER_LAYER < routed::GEOMETRY.experts as usize) };
             let dry_classes = bank.card_classes(cfg, inputs.routed.iter().enumerate()
-                .map(|(index, &layer)| (layer, index < pinned_p || !include_online && online_mode)));
+                .map(|(index, &layer)| (layer, index < pinned_p)));
             let [ws_scratch, ws_output] =
                 bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
@@ -727,6 +729,7 @@ pub fn admit_with_boundary(
                             split,
                             online_sizing,
                             whole_staged,
+                            dry_classes,
                             dry_admitted,
                             dry_omitted_online: online_mode && !include_online,
                         }),
@@ -766,6 +769,7 @@ pub fn admit_with_boundary(
         split,
         online_sizing,
         whole_staged,
+        dry_classes,
         dry_admitted,
         dry_omitted_online,
     }) = selected_dry
@@ -832,6 +836,10 @@ pub fn admit_with_boundary(
         all_rtx_layers.sort_by_key(|(id, _)| *id);
         let actual_classes = bank.card_classes(cfg,
             all_rtx_layers.iter().map(|(id, plan)| (*id, plan.runs_ws_a8_prefill())));
+        debug_assert!(
+            actual_classes.iter().all(|held| dry_classes.iter().any(|dry| dry.class == held.class && dry.decode_only <= held.decode_only)),
+            "the expert cache binds {actual_classes:?}, but its budget was measured with {dry_classes:?}"
+        );
         let [ws_scratch, ws_output] =
             bank.card_workspace_for_rows(&actual_classes, workspace_rows)?;
         let card_workspace = [ws_scratch as u64, ws_output as u64];
