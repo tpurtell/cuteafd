@@ -294,3 +294,27 @@ fn the_card_writes_before_every_wait_of_a_landing() {
     let write = land.find("self.card_done(&ticket, 0, stream)?").unwrap();
     assert!(write < land.find("self.pull(").unwrap() && write < land.find("cuda_stream_wait_value32").unwrap());
 }
+
+/// The cards' words share a line with `consumed`: a real card's 32-bit write must leave every other byte of it alone.
+#[test]
+#[ignore = "requires a CUDA GPU and CUTEAFD_PLANE_UPLOAD_LIBRARY"]
+fn gpu_a_cards_word_leaves_the_rest_of_its_line_alone() -> Result<()> {
+    // SAFETY: the opt-in path names the matching built native library.
+    let library = unsafe { NativeLibrary::load(&library_path()?)? };
+    let stream = crate::shared::spark_intake::WarmStream::new(&library)?;
+    let mut control = HostAllocation::new(&library, Counter::words(2) * LINE, crate::shared::memory::TEST)?;
+    control.bytes_mut().fill(0xa5);
+    let words = Words { base: control.buffer.ptr as usize, slots: 2 };
+    let mut expected = control.bytes().to_vec();
+    for (index, (slot, card)) in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 0)].into_iter().enumerate() {
+        let (counter, value) = (Counter::CardDone { slot, card }, u32::MAX - index as u32);
+        // SAFETY: a word of the live mapped block, and a live stream that is synchronized below.
+        unsafe {
+            library.cuda_stream_write_value32(stream.raw(), words.ptr(counter), value)?;
+            library.cuda_stream_synchronize(stream.raw())?;
+        }
+        expected[counter.offset(2)..][..4].copy_from_slice(&value.to_ne_bytes());
+        ensure!(control.bytes() == expected, "the write for slot {slot}, card {card} changed other bytes");
+    }
+    stream.finish()
+}
