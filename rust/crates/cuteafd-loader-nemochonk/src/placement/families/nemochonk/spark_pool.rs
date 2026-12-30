@@ -99,10 +99,13 @@ pub(crate) fn reconcile_complete(
                     .compact_spark
                     .get(rank)
                     .context("missing compact Spark classes")?;
+                // Planner self-check only: both prices derive from the same RoutedLayerStaging.
+                // Startup compares against the worker assignment in verify_assignment_bytes.
+                let class_bytes = classes.bytes(cfg.moe.expert_latent_dim)?;
                 ensure!(
-                    classes.bytes(cfg.moe.expert_latent_dim)? == staged.bytes(),
-                    "Spark {rank} compact slot charges disagree with layer {}",
-                    layer.sublayer
+                    class_bytes == staged.bytes(),
+                    "Spark {rank} layer {}: compact slot charges {class_bytes} bytes, staged {} bytes",
+                    layer.sublayer, staged.bytes()
                 );
             }
             packed.extend(staged);
@@ -123,12 +126,15 @@ pub(crate) fn reconcile_complete(
             .find(|t| t.backing == id && t.location == location)
             .with_context(|| format!("missing driver mapping for {id}"))?;
         let backing = WeightArenaLayout::spark_backing_bytes(packed.bytes())?;
+        let driver = spark_arena_driver_overhead_bytes(backing);
         ensure!(
             allocation.bytes == backing
                 && table.mapped_bytes == backing
                 && table.model == super::DriverPageTableModel::Sm121Arena
-                && table.bytes() == spark_arena_driver_overhead_bytes(backing),
-            "{id}: Spark expert charges must match complete backing and driver tables"
+                && table.bytes() == driver,
+            "{id}: expected backing {backing} bytes and Sm121Arena driver tables {driver} bytes, \
+             got allocation {} bytes, mapped {} bytes, {:?} driver tables {} bytes",
+            allocation.bytes, table.mapped_bytes, table.model, table.bytes()
         );
         caps.push(backing);
     }

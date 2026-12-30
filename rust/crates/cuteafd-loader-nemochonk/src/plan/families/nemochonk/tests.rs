@@ -12115,6 +12115,22 @@ pub fn write_real_package_ragged_nemochonk_snapshot(
     include_vision: bool,
     mutate_manifest: &dyn Fn(&mut Value),
 ) -> NemoChonkConfig {
+    write_ragged_snapshot_with_down_shift(dir, base_params, ragged_blocks_fn, include_mtp,
+        quantize_mtp_pair_proj, include_vision, mutate_manifest, 0)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
+fn write_ragged_snapshot_with_down_shift(
+    dir: &Path,
+    base_params: &Value,
+    ragged_blocks_fn: &dyn Fn(Option<usize>, usize, usize) -> usize,
+    include_mtp: bool,
+    quantize_mtp_pair_proj: bool,
+    include_vision: bool,
+    mutate_manifest: &dyn Fn(&mut Value),
+    down_code_shift: usize,
+) -> NemoChonkConfig {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
 
@@ -12414,7 +12430,11 @@ pub fn write_real_package_ragged_nemochonk_snapshot(
                 format!("{layer_prefix}.experts.{expert_idx}.down"),
                 layer_field,
                 role,
-                code,
+                if sub_opt.is_some() {
+                    trunk_routed_codes[(expert_idx + down_code_shift) % trunk_routed_codes.len()]
+                } else {
+                    code
+                },
                 [latent, inter_e],
                 dn_sign,
                 128,
@@ -13842,7 +13862,9 @@ fn ragged_packages_page_only_their_full_width_layers() {
     // As in the published packages: the first 15 routed layers are compact, the other 21 keep nearly all of their width.
     let write = |blocks: &dyn Fn(Option<usize>, usize, usize) -> usize| {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = write_real_package_ragged_nemochonk_snapshot(dir.path(), &flash_params_json(), blocks, true, false, false, &|_| {});
+        let cfg = write_ragged_snapshot_with_down_shift(
+            dir.path(), &flash_params_json(), blocks, true, false, false, &|_| {}, 1,
+        );
         (dir, cfg)
     };
     let (dir, cfg) = write(&|sub, e, full| match sub {
@@ -13960,38 +13982,57 @@ fn ragged_packages_page_only_their_full_width_layers() {
         assert!(text.contains("insufficient card VRAM") && text.contains("kept whole-layer placement"), "{text}");
     }
 
-    // Every paged layer learns from the admitted split whether it may run INT8 prefill programs; whole layers always may.
+    // Check every class against the manifest. Swapping Up and Down markers preserves
+    // the total bytes, so the planner's staging self-check alone cannot detect it.
+    use cuteafd_core::expert_cache::{PlanarPoolKey, PlanarProjectionKind::{Down, Up}};
+    use cuteafd_core::tp_units::{fitq_expert_group, fitq_spark_split};
+    use cuteafd_loader_io::formats::fitq2::Kind;
     let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
-    let inv = header_inventory_for(&cfg, &input, catalog.core_mode, false, 1, 2).unwrap();
-    // Reconstruct local H128 counts from the manifest, independently of staging.
-    for layer in &inv.routed {
-        if !layer.is_ragged {
-            assert!(layer.compact_spark.is_empty());
-            continue;
-        }
-        let prefix = format!("layers.{}", layer.sublayer);
-        let summary = view.fitq2().unwrap().ragged_layer(&prefix).unwrap();
-        for rank in 0..2 {
-            let slots = &layer.compact_spark[rank];
-            let mut expected = std::collections::BTreeMap::new();
-            for e in 0..cfg.moe.num_experts {
-                let blocks = summary.expert_blocks(e).unwrap();
-                let local = blocks / 2 + usize::from(blocks % 2 == 1 && rank == e % 2);
-                *expected.entry(local).or_insert(0usize) += 1;
+    let fitq = view.fitq2().unwrap();
+    let checked_inventory = |sparks| {
+        let inv = header_inventory_for(&cfg, &input, catalog.core_mode, false, 1, sparks).unwrap();
+        let split = fitq_spark_split(sparks, cfg.moe.expert_hidden_dim).unwrap();
+        for layer in &inv.routed {
+            if !layer.is_ragged {
+                assert!(layer.compact_spark.is_empty());
+                continue;
             }
-            use cuteafd_core::expert_cache::PlanarProjectionKind::{Down, Up};
-            for projection in [Up, Down] {
-                let mut got = std::collections::BTreeMap::new();
-                for (&(key, blocks), &n) in &slots.counts {
-                    if key.projection == projection {
-                        *got.entry(blocks).or_insert(0usize) += n;
+            let prefix = format!("layers.{}", layer.sublayer);
+            let summary = fitq.ragged_layer(&prefix).unwrap();
+            assert_eq!(layer.compact_spark.len(), sparks);
+            for (rank, slots) in layer.compact_spark.iter().enumerate() {
+                let (ep, tp) = split.rank_coords(rank).unwrap();
+                let mut expected = std::collections::BTreeMap::new();
+                for e in 0..cfg.moe.num_experts {
+                    if fitq_expert_group(e, cfg.moe.num_experts, split.ep).unwrap().ep_rank != ep {
+                        continue;
+                    }
+                    let blocks = summary.expert_blocks(e).unwrap();
+                    let offset = (tp + split.tp - e % split.tp) % split.tp;
+                    let local = blocks / split.tp + usize::from(offset < blocks % split.tp);
+                    let marker = |suffix: &str| {
+                        let name = format!("{prefix}.experts.{e}.{suffix}");
+                        let Kind::Linear { marker, .. } = fitq.records[&name].kind else { panic!("{name}") };
+                        marker
+                    };
+                    let (up, down) = (marker("gate_up"), marker("down"));
+                    assert_ne!(up, down);
+                    for (projection, code_marker) in [(Up, up), (Down, down)] {
+                        let key = PlanarPoolKey { projection, code_marker };
+                        *expected.entry((key, local)).or_insert(0usize) += 1;
                     }
                 }
-                assert_eq!(got, expected, "{prefix} rank {rank} {projection:?}");
+                assert_eq!(slots.counts, expected, "{prefix} rank {rank}/{sparks}");
+                assert_eq!(slots.bytes(cfg.moe.expert_latent_dim).unwrap(), layer.spark[rank].bytes());
             }
-            assert_eq!(slots.bytes(cfg.moe.expert_latent_dim).unwrap(), layer.spark[rank].bytes());
         }
+        inv
+    };
+    for sparks in [1, 3, 4, 6, 8] {
+        checked_inventory(sparks);
     }
+    let inv = checked_inventory(2);
+    // Every paged layer learns from the admitted split whether it may run INT8 prefill programs.
     assert_ne!(inv.routed[0].spark[0], inv.routed[0].spark[1]);
     for (boundary, whole, prefill_on_card) in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On].into_iter()
         .flat_map(|boundary| [0, 15].map(|whole| (boundary, whole)))
@@ -14010,11 +14051,15 @@ fn ragged_packages_page_only_their_full_width_layers() {
             let mut wrong = inv.clone();
             wrong.routed[0].compact_spark.swap(0, 1);
             let err = recipe::spark_pool::reconcile_complete(&cfg, &wrong, 0, &admitted.solved.facts, None).unwrap_err();
-            assert!(err.to_string().contains("compact slot charges"), "{err:#}");
+            let [staged, swapped] = [0, 1].map(|rank| inv.routed[0].spark[rank].bytes());
+            assert!(err.to_string().contains(&format!("compact slot charges {swapped} bytes, staged {staged} bytes")), "{err:#}");
             let mut facts = admitted.solved.facts.clone();
-            facts.driver_page_tables.iter_mut().find(|t| t.backing == "nemochonk.spark1.experts.0").unwrap().mapped_bytes -= 1;
+            let table = facts.driver_page_tables.iter_mut().find(|t| t.backing == "nemochonk.spark1.experts.0").unwrap();
+            let backing = table.mapped_bytes;
+            table.mapped_bytes -= 1;
             let err = recipe::spark_pool::reconcile_complete(&cfg, &inv, 0, &facts, None).unwrap_err();
-            assert!(err.to_string().contains("driver tables"), "{err:#}");
+            assert!(err.to_string().contains(&format!("expected backing {backing} bytes")), "{err:#}");
+            assert!(err.to_string().contains(&format!("mapped {} bytes", backing - 1)), "{err:#}");
         }
         let on_card = prefill_on_card == ExpertPrefillOnCard::All;
         assert_eq!(cache.split.prefill.is_some(), on_card, "{label}");
