@@ -271,7 +271,9 @@ fn native_mtp_full_and_partial_prefixes_restore_the_pending_hidden_and_both_bank
                     let err = prefix.cache_with_spark(&spark, 1024, 1, None).err().context("accepted native Spark KV")?;
                     ensure!(err.to_string().contains("native MTP banks"), "{err}");
                 }
-                let frontier = if engine.cfg.kv_cache.is_bms() { cuteafd_core::bms_write_frontier(at - 1) } else { at - 1 };
+                // The final draft row needs the next token. BMS shares only complete 64-row pages.
+                let ready = at - 1;
+                let frontier = if engine.cfg.kv_cache.is_bms() { ready / 64 * 64 } else { ready };
                 ensure!(prefix.record_format().draft.is_some() && !prefix.host_pages_by_tokens() && prefix.write_frontier(at) == frontier);
                 let mut cache = prefix.cache(&args, planned.sizes()?.context, slots)?;
                 let other = changed(&prefix, &prefix, &mut cache, &window, &engine, from, at)?;
