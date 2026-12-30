@@ -102,10 +102,26 @@ pub(super) fn draft_plan(ranks: usize, placement: Option<(usize, usize)>, profil
     Ok(keys)
 }
 
+/// Distinct rank-local widths, including the clipped final stride on a split context.
+pub(super) fn strides(layout: &Layout, ranks: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(StepTables::stride(layout, ranks, 1)), move |&columns| {
+        let next = StepTables::stride(layout, ranks, columns * ranks + 1);
+        (next > columns).then_some(next)
+    })
+}
+
 pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usize)>, native_mtp: bool)
     -> Result<(Vec<(usize, usize)>, Option<Vec<NativeEntry>>)> {
     let (target, native) = proposal(ranks, placement, native_mtp)?.map(|p| (p.entries, p.native_entries)).unwrap_or_default();
     let entries = select(layout, ranks, target);
+    if entries.is_empty() && native_mtp {
+        // Verify reads the same page table as the first predictor step. Bootstrap
+        // both across context lengths until this MTP placement has a target trace.
+        tracing::warn!(ranks, ?placement, "GLM-5.4 native MTP has no matching target trace, warming all target strides");
+        let buckets = effective_zero_waste_row_buckets(layout.decode_rows);
+        let shapes = strides(layout, ranks).flat_map(|columns| buckets.iter().map(move |&rows| (rows, columns))).collect();
+        return Ok((shapes, native));
+    }
     if entries.is_empty() {
         tracing::warn!(ranks, ?placement, native_mtp, "GLM-5.4 has no matching graph trace, warming minimum target stride");
     }
@@ -152,7 +168,6 @@ mod tests {
         let layout = Layout { history_pages: 2048, context: 131072, topk: 1, decode_rows: 64 };
         let baseline = plan(&layout, 1, None, false).unwrap().0;
         assert_eq!(plan(&layout, 1, Some((2, 8)), false).unwrap().0, baseline);
-        assert_eq!(plan(&layout, 1, Some((2, 9)), true).unwrap().0, baseline);
         let shapes = plan(&layout, 1, Some((2, 9)), false).unwrap().0;
         assert_eq!(shapes, [baseline.as_slice(), &[(1, 512), (1, 128), (1, 256)]].concat());
         let mut visited = Vec::new();
@@ -192,6 +207,23 @@ mod tests {
         let short = Layout { context: 128 * PAGE_ROWS, ..layout };
         assert_eq!(plan(&short, 2, Some((4, 11)), false).unwrap().0,
             [baseline.as_slice(), &[(8, 64), (4, 64), (16, 64), (32, 64), (64, 64), (1, 64)]].concat());
+    }
+
+    #[test]
+    fn native_mtp_without_trace_warms_target_verify_through_the_context_cap() {
+        let layout = Layout { history_pages: 271, context: 257 * PAGE_ROWS, topk: 2048, decode_rows: 64 };
+        for (ranks, placement) in [(1, Some((2, 9))), (2, Some((4, 11)))] {
+            let (target, native) = plan(&layout, ranks, placement, true).unwrap();
+            assert!(native.is_none());
+            let mut expected = std::collections::BTreeSet::new();
+            for pages in 1..=257 {
+                for rows in effective_zero_waste_row_buckets(layout.decode_rows) {
+                    expected.insert((rows, StepTables::stride(&layout, ranks, pages)));
+                }
+            }
+            assert_eq!(target.len(), expected.len());
+            assert!(target.iter().all(|key| expected.remove(key)));
+        }
     }
 
     #[test]

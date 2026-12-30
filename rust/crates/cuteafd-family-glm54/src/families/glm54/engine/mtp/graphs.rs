@@ -3,7 +3,7 @@
 //! image injection, expert dispatch, feedback copies and peer joins stay ordered
 //! on those streams around the sections.
 use super::*;
-use crate::families::glm54::{graphs::{local_sections, Pass, Section}, prewarm::{native_plan, NativeEntry}};
+use crate::families::glm54::{graphs::{local_sections, Pass, Section}, prewarm::{native_plan, strides, NativeEntry}};
 use crate::shared::decode_graph::{device::Cycle, sections::warm_with_retry};
 
 pub(super) struct Step {
@@ -72,15 +72,8 @@ fn shapes(layout: &Layout, ranks: usize, slots: usize, depth: usize) -> Vec<(Pas
         };
         if depth >= 2 && reachable(3) { shapes.push((Pass::Reuse, rows, 0)); }
         if depth == 0 || !reachable(2) { continue; }
-        // Only the first step selects indices. Enumerate the real rounded
-        // strides, including a clipped final stride on a split context.
-        let mut columns = StepTables::stride(layout, ranks, 1);
-        loop {
-            shapes.push((Pass::First, rows, columns));
-            let next = StepTables::stride(layout, ranks, columns * ranks + 1);
-            if next <= columns { break; }
-            columns = next;
-        }
+        // Only the first step selects indices.
+        shapes.extend(strides(layout, ranks).map(|columns| (Pass::First, rows, columns)));
     }
     shapes
 }
