@@ -2068,8 +2068,10 @@ impl<'a> QwenMoe<'a> {
             "Qwen4 MoE golden graph-census trial cap must be in 1..={QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX} B (4 GiB), got {cap_bytes} B"
         );
         ensure!(s.graphs, "Qwen4 MoE golden graph-census trial mode requires decode graphs enabled");
-        ensure!(!s.live_core || (s.rtx == 1 && s.sparks == 0),
-            "Qwen4 MoE live graph-census trial requires one local RTX coordinator and no Sparks");
+        // A live layer graph ends before routed expert exchange. Only the coordinator
+        // captures it, including when the routed suffix runs on Sparks.
+        ensure!(!s.live_core || s.rtx == 1,
+            "Qwen4 MoE live graph-census trial requires one RTX coordinator");
         ensure!(
             (1..=2).contains(&s.rtx),
             "Qwen4 MoE golden graph-census trial mode requires 1 or 2 RTX coordinators (got {})",
@@ -5399,7 +5401,7 @@ pub mod tests {
                     assert!(format!("{:#}", forecast.forecast().unwrap_err()).contains("uncalibrated"));
                     if rtx == 2 {
                         assert!(recipe.with_golden_graph_census_trial_cap(1 << 30).err().unwrap()
-                            .to_string().contains("one local RTX coordinator"));
+                            .to_string().contains("one RTX coordinator"));
                     }
                 }
                 s.graphs = false;
@@ -6968,6 +6970,35 @@ pub mod tests {
                 "Dual0Spark tight {tight_rank} trial envelope must fail closed on capacity: {err:#}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_live_dflash_census_charges_only_the_trial_coordinator() -> Result<()> {
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+        let (_dir, expert, core, model) = fixture()?;
+        let core = core.with_live_and_bms_exports();
+        let mut shape = Shape { graphs: true, sequences: 16,
+            ..text(1, 1, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8) };
+        model.resolve_live_core(&mut shape, BucketsMode::Auto, true, true, true, &expert, &core)?;
+        assert!(!shape.live_core);
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, true, true, &expert, &core).is_err());
+
+        shape.live_core = true;
+        let plan = recipe(&model, &shape, sampled_budgets(&shape), &expert, &core)?
+            .with_drafter(b15_test_drafter(&model, &shape)?)?;
+        assert!(plan.admit().is_err(), "the live Spark layout has no production census");
+        let cap = 512 << 20;
+        let trial = plan.with_golden_graph_census_trial_cap(cap)?;
+        assert!(trial.forecast().is_err());
+        let solved = trial.admit()?;
+        let owners: Vec<_> = solved.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();
+        assert_eq!(owners.len(), 1);
+        assert_eq!((owners[0].location, &owners[0].source, owners[0].bytes),
+            (Location::coordinator(0), &shape.graph_owner_source(0), cap));
+        let reserves = trial.execution(&solved)?.graph_reserves;
+        assert_eq!(reserves.len(), 1);
+        assert_eq!((reserves[0].source, reserves[0].bytes), ("golden graph-census trial cap", cap));
         Ok(())
     }
 

@@ -104,6 +104,13 @@ impl<'a> Qwen4Dflash<'a> {
 
     pub(super) fn tapped_layers(&self) -> impl Iterator<Item = usize> + '_ { self.drafter.cfg.taps.iter().copied() }
 
+    /// Only the real step rows are consumed. A live graph can write up to its bucket
+    /// width into the remaining tap scratch, which is never committed to the ring.
+    pub(super) fn census_tap_rows(&self, rows: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        let cfg = &self.drafter.cfg;
+        crate::shared::prefix::view(self.drafter.taps.buffer, 0, rows * cfg.taps.len() * cfg.hidden * 2)
+    }
+
     /// Draft tokens of one proposal (the block without its anchor).
     pub fn drafts(&self) -> usize { self.drafter.cfg.block - 1 }
 
