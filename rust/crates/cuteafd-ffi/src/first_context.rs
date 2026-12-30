@@ -1,5 +1,5 @@
-//! Bounded retry for a worker's first CUDA context. On GB10 the driver can find no memory for its
-//! context buffers while most of the memory is reclaimable page cache; seconds later it can succeed.
+//! Bounded retry for a worker's first CUDA context. On GB10 it sometimes fails with out of memory
+//! although memory is available. The cause is not known, so each failure logs the memory state.
 use crate::{NativeStatusError, CUTEAFD_STATUS_ALLOCATION_FAILED};
 use std::time::Duration;
 
