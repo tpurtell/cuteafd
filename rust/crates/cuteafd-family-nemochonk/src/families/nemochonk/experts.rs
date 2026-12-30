@@ -3609,8 +3609,9 @@ mod tests {
                 // No other test of this crate sends masked waves, so the process-wide counters are this test's alone.
                 let decode_hits = || crate::shared::experts::cache::route_observer::CACHE_STATS.snapshot();
                 let before = decode_hits();
-                for (split, online) in [(false, false), (true, false), (true, true)] {
-                    let label = format!("split={split} online={online}");
+                // `direct`: the NIC reads the rows from the card; without it they are copied to the host first.
+                for (split, online, direct) in [(false, false, true), (true, false, true), (true, false, false), (true, true, true)] {
+                    let label = format!("split={split} online={online} direct={direct}");
                     let mut cache = cache.clone();
                     if split {
                         cache.split = cache.split.with_prefill(ROWS, 2, cfg.moe.expert_latent_dim, topk, 1)?;
@@ -3641,7 +3642,7 @@ mod tests {
                     // SAFETY: `SparkExperts` drops the exchange before `wire`.
                     let planes = unsafe { build_request_planes(wire.buffer, wire.backing_buffer(), slot_bytes, 2)? };
                     let mock = MockExchange::new_with_masks(
-                        &library, 0, 2, ROWS, row_bytes, topk, row_bytes, true, true, Some(reduce.clone()),
+                        &library, 0, 2, ROWS, row_bytes, topk, row_bytes, true, direct, Some(reduce.clone()),
                     )?;
                     let spark = SparkExperts::over(
                         Wire::Mock(mock), &library, &cfg, SparkIngress::Bf16, 1, DECODE_ROWS, ROWS, ROWS, planes, Some(wire),
@@ -3650,42 +3651,29 @@ mod tests {
                         RoutedExperts { partial: Some(partial), trunk: Some(trunk), spark: Some(spark), mtp: None };
                     assert_eq!(experts.splits_prefill(), split, "{label}");
 
-                    // Sends both unit slots before it lands either, and checks who computes what.
-                    let wave_of = |experts: &mut RoutedExperts<'_>, routes: &[u32], card: &BTreeSet<usize>, label: &str| -> Result<()> {
-                        library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
+                    // Sends both unit slots, with different rows and routes, before it lands either, and checks for each
+                    // who computes what.
+                    let wave_of = |experts: &mut RoutedExperts<'_>, routes: [&[u32]; 2], card: &BTreeSet<usize>, label: &str| -> Result<()> {
+                        assert_ne!(routes[0], routes[1], "{label}");
                         let mut waves = Vec::new();
-                        for slot in 0..2 {
+                        for (slot, routes) in routes.into_iter().enumerate() {
+                            let label = format!("{label}, slot {slot}");
+                            library.copy_h2d(latent.buffer, &vec![slot as u8 + 1; ROWS * row_bytes])?;
+                            library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
                             // SAFETY: live device buffers for `ROWS` rows on a stream without waits.
                             waves.push(device.run(|| unsafe {
                                 experts.send_spark_prefill(&quant, 1, sublayer, slot, ROWS, latent.buffer,
                                     (ids.buffer, weights.buffer), out.buffer, None, stream.raw)
                             })?);
-                        }
-                        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
-                        mock.wait_landed(&waves[1].ticket)?;
-                        let sent = mock.take_captured();
-                        assert_eq!(sent.len(), 2, "{label}");
-                        for sent in &sent {
-                            assert!(sent.rows.iter().all(|row| row.source_kind == ExpertV2SourceKind::Prefill), "{label}");
-                            assert!(sent.device_payload.is_some(), "{label}: the NIC reads the rows from the card");
-                            assert!(sent.routes.iter().zip(routes).all(|(sent, &id)| sent.expert_id == id), "{label}");
-                            let masks = (!card.is_empty()).then(|| routes.chunks(topk).map(|row| {
-                                row.iter().enumerate().filter(|(_, id)| !card.contains(&(**id as usize)))
-                                    .fold(0u32, |mask, (k, _)| mask | 1 << k)
-                            }).collect::<Vec<_>>());
-                            assert_eq!(sent.route_masks, masks, "{label}");
-                        }
-                        let launched = modules.iter().zip(&directories)
-                            .map(|(module, directory)| (directory, Fixture::take_exl3_launches(module).unwrap()))
-                            .filter(|(_, launches)| !launches.is_empty())
-                            .collect::<Vec<_>>();
-                        if card.is_empty() {
-                            assert!(launched.is_empty() && waves.iter().all(|w| w.hot.is_none()), "{label}: {launched:?}");
-                        } else {
+                            let launched = modules.iter().zip(&directories)
+                                .map(|(module, directory)| (directory, Fixture::take_exl3_launches(module).unwrap()))
+                                .filter(|(_, launches)| !launches.is_empty())
+                                .collect::<Vec<_>>();
+                            if card.is_empty() {
+                                assert!(launched.is_empty() && waves[slot].hot.is_none(), "{label}: {launched:?}");
+                                continue;
+                            }
                             assert!(launched.len() == 1 && launched[0].0.ends_with(&prefill_export), "{label}: {launched:?}");
-                            let hot = waves.iter().map(|w| w.hot.unwrap()).collect::<Vec<_>>();
-                            assert!(hot.iter().all(|h| h.bytes == ROWS * row_bytes), "{label}");
-                            assert!(hot[1].ptr as usize >= hot[0].ptr as usize + hot[0].bytes, "{label}: slots overlap");
                             let split = experts.partial.as_ref().unwrap().prefill.as_ref().unwrap();
                             // The programs read the card's routes, never the full ones.
                             let reads = |ptr: *mut c_void| launched[0].1.iter().any(|l| l.ptrs.contains(&(ptr as usize)));
@@ -3696,6 +3684,30 @@ mod tests {
                                 let id = i32::from_le_bytes(id.try_into().unwrap());
                                 assert_eq!(id, if card.contains(&(*sent as usize)) { *sent as i32 } else { -1 }, "{label}");
                             }
+                        }
+                        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+                        mock.wait_landed(&waves[1].ticket)?;
+                        let sent = mock.take_captured();
+                        assert_eq!(sent.len(), 2, "{label}");
+                        for (slot, (sent, routes)) in sent.iter().zip(routes).enumerate() {
+                            let label = format!("{label}, slot {slot}");
+                            assert!(sent.rows.iter().all(|row| row.source_kind == ExpertV2SourceKind::Prefill), "{label}");
+                            // The NIC reads the rows from the card, or they go out with the request.
+                            assert_eq!(sent.device_payload.is_some(), direct, "{label}");
+                            if !direct {
+                                assert!(sent.hidden_payload == vec![slot as u8 + 1; ROWS * row_bytes], "{label}: other rows");
+                            }
+                            assert_eq!(sent.routes.iter().map(|sent| sent.expert_id).collect::<Vec<_>>(), routes, "{label}");
+                            let masks = (!card.is_empty()).then(|| routes.chunks(topk).map(|row| {
+                                row.iter().enumerate().filter(|(_, id)| !card.contains(&(**id as usize)))
+                                    .fold(0u32, |mask, (k, _)| mask | 1 << k)
+                            }).collect::<Vec<_>>());
+                            assert_eq!(sent.route_masks, masks, "{label}");
+                        }
+                        if !card.is_empty() {
+                            let hot = waves.iter().map(|w| w.hot.unwrap()).collect::<Vec<_>>();
+                            assert!(hot.iter().all(|h| h.bytes == ROWS * row_bytes), "{label}");
+                            assert!(hot[1].ptr as usize >= hot[0].ptr as usize + hot[0].bytes, "{label}: slots overlap");
                         }
                         for wave in waves {
                             let hot = wave.hot.map_or(0, |hot| hot.ptr as usize);
@@ -3708,7 +3720,8 @@ mod tests {
                         }
                         stream.drain()
                     };
-                    let wave = |experts: &mut RoutedExperts<'_>, card: &BTreeSet<usize>, label: &str| wave_of(experts, &routes, card, label);
+                    let reversed = routes.iter().rev().copied().collect::<Vec<_>>();
+                    let wave = |experts: &mut RoutedExperts<'_>, card: &BTreeSet<usize>, label: &str| wave_of(experts, [&routes, &reversed], card, label);
                     // SAFETY: the stream drains before anything the step touches is dropped.
                     let step = |experts: &mut RoutedExperts<'_>| device.run(|| unsafe {
                         let step = experts.begin_online_expert_step(stream.raw)?;
@@ -3738,8 +3751,8 @@ mod tests {
                     // every route, and the card's program gets only routes of -1, whose sum is zero.
                     let cold = (0..total as u32).filter(|id| !held.contains(&(*id as usize))).collect::<Vec<_>>();
                     assert!(cold.len() >= topk, "{label}");
-                    let missed = (0..ROWS * topk).map(|n| cold[n % cold.len()]).collect::<Vec<_>>();
-                    wave_of(&mut experts, &missed, &held, &format!("{label}, no hit"))?;
+                    let missed = [0, 1].map(|skip| (0..ROWS * topk).map(|n| cold[(n + skip) % cold.len()]).collect::<Vec<_>>());
+                    wave_of(&mut experts, [&missed[0], &missed[1]], &held, &format!("{label}, no hit"))?;
                     let set = experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1, total - 1])));
                     if !online {
                         assert!(set.unwrap_err().to_string().contains("fixed at startup"), "{label}");
