@@ -3638,7 +3638,7 @@ fn online_swap_repack_preserves_uniform_suh_and_detects_mismatched_swapped_in_su
                 hidden,
                 Some(&init_mask),
             )?,
-            (true, 0),
+            true,
             "initial resident [0, 1] must share one SUH"
         );
         // Uncached rows 2 and 3 start zeroed.
@@ -3716,7 +3716,7 @@ fn online_swap_repack_preserves_uniform_suh_and_detects_mismatched_swapped_in_su
             let err = post_res.unwrap_err().to_string();
             assert!(err.contains("gate SUH row 3 differs from gate row 0"), "{err}");
         } else {
-            assert_eq!(post_res?, (true, 0));
+            assert!(post_res?);
         }
     }
     Ok(())

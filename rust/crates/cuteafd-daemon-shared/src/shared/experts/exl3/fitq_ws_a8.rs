@@ -7,7 +7,9 @@
 //! `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
-use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25,
+use crate::shared::fitq2_staging::Fitq2SourceReader;
+use cuteafd_loader_placement::formats::fitq2::{LayerWideFacts, PhysicalPart};
+use cuteafd_loader_io::formats::exl3_storage::{fitq_fixed_factor, fitq_srow_header_bytes, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25,
     FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5,
     FITQ_Q3K5P5,
     FITQ_Q_SROW_HEADER_BYTES};
@@ -94,9 +96,8 @@ pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> 
     Ok(())
 }
 
-/// Validate a partial-residency `resident_mask` bitset for `experts` experts and return
-/// the first resident expert row index.
-fn validate_resident_mask(mask: &[u64], experts: usize) -> Result<usize> {
+/// Validate a partial-residency `resident_mask` bitset for `experts` experts.
+fn validate_resident_mask(mask: &[u64], experts: usize) -> Result<()> {
     let expected_words = cuteafd_core::expert_cache::resident_bitset_words(experts);
     ensure!(
         mask.len() == expected_words,
@@ -111,33 +112,31 @@ fn validate_resident_mask(mask: &[u64], experts: usize) -> Result<usize> {
             "FITQ WS A8 partial-residency resident mask has stray bits 0x{stray:016x} past experts = {experts}"
         );
     }
-    (0..experts)
-        .find(|&row| (mask[row / 64] >> (row % 64)) & 1 != 0)
-        .context("FITQ WS A8 partial-residency resident mask has no resident experts")
+    ensure!(mask.iter().any(|&word| word != 0),
+        "FITQ WS A8 partial-residency resident mask has no resident experts");
+    Ok(())
 }
 
-/// Every resident row of a single F16 `[experts, hidden]` SUH table must equal the first
-/// resident row, bit for bit. When `resident_mask` is `None` (complete layer), every row
-/// `0..experts` is checked against row 0; when `Some(mask)` (partial-residency layer), only
-/// populated resident rows are compared and uncached zeroed slots are skipped. Returns the
-/// first resident row index.
+/// Every resident row of a single F16 `[experts, hidden]` SUH table must equal row 0, the row
+/// one-SUH programs read for every route, bit for bit. When `resident_mask` is `None` (complete
+/// layer), every row `0..experts` is compared; when `Some(mask)` (partial-residency layer),
+/// uncached zeroed slots are skipped, and row 0 counts even if expert 0 is not resident.
 pub(in crate::shared::experts) fn uniform_single_suh_resident(
     name: &str,
     table: &[u16],
     hidden: usize,
     resident_mask: Option<&[u64]>,
-) -> Result<usize> {
+) -> Result<()> {
     ensure!(
         hidden > 0 && !table.is_empty() && table.len() % hidden == 0,
         "FITQ WS A8 one-SUH programs need a nonempty [experts, {hidden}] {name} SUH table, got {}",
         table.len()
     );
     let experts = table.len() / hidden;
-    let first_row = match resident_mask {
-        Some(mask) => validate_resident_mask(mask, experts)?,
-        None => 0,
-    };
-    let first = &table[first_row * hidden..(first_row + 1) * hidden];
+    if let Some(mask) = resident_mask {
+        validate_resident_mask(mask, experts)?;
+    }
+    let first = &table[..hidden];
     for (row, slice) in table.chunks_exact(hidden).enumerate() {
         if let Some(mask) = resident_mask {
             if (mask[row / 64] >> (row % 64)) & 1 == 0 {
@@ -147,35 +146,34 @@ pub(in crate::shared::experts) fn uniform_single_suh_resident(
         if slice != first {
             anyhow::bail!(
                 "FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
-                 from {name} row {first_row}: the checkpoint stores per-expert gate / up input scales (the experts of this layer \
+                 from {name} row 0: the checkpoint stores per-expert gate / up input scales (the experts of this layer \
                  name different sign_in records, or it is a research PerExpertGU package); prefill it A16 with \
                  EXL3_PREFILL=exact"
             );
         }
     }
-    Ok(first_row)
+    Ok(())
 }
 
 /// Every row of a single F16 `[experts, hidden]` SUH table must equal its row 0, bit for bit.
 /// Used for ungated FITQ WS A8 broadcast-SUH layers (`up` only) and each half of gated layers.
 pub(super) fn uniform_single_suh(name: &str, table: &[u16], hidden: usize) -> Result<()> {
-    uniform_single_suh_resident(name, table, hidden, None).map(|_| ())
+    uniform_single_suh_resident(name, table, hidden, None)
 }
 
-/// Resident-aware [`uniform_suh`]: returns `(same_gate_up, first_resident_row)`.
+/// Resident-aware [`uniform_suh`].
 pub(in crate::shared::experts) fn uniform_suh_resident(
     gate: &[u16],
     up: &[u16],
     hidden: usize,
     resident_mask: Option<&[u64]>,
-) -> Result<(bool, usize)> {
+) -> Result<bool> {
     ensure!(hidden > 0 && !gate.is_empty() && gate.len() % hidden == 0 && up.len() == gate.len(),
         "FITQ WS A8 one-SUH programs need equal [experts, {hidden}] gate and up SUH tables, got {} and {}",
         gate.len(), up.len());
-    let first_row = uniform_single_suh_resident("gate", gate, hidden, resident_mask)?;
+    uniform_single_suh_resident("gate", gate, hidden, resident_mask)?;
     uniform_single_suh_resident("up", up, hidden, resident_mask)?;
-    let span = first_row * hidden..(first_row + 1) * hidden;
-    Ok((gate[span.clone()] == up[span], first_row))
+    Ok(gate[..hidden] == up[..hidden])
 }
 
 /// A broadcast-SUH export reads row 0 of each projection's table for every route: every
@@ -183,7 +181,7 @@ pub(in crate::shared::experts) fn uniform_suh_resident(
 /// bit for bit. Returns whether the two tables also share one row (what a shared FC1
 /// rotation further needs).
 pub(super) fn uniform_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<bool> {
-    uniform_suh_resident(gate, up, hidden, None).map(|(same, _)| same)
+    uniform_suh_resident(gate, up, hidden, None)
 }
 
 /// Centered code maximum times the FP32 output unit factor.
@@ -368,6 +366,35 @@ fn bound_of(tables: &ScaleTables<'_>, magnitudes: [Option<f64>; SLOTS]) -> Resul
     Ok(effective)
 }
 
+/// Host threads that read a layer's FC2 row scales.
+const SCALE_READERS: usize = 8;
+
+/// [`effective_w2_bound_slots`] over every expert of a layer of which this rank holds a part (#1645), from the
+/// checkpoint. FITQ 2.0 output signs are +-1, so a block's envelope is its largest FC2 row scale. The shift it
+/// certifies holds for every resident set and is the one of the complete layer.
+pub(super) fn layer_wide_w2_bound(facts: &LayerWideFacts, hidden: usize) -> Result<f64> {
+    ensure!(!facts.fc2_scales.is_empty(), "FITQ WS A8 layer names no FC2 row scales");
+    let part = |scales: &[(u32, PhysicalPart)]| -> Result<f64> {
+        let mut reader = Fitq2SourceReader::new(&facts.snapshot);
+        scales.iter().try_fold(0f64, |bound, (marker, part)| {
+            let raw = reader.read_whole(part)?;
+            ensure!(raw.len() == hidden * 4, "{}: FC2 row scales hold {} bytes, expected {hidden} FP32", part.tensor_name, raw.len());
+            let max = raw.chunks_exact(4).try_fold(0f32, |max, word| {
+                let value = f32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                value.is_finite().then(|| max.max(value.abs()))
+            }).with_context(|| format!("{}: FITQ WS A8 requires finite w2 row scales", part.tensor_name))?;
+            let code = *marker as usize;
+            Ok(bound.max(code_max_magnitude(code, fitq_fixed_factor(code).map(f32::from_bits))? * f64::from(max)))
+        })
+    };
+    std::thread::scope(|scope| {
+        let readers = facts.fc2_scales.chunks(facts.fc2_scales.len().div_ceil(SCALE_READERS))
+            .map(|scales| scope.spawn(move || part(scales))).collect::<Vec<_>>();
+        readers.into_iter().try_fold(0f64, |bound, reader|
+            Ok(bound.max(reader.join().map_err(|_| anyhow::anyhow!("a FITQ WS A8 row-scale reader panicked"))??)))
+    })
+}
+
 /// Extract per-expert local 128-neuron block counts from the down row (row 2) of a
 /// `ragged_map` (`int32[3 * E]`, `KERNEL-DESIGN.md` §2). Fails closed on length or negative words.
 pub(super) fn expert_blocks_from_ragged_map(ragged_map: &[i32], experts: usize) -> Result<Vec<u32>> {
@@ -485,7 +512,6 @@ mod tests {
 
     #[test]
     fn mixed_q_fc2_rows_use_each_tiers_own_unit_and_keep_the_last_columns() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         let bits = [FITQ_Q3K2P5, FITQ_Q2K3P5];
         // Recorded H128 blocks of F16 down_proj scales and signs. Exercise each
@@ -524,7 +550,6 @@ mod tests {
 
     #[test]
     fn q_code_bounds_use_the_canonical_unit_and_exclude_padding() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         for (bits, centres) in [([FITQ_FQ2, FITQ_FQ3], [45., 38.]), ([FITQ_Q3K2P5, FITQ_Q2K3P5], [45., 42.]), ([FITQ_Q3K4P5, FITQ_Q3K5], [57., 229.])] {
             for (tier, key) in bits.into_iter().enumerate() {
@@ -717,7 +742,6 @@ mod tests {
     /// #1053 (c): the slot ABI envelope with per-slot code magnitudes (low codes included).
     #[test]
     fn slot_bound_is_order_free_and_refuses_bad_slots() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
 
         let factor = |bits: usize| fitq_fixed_factor(bits).map(f32::from_bits);
         for (bits, centre2) in [(FITQ_FQ0P5, 3.0), (FITQ_FQ0P75, 2.0), (FITQ_FQ1, 15.0), (FITQ_FQ1P25, 30.0),
@@ -791,7 +815,6 @@ mod tests {
 
     #[test]
     fn w2_rows_handles_empty_tier_addressable_pad_and_refuses_mismatched_lengths() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
 
         let hidden = 128usize;
@@ -997,14 +1020,14 @@ mod tests {
         let full_err = uniform_suh(&gate, &up, hidden).unwrap_err().to_string();
         assert!(full_err.contains("gate SUH row 60 differs from gate row 0"), "{full_err}");
         // Resident-masked check accepts 0..60 uniform while 60..511 are zeroed.
-        assert_eq!(uniform_suh_resident(&gate, &up, hidden, Some(&mask))?, (true, 0));
-        assert_eq!(uniform_single_suh_resident("up", &up, hidden, Some(&mask))?, 0);
+        assert_eq!(uniform_suh_resident(&gate, &up, hidden, Some(&mask))?, true);
+        uniform_single_suh_resident("up", &up, hidden, Some(&mask))?;
 
-        // Distinct gate vs up SUH across resident rows -> uniform_suh_resident returns (false, 0).
+        // Distinct gate vs up SUH across resident rows -> uniform_suh_resident returns false.
         for &e in &selected {
             up[e * hidden..(e + 1) * hidden].copy_from_slice(&up_row);
         }
-        assert_eq!(uniform_suh_resident(&gate, &up, hidden, Some(&mask))?, (false, 0));
+        assert_eq!(uniform_suh_resident(&gate, &up, hidden, Some(&mask))?, false);
 
         // 2) Negative fail-closed: two resident experts differ -> MUST fail closed with one-SUH error.
         let mut ragged_gate = gate.clone();
@@ -1025,8 +1048,8 @@ mod tests {
             .to_string();
         assert!(err.contains("up SUH row 59 differs from up row 0"), "{err}");
 
-        // 3) Expert 0 cold/zeroed: resident subset [5, 17, 42] sharing one SUH succeeds, and
-        //    mismatch at resident row 42 names row 5 (the first resident row).
+        // 3) Expert 0 cold: the programs read row 0 for every route, so resident subset [5, 17, 42]
+        //    sharing one SUH fails while row 0 is zero and passes once it holds that SUH (#1645).
         let cold0_selected = [5usize, 17, 42];
         let cold0_mask = build_resident_bitset(experts, &cold0_selected)?;
         let mut cold0_gate = vec![0u16; experts * hidden];
@@ -1035,12 +1058,18 @@ mod tests {
             cold0_gate[e * hidden..(e + 1) * hidden].copy_from_slice(&gate_row);
             cold0_up[e * hidden..(e + 1) * hidden].copy_from_slice(&gate_row);
         }
-        assert_eq!(uniform_suh_resident(&cold0_gate, &cold0_up, hidden, Some(&cold0_mask))?, (true, 5));
+        let err = uniform_suh_resident(&cold0_gate, &cold0_up, hidden, Some(&cold0_mask))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gate SUH row 5 differs from gate row 0"), "{err}");
+        cold0_gate[..hidden].copy_from_slice(&gate_row);
+        cold0_up[..hidden].copy_from_slice(&gate_row);
+        assert_eq!(uniform_suh_resident(&cold0_gate, &cold0_up, hidden, Some(&cold0_mask))?, true);
         cold0_gate[42 * hidden + 1] = 0x3c00;
         let err = uniform_suh_resident(&cold0_gate, &cold0_up, hidden, Some(&cold0_mask))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("gate SUH row 42 differs from gate row 5"), "{err}");
+        assert!(err.contains("gate SUH row 42 differs from gate row 0"), "{err}");
 
         // 4) Malformed masks fail closed: empty mask, wrong word count, stray trailing bits.
         assert!(uniform_single_suh_resident("up", &up, hidden, Some(&vec![0u64; mask.len()])).is_err());
@@ -1054,5 +1083,44 @@ mod tests {
             .to_string();
         assert!(err.contains("stray bits"), "{err}");
         Ok(())
+    }
+
+    /// Why INT8 prefill of a partial layer with online swaps needs whole-layer facts (#1645): a shift certified
+    /// over the residents of the first bind admits a sum above `i32::MAX` once an expert with larger scales comes
+    /// in. The shift over all experts holds for every resident set.
+    #[test]
+    fn a_shift_over_the_first_residents_does_not_certify_a_later_expert() -> Result<()> {
+        let (hidden, inter, top_k) = (1536usize, 7168usize, 10usize);
+        let factor = fitq_fixed_factor(FITQ_Q3K2P5).map(f32::from_bits);
+        let svh = vec![0x3c00u16; 3 * hidden];
+        let bound = |rows: &[f32], descriptor: [i32; 3]| {
+            let srow: Vec<f32> = rows.iter().flat_map(|&row| std::iter::repeat_n(row, hidden)).collect();
+            let map = [descriptor; 3].concat();
+            effective_w2_bound_slots(&ScaleTables {
+                hidden,
+                bits: [FITQ_Q3K2P5, ABSENT_CODE, ABSENT_CODE, ABSENT_CODE],
+                q_factors: [factor, None, None, None],
+                w2_srow: [&srow, &[], &[], &[]],
+                down_svh: &svh,
+                descriptor: &map,
+                total_experts: 3,
+                descriptor_bits: 9,
+            })
+        };
+        // The level of NemoChonk-Flash 2.75bpw (0.0085 to 0.0128), then an expert of twice that level.
+        let residents = bound(&[0.0085, 0.0128], [0, 1, -1])?;
+        let all = bound(&[0.0085, 0.0128, 0.0256], [0, 1, 2])?;
+        let worst = |shift: i32| top_k as f64 * 2.0 * 128f64.sqrt() * inter as f64 * 127.0 * all * FP32_SAFETY * 2f64.powi(shift);
+        let (first, whole) = (accum_shift(inter, top_k, residents)?, accum_shift(inter, top_k, all)?);
+        assert_eq!((first, whole), (8, 7));
+        assert!(worst(first) > f64::from(i32::MAX) && worst(whole) + top_k as f64 <= f64::from(i32::MAX));
+        Ok(())
+    }
+
+    /// The row the resident check compares with is the one the kernel reads for every route.
+    #[test]
+    fn one_suh_programs_read_table_row_0() {
+        assert!(include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq2_slots_ws_a8.py")
+            .contains("suh_rows = Int64(1) if cutlass.const_expr(self.broadcast_suh)"));
     }
 }

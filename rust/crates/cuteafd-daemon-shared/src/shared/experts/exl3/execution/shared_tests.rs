@@ -228,6 +228,7 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
         budget: ExpertLoadBudget { resident_bytes:1024,device_staging_bytes:0,pinned_host_bytes:0,read_scratch_bytes:0 },
         fitq_ws_a8_bound: Default::default(),
         fitq_ws_a8_shared_suh: Default::default(),
+        layer_wide: None,
     }]);
     let mut executions = Vec::new();
     for modules in lanes {
@@ -749,8 +750,8 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
         usize::MAX,
     )?);
 
-    // Confirm expert 0 is genuinely cold (bit 0 clear and device `gate_suh` row 0 zeroed)
-    // while resident expert 5 holds a real F16 sign.
+    // Expert 0 is cold, but `gate_suh` row 0 holds the layer's input signs (#1645): one-SUH
+    // prefill programs read that row for every route. Cold expert 1's row stays zero.
     assert!(weights[1].layout.partial_residency);
     let mask = weights[1]
         .layout
@@ -761,23 +762,24 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
     assert_ne!(mask[0] & (1u64 << 5), 0, "expert 5 must be resident in partial layer 14");
     let gate_suh = weights[1].buffer("gate_suh")?;
     let row_bytes = GEOMETRY.hidden as usize * 2;
-    let read_suh_u16 = |row: usize| -> Result<u16> {
-        let mut bytes = [0u8; 2];
+    let read_suh = |row: usize| -> Result<Vec<u8>> {
+        let mut bytes = vec![0u8; row_bytes];
         let src = CuteafdDeviceBuffer {
-            // SAFETY: `row * row_bytes .. +2` lies inside the resident `gate_suh` table.
+            // SAFETY: `row * row_bytes .. +row_bytes` lies inside the resident `gate_suh` table.
             ptr: unsafe { gate_suh.ptr.cast::<u8>().add(row * row_bytes).cast() },
-            bytes: 2,
+            bytes: row_bytes,
             ..gate_suh
         };
         device.run(|| library.copy_d2h_quiescent(&mut bytes, src))?;
-        Ok(u16::from_le_bytes(bytes))
+        Ok(bytes)
     };
-    assert_eq!(read_suh_u16(0)?, 0x0000, "cold expert 0 gate_suh row must be zeroed");
-    let row5 = read_suh_u16(5)?;
+    let row5 = read_suh(5)?;
     assert!(
-        row5 == 0x3c00 || row5 == 0xbc00,
-        "resident expert 5 gate_suh must be unpacked F16 sign, got {row5:#06x}"
+        row5.chunks_exact(2).all(|half| matches!(u16::from_le_bytes([half[0], half[1]]), 0x3c00 | 0xbc00)),
+        "resident expert 5 gate_suh must be unpacked F16 signs"
     );
+    assert_eq!(read_suh(0)?, row5, "gate_suh row 0 must hold the layer's input signs");
+    assert!(read_suh(1)?.iter().all(|&byte| byte == 0), "cold expert 1 gate_suh row must be zeroed");
 
     // Write real SM120 FITQ 2.0 slot manifests for A16 decode (`m1`), A8 decode (`m64-a8-decode`),
     // and FITQ WS A8 prefill (`m256-a8`), then install CPU fixture slot modules for each.

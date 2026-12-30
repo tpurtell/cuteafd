@@ -31,6 +31,7 @@ use cuteafd_loader_io::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    path::PathBuf,
 };
 
 pub use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
@@ -1129,8 +1130,8 @@ pub struct RoutedLayerStaging {
     pub arena_regions: Vec<(String, usize)>,
     pub matrix_bytes: MatrixBytes,
     pub replicated_rotation_bytes: u64,
-    /// Step 2 (#1520): zeroed cold-expert rotation rows in expert-indexed rotation tables on
-    /// partial-residency slot layers (`0` for all complete v10 layers).
+    /// Step 2 (#1520): cold-expert rotation rows in expert-indexed rotation tables on partial-residency
+    /// slot layers (`0` for all complete v10 layers). Zero, except `fills_input_sign_row_0`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cold_rotation_bytes: u64,
     pub srow_header_bytes: u64,
@@ -1144,6 +1145,20 @@ pub struct RoutedLayerStaging {
     /// strict subset of experts (`0 < len < experts`); `None` for all complete v10 layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_experts: Option<Vec<usize>>,
+    /// Set exactly when `resident_experts` is: what INT8 prefill needs of the experts that are not resident.
+    #[serde(skip)]
+    pub layer_wide: Option<LayerWideFacts>,
+}
+
+/// Facts over every expert of a layer of which a rank holds a part (#1645). Any of them may become resident
+/// later, so FITQ WS A8 cannot take these from the resident tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerWideFacts {
+    pub snapshot: PathBuf,
+    /// Every expert's FC1 names one `sign_in` record, so one input-sign row serves all routes.
+    pub one_input_sign: bool,
+    /// Code marker and FP32 row scales of every expert's FC2, in expert order.
+    pub fc2_scales: Vec<(u32, PhysicalPart)>,
 }
 
 /// FITQ splits the intermediate axis in whole H128 rotation blocks. Anchor the
@@ -1165,6 +1180,13 @@ impl RoutedLayerStaging {
     /// True iff this layer stages a strict subset of experts (`#1520` partial residency).
     pub fn is_partial_residency(&self) -> bool {
         self.resident_experts.is_some()
+    }
+
+    /// One-SUH programs read row 0 of `gate_suh` / `up_suh` for every route. True iff expert 0 is not resident
+    /// and the first resident expert's input signs, which are the layer's, are staged there as well.
+    pub fn fills_input_sign_row_0(&self) -> bool {
+        self.resident_experts.as_ref().is_some_and(|selected| selected[0] != 0)
+            && self.layer_wide.as_ref().is_some_and(|facts| facts.one_input_sign)
     }
 
     /// Number of resident experts staged in this layer (`experts` for complete layers).
@@ -1756,6 +1778,8 @@ fn plan_routed_layer_staging_inner(
     let mut expected_gated: Option<bool> = None;
     let mut expected_hidden: Option<usize> = None;
     let mut expected_uniform_intermediate: Option<usize> = None;
+    let mut input_signs = BTreeSet::<&str>::new();
+    let mut fc2_scales = Vec::new();
 
     for (expert, raw) in by_expert {
         let down = raw
@@ -1787,6 +1811,15 @@ fn plan_routed_layer_staging_inner(
             raw.up,
             family_gated,
         )?;
+        if is_partial {
+            let (Kind::Linear { sign_in, .. }, Kind::Linear { marker, .. }) =
+                (&fc1.primary_record().kind, &down.1.kind)
+            else {
+                unreachable!()
+            };
+            input_signs.insert(sign_in);
+            fc2_scales.push((*marker, PhysicalPart::from_record(down.1, "s_row")?));
+        }
         let gated = fc1.is_gated();
         if let Some(prev) = expected_gated {
             ensure!(
@@ -2467,12 +2500,17 @@ fn plan_routed_layer_staging_inner(
         (extra_rotation_bytes, 0)
     };
     let resident_experts = partial_set.map(|set| set.into_iter().collect());
+    let layer_wide = is_partial.then(|| LayerWideFacts {
+        snapshot: view.snapshot().to_owned(),
+        one_input_sign: input_signs.len() == 1,
+        fc2_scales,
+    });
 
     let arena = WeightArenaLayout::new(format!("fitq2/{layer_prefix}"), arena_regions.clone())?;
     let arena_bytes = arena.bytes() as u64;
     let arena_alignment_bytes = arena.padding_bytes() as u64;
 
-    let plan = RoutedLayerStaging {
+    let mut plan = RoutedLayerStaging {
         layer_prefix: layer_prefix.to_owned(),
         spark,
         world,
@@ -2507,7 +2545,15 @@ fn plan_routed_layer_staging_inner(
         arena_bytes,
         transient_expert_staging_bytes,
         resident_experts,
+        layer_wide,
     };
+    if plan.fills_input_sign_row_0() {
+        let first = plan.projections[0].expert;
+        for p in plan.projections.iter_mut().filter(|p| p.expert == first && !p.kind.is_down()) {
+            let table = p.in_signs_destinations[0].0.clone();
+            p.in_signs_destinations.push((table, 0));
+        }
+    }
     plan.verify_accounting()?;
     Ok(plan)
 }
