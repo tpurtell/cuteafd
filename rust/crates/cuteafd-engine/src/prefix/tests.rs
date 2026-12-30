@@ -1045,6 +1045,80 @@ fn a_copy_from_the_host_of_a_mark_long_gone_is_no_quick_return() {
     assert_eq!((ask(&mut cache, &fake, &next(800), &[]), cache.stats().host_promotions), (20, 1), "still on the device");
 }
 
+/// `prompt` prefilled without a look at the cache (after repeated admission races) and stored.
+fn store_cold(cache: &mut PrefixCache<Shared>, fake: &Fake, prompt: &[u32]) {
+    let mut p = cache.admit_cold(fake, prompt.len(), prompt.len(), |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 }).unwrap().placement;
+    let logits = fake.forward(&mut p, prompt).unwrap();
+    assert!(cache.capture(fake, SnapshotKind::Prompt, prompt, &p, After::from_logits(&logits, true)).unwrap());
+    cache.release(fake, &p.pages).unwrap();
+}
+
+#[test]
+fn a_mark_of_unknown_age_gives_no_sample_after_it_went_again() {
+    let (first, second) = (seq(100, 20), [seq(100, 20), seq(2000, 5)].concat());
+    // With the longer mark, the shorter one of its conversation went at a known time.
+    for (mark, shorter_known) in [(&first, false), (&second, true)] {
+        let fake = Fake::new(18, 4, 3);
+        let mut cache = cache(&fake, 3, 1 << 20);
+        for prompt in [&first, mark] { store_cold(&mut cache, &fake, prompt); }
+        for i in 3..=8 { store_cold(&mut cache, &fake, &seq(100 * i, 20)); }
+        if shorter_known { assert_eq!(ask(&mut cache, &fake, &first, &[]), 20); }
+        assert!(cache.returns.recent.is_empty());
+        // It comes back from the host, but the pages of a running request leave no room to go on from it.
+        let place = |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 };
+        let running = cache.admit_cold(&fake, 32, 32, place).unwrap().placement;
+        let (promoted, next) = (cache.stats().host_promotions, [&mark[..], &seq(3000, 5)].concat());
+        assert!(cache.admit(&fake, &next, 44, false, place).is_err());
+        assert_eq!((cache.stats().host_promotions, cache.stats().fork_no_room), (promoted + 1, 1));
+        assert_eq!(cache.retained_entry_count(), 0, "it went again");
+        cache.release(&fake, &running.pages).unwrap();
+        store_cold(&mut cache, &fake, &next);
+        assert!(cache.returns.recent.is_empty(), "shorter known: {shorter_known}, samples {:?}", cache.returns.recent);
+    }
+}
+
+#[test]
+fn a_shorter_marks_time_does_not_stand_in_for_an_unknown_one() {
+    let (first, second) = (seq(100, 20), [seq(100, 20), seq(2000, 5)].concat());
+    let fake = Fake::new(256, 4, 12);
+    let mut cache = cache(&fake, 3, 1 << 20);
+    for prompt in [&first, &second] { store_cold(&mut cache, &fake, prompt); }
+    for i in 3..=8 { store_cold(&mut cache, &fake, &seq(100 * i, 20)); }
+    assert_eq!(ask(&mut cache, &fake, &first, &[]), 20);
+    // The longer mark comes back from the host, serves nothing and goes again.
+    let next = [&second[..], &seq(3000, 5)].concat();
+    fake.fail_restore.set(true);
+    let place = |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 };
+    let failed = cache.admit(&fake, &next, 30, false, place).unwrap();
+    fake.fail_restore.set(false);
+    cache.release(&fake, &failed.placement.pages).unwrap();
+    assert_eq!((failed.resume, cache.stats().host_promotions), (0, 2));
+    let longer = cache.retained_entry_ids().max().unwrap();
+    assert!(cache.evict_snapshot(&fake, longer).unwrap());
+    // The shorter one is resumed from by a request that stores nothing.
+    let other = cache.admit(&fake, &[&first[..], &seq(4000, 5)].concat(), 25, false, place).unwrap();
+    assert_eq!((other.resume, cache.stats().host_promotions), (20, 2), "from the retained mark");
+    cache.release(&fake, &other.placement.pages).unwrap();
+    store_cold(&mut cache, &fake, &next);
+    assert!(cache.returns.recent.is_empty(), "samples {:?}", cache.returns.recent);
+}
+
+#[test]
+fn an_idle_time_counts_for_one_return_only() {
+    let fake = Fake::new(256, 4, 12);
+    let mut cache = cache(&fake, 12, 0);
+    let (prompt, answer) = (seq(100, 20), seq(1000, 10));
+    ask(&mut cache, &fake, &prompt, &answer);
+    let turn = cache.retained_entry_ids().max().unwrap();
+    cache.evict_snapshot(&fake, turn).unwrap();
+    // It resumes from the prompt, and the sample is that of the answer.
+    assert_eq!(ask(&mut cache, &fake, &[&prompt[..], &answer, &seq(2000, 5)].concat(), &[]), 20);
+    assert_eq!(cache.returns.recent.len(), 1);
+    fake.fail_restore.set(true);
+    assert_eq!(ask(&mut cache, &fake, &[&prompt[..], &seq(3000, 5)].concat(), &[]), 0);
+    assert_eq!(cache.returns.recent.len(), 1, "nothing was resumed, so nothing is known");
+}
+
 #[test]
 fn equal_placeholders_of_other_images_are_no_older_turn() {
     let (a, b) = colliding_keys();

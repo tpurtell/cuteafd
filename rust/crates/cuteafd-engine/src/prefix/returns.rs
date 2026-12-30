@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 /// ones would count.
 #[derive(Debug, Default)]
 pub(crate) struct Returns {
-    recent: VecDeque<u64>,
+    pub recent: VecDeque<u64>,
     /// The snapshots evicted last. Their tokens never exceed what the pool holds.
     gone: VecDeque<Gone>,
 }
@@ -18,7 +18,8 @@ struct Gone {
     tokens: Vec<u32>,
     media: Vec<MediaSpan>,
     identity: PrefixIdentity,
-    since: u64,
+    /// Unknown stays unknown ([`super::entry::Order::since`]).
+    since: Option<u64>,
 }
 
 impl Returns {
@@ -33,19 +34,19 @@ impl Returns {
     }
 
     pub fn evicted<M>(&mut self, entry: Entry<M>, keep: usize, pool_tokens: usize) {
-        let since = entry.order.since.unwrap_or(entry.last_use);
-        self.gone.push_back(Gone { tokens: entry.tokens, media: entry.media, identity: entry.identity, since });
+        self.gone.push_back(Gone { tokens: entry.tokens, media: entry.media, identity: entry.identity, since: entry.order.since });
         while self.gone.len() > keep || self.gone.iter().map(|g| g.tokens.len()).sum::<usize>() > pool_tokens { self.gone.pop_front(); }
     }
 
-    /// `entry` is retained again: since when it has been idle.
+    /// `entry` is retained again: since when it has been idle, if that is known.
     pub fn stored<M>(&mut self, entry: &Entry<M>) -> Option<u64> {
-        let at = self.gone.iter().position(|g| g.tokens == entry.tokens && g.media == entry.media && g.identity == entry.identity)?;
-        self.gone.remove(at).map(|g| g.since)
+        let at = self.gone.iter().rposition(|g| g.tokens == entry.tokens && g.media == entry.media && g.identity == entry.identity)?;
+        self.gone.remove(at)?.since
     }
 
-    /// Since when the longest evicted snapshot has been idle that `prompt` goes on from, if it is longer than `than`.
-    pub fn longer<M>(&self, prompt: &Entry<M>, than: usize) -> Option<u64> {
+    /// The longest evicted snapshot that `prompt` goes on from, if it is longer than `than`: since when it has been idle.
+    /// `Some(None)` when that is unknown. A shorter one's time does not stand in for it.
+    pub fn longer<M>(&self, prompt: &Entry<M>, than: usize) -> Option<Option<u64>> {
         self.gone.iter().filter(|g| g.tokens.len() > than && g.tokens.len() < prompt.len()
             && begins(&g.tokens, &g.media, &g.identity, prompt)).max_by_key(|g| g.tokens.len()).map(|g| g.since)
     }
@@ -62,11 +63,12 @@ mod tests {
     use crate::prefix::After;
     use cuteafd_core::{prefix::SnapshotKind, ImageKey};
 
-    fn entry(tokens: &[u32], since: u64) -> Entry<()> {
+    fn entry(tokens: &[u32], since: impl Into<Option<u64>>) -> Entry<()> {
+        let since = since.into();
         let mut entry = Entry { session: None, tokens: tokens.to_vec(), media: vec![], kind: SnapshotKind::Prompt, pages: vec![],
-            mark: None, after: After::default(), meta: (), approximate_from: None, draft: None, last_use: since,
+            mark: None, after: After::default(), meta: (), approximate_from: None, draft: None, last_use: 99,
             order: Default::default(), ticket: None, host_mark: None, host_mirrored: false, identity: PrefixIdentity::NATIVE };
-        entry.order.since = Some(since);
+        entry.order.since = since;
         entry
     }
 
@@ -79,13 +81,25 @@ mod tests {
         returns.evicted(entry(&[1, 2], 5), 4, 6);
         returns.evicted(entry(&[1, 2, 3, 4], 6), 4, 6);
         let (long, short) = (entry(&[1, 2, 3, 4, 5], 0), entry(&[1, 2, 3], 0));
-        assert_eq!((returns.longer(&long, 0), returns.longer(&short, 0)), (Some(6), Some(5)));
+        assert_eq!((returns.longer(&long, 0), returns.longer(&short, 0)), (Some(Some(6)), Some(Some(5))));
         assert_eq!((returns.longer(&long, 4), returns.longer(&entry(&[1, 2], 0), 0)), (None, None));
         returns.evicted(entry(&[7], 7), 4, 6);
         assert_eq!(returns.longer(&short, 0), None, "seven tokens are more than six");
         assert_eq!((returns.stored(&entry(&[7], 0)), returns.stored(&entry(&[7], 0))), (Some(7), None));
         returns.evicted(entry(&[8; 9], 8), 4, 6);
         assert!(returns.gone.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_time_stays_unknown_and_hides_a_shorter_known_one() {
+        let mut returns = Returns::default();
+        returns.evicted(entry(&[1, 2], 5), 4, 99);
+        returns.evicted(entry(&[1, 2, 3], None), 4, 99);
+        assert_eq!(returns.longer(&entry(&[1, 2, 3, 4], 0), 0), Some(None));
+        assert_eq!(returns.stored(&entry(&[1, 2, 3], 0)), None);
+        assert_eq!(returns.longer(&entry(&[1, 2, 3, 4], 0), 0), Some(Some(5)), "stored again: no longer among the evicted");
+        returns.evicted(entry(&[1, 2], 8), 4, 99);
+        assert_eq!(returns.stored(&entry(&[1, 2], 0)), Some(8), "the latest of two copies");
     }
 
     #[test]
@@ -98,7 +112,7 @@ mod tests {
         returns.evicted(with(&[1, 2, 3], 1), 4, 99);
         assert_eq!((returns.longer(&with(&[1, 2, 3, 4], 2), 0), returns.stored(&with(&[1, 2, 3], 2))), (None, None));
         let mut other = with(&[1, 2, 3, 4], 1);
-        assert_eq!(returns.longer(&other, 0), Some(5));
+        assert_eq!(returns.longer(&other, 0), Some(Some(5)));
         other.identity.geometry += 1;
         assert_eq!(returns.longer(&other, 0), None);
         assert_eq!(returns.stored(&with(&[1, 2, 3], 1)), Some(5));

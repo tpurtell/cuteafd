@@ -429,7 +429,7 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     arena: MarkArena,
     host: Option<HostCache<E, HostPayload<M>>>,
     clock: u64,
-    returns: Returns,
+    pub(super) returns: Returns,
     next_id: EntryId,
     /// Family copies were enqueued since the family last drained.
     dirty: bool,
@@ -2468,8 +2468,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         before.sort_unstable();
         if ends_prompt {
             // How long this conversation took to come back, also when its last snapshot was gone by then.
-            let gone = self.returns.longer(new, before.last().map_or(0, |&(len, _)| len)).map(|since| self.clock - since);
-            let idle = gone.or_else(|| before.last().and_then(|(_, last)| self.entries.get_mut(last).expect("retained").order.idle.take()));
+            // An evicted one of unknown age gives no sample; the retained one's belongs to this return in any case.
+            let gone = self.returns.longer(new, before.last().map_or(0, |&(len, _)| len));
+            let retained = before.last().and_then(|(_, last)| self.entries.get_mut(last).expect("retained").order.idle.take());
+            let idle = gone.map_or(retained, |since| since.map(|since| self.clock - since));
             if let Some(idle) = idle { self.returns.came_back(idle, self.config.entries); }
         }
         let Some(&(_, last)) = before.last() else { return };
