@@ -2044,7 +2044,10 @@ impl<'a> Waves<'a> {
         } else {
             self.layouts[slot] = None;
         }
-        if let (Some(clock), Some(stream)) = (&mut self.clock, masked) { clock.staged(sequence, stream)?; }
+        if let (Some(clock), Some(stream)) = (&mut self.clock, masked) {
+            // SAFETY: the stream the copies above were queued on.
+            unsafe { clock.staged(sequence, stream)? };
+        }
         cuteafd_transport::wait_policy::note_active();
         let consumed = vec![(slot, self.uses[slot])];
         let slice = self.geometry.slice(slot, self.row_bytes);
@@ -2198,10 +2201,12 @@ impl<'a> Waves<'a> {
             }
         }
         self.outstanding.pop_front();
-        if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }
-        // SAFETY: as `submit`'s waits.
-        unsafe { self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), ticket.sequence)? };
-        if let Some(clock) = &mut self.clock { clock.waited(ticket.sequence, stream)?; }
+        // SAFETY: as `submit`'s waits, on the same live stream.
+        unsafe {
+            if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }
+            self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), ticket.sequence)?;
+            if let Some(clock) = &mut self.clock { clock.waited(ticket.sequence, stream)?; }
+        }
         if rest != 0 && !self.wide(ticket.payload_bytes, rest) {
             // SAFETY: as `pull`'s contract; behind the `landed` wait.
             unsafe { self.pull(ticket.sequence, slot, ticket.payload_bytes, rest, false, stream)? };

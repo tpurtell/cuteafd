@@ -557,6 +557,44 @@ fn a_swap_is_worth_only_the_waves_after_its_commit_and_up_to_its_end() -> Result
 }
 
 #[test]
+fn waves_buffered_at_both_ends_of_a_swap_are_counted_exactly_once_when_they_are_drained() -> Result<()> {
+    const S: u64 = 1_000_000_000;
+    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
+    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
+    let wave = |expert_id, times: usize| {
+        let route = [cuteafd_transport::ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 }];
+        for _ in 0..times { observer.record_masked_wave(3, 1, &route, &[0]); }
+    };
+    let drain = || { let mut deltas = RouteDeltaBatch::default(); observer.drain_deltas(&mut deltas); deltas };
+    coord.policy_mut().set_decide_every_ns(100 * S);
+    finish_repack(&mut coord, S, 1)?;
+    let evict = coord.staging().states().iter().find_map(|slot| match slot {
+        StagingSlotState::Repacking { evict_expert, .. } => Some(*evict_expert),
+        _ => None,
+    }).expect("the swap is in its repack");
+    // Before the commit: 5 waves of the promoted and 4 of the evicted expert, still buffered.
+    wave(6, 5);
+    wave(evict as u32, 4);
+    assert_eq!(coord.tick(2 * S, None, |_| Ok(true))?.swaps_committed, 1);
+    // Within the watch time: 7 and 2, drained together with those from before.
+    wave(6, 7);
+    wave(evict as u32, 2);
+    coord.tick(3 * S, Some(&drain()), |_| Ok(true))?;
+    // Still within it, and buffered when it ends: 3 and 1.
+    wave(6, 3);
+    wave(evict as u32, 1);
+    coord.tick(6 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 10, 3));
+    // The drain that brings those in counts them for no swap again.
+    coord.tick(7 * S, Some(&drain()), |_| Ok(true))?;
+    coord.tick(20 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 10, 3));
+    Ok(())
+}
+
+#[test]
 fn pull_only_publishes_nothing_that_a_pin_had_held_back() -> Result<()> {
     let mut coord = make_coordinator(1, 2)?;
     finish_repack(&mut coord, 1_000, 1)?;

@@ -804,6 +804,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 &self.epochs,
             )?;
             let _ = self.ready_commits.pop_front();
+            // Two loads, a few nanoseconds apart, beside the exchange worker that counts waves. A wave between them counts
+            // for one of the two experts only: one hit, here and again at the end of the watch time (two waves of a layer
+            // are milliseconds apart). A swap is watched for hundreds of waves, and only the throttle reads its worth.
             let buffered = (self.buffered(ready.layer_id, ready.promote_expert), self.buffered(ready.layer_id, ready.evict_expert));
             self.policy.commit_swap(
                 ready.layer_id,

@@ -192,10 +192,9 @@ impl ModeFile {
     }
 }
 
-/// CUDA timing events of one block of masked waves, on the engine's stream: three per wave. They sit outside
-/// every captured graph (the Spark exchange is never captured) and are read when the next block starts.
-/// The card's timing events as [`WaveClock`] uses them, so that it runs without a card in tests.
-pub trait CardEvents {
+/// The card's timing events as [`WaveClock`] uses them, so that it runs without a card in tests. Private: only the
+/// clock calls it, with events it created and has not destroyed, and with the streams its callers vouch for.
+trait CardEvents {
     fn create(&self) -> Result<*mut c_void>;
     fn record(&self, event: *mut c_void, stream: *mut c_void) -> Result<()>;
     fn done(&self, event: *mut c_void) -> bool;
@@ -222,10 +221,13 @@ impl CardEvents for NativeLibrary {
     }
 }
 
+/// CUDA timing events of one block of masked waves, on the engine's stream: three per wave. They sit outside
+/// every captured graph (the Spark exchange is never captured) and are read when the next block starts.
 pub struct WaveClock<'a> { events_of: &'a dyn CardEvents, trace: &'static SwapTrace, events: Vec<*mut c_void>, block: Vec<(u32, bool)>, seen: u64 }
 
 impl<'a> WaveClock<'a> {
-    pub fn new(events_of: &'a dyn CardEvents, trace: &'static SwapTrace) -> Result<Self> {
+    pub fn new(library: &'a NativeLibrary, trace: &'static SwapTrace) -> Result<Self> { Self::with_events(library, trace) }
+    fn with_events(events_of: &'a dyn CardEvents, trace: &'static SwapTrace) -> Result<Self> {
         let mut clock = Self { events_of, trace, events: Vec::new(), block: Vec::with_capacity(BLOCK), seen: 0 };
         for _ in 0..3 * BLOCK { clock.events.push(events_of.create()?); }
         Ok(clock)
@@ -234,7 +236,10 @@ impl<'a> WaveClock<'a> {
         self.events_of.record(self.events[3 * wave + point], stream)
     }
     /// A masked wave's staging copies are queued on `stream`.
-    pub fn staged(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
+    ///
+    /// # Safety
+    /// `stream` is a live stream of the current device, as for [`Self::waiting`] and [`Self::waited`].
+    pub unsafe fn staged(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
         let at = self.seen % PERIOD;
         self.seen += 1;
         // Written as soon as the card is done with it: the writer may close before the clock is dropped.
@@ -246,12 +251,18 @@ impl<'a> WaveClock<'a> {
         Ok(())
     }
     /// `stream` is about to wait for the wave: the card's own part of the layer is queued.
-    pub fn waiting(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
+    ///
+    /// # Safety
+    /// As [`Self::staged`].
+    pub unsafe fn waiting(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
         let Some(wave) = self.block.iter().rposition(|wave| wave.0 == sequence) else { return Ok(()) };
         self.mark(wave, 1, stream)
     }
     /// The wait is queued.
-    pub fn waited(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
+    ///
+    /// # Safety
+    /// As [`Self::staged`].
+    pub unsafe fn waited(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
         let Some(wave) = self.block.iter().rposition(|wave| wave.0 == sequence) else { return Ok(()) };
         self.block[wave].1 = true;
         self.mark(wave, 2, stream)
@@ -314,6 +325,11 @@ mod tests {
         assert_eq!(Controls::default().next_order(None, 7), 7, "no rate, no wait");
     }
 
+    /// SAFETY of the calls: the fake events never use the stream.
+    fn mark<'a>(clock: &mut WaveClock<'a>, point: unsafe fn(&mut WaveClock<'a>, u32, *mut c_void) -> Result<()>, sequence: u32) {
+        unsafe { point(clock, sequence, std::ptr::null_mut()) }.unwrap();
+    }
+
     /// Events that are complete when recorded, one microsecond after the one before.
     #[derive(Default)]
     struct FakeEvents { at: std::cell::RefCell<BTreeMap<usize, u64>>, clock: std::cell::Cell<u64>, made: std::cell::Cell<usize>, open: std::cell::Cell<usize> }
@@ -342,14 +358,14 @@ mod tests {
         let path = dir.path().join("trace.jsonl");
         let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
         let events = FakeEvents::default();
-        let mut clock = WaveClock::new(&events, trace).unwrap();
+        let mut clock = WaveClock::with_events(&events, trace).unwrap();
         for sequence in 1..=3 {
             let route = ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 };
-            clock.staged(sequence, std::ptr::null_mut()).unwrap();
+            mark(&mut clock, WaveClock::staged, sequence);
             trace.posted(sequence, 7, 1, &[route], &[0], 5);
             if sequence < 3 {
-                clock.waiting(sequence, std::ptr::null_mut()).unwrap();
-                clock.waited(sequence, std::ptr::null_mut()).unwrap();
+                mark(&mut clock, WaveClock::waiting, sequence);
+                mark(&mut clock, WaveClock::waited, sequence);
                 trace.landed(sequence);
             }
         }
@@ -371,12 +387,12 @@ mod tests {
         let path = dir.path().join("trace.jsonl");
         let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
         let events = FakeEvents::default();
-        let mut clock = WaveClock::new(&events, trace).unwrap();
+        let mut clock = WaveClock::with_events(&events, trace).unwrap();
         for sequence in 1..=BLOCK as u32 + 1 {
-            clock.staged(sequence, std::ptr::null_mut()).unwrap();
+            mark(&mut clock, WaveClock::staged, sequence);
             trace.posted(sequence, 7, 1, &[ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }], &[0], 5);
-            clock.waiting(sequence, std::ptr::null_mut()).unwrap();
-            clock.waited(sequence, std::ptr::null_mut()).unwrap();
+            mark(&mut clock, WaveClock::waiting, sequence);
+            mark(&mut clock, WaveClock::waited, sequence);
             trace.landed(sequence);
         }
         assert!(clock.block.is_empty(), "written at the first wave after it, not one period later");
