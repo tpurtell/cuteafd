@@ -17,7 +17,11 @@ and the immutable ARM64 binary at `<cache root>/tools/aarch64/<SHA256>/kache`
 with the digest pinned in `scripts/build/build-cache-plan.py`. A custom
 `CUTEAFD_KACHE_SPARK` executable must match the same digest for L2.
 Without both prerequisites builds use L1 alone. Recreate WIP containers
-when changing L2 settings. The stock host installer does not enable L2.
+when changing L2 settings. To stage the verified ARM64
+artifact locally on each Spark, run
+`scripts/build/install-host-kache.sh --spark-immutable /path/to/kache`.
+It checks the pinned digest and never replaces an existing binary. The
+default stock host install remains separate.
 
 Ling-3.3-flash (`ling33`) requires a development build. Start with the
 [pinned FITQ 2.0 examples](#ling-33-flash-serving).
