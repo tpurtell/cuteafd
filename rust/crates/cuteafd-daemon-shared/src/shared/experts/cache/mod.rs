@@ -511,6 +511,7 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     /// What serving does, unless the trace's control file says otherwise.
     controls: trace::Controls,
     next_order_ns: u64,
+    next_decision_ns: u64,
     spent: TickParts,
 }
 
@@ -599,6 +600,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             times: BTreeMap::new(),
             controls: trace::Controls::default(),
             next_order_ns: 0,
+            next_decision_ns: 0,
             spent: TickParts::default(),
         })
     }
@@ -659,6 +661,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     pub fn is_frozen(&self) -> bool {
         self.controls.freeze && self.staging.active_count() == 0 && self.ready_commits.is_empty()
     }
+
+    /// Whether the next tick chooses swaps ([`OnlinePolicyConfig::decide_every_ns`]); only then does it need the route deltas.
+    pub fn decision_due(&self, now_ns: u64) -> bool { now_ns >= self.next_decision_ns }
 
     /// What the last tick spent, by part.
     pub fn spent(&self) -> TickParts { self.spent }
@@ -1318,7 +1323,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
 
         // 4. Schedule new pulls if transport is live and staging/in-flight capacity allows.
-        if !self.transport_down && self.pull.is_some() && self.controls.order && now_ns >= self.next_order_ns {
+        let due = self.decision_due(now_ns);
+        if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
+        if due && !self.transport_down && self.pull.is_some() && self.controls.order && now_ns >= self.next_order_ns {
             let max_in_flight = self.policy.config().max_in_flight;
             let budget = self
                 .staging
@@ -1328,17 +1335,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             let budget = if self.controls.interval_ns > 0 { budget.min(1) } else { budget };
             if budget > 0 {
                 let blocked = self.master.pools_without_free_slots();
-                if !blocked.is_empty() {
-                    // Check if any blocked pool actually had a swap candidate (`k_stage_stall` metric).
-                    let unblocked_empty = std::collections::BTreeSet::new();
-                    let raw_wants = self.policy.select_swaps(now_ns, budget, &unblocked_empty);
-                    let stalled = raw_wants
-                        .iter()
-                        .filter(|d| blocked.contains(&(d.layer_id, d.codes)))
-                        .count();
-                    self.telemetry.k_stage_stalls += stalled as u64;
-                }
-                let decisions = self.policy.select_swaps(now_ns, budget, &blocked);
+                let (decisions, stalled) = self.policy.choose_swaps(now_ns, budget, &blocked);
+                self.telemetry.k_stage_stalls += stalled as u64;
                 for dec in decisions {
                     let Some(slot) = self.staging.first_free_slot() else {
                         break;

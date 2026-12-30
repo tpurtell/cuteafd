@@ -27,6 +27,10 @@ use std::sync::Arc;
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
 
+/// Time between two decisions about swaps. The engine thread makes them, mostly while the card is idle. At
+/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648).
+const DECIDE_EVERY_NS: u64 = 20_000_000;
+
 /// RAII owner for the CUDA ordering event ring so any error or unwind during [`OnlineStepDriver::start`]
 /// or driver teardown destroys every created CUDA event handle with zero leaks.
 struct StepEventRing<'a> {
@@ -264,6 +268,7 @@ impl<'a> OnlineStepDriver<'a> {
         let policy_cfg = OnlinePolicyConfig {
             max_in_flight: online.sizing.staging_slots,
             max_swaps_per_step: online.sizing.staging_slots,
+            decide_every_ns: DECIDE_EVERY_NS,
             ..Default::default()
         };
         let coordinator = OnlineSwapCoordinator::new(
@@ -405,9 +410,10 @@ impl<'a> OnlineStepDriver<'a> {
             }
         }
         let read = now_ns();
-        self.observer.drain_deltas(&mut self.delta_scratch);
+        let due = self.coordinator.decision_due(now);
+        if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
-        let deltas = &self.delta_scratch;
+        let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
         let step_events = &self.step_events;
         let active_step_events = &mut self.active_step_events;
@@ -426,10 +432,10 @@ impl<'a> OnlineStepDriver<'a> {
             Ok(done)
         };
         let summary = if allow_commit {
-            self.coordinator.tick(now, Some(deltas), poll_fence)?
+            self.coordinator.tick(now, deltas, poll_fence)?
         } else {
             self.coordinator
-                .pump_transfers(now, Some(deltas), poll_fence)?
+                .pump_transfers(now, deltas, poll_fence)?
         };
         if summary.swaps_requested + summary.swaps_committed > 0 {
             let t = self.coordinator.telemetry();

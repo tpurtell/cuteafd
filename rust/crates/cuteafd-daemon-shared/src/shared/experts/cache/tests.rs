@@ -502,6 +502,24 @@ fn make_coordinator(
 }
 
 #[test]
+fn a_decision_waits_for_its_interval_while_pulls_and_commits_go_on() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    let mut coord = make_coordinator(1, 2)?;
+    coord.policy_mut().set_decide_every_ns(20 * MS);
+    let hot = |layer, expert| RouteDeltaBatch { layers: vec![(layer, 1, vec![(expert, 9)])], ..Default::default() };
+    assert!(coord.decision_due(MS));
+    assert_eq!(coord.tick(MS, Some(&hot(3, 6)), |_| Ok(true))?.swaps_requested, 1);
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+    assert!(!coord.decision_due(20 * MS));
+    assert_eq!(coord.tick(5 * MS, Some(&hot(4, 6)), |_| Ok(true))?.swaps_requested, 0, "no decision yet");
+    coord.repack_mut().set_ready(1, Ok(true));
+    assert_eq!(coord.tick(6 * MS, None, |_| Ok(true))?.swaps_committed, 1, "a finished swap is published at once");
+    assert_eq!(coord.tick(21 * MS, None, |_| Ok(true))?.swaps_requested, 1, "layer 4 at the next decision");
+    Ok(())
+}
+
+#[test]
 fn seam_rule_failed_link_keeps_transport_alive_and_allows_retry_after_cooldown() -> Result<()> {
     let mut coord = make_coordinator(2, 4)?;
     // Initial k_stage=2 unmapped experts 2 & 3 on layers 3 & 4 -> [0, 1] resident, 2 free slots each!

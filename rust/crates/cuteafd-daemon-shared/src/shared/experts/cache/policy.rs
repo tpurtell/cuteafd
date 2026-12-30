@@ -45,6 +45,9 @@ pub struct OnlinePolicyConfig {
     pub min_cold_score: f64,
     /// How long a committed swap is watched before its worth is counted. Default: `4.0 s`.
     pub swap_eval_ns: u64,
+    /// Shortest time between two decisions. A decision reads and scores every expert, so it costs the same
+    /// however few swaps come out of it. Default: `0` (every tick); [`super::OnlineStepDriver`] sets 20 ms.
+    pub decide_every_ns: u64,
     /// Maximum concurrent pulls + repacks in flight across all layers. Default: `4`.
     pub max_in_flight: usize,
     /// Maximum new swap promotions launched per step-boundary tick. Default: `4`.
@@ -65,6 +68,7 @@ impl Default for OnlinePolicyConfig {
             retry_cooldown_ns: 5_000_000_000,
             min_cold_score: 1e-6,
             swap_eval_ns: 4_000_000_000,
+            decide_every_ns: 0,
             max_in_flight: DEFAULT_PULL_STAGING_SLOTS,
             max_swaps_per_step: DEFAULT_PULL_STAGING_SLOTS,
             max_local_slots_per_layer: V1_MAX_LOCAL_SLOTS_PER_LAYER,
@@ -142,7 +146,8 @@ pub struct SwapValue {
 
 #[derive(Debug, Clone, Copy)]
 struct ExpertTrack {
-    codes: ExpertCodePair,
+    /// Index into [`LayerTrack::pools`]; past its end for an expert whose codes have no pool on the card.
+    pool: usize,
     /// Waves the expert appeared in since the start.
     appearances: u64,
     ema_short: f64,
@@ -156,7 +161,8 @@ struct ExpertTrack {
 
 struct LayerTrack {
     layer_id: usize,
-    swappable_codes: BTreeSet<ExpertCodePair>,
+    /// Code pairs with a pool on the card, ascending.
+    pools: Vec<ExpertCodePair>,
     experts: Vec<ExpertTrack>,
     last_update_ns: u64,
     total_waves: u64,
@@ -195,9 +201,10 @@ impl AdaptivePerLayerPolicy {
                 ensure!(eid < spec.total_experts && !resident_flags[eid], "layer {} invalid/dup resident {eid}", spec.layer_id);
                 resident_flags[eid] = true;
             }
+            let pools: Vec<ExpertCodePair> = spec.swappable_codes.iter().copied().collect();
             let experts = (0..spec.total_experts)
                 .map(|eid| ExpertTrack {
-                    codes: spec.expert_codes[eid],
+                    pool: pools.binary_search(&spec.expert_codes[eid]).unwrap_or(usize::MAX),
                     appearances: 0,
                     ema_short: 0.0,
                     ema_long: 0.0,
@@ -216,7 +223,7 @@ impl AdaptivePerLayerPolicy {
                         spec.layer_id,
                         LayerTrack {
                             layer_id: spec.layer_id,
-                            swappable_codes: spec.swappable_codes.clone(),
+                            pools,
                             experts,
                             last_update_ns: start_ns,
                             total_waves: 0,
@@ -237,6 +244,11 @@ impl AdaptivePerLayerPolicy {
 
     pub fn config(&self) -> OnlinePolicyConfig {
         self.config
+    }
+
+    #[cfg(test)]
+    pub fn set_decide_every_ns(&mut self, ns: u64) {
+        self.config.decide_every_ns = ns;
     }
 
     pub fn effective_hysteresis(&self) -> f64 {
@@ -310,86 +322,65 @@ impl AdaptivePerLayerPolicy {
         budget: usize,
         blocked_pools: &BTreeSet<(usize, ExpertCodePair)>,
     ) -> Vec<SwapDecision> {
+        self.choose_swaps(now_ns, budget, blocked_pools).0
+    }
+
+    /// [`Self::select_swaps`], and how many of the swaps it would have chosen without `blocked_pools` lie in one.
+    pub fn choose_swaps(
+        &self,
+        now_ns: u64,
+        budget: usize,
+        blocked_pools: &BTreeSet<(usize, ExpertCodePair)>,
+    ) -> (Vec<SwapDecision>, usize) {
         let limit = budget.min(self.config.max_swaps_per_step);
         if limit == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let hyst = self.effective_hysteresis;
         let min_cold = self.config.min_cold_score;
         let mut candidates = Vec::new();
+        // Per code pair of the layer: the best expert to promote and the worst resident one.
+        let mut pools: Vec<(Option<(usize, f64)>, Option<(usize, f64)>)> = Vec::new();
 
         for (&layer_id, layer) in &self.layers {
-            for &codes in &layer.swappable_codes {
-                if blocked_pools.contains(&(layer_id, codes)) {
+            pools.clear();
+            pools.resize(layer.pools.len(), (None, None));
+            for (eid, track) in layer.experts.iter().enumerate() {
+                let Some(pool) = pools.get_mut(track.pool) else { continue };
+                if track.in_flight || track.retiring {
                     continue;
                 }
-                let mut best_cold: Option<(usize, f64)> = None;
-                let mut worst_hot: Option<(usize, f64)> = None;
-
-                for (eid, track) in layer.experts.iter().enumerate() {
-                    if track.codes != codes || track.in_flight || track.retiring {
+                let s = self.score(track);
+                if track.resident {
+                    if now_ns < track.hold_until_ns {
                         continue;
                     }
-                    let s = self.score(track);
-                    if track.resident {
-                        if now_ns < track.hold_until_ns {
-                            continue;
-                        }
-                        // Pick lowest score; deterministic tie-break: higher expert_id evicted first.
-                        let better_victim = match worst_hot {
-                            None => true,
-                            Some((prev_id, prev_s)) => match s.total_cmp(&prev_s) {
-                                std::cmp::Ordering::Less => true,
-                                std::cmp::Ordering::Equal => eid > prev_id,
-                                std::cmp::Ordering::Greater => false,
-                            },
-                        };
-                        if better_victim {
-                            worst_hot = Some((eid, s));
-                        }
-                    } else {
-                        if now_ns < track.cooldown_until_ns || s < min_cold {
-                            continue;
-                        }
-                        // Pick highest score; deterministic tie-break: lower expert_id promoted first.
-                        let better_promote = match best_cold {
-                            None => true,
-                            Some((prev_id, prev_s)) => match s.total_cmp(&prev_s) {
-                                std::cmp::Ordering::Greater => true,
-                                std::cmp::Ordering::Equal => eid < prev_id,
-                                std::cmp::Ordering::Less => false,
-                            },
-                        };
-                        if better_promote {
-                            best_cold = Some((eid, s));
-                        }
+                    // Lowest score; tie-break: the higher expert_id is evicted first.
+                    if pool.1.is_none_or(|(_, worst)| s.total_cmp(&worst).is_le()) {
+                        pool.1 = Some((eid, s));
+                    }
+                } else {
+                    if now_ns < track.cooldown_until_ns || s < min_cold {
+                        continue;
+                    }
+                    // Highest score; tie-break: the lower expert_id is promoted first.
+                    if pool.0.is_none_or(|(_, best)| s.total_cmp(&best).is_gt()) {
+                        pool.0 = Some((eid, s));
                     }
                 }
-
-                if let (Some((promote_expert, promote_score)), Some((evict_expert, evict_score))) =
-                    (best_cold, worst_hot)
-                {
-                    let passes = if evict_score <= 0.0 {
-                        promote_score >= min_cold
-                    } else {
-                        promote_score > evict_score * hyst
-                    };
-                    if passes {
-                        let ratio = if evict_score <= 0.0 {
-                            f64::INFINITY
-                        } else {
-                            promote_score / evict_score
-                        };
-                        candidates.push(SwapDecision {
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            codes,
-                            promote_score,
-                            evict_score,
-                            ratio,
-                        });
-                    }
+            }
+            for (&codes, pool) in layer.pools.iter().zip(&pools) {
+                let (Some((promote_expert, promote_score)), Some((evict_expert, evict_score))) = *pool else { continue };
+                let passes = if evict_score <= 0.0 {
+                    promote_score >= min_cold
+                } else {
+                    promote_score > evict_score * hyst
+                };
+                if passes {
+                    let ratio = if evict_score <= 0.0 { f64::INFINITY } else { promote_score / evict_score };
+                    candidates.push(SwapDecision {
+                        layer_id, promote_expert, evict_expert, codes, promote_score, evict_score, ratio,
+                    });
                 }
             }
         }
@@ -406,8 +397,11 @@ impl AdaptivePerLayerPolicy {
                 .then_with(|| a.promote_expert.cmp(&b.promote_expert))
                 .then_with(|| a.evict_expert.cmp(&b.evict_expert))
         });
+        let blocked = |d: &SwapDecision| blocked_pools.contains(&(d.layer_id, d.codes));
+        let stalled = candidates.iter().take(limit).filter(|d| blocked(d)).count();
+        candidates.retain(|d| !blocked(d));
         candidates.truncate(limit);
-        candidates
+        (candidates, stalled)
     }
 
     /// Mark both experts of a newly started pull as in-flight so no concurrent swap touches either.

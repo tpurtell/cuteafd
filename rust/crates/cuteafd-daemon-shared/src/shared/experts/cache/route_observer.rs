@@ -197,7 +197,9 @@ impl WaveRouteObserver {
             let base = layer_idx * e;
             let mut counts = Vec::new();
             for eid in 0..e {
-                let c = self.distinct_hits[base + eid].swap(0, Relaxed);
+                // Most experts of a step are unused, and a plain load costs a tenth of the exchange.
+                let hits = &self.distinct_hits[base + eid];
+                let c = if hits.load(Relaxed) == 0 { 0 } else { hits.swap(0, Relaxed) };
                 if c > 0 {
                     counts.push((eid, c));
                 }
