@@ -704,12 +704,17 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
         self.engine.last_verify_rows(rows, speculative)
     }
-    // Exact-row graphs capture a separate graph set per verify row count; bound
-    // every speculative drafter (DFlash2 and native MTP, including history and
-    // copy-drafting) to 1..=8 and multiples of 4 above, keeping every anchor
-    // (same shared rule as `nemochonk::scheduler::verify_row_shape`).
+    // Exact-row graphs (`DECODE_GRAPH_BUCKETS=off`, or `auto` resolving to exact rows)
+    // capture a separate graph set per verify row count; bound every speculative drafter
+    // (DFlash2 and native MTP, including history and copy-drafting) via `exact_row_shape`
+    // (1..=8 and multiples of 4 above, keeping every anchor: 21 strictly speculative shapes,
+    // yielding 22 total widths at C<=8 and 28 at C=16; same shared rule as
+    // `nemochonk::scheduler::verify_row_shape`).
+    // Note: `Qwen4Backend` also serves Qwen 3.8 Flash Next, whose native MTP verify widths
+    // under exact-row graphs are trimmed by this same rule (measured on Qwen4 MoE in
+    // #42286/#42351; unmeasured on Qwen 3.8 Flash Next).
     fn verify_row_shape(&self, rows: usize, anchors: usize) -> usize {
-        verify_row_shape_for(self.engine.exact_row_graphs(), rows, anchors)
+        if self.engine.exact_row_graphs() { scheduler::exact_row_shape(rows, anchors) } else { rows }
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         self.engine.verify_attention_trace(contexts, rows)
@@ -782,52 +787,196 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
 }
 
-fn verify_row_shape_for(exact_row_graphs: bool, rows: usize, anchors: usize) -> usize {
-    if exact_row_graphs { scheduler::exact_row_shape(rows, anchors) } else { rows }
-}
-
 #[cfg(test)]
 mod verify_row_shape_tests {
-    use super::verify_row_shape_for;
-    use std::collections::BTreeSet;
+    use super::Qwen4Backend;
+    use crate::families::qwen4::engine::{
+        qwen4_moe_head_split_manifest, qwen4_moe_test_config, Qwen4Engine, DECODE_ROWS,
+        FLASH_TEST_PROGRAMS,
+    };
+    use crate::families::qwen4::weights::{MtpFeedback, MtpWeights, Qwen4Head, Qwen4Layer, Qwen4Weights};
+    use crate::families::qwen4::Opened;
+    use crate::shared::memory::device::{Allocation, Device, Stream};
+    use crate::shared::qwen::scheduler::Backend;
+    use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
+    use anyhow::Result;
+    use cuteafd_core::GqaRowServingLayout;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+    use cuteafd_loader_qwen4::families::qwen4::{Qwen4Attention, Qwen4Config};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::Arc;
 
+    /// Exercises `Qwen4Backend::verify_row_shape` directly with native MTP (`!backend.block()`,
+    /// i.e. `dflash == None`) for both Qwen4 MoE and Qwen 3.8 Flash Next. Re-introducing the
+    /// old `self.block() &&` gate at `serve.rs` causes this test to fail immediately.
     #[test]
-    fn exact_row_graphs_bound_all_speculative_modes_and_preserve_buckets_on() {
-        // buckets=on (`exact_row_graphs = false`): every row count passes through unmodified.
-        for anchors in 1..=16 {
-            for rows in anchors..=64 {
-                assert_eq!(verify_row_shape_for(false, rows, anchors), rows, "buckets=on rows={rows} anchors={anchors}");
+    fn qwen4_backend_verify_row_shape_bounds_mtp_exact_rows_and_preserves_buckets_on() -> Result<()> {
+        let mut moe_cfg = qwen4_moe_test_config()?;
+        moe_cfg.ple_layers.clear();
+        moe_cfg.mtp_layers = 1;
+        let moe_manifest = qwen4_moe_head_split_manifest(&moe_cfg, true, false)?;
+
+        let mut flash_cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(4))?;
+        flash_cfg.ple_dim = 2560;
+        flash_cfg.ple_layers.clear();
+        flash_cfg.mtp_layers = 1;
+        let flash_manifest: serde_json::Value =
+            serde_json::from_str(&FLASH_TEST_PROGRAMS.replace("248320", &flash_cfg.vocab_size.to_string()))?;
+
+        for (label, cfg, manifest) in [
+            ("qwen4_moe", moe_cfg, moe_manifest),
+            ("qwen38_flash_next", flash_cfg, flash_manifest),
+        ] {
+            let entries = manifest["programs"].as_array().expect("programs array");
+            let fixture = Fixture::build_for_tests()?;
+            let library = Arc::new(fixture.load()?);
+            fixture.configure_memory(&library, 0, 96 << 30)?;
+            fixture.configure_device_flags(&library, 0)?;
+            fixture.register_programs(&library, entries)?;
+            let device = Device { library: &library, id: 0 };
+            let programs = device.run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
+            let stream = Rc::new(Stream::new(device)?);
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let embed_path = dir.path().join(format!("{label}_embedding.bin"));
+            std::fs::File::create(&embed_path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+            let source = EmbedSource {
+                path: embed_path,
+                offset: 0,
+                vocab: cfg.vocab_size,
+                hidden: cfg.hidden,
+                snapshot: None,
+                tensor_name: "embedding".into(),
+            };
+            let (embedding, ()) = device.run(|| TokenEmbedding::load(&library, source, EmbedPlacement::Gpu, || Ok(())))?;
+            let one = || Allocation::new(device, 1 << 20, crate::shared::memory::TEST);
+            let layers = (0..cfg.layers)
+                .map(|i| Qwen4Layer::stand_in(device, cfg.attention[i], false))
+                .collect::<Result<Vec<_>>>()?;
+            let weights = Qwen4Weights {
+                layers,
+                peer_layers: Vec::new(),
+                mixer: [one()?, one()?, one()?],
+                head: Qwen4Head::Bf16(one()?),
+                mtp: Some(MtpWeights {
+                    layer: Qwen4Layer::stand_in(device, Qwen4Attention::Full, false)?,
+                    norm_hidden: one()?,
+                    norm_embed: one()?,
+                    feedback: MtpFeedback::Fused([one()?, one()?]),
+                    mixer: [one()?, one()?, one()?],
+                }),
+            };
+            let ranks = [(device, &programs, Rc::clone(&stream))];
+            let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+                &library,
+                cfg.clone(),
+                weights,
+                None,
+                &[0; 4],
+                &ranks,
+                8192,
+                128,
+                None,
+                128,
+                16,
+                DECODE_ROWS,
+                GqaRowServingLayout::Fp8,
+                embedding,
+            )?;
+            let opened = Opened {
+                checkpoint: Checkpoint {
+                    view: None,
+                    snapshot: PathBuf::new(),
+                    config: serde_json::Value::Null,
+                    quantize_config: None,
+                    weight_map: BTreeMap::new(),
+                    tensors: Vec::new(),
+                    missing_shards: Vec::new(),
+                    shard_bytes: 0,
+                },
+                cfg: cfg.clone(),
+                library: Arc::clone(&library),
+                experts: None,
+                moe: None,
+                fitq2: None,
+            };
+
+            // 1. Exact-row graphs (`use_graphs = true`, `bucketed = false`) with native MTP (`!block()`):
+            //    verify_row_shape MUST trim non-multiples of 4 above 8 through `Qwen4Backend::verify_row_shape`.
+            engine.use_graphs = true;
+            engine.bucketed = false;
+            {
+                let backend = &Qwen4Backend { engine: &engine, opened: &opened };
+                assert!(!backend.block(), "{label}: native MTP must have block() == false");
+                assert!(engine.exact_row_graphs(), "{label}: exact_row_graphs must be true");
+                // Direct regression checks that fail if `self.block() &&` is reintroduced.
+                assert_eq!(backend.verify_row_shape(13, 3), 12, "{label}: MTP exact row 13/3 must trim to 12");
+                assert_eq!(backend.verify_row_shape(15, 4), 12, "{label}: MTP exact row 15/4 must trim to 12");
+                assert_eq!(backend.verify_row_shape(19, 5), 16, "{label}: MTP exact row 19/5 must trim to 16");
+                // Plain decode (`rows == anchors`) is preserved for every concurrency 1..=16.
+                for anchors in 1..=16 {
+                    assert_eq!(backend.verify_row_shape(anchors, anchors), anchors, "{label} plain anchors={anchors}");
+                }
+                // C=1..=2 up to 8 rows are untouched.
+                for rows in 1..=8 {
+                    assert_eq!(backend.verify_row_shape(rows, 1), rows, "{label}");
+                    if rows >= 2 {
+                        assert_eq!(backend.verify_row_shape(rows, 2), rows, "{label}");
+                    }
+                }
+                // Fixed MTP=3 at C=4 (16), C=8 (32), C=16 (64) are already multiples of 4 -> untouched.
+                for (anchors, rows) in [(4, 16), (8, 32), (16, 64)] {
+                    assert_eq!(backend.verify_row_shape(rows, anchors), rows, "{label}");
+                }
+                // C=1..=8 yields exactly 22 total shapes (`{1..=8} U {12, 16, ..., 64}`).
+                let shapes_c8: BTreeSet<_> = (1..=8)
+                    .flat_map(|anchors| (anchors..=64).map(move |rows| backend.verify_row_shape(rows, anchors)))
+                    .collect();
+                let expected_c8: BTreeSet<usize> = (1..=8).chain((12..=64).step_by(4)).collect();
+                assert_eq!(shapes_c8, expected_c8, "{label} C<=8 shapes");
+                assert_eq!(shapes_c8.len(), 22, "{label} C<=8 count");
+                // C=1..=16 reaches 28 total shapes (`{1..=16} U {20, 24, ..., 64}`), while strictly
+                // speculative shapes (`shaped > anchors`) stay bounded to 21 across all C=1..=64.
+                let shapes_c16: BTreeSet<_> = (1..=16)
+                    .flat_map(|anchors| (anchors..=64).map(move |rows| backend.verify_row_shape(rows, anchors)))
+                    .collect();
+                let expected_c16: BTreeSet<usize> = (1..=16).chain((20..=64).step_by(4)).collect();
+                assert_eq!(shapes_c16, expected_c16, "{label} C<=16 shapes");
+                assert_eq!(shapes_c16.len(), 28, "{label} C<=16 count");
+                let strict_spec: BTreeSet<_> = (1..=64)
+                    .flat_map(|anchors| {
+                        ((anchors + 1)..=64).filter_map(move |rows| {
+                            let shaped = backend.verify_row_shape(rows, anchors);
+                            assert!(shaped >= anchors && shaped <= rows, "{label} rows={rows} anchors={anchors}");
+                            (shaped > anchors).then_some(shaped)
+                        })
+                    })
+                    .collect();
+                let expected_strict: BTreeSet<usize> = (2..=8).chain((12..=64).step_by(4)).collect();
+                assert_eq!(strict_spec, expected_strict, "{label} strict speculative shapes");
+                assert_eq!(strict_spec.len(), 21, "{label} strict speculative count");
+            }
+
+            // 2. Bucketed (`buckets=on`) and graphs-off leave every `(rows, anchors)` unmodified.
+            for (use_graphs, bucketed, mode_label) in [(true, true, "buckets=on"), (false, false, "graphs=off")] {
+                engine.use_graphs = use_graphs;
+                engine.bucketed = bucketed;
+                let backend = &Qwen4Backend { engine: &engine, opened: &opened };
+                assert!(!engine.exact_row_graphs(), "{label} {mode_label}");
+                for anchors in 1..=16 {
+                    for rows in anchors..=64 {
+                        assert_eq!(
+                            backend.verify_row_shape(rows, anchors),
+                            rows,
+                            "{label} {mode_label} rows={rows} anchors={anchors}"
+                        );
+                    }
+                }
             }
         }
-        // buckets=off (`exact_row_graphs = true`): plain decode (`rows == anchors`) is preserved,
-        // and both DFlash2 and native MTP (fixed, history, copy-drafting) share the exact bounded
-        // verify shape set {1..=8} U {multiples of 4 in 8..=64} (plus anchors when >8).
-        for anchors in 1..=16 {
-            assert_eq!(verify_row_shape_for(true, anchors, anchors), anchors, "plain decode anchors={anchors}");
-        }
-        // C=1..2 (MTP=3 up to 8 rows, DFlash2 single-request block <=8) are untouched.
-        for rows in 1..=8 {
-            assert_eq!(verify_row_shape_for(true, rows, 1), rows);
-            if rows >= 2 { assert_eq!(verify_row_shape_for(true, rows, 2), rows); }
-        }
-        // Fixed MTP=3 at C=4 (16), C=8 (32), C=16 (64) are already multiples of 4 -> untouched.
-        for (anchors, rows) in [(4, 16), (8, 32), (16, 64)] {
-            assert_eq!(verify_row_shape_for(true, rows, anchors), rows);
-        }
-        // History / copy-drafting MTP or DFlash2 across C=1..=8 collapses 1..=64 into exactly 22 shapes.
-        let verify_shapes: BTreeSet<_> = (1..=8)
-            .flat_map(|anchors| (anchors..=64).map(move |rows| verify_row_shape_for(true, rows, anchors)))
-            .collect();
-        let expected: BTreeSet<usize> = (1..=8).chain((12..=64).step_by(4)).collect();
-        assert_eq!(verify_shapes, expected);
-        assert_eq!(verify_shapes.len(), 22);
-        // Never drops below anchor count for any concurrency 1..=16.
-        for anchors in 1..=16 {
-            for rows in anchors..=64 {
-                let shaped = verify_row_shape_for(true, rows, anchors);
-                assert!(shaped >= anchors && shaped <= rows, "rows={rows} anchors={anchors} shaped={shaped}");
-            }
-        }
+        Ok(())
     }
 }
 

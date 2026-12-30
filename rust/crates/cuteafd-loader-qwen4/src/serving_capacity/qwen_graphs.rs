@@ -362,26 +362,226 @@ pub fn qwen4_moe_b15_resolve_reserve(key: QwenGraphShapeKey, rank: usize, live: 
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
-/// Measured SM120 exact-row full-card working sets for `qwen4_moe` `ATTENTION_PLACEMENT=heads`
-/// (`DECODE_GRAPH_BUCKETS=off`, `qwen4_moe.segment`, `Scope::Local`, 40 layers -> 82 segments/shape
-/// on rank 0 [40 Attention + 40 Ffn + 2 Finish] and 80 segments/shape on rank 1 [40 Attention + 40
-/// Ffn], BF16 core + W8A8 FP8 experts, empty startup prewarm, lazy capture under the shared
-/// default donor rule).
+/// Measured SM120 `qwen4_moe` `ATTENTION_PLACEMENT=heads` exact-row driver bytes per graph
+/// executable (`#42286`, `248 MiB / 2,035 execs` on rank 0 and `242 MiB / 1,990 execs` on
+/// rank 1, rounded up).
+pub const QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH: [u64; 2] = [
+    (248u64 << 20).div_ceil(2_035),
+    (242u64 << 20).div_ceil(1_990),
+];
+
+/// Upper bounds of the live SM120 2x RTX `ATTENTION_PLACEMENT=heads` exact-row census
+/// (`#42286` / `#42351`): concurrencies `C <= 16` and contexts up to `4,096` tokens
+/// (`page_stride = QWEN_MIN_PAGE_STRIDE = 64`). Above either bound, exact-row reserves scale
+/// from exact `GraphKey::heads` geometry and emit `[UNQUALIFIED_WORK]`.
+pub const QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_SEQUENCES: usize = 16;
+pub const QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_CONTEXT: u64 = 4_096;
+
+/// Qwen4-35B-A3B-FP8 head-split layer geometry reflected in `GraphKey::heads`:
+/// 40 layers (30 GDN + 10 full attention), PLE at layer 1, head after layer 40,
+/// and dense-attention threshold `2,051` tokens (`Qwen4Config::dense_context()`).
+const QWEN4_MOE_GDN_LAYERS: usize = 30;
+const QWEN4_MOE_FULL_LAYERS: usize = 10;
+const QWEN4_MOE_TOTAL_LAYERS: usize = QWEN4_MOE_GDN_LAYERS + QWEN4_MOE_FULL_LAYERS;
+const QWEN4_MOE_DENSE_CONTEXT_TOKENS: u64 = 2_051;
+const QWEN4_MOE_PAGE_ROWS: u64 = 64;
+
+/// Planned concurrency, drafting, and context bounds used to size Qwen4 MoE
+/// `ATTENTION_PLACEMENT=heads` exact-row decode-graph working sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4MoeHeadsGraphInputs {
+    /// Planned concurrent decode sequences (`Shape::sequences` / `--max-sequences`).
+    pub sequences: usize,
+    /// Decode/verify row capacity (`Shape::decode_rows`, currently `64`).
+    pub decode_rows: usize,
+    /// Whether speculative verify graphs (`spec = true`, DFlash2 or native MTP) are enabled.
+    pub drafts: bool,
+    /// Effective maximum served context length in tokens (`Context::served(pool.ceiling())`),
+    /// determining how many power-of-two full-attention page-stride rungs (`64, 128, ...`)
+    /// are reachable above `QWEN_MIN_PAGE_STRIDE` (`4,096` tokens).
+    pub max_context_tokens: u64,
+}
+
+impl Qwen4MoeHeadsGraphInputs {
+    /// Representative `#42286`/`#42351` measured baseline (`C=8`, `64` decode rows, drafting on,
+    /// contexts up to `4,096` tokens -> exact `MOE_HEADS_EXACT_WORKING_SET`, `372 / 362 MiB`).
+    pub const MEASURED_BASELINE: Self = Self {
+        sequences: 8,
+        decode_rows: QWEN_DECODE_ROWS,
+        drafts: true,
+        max_context_tokens: QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_CONTEXT,
+    };
+}
+
+/// Mirror of `shared::qwen::scheduler::exact_row_shape` (verified by cross-crate parity test
+/// against `GraphKey::heads` in `cuteafd-family-qwen4`): rows `1..=8` verbatim, multiples of
+/// `4` above `8`, never below `anchors`.
+const fn heads_exact_row_shape(rows: usize, anchors: usize) -> usize {
+    if rows <= 8 {
+        rows
+    } else {
+        let rounded = (rows / 4) * 4;
+        let with_anchors = if rounded >= anchors { rounded } else { anchors };
+        if with_anchors >= 8 { with_anchors } else { 8 }
+    }
+}
+
+/// Number of distinct long-context `(page_stride, pool_stride)` rungs reachable up to
+/// `max_context_tokens`: `0` when `<= 2,051` tokens (dense/short only), `1` at `2,052..=4,096`
+/// (`page_stride = 64`), and `+1` per power-of-two context doubling above `4,096`.
+pub const fn qwen4_moe_heads_long_stride_rungs(max_context_tokens: u64) -> usize {
+    if max_context_tokens <= QWEN4_MOE_DENSE_CONTEXT_TOKENS {
+        return 0;
+    }
+    let max_pages = max_context_tokens.div_ceil(QWEN4_MOE_PAGE_ROWS);
+    let mut stride = QWEN_MIN_PAGE_STRIDE as u64;
+    let mut rungs = 1usize;
+    while stride < max_pages {
+        match stride.checked_mul(2) {
+            Some(next) => stride = next,
+            None => break,
+        }
+        rungs += 1;
+    }
+    rungs
+}
+
+/// Exact number of unique `GraphKey::heads` entries reachable on `rank` (`0` or `1`) for
+/// Qwen4-35B-A3B-FP8 (40 layers = 30 GDN + 10 full attention, PLE at layer 1, head after layer
+/// 40) under `scheduler::exact_row_shape` and `decode_allocation_units`:
+/// - `Part::Ffn` (40 layers, both ranks): keyed by `rows` only (`union` of plain + verify widths).
+/// - `Part::Attention` GDN (30 layers, both ranks): keyed by `(rows, spec)`.
+/// - `Part::Attention` Full (10 layers, both ranks): keyed by `(rows, spec, short + long_rungs)`.
+/// - `Part::Finish` (rank 0 only): PLE at layer 1 keyed by `(rows, spec)` + head at layer 40
+///   keyed by `rows` only (`attention == None` forces `spec = false`).
+pub fn qwen4_moe_heads_exact_key_count(rank: usize, inputs: Qwen4MoeHeadsGraphInputs) -> Option<u64> {
+    if rank >= crate::families::qwen4::head_split::RANKS || inputs.decode_rows == 0 {
+        return None;
+    }
+    let decode_rows = inputs.decode_rows;
+    let c = inputs.sequences.clamp(1, decode_rows);
+    // Plain decode (`spec = false`) can visit every anchor count `1..=c`.
+    let plain_rows = c;
+    // Strictly speculative verify (`spec = true`, `shaped > anchors`):
+    // with `decode_rows = 64`, `exact_row_shape` bounds this to 21 shapes
+    // `{2..=8} U {12, 16, ..., 64}`, so total `union_rows` is 22 for `C <= 8`,
+    // 28 at `C = 16`, 40 at `C = 32`, and 64 at `C = 64`.
+    let mut verify_seen = vec![false; decode_rows + 1];
+    if inputs.drafts {
+        for anchors in 1..=c {
+            for rows in (anchors + 1)..=decode_rows {
+                let shaped = heads_exact_row_shape(rows, anchors);
+                if shaped > anchors {
+                    verify_seen[shaped] = true;
+                }
+            }
+        }
+    }
+    let mut verify_rows = 0usize;
+    let mut union_rows = 0usize;
+    for rows in 1..=decode_rows {
+        let in_plain = rows <= c;
+        let in_verify = verify_seen[rows];
+        if in_verify {
+            verify_rows += 1;
+        }
+        if in_plain || in_verify {
+            union_rows += 1;
+        }
+    }
+    let row_spec = plain_rows + verify_rows;
+    let long_rungs = qwen4_moe_heads_long_stride_rungs(inputs.max_context_tokens);
+    let ffn = QWEN4_MOE_TOTAL_LAYERS * union_rows;
+    let gdn = QWEN4_MOE_GDN_LAYERS * row_spec;
+    let full = QWEN4_MOE_FULL_LAYERS * (1 + long_rungs) * row_spec;
+    let finish = if rank == 0 { row_spec + union_rows } else { 0 };
+    Some((ffn + gdn + full + finish) as u64)
+}
+
+/// Emit `[UNQUALIFIED_WORK]` when a Qwen4 MoE `ATTENTION_PLACEMENT=heads` exact-row launch
+/// exceeds the SM120 live-measured `#42286`/`#42351` regime (`C <= 16` and contexts `<= 4,096`
+/// tokens). Inside the measured regime this returns `None`.
+pub fn qwen4_moe_heads_exact_unqualified_warning(
+    inputs: Qwen4MoeHeadsGraphInputs,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    if inputs.sequences <= QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_SEQUENCES
+        && inputs.max_context_tokens <= QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_CONTEXT
+    {
+        return None;
+    }
+    let cell = format!(
+        "2xRTX/heads/exact/C={}/ctx={}/drafts={}",
+        inputs.sequences,
+        inputs.max_context_tokens,
+        if inputs.drafts { "on" } else { "off" },
+    );
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "decode_graph_reserve",
+        "qwen4_moe",
+        cell,
+        "ATTENTION_PLACEMENT=heads exact-row graph reserve is extrapolated from GraphKey geometry above the measured SM120 C<=16, <=4096-token census (#42286/#42351)",
+    ))
+}
+
+/// Smallest `GRAPH_CHUNK` (2 MiB)-aligned `w1 >= base_w1` whose shared `resolve_working_set`
+/// soft cap (`ceil_2MiB(w1 + max(20% * w1, 100 MB, 2 * step_growth))`) covers `target_bytes`
+/// rounded up to 2 MiB chunks.
+fn exact_w1_for_soft_at_least(target_bytes: u64, base_w1: u64, step_growth: u64) -> u64 {
+    use cuteafd_loader_placement::placement::graph_reserve::GRAPH_CHUNK;
+    const SLACK_MIN: u128 = 100_000_000;
+    let chunk = u128::from(GRAPH_CHUNK);
+    let soft_of = |w1: u64| -> u128 {
+        let w = u128::from(w1);
+        let slack = w.div_ceil(5).max(SLACK_MIN).max(2 * u128::from(step_growth));
+        (w + slack).div_ceil(chunk) * chunk
+    };
+    let target = u128::from(target_bytes).div_ceil(chunk) * chunk;
+    if soft_of(base_w1) >= target {
+        return base_w1;
+    }
+    let g1 = target.saturating_sub(SLACK_MIN);
+    let g2 = (target * 5) / 6;
+    let guess = ((g1.min(g2) / chunk) * chunk).min(u128::from(u64::MAX)) as u64;
+    let mut w1 = base_w1.max(guess);
+    while soft_of(w1) < target {
+        w1 = w1.saturating_add(GRAPH_CHUNK);
+        if w1 == u64::MAX {
+            break;
+        }
+    }
+    while w1 > base_w1 && soft_of(w1 - GRAPH_CHUNK) >= target {
+        w1 -= GRAPH_CHUNK;
+    }
+    w1
+}
+
+/// Measured SM120 exact-row baseline working sets for `qwen4_moe` `ATTENTION_PLACEMENT=heads`
+/// (`DECODE_GRAPH_BUCKETS=off` or `DECODE_GRAPH_BUCKETS=auto`, which resolves to exact rows;
+/// `qwen4_moe.segment`, `Scope::Local`, 40 layers -> 82 segments/shape on rank 0 [40 Attention +
+/// 40 Ffn + 2 Finish] and 80 segments/shape on rank 1 [40 Attention + 40 Ffn], BF16 core + W8A8
+/// FP8 experts, empty startup prewarm, lazy capture under the shared default donor rule).
 ///
 /// Calibrated from the donor-off 2x RTX PRO 6000 Blackwell census (`#42286`, `bede387fb569`,
-/// `GPU_GRAPH_RESERVE=4GiB`, `Qwen4-35B-A3B-FP8`, `GQA_KV_CACHE=fp8`, `C=1..16` short + long
-/// `>2051` sparse GQA, `0` evictions, `0` donor rekeys, `0` repeated keys, `other_bytes == 0`):
-/// - With `scheduler::exact_row_shape` bounding exact-row speculative verify shapes (both DFlash2
-///   and native MTP) to `1..=8` and multiples of 4 above (`22` verify widths in `1..=64`):
-///   * Plain decode (`spec=off`, `13` rows): `138 / 132 MiB` (`1,126 / 1,100` execs).
-///   * DFlash2 `history` (`21` rows, short + long): `226 / 222 MiB` (`1,872 / 1,830` execs).
-///   * DFlash2 `fixed=7` (`22/22` widths, short + long): `248 / 242 MiB` (`2,035 / 1,990` execs;
-///     `127,787 / 127,515 B/exec`).
+/// `GPU_GRAPH_RESERVE=4GiB`, `Qwen4-35B-A3B-FP8`, `GQA_KV_CACHE=fp8`, `C=1..16` with prompts and
+/// decode contexts up to `4,096` tokens [`page_stride = 64`], short + long `>2051` sparse GQA,
+/// `0` evictions, `0` donor rekeys, `0` repeated keys, `other_bytes == 0`):
+/// - With `scheduler::exact_row_shape` bounding strictly speculative verify shapes (`rows >
+///   anchors`, both DFlash2 and native MTP) to `21` shapes (`{2..=8} U {12, 16, ..., 64}`),
+///   total reachable widths (`{1..=C} U verify`) are `22` for `C <= 8` and reach `28` at `C = 16`
+///   (`40` at `C = 32`, `64` at `C = 64`):
+///   * Plain decode (`spec=off`, `13` visited rows): `138 / 132 MiB` (`1,126 / 1,100` execs).
+///   * DFlash2 `history` (`21` visited rows, short + `<=4096` long): `226 / 222 MiB` (`1,872 / 1,830` execs).
+///   * DFlash2 `fixed=7` (`22` visited widths, short + `<=4096` long): `248 / 242 MiB`
+///     (`2,035 / 1,990` execs; `127,788 / 127,516 B/exec` rounded up).
 /// - Largest settled step-boundary arena delta (`#41851` `s2`/`s3`/`s6` and `#42286` `a4`):
 ///   `14 MiB` on rank 0 (`14,680,064 B`) and `12 MiB` on rank 1 (`12,582,912 B`). Recording
 ///   `capture_growth = step_growth` follows `DeviceCache::apply_soft_pressure`'s settled-boundary
 ///   accounting (same convention as `nemochonk_graphs.rs`), seeding `growth_headroom = 28 / 24 MiB`
 ///   so soft-cap margin never shrinks below `census_soft` (`344 / 338 MiB`; hard `372 / 362 MiB`).
+/// - Above this baseline (higher `sequences`, drafting at `C >= 16` up to `4,096` tokens, or
+///   contexts `> 4,096` adding power-of-two `page_stride` rungs), `qwen4_moe_heads_working_set`
+///   scales `W1` from `qwen4_moe_heads_exact_key_count * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH`
+///   so `soft_cap` covers the entire reachable `GraphKey::heads` key space.
 const MOE_HEADS_EXACT_WORKING_SET: [cuteafd_loader_placement::placement::graph_reserve::WorkingSet; 2] = [
     cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
         w1: 248 << 20,
@@ -396,22 +596,42 @@ const MOE_HEADS_EXACT_WORKING_SET: [cuteafd_loader_placement::placement::graph_r
 ];
 
 /// The head split's working set for Qwen4 MoE:
-/// - `live = false` (`DECODE_GRAPH_BUCKETS=off`): returns the measured SM120 2x RTX full-card
-///   working set `MOE_HEADS_EXACT_WORKING_SET` (rank 0: `248/14/14 MiB` -> `344/28/372 MiB`
-///   soft/headroom/hard; rank 1: `242/12/12 MiB` -> `338/24/362 MiB`).
-/// - `live = true` (`DECODE_GRAPH_BUCKETS=on`): retains the 8-rung bucketed working set
-///   (`MOE_LIVE_SINGLE_WORKING_SET` scaled `82/41 = 2x` -> `36 MiB` W1, `132/8/140 MiB`
-///   soft/headroom/hard; `#42286` `a0` measured `86 / 88 MiB` charged across all 8 rungs short +
-///   long with `0` late captures and `0` repeats).
+/// - `live = false` (`DECODE_GRAPH_BUCKETS=off` or `DECODE_GRAPH_BUCKETS=auto`, which resolves
+///   to exact rows): returns `MOE_HEADS_EXACT_WORKING_SET` (rank 0: `248/14/14 MiB` ->
+///   `344/28/372 MiB` soft/headroom/hard; rank 1: `242/12/12 MiB` -> `338/24/362 MiB`) when the
+///   reachable `GraphKey::heads` key space fits inside `344 / 338 MiB` soft (covering `C <= 8`
+///   with or without drafts up to `4,096` tokens, `C <= 16` plain decode up to `131K` tokens, and
+///   `C <= 16` drafting short `<= 2,051` tokens), and smoothly scales `W1` upward from
+///   `qwen4_moe_heads_exact_key_count * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH` whenever higher
+///   concurrency (`max_sequences`) or longer contexts (`> 4,096` tokens) require more room so
+///   `soft_cap` always covers the full reachable key space.
+/// - `live = true` (explicit `DECODE_GRAPH_BUCKETS=on` ONLY — `auto` stays on exact rows):
+///   retains the unchanged 8-rung bucketed working set (`MOE_LIVE_SINGLE_WORKING_SET` scaled
+///   `82/41 = 2x` -> `36 MiB` W1, `16 MiB` step, `4 MiB` capture -> `132/8/140 MiB`
+///   soft/headroom/hard). Both `#42286` `a0` and `#42351` measured `86 / 88 MiB` charged across
+///   all 8 rungs with `0` evictions / `0` late captures / `0` repeats, and up to `12 MiB`
+///   single-cycle boundary growth (triggering 5 harmless adaptive soft-cap shrink warnings at
+///   `86-88 / 140 MiB`; raising `capture_growth` to `12 MiB` -> `132/24/156 MiB` is left to a
+///   dedicated `heads` bucket census / `auto`-promotion follow-up so `buckets=on` remains
+///   unchanged at `140 / 140 MiB`).
 pub fn qwen4_moe_heads_working_set(
     rank: usize,
     live: bool,
+    inputs: Qwen4MoeHeadsGraphInputs,
 ) -> Option<cuteafd_loader_placement::placement::graph_reserve::WorkingSet> {
     if rank >= crate::families::qwen4::head_split::RANKS {
         return None;
     }
     if !live {
-        return Some(MOE_HEADS_EXACT_WORKING_SET[rank]);
+        let base = MOE_HEADS_EXACT_WORKING_SET[rank];
+        let keys = qwen4_moe_heads_exact_key_count(rank, inputs)?;
+        let needed_bytes = keys.saturating_mul(QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH[rank]);
+        let w1 = exact_w1_for_soft_at_least(needed_bytes, base.w1, base.step_growth);
+        return Some(cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
+            w1,
+            step_growth: base.step_growth,
+            capture_growth: base.capture_growth,
+        });
     }
     let scale = |bytes: u64| (bytes * 82).div_ceil(41);
     Some(cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
@@ -425,13 +645,14 @@ fn qwen4_moe_heads_resolve_reserve_with(
     key: QwenGraphShapeKey,
     rank: usize,
     live: bool,
+    inputs: Qwen4MoeHeadsGraphInputs,
     resolve: impl FnOnce(cuteafd_loader_placement::placement::graph_reserve::WorkingSet)
         -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, cuteafd_loader_placement::placement::graph_reserve::Error>,
 ) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
     if !key.is_dual() {
         return Err(GraphCensusError::Uncalibrated { key, rank });
     }
-    let calculated = qwen4_moe_heads_working_set(rank, live)
+    let calculated = qwen4_moe_heads_working_set(rank, live, inputs)
         .ok_or(GraphCensusError::Uncalibrated { key, rank })?;
     resolve(calculated)
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
@@ -441,8 +662,9 @@ pub fn qwen4_moe_heads_resolve_reserve(
     key: QwenGraphShapeKey,
     rank: usize,
     live: bool,
+    inputs: Qwen4MoeHeadsGraphInputs,
 ) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
-    qwen4_moe_heads_resolve_reserve_with(key, rank, live, |calculated| {
+    qwen4_moe_heads_resolve_reserve_with(key, rank, live, inputs, |calculated| {
         cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, calculated)
     })
 }
@@ -578,21 +800,22 @@ mod owner_graph_tests {
 
     #[test]
     fn qwen4_moe_heads_reserve_prices_exact_and_live_and_refuses_rank2() -> anyhow::Result<()> {
+        let base = Qwen4MoeHeadsGraphInputs::MEASURED_BASELINE;
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
-            // Measured SM120 2x RTX heads exact-row working sets (`buckets=off`, #1630):
+            // Measured SM120 2x RTX heads exact-row baseline (`buckets=off` / `auto`, #1630):
             // rank 0: W1=248 MiB, step=14 MiB, capture=14 MiB -> soft 344 MiB, headroom 28 MiB, hard 372 MiB.
             // rank 1: W1=242 MiB, step=12 MiB, capture=12 MiB -> soft 338 MiB, headroom 24 MiB, hard 362 MiB.
-            // Bucketed (`buckets=on`): unchanged 36 MiB W1 -> soft 132 MiB, headroom 8 MiB, hard 140 MiB/rank.
+            // Explicit bucketed (`buckets=on`): unchanged 36 MiB W1 -> soft 132 MiB, headroom 8 MiB, hard 140 MiB/rank.
             let expected_exact = [
                 (248u64 << 20, 14u64 << 20, 344u64 << 20, 28u64 << 20, 372u64 << 20),
                 (242u64 << 20, 12u64 << 20, 338u64 << 20, 24u64 << 20, 362u64 << 20),
             ];
             for key in [QwenGraphShapeKey::Dual0Spark, QwenGraphShapeKey::DualSparks] {
                 for (rank, (w1, growth, soft, headroom, hard)) in expected_exact.into_iter().enumerate() {
-                    let ws_exact = qwen4_moe_heads_working_set(rank, false).unwrap();
+                    let ws_exact = qwen4_moe_heads_working_set(rank, false, base).unwrap();
                     assert_eq!((ws_exact.w1, ws_exact.step_growth, ws_exact.capture_growth), (w1, growth, growth), "{key:?} rank={rank}");
-                    let exact = qwen4_moe_heads_resolve_reserve(key, rank, false)?;
-                    let live = qwen4_moe_heads_resolve_reserve(key, rank, true)?;
+                    let exact = qwen4_moe_heads_resolve_reserve(key, rank, false, base)?;
+                    let live = qwen4_moe_heads_resolve_reserve(key, rank, true, base)?;
                     let layers = qwen4_moe_resolve_reserve(key, rank)?;
                     assert!(exact.bytes > live.bytes, "{key:?} rank={rank}: exact {} must exceed live {}", exact.bytes, live.bytes);
                     assert!(exact.bytes > layers.bytes, "{key:?} rank={rank}: heads exact {} must exceed layers exact {}", exact.bytes, layers.bytes);
@@ -605,30 +828,30 @@ mod owner_graph_tests {
                     assert_eq!((user.base_bytes, user.growth_headroom, user.bytes), ((512 << 20) - headroom, Some(headroom), 512 << 20));
                 }
                 assert!(matches!(
-                    qwen4_moe_heads_resolve_reserve(key, 2, false),
+                    qwen4_moe_heads_resolve_reserve(key, 2, false, base),
                     Err(GraphCensusError::Uncalibrated { key: err_key, rank: 2 }) if err_key == key
                 ));
                 assert!(matches!(
-                    qwen4_moe_heads_resolve_reserve(key, 2, true),
+                    qwen4_moe_heads_resolve_reserve(key, 2, true, base),
                     Err(GraphCensusError::Uncalibrated { key: err_key, rank: 2 }) if err_key == key
                 ));
             }
-            assert!(qwen4_moe_heads_working_set(2, false).is_none());
-            assert!(qwen4_moe_heads_working_set(2, true).is_none());
+            assert!(qwen4_moe_heads_working_set(2, false, base).is_none());
+            assert!(qwen4_moe_heads_working_set(2, true, base).is_none());
             for single in [QwenGraphShapeKey::Single0Spark, QwenGraphShapeKey::SingleSparks] {
                 assert!(matches!(
-                    qwen4_moe_heads_resolve_reserve(single, 0, false),
+                    qwen4_moe_heads_resolve_reserve(single, 0, false, base),
                     Err(GraphCensusError::Uncalibrated { key: err_key, rank: 0 }) if err_key == single
                 ));
                 assert!(matches!(
-                    qwen4_moe_heads_resolve_reserve(single, 0, true),
+                    qwen4_moe_heads_resolve_reserve(single, 0, true, base),
                     Err(GraphCensusError::Uncalibrated { key: err_key, rank: 0 }) if err_key == single
                 ));
             }
             Ok::<(), anyhow::Error>(())
         })?;
         assert!(matches!(
-            qwen4_moe_heads_resolve_reserve_with(QwenGraphShapeKey::DualSparks, 0, false, |calculated| {
+            qwen4_moe_heads_resolve_reserve_with(QwenGraphShapeKey::DualSparks, 0, false, base, |calculated| {
                 cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(
                     Some("not-a-size"), None, None, 0, calculated,
                 )
@@ -636,6 +859,103 @@ mod owner_graph_tests {
             Err(GraphCensusError::Reserve { key: QwenGraphShapeKey::DualSparks, rank: 0, .. })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_heads_exact_reserve_scales_with_concurrency_context_and_drafts() -> anyhow::Result<()> {
+        let inputs = |sequences, drafts, max_context_tokens| Qwen4MoeHeadsGraphInputs {
+            sequences,
+            decode_rows: QWEN_DECODE_ROWS,
+            drafts,
+            max_context_tokens,
+        };
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(2_051), 0);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(2_052), 1);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(4_096), 1);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(4_097), 2);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(8_192), 2);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(32_768), 4);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(131_072), 6);
+        assert_eq!(qwen4_moe_heads_long_stride_rungs(1_048_576), 9);
+
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> anyhow::Result<()> {
+            // 1. Measured baseline cases stay at exact #42286 248/242 W1 -> 344/338 soft -> 372/362 hard.
+            for (label, cfg) in [
+                ("C=8 off <=4096", inputs(8, false, 4_096)),
+                ("C=8 drafts <=4096", inputs(8, true, 4_096)),
+                ("C=16 off <=4096", inputs(16, false, 4_096)),
+                ("C=16 drafts short", inputs(16, true, 2_051)),
+            ] {
+                let r0 = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, 0, false, cfg)?;
+                let r1 = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, 1, false, cfg)?;
+                assert_eq!((r0.base_bytes, r0.bytes), (344 << 20, 372 << 20), "{label} rank 0");
+                assert_eq!((r1.base_bytes, r1.bytes), (338 << 20, 362 << 20), "{label} rank 1");
+                assert!(qwen4_moe_heads_exact_unqualified_warning(cfg).is_none(), "{label} is inside measured regime");
+            }
+
+            // 2. All four R1 review #5654 GraphKey coverage points fit strictly under soft_cap:
+            //    - no drafts C=64 short:   5,248 / 5,120 keys -> ~640 / 623 MiB
+            //    - no drafts C=32 <=4096:  2,944 / 2,880 keys -> ~359 / 350 MiB
+            //    - drafts C=16 <=4096:     3,035 / 2,970 keys -> ~370 / 361 MiB
+            //    - drafts C=32 short:      3,813 / 3,720 keys -> ~465 / 452 MiB
+            let review_cases = [
+                ("no_drafts_C64_short", inputs(64, false, 2_051), [5_248u64, 5_120], [640u64, 624], [668u64, 648], true),
+                ("no_drafts_C32_4096", inputs(32, false, 4_096), [2_944, 2_880], [360, 352], [388, 376], true),
+                ("drafts_C16_4096", inputs(16, true, 4_096), [3_035, 2_970], [370, 362], [398, 386], false),
+                ("drafts_C32_short", inputs(32, true, 2_051), [3_813, 3_720], [466, 454], [494, 478], true),
+            ];
+            for (label, cfg, exp_keys, exp_soft_mib, exp_hard_mib, expect_warn) in review_cases {
+                for rank in 0..2 {
+                    let keys = qwen4_moe_heads_exact_key_count(rank, cfg).unwrap();
+                    assert_eq!(keys, exp_keys[rank], "{label} rank {rank} keys");
+                    let needed = keys * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH[rank];
+                    let res = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, false, cfg)?;
+                    assert_eq!(res.base_bytes, exp_soft_mib[rank] << 20, "{label} rank {rank} soft");
+                    assert_eq!(res.bytes, exp_hard_mib[rank] << 20, "{label} rank {rank} hard");
+                    assert!(res.base_bytes >= needed, "{label} rank {rank}: soft {} < needed {needed}", res.base_bytes);
+                }
+                assert_eq!(qwen4_moe_heads_exact_unqualified_warning(cfg).is_some(), expect_warn, "{label} warning");
+            }
+
+            // 3. Monotonic scaling across C=8, 16, 32, 64 and context doublings, with soft_cap >= needed
+            //    everywhere and [UNQUALIFIED_WORK] warning iff C > 16 or max_context_tokens > 4096.
+            for drafts in [false, true] {
+                for ctx in [2_051u64, 4_096, 8_192, 32_768, 131_072, 1_048_576] {
+                    let mut prev = [0u64; 2];
+                    for c in [8usize, 16, 32, 64] {
+                        let cfg = inputs(c, drafts, ctx);
+                        let warn = qwen4_moe_heads_exact_unqualified_warning(cfg);
+                        assert_eq!(warn.is_some(), c > 16 || ctx > 4_096, "drafts={drafts} ctx={ctx} C={c}");
+                        if let Some(w) = warn {
+                            assert_eq!(w.area, "decode_graph_reserve");
+                            assert_eq!(w.family, "qwen4_moe");
+                            assert!(w.cell.contains(&format!("C={c}/ctx={ctx}")), "{}", w.cell);
+                        }
+                        for rank in 0..2 {
+                            let keys = qwen4_moe_heads_exact_key_count(rank, cfg).unwrap();
+                            let needed = keys * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH[rank];
+                            let res = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, false, cfg)?;
+                            assert!(res.base_bytes >= needed, "drafts={drafts} ctx={ctx} C={c} rank={rank}");
+                            assert!(res.bytes >= prev[rank], "non-monotonic reserve at drafts={drafts} ctx={ctx} C={c} rank={rank}");
+                            prev[rank] = res.bytes;
+                            // Bucketed mode stays fixed at 140 MiB regardless of C and context.
+                            let live = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, true, cfg)?;
+                            assert_eq!((live.base_bytes, live.bytes), (132 << 20, 140 << 20));
+                        }
+                    }
+                    // Context doubling never shrinks reserve.
+                    if ctx > 4_096 {
+                        let short = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, 0, false, inputs(16, drafts, 4_096))?;
+                        let long = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, 0, false, inputs(16, drafts, ctx))?;
+                        assert!(long.bytes >= short.bytes, "drafts={drafts} ctx={ctx}");
+                        if drafts {
+                            assert!(long.bytes > short.bytes, "drafts=true ctx={ctx} must scale above 4096");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]

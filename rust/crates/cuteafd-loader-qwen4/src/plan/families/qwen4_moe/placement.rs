@@ -746,6 +746,12 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             notes.push(warning.format());
             report.unqualified_work_warnings.push(warning);
         }
+        for warning in &exec.graph_reserve_warnings {
+            notes.push(warning.format());
+            if !report.unqualified_work_warnings.contains(warning) {
+                report.unqualified_work_warnings.push(warning.clone());
+            }
+        }
     }
     MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }
 }

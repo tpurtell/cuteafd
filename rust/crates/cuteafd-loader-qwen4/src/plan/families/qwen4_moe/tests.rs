@@ -1364,6 +1364,22 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
     );
     let local_layout = local_heads.memory_layout.as_ref().expect("2x RTX local heads layout");
     assert_eq!(local_layout.devices.len(), 2);
+    // `auto` context exceeds the measured 4,096-token census -> emits `[UNQUALIFIED_WORK]`;
+    // pinning context <= 4,096 at C <= 16 stays inside the measured regime (silent).
+    assert!(
+        local_heads.unqualified_work_warnings.iter().any(|w| w.area == "decode_graph_reserve" && w.family == "qwen4_moe"),
+        "heads exact-row plan with auto (>4096) context must emit decode_graph_reserve warning: {:?}",
+        local_heads.unqualified_work_warnings
+    );
+    let mut measured_opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+    measured_opts.layout.as_mut().unwrap().context_tokens = 4_096;
+    let measured_heads = input.plan(&measured_opts)?;
+    assert!(
+        measured_heads.fits && measured_heads.native_serving_admitted
+            && measured_heads.unqualified_work_warnings.iter().all(|w| w.area != "decode_graph_reserve"),
+        "heads exact-row plan at C=16, ctx=4096 must not emit decode_graph_reserve warning: {:?}",
+        measured_heads.unqualified_work_warnings
+    );
 
     for onboard in [0usize, 20] {
         let mut opts = make_opts(heads_manifest.clone(), ExpertPlacement::Sparks { ranks: 4 }, Some(AttentionPlacement::Heads));
