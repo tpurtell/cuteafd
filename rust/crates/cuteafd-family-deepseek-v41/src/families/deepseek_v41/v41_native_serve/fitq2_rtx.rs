@@ -432,6 +432,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires both mounted V4.1 FITQ snapshots and the combined RTX export"]
+    fn real_v41_fitq2_target_deployment() -> Result<()> {
+        use cuteafd_loader_plan::plan::{self, ExpertPlacement, MediaMode, PlanInput, PlanOptions,
+            layout::LayoutOptions, spec::DraftOwnership, testing::SimulatedHost};
+        use cuteafd_loader_placement::serving_capacity::spark_memory;
+        let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").context("PROGRAMS.json")?);
+        let host = SimulatedHost::raptor();
+        for key in ["CUTEAFD_V41_FITQ2_260_SNAPSHOT", "CUTEAFD_V41_FITQ2_325_SNAPSHOT"] {
+            let snapshot = std::path::PathBuf::from(std::env::var_os(key).context(key)?);
+            let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;
+            let mut options = PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(4),
+                vision: MediaMode::Off, audio: MediaMode::Off,
+                draft_ownership: Some(DraftOwnership::selected("deepseek_v41", "off")),
+                layout: Some(LayoutOptions {
+                    workspace_manifest: Some(manifest.clone()), physical_sms: Some(188),
+                    native_mtp_layers: 0, context_tokens: 32768, prefill_rows: 2048,
+                    spark_rank_parts: spark_memory::serving_parts_for(4),
+                    spark_rank_bytes: spark_memory::serving_bytes_for(4),
+                    ..host.layout()
+                }),
+                ..Default::default()
+            };
+            let report = input.plan(&options)?;
+            ensure!(report.executable(), "{key}: {}", plan::render(&report));
+            ensure!(plan::render(&report).contains("native FITQ executable"));
+            options.layout.as_mut().unwrap().workspace_manifest = Some(snapshot.join("missing/PROGRAMS.json"));
+            let refused = input.plan(&options)?;
+            ensure!(!refused.wip_launchable(), "{key}: accepted missing programs");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires both V4.1 FITQ snapshots, headers only"]
     fn real_v41_fitq2_solver_and_active_aot() -> Result<()> {
         use super::super::{admission, exl3_start_tests};
@@ -460,9 +494,8 @@ mod tests {
                     "--prefill-batch-tokens", "2048", "--prefill-waves", "1", "--prefill-reserve-rows", "2048",
                     "--max-context-tokens", "32768", "--pool-tokens", "131072",
                 ])?.command else { anyhow::bail!("serve-native") };
-                let refusal = super::super::open_catalog(&args).unwrap_err().to_string();
-                assert!(refusal.contains(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::ROUTED_UNSUPPORTED),
-                    "{refusal}");
+                let catalog = super::super::open_catalog(&args)?;
+                assert!(catalog.fitq2().is_some());
                 let package = v41_experts::exl3_package(root, &catalog, ranks)?;
                 write_slot_programs(&package, GEOMETRY, ranks, class, ORDER, Policy::Exact.into(), false, 2048)?;
                 let mut active = full.clone();

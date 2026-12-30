@@ -1445,8 +1445,8 @@ args = sys.argv[1:]
 def check_exl3_prefill(request):
     # Request::check_checkpoint permits both codebooks for GLM Flash and Qwen4 MoE.
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
-    codebook = "mul1" if checkpoint.get("model_type") == "deepseek_v41" else "fitq"
     qcfg = checkpoint.get("quantization_config") or {}
+    codebook = "mul1" if checkpoint.get("model_type") == "deepseek_v41" and qcfg.get("quant_method") != "fitq" else "fitq"
     declared = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
     mul1 = declared == "mul1" and checkpoint.get("model_type") in ("glm5_next", "glm5_flash", "qwen4_moe")
     if request == "int8" and declared != codebook and not mul1:
@@ -1494,7 +1494,7 @@ def check_exl3_decode(request):
         model_type = "nemochonk"
     qcfg = checkpoint.get("quantization_config") or {}
     codebook = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
-    if model_type == "deepseek_v41" and codebook == "mul1" and routed_i8 and not core_i8:
+    if model_type == "deepseek_v41" and (codebook == "fitq" or (codebook == "mul1" and routed_i8 and not core_i8)):
         return
     if model_type == "muse_glimmer" and codebook == "fitq":
         if not core_i8:
@@ -1516,8 +1516,10 @@ if "--resolve-settings-only" in args:
     from pathlib import Path
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if checkpoint.get("model_type") == "deepseek_v41" and checkpoint.get("quantization_config", {}).get("quant_method") == "fitq":
-        print("DeepSeek V4.1 FITQ 2.0 serving remains disabled", file=sys.stderr)
-        sys.exit(2)
+        assert args[args.index("--speculator") + 1] == "off"
+        if "--exl3-prefill" not in args:
+            print(json.dumps(dict(speculator="off")))
+            sys.exit(0)
     if "--exl3-prefill" in args or "--exl3-decode" in args:
         if "--exl3-prefill" in args:
             check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
@@ -3576,14 +3578,77 @@ def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codeboo
     assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
 
 
-def test_v41_fitq_restart_checks_serving_support_with_default_modes(tmp_path):
+def test_v41_native_auto_keeps_dspark(tmp_path):
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+                                   "SPARK_COUNT=2\nVISION=off\nSPECULATOR=auto\n")
+    assert result.returncode == 0, result.stderr
+    plan, = _deployment_plans(result)
+    assert plan[plan.index("--speculator") + 1] == "dspark"
+    assert "defaults to SPECULATOR=off" not in result.stderr
+
+
+@pytest.mark.parametrize("setting", ["SPECULATOR=dspark", 'SPECULATOR = "dspark"'])
+def test_v41_fitq_restart_refuses_dspark_before_teardown(tmp_path, setting):
     config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
-    result = _family_launch_result(tmp_path, config, "test/v41-fitq", "SPARK_COUNT=2\nVISION=off\n",
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", f"SPARK_COUNT=2\nVISION=off\n{setting}\n",
                                    restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
-    assert result.returncode != 0 and "FITQ 2.0 serving remains disabled" in result.stderr, result.stderr
-    assert "V4.1 FITQ checkpoint: refused" in result.stderr
-    assert "nothing was stopped" in result.stderr and not _deployment_plans(result)
+    assert result.returncode != 0 and "Set SPECULATOR=off" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
     assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
+@pytest.mark.parametrize("fitq,rtx,rows", [(True, 1, 128), (True, 2, 65), (False, 1, 128)])
+def test_v41_target_only_refuses_excess_decode_rows_before_teardown(tmp_path, fitq, rtx, rows):
+    config = {"model_type": "deepseek_v41"}
+    if fitq:
+        config["quantization_config"] = {"quant_method": "fitq"}
+    keys = f"RTX_GPUS={rtx}\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS={rows}\n"
+    if not fitq:
+        keys += "SPECULATOR=off\n"
+    result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)), restart=True)
+    assert result.returncode != 0 and "Lower DECODE_ROWS to 64" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
+@pytest.mark.parametrize("fitq,rtx", [(True, 1), (False, 2)])
+def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
+    config = {"model_type": "deepseek_v41"}
+    if fitq:
+        config["quantization_config"] = {"quant_method": "fitq"}
+    keys = f"RTX_GPUS={rtx}\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS=64\n"
+    result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41"})
+    assert _deployment_plans(result), result.stderr
+
+
+def test_v41_fitq_tp2_zero_refused_before_teardown(tmp_path):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    keys = "RTX_GPUS=2\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\n"
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, (0, 1), restart=True)
+    assert result.returncode != 0 and "RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
+@pytest.mark.parametrize("mode,spec", [("auto", ""), ("auto", "SPECULATOR=auto\n"),
+                                        ("int8", "SPECULATOR=off\n"), ("exact", "SPECULATOR=off\n")])
+def test_v41_fitq_target_restart(tmp_path, mode, spec):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    keys = spec + f"SPARK_COUNT=2\nVISION=off\nEXL3_PREFILL={mode}\nEXL3_DECODE={mode}\n"
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, restart=True,
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
+    assert result.returncode == 0, result.stderr
+    assert "--resolve-settings-only" in result.stderr
+    assert result.stderr.count("note: DeepSeek V4.1 FITQ 2.0 defaults to SPECULATOR=off") == int("off" not in spec)
+    plan, = _deployment_plans(result)
+    assert plan[plan.index("--speculator") + 1] == "off"
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert "--dspark" not in serve and f"CUTEAFD_EXL3_PREFILL={mode}" in serve
+    if mode != "auto":
+        for part in ("prefill", "decode"):
+            assert plan[plan.index(f"--exl3-{part}") + 1] == mode
+        assert f"CUTEAFD_EXL3_DECODE={mode}" in serve
 
 
 @pytest.mark.parametrize("exl3", [False, True])
@@ -3970,7 +4035,7 @@ def test_deepseek_v4_layers_is_unsupported_in_release_and_wip(tmp_path, wip):
 
 
 @pytest.mark.parametrize("keys,error", [("DSPARK=on\n", "unknown configuration key: DSPARK"),
-    ("SPECULATOR=mtp\n", "SPECULATOR must be dspark or off for DeepSeek V4.1")])
+    ("SPECULATOR=mtp\n", "SPECULATOR must be auto, dspark or off for DeepSeek V4.1")])
 def test_v41_rejects_noncanonical_speculator(tmp_path: Path, keys: str, error: str) -> None:
     result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"},
         "deepseek-ai/DeepSeek-V4.1-Flash", keys)

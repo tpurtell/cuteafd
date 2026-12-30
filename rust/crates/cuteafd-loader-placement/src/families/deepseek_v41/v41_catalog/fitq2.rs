@@ -2,7 +2,7 @@
 //! `#1405` packed `fq6` vision tower (`#1535` PR 2b).
 //!
 //! The routed Spark role opens only expert shards and their input signs.
-//! Target serving and bundled MTP remain separately gated.
+//! The target serves without bundled MTP.
 use super::*;
 use crate::{
     formats::{
@@ -38,10 +38,10 @@ const GROUPED: &str = ".attn.wo_a";
 const GROUPS: usize = 8;
 const WO_A_SLICE_ROWS: usize = 1024;
 
-pub const ROUTED_UNSUPPORTED: &str =
-    "DeepSeek V4.1 FITQ 2.0 serving remains disabled pending INT8 dispatch (#1563) and runtime verification";
+pub const TP2_REQUIRES_LOCAL: &str =
+    "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1";
 pub const DSPARK_UNSUPPORTED: &str =
-    "--dspark is not yet supported for DeepSeek V4.1 FITQ 2.0 checkpoints (PR 3)";
+    "--dspark is unsupported for DeepSeek V4.1 FITQ 2.0 checkpoints. Set SPECULATOR=off";
 
 /// Whether `config` declares a standalone FITQ 2.0 DeepSeek V4.1 checkpoint.
 pub fn is_v41_fitq2(config: &serde_json::Value) -> bool {

@@ -1552,6 +1552,19 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
         scale_bytes, table_bytes, routed_operands }
 }
 
+fn v41_fitq_sizing_only(family: &str, fitq2_layout: bool, options: &PlanOptions) -> bool {
+    fitq2_layout && family == "deepseek_v41" && options.layout.is_none()
+}
+
+#[test]
+fn v41_fitq_requires_layout_for_serving() {
+    let mut options = PlanOptions::default();
+    assert!(v41_fitq_sizing_only("deepseek_v41", true, &options));
+    assert!(!v41_fitq_sizing_only("deepseek_v41", false, &options));
+    options.layout = Some(layout::LayoutOptions::default());
+    assert!(!v41_fitq_sizing_only("deepseek_v41", true, &options));
+}
+
 fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanError> {
     options.validate()?;
     let checkpoint = input.checkpoint();
@@ -1744,12 +1757,13 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             return Ok(report);
         }
     }
-    let sizing_only = fitq2_layout && family.id() == "deepseek_v41";
+    // V4.1 validates installed dense and routed programs in its family layout.
+    let sizing_only = v41_fitq_sizing_only(family.id(), fitq2_layout, options);
     if sizing_only {
         report.runtime = Some(RuntimeStatus::Planned);
         report.hints.push(Hint {
             what: "DeepSeek V4.1 FITQ 2.0 routed expert placement is sizing only".into(),
-            how: "Serving remains disabled pending runtime verification. Use a supported V4.1 checkpoint to serve.".into(),
+            how: "Use --layout to check V4.1 FITQ programs and memory before serving.".into(),
         });
     } else {
         report.runtime = Some(family.runtime());
@@ -2693,7 +2707,8 @@ pub fn render(report: &PlanReport) -> String {
     match (&report.family, &report.spec) {
         (Some(family), Some(spec)) => {
             let runtime = if let Some(fitq2) = &report.fitq2 {
-                if fitq2.resident_accounting.is_some() {
+                // Family layouts can carry the resident owners in the solver placement.
+                if fitq2.resident_accounting.is_some() || (family == "deepseek_v41" && report.executable()) {
                     if report.runtime == Some(RuntimeStatus::Serving) {
                         "native FITQ executable"
                     } else {

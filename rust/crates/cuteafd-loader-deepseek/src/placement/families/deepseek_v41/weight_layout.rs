@@ -586,7 +586,7 @@ mod fitq2_tests {
                     "{:#}",
                     resident::catalog_weights(&catalog, &config_json, ranks, true).unwrap_err()
                 );
-                assert!(dspark_err.contains("PR 3"), "{label}: {dspark_err}");
+                assert!(dspark_err.contains("SPECULATOR=off"), "{label}: {dspark_err}");
             }
             let inv_err = format!(
                 "{:#}",

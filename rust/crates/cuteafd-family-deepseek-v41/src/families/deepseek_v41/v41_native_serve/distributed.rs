@@ -431,7 +431,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let expert_layers=pool.placement.onboard_layers;
     // Unlike a local wave, the shared and routed TP2 halves use the same
     // FFN owner pair. Admission must retain at least one local layer.
-    ensure!(expert_layers > 0, "V4.1 TP2 FFN execution requires at least one local routed layer");
+    ensure!(expert_layers > 0, "V4.1 TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1");
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     let admitted=pool.placement.tp2.context("dual RTX admission has no routed arena")?;
     let rank_budgets=std::array::from_fn(|gpu| admitted.peak_bytes[gpu].saturating_sub(ffn_arenas as u64) as usize);

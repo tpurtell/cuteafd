@@ -1677,7 +1677,7 @@ fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::
 }
 
 #[test]
-fn open_catalog_refuses_v41_fitq2_before_prefill_selection() -> Result<()> {
+fn open_catalog_requires_v41_fitq2_manifest_and_refuses_dspark() -> Result<()> {
     use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::fitq2, plan::testing::v41_exl3_config};
 
     // Only the official geometry and FITQ declaration are needed. No manifest or weights.
@@ -1688,12 +1688,9 @@ fn open_catalog_refuses_v41_fitq2_before_prefill_selection() -> Result<()> {
         "tile_order": "input_major", "manifest": "fitq_manifest.json",
     });
     std::fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
-    for mode in ["auto", "exact", "int8"] {
-        let args = serve_args(snapshot.path(), &["--exl3-prefill", mode])?;
-        assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED, "{mode}");
-    }
     let args = serve_args(snapshot.path(), &["--exl3-decode", "int8"])?;
-    assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED);
+    let error = super::open_catalog(&args).unwrap_err();
+    assert_eq!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound), "{error:#}");
     let args = serve_args(snapshot.path(), &["--dspark"])?;
     assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
     Ok(())
