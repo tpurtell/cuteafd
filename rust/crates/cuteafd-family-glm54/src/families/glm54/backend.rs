@@ -20,6 +20,7 @@ use crate::shared::{
     qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
     spark_waves,
     speculation::dflash::{ContextRow, DraftSeq as DflashSeq, TAP_ROWS},
+    speculation::nextn::driver::Catchup,
     token_io::{DeviceLogits, TokenSelector},
 };
 use anyhow::{ensure, Context, Result};
@@ -80,7 +81,7 @@ impl Rowset<'_> {
             true => within(Rows { first: self.tokens.len() - self.logit_rows, rows: self.logit_rows, to: 0 }, &unit.rows).into_iter().collect(),
             false => unit.segments.iter().enumerate().map(|(to, segment)| Rows { first: segment.rows.end - 1, rows: 1, to }).collect(),
         };
-        Ok(Job { decode, warm_up: false, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None,
+        Ok(Job { decode, native_verify: false, warm_up: false, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None,
             taps: self.taps.iter().filter_map(|&tap| within(tap, &unit.rows)).collect(),
             origins: unit.reply_origins()?.map(Arc::new) })
     }
@@ -90,6 +91,7 @@ struct Units<'r, 'a> {
     engine: &'r Engine<'a>,
     host: &'r mut Host<'a>,
     rows: &'r Rowset<'r>,
+    spans: &'r [Span<'r>],
 }
 
 impl Runner for Units<'_, '_> {
@@ -104,7 +106,19 @@ impl Runner for Units<'_, '_> {
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
     }
-    fn finish(&mut self, unit: &Unit, _: Self::Frame) -> Result<()> {
+    fn finish(&mut self, unit: &Unit, (_, job): Self::Frame) -> Result<()> {
+        // The wave's final-normed Input is still private until this slot is returned.
+        if self.engine.has_mtp() {
+            let mut spans = Vec::new();
+            let mut updates = Vec::new();
+            for (index, s) in self.spans.iter().enumerate() {
+                let (start, range) = if unit.segments.is_empty() { (s.start + unit.rows.start, 0..unit.rows.len()) }
+                    else { (s.start, unit.segments[index].rows.clone()) };
+                spans.push(Span { start, rows: range.len(), ..*s });
+                updates.push(Catchup { slot: s.slot, start, first: range.start, tokens: job.tokens[range].to_vec() });
+            }
+            self.engine.mtp_update(1 + unit.slot, &spans, &updates, &job.media)?;
+        }
         if let Some(pair) = self.host.pair() { pair.finish_unit(unit.slot, unit.index)?; }
         Ok(())
     }
@@ -176,9 +190,9 @@ impl<M> Drop for Backend<'_, M> {
 }
 
 /// Rows that a call appends go only to pages that no snapshot shares.
-fn check_append(placement: &Placement, rows: usize, pool: &RefPagePool) -> Result<()> {
+fn check_append(placement: &Placement, rows: usize, pool: &RefPagePool, mtp: bool) -> Result<()> {
     ensure!(rows > 0, "a GLM-5.4 step without rows for slot {}", placement.slot);
-    for page in placement.len / PAGE_ROWS..(placement.len + rows).div_ceil(PAGE_ROWS) {
+    for page in placement.len.saturating_sub(usize::from(mtp)) / PAGE_ROWS..(placement.len + rows).div_ceil(PAGE_ROWS) {
         let id = *placement.pages.get(page).with_context(|| format!("GLM-5.4 slot {} has no page for row {}", placement.slot, page * PAGE_ROWS))?;
         ensure!((id as usize) < pool.capacity() && pool.refs(id) == 1, "GLM-5.4 would write page {id}, which others read");
     }
@@ -353,7 +367,7 @@ impl<'a, M> Backend<'a, M> {
         Ok(DeviceLogits { ptr: self.engine.logits()?.ptr, rows, vocab, stride: vocab, stream: self.engine.lead().stream.raw, greedy: None })
     }
 
-    fn drafts(&self) -> bool { self.host.borrow().drafter.is_some() }
+    fn dflash(&self) -> bool { self.host.borrow().drafter.is_some() }
 
     /// Prefills one sequence, or several in one unit, and advances them.
     fn prefill(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool) -> Result<()> {
@@ -367,7 +381,7 @@ impl<'a, M> Backend<'a, M> {
 
     fn prefill_within(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool,
         limits: &prefill::Limits) -> Result<()> {
-        for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool)?; }
+        for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool, self.engine.has_mtp())?; }
         self.guarded(|host| {
             let mut first = 0;
             let parts = sequences.iter().map(|(placement, tokens)| {
@@ -379,7 +393,7 @@ impl<'a, M> Backend<'a, M> {
             let spans = sequences.iter().map(|(placement, tokens)| Span { slot: placement.slot, pages: &placement.pages,
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             if let Some(pair) = host.pair() { pair.start_checks(false)?; }
-            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.lists.prefill,
+            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows, spans: &spans }, &self.engine.lists.prefill,
                 &mut self.window.borrow_mut(), &spans, limits, logit_rows)?;
             host.pair().map_or(Ok(()), |pair| pair.finish_span())
         })?;
@@ -392,7 +406,7 @@ impl<'a, M> Backend<'a, M> {
     fn first_step(&self) -> Result<()> {
         let mut pool = RefPagePool::new(self.engine.layout.history_pages * self.engine.gpus.len(), PAGE_ROWS);
         let mut placement = Placement { pages: pool.alloc(1).context("no page for a first step")?, ..Default::default() };
-        self.step(&[(&mut placement, &[0])], &pool, true)?;
+        self.step(&[(&mut placement, &[0])], &pool, true, false)?;
         self.guarded(|_| self.engine.drain())?;
         self.window.borrow_mut().release(placement.slot)
     }
@@ -411,10 +425,8 @@ impl<'a, M> Backend<'a, M> {
     }
 
     /// Runs a decode step over the next rows of every sequence. The sequences advance when their rows are accepted.
-    fn decode(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<DeviceLogits> { self.step(sequences, pool, false) }
-
-    fn step(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool, check: bool) -> Result<DeviceLogits> {
-        for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool)?; }
+    fn step(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool, check: bool, native_verify: bool) -> Result<DeviceLogits> {
+        for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool, self.engine.has_mtp())?; }
         reserve(&mut self.window.borrow_mut(), &sequences.iter().map(|(p, tokens)| (p.slot, p.len, tokens.len())).collect::<Vec<_>>())?;
         self.guarded(|host| {
             // This step can follow the final draft of a request. Retire its
@@ -436,6 +448,7 @@ impl<'a, M> Backend<'a, M> {
             let list = &self.engine.lists.decode;
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
             job.warm_up = check;
+            job.native_verify = native_verify;
             if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
             let lead_stream = self.engine.lead().stream.raw;
             // SAFETY: `lead_stream` is GPU 0's live compute stream (owned by `self.engine`, which
@@ -459,6 +472,25 @@ impl<'a, M> Backend<'a, M> {
             }
             run_res
         })
+    }
+
+    fn commit_mtp<'p>(&self, kept: impl Iterator<Item = (&'p Placement, usize, usize, &'p [u32])>) -> Result<()> {
+        let mut spans = Vec::new();
+        let mut updates = Vec::new();
+        let mut media = MediaChunk::default();
+        for (p, start, first, tokens) in kept {
+            if tokens.is_empty() { continue; }
+            if let Some(images) = p.media.as_ref().filter(|m| start < m.prompt_len() && !m.spans().is_empty()) {
+                let mut part = MediaChunk::default();
+                images.write_chunk(start, start + tokens.len(), &mut part)?;
+                media.indices.extend(part.indices.iter().map(|row| row + first as u32));
+                media.features.append(&mut part.features);
+            }
+            spans.push(Span { slot: p.slot, pages: &p.pages, start, rows: tokens.len(), rope: &p.rope });
+            updates.push(Catchup { slot: p.slot, start, first, tokens: tokens.to_vec() });
+        }
+        if updates.is_empty() { return Ok(()); }
+        self.guarded(|_| self.engine.mtp_update(0, &spans, &updates, &media))
     }
 
     /// Gives the drafter the states that the last step has put aside for it.
@@ -525,7 +557,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Prefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
         prefix::check_partial(args)?;
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
-            self.window.clone(), self.sizes.marks)?;
+            self.window.clone(), self.sizes.marks)?.with_mtp(self.engine.mtp_cache())?;
         self.marks.replace(family.planned_owners());
         let kv_tier_mode = args.kv_tier.into_mode();
         let spark_spec = if kv_tier_mode.uses_spark() {
@@ -630,6 +662,13 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         Ok(())
     }
     fn history(&self, _: &Placement) {}
+    fn restore_draft(&self, placement: &Placement, frontier: usize, _: &[u32], draft: &mut DraftState) -> Result<()> {
+        ensure!(frontier == placement.len, "GLM-5.4 draft restore has a different frontier");
+        scheduler::DraftState::restored(draft, frontier);
+        // The prefix family restored the pending hidden row along with the target window.
+        if self.engine.has_mtp() && frontier > 0 { draft.extend(frontier, None); }
+        Ok(())
+    }
     fn require_live(&self) -> Result<()> { self.check_live() }
 
     fn prefill_device(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
@@ -639,7 +678,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             self.sizes.prefill.logit_rows, tokens.len());
         if tokens.is_empty() { return Ok(None); }
         let rows = tokens.len().min(TAP_ROWS);
-        let taps = if self.drafts() { vec![Rows { first: tokens.len() - rows, rows, to: 0 }] } else { Vec::new() };
+        let taps = if self.dflash() { vec![Rows { first: tokens.len() - rows, rows, to: 0 }] } else { Vec::new() };
         self.prefill(&mut [(placement, tokens)], logit_rows, taps, pool)?;
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
     }
@@ -655,7 +694,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
     fn packed_limits(&self) -> Option<Limits> {
         let rows = self.sizes.prefill.rows;
-        Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: self.drafts().then_some(TAP_ROWS) })
+        Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: self.dflash().then_some(TAP_ROWS) })
     }
     /// A unit has room for the page tables of [`Sizes::slots`] full sequences, and no more sequences than that exist.
     fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placement, DraftState>], pool: &RefPagePool,
@@ -671,6 +710,9 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         self.update_drafter(&updates)?;
         for (seq, segment) in sequences.iter_mut().zip(&segments).filter(|(seq, segment)| seq.neural && segment.tap_rows > 0) {
             seq.draft.extend(segment.start, seq.next);
+        }
+        if self.engine.has_mtp() {
+            for seq in sequences.iter_mut().filter(|s| s.neural) { seq.draft.extend(seq.start, seq.next); }
         }
         let logits = self.logits(members)?;
         prefill_packing::finish_members(members,
@@ -688,11 +730,19 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        ensure!(!speculative || self.drafts(), "GLM-5.4 has no drafter");
-        self.decode(sequences, pool).map(Some)
+        ensure!(!speculative || self.engine.has_mtp() || self.dflash(), "GLM-5.4 has no drafter");
+        self.step(sequences, pool, false, speculative && self.engine.has_mtp()).map(Some)
     }
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        let logits = self.decode(sequences, pool)?;
+        let logits = self.step(sequences, pool, false, false)?;
+        if self.engine.has_mtp() {
+            let mut first = 0;
+            self.commit_mtp(sequences.iter().map(|(p, tokens)| {
+                let start = first;
+                first += tokens.len();
+                (&**p, p.len, start, *tokens)
+            }))?;
+        }
         for (placement, tokens) in sequences {
             placement.len += tokens.len();
             self.window.borrow_mut().commit(placement.slot, placement.len)?;
@@ -712,14 +762,38 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
 
     fn prefill_draft(&self, placement: &Placement, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut DraftState) -> Result<()> {
         ensure!(!chunk.is_empty() && placement.len == start + chunk.len(), "the drafter's rows end elsewhere than the prompt");
+        if self.engine.has_mtp() {
+            draft.extend(start, next);
+            return Ok(());
+        }
         let rows = chunk.len().min(TAP_ROWS);
         self.update_drafter(&(0..rows).map(|row| ContextRow { tap_row: row, slot: placement.slot, position: placement.len - rows + row }).collect::<Vec<_>>())?;
         draft.extend(start, next);
         Ok(())
     }
 
-    fn draft(&self, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+    fn draft(&self, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming, selector: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
         let started = std::time::Instant::now();
+        if self.engine.has_mtp() {
+            let mut out = vec![Vec::new(); sequences.len()];
+            let mut spans = Vec::new();
+            let mut anchors = Vec::new();
+            let mut members = Vec::new();
+            for (i, seq) in sequences.iter().enumerate().filter(|(_, s)| s.depth > 0) {
+                let p = seq.placement;
+                ensure!(seq.seq.ready && p.len > 0, "missing native MTP context");
+                members.push(i);
+                anchors.push(seq.seq.anchor.context("no native MTP anchor")?);
+                spans.push(Span { slot: p.slot, start: p.len - 1, rows: seq.depth, pages: &p.pages, rope: &p.rope });
+            }
+            if let Some(depth) = spans.iter().map(|s| s.rows).max() {
+                let drafts = self.guarded(|host| self.engine.mtp_chain(host, &spans, &anchors, selector))?;
+                for (i, tokens) in members.into_iter().zip(drafts) { out[i] = tokens; }
+                timing.steps += depth;
+            }
+            timing.seconds += started.elapsed().as_secs_f64();
+            return Ok(out);
+        }
         self.guarded(|host| {
             let draft = host.drafter.as_ref().context("GLM-5.4 has no drafter")?;
             let mut wanted = Vec::new();
@@ -772,15 +846,27 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     fn configure_draft_scores(&self, traced: bool, scored: bool) {
         if let Some(drafter) = &self.host.borrow().drafter { drafter.common.set_selector_readback(traced, scored); }
     }
-    fn draft_head<'d>(&self, draft: &'d DraftState) -> Option<&'d [f32]> { Some(&draft.confidence) }
+    fn draft_head<'d>(&self, draft: &'d DraftState) -> Option<&'d [f32]> {
+        (!self.engine.has_mtp()).then_some(draft.confidence.as_slice())
+    }
 
     fn accept(&self, verified: &mut [Verified<'_, Placement, DraftState, ()>], _: bool) -> Result<()> {
+        if self.engine.has_mtp() {
+            // Include target-only probes and completed turns: either can publish a snapshot.
+            // The shared scheduler may have advanced placement.len while emitting.
+            for seq in verified.iter() {
+                ensure!(seq.kept.is_none_or(|(n, _)| n <= seq.rows.len()), "invalid native MTP verify commit");
+            }
+            self.commit_mtp(verified.iter().filter_map(|seq| seq.kept.map(|(keep, _)|
+                (&*seq.placement, seq.start, seq.first_row, &seq.rows[..keep]))))?;
+        }
         let mut rows = Vec::new();
         for seq in verified.iter_mut() {
             let keep = seq.kept.map_or(0, |(rows, _)| rows);
             ensure!(keep <= seq.rows.len(), "{keep} rows kept of {}", seq.rows.len());
             seq.placement.len = seq.start + keep;
             self.window.borrow_mut().commit(seq.placement.slot, seq.placement.len)?;
+            if self.engine.has_mtp() { continue; }
             let Some((keep, _)) = seq.neural_kept() else { continue };
             rows.extend((0..keep).map(|row| ContextRow { tap_row: seq.first_row + row, slot: seq.placement.slot, position: seq.start + row }));
         }
@@ -830,6 +916,22 @@ mod tests {
     use cuteafd_loader_glm54::families::glm54::{testing, GlmLoopConfig, WindowPages};
 
     const LIMITS: PrefillLimits = PrefillLimits { rows: 128, waves: 2, logit_rows: 64 };
+
+    #[test]
+    fn native_mtp_keeps_the_last_full_page_private() {
+        let mut pool = RefPagePool::parity(12, PAGE_ROWS, 0);
+        let source = Placement { pages: pool.alloc(3).unwrap(), len: 2 * PAGE_ROWS, ..Default::default() };
+        let shared = pool.fork(&source.pages, source.len, 2).unwrap();
+        assert!(check_append(&source, 1, &pool, false).is_ok());
+        assert!(check_append(&source, 1, &pool, true).is_err());
+        pool.release(&shared.pages);
+        let (pages, copies) = pool.fork_writable(&source.pages, source.len, 3, source.len - 1).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].from, copies[0].to, copies[0].rows), (source.pages[1], pages[1], PAGE_ROWS));
+        assert_eq!(source.pages[0], pages[0]);
+        let resumed = Placement { pages, len: source.len, ..Default::default() };
+        for placement in [&source, &resumed] { check_append(placement, 1, &pool, true).unwrap(); }
+    }
 
     fn jobs(set: &Rowset<'_>) -> Vec<(Range<usize>, Job)> {
         let rope = RopePositions::default();

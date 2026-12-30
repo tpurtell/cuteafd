@@ -27,6 +27,9 @@ pub struct OpenPages<'a> {
 }
 
 impl<'a> OpenPages<'a> {
+    /// Retain the storage when registering ranges for host prefix copies.
+    pub fn allocation(&self) -> &Rc<Allocation<'a>> { &self.rows }
+
     /// Allocates an open-page BF16 staging buffer for `staging` on `device` without binding live
     /// seal programs (also used by `CardPages::new` and CPU fixture tests).
     pub fn allocate(device: Device<'a>, family: &'static str, staging: BmsStaging) -> Result<Self> {
@@ -168,6 +171,11 @@ impl<'a> CardPages<'a> {
     pub fn slots(&self, decode: bool) -> Result<Buffer> {
         let split = self.decode_rows * 4;
         if decode { view(self.slots.buffer, 0, split) } else { view(self.slots.buffer, split, self.slots.buffer.bytes - split) }
+    }
+
+    /// The serial draft pass borrows the target list on the same stream.
+    pub fn seal_list(&self, list: usize) -> Result<Buffer> {
+        self.lists.get(list).map(|(_, allocation)| allocation.buffer).with_context(|| format!("no seal list {list}"))
     }
 
     fn sealer(&self, list: usize) -> Result<&ProgramSealer<'a>> { self.sealers.get(list).with_context(|| format!("no seal list {list}")) }

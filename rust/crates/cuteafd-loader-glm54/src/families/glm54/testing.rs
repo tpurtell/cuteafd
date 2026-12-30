@@ -435,6 +435,7 @@ pub fn dense_programs_of_with(cfg: &GlmLoopConfig, extra: &[&str]) -> Value {
         }
     };
     let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    exact.insert((2 * cfg.hidden, cfg.hidden));
     for (k, n) in exact {
         add(&format!("draft_bf16_k{k}_n{n}"), 4096, &list(&["x", "w", "out"]), 1, json!({}),
             json!({"width":k,"outputs":n,"output_dtype":"torch.bfloat16","reduction":"ordered_k16","tiles_by_rows":[[16,1,4,16,64,6]]}));

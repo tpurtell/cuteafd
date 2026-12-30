@@ -138,10 +138,20 @@ impl RoutedBank {
     /// Every single allocation of the scratch on one card for batches of up to `rows` rows.
     pub fn card_scratch_for_rows(&self, rows: usize) -> Result<Vec<u64>> {
         ensure!((1..=self.rows).contains(&rows), "card expert rows {rows} outside 1..={}", self.rows);
+        Ok(self.card_scratch_layout(rows)?.0.requests())
+    }
+
+    /// The native draft is a second execution lane. Keep each allocation's inventory name.
+    pub(super) fn card_scratch_receipts(&self) -> Result<Vec<(String, u64)>> {
+        let (layout, capacities) = self.card_scratch_layout(self.rows)?;
+        Ok(Exl3WorkspaceLayout::rtx_receipts(layout.owners.iter().map(|o| (o.name.as_str(), o.bytes)), &capacities)?)
+    }
+
+    fn card_scratch_layout(&self, rows: usize) -> Result<(Exl3WorkspaceLayout, Vec<u32>)> {
         let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let manifests = load_installed_manifests(&self.card_dir(), &capacities, PROGRAMS)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
-        Ok(Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.requests())
+        Ok((Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?, capacities))
     }
 
     /// Balanced `#1520` / `#1567` startup fill across GLM-5.4's non-pinned routed layers, prioritizing

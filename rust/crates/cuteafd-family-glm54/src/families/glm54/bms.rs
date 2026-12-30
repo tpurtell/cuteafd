@@ -3,6 +3,12 @@
 //! history bank and in every window bank, whose pages have ids of their own.
 //!
 //! As for GLM-5.3: one GPU, no graphs, one prefill unit at a time, and no step crosses the end of a page.
+use std::rc::Rc;
+use cuteafd_core::BmsStaging;
+use crate::shared::{
+    bms_kernels::{bind_mla, staging_slot_stride, MlaPrograms, MlaSealLayer, ProgramSealer, RankSealer, SealPages},
+    bms_seal::seal_commits, memory::device::{Allocation, Stream}, prefix::view,
+};
 use super::window::WindowPool;
 use crate::shared::{
     bms_mla::{bms::page_programs, open_pages::{unit_seals, unit_slots, CardPages, Setup}},
@@ -24,6 +30,44 @@ pub fn check(cfg: &GlmLoopConfig, gpus: usize, waves: usize, decode_rows: usize)
     ensure!(waves == 1, "GLM-5.4 prefills one unit at a time with {kv} KV: PREFILL_WAVES=1, not {waves}");
     ensure!(decode_rows <= PAGE_ROWS, "GLM-5.4 decodes up to {PAGE_ROWS} rows a step with {kv} KV, not {decode_rows}");
     Ok(())
+}
+
+/// A native predictor owns one open page per slot, plus one per prefix mark.
+/// Its committed frontier trails the target by a row. Never seal it with the target.
+pub(super) struct Draft<'a> {
+    sealer: ProgramSealer<'a>,
+    pub open: OpenPages<'a>,
+    // The sealer stores raw addresses. Retain each owner until the sealer drops.
+    _bank: Rc<Allocation<'a>>,
+    _target: Rc<Bms<'a>>,
+    _stream: Rc<Stream<'a>>,
+}
+
+impl<'a> Draft<'a> {
+    /// The target and predictor run serially on this stream, so they can use
+    /// the same upload list, slot table and launch-row storage.
+    pub fn bind(target: &Rc<Bms<'a>>, stream: &Rc<Stream<'a>>, programs: &Programs<'a>, cfg: &GlmLoopConfig,
+        layout: &CacheLayout, unit_rows: usize, staging: BmsStaging, records: Rc<Allocation<'a>>) -> Result<Self> {
+        let device = stream.device;
+        ensure!(staging.layers == 1 && staging.channels == cuteafd_core::KV_BMS_MLA_CHANNELS, "invalid MTP BMS shape");
+        let open = OpenPages::allocate(device, "GLM-5.4 MTP", staging)?;
+        let names = page_programs("glm54", cfg.kv_cache, [true]);
+        let owner = names.first().context("missing native MTP seal programs")?.owner;
+        ensure!(owner.page().stride() == layout.page_bytes, "native MTP BMS record size mismatch");
+        let names = names.into_iter().map(|p| p.name).collect::<Vec<_>>().try_into()
+            .map_err(|_| anyhow::anyhow!("invalid MTP BMS program set"))?;
+        let MlaPrograms { seals, .. } = bind_mla(device, programs, &names, owner, unit_rows)?;
+        // The arena allocation has a rounded tail. Only complete bank pages belong to the sealer.
+        let bank = view(records.buffer, 0, layout.bank(0).len())?;
+        let layer = MlaSealLayer { staging: open.bank(0)?.ptr, rows: target.pages.launch_rows.buffer.ptr, bank };
+        // SAFETY: this object retains every allocation and the stream. The engine
+        // drains it before dropping the predictor and target's shared list.
+        let rank = unsafe { RankSealer::mla(device, stream.raw, seals, target.pages.seal_list(0)?,
+            staging_slot_stride(staging)?, vec![Some(layer)], SealPages::Whole { pool_rows: PAGE_ROWS })? };
+        Ok(Self { sealer: ProgramSealer::new(vec![rank]), open, _bank: records, _target: target.clone(), _stream: stream.clone() })
+    }
+
+    pub fn seal(&self, seals: &[BmsSeal]) -> Result<()> { seal_commits(&self.sealer, seals) }
 }
 
 /// The seals of a prefill unit in the history banks and in the windows.

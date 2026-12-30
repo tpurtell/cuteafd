@@ -24,7 +24,7 @@ use cuteafd_loader_placement::{formats::{fitq2::PhysicalPart, trellis_core::Core
 use std::{collections::BTreeMap, ops::Range};
 
 /// Host bytes read at a time.
-const WINDOW: usize = 16 << 20;
+const WINDOW: usize = cuteafd_loader_glm54::families::glm54::mtp::EXACT_WINDOW;
 
 /// The region of a weight operand.
 pub fn region(cfg: &GlmLoopConfig, weight: Weight) -> String {
@@ -114,19 +114,19 @@ impl Fill {
 
 /// Everything that fills the regions of `card` but the encoded matrices.
 pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: usize, gpus: usize) -> Result<Vec<Fill>> {
+    let encoded = card.staging.iter().flat_map(|matrix| matrix.arena_regions()).chain(card.plain8_rot64.iter().flat_map(|matrix| matrix.arena_regions())).map(|(name, _)| name)
+        .collect::<std::collections::BTreeSet<_>>();
+    exact_fills(catalog, view, gpu, gpus, card.arena.views().iter()
+        .filter(|(name, _)| !encoded.contains(*name)).map(|(name, extent)| (name, extent.bytes())))
+}
+
+fn exact_fills<'r>(catalog: &Catalog, view: &CheckpointView, gpu: usize, gpus: usize,
+    regions: impl Iterator<Item = (&'r String, usize)>) -> Result<Vec<Fill>> {
     let cfg = &catalog.cfg;
     let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
     let part = |name: &str| PhysicalPart::from_record(manifest.records.get(name).with_context(|| format!("the package lacks {name}"))?, "data");
-    let encoded = card
-        .staging
-        .iter()
-        .flat_map(|matrix| matrix.arena_regions())
-        .chain(card.plain8_rot64.iter().flat_map(|matrix| matrix.arena_regions()))
-        .map(|(name, _)| name)
-        .collect::<std::collections::BTreeSet<_>>();
     let mut out = Vec::new();
-    for (region, extent) in card.arena.views() {
-        if encoded.contains(region) { continue; }
+    for (region, extent) in regions {
         if region == "cos_sin" { out.push(Fill::Angles); continue; }
         if let Some(tensor) = region.strip_suffix(KV_B[0]).and_then(|name| name.strip_suffix('.')) {
             let heads = cfg.heads / gpus;
@@ -144,7 +144,7 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
             let found = catalog.get(&tensor)?;
             let element = match &found.stored {
                 Stored::Exact(dtype) => if *dtype == cuteafd_core::DType::F32 { 4 } else { 2 },
-                Stored::Int8Row | Stored::Decoded { .. } => { out.push(Fill::Rows { tensor }); at = extent.bytes(); continue; }
+                Stored::Int8Row | Stored::Decoded { .. } => { out.push(Fill::Rows { tensor }); at = extent; continue; }
                 Stored::Fitq { .. } | Stored::Plain8Rot64 | Stored::NativeVisionFq6 { .. } | Stored::Fp8 => {
                     bail!("{tensor} is encoded and has no region of its own")
                 }
@@ -164,7 +164,7 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
             out.push(Fill::Slice { region: region.clone(), at, part: part(&tensor)?, stride, rows, columns });
             at += bytes;
         }
-        ensure!(at == extent.bytes(), "{region}: {at} bytes for a region of {}", extent.bytes());
+        ensure!(at == extent, "{region}: {at} bytes for a region of {}", extent);
     }
     Ok(out)
 }
@@ -207,8 +207,12 @@ pub mod push;
 
 /// Reads what [`fills`] lists and writes it to `sink`. `context` is the number of positions of the RoPE table.
 pub fn stage(view: &CheckpointView, cfg: &GlmLoopConfig, fills: &[Fill], context: usize, sink: &mut impl Fitq2ArenaSink) -> Result<()> {
+    stage_window(view, cfg, fills, context, sink, Vec::new())
+}
+
+fn stage_window(view: &CheckpointView, cfg: &GlmLoopConfig, fills: &[Fill], context: usize, sink: &mut impl Fitq2ArenaSink,
+    mut window: Vec<u8>) -> Result<()> {
     let mut reader = Fitq2SourceReader::new(view.snapshot());
-    let mut window = Vec::new();
     for fill in fills {
         match fill {
             Fill::Slice { region, at, part, stride, rows, columns } => {
@@ -352,3 +356,7 @@ impl<'a> Matrices<'a> for Weights<'a> {
 #[cfg(test)]
 #[path = "weights_tests.rs"]
 mod tests;
+
+
+#[path = "weights_mtp.rs"]
+pub mod mtp;

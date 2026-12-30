@@ -100,7 +100,7 @@ impl Planned {
         let draft = args.draft.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home,
             context_slots: draft::resolve_context_slots(args.draft_sequences, args.max_sequences, args.draft_context_slots)?,
             sequences: args.draft_sequences, fp8: args.draft_fp8, kv_cache: args.draft_kv_cache, sms: *sms.last().context("a card")? as usize })).transpose()?;
-        admission::gather(&FactsRequest { checkpoint: &checkpoint, launch, cards: machine.cards, sparks: machine.sparks,
+        let request = FactsRequest { checkpoint: &checkpoint, launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
@@ -108,7 +108,11 @@ impl Planned {
             prefix_min_tokens: Some(args.prefix.prefix_cache_min_tokens as u64), replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()),
-            kv_tier: args.prefix.kv_tier.into_plan_mode() })
+            kv_tier: args.prefix.kv_tier.into_plan_mode() };
+        match args.native_depth() {
+            Some(depth) => admission::gather_mtp(&request, depth),
+            None => admission::gather(&request),
+        }
     }
 
     fn admit(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, inputs: Glm54Inputs, replies: SparkReplyFormats) -> Result<Self> {
@@ -216,7 +220,7 @@ impl Planned {
     pub fn taps(&self) -> &[usize] { self.inputs.draft.as_ref().map_or(&[], |draft| draft.drafter.taps.boundaries()) }
 
     /// Tokens the drafter offers for a step.
-    pub fn drafts(&self) -> Option<usize> { self.inputs.draft.as_ref().map(|draft| draft.drafter.config.drafts()) }
+    pub fn drafts(&self) -> Option<usize> { self.inputs.native_draft().map(|mtp| mtp.depth).or_else(|| self.inputs.draft.as_ref().map(|draft| draft.drafter.config.drafts())) }
 
     pub fn sizes(&self) -> Result<Sizes> {
         let shape = &self.launch.shape;
@@ -253,6 +257,14 @@ impl Planned {
         if args.expert_swap_boundary.is_enabled() {
             routed::expert_swap_unqualified_warning(args.expert_swap_boundary, self.inputs.sparks).emit();
         }
+        if let Some(mtp) = self.inputs.native_draft() {
+            cuteafd_core::unqualified_work::warn_unqualified_work(
+                "glm54_native_mtp", ID,
+                &format!("gpus={} sparks={} kv={} depth={} graphs={}", shape.gpus, self.inputs.sparks,
+                    self.launch.catalog.cfg.kv_cache, mtp.depth, args.decode_graphs),
+                "native NextN awaits live memory, graph replay and lossless qualification (#1216)",
+            );
+        }
         if self.launch.catalog.has_native_non128() {
             cuteafd_core::unqualified_work::warn_unqualified_work(
                 "fitq2_native_non128",
@@ -275,7 +287,7 @@ impl Planned {
             .value("decode-graphs", args.decode_graphs)
             .value("max-context-tokens", self.admitted.solved.served_context())
             .value("mla-kv-cache", self.launch.catalog.cfg.kv_cache)
-            .value("speculator", if args.draft.is_some() { "dflash2" } else { "off" })
+            .value("speculator", if self.inputs.native_draft().is_some() { "mtp" } else if args.draft.is_some() { "dflash2" } else { "off" })
             .publish();
         ResolvedSettings::placement(placement).publish();
         cuteafd_bench::context::set_kv(placement.pool_tokens, placement.max_pool_tokens_no_onboard, placement.pool_tokens / self.inputs.page_rows(),
@@ -361,7 +373,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let (launch, prefill) = open(args, &view, &sms)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
-    let wanted = launch.program_set();
+    let wanted = if args.native_depth().is_some() { launch.program_set_with_mtp()? } else { launch.program_set() };
     let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, "fitq2", |_| &wanted)?;
     let preweight = if launch.bank.sparks == 0 {
         SparkPreweight::empty_for_zero_expert_ranks()
@@ -466,6 +478,11 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         link,
     )?;
     host.usage = planned.usage(args, &library)?;
+    if planned.inputs.native_draft().is_some() {
+        engine.load_mtp(&programs, &planned.launch, &planned.inputs, solved, args.draft_length)?;
+        let placed = if ids.len() == 2 { report::Placement::Split } else { report::Placement::Whole };
+        report::publish(report::from_plan(report::Kind::Mtp, placed, 0, &ids, solved, |a| a.id.starts_with("glm54.mtp."))?);
+    }
     if let Some(draft) = &planned.inputs.draft {
         let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, args.decode_graphs, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;
         host.drafter = Some(drafter);

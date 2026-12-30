@@ -1,7 +1,7 @@
 //! GLM-5.4 in the prefix cache. History pages are shared by reference, as for GLM-5.3. The second cycle's window
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
-use super::{engine::Cache, owners::Owner, window::WindowPool};
+use super::{engine::{Cache, mtp::MtpCache}, owners::Owner, window::WindowPool};
 use crate::shared::{bms_kernels::copy_open_page, bms_mla::open_pages::page_parts, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsPageLayout, KvRecords, KvSplit, PrefixIdentity};
@@ -90,6 +90,7 @@ pub struct Prefix<'a> {
     copies: PrefixCopies<'a>,
     /// By GPU, as are the snapshots, if any.
     caches: Vec<Cache<'a>>,
+    pub(super) mtp: Option<MtpCache<'a>>,
     marks: Vec<Rc<Allocation<'a>>>,
     window: Rc<RefCell<WindowPool>>,
     mark_pages: usize,
@@ -132,8 +133,20 @@ impl<'a> Prefix<'a> {
         let bms = cfg.kv_cache.bms_page(cfg.qk_rope_head_dim, PAGE_ROWS);
         ensure!(bms.is_some() == open.is_some() && bms.is_none_or(|page| page.stride() == layout.page_bytes), "GLM-5.4's pages differ from their KV format");
         let split = if caches.len() == 1 { KvSplit::Whole } else { KvSplit::Tokens { ranks: caches.len() } };
-        Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots, open_at: open.map(|(at, _)| at), bms,
+        Ok(Self { copies, caches, marks, mtp: None, window, mark_pages, mark_bytes, slots, open_at: open.map(|(at, _)| at), bms,
             identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), readers })
+    }
+
+    pub(crate) fn with_mtp(mut self, mtp: Option<MtpCache<'a>>) -> Result<Self> {
+        if let Some(state) = &mtp {
+            ensure!(self.bms.is_some() == state.open.is_some() && state.banks.len() == self.caches.len()
+                && state.open.as_ref().is_none_or(|open| open.staging.slots == state.slots + self.slots && open.staging.layers == 1)
+                && (state.slots + self.slots) * state.pitch == state.pending.buffer.bytes, "native MTP prefix layout mismatch");
+            let draft = cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, self.identity.kv);
+            self.identity = self.identity.with_draft(Some(draft)).with_geometry(&[state.pitch as u64]);
+        }
+        self.mtp = mtp;
+        Ok(self)
     }
 
     /// The prefix cache over these, with the part in main memory that `args` ask for. It has to go before this does.
@@ -153,6 +166,7 @@ impl<'a> Prefix<'a> {
         let (layout, library) = (self.layout(), self.readers[0].device.library);
         let kv_tier_mode = args.kv_tier.into_mode();
         let (host, reported_bytes) = if kv_tier_mode.uses_spark() {
+            ensure!(self.mtp.is_none(), "native MTP banks cannot be exported through Spark KV tiering");
             let spark_spec = spark_spec.context(
                 "GLM-5.4 KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
             )?;
@@ -203,7 +217,13 @@ impl<'a> Prefix<'a> {
 
     /// What the host tier copies from and to (KV + index caches and positional mark arenas).
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
-        self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect()
+        let mut owners: Vec<_> = self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect();
+        if let Some(mtp) = &self.mtp {
+            owners.extend(mtp.banks.iter().flatten().cloned());
+            owners.push(mtp.pending.clone());
+            if let Some(open) = &mtp.open { owners.push(open.allocation().clone()); }
+        }
+        owners
     }
 
     /// KV + indexer page allocations only (4 KiB dma-buf exportable under `KV_TIER=spark|spark-ddr5`).
@@ -243,8 +263,23 @@ impl<'a> Prefix<'a> {
                 copies.push(if capture { (gpu, saved, live) } else { (gpu, live, saved) });
             }
         }
+        if let Some(mtp) = &self.mtp {
+            ensure!(slot < mtp.slots, "native MTP prefix slot outside admission");
+            let live = view(mtp.pending.buffer, slot * mtp.pitch, mtp.pitch)?;
+            let saved = view(mtp.pending.buffer, (mtp.slots + mark.0 as usize) * mtp.pitch, mtp.pitch)?;
+            copies.push(if capture { (0, saved, live) } else { (0, live, saved) });
+        }
         // SAFETY: this owner holds both allocations and the streams that the copies are ordered against.
         unsafe { self.copies.copy_d2d(&copies)? };
+        if let Some(mtp) = &self.mtp {
+            if let Some(open) = &mtp.open {
+                let saved = open.slot(mtp.slots + mark.0 as usize)?;
+                // SAFETY: both views belong to this prefix's single-rank staging owner.
+                // The committed draft can have 63 open rows even at a full target page.
+                unsafe { copy_open_page(&self.copies, self.readers[0].device.library, 0, open.segment(),
+                    open.slot(slot)?, saved, len.saturating_sub(1), capture)?; }
+            }
+        }
         for (gpu, open) in self.caches.iter().enumerate().filter_map(|(gpu, cache)| Some((gpu, cache.open.as_ref()?))) {
             let saved = view(self.mark(gpu, mark)?, self.open_at.context("GLM-5.4's snapshots have no open page")?, open.segment().bytes())?;
             // SAFETY: as above. Rows of the page behind `len` are zero in the snapshot.
@@ -272,6 +307,25 @@ impl<'a> Prefix<'a> {
                 Region::Records => format!("cycle 1 layer {n} records"),
                 Region::Keys => format!("index {} keys", n - layout.banks),
             }, buffers));
+        }
+        // The last record is provisional. Only its target hidden is part of the committed state.
+        if let Some(mtp) = self.mtp.as_ref().filter(|_| placement.len > 0) {
+            let committed = placement.len - 1;
+            for (bank, (region, stride)) in [(Region::Records, layout.page_bytes), (Region::Keys, layout.index_page_bytes)].into_iter().enumerate() {
+                let mut buffers = Vec::new();
+                for (n, &page) in placement.pages[..committed.div_ceil(PAGE_ROWS)].iter().enumerate() {
+                    let (gpu, page) = self.place(page);
+                    for (at, bytes) in row_parts(layout, region, (committed - n * PAGE_ROWS).min(PAGE_ROWS), self.bms) {
+                        buffers.push((gpu, view(mtp.banks[gpu][bank].buffer, page * stride + at, bytes)?));
+                    }
+                }
+                parts.push((["native MTP records", "native MTP index"][bank].to_owned(), buffers));
+            }
+            if let Some(open) = mtp.open.as_ref().filter(|_| committed % PAGE_ROWS != 0) {
+                let bytes = committed % PAGE_ROWS * open.segment().bytes() / PAGE_ROWS;
+                parts.push(("native MTP open page".to_owned(), vec![(0, view(open.slot(placement.slot)?, 0, bytes)?)]));
+            }
+            parts.push(("native MTP pending".to_owned(), vec![(0, view(mtp.pending.buffer, placement.slot * mtp.pitch, mtp.pitch)?)]));
         }
         let window = self.window.borrow();
         for bank in layout.looped.clone() {
@@ -302,8 +356,9 @@ impl PrefixFamily for Prefix<'_> {
         FamilyLayout {
             page_rows: PAGE_ROWS,
             pages: layout.history_pages * gpus,
-            page_bytes: layout.page_stride() + layout.index_page_stride(),
-            mark_bytes: self.mark_bytes * gpus,
+            page_bytes: layout.page_stride() + layout.index_page_stride() + self.mtp.as_ref().map_or(0, |_| layout.page_bytes + layout.index_page_bytes),
+            mark_bytes: self.mark_bytes * gpus + self.mtp.as_ref().map_or(0, |mtp|
+                mtp.pitch + mtp.open.as_ref().map_or(0, |open| open.segment().bytes())),
             draft_bytes: 0,
             draft_page_bytes: 0,
             rule: ReuseRule::EXACT,
@@ -317,13 +372,15 @@ impl PrefixFamily for Prefix<'_> {
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
         if layout.mark_bytes > 0 && layout.draft_bytes == 0 && layout.draft_page_bytes == 0 {
-            cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
-                "glm54",
-                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-                PAGE_ROWS as u16,
-                layout.page_owners == PageOwners::Parity,
-                false,
-            )
+            let kind = cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks;
+            let parity = layout.page_owners == PageOwners::Parity;
+            if self.mtp.is_some() {
+                cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_host_ddr5(
+                    "glm54", kind, PAGE_ROWS as u16, parity, false)
+            } else {
+                cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+                    "glm54", kind, PAGE_ROWS as u16, parity, false)
+            }
         } else {
             cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
                 "glm54",
@@ -348,7 +405,13 @@ impl PrefixFamily for Prefix<'_> {
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
 
     /// A page of BMS records is written once more when it is full, so nobody shares an open one.
-    fn write_frontier(&self, len: usize) -> usize { if self.open_at.is_some() { cuteafd_core::bms_write_frontier(len) } else { len } }
+    fn write_frontier(&self, len: usize) -> usize {
+        let frontier = len.saturating_sub(usize::from(self.mtp.is_some()));
+        if self.open_at.is_some() { cuteafd_core::bms_write_frontier(frontier) } else { frontier }
+    }
+
+    // Even a full NextN page depends on the following token. Share by allocation generation.
+    fn host_pages_by_tokens(&self) -> bool { self.mtp.is_none() }
 
     fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
         // Behind the frontier, rows of the window may be gone.
@@ -374,10 +437,17 @@ impl PrefixFamily for Prefix<'_> {
         if copy.rows > PAGE_ROWS || from.max(to) >= layout.history_pages {
             return Err("GLM-5.4 page tail past the pool".into());
         }
-        let copies = page_places(layout, from).zip(page_places(layout, to)).flat_map(|((region, from, _), (_, to, _))| {
+        let mut copies = page_places(layout, from).zip(page_places(layout, to)).flat_map(|((region, from, _), (_, to, _))| {
             let base = match region { Region::Records => cache.records(), Region::Keys => cache.keys() };
             row_parts(layout, region, copy.rows, self.bms).into_iter().map(move |(at, bytes)| Ok((gpu, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
         }).collect::<Result<Vec<_>>>()?;
+        if let Some(mtp) = &self.mtp {
+            for (bank, (region, stride)) in mtp.banks[gpu].iter().zip([(Region::Records, layout.page_bytes), (Region::Keys, layout.index_page_bytes)]) {
+                for (at, bytes) in row_parts(layout, region, copy.rows, self.bms) {
+                    copies.push((gpu, view(bank.buffer, to * stride + at, bytes)?, view(bank.buffer, from * stride + at, bytes)?));
+                }
+            }
+        }
         // SAFETY: as in `move_window`; the cache holds a reference to both pages.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
     }
@@ -386,14 +456,32 @@ impl PrefixFamily for Prefix<'_> {
 
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
         let (gpu, page) = self.place(page);
-        page_places(self.cache_layout(), page).map(|place| self.range(gpu, place)).collect()
+        let layout = self.cache_layout();
+        let mut ranges: Vec<_> = page_places(layout, page).map(|place| self.range(gpu, place)).collect();
+        if let Some(mtp) = &self.mtp {
+            for (bank, bytes) in mtp.banks[gpu].iter().zip([layout.page_bytes, layout.index_page_bytes]) {
+                ranges.push(DeviceRange { addr: bank.buffer.ptr as u64 + (page * bytes) as u64, bytes });
+            }
+        }
+        ranges
     }
 
     fn page_device(&self, page: u32) -> Option<u8> { (self.caches.len() > 1).then_some((page & 1) as u8) }
 
     /// Every GPU's own window pages.
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
-        self.marks.iter().map(|marks| DeviceRange { addr: marks.buffer.ptr as u64 + slot.0 as u64 * self.mark_bytes as u64, bytes: self.mark_bytes }).collect()
+        let mut ranges: Vec<_> = self.marks.iter().map(|marks| DeviceRange {
+            addr: marks.buffer.ptr as u64 + slot.0 as u64 * self.mark_bytes as u64, bytes: self.mark_bytes }).collect();
+        if let Some(mtp) = &self.mtp {
+            let offset = (mtp.slots + slot.0 as usize) * mtp.pitch;
+            ranges.push(DeviceRange { addr: mtp.pending.buffer.ptr as u64 + offset as u64, bytes: mtp.pitch });
+            if let Some(open) = &mtp.open {
+                let bytes = open.segment().bytes();
+                let offset = (mtp.slots + slot.0 as usize) * bytes;
+                ranges.push(DeviceRange { addr: open.allocation().buffer.ptr as u64 + offset as u64, bytes });
+            }
+        }
+        ranges
     }
 }
 

@@ -65,7 +65,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
 
 pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.engine.check()?;
-    args.engine.draft_length.report_inactive(args.engine.draft.is_some());
+    args.engine.draft_length.report_inactive(args.engine.draft.is_some() || args.engine.native_depth().is_some());
     let api = args.api.load()?;
     let snapshot = args.engine.snapshot.clone();
     let encoding = ModelEncoding::Glm(Arc::new(GlmEncoding::from_snapshot(&snapshot)?.with_thinking_off(args.thinking_off)));

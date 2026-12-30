@@ -625,6 +625,9 @@ fn fused_stock_fitq2_experts_and_encoded_loop_indexer_open_and_stage() {
     assert_eq!(catalog.expert(3, 0, Operand::Down).unwrap().shape, [6144, 2048]);
     assert_eq!(catalog.layer(0, Operand::IndexK).unwrap().stored, Stored::Exact(DType::Bf16));
     assert_eq!(catalog.layer(26, Operand::IndexK).unwrap().stored, Stored::Fitq { code: 4 });
+    assert!(matches!(catalog.layer(78, Operand::IndexK).unwrap().stored, Stored::Fitq { .. }));
+    let error = mtp::MtpStaging::open(&view, 0, 1, ExpertTileOrder::InputMajor).unwrap_err();
+    assert!(error.to_string().contains("exact BF16 IndexK"), "{error}");
     assert_eq!(catalog.layer(26, Operand::IndexQ).unwrap().stored, Stored::Fitq { code: 4 });
 
     for ranks in [1, 2] {
@@ -640,4 +643,45 @@ fn fused_stock_fitq2_experts_and_encoded_loop_indexer_open_and_stage() {
         ExpertTileOrder::InputMajor).unwrap();
     assert_eq!((plan.experts, plan.hidden, plan.global_intermediate, plan.local_intermediate), (256, 6144, 2048, 512));
     plan.verify_accounting().unwrap();
+}
+
+#[test]
+fn native_mtp_stages_only_the_physical_draft_layer() -> anyhow::Result<()> {
+    let open = |rank, cards| mtp::MtpStaging::open(package(), rank, cards, ExpertTileOrder::InputMajor);
+    assert!(open(2, 2).is_err());
+    for (rank, cards) in [(0, 1), (0, 2), (1, 2)] {
+        let plan = open(rank, cards)?;
+        assert_eq!((plan.layer, plan.dense.len(), plan.exact.len()), (78, 6, if rank == 0 { 17 } else { 13 }));
+        let prefix = "model.language_model.layers.78.";
+        assert!(plan.exact.iter().all(|part| part.record_name.starts_with(prefix)));
+        for op in [Operand::DraftInput, Operand::DraftEmbeddingNorm, Operand::DraftHiddenNorm, Operand::DraftHeadNorm] {
+            let name = catalog::layer_tensor(&cfg(), 78, op);
+            assert_eq!(plan.arena.views().contains_key(&name), rank == 0);
+        }
+        for part in &plan.dense {
+            assert!(part.record_name.starts_with(prefix));
+            let whole = part.stem.ends_with(".q_a_proj");
+            let input = part.stem.ends_with(".o_proj") || part.stem.ends_with(".down_proj");
+            assert_eq!((part.rank, part.ranks), if whole { (0, 1) } else { (rank, cards) });
+            assert_eq!(part.side == TrellisSide::Input, cards == 2 && input);
+        }
+        assert_eq!(plan.experts.layer_prefix, catalog::routed_prefix(78));
+        assert_eq!((plan.experts.experts, plan.experts.local_intermediate), (256, 2048 / cards));
+        plan.experts.verify_accounting()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn native_mtp_rejects_unbound_bf16_and_mixed_codebook_projections() -> anyhow::Result<()> {
+    for exact in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let draft_q = catalog::layer_tensor(&cfg(), 78, Operand::QA);
+        write_coded(dir.path(), |name| exact && name == draft_q,
+            |name| if name == draft_q { "fq4" } else { "fq6" });
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let error = mtp::MtpStaging::open(&view, 0, 1, ExpertTileOrder::InputMajor).unwrap_err();
+        assert!(error.to_string().contains("QA") && error.to_string().contains("no matching target projection"), "{error}");
+    }
+    Ok(())
 }

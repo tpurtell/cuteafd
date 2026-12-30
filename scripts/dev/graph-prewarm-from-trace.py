@@ -649,22 +649,23 @@ def v41_geometry(shape, allowed, site):
 
 
 
-def glm_request_replays(graph):
+def glm_request_replays(graph, request_cycles=("decode", "verify")):
     """Startup hits and lazy capture misses are not request replay demand."""
     cycles = graph.get("cycles")
-    requests = (sum(int(cycles.get(cycle, 0)) for cycle in ("decode", "verify"))
+    requests = (sum(int(cycles.get(cycle, 0)) for cycle in request_cycles)
                 if cycles is not None else int(graph["count"]))
     return min(int(graph.get("hits", 0)), requests)
 
 
-GLM54_KEY = re.compile(r"Key \{ first: (\d+), rows: (\d+), columns: (\d+) \}")
+GLM54_KEY = re.compile(r"(Key|MtpFirst|MtpReuse|MtpUpdate) \{ first: (\d+), rows: (\d+), columns: (\d+) \}")
 
 
 def glm54_identity(shape):
     match = GLM54_KEY.fullmatch(shape)
-    if not match or int(match[2]) == 0:
+    if (not match or int(match[3]) == 0 or
+            (match[1] in ("MtpReuse", "MtpUpdate") and int(match[4]))):
         raise ValueError(f"invalid GLM-5.4 graph key {shape!r}")
-    return tuple(map(int, match.groups()))
+    return match[1], *map(int, match.groups()[1:])
 
 
 GLM54_DRAFT_BOUNDS = (256, 768, 1536, 2056)
@@ -686,9 +687,10 @@ def glm54_draft_identity(shape):
     return profile, (sequences, bound)
 
 
-def glm54_request_counts(cache, site):
+def glm54_request_counts(cache, site, *, include_prefill=False):
+    names = ("decode", "verify", "prefill") if include_prefill else ("decode", "verify")
     cycles = cache["update_sites"].get(site, {})
-    requests = [cycles[name] for name in ("decode", "verify") if name in cycles]
+    requests = [cycles[name] for name in names if name in cycles]
     return {name: sum(row[name] for row in requests)
             for name in ("hits", "misses", "captures", "evictions", "donor_rekeys", "eager_runs")}
 
@@ -705,6 +707,7 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     if (ranks not in (1, 2) or len(traces) != ranks or spark_ranks is None
             or onboard_layers is None or min(spark_ranks, onboard_layers) < 0):
         raise ValueError("GLM-5.4 needs --ranks 1 or 2, one trace per rank, --spark-ranks and --onboard-layers")
+    native_hits, native = {}, None
     devices, hits, captures = {}, {}, {}
     draft_profile, draft_hits, draft_seen = None, {}, set()
     draft_bytes = 0
@@ -739,20 +742,28 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
             if key in seen:
                 raise ValueError(f"duplicate GLM-5.4 key {key}")
             seen.add(key)
-            _, rows, columns = key
-            geometry = rows, columns
+            phase, _, rows, columns = key
+            geometry = phase, rows, columns
             shares[geometry] = shares.get(geometry, 0) + (graph["capture_bytes"] or 0)
-            replays = glm_request_replays(graph)
-            if columns and replays > 0:
-                hits[geometry] = hits.get(geometry, 0) + replays
-            # A single decode can allocate a page without ever replaying
-            # the key. Count captures only for request-only histories so a
-            # cold startup key (Other) cannot justify another stride.
-            cycles = graph["cycles"]
-            requests = cycles["decode"] + cycles["verify"]
-            if columns and requests == graph["count"] and requests > 0 and graph["captures"] > 0:
-                captures[geometry] = captures.get(geometry, 0) + graph["captures"]
-        if not any(columns for _, columns in shares):
+            cycles = ("decode", "verify", "prefill") if phase == "MtpUpdate" else ("decode", "verify")
+            replays = glm_request_replays(graph, cycles)
+            if phase == "Key":
+                if columns and replays > 0:
+                    hits[rows, columns] = hits.get((rows, columns), 0) + replays
+                # A single decode can allocate a page without ever replaying
+                # the key. Count captures only for request-only histories so a
+                # cold startup key (Other) cannot justify another stride.
+                cycles = graph["cycles"]
+                requests = cycles["decode"] + cycles["verify"]
+                if columns and requests == graph["count"] and requests > 0 and graph["captures"] > 0:
+                    captures[(rows, columns)] = captures.get((rows, columns), 0) + graph["captures"]
+            elif (phase != "MtpFirst" or columns) and replays > 0:
+                native_hits[geometry] = native_hits.get(geometry, 0) + replays
+        has_native = any(phase != "Key" for phase, _, _ in shares)
+        if native is not None and native != has_native:
+            raise ValueError("inconsistent GLM-5.4 native MTP layout across ranks")
+        native = has_native
+        if not any(phase == "Key" and columns for phase, _, columns in shares):
             raise ValueError("missing GLM-5.4 table readers")
         devices[device] = rank, cache, shares
     if not hits:
@@ -761,13 +772,13 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
                for r, c in sorted(hits, key=lambda key: (-hits[key], key))]
     entries.extend(dict(rows=r, columns=c, replay_hits=0, unreplayed_captures=captures[r, c])
                    for r, c in sorted(captures.keys() - hits.keys()))
-    selected = hits.keys() | captures.keys()
-    selected |= {(rows, 0) for rows, _ in selected}
+    selected = {("Key", rows, columns) for rows, columns in hits.keys() | captures.keys()} | set(native_hits)
+    selected |= {(phase, rows, 0) for phase, rows, _ in selected}
     arenas = []
     for device, (rank, cache, shares) in sorted(devices.items()):
         # Key histories can expire. Use cumulative site counters for churn,
         # excluding the Other cycle used by the startup capture pass.
-        counters = glm54_request_counts(cache, "glm54.decode")
+        counters = glm54_request_counts(cache, "glm54.decode", include_prefill=native)
         if not counters["hits"]:
             raise ValueError(f"no GLM-5.4 request replay counters on device {device}")
         arena = dict(device=device, charged_bytes=cache["charged"], level_bytes=cache["level"],
@@ -785,12 +796,16 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
                entries=entries, arenas=arenas)
     if draft_hits:
         row["drafts"] = [dict(profile=draft_profile, entries=glm54_draft_entries(draft_hits))]
+    if native:
+        row["native_mtp"] = True
+        row["native_entries"] = [dict(phase=p, rows=r, columns=c, replay_hits=native_hits[p, r, c])
+                                    for p, r, c in sorted(native_hits, key=lambda key: (-native_hits[key], key))]
     return row
 
 
 def merge_glm54_layout(path, row, *, draft_only=False):
     def placement(entry):
-        return entry["ranks"], entry["spark_ranks"], entry["onboard_layers"]
+        return entry["ranks"], entry["spark_ranks"], entry["onboard_layers"], entry.get("native_mtp", False)
 
     data = {"schema_version": 1, "family": "glm54", "layouts": []}
     if path.exists():

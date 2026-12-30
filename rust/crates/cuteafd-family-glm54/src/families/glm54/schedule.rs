@@ -536,6 +536,29 @@ impl Builder<'_> {
 }
 
 impl Schedule {
+    /// Decode one native draft layer from fused embedding/hidden rows through the shared head.
+    /// The first pass owns the index bank. Later passes only read its compacted selection.
+    pub(super) fn mtp_step(cfg: &GlmLoopConfig, pair: bool, reuse: bool) -> Vec<Op> {
+        let layer = LogicalLayer { logical: 0, physical: cfg.layers,
+            region: cuteafd_loader_glm54::families::glm54::Region::Coda,
+            kv: KvBank::History { bank: 0 },
+            topk: if reuse { TopK::From { logical: 0 } } else { TopK::Indexer { bank: 0 } } };
+        let plan = LayerPlan { layers: vec![layer], cycles: vec![], history_banks: 1, window_banks: 0, index_banks: 1 };
+        let list = Self::build(cfg, &plan, &[], pair.then_some(Phase::Decode), false, &BTreeSet::new());
+        // Fused rows already occupy Hidden on rank zero. Retain the TP2 broadcast and RoPE rows.
+        // All routed experts are local. There is no send between the router and shared MLP.
+        let mut ops: Vec<_> = list.ops.into_iter().skip(1).filter(|op| !matches!(op, Op::SendExperts { .. })).collect();
+        // The predictor has one open bank per slot, separate from both target cycles.
+        for op in &mut ops {
+            if let Op::Program { kernel: Kernel::RankPack, scalars, .. } = op {
+                for scalar in scalars {
+                    if let Value::OpenStride(n) = scalar { *n = (PAGE_ROWS * KV_BMS_MLA_CHANNELS) as i64; }
+                }
+            }
+        }
+        ops
+    }
+
     /// The one list of a single GPU. `taps`: the boundaries whose hidden states a drafter reads, as numbers of logical
     /// layers.
     pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self {
@@ -657,15 +680,17 @@ impl Schedule {
     pub fn seals(&self) -> bool { self.ops.iter().any(|op| matches!(op, Op::Seal { .. })) }
 
     /// The runs of launches between two joins, in order: what a graph can hold.
-    pub fn sections(&self) -> Vec<Range<usize>> {
+    pub fn sections(&self) -> Vec<Range<usize>> { Self::local_ranges(&self.ops) }
+
+    pub(super) fn local_ranges(ops: &[Op]) -> Vec<Range<usize>> {
         let mut out = Vec::new();
         let mut start = 0;
-        for (at, op) in self.ops.iter().enumerate() {
+        for (at, op) in ops.iter().enumerate() {
             if !op.joins() { continue; }
             if start < at { out.push(start..at); }
             start = at + 1;
         }
-        if start < self.ops.len() { out.push(start..self.ops.len()); }
+        if start < ops.len() { out.push(start..ops.len()); }
         out
     }
 }

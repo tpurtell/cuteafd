@@ -276,3 +276,29 @@ fn tp2_bf16_column_split_down_proj_and_o_proj_match_tp1_numerically() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn native_mtp_fills_the_admitted_arena_once() -> Result<()> {
+    use cuteafd_loader_glm54::families::glm54::mtp::MtpStaging;
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    let p = package(|_| false);
+    for (rank, cards) in [(0, 1), (0, 2), (1, 2)] {
+        let plan = MtpStaging::open(&p.view, rank, cards, ExpertTileOrder::InputMajor)?;
+        let layout = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            cuteafd_loader_placement::V41Exl3Layer::Backbone(78), &plan.experts)?;
+        let views = layout.buffers.iter().map(|b| (b.name.clone(), b.bytes)).collect::<BTreeMap<_, _>>();
+        assert_eq!(views, plan.experts.arena_regions.iter().cloned().collect());
+        let mut regions = plan.dense.iter().flat_map(|matrix| matrix.arena_regions())
+            .chain(plan.experts.arena_regions.iter().cloned()).collect::<BTreeMap<_, _>>();
+        let mut exact = BTreeMap::new();
+        for fill in mtp::sources(&p.catalog, &p.view, &plan)? {
+            if let Fill::KvB { heads, .. } = &fill { assert_eq!(heads.clone(), rank * 64 / cards..(rank + 1) * 64 / cards); }
+            if let Fill::Slice { region, at, .. } = &fill { assert_eq!(*at, *exact.get(region).unwrap_or(&0)); }
+            for (name, bytes) in fill.bytes(&p.catalog.cfg, &BTreeMap::new()) { *exact.entry(name).or_insert(0) += bytes; }
+        }
+        assert_eq!(exact[&matrix(&p.catalog.cfg, 78, Matrix::IndexKw)], (128 + 32) * 6144 * 2);
+        for (name, bytes) in exact { assert!(regions.insert(name, bytes).is_none()); }
+        assert_eq!(regions, plan.arena.views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect());
+    }
+    Ok(())
+}
