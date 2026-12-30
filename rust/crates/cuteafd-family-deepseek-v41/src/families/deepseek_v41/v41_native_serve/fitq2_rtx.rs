@@ -443,6 +443,8 @@ mod tests {
         let official = PlanInput::open_with_families(&drafter, cuteafd_loader_deepseek::FAMILIES)?;
         for key in ["CUTEAFD_V41_FITQ2_260_SNAPSHOT", "CUTEAFD_V41_FITQ2_325_SNAPSHOT"] {
             let snapshot = std::path::PathBuf::from(std::env::var_os(key).context(key)?);
+            // Two builds, one per package, do as well as the combined export.
+            let manifest = std::env::var_os(format!("{key}_PROGRAMS")).map_or_else(|| manifest.clone(), std::path::PathBuf::from);
             let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;
             let mut options = PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(4),
