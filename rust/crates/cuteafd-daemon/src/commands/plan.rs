@@ -2834,6 +2834,23 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
 
 /// Resolve the release defaults or the launcher's plain KEY=VALUE config.
 /// Never execute a shell configuration while constructing a file inventory.
+/// The dSpark of a V4.1 FITQ 2.0 target: the launcher's snapshot, the one `SPECULATOR_MODEL_ID` names, or the pinned
+/// official checkpoint. Every other V4.1 checkpoint of `config` runs its own.
+fn resolve_v41_drafter(args: &mut PlanArgs, snapshot: &std::path::Path, config: &serde_json::Value,
+    cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let named = |key: &str| cfg.get(key).filter(|v| !v.is_empty()).map(String::as_str);
+    let (model, revision) = (named("SPECULATOR_MODEL_ID"), named("SPECULATOR_MODEL_REVISION"));
+    if args.speculator == "off" { return Ok(()); }
+    if !drafts_from_official_v41("deepseek_v41", &args.speculator, config) {
+        anyhow::ensure!(args.drafter_snapshot.is_none() && model.is_none() && revision.is_none(),
+            "{} drafts with its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION", snapshot.display());
+    } else if needs_drafter(args)? && args.drafter_snapshot.is_none() {
+        args.drafter_snapshot = Some(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::resolve(
+            model, revision, Some(&args.hf_home.clone().unwrap_or_else(default_hf_home)))?);
+    }
+    Ok(())
+}
+
 fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
     use cuteafd_loader_plan::plan::MediaMode;
     let cfg = launch_config(args.config.as_deref())?;
@@ -2864,16 +2881,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
     if family == "qwen4" && args.speculator == "auto" {
         args.speculator = if args.native_mtp_layers > 0 { "mtp" } else { "off" }.into();
     }
-    let v41_drafter = drafts_from_official_v41(family, &args.speculator, &inventory.config);
-    anyhow::ensure!(family != "deepseek_v41" || v41_drafter || args.speculator == "off" || (args.drafter_snapshot.is_none()
-        && ["SPECULATOR_MODEL_ID", "SPECULATOR_MODEL_REVISION"].iter().all(|key| cfg.get(*key).is_none_or(|v| v.is_empty()))),
-        "{} drafts with its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION", snapshot.display());
-    if v41_drafter && needs_drafter(&args)? && args.drafter_snapshot.is_none() {
-        let named = |key: &str| cfg.get(key).filter(|v| !v.is_empty()).map(String::as_str);
-        args.drafter_snapshot = Some(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::resolve(
-            named("SPECULATOR_MODEL_ID"), named("SPECULATOR_MODEL_REVISION"),
-            Some(&args.hf_home.clone().unwrap_or_else(default_hf_home)))?);
-    }
+    if family == "deepseek_v41" { resolve_v41_drafter(&mut args, snapshot, &inventory.config, &cfg)?; }
     if needs_drafter(&args)? && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
         let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
@@ -6129,6 +6137,50 @@ mod tests {
         run_plan(request.clone()).unwrap();
         request.rtx = 2;
         assert_eq!(run_plan(request).unwrap_err().to_string(), fitq2::TP2_REQUIRES_LOCAL);
+    }
+
+    /// A FITQ 2.0 target takes its drafter from one snapshot: the launcher's, the configured one, or the pinned official
+    /// one. A checkpoint that runs its own dSpark takes none.
+    #[test]
+    fn v41_fitq2_resolves_one_drafter_and_official_checkpoints_refuse_one() {
+        use cuteafd_core::launch_settings::{V41_FITQ_DSPARK, V41_FITQ_DSPARK_REVISION};
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter;
+        let home = tempfile::tempdir().unwrap();
+        let official = serde_json::json!({"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"});
+        let mut fitq = official.clone();
+        fitq["quantization_config"] = serde_json::json!({"quant_method": "fitq", "version": "2.0",
+            "tile_order": "input_major", "manifest": "fitq_manifest.json"});
+        let resolve = |speculator: &str, config: &serde_json::Value, keys: &[(&str, &str)], launcher: Option<&str>| {
+            let mut request = args(home.path(), 2, false);
+            (request.speculator, request.hf_home) = (speculator.into(), Some(home.path().into()));
+            request.drafter_snapshot = launcher.map(PathBuf::from);
+            let cfg = keys.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+            resolve_v41_drafter(&mut request, std::path::Path::new("target"), config, &cfg)
+                .map(|()| request.drafter_snapshot).map_err(|error| format!("{error:#}"))
+        };
+        let (model, revision) = (("SPECULATOR_MODEL_ID", "someone/drafter"), ("SPECULATOR_MODEL_REVISION", "abc"));
+
+        assert_eq!(resolve("dspark", &official, &[], None).unwrap(), None);
+        for (keys, launcher) in [(&[model][..], None), (&[revision][..], None), (&[][..], Some("/drafter"))] {
+            let error = resolve("dspark", &official, keys, launcher).unwrap_err();
+            assert!(error.contains("target drafts with its own dSpark; unset SPECULATOR_MODEL_ID"), "{error}");
+        }
+
+        let error = resolve("dspark", &fitq, &[], None).unwrap_err();
+        let missing = format!("drafter {V41_FITQ_DSPARK}@{V41_FITQ_DSPARK_REVISION} is unavailable");
+        for part in [&missing, "nest hf download", "SPECULATOR=off"].into_iter().chain(drafter::SHARDS) {
+            assert!(error.contains(part), "no {part} in {error}");
+        }
+        assert_eq!(resolve("off", &fitq, &[], None).unwrap(), None);
+        let hub = |model: &str, revision: &str| {
+            let snapshot = home.path().join(format!("hub/models--{}/snapshots/{revision}", model.replace('/', "--")));
+            std::fs::create_dir_all(&snapshot).unwrap();
+            snapshot
+        };
+        let (pinned, other) = (hub(V41_FITQ_DSPARK, V41_FITQ_DSPARK_REVISION), hub(model.1, revision.1));
+        assert_eq!(resolve("dspark", &fitq, &[], None).unwrap(), Some(pinned));
+        assert_eq!(resolve("dspark", &fitq, &[model, revision], None).unwrap(), Some(other));
+        assert_eq!(resolve("dspark", &fitq, &[model, revision], Some("/launcher")).unwrap(), Some("/launcher".into()));
     }
 
     /// Settings-only plans check checkpoint eligibility. The layout checks installed programs.
