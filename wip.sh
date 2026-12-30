@@ -2397,8 +2397,11 @@ if docker container inspect "$container" >/dev/null 2>&1; then
   # A temporary outage may keep an already mounted, matching binary. The
   # in-container check revalidates the bind before configuring the daemon.
   if [[ "$existing_l2" != "$l2" ]]; then
-    if [[ -n "$deferred_l2" && "$existing_l2" == "$deferred_l2" &&
-          "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
+    if [[ -n "$deferred_l2" && "$existing_l2" == "$deferred_l2" ]]; then
+      if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
+        echo "$container cannot restart with its Spark kache L2 bind while SparkNest is unavailable; retry after recovery or rerun ./wip.sh --recreate for L1" >&2
+        exit 2
+      fi
       echo "$container keeping existing Spark kache bind during outage" >&2
     elif [[ -z "$existing_l2" && -n "$l2" &&
             "$(docker inspect -f '{{index .Config.Labels "io.cuteafd.kache-l2-deferred"}}' "$container")" == "$l2" ]]; then
