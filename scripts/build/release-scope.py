@@ -49,10 +49,10 @@ PREVIOUS_RELEASE_FLOOR = {
         }.items() for count in counts
     } | {'qwen4:nvfp4=6', 'qwen4:nvfp4a4=6'},
 }
-DEFAULT_MATRIX = 'scripts/bench/release-smoke-v7.json'
-V10_MATRIX = 'scripts/bench/release-smoke-v10.json'
+DEFAULT_MATRIX = 'scripts/bench/release-smoke-v10.json'
+V7_MATRIX = 'scripts/bench/release-smoke-v7.json'
 V6_MATRIX = 'scripts/bench/release-smoke-v6.json'
-COMPLETE_RELEASE_MATRICES = (DEFAULT_MATRIX, V10_MATRIX)
+COMPLETE_RELEASE_MATRICES = (DEFAULT_MATRIX, V7_MATRIX)
 # WIP scope switches with no release key: release images always build V4.1 and vision.
 WIP_ONLY = {'V41_AOT', 'VISION_ATTENTION_AOT'}
 
@@ -821,7 +821,8 @@ def requirements(repo, matrix, scope):
             if vision_syms := fitq2_vision_symbols(repo, vision_tag):
                 entry_record['fitq2_vision_group'] = f'fitq2_{vision_tag}'
                 entry_record['fitq2_vision_symbols'] = vision_syms
-        if decode is not None and 'dense_trellis_k6' in programs and family in FITQ_DENSE_A8_DECODE_INVENTORY:
+        if (decode is not None and 'dense_trellis_k6' in programs and family in FITQ_DENSE_A8_DECODE_INVENTORY
+                and (family != 'deepseek_v41' or any(item.endswith('-fitq') for item in experts))):
             name = FITQ_DENSE_A8_DECODE_INVENTORY[family]
             entry_record['fitq_dense_int8_decode'] = {name: decode[name]}
         result.append(entry_record)
@@ -982,7 +983,8 @@ def check_qwen4_moe_kit(root, role, contract):
 
 # Release family -> its name in the dense exporter.
 FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf', 'nemochonk': 'nemochonk',
-                                  'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54', 'ling33': 'ling33'}
+                                  'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54', 'ling33': 'ling33',
+                                  'deepseek_v41': 'v41_fitq'}
 # python/tools/lib/_fitq_aot.py; this file also runs without a checkout.
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
@@ -1145,7 +1147,10 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(dense.get('fitq_abi') == 1,
                             'PROGRAMS.json FITQ ABI mismatch')
                 programs = manifest.get('programs', [])
-                if 'dense_trellis_k6' in entry['programs'] and entry['family'] in FITQ_DENSE_A8_DECODE_INVENTORY:
+                if ('dense_trellis_k6' in entry['programs'] and entry['family'] in FITQ_DENSE_A8_DECODE_INVENTORY
+                        and (entry['family'] != 'deepseek_v41'
+                             or any(item.endswith('-fitq') for item in entry['experts'])
+                             or 'fitq_dense_int8_decode' in entry)):
                     check_default_fitq_dense_a8_decode(entry['family'], entry['fitq_dense_int8_decode'], dense, programs)
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
@@ -1170,7 +1175,9 @@ def check_inventory(root, role, wanted, symbols=None):
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')
-                if entry['family'] == 'deepseek_v41' and 'dense_trellis_k6' in entry['programs']:
+                if (entry['family'] == 'deepseek_v41' and 'dense_trellis_k6' in entry['programs']
+                        and (any(item.startswith('v41:exl3-') and not item.endswith('-fitq') for item in entry['experts'])
+                             or (not entry['experts'] and 'fitq_dense_int8_decode' not in entry))):
                     require(scopes_module(Path(__file__).resolve().parents[2]).v41_exl3_dense_manifest_ok(manifest),
                             'PROGRAMS.json lacks the V4.1 EXL3 dense trellis programs and scope')
                 if entry['context_split']:
@@ -1309,7 +1316,7 @@ def revision_requirements(repo, revision):
     policy_path = 'scripts/build/spark-package-ranges.json'
     policy = json.loads(subprocess.check_output(
         ['git', '-C', str(repo), 'show', f'{revision}:{policy_path}']))
-    matrices = [path for path in (DEFAULT_MATRIX, V6_MATRIX) if subprocess.run(
+    matrices = [path for path in (DEFAULT_MATRIX, V7_MATRIX, V6_MATRIX) if subprocess.run(
         ['git', '-C', str(repo), 'cat-file', '-e', f'{revision}:{path}'], capture_output=True).returncode == 0]
     require(matrices, 'build revision is missing its shipping matrix')
     family_inputs = subprocess.check_output([
