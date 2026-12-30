@@ -559,6 +559,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
                     args.host_cache_bytes,
                     crate::shared::prefix::budget::HostBudget::Bytes(_)
                 ),
+                planned_host_vault: None,
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,

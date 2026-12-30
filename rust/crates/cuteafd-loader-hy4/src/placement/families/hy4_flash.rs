@@ -222,6 +222,17 @@ pub struct Hy4Inputs {
     pub code: Vec<u64>,
     pub graph_reserve: Vec<u64>,
     pub host_prefix: serving::HostPrefixOwners,
+    /// Admitted raw `HOST_CACHE_BYTES` ceiling before `#1521`/`#1623` KV-tier sizing.
+    pub raw_host_quota_bytes: u64,
+    /// Host prefix snapshot geometry shared with `#1521`/`#1623` KV-tier host vault sizing.
+    pub host_geometry: cuteafd_core::prefix::HostCacheGeometry,
+    /// Admitted `PREFIX_CACHE_ENTRIES` limit used by `#1521`/`#1623` KV-tier host vault sizing.
+    pub prefix_entries: u64,
+    /// Minimum prefix snapshot length in tokens (`--prefix-cache-min-tokens`; `None` uses
+    /// `DEFAULT_KV_TIER_MIN_TOKENS = 64` for offline `cuteafd plan`).
+    pub prefix_min_tokens: Option<u64>,
+    /// Exact byte-based `#1521`/`#1623` KV-tier coordinator host vault plan (`None` when `KV_TIER=off`).
+    pub kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     /// Mapped Engram inventory determines the shared table-read workspace.
     pub engram_mapped: cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
     /// Measured per-layer `RowCache` host bytes (`Hy4EngramShape::cache_bytes_for_placement()`).
@@ -381,6 +392,30 @@ impl Hy4Inputs {
 
     pub fn maximum_pages(&self) -> u64 {
         self.pool.maximum_tokens().div_ceil(self.page_rows())
+    }
+
+    /// Computes the exact `#1521`/`#1623` coordinator host vault plan from finalized Spark
+    /// capacity units and `self.prefix_min_tokens` (`None` when `mode == Off`).
+    pub fn exact_kv_tier_host_plan(
+        &self,
+        mode: cuteafd_core::prefix::KvTierPlanMode,
+        explicit_host_budget: bool,
+        spark_vault_units: u64,
+    ) -> anyhow::Result<Option<cuteafd_core::prefix::KvTierHostVaultPlan>> {
+        if !mode.is_enabled() {
+            return Ok(None);
+        }
+        Ok(Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                mode,
+                self.raw_host_quota_bytes,
+                explicit_host_budget,
+                spark_vault_units,
+                self.host_geometry,
+                self.prefix_entries,
+                self.prefix_min_tokens,
+            )?,
+        ))
     }
 
     /// Exact homogeneous single-GPU `#1519` KV vault component specs (`(group_banks, KvBankPage)`)
@@ -1284,7 +1319,7 @@ impl Recipe for Hy4Inputs {
                 },
                 prefix: self.host_prefix,
             }
-            .components(maximum)?,
+            .components_with_kv_tier(maximum, self.kv_tier_host.as_ref())?,
         );
         // Mapped files are reclaimable. Charge the reactor, row caches, optional Spark
         // RemoteArena registered scratch pools, and pinned staging.

@@ -1702,6 +1702,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2158,6 +2159,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2395,6 +2397,7 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let make_budgets = |spark0_bytes: u64, spark1_bytes: u64| {
         vec![
@@ -2594,6 +2597,7 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let make_budgets = |s0: u64, s1: u64, s2: u64| {
         vec![
@@ -5502,6 +5506,7 @@ mod fitq2_native_tests {
             spark_exl3_workspaces,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let mut budgets = Vec::new();
         for g in 0..rtx_gpus {
@@ -10814,6 +10819,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -11085,6 +11091,31 @@ fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
                 assert!(sdev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
                 assert!(sdev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION));
             }
+            // `#1623`: verify exact byte-based mark sizing parity on `host_budget_bytes` & `host_ledger`.
+            assert_eq!(
+                report.host_ledger.as_ref().unwrap().host_budget_bytes,
+                report.host_budget_bytes
+            );
+            if mode == KvTierPlanMode::Spark {
+                assert!(
+                    report.host_budget_bytes > 0
+                        && report.host_budget_bytes <= cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES,
+                    "NemoChonk gpus={gpus} Spark auto must stay <= 4 GiB, got {} B",
+                    report.host_budget_bytes
+                );
+                let explicit = input.plan(&make_opts(gpus, sparks, 0, Some(12 << 30), mode)).unwrap();
+                assert!(explicit.fits && explicit.placement_supported, "{:?}", explicit.hints);
+                assert!(
+                    explicit.host_budget_bytes > cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES
+                        && explicit.host_budget_bytes <= (12 << 30),
+                    "NemoChonk gpus={gpus} explicit 12 GiB override got {} B",
+                    explicit.host_budget_bytes
+                );
+                assert_eq!(
+                    explicit.host_ledger.as_ref().unwrap().host_budget_bytes,
+                    explicit.host_budget_bytes
+                );
+            }
         }
 
         // 2. Fail-closed: MTP active (`native_mtp_layers = 3`), `HOST_CACHE_BYTES=0`, and
@@ -11118,6 +11149,251 @@ fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
             "0 Sparks under {mode:?} must fail closed"
         );
     }
+
+    // 4. `#1623` R2: small remaining Spark capacity shrinks finalized host mark vault below ample Spark.
+    let ample_spark = input.plan(&make_opts(1, 2, 0, None, KvTierPlanMode::Spark)).unwrap();
+    assert!(ample_spark.fits && ample_spark.placement_supported, "{:?}", ample_spark.hints);
+    let spark0_ample = ample_spark
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Spark)
+        .unwrap();
+    let non_kv_used: u64 = spark0_ample
+        .items
+        .iter()
+        .filter(|i| i.group != OWNER_REMOTE_ARENA_KV && i.group != OWNER_REMOTE_ARENA_REGISTRATION)
+        .map(|i| i.bytes)
+        .sum();
+    let tight_spark_bytes = non_kv_used
+        + spark0_ample.capacity_bytes.saturating_sub(spark0_ample.worker_budget_bytes)
+        + cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES
+        + (32u64 << 20);
+    let mut tight_opts = make_opts(1, 2, 0, None, KvTierPlanMode::Spark);
+    tight_opts.layout.as_mut().unwrap().spark_bytes = tight_spark_bytes;
+    let tight_spark = input.plan(&tight_opts).unwrap();
+    assert!(tight_spark.fits && tight_spark.placement_supported, "{:?}", tight_spark.hints);
+    assert!(
+        tight_spark.host_budget_bytes < ample_spark.host_budget_bytes,
+        "NemoChonk small remaining Spark capacity must shrink admitted host mark vault ({} vs {})",
+        tight_spark.host_budget_bytes,
+        ample_spark.host_budget_bytes
+    );
+    assert_eq!(
+        tight_spark.host_ledger.as_ref().unwrap().host_budget_bytes,
+        tight_spark.host_budget_bytes
+    );
+}
+
+/// `#1623` R3 regression (Findings 1–3): `recipe::finalize_kv_tier_host_with_readmit` (shared by
+/// `nemochonk/placement.rs` `solve`, `solve_fitq2`, and `nemochonk/startup.rs` `with_runtime`)
+/// MUST validate the state produced by the 3rd (final) refinement update so a plan stabilizing on
+/// the 3rd update succeeds cleanly, and MUST bail without executing a wasted 4th re-solve when the
+/// 3rd update still does not converge.
+#[test]
+fn nemochonk_kv_tier_refinement_converges_on_third_update_and_bails_without_fourth_readmit() {
+    use crate::placement::families::nemochonk as recipe;
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_loader_placement::placement::planner as p;
+
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let inv = crate::plan::families::nemochonk::header_inventory_for(
+        &flash,
+        &input,
+        CoreNumericsMode::Bf16,
+        false,
+        1,
+        2,
+    )
+    .unwrap();
+    let host_geom =
+        crate::families::nemochonk::cache::prefix_geometry(&flash, 1, NemoChonkKvFormats::DEFAULT, false, 64)
+            .unwrap();
+    let raw_host_quota = 32u64 << 30;
+    let entries = 64u64;
+    let min_tokens = Some(64u64);
+    let components = recipe::spark_kv_components(&flash, 1, NemoChonkKvFormats::DEFAULT.dsa).unwrap();
+
+    let solve_for_spark = |spark_bytes: u64| -> p::ResolvedPlan {
+        let settings = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(8),
+            mtp: false,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
+            graphs: false,
+            host_prefix: Some((raw_host_quota, host_geom.chunk_bytes())),
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: Default::default(),
+            fitq_decode: Default::default(),
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: None,
+            partial_expert_cache: None,
+            dmabuf_kv: true,
+            kv_tier_host: None,
+        };
+        let budgets = vec![
+            recipe::planned_budget(0, PRO_TOTAL_BYTES),
+            recipe::spark_budget(0, spark_bytes),
+            recipe::spark_budget(1, spark_bytes),
+            p::Budget {
+                id: "host".into(),
+                locations: vec![p::Location::HOST, p::Location::PINNED],
+                physical_bytes: 256 << 30,
+                logical_bytes: 256 << 30,
+                headroom: 26 << 30,
+                baseline: p::Baseline::Sampled {
+                    free: 200 << 30,
+                    phase: p::Phase::Load,
+                    source: "test".into(),
+                },
+            },
+        ];
+        recipe::solve(&flash, &inv, &settings, budgets).unwrap().0
+    };
+
+    let probe = solve_for_spark(115 << 30);
+    let probe_kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+        &probe,
+        2,
+        crate::families::nemochonk::cache::PAGE_ROWS as u16,
+        &components,
+        None,
+    )
+    .unwrap();
+    let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+        + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+    let spark_base = (115u64 << 30) - probe_leftover;
+
+    let caps = [
+        spark_base + (256u64 << 20),
+        spark_base + (128u64 << 20),
+        spark_base + (64u64 << 20),
+        spark_base + (32u64 << 20),
+    ];
+    let mut solved_states = Vec::new();
+    let mut exacts = Vec::new();
+    for cap in caps {
+        let solved = solve_for_spark(cap);
+        let kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &solved,
+            2,
+            crate::families::nemochonk::cache::PAGE_ROWS as u16,
+            &components,
+            None,
+        )
+        .unwrap();
+        let exact = Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                KvTierPlanMode::Spark,
+                raw_host_quota,
+                false,
+                kv.runtime_capacity_units().unwrap(),
+                host_geom,
+                entries,
+                min_tokens,
+            )
+            .unwrap(),
+        );
+        solved_states.push(solved);
+        exacts.push(exact);
+    }
+    for i in 0..exacts.len() {
+        for j in (i + 1)..exacts.len() {
+            assert_ne!(exacts[i], exacts[j], "NemoChonk states {i} and {j} must differ");
+        }
+    }
+
+    // 1. Stabilizes on the 3rd (final) refinement update -> MUST succeed with exactly 3 re-solves!
+    let mut calls = 0usize;
+    let (final_host, _, spark_kv) = recipe::finalize_kv_tier_host_with_readmit(
+        &flash,
+        1,
+        2,
+        NemoChonkKvFormats::DEFAULT.dsa,
+        KvTierPlanMode::Spark,
+        raw_host_quota,
+        false,
+        None,
+        host_geom,
+        entries,
+        min_tokens,
+        "NemoChonk",
+        exacts[0],
+        solved_states[1].clone(),
+        |s| s,
+        |_next_host| {
+            calls += 1;
+            let next = match calls {
+                1 => solved_states[2].clone(),
+                2 => solved_states[3].clone(),
+                3 => solved_states[3].clone(),
+                n => panic!("unexpected extra NemoChonk re-solve call #{n}"),
+            };
+            Ok(next)
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3, "convergence on 3rd update must run exactly 3 re-solves");
+    assert_eq!(final_host, exacts[3]);
+    assert!(spark_kv.is_some());
+
+    // 2. Never stabilizes within 3 updates -> MUST fail closed with exactly 3 re-solves (no wasted 4th!).
+    let mut fail_calls = 0usize;
+    let err = recipe::finalize_kv_tier_host_with_readmit(
+        &flash,
+        1,
+        2,
+        NemoChonkKvFormats::DEFAULT.dsa,
+        KvTierPlanMode::Spark,
+        raw_host_quota,
+        false,
+        None,
+        host_geom,
+        entries,
+        min_tokens,
+        "NemoChonk",
+        exacts[0],
+        solved_states[1].clone(),
+        |s| s,
+        |_next_host| {
+            fail_calls += 1;
+            let next = match fail_calls {
+                1 => solved_states[2].clone(),
+                2 => solved_states[3].clone(),
+                3 => solved_states[0].clone(),
+                n => panic!("must not execute wasted 4th NemoChonk re-solve (call #{n})"),
+            };
+            Ok(next)
+        },
+    )
+    .expect_err("non-converging NemoChonk refinement must fail closed");
+    assert_eq!(fail_calls, 3, "must not execute a wasted 4th unvalidated re-solve");
+    assert!(
+        format!("{err:#}").contains("failed to converge within 3 refinement passes"),
+        "unexpected NemoChonk convergence error: {err:#}"
+    );
 }
 
 /// Write a faithful synthetic NemoChonk FITQ 2.0 ragged package mirroring every real-package

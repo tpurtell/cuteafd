@@ -29,6 +29,7 @@ pub struct Admitted {
     pub capacity: Capacity,
     pub served_context: usize,
     pub host: Option<cuteafd_hostcache::config::Config>,
+    pub planned_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     pub plan: p::ResolvedPlan,
 }
 
@@ -99,6 +100,38 @@ pub fn solve(
             kv_tier_mode.label()
         );
     }
+    let kv_tier_plan_mode = s.prefix.kv_tier.into_plan_mode();
+    let planned_kv_tier_host = if kv_tier_plan_mode.is_enabled() {
+        let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: 64,
+            page_bytes: u64::try_from(family.page_bytes)?,
+            mark_bytes: u64::try_from(family.mark_bytes)?,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+        };
+        let raw_quota = host_prefix.as_ref().map_or(0, |c| c.bytes);
+        let explicit_host_budget = matches!(
+            s.prefix.host_cache_bytes,
+            crate::shared::prefix::HostBudget::Bytes(_)
+        );
+        let entries = s
+            .prefix
+            .mark_rule_with_host(s.slots, host_prefix.is_some())
+            .entries as u64;
+        Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                kv_tier_plan_mode,
+                raw_quota,
+                explicit_host_budget,
+                0,
+                host_geom,
+                entries,
+                Some(s.prefix.prefix_cache_min_tokens as u64),
+            )?,
+        )
+    } else {
+        None
+    };
     let mut budgets = Vec::new();
     for (rank, &(free, total)) in samples.iter().enumerate() {
         let budget = p::Budget {
@@ -142,6 +175,7 @@ pub fn solve(
             peer_diagnostics: peer_wait_diagnostics(),
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
             host_prefix: host_prefix.as_ref().map(|c| (c.bytes, c.chunk_bytes)),
+            kv_tier_host: planned_kv_tier_host,
             graphs: s.graphs,
             drafter: s.drafter,
         },
@@ -165,6 +199,7 @@ pub fn solve(
         },
         served_context,
         host,
+        planned_kv_tier_host,
         plan,
     })
 }
@@ -405,6 +440,95 @@ mod parity {
                 live.host.as_ref().map_or(0, |c| c.bytes)
             );
         }
+        Ok(())
+    }
+
+    /// `#1623` R2 Finding 2: verifies LFM3 live admission honors CLI `--prefix-cache-min-tokens 8192`
+    /// in `planned_kv_tier_host` and admitted `host.prefix.*` pinned bytes/chunks.
+    #[test]
+    fn lfm3_admission_finalizes_cli_min_tokens_8192_in_host_prefix_owners() -> anyhow::Result<()> {
+        use clap::Parser;
+        use cuteafd_core::prefix::KvTierPlanMode;
+        use cuteafd_loader_lfm3::families::lfm3::{cache::KvFormats, testing};
+        use cuteafd_loader_placement::placement::planner as p;
+        use crate::shared::prefix::PrefixArgs;
+
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] prefix: PrefixArgs }
+
+        let checkpoint = testing::synthetic_checkpoint();
+        let formats = KvFormats::default();
+        let (rows, heads) = (64usize, 64usize);
+        let scratch = 16usize << 20;
+        let policy = super::super::graphs::reserve(1, true)?;
+        let gpu = vec![(28u64 << 30, 32u64 << 30)];
+        let host = HostMemory { total: 128u64 << 30, available: 96u64 << 30 };
+
+        let run = |min_tokens: &str| -> anyhow::Result<Admitted> {
+            let mut prefix = Cli::try_parse_from([
+                "lfm3",
+                "--kv-tier", "host-ddr5",
+                "--host-cache-bytes", "8GiB",
+                "--prefix-cache-entries", "64",
+                "--prefix-cache-min-tokens", min_tokens,
+            ])?
+            .prefix;
+            prefix.resolve_entries(4);
+            solve(
+                &checkpoint,
+                Settings {
+                    context: p::Context::pinned(8192),
+                    pool: Some(32768),
+                    formats,
+                    slots: 4,
+                    rows,
+                    head_rows: heads,
+                    prefix: &prefix,
+                    selector: SelectPlacement::Device,
+                    graphs: &policy,
+                    drafter: None,
+                },
+                &gpu,
+                None,
+                host,
+                scratch,
+            )
+        };
+
+        let adm_64 = run("64")?;
+        let adm_8192 = run("8192")?;
+        let plan_64 = adm_64.planned_kv_tier_host.expect("min_tokens=64 plan");
+        let plan_8192 = adm_8192.planned_kv_tier_host.expect("min_tokens=8192 plan");
+        assert_eq!(plan_8192.mode, KvTierPlanMode::HostDdr5);
+        assert!(
+            plan_8192.effective_tokens_per_mark > plan_64.effective_tokens_per_mark,
+            "LFM3 min_tokens=8192 must raise effective_tokens_per_mark ({} vs {})",
+            plan_8192.effective_tokens_per_mark,
+            plan_64.effective_tokens_per_mark
+        );
+        assert!(
+            plan_8192.mark_slots() < plan_64.mark_slots(),
+            "LFM3 min_tokens=8192 must shrink mark slots ({} vs {})",
+            plan_8192.mark_slots(),
+            plan_64.mark_slots()
+        );
+        let mut chunks_8192: Vec<u64> = adm_8192
+            .plan
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.view.is_none()
+                    && a.location == p::Location::PINNED
+                    && a.id.starts_with("lfm3.host-prefix.")
+            })
+            .map(|a| a.bytes)
+            .collect();
+        chunks_8192.sort_unstable();
+        let mut expected_8192 = plan_8192.pinned_chunk_sizes();
+        expected_8192.sort_unstable();
+        assert_eq!(chunks_8192, expected_8192);
+        assert_eq!(chunks_8192.iter().sum::<u64>(), plan_8192.total_pinned_bytes);
         Ok(())
     }
 }

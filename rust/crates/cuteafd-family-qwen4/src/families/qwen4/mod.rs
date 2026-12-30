@@ -1959,21 +1959,23 @@ impl Opened {
                 }
             }
         }
-        let (admitted_args, pool_tokens, mut admitted_host, admitted_experts) = admission::preallocate(
+        let (admitted_args, pool_tokens, mut admitted_host, admitted_experts, spark_kv_plan, spark_kv_deduct) = admission::preallocate(
             &self.library, args, local_fallback_args, &self.checkpoint,
             &self.cfg, self.experts.as_ref(), layers, with_mtp, manifest_json.as_ref(),
             cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context),
-            &inventory)?;
+            &inventory,
+            |cand_args, placement| {
+                self.plan_flash_next_spark_kv_tier(
+                    cand_args,
+                    placement,
+                    layers,
+                    &vec![0usize; layers],
+                    false,
+                    decode_rows,
+                )
+            })?;
         let args = &admitted_args;
         let prefill_shape = args.prefill_shape()?;
-        let (spark_kv_plan, spark_kv_deduct) = self.plan_flash_next_spark_kv_tier(
-            args,
-            &admitted_experts.placement,
-            layers,
-            &vec![0usize; layers],
-            false,
-            decode_rows,
-        )?;
         let mut engram_plan = self.resolve_flash_next_engram_plan(
             args,
             &admitted_experts.placement,
@@ -2124,6 +2126,7 @@ impl Opened {
         if let Some(kv_plan) = spark_kv_plan {
             let peers = hybrid::parse_peers(args)?;
             let peer_count = peers.len();
+            let spark_kv_units = kv_plan.runtime_capacity_units()?;
             engine.set_spark_kv_tier(
                 crate::shared::prefix::SparkKvTierSpec {
                     library: std::sync::Arc::clone(&self.library),
@@ -2134,6 +2137,7 @@ impl Opened {
                     timeout: std::time::Duration::from_secs(30),
                 },
                 format!("1xRTX+{peer_count}xSpark"),
+                spark_kv_units,
             );
         }
         engine.use_graphs = args.decode_graphs;
@@ -2576,7 +2580,66 @@ impl Opened {
                     shape.decode_rows, shape.mount_mode, request)
         };
         let base_plan = plan.clone();
-        let build_and_admit_with_engram = |cand_args: &EngineArgs, spark_engram: bool| -> Result<(
+        let moe_kv_tier_presolve = |cand_args: &EngineArgs, cand_plan: &MoeStartupPlan, cand_budgets: &[cuteafd_loader_placement::placement::planner::Budget]| -> Result<Option<cuteafd_core::prefix::KvTierHostVaultPlan>> {
+            let mode = cand_args.kv_tier_mode();
+            if !mode.is_enabled() {
+                return Ok(None);
+            }
+            let Some((prefix, _)) = &cand_args.planner_host_prefix else {
+                return Ok(None);
+            };
+            if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() {
+                return Ok(None);
+            }
+            let host_total = cand_budgets[0].physical_bytes;
+            let allow_rotated_i4mr = cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                cand_plan.shape.rtx,
+                cand_plan.shape.sparks,
+                cand_plan.shape.kv_format,
+            );
+            let mut host_geom = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+                &self.cfg,
+                self.cfg.layers,
+                cand_plan.shape.mtp,
+                cand_plan.shape.kv_format,
+                allow_rotated_i4mr,
+            )?;
+            host_geom.mark_bytes = host_geom
+                .mark_bytes
+                .checked_add(cand_plan.shape.mark_ring_bytes)
+                .context("Qwen4 MoE KV_TIER host prefix mark overflow")?;
+            let raw_quota = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_quota(
+                host_geom,
+                cand_plan.shape.host_cache_bytes,
+                cand_plan.shape.context_pin.unwrap_or_else(|| model.max_context()),
+                cand_plan.shape.sequences.into(),
+                host_total,
+            )?
+            .0;
+            if raw_quota == 0 {
+                return Ok(None);
+            }
+            let explicit_host_budget = matches!(
+                prefix.host_cache_bytes,
+                crate::shared::prefix::HostBudget::Bytes(_)
+            );
+            let entries = prefix.mark_rule_with_host(cand_plan.shape.sequences as usize, true).entries as u64;
+            let cand_spark_caps: Vec<u64> = cand_budgets[1 + devices.len()..]
+                .iter()
+                .map(|b| b.physical_bytes)
+                .collect();
+            Ok(Some(cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                mode.into_plan_mode(),
+                raw_quota,
+                explicit_host_budget,
+                &cand_spark_caps,
+                None,
+                host_geom,
+                entries,
+                Some(prefix.prefix_cache_min_tokens as u64),
+            )?))
+        };
+        let build_and_admit_with_engram = |cand_args: &EngineArgs, spark_engram: bool, kv_tier_host_override: Option<Option<cuteafd_core::prefix::KvTierHostVaultPlan>>| -> Result<(
             MoeStartupPlan,
             cuteafd_loader_placement::placement::planner::ResolvedPlan,
             moe_plan::MoeExecution,
@@ -2592,6 +2655,10 @@ impl Opened {
             } else {
                 budgets.clone()
             };
+            let kv_tier_host = match kv_tier_host_override {
+                Some(plan) => plan,
+                None => moe_kv_tier_presolve(cand_args, &cand_plan, &cand_budgets)?,
+            };
             let recipe = match mode {
                 #[cfg(test)]
                 MoeStartupMode::EmbeddingQualification if cand_plan.shape.graphs =>
@@ -2603,6 +2670,7 @@ impl Opened {
             }
                 .with_spark_engram(spark_engram)
                 .with_dmabuf_kv(cand_args.kv_tier_mode().uses_spark())
+                .with_kv_tier_host(kv_tier_host)
                 .with_encoders(encoders.clone());
             // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
             // (coordinators' onboarded prefix and, when Sparks are present, every Spark rank's routed suffix).
@@ -2640,7 +2708,7 @@ impl Opened {
             context_args.clone(),
             local_args_fallback,
             &spark_caps,
-            |cand_args| build_and_admit_with_engram(cand_args, false),
+            |cand_args| build_and_admit_with_engram(cand_args, false, None),
             |(_, solved, _)| solved,
         )?;
         let args = &admitted_args;
@@ -2676,6 +2744,95 @@ impl Opened {
         } else {
             None
         };
+        let mut exact_moe_kv_tier_host = exec.host.kv_tier_host;
+        let exact_moe_host_for = |cur_plan: &MoeStartupPlan,
+                                  cur_exec: &moe_plan::MoeExecution,
+                                  kv_plan: &cuteafd_core::remote_arena::SparkKvTierPlan|
+         -> Result<Option<cuteafd_core::prefix::KvTierHostVaultPlan>> {
+            let Some((prefix, _)) = &args.planner_host_prefix else {
+                return Ok(None);
+            };
+            if prefix.prefix_cache_entries == 0
+                || !prefix.host_cache_bytes.enabled()
+                || cur_exec.host.prefix_quota == 0
+            {
+                return Ok(None);
+            }
+            let allow_rotated_i4mr = cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                cur_plan.shape.rtx,
+                cur_plan.shape.sparks,
+                cur_plan.shape.kv_format,
+            );
+            let mut host_geom = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+                &self.cfg,
+                self.cfg.layers,
+                cur_plan.shape.mtp,
+                cur_plan.shape.kv_format,
+                allow_rotated_i4mr,
+            )?;
+            host_geom.mark_bytes = host_geom
+                .mark_bytes
+                .checked_add(cur_plan.shape.mark_ring_bytes)
+                .context("Qwen4 MoE KV_TIER exact host prefix mark overflow")?;
+            let explicit_host_budget = matches!(
+                prefix.host_cache_bytes,
+                crate::shared::prefix::HostBudget::Bytes(_)
+            );
+            let entries = prefix
+                .mark_rule_with_host(cur_plan.shape.sequences as usize, true)
+                .entries as u64;
+            Ok(Some(
+                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    kv_tier_mode.into_plan_mode(),
+                    cur_exec.host.prefix_quota,
+                    explicit_host_budget,
+                    kv_plan.runtime_capacity_units()?,
+                    host_geom,
+                    entries,
+                    Some(prefix.prefix_cache_min_tokens as u64),
+                )?,
+            ))
+        };
+        if kv_tier_mode.uses_spark() {
+            let mut converged = false;
+            for pass in 0..=3 {
+                let kv_plan = spark_kv_plan
+                    .as_ref()
+                    .context("Qwen4 MoE Spark KV-tier admission missing Spark vault plan")?;
+                let refined_host = exact_moe_host_for(&plan, &exec, kv_plan)?;
+                if refined_host == exact_moe_kv_tier_host {
+                    converged = true;
+                    break;
+                }
+                if pass == 3 {
+                    break;
+                }
+                exact_moe_kv_tier_host = refined_host;
+                let (refined_plan, refined_solved, refined_exec) =
+                    build_and_admit_with_engram(args, false, Some(exact_moe_kv_tier_host))?;
+                plan = refined_plan;
+                solved = refined_solved;
+                exec = refined_exec;
+                let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
+                    &self.cfg,
+                    &exec.owners,
+                    plan.shape.attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
+                    args.kv_format,
+                )?;
+                spark_kv_plan = Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                    &solved,
+                    plan.shape.sparks,
+                    engine::UNIT_ROWS as u16,
+                    &comps,
+                    None,
+                )?);
+            }
+            ensure!(
+                converged,
+                "Qwen4 MoE KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+                kv_tier_mode.label()
+            );
+        }
         let validated_engram = engram::validate_engram_cli(args)?;
         let engram_mode = args.engram_placement.into_mode();
         let engram_needs_sparks = !self.cfg.ple_layers.is_empty()
@@ -2725,27 +2882,53 @@ impl Opened {
         )?;
         let mut local_solved_fallback = None;
         if engram_plan.is_spark() {
-            match build_and_admit_with_engram(args, true) {
-                Ok((spark_engram_plan, spark_engram_solved, spark_engram_exec)) => {
+            match build_and_admit_with_engram(args, true, Some(exact_moe_kv_tier_host)) {
+                Ok((mut spark_engram_plan, mut spark_engram_solved, mut spark_engram_exec)) => {
+                    let mut post_engram_kv_plan = spark_kv_plan.clone();
+                    let mut post_engram_host = exact_moe_kv_tier_host;
+                    if kv_tier_mode.uses_spark() {
+                        let mut converged = false;
+                        for pass in 0..=3 {
+                            let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
+                                &self.cfg,
+                                &spark_engram_exec.owners,
+                                spark_engram_plan.shape.attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
+                                args.kv_format,
+                            )?;
+                            let next_kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                                &spark_engram_solved,
+                                spark_engram_plan.shape.sparks,
+                                engine::UNIT_ROWS as u16,
+                                &comps,
+                                None,
+                            )?;
+                            let refined_host = exact_moe_host_for(&spark_engram_plan, &spark_engram_exec, &next_kv)?;
+                            post_engram_kv_plan = Some(next_kv);
+                            if refined_host == post_engram_host {
+                                converged = true;
+                                break;
+                            }
+                            if pass == 3 {
+                                break;
+                            }
+                            post_engram_host = refined_host;
+                            let (p2, s2, e2) =
+                                build_and_admit_with_engram(args, true, Some(post_engram_host))?;
+                            spark_engram_plan = p2;
+                            spark_engram_solved = s2;
+                            spark_engram_exec = e2;
+                        }
+                        ensure!(
+                            converged,
+                            "Qwen4 MoE KV_TIER={} post-Engram host vault admission failed to converge within 3 refinement passes",
+                            kv_tier_mode.label()
+                        );
+                    }
                     local_solved_fallback = Some(solved);
                     plan = spark_engram_plan;
                     solved = spark_engram_solved;
                     exec = spark_engram_exec;
-                    if kv_tier_mode.uses_spark() {
-                        let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
-                            &self.cfg,
-                            &exec.owners,
-                            plan.shape.attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
-                            args.kv_format,
-                        )?;
-                        spark_kv_plan = Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                            &solved,
-                            plan.shape.sparks,
-                            engine::UNIT_ROWS as u16,
-                            &comps,
-                            None,
-                        )?);
-                    }
+                    spark_kv_plan = post_engram_kv_plan;
                 }
                 Err(err) => match engram_plan.requested {
                     cuteafd_core::remote_arena::EngramPlacementMode::Auto => {
@@ -2913,6 +3096,7 @@ impl Opened {
         };
         if let Some(kv_plan) = spark_kv_plan {
             let peers = hybrid::parse_peers(args)?;
+            let spark_kv_units = kv_plan.runtime_capacity_units()?;
             engine.set_spark_kv_tier(
                 crate::shared::prefix::SparkKvTierSpec {
                     library: std::sync::Arc::clone(&self.library),
@@ -2923,6 +3107,7 @@ impl Opened {
                     timeout: std::time::Duration::from_secs(30),
                 },
                 format!("{}xRTX+{}xSpark", plan.devices.len(), plan.shape.sparks),
+                spark_kv_units,
             );
         }
         engine.use_graphs = args.decode_graphs;
@@ -3720,6 +3905,64 @@ impl Opened {
             None
         };
         let mut resolved_args = apply_vision_context(&context_args, encoder.clone())?;
+        let extract_fitq2_spark_kv =
+            |layout: &cuteafd_core::memory_layout::MemoryLayout,
+             cand_args: &EngineArgs|
+             -> Result<Option<(u64, u64)>> {
+                if !kv_tier_mode.uses_spark() {
+                    return Ok(None);
+                }
+                let mut per_rank: Option<u64> = None;
+                for dev in layout
+                    .devices
+                    .iter()
+                    .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
+                {
+                    let arena: u64 = dev
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            item.group == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV
+                        })
+                        .map(|item| item.bytes)
+                        .sum();
+                    ensure!(
+                        arena > 0,
+                        "Qwen4 MoE native FITQ 2.0 KV_TIER={} Spark rank {} missing admitted {} reservation (#1521)",
+                        kv_tier_mode.label(),
+                        dev.index,
+                        cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV
+                    );
+                    if let Some(prev) = per_rank {
+                        ensure!(
+                            prev == arena,
+                            "Qwen4 MoE native FITQ 2.0 KV_TIER={} Spark rank {} vault size ({arena}) differs from rank 0 ({prev})",
+                            kv_tier_mode.label(),
+                            dev.index
+                        );
+                    } else {
+                        per_rank = Some(arena);
+                    }
+                }
+                let per_rank_arena_bytes = per_rank.context(
+                    "Qwen4 MoE native FITQ 2.0 KV_TIER Spark vault missing Spark devices",
+                )?;
+                let owners = live_fitq2.topology.layer_owners(None)?;
+                let comps =
+                    cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
+                        &self.cfg,
+                        &owners,
+                        false,
+                        cand_args.kv_format,
+                    )?;
+                let spark_kv_units = cuteafd_core::remote_arena::spark_kv_tier_capacity_units(
+                    per_rank_arena_bytes,
+                    live_fitq2.topology.spark_ranks,
+                    &comps,
+                )?;
+                Ok(Some((per_rank_arena_bytes, spark_kv_units)))
+            };
+        let mut fitq2_spark_kv = extract_fitq2_spark_kv(&memory_layout, &resolved_args)?;
         let mut pool = usize::try_from(
             memory_layout
                 .devices
@@ -3739,6 +3982,7 @@ impl Opened {
             host_draft,
             startup_push.as_ref(),
             partial_expert_cache.as_ref(),
+            fitq2_spark_kv.map(|(_, units)| units),
         ) {
             Ok(admitted) => admitted,
             Err(err)
@@ -3768,6 +4012,7 @@ impl Opened {
                 encoder = off_encoder;
                 partial_expert_cache = None;
                 resolved_args = apply_vision_context(&context_args, encoder.clone())?;
+                fitq2_spark_kv = extract_fitq2_spark_kv(&memory_layout, &resolved_args)?;
                 pool = usize::try_from(
                     memory_layout
                         .devices
@@ -3787,6 +4032,7 @@ impl Opened {
                     host_draft,
                     startup_push.as_ref(),
                     None,
+                    fitq2_spark_kv.map(|(_, units)| units),
                 )?
             }
             Err(err) => return Err(err),
@@ -4083,41 +4329,6 @@ impl Opened {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let fitq2_spark_kv_bytes = if kv_tier_mode.uses_spark() {
-            let mut per_rank: Option<u64> = None;
-            for dev in memory_layout
-                .devices
-                .iter()
-                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
-            {
-                let arena: u64 = dev
-                    .items
-                    .iter()
-                    .filter(|item| item.group == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV)
-                    .map(|item| item.bytes)
-                    .sum();
-                ensure!(
-                    arena > 0,
-                    "Qwen4 MoE native FITQ 2.0 KV_TIER={} Spark rank {} missing admitted {} reservation (#1521)",
-                    kv_tier_mode.label(),
-                    dev.index,
-                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV
-                );
-                if let Some(prev) = per_rank {
-                    ensure!(
-                        prev == arena,
-                        "Qwen4 MoE native FITQ 2.0 KV_TIER={} Spark rank {} vault size ({arena}) differs from rank 0 ({prev})",
-                        kv_tier_mode.label(),
-                        dev.index
-                    );
-                } else {
-                    per_rank = Some(arena);
-                }
-            }
-            Some(per_rank.context("Qwen4 MoE native FITQ 2.0 KV_TIER Spark vault missing Spark devices")?)
-        } else {
-            None
-        };
         let mut engine = {
             let engine_ranks: Vec<_> = devices
                 .iter()
@@ -4151,7 +4362,7 @@ impl Opened {
                 kv_tier_mode.uses_spark(),
             )?
         };
-        if let Some(per_rank_arena_bytes) = fitq2_spark_kv_bytes {
+        if let Some((per_rank_arena_bytes, spark_kv_units)) = fitq2_spark_kv {
             let peers = hybrid::parse_peers(args)?;
             engine.set_spark_kv_tier(
                 crate::shared::prefix::SparkKvTierSpec {
@@ -4163,6 +4374,7 @@ impl Opened {
                     timeout: std::time::Duration::from_secs(30),
                 },
                 format!("{}xRTX+{}xSpark", device_ids.len(), active_spark_world),
+                spark_kv_units,
             );
         }
         engine.use_graphs = args.decode_graphs;

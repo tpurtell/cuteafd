@@ -297,6 +297,7 @@ fn solve(
             peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
             host_prefix,
+            kv_tier_host: None,
             graphs: &graphs,
             drafter: None,
         },

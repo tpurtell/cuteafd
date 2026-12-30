@@ -108,6 +108,7 @@ impl Case {
             prefix_entries: 32,
             prefix_mark_budget: GIB,
             prefix_slots: Some(24),
+            prefix_min_tokens: None,
             replies,
             decode_graphs: true,
             expert_usage: true,
@@ -603,6 +604,7 @@ fn host_prefix_cache_quota_and_mark_slots_follow_shared_contract() {
                 prefix_entries: 20,
                 prefix_mark_budget: 2 * GIB,
                 prefix_slots: None,
+                prefix_min_tokens: None,
                 replies: SparkReplyFormats::default(),
                 decode_graphs: false,
                 expert_usage: false,
@@ -692,7 +694,7 @@ fn stock_fitq2_placement_admits_tp1_and_tp2_with_fq6_head_vision_and_bf16_shared
             sparks: vec![SPARK; 4], explicit_context: false, pool_tokens: None, target_pool_tokens: None,
             draft: None, vision: vision_mode, vision_replicas: 1, media_cache_bytes: None,
             host: (256 * GIB, 240 * GIB), host_cache_bytes: None, prefix_entries: 32, prefix_mark_budget: GIB,
-            prefix_slots: Some(24), replies: SparkReplyFormats::default(), decode_graphs: true,
+            prefix_slots: Some(24), prefix_min_tokens: None, replies: SparkReplyFormats::default(), decode_graphs: true,
             expert_usage: true, resident_weight_limit: None, kv_tier: Default::default(),
         }).unwrap();
         let solved = admit(&inputs).unwrap();
@@ -1419,6 +1421,7 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
                 prefix_entries: 16,
                 prefix_mark_budget: 4 * GIB,
                 prefix_slots: None,
+                prefix_min_tokens: None,
                 replies: SparkReplyFormats::default(),
                 decode_graphs: false,
                 expert_usage: false,
@@ -1487,6 +1490,30 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
             assert!(kv_plan.per_rank_arena_bytes > 0);
             assert!(kv_plan.complete_vault_tokens >= PAGE_ROWS as u64);
 
+            // `#1623`: verify exact byte-based host-vault sizing in solver `host.prefix.*`
+            // allocations and `<= 4 GiB` auto cap under `KV_TIER=spark`.
+            let kv_tier_host = spark_in.kv_tier_host.expect("kv_tier_host plan");
+            let solved_prefix_bytes: u64 = spark_admitted
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.id.starts_with("host.prefix."))
+                .map(|a| a.bytes)
+                .sum();
+            assert_eq!(
+                solved_prefix_bytes, kv_tier_host.total_pinned_bytes,
+                "gpus={gpus} kv={kv_cache:?} mode={mode:?} solved host.prefix bytes must match shared plan"
+            );
+            if mode == KvTierPlanMode::Spark {
+                assert!(
+                    kv_tier_host.total_pinned_bytes
+                        <= cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES,
+                    "GLM-5.4 Spark auto must stay <= 4 GiB, got {} B",
+                    kv_tier_host.total_pinned_bytes
+                );
+            }
+
             let mut devices: Vec<DeviceLayout> = (0..4)
                 .map(|rank| DeviceLayout {
                     kind: DeviceKind::Spark,
@@ -1540,6 +1567,7 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
                 prefix_entries: 16,
                 prefix_mark_budget: 4 * GIB,
                 prefix_slots: Some(0),
+                prefix_min_tokens: None,
                 replies: SparkReplyFormats::default(),
                 decode_graphs: false,
                 expert_usage: false,
@@ -1577,6 +1605,7 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
             prefix_entries: 16,
             prefix_mark_budget: 4 * GIB,
             prefix_slots: None,
+            prefix_min_tokens: None,
             replies: SparkReplyFormats::default(),
             decode_graphs: false,
             expert_usage: false,

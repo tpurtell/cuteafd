@@ -207,6 +207,10 @@ pub struct QwenHost {
     /// Host prefix retention quota and its chunk.
     pub prefix_quota: u64,
     pub prefix_chunk: u64,
+    /// Exact planned `#1623` `KV_TIER` host-vault sizing when `KV_TIER != off`.
+    /// When `Some`, replaces coarse `HostPrefixOwners` and `prefix_quota` in host ledger
+    /// and solver components so `cuteafd plan` and runtime charge identical pinned bytes.
+    pub kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     /// A media embedding cache whose tower was placed outside this solve (the
     /// live engine's already loaded tower); offline towers charge theirs as
     /// part of the encoder choice.
@@ -302,6 +306,11 @@ fn estimate(source: String, location: Location, curve: ByteCurve, lifetime: Life
 impl QwenHost {
     pub fn budget(&self, family: &str) -> Result<Budget, Refusal> { self.memory.budget(family) }
 
+    /// Effective pinned host prefix bytes charged by admission and reported on the host ledger.
+    pub fn effective_prefix_bytes(&self) -> u64 {
+        self.kv_tier_host.map_or(self.prefix_quota, |p| p.total_pinned_bytes)
+    }
+
     /// Host components over `maximum_pages` pool units (`QWEN_UNIT_ROWS` rows each).
     pub fn components(&self, maximum_pages: u64) -> Result<Vec<Component>, Refusal> {
         let max = maximum_pages;
@@ -338,7 +347,20 @@ impl QwenHost {
             self.mtp_pinned_logits, Lifetime::TARGET, Category::Workspace, "workspace/logits-host", max));
         out.push(fixed_owner("qwen.host.logits.scoring".into(), Location::HOST, self.scoring_logits,
             post_ready, Category::Workspace, "scoring/full-logits", max));
-        if self.prefix_quota > 0 {
+        if let Some(plan) = self.kv_tier_host {
+            out.extend(
+                cuteafd_loader_placement::placement::planner::serving::kv_tier_host_allocations(
+                    &plan,
+                    "qwen.host.prefix",
+                    Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                )?
+                .into_iter()
+                .map(|owner| {
+                    let bytes = owner.bytes;
+                    Component::allocation(owner, ByteCurve::fixed(bytes, max), false, max)
+                }),
+            );
+        } else if self.prefix_quota > 0 {
             out.extend(cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
                 quota_bytes: self.prefix_quota, chunk_bytes: self.prefix_chunk.min(self.prefix_quota) }
                 .allocations("qwen.host.prefix", Lifetime { first: Phase::Warmup, last: Phase::Growth })?
@@ -398,7 +420,7 @@ pub fn unsolved_ledger(host: &QwenHost, media_cache: u64, pages: u64)
     if media_cache > 0 {
         items.push(Item::new(Category::Embedding, "media/embedding-cache", "", media_cache, Basis::Formula));
     }
-    HostLayout::new(host.memory.total, host.memory.available, host.memory.reserve(), host.prefix_quota, items)
+    HostLayout::new(host.memory.total, host.memory.available, host.memory.reserve(), host.effective_prefix_bytes(), items)
         .ok_or(Refusal::Overflow("Qwen host ledger"))
 }
 
@@ -486,7 +508,7 @@ pub fn ledger(host: &QwenHost, solved: &cuteafd_loader_placement::placement::pla
         items.push(Item::new(Category::Staging, "staging/tables-and-sync", "retained uploads (page-linear bound)",
             uploads, Basis::Estimated));
     }
-    HostLayout::new(host.memory.total, host.memory.available, host.memory.reserve(), host.prefix_quota, items)
+    HostLayout::new(host.memory.total, host.memory.available, host.memory.reserve(), host.effective_prefix_bytes(), items)
         .ok_or(Refusal::Overflow("Qwen host ledger"))
 }
 
@@ -499,7 +521,7 @@ impl QwenHost {
             packed_decode_tables: crate::families::qwen4::packs_prefill(cfg.architecture, owners, false, false) }.bounds(cfg)?;
         Ok(Self { memory: HostMemory { total: 1 << 40, available: 1 << 40 }, ple: None,
             uploads: vec![bounds; owners], mtp_upload: None, pinned_logits: 0, mtp_pinned_logits: 0, scoring_logits: 0,
-            prefix_quota: 0, prefix_chunk: 0, loaded_media_cache: 0, host_embedding: 0, table_reactor: 0,
+            prefix_quota: 0, prefix_chunk: 0, kv_tier_host: None, loaded_media_cache: 0, host_embedding: 0, table_reactor: 0,
             preloaded_tables: 0, spark: [0; 3] })
     }
 }

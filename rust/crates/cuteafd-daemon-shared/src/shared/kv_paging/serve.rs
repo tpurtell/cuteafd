@@ -34,9 +34,10 @@ use super::manager::{
     VaultedSnapshot,
 };
 use super::marks::{
-    desired_mark_slots_for_host_budget, partition_host_budget_with_marks, size_spark_mark_budget,
-    MarkPayloadHandle, MarkSideVault, MarkVaultStats, OwnedCudaMarkSideVault, RcCudaMarkSideVault,
-    SharedCudaMarkSideVault, MARK_VAULT_ID,
+    plan_kv_tier_host_vault, KvTierHostVaultPlan, KvTierHostVaultRequest, MarkPayloadHandle,
+    MarkSideVault, MarkVaultStats, OwnedCudaMarkSideVault, RcCudaMarkSideVault,
+    SharedCudaMarkSideVault, AUTO_SPARK_MARK_MAX_BYTES, DEFAULT_MARK_SIZING_TOKENS,
+    KV_TIER_PINNED_CHUNK_CAP_BYTES, MARK_VAULT_ID,
 };
 use super::tx::{BackingTicket, ComponentLeg, ConsumerEventId, FramePinSet, StoreLegSpec};
 use super::vault::{
@@ -4320,7 +4321,7 @@ impl CudaPrefixHostVault {
             )));
         }
 
-        let chunk_cap = (256usize << 20).max(page_bytes);
+        let chunk_cap = (KV_TIER_PINNED_CHUNK_CAP_BYTES as usize).max(page_bytes);
         let slots_per_chunk = (chunk_cap / page_bytes).max(1);
         let mut chunks = Vec::new();
         let mut remaining = total_slots_usize;
@@ -4993,6 +4994,10 @@ pub struct SparkKvTierFactoryConfig<'a> {
     /// (such as GLM-5.4 and Ling-3.3) materialize `planned.prefix(&args.prefix)` as
     /// `HostBudget::Bytes(quota_bytes)` even for `auto`.
     pub explicit_host_budget: bool,
+    /// Optional precomputed [`KvTierHostVaultPlan`] from placement admission (`#1623`).
+    /// When provided, startup asserts exact chunk-for-chunk and byte-for-byte parity between the
+    /// planner's admitted host-vault charge and the live runtime plan before allocating chunks.
+    pub planned_host_vault: Option<KvTierHostVaultPlan>,
     /// Reserved vault slots per component subtracted before net-bundle capacity (default 0).
     pub reserved_vault_slots: u64,
     /// Minimum required net logical tokens (`KV_MIN_TOKENS`; 0 requires `>= 1` complete vault unit).
@@ -5073,7 +5078,23 @@ where
     M: Clone + Default,
     F: PrefixFamily<M>,
 {
-    build_shared_kv_tier_runtime_inner(args, None, family, cache)
+    build_shared_kv_tier_runtime_inner(args, None, None, family, cache)
+}
+
+/// Same as [`build_shared_kv_tier_runtime`], additionally enforcing non-tautological exact
+/// chunk-for-chunk parity against `planned_host_vault` computed by offline/startup admission
+/// (`#1623`).
+pub fn build_shared_kv_tier_runtime_with_plan<'a, M, F>(
+    args: &PrefixArgs,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+    planned_host_vault: Option<KvTierHostVaultPlan>,
+) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
+where
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+{
+    build_shared_kv_tier_runtime_inner(args, None, planned_host_vault, family, cache)
 }
 
 /// Library-aware shared `#1521` KV-tiering runtime builder called by
@@ -5099,13 +5120,14 @@ where
             args.host_cache_bytes,
             crate::shared::prefix::budget::HostBudget::Bytes(_)
         ),
+        planned_host_vault: None,
         reserved_vault_slots: 0,
         kv_min_tokens: 0,
         vault_limits: None,
         topology: format!("kv_tier_{}", args.kv_tier.into_mode().label()),
         kv_format: "native",
     });
-    build_shared_kv_tier_runtime_inner(args, Some(cfg), family, cache)
+    build_shared_kv_tier_runtime_inner(args, Some(cfg), None, family, cache)
 }
 
 /// Full live startup `#1521` `ServingVault` factory supporting `Off`, `HostDdr5` (`ddr5`),
@@ -5122,12 +5144,45 @@ where
     M: Clone + Default,
     F: PrefixFamily<M>,
 {
-    build_shared_kv_tier_runtime_inner(args, Some(spark_cfg), family, cache)
+    build_shared_kv_tier_runtime_inner(args, Some(spark_cfg), None, family, cache)
+}
+
+fn verify_planned_host_vault_parity(
+    family: &str,
+    mode: KvTierMode,
+    runtime_plan: &KvTierHostVaultPlan,
+    planned: Option<KvTierHostVaultPlan>,
+) -> anyhow::Result<()> {
+    let Some(planned) = planned else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        runtime_plan.mode == planned.mode
+            && runtime_plan.total_pinned_bytes == planned.total_pinned_bytes
+            && runtime_plan.kv_slots() == planned.kv_slots()
+            && runtime_plan.mark_slots() == planned.mark_slots()
+            && runtime_plan.total_chunk_count() == planned.total_chunk_count()
+            && runtime_plan.pinned_chunk_sizes() == planned.pinned_chunk_sizes(),
+        "KV_TIER={} for family '{family}' runtime host vault plan ({} B, {} KV / {} mark slots, {} chunks, mode={}) != admission plan ({} B, {} KV / {} mark slots, {} chunks, mode={})",
+        mode.label(),
+        runtime_plan.total_pinned_bytes,
+        runtime_plan.kv_slots(),
+        runtime_plan.mark_slots(),
+        runtime_plan.total_chunk_count(),
+        runtime_plan.sizing_mode.label(),
+        planned.total_pinned_bytes,
+        planned.kv_slots(),
+        planned.mark_slots(),
+        planned.total_chunk_count(),
+        planned.sizing_mode.label(),
+    );
+    Ok(())
 }
 
 fn build_shared_kv_tier_runtime_inner<'a, M, F>(
     args: &PrefixArgs,
     spark_cfg: Option<SparkKvTierFactoryConfig<'a>>,
+    ddr5_planned_host_vault: Option<KvTierHostVaultPlan>,
     family: &F,
     cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
 ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
@@ -5342,8 +5397,7 @@ where
             let SparkHostMarkVaults {
                 fallback,
                 mark_vault,
-                expected_pinned_bytes,
-                max_host_quota_bytes,
+                host_plan,
             } = build_spark_host_and_mark_vaults(
                 mode,
                 spec.family,
@@ -5356,6 +5410,7 @@ where
                 cache_min_tokens,
                 cache_max_entries,
                 cfg.explicit_host_budget,
+                cfg.planned_host_vault,
                 fallback_ddr5,
                 spark_mark_host,
             )?;
@@ -5424,12 +5479,11 @@ where
             if let Some(mv) = mark_vault {
                 runtime = runtime.with_mark_vault(mv);
             }
-            verify_startup_allocation_receipts(
+            verify_startup_allocation_receipts_against_plan(
                 &runtime,
                 cache,
                 &mapper_device_ids,
-                expected_pinned_bytes,
-                max_host_quota_bytes,
+                &host_plan,
             )
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -5496,10 +5550,37 @@ where
                     )
                 })?;
             }
-            let (vault, mark_vault, expected_pinned_bytes): (
+            let explicit_host_budget = matches!(
+                args.host_cache_bytes,
+                crate::shared::prefix::budget::HostBudget::Bytes(_)
+            );
+            let host_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+                mode: KvTierMode::HostDdr5.into_plan_mode(),
+                host_quota_bytes: quota_bytes,
+                explicit_host_budget,
+                spark_vault_units: 0,
+                native_unit_rows,
+                min_tokens: cache_min_tokens as u64,
+                page_bytes: page_bytes as u64,
+                mark_bytes: layout.mark_bytes as u64,
+                cache_max_entries: cache_max_entries as u64,
+            })
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "family '{}' HostDdr5 HOST_CACHE_BYTES budget sizing failed: {e}",
+                    spec.family
+                )
+            })?;
+            verify_planned_host_vault_parity(
+                spec.family,
+                KvTierMode::HostDdr5,
+                &host_plan,
+                ddr5_planned_host_vault,
+            )?;
+
+            let (vault, mark_vault): (
                 CudaPrefixHostVault,
                 Option<Box<dyn MarkSideVault<HostCopyEngine<'a>, M> + 'a>>,
-                u64,
             ) = if layout.mark_bytes > 0 {
                 anyhow::ensure!(
                     cache_mark_arena_slots > 0,
@@ -5519,51 +5600,32 @@ where
                         spec.family
                     )
                 })?;
-                let desired_marks = desired_mark_slots_for_host_budget(
-                    quota_bytes,
-                    0,
-                    native_unit_rows,
-                    cache_min_tokens,
+                let mut vault = CudaPrefixHostVault::new_unreserved(
+                    cuda,
+                    &components,
                     page_bytes,
-                    layout.mark_bytes,
-                    cache_max_entries,
-                );
-                let (kv_quota, mark_quota) = partition_host_budget_with_marks(
-                    quota_bytes,
-                    page_bytes,
-                    layout.mark_bytes,
-                    desired_marks,
+                    host_plan.kv_quota_bytes,
                 )
                 .map_err(|e| {
                     anyhow::anyhow!(
-                        "family '{}' HostDdr5 HOST_CACHE_BYTES budget partition failed: {e}",
+                        "family '{}' HostDdr5 KV vault init failed: {e}",
                         spec.family
                     )
                 })?;
-                let mut vault =
-                    CudaPrefixHostVault::new_unreserved(cuda, &components, page_bytes, kv_quota)
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "family '{}' HostDdr5 KV vault init failed: {e}",
-                                spec.family
-                            )
-                        })?;
-                let mut mv =
-                    match SharedCudaMarkSideVault::new_unreserved(cuda, layout.mark_bytes, mark_quota)
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            vault.release_chunks_on(cuda);
-                            anyhow::bail!(
-                                "family '{}' HostDdr5 positional mark side-vault init failed: {e}",
-                                spec.family
-                            );
-                        }
-                    };
-                let expected_pinned = vault
-                    .total_pinned_bytes()
-                    .checked_add(mv.total_pinned_bytes())
-                    .ok_or_else(|| anyhow::anyhow!("HostDdr5 pinned bytes overflow"))?;
+                let mut mv = match SharedCudaMarkSideVault::new_unreserved(
+                    cuda,
+                    layout.mark_bytes,
+                    host_plan.mark_quota_bytes,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vault.release_chunks_on(cuda);
+                        anyhow::bail!(
+                            "family '{}' HostDdr5 positional mark side-vault init failed: {e}",
+                            spec.family
+                        );
+                    }
+                };
                 if let Err(e) = cuda.chunks_reserved(vault.chunk_count() + mv.chunk_count()) {
                     mv.release_chunks_on(cuda);
                     vault.release_chunks_on(cuda);
@@ -5572,36 +5634,37 @@ where
                         spec.family
                     );
                 }
-                let mark_slots = mv.total_pinned_bytes() / (layout.mark_bytes as u64);
-                let effective_tokens_per_mark = (kv_quota / (page_bytes as u64))
-                    .saturating_mul(u64::from(native_unit_rows))
-                    / mark_slots.max(1);
                 tracing::info!(
                     family = spec.family,
                     kv_tier = KvTierMode::HostDdr5.label(),
-                    sizing_mode = "shared_host_budget",
-                    mark_slots,
+                    sizing_mode = host_plan.sizing_mode.label(),
+                    mark_slots = host_plan.mark_slots(),
                     mark_bytes = layout.mark_bytes,
-                    mark_budget_bytes = mv.total_pinned_bytes(),
-                    kv_budget_bytes = kv_quota,
+                    mark_budget_bytes = host_plan.mark_chunks.total_pinned_bytes,
+                    kv_budget_bytes = host_plan.kv_chunks.total_pinned_bytes,
+                    total_pinned_bytes = host_plan.total_pinned_bytes,
                     host_quota_bytes = quota_bytes,
                     native_unit_rows,
                     min_tokens = cache_min_tokens,
-                    default_mark_sizing_tokens = super::marks::DEFAULT_MARK_SIZING_TOKENS,
-                    effective_tokens_per_mark,
+                    default_mark_sizing_tokens = DEFAULT_MARK_SIZING_TOKENS,
+                    effective_tokens_per_mark = host_plan.effective_tokens_per_mark,
                     "KV_TIER positional mark side-vault sized"
                 );
-                (vault, Some(Box::new(mv)), expected_pinned)
+                (vault, Some(Box::new(mv)))
             } else {
-                let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "family '{}' HostDdr5 KV vault init failed: {e}",
-                            spec.family
-                        )
-                    })?;
-                let expected_pinned = vault.total_pinned_bytes();
-                (vault, None, expected_pinned)
+                let vault = CudaPrefixHostVault::new(
+                    cuda,
+                    &components,
+                    page_bytes,
+                    host_plan.kv_quota_bytes,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "family '{}' HostDdr5 KV vault init failed: {e}",
+                        spec.family
+                    )
+                })?;
+                (vault, None)
             };
             cuda.mark_vault_attached()?;
 
@@ -5624,12 +5687,11 @@ where
             if let Some(mv) = mark_vault {
                 runtime = runtime.with_mark_vault(mv);
             }
-            verify_startup_allocation_receipts(
+            verify_startup_allocation_receipts_against_plan(
                 &runtime,
                 cache,
                 &mapper_device_ids,
-                expected_pinned_bytes,
-                quota_bytes,
+                &host_plan,
             )
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -5737,6 +5799,60 @@ pub fn verify_startup_allocation_receipts<M: Clone + Default>(
         pinned_chunk_count,
         host_metadata_bytes,
     })
+}
+
+/// Non-tautological `plan == runtime` receipt check against an independently computed
+/// [`KvTierHostVaultPlan`] (`#1623`, `other_bytes == 0`):
+/// - Verifies every receipt ID is unique and every allocation has non-zero address/bytes.
+/// - Enforces exact byte equality `pinned_chunk_bytes == host_plan.total_pinned_bytes`, exact
+///   chunk-count equality `pinned_chunk_count == host_plan.total_chunk_count()`, AND exact
+///   sorted per-chunk byte equality `actual_chunk_sizes == host_plan.pinned_chunk_sizes()`.
+/// - Enforces `pinned_chunk_bytes <= host_plan.host_quota_bytes`.
+pub fn verify_startup_allocation_receipts_against_plan<M: Clone + Default>(
+    runtime: &KvTierRuntime<'_, HostCopyEngine<'_>, M>,
+    cache: &PrefixCache<HostCopyEngine<'_>, M>,
+    device_ids: &[i32],
+    host_plan: &KvTierHostVaultPlan,
+) -> anyhow::Result<KvTierStartupReceiptReport> {
+    use crate::shared::memory::receipts::Inventory;
+    use cuteafd_core::memory_layout::Category;
+    use cuteafd_loader_placement::placement::planner::serving::ServingOwners;
+    use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Location};
+
+    let report = verify_startup_allocation_receipts(
+        runtime,
+        cache,
+        device_ids,
+        host_plan.total_pinned_bytes,
+        host_plan.host_quota_bytes,
+    )?;
+    let mut inventory = Inventory::new(
+        CoordinatorDevices::new(device_ids)?,
+        "kv_tier",
+        ServingOwners::LIFETIME,
+        Category::Prefix,
+        "kv_tier",
+    );
+    runtime.allocation_receipts(&mut inventory, "runtime")?;
+    if let Some(engine) = cache.host_engine() {
+        engine.allocation_receipts(&mut inventory, "host_engine")?;
+    }
+    let mut actual_chunks: Vec<u64> = inventory
+        .receipts
+        .iter()
+        .filter(|r| r.allocation.location == Location::PINNED)
+        .map(|r| r.allocation.bytes)
+        .collect();
+    actual_chunks.sort_unstable();
+    let mut planned_chunks = host_plan.pinned_chunk_sizes();
+    planned_chunks.sort_unstable();
+    anyhow::ensure!(
+        actual_chunks.len() == planned_chunks.len() && actual_chunks == planned_chunks,
+        "KV-tier startup pinned receipt chunk layout ({:?}) != planned KvTierHostVaultPlan chunk layout ({:?})",
+        actual_chunks,
+        planned_chunks
+    );
+    Ok(report)
 }
 
 /// Generic `#1519` Spark `ServingVault` factory taking an owned [`RemoteArenaCopyEngine`] (for
@@ -6002,8 +6118,7 @@ fn validate_startup_mark_segments(
 struct SparkHostMarkVaults<'a, M: Clone + Default> {
     fallback: Option<Box<dyn ServingVault<HostCopyEngine<'a>, M> + 'a>>,
     mark_vault: Option<Box<dyn MarkSideVault<HostCopyEngine<'a>, M> + 'a>>,
-    expected_pinned_bytes: u64,
-    max_host_quota_bytes: u64,
+    host_plan: KvTierHostVaultPlan,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6019,6 +6134,7 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
     cache_min_tokens: usize,
     cache_max_entries: usize,
     explicit_host_budget: bool,
+    planned_host_vault: Option<KvTierHostVaultPlan>,
     fallback_ddr5: Option<(CudaCopyEngine<'a>, u64)>,
     spark_mark_host: Option<(CudaCopyEngine<'a>, u64)>,
 ) -> anyhow::Result<SparkHostMarkVaults<'a, M>> {
@@ -6031,6 +6147,23 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
                 )
             })?;
         }
+        let host_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: mode.into_plan_mode(),
+            host_quota_bytes: fb_quota,
+            explicit_host_budget,
+            spark_vault_units,
+            native_unit_rows,
+            min_tokens: cache_min_tokens as u64,
+            page_bytes: page_bytes as u64,
+            mark_bytes: layout.mark_bytes as u64,
+            cache_max_entries: cache_max_entries as u64,
+        })
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "family '{family_name}' SparkDdr5 HOST_CACHE_BYTES budget sizing failed: {e}"
+            )
+        })?;
+        verify_planned_host_vault_parity(family_name, mode, &host_plan, planned_host_vault)?;
         if layout.mark_bytes > 0 {
             let mark_segs = family.mark_segments(MarkSlot(0));
             validate_startup_mark_segments(family_name, mode, &mark_segs, layout.mark_bytes)?;
@@ -6039,32 +6172,12 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
                     "KV_TIER=spark_ddr5 for mark-bearing family '{family_name}' GPU mark arena is not registered in fallback CudaCopyEngine: {e:#}"
                 )
             })?;
-            let desired_marks = desired_mark_slots_for_host_budget(
-                fb_quota,
-                spark_vault_units,
-                native_unit_rows,
-                cache_min_tokens,
-                page_bytes,
-                layout.mark_bytes,
-                cache_max_entries,
-            );
-            let (kv_quota, mark_quota) = partition_host_budget_with_marks(
-                fb_quota,
-                page_bytes,
-                layout.mark_bytes,
-                desired_marks,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "family '{family_name}' SparkDdr5 HOST_CACHE_BYTES budget partition failed: {e}"
-                )
-            })?;
             let shared_cuda = Rc::new(RefCell::new(fb_cuda));
             let fb_vault = RcCudaPrefixHostVault::new_unreserved(
                 Rc::clone(&shared_cuda),
                 components,
                 page_bytes,
-                kv_quota,
+                host_plan.kv_quota_bytes,
             )
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -6074,7 +6187,7 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
             let mv = RcCudaMarkSideVault::new_unreserved(
                 Rc::clone(&shared_cuda),
                 layout.mark_bytes,
-                mark_quota,
+                host_plan.mark_quota_bytes,
             )
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -6082,10 +6195,6 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
                 )
             })?;
             let total_chunks = fb_vault.chunk_count() + mv.chunk_count();
-            let expected_pinned = fb_vault
-                .total_pinned_bytes()
-                .checked_add(mv.total_pinned_bytes())
-                .ok_or_else(|| anyhow::anyhow!("SparkDdr5 pinned bytes overflow"))?;
             shared_cuda
                 .borrow_mut()
                 .chunks_reserved(total_chunks)
@@ -6094,49 +6203,44 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
                         "family '{family_name}' SparkDdr5 failed to publish pinned mapping cost: {e:#}"
                     )
                 })?;
-            let mark_slots = mv.total_pinned_bytes() / (layout.mark_bytes as u64);
-            let total_kv_units =
-                spark_vault_units.saturating_add(kv_quota / (page_bytes as u64));
-            let effective_tokens_per_mark = total_kv_units
-                .saturating_mul(u64::from(native_unit_rows))
-                / mark_slots.max(1);
             tracing::info!(
                 family = family_name,
                 kv_tier = mode.label(),
-                sizing_mode = "shared_host_budget",
-                mark_slots,
+                sizing_mode = host_plan.sizing_mode.label(),
+                mark_slots = host_plan.mark_slots(),
                 mark_bytes = layout.mark_bytes,
-                mark_budget_bytes = mv.total_pinned_bytes(),
-                kv_budget_bytes = kv_quota,
+                mark_budget_bytes = host_plan.mark_chunks.total_pinned_bytes,
+                kv_budget_bytes = host_plan.kv_chunks.total_pinned_bytes,
+                total_pinned_bytes = host_plan.total_pinned_bytes,
                 host_quota_bytes = fb_quota,
                 spark_vault_units,
                 native_unit_rows,
                 min_tokens = cache_min_tokens,
-                default_mark_sizing_tokens = super::marks::DEFAULT_MARK_SIZING_TOKENS,
-                effective_tokens_per_mark,
+                default_mark_sizing_tokens = DEFAULT_MARK_SIZING_TOKENS,
+                effective_tokens_per_mark = host_plan.effective_tokens_per_mark,
                 "KV_TIER positional mark side-vault sized"
             );
             Ok(SparkHostMarkVaults {
                 fallback: Some(Box::new(fb_vault)),
                 mark_vault: Some(Box::new(mv)),
-                expected_pinned_bytes: expected_pinned,
-                max_host_quota_bytes: fb_quota,
+                host_plan,
             })
         } else {
-            let fb_vault =
-                OwnedCudaPrefixHostVault::new(fb_cuda, components, page_bytes, fb_quota).map_err(
-                    |e| {
-                        anyhow::anyhow!(
-                            "family '{family_name}' SparkDdr5 fallback HostDdr5 KV vault init failed: {e}"
-                        )
-                    },
-                )?;
-            let expected_pinned = fb_vault.total_pinned_bytes();
+            let fb_vault = OwnedCudaPrefixHostVault::new(
+                fb_cuda,
+                components,
+                page_bytes,
+                host_plan.kv_quota_bytes,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "family '{family_name}' SparkDdr5 fallback HostDdr5 KV vault init failed: {e}"
+                )
+            })?;
             Ok(SparkHostMarkVaults {
                 fallback: Some(Box::new(fb_vault)),
                 mark_vault: None,
-                expected_pinned_bytes: expected_pinned,
-                max_host_quota_bytes: fb_quota,
+                host_plan,
             })
         }
     } else if let Some((mark_cuda, mark_quota)) = spark_mark_host {
@@ -6147,70 +6251,80 @@ fn build_spark_host_and_mark_vaults<'a, M: Clone + Default, F: PrefixFamily<M>>(
                 "KV_TIER=spark for mark-bearing family '{family_name}' GPU mark arena is not registered in mark_host_ddr5 CudaCopyEngine: {e:#}"
             )
         })?;
-        let effective_mark_quota = size_spark_mark_budget(
-            mark_quota,
+        let host_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: mode.into_plan_mode(),
+            host_quota_bytes: mark_quota,
+            explicit_host_budget,
             spark_vault_units,
             native_unit_rows,
-            cache_min_tokens,
-            layout.mark_bytes,
-            cache_max_entries,
-            explicit_host_budget,
-        )
+            min_tokens: cache_min_tokens as u64,
+            page_bytes: page_bytes as u64,
+            mark_bytes: layout.mark_bytes as u64,
+            cache_max_entries: cache_max_entries as u64,
+        })
         .map_err(|e| {
             anyhow::anyhow!(
                 "family '{family_name}' Spark positional mark budget sizing failed: {e}"
             )
         })?;
-        let mv = OwnedCudaMarkSideVault::new(mark_cuda, layout.mark_bytes, effective_mark_quota)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "family '{family_name}' Spark positional mark side-vault init failed: {e}"
-                )
-            })?;
-        let expected_pinned = mv.total_pinned_bytes();
-        let mark_slots = expected_pinned / (layout.mark_bytes as u64);
-        let effective_tokens_per_mark = spark_vault_units
-            .saturating_mul(u64::from(native_unit_rows))
-            / mark_slots.max(1);
-        let sizing_mode = if explicit_host_budget {
-            "explicit_host_budget"
-        } else {
-            "auto"
-        };
+        verify_planned_host_vault_parity(family_name, mode, &host_plan, planned_host_vault)?;
+        let mv = OwnedCudaMarkSideVault::new(
+            mark_cuda,
+            layout.mark_bytes,
+            host_plan.mark_quota_bytes,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "family '{family_name}' Spark positional mark side-vault init failed: {e}"
+            )
+        })?;
         tracing::info!(
             family = family_name,
             kv_tier = mode.label(),
-            sizing_mode,
-            mark_slots,
+            sizing_mode = host_plan.sizing_mode.label(),
+            mark_slots = host_plan.mark_slots(),
             mark_bytes = layout.mark_bytes,
-            mark_budget_bytes = expected_pinned,
+            mark_budget_bytes = host_plan.mark_chunks.total_pinned_bytes,
+            total_pinned_bytes = host_plan.total_pinned_bytes,
             host_quota_bytes = mark_quota,
+            auto_spark_mark_max_bytes = AUTO_SPARK_MARK_MAX_BYTES,
             spark_vault_units,
             native_unit_rows,
             min_tokens = cache_min_tokens,
-            default_mark_sizing_tokens = super::marks::DEFAULT_MARK_SIZING_TOKENS,
-            effective_tokens_per_mark,
+            default_mark_sizing_tokens = DEFAULT_MARK_SIZING_TOKENS,
+            effective_tokens_per_mark = host_plan.effective_tokens_per_mark,
             "KV_TIER positional mark side-vault sized"
         );
         Ok(SparkHostMarkVaults {
             fallback: None,
             mark_vault: Some(Box::new(mv)),
-            expected_pinned_bytes: expected_pinned,
-            max_host_quota_bytes: effective_mark_quota,
+            host_plan,
         })
     } else {
+        let host_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: mode.into_plan_mode(),
+            host_quota_bytes: 0,
+            explicit_host_budget,
+            spark_vault_units,
+            native_unit_rows,
+            min_tokens: cache_min_tokens as u64,
+            page_bytes: page_bytes as u64,
+            mark_bytes: 0,
+            cache_max_entries: cache_max_entries as u64,
+        })
+        .map_err(|e| anyhow::anyhow!("family '{family_name}' Spark mark-free plan failed: {e}"))?;
+        verify_planned_host_vault_parity(family_name, mode, &host_plan, planned_host_vault)?;
         Ok(SparkHostMarkVaults {
             fallback: None,
             mark_vault: None,
-            expected_pinned_bytes: 0,
-            max_host_quota_bytes: 0,
+            host_plan,
         })
     }
 }
 
 /// Test-visible factory exercising the EXACT production Spark / SparkDdr5 host & mark sizing helper
-/// ([`build_spark_host_and_mark_vaults`]) AND startup [`verify_startup_allocation_receipts`] check
-/// over any generic [`RemoteArenaBackend`] (such as `MockRemoteArenaBackend`).
+/// ([`build_spark_host_and_mark_vaults`]) AND startup [`verify_startup_allocation_receipts_against_plan`]
+/// check over any generic [`RemoteArenaBackend`] (such as `MockRemoteArenaBackend`).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_spark_kv_tier_runtime_with_host_engines<'a, B, M, F>(
@@ -6222,11 +6336,13 @@ pub(super) fn build_spark_kv_tier_runtime_with_host_engines<'a, B, M, F>(
     fallback_ddr5: Option<(CudaCopyEngine<'a>, u64)>,
     spark_mark_host: Option<(CudaCopyEngine<'a>, u64)>,
     explicit_host_budget: bool,
+    planned_host_vault: Option<KvTierHostVaultPlan>,
     topology: &str,
     kv_format: &'static str,
 ) -> anyhow::Result<(
     KvTierRuntime<'a, HostCopyEngine<'a>, M>,
     KvTierStartupReceiptReport,
+    KvTierHostVaultPlan,
     u64,
 )>
 where
@@ -6290,8 +6406,7 @@ where
     let SparkHostMarkVaults {
         fallback,
         mark_vault,
-        expected_pinned_bytes,
-        max_host_quota_bytes,
+        host_plan,
     } = build_spark_host_and_mark_vaults(
         mode,
         spec.family,
@@ -6304,6 +6419,7 @@ where
         cache.min_tokens(),
         cache.max_entries(),
         explicit_host_budget,
+        planned_host_vault,
         fallback_ddr5,
         spark_mark_host,
     )?;
@@ -6350,12 +6466,11 @@ where
     if let Some(mv) = mark_vault {
         runtime = runtime.with_mark_vault(mv);
     }
-    let report = verify_startup_allocation_receipts(
+    let report = verify_startup_allocation_receipts_against_plan(
         &runtime,
         cache,
         &mapper_device_ids,
-        expected_pinned_bytes,
-        max_host_quota_bytes,
+        &host_plan,
     )?;
-    Ok((runtime, report, admission.net_vault_units))
+    Ok((runtime, report, host_plan, admission.net_vault_units))
 }

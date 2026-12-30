@@ -243,6 +243,7 @@ pub struct Backend<'a, M, X> {
     spark_kv_topology: String,
     host_quota_bytes: u64,
     explicit_host_budget: bool,
+    planned_host_vault: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 }
 
 impl<M, X> Drop for Backend<'_, M, X> {
@@ -269,7 +270,7 @@ impl<'a, M, X> Backend<'a, M, X> {
         Self { host: RefCell::new(host), drafter: None, engine, table: Rc::new(RefCell::new(table)), media, snapshots, sizes, memory, marks: RefCell::default(),
             packing, pending: Cell::new(0), profile: RefCell::default(), failed: Cell::new(false),
             spark_kv_tier: RefCell::new(crate::shared::prefix::SparkKvTierSlot::Unadmitted),
-            spark_kv_topology: String::new(), host_quota_bytes: 0, explicit_host_budget: false }
+            spark_kv_topology: String::new(), host_quota_bytes: 0, explicit_host_budget: false, planned_host_vault: None }
     }
 
     /// Attaches the admitted `#1519` Spark KV-tiering spec and coordinator host prefix quota
@@ -281,11 +282,23 @@ impl<'a, M, X> Backend<'a, M, X> {
         topology: String,
         host_quota_bytes: u64,
         explicit_host_budget: bool,
+        planned_host_vault: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     ) -> Self {
         self.spark_kv_tier = RefCell::new(crate::shared::prefix::SparkKvTierSlot::Ready(spec));
         self.spark_kv_topology = topology;
         self.host_quota_bytes = host_quota_bytes;
         self.explicit_host_budget = explicit_host_budget;
+        self.planned_host_vault = planned_host_vault;
+        self
+    }
+
+    /// Attaches the planner-admitted `#1521`/`#1623` `KvTierHostVaultPlan` for `KV_TIER=host-ddr5`
+    /// non-tautological startup receipt parity.
+    pub fn with_planned_kv_tier_host(
+        mut self,
+        plan: cuteafd_core::prefix::KvTierHostVaultPlan,
+    ) -> Self {
+        self.planned_host_vault = Some(plan);
         self
     }
 
@@ -591,7 +604,12 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     {
         let mode = args.kv_tier.into_mode();
         if !mode.uses_spark() {
-            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime_with_plan(
+                args,
+                family,
+                cache,
+                self.planned_host_vault,
+            );
         }
         ensure!(
             self.host_quota_bytes > 0,
@@ -624,6 +642,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
                 fallback_ddr5,
                 mark_host_ddr5,
                 explicit_host_budget: self.explicit_host_budget,
+                planned_host_vault: self.planned_host_vault,
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,

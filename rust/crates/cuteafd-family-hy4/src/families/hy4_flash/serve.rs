@@ -1005,6 +1005,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 host,
                 host_cache_bytes,
                 prefix_entries: worker_args.prefix.prefix_cache_entries as u64,
+                prefix_min_tokens: Some(worker_args.prefix.prefix_cache_min_tokens as u64),
                 prefix_mark_budget: worker_args.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
                 prefix_slots: None,
                 replies,
@@ -1034,48 +1035,62 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 replies,
             );
             let spark_solve_req = solve_req.clone();
-            if let Some(why) = inputs.unloadable() { tracing::warn!("{why}"); }
-            let (inputs, admitted) = if worker_args.expert_swap_boundary.is_enabled() {
-                let swap = admission::ExpertSwapOptions {
+            let explicit_host_budget = matches!(
+                worker_args.prefix.host_cache_bytes,
+                crate::shared::prefix::budget::HostBudget::Bytes(_)
+            );
+            let swap = if worker_args.expert_swap_boundary.is_enabled() {
+                admission::ExpertSwapOptions {
                     boundary: worker_args.expert_swap_boundary,
                     budget_bytes: worker_args.expert_static_budget_bytes,
                     ranking: worker_args.load_expert_static_ranking()?,
-                };
-                admission::admit_with_boundary(
-                    experts,
-                    inputs,
-                    onboard_req,
-                    worker_args.pool_tokens,
-                    replies,
-                    &swap,
-                )
-                .map_err(explain_admission)?
+                }
             } else {
-                let admitted = inputs.admit(solve_req).map_err(|error| match onboard_req {
-                    Onboard::Layers(n) => anyhow::anyhow!(
-                        "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
-                    ),
-                    Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
-                }).map_err(explain_admission)?;
-                (inputs, admitted)
+                admission::ExpertSwapOptions::default()
             };
+            if let Some(why) = inputs.unloadable() { tracing::warn!("{why}"); }
+            let base_inputs = inputs;
+            let admit_hy4 = |refined: cuteafd_loader_hy4::placement::families::hy4_flash::Hy4Inputs| -> Result<(
+                cuteafd_loader_hy4::placement::families::hy4_flash::Hy4Inputs,
+                AdmittedHy4,
+            )> {
+                let mut inputs = base_inputs.clone();
+                inputs.kv_tier_host = refined.kv_tier_host;
+                inputs.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
+                if swap.boundary.is_enabled() {
+                    admission::admit_with_boundary(
+                        experts,
+                        inputs,
+                        onboard_req,
+                        worker_args.pool_tokens,
+                        replies,
+                        &swap,
+                    )
+                    .map_err(explain_admission)
+                } else {
+                    let solve_req = solve_req.clone();
+                    let admitted = inputs.admit(solve_req).map_err(|error| match onboard_req {
+                        Onboard::Layers(n) => anyhow::anyhow!(
+                            "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
+                        ),
+                        Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
+                    }).map_err(explain_admission)?;
+                    Ok((inputs, admitted))
+                }
+            };
+            let (inputs, admitted) = admit_hy4(base_inputs.clone())?;
 
-            // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): reserve `#1519` Spark KV-tier
-            // vaults before evaluating Spark Remote Engram so both never double-allocate Spark RAM.
-            let spark_kv_plan = if kv_tier_mode.uses_spark() {
-                let components = inputs
-                    .spark_kv_components()
-                    .map_err(|e| anyhow::anyhow!("Hy4-flash Spark KV-tier component layout failed: {e}"))?;
-                Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                    &admitted.solved,
-                    worker_args.peers.len(),
-                    cuteafd_loader_hy4::families::hy4_flash::execution::PAGE_ROWS as u16,
-                    &components,
-                    None,
-                )?)
-            } else {
-                None
-            };
+            // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): finalize `#1519` Spark KV-tier
+            // vaults and exact host mark-vault admission BEFORE evaluating Spark Remote Engram or
+            // publishing `ServingOwners`, so presolve capacity never drifts from admitted bytes/chunks.
+            let (inputs, admitted, spark_kv_plan) = admission::finalize_kv_tier_host_with_readmit(
+                inputs,
+                admitted,
+                kv_tier_mode.into_plan_mode(),
+                explicit_host_budget,
+                None,
+                admit_hy4,
+            )?;
 
             let engram_mode = worker_args.engram_placement.into_mode();
             let engram_needs_sparks = !cfg.engram_layers.is_empty()
@@ -1120,14 +1135,22 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             )?;
 
             let (mut inputs, mut admitted, local_backup) = if engram_plan.is_spark() {
-                let upgraded = admission::re_admit_with_spark_engram(&inputs, &admitted, spark_solve_req)
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "Hy4-flash Spark Remote Engram host admission refused: {error}"
-                        )
-                    });
+                let upgraded = admission::upgrade_spark_engram_with_kv_tier(
+                    experts,
+                    &base_inputs,
+                    &inputs,
+                    &admitted,
+                    spark_solve_req.clone(),
+                    onboard_req,
+                    worker_args.pool_tokens,
+                    replies,
+                    &swap,
+                    kv_tier_mode.into_plan_mode(),
+                    explicit_host_budget,
+                    None,
+                );
                 match upgraded {
-                    Ok((spark_inputs, spark_admitted)) => {
+                    Ok((spark_inputs, spark_admitted, _)) => {
                         (spark_inputs, spark_admitted, Some((inputs, admitted)))
                     }
                     Err(error) => match engram_plan.requested {
@@ -1287,13 +1310,26 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 let components = inputs
                     .spark_kv_components()
                     .map_err(|e| anyhow::anyhow!("Hy4-flash Spark KV-tier component layout failed: {e}"))?;
-                Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                let plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
                     &admitted.solved,
                     worker_args.peers.len(),
                     cuteafd_loader_hy4::families::hy4_flash::execution::PAGE_ROWS as u16,
                     &components,
                     None,
-                )?)
+                )?;
+                let expected_host = inputs.exact_kv_tier_host_plan(
+                    kv_tier_mode.into_plan_mode(),
+                    explicit_host_budget,
+                    plan.runtime_capacity_units()?,
+                )?;
+                ensure!(
+                    inputs.kv_tier_host == expected_host,
+                    "Hy4-flash KV_TIER={} admitted host vault plan ({:?}) drifted from finalized Spark capacity ({:?})",
+                    kv_tier_mode.label(),
+                    inputs.kv_tier_host,
+                    expected_host
+                );
+                Some(plan)
             } else {
                 None
             };
@@ -1317,6 +1353,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
             if onboarded_layers.len() != checked_layers
                 || admitted.partial_expert_cache.is_some() != checked_partial
+                || (engram_active && engram_session.is_none())
             {
                 card_experts = check_cards(&admitted, &onboarded_layers)?;
             }
@@ -1332,7 +1369,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let served_context = usize::try_from(admitted.solved.served_context())?;
             let admitted_context = usize::try_from(inputs.context.maximum)?;
             let mark_slots = inputs.prefix_mark_slots;
-            let host_quota = inputs.host_prefix.quota_bytes;
+            let host_quota = inputs.raw_host_quota_bytes;
 
             // The bundled ViT owner starts on its admitted device before the target
             // load, so its deferred arena lands in the same dense push group.
@@ -1614,6 +1651,10 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let mut backend = Hy4Backend::new(engine, served_context, unit_rows,
                 worker_args.prefill_packing, host, &worker_args.snapshot, media.preparer.is_some())?;
             if let Some(spark_kv_plan) = spark_kv_plan {
+                let planned_host_vault = inputs.kv_tier_host.with_context(|| format!(
+                    "Hy4-flash KV_TIER={} missing finalized admitted host vault plan",
+                    kv_tier_mode.label()
+                ))?;
                 backend = backend.with_spark_kv_tier(
                     crate::shared::prefix::SparkKvTierSpec {
                         library: Arc::clone(&library),
@@ -1625,7 +1666,14 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     },
                     format!("{}xRTX+{}xSpark", device_ids.len(), worker_args.peers.len()),
                     host_quota,
+                    Some(planned_host_vault),
                 );
+            } else if kv_tier_mode.is_enabled() {
+                let planned_host_vault = inputs.kv_tier_host.with_context(|| format!(
+                    "Hy4-flash KV_TIER={} missing finalized admitted host vault plan",
+                    kv_tier_mode.label()
+                ))?;
+                backend = backend.with_planned_kv_tier_host(planned_host_vault);
             }
             let mut image = media.preparer.clone();
             let mut health = media.encoder.health_handle();
@@ -2426,6 +2474,17 @@ mod tests {
                 quota_bytes: 0,
                 chunk_bytes: 1,
             },
+            raw_host_quota_bytes: 0,
+            host_geometry: cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 64,
+                page_bytes: 0,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            },
+            prefix_entries: 0,
+            prefix_min_tokens: None,
+            kv_tier_host: None,
             engram_mapped: MappedPlacement { mapped: 4, ..Default::default() },
             engram_row_cache_bytes: 16 << 20,
             engram_staging_bytes: 32 << 20,

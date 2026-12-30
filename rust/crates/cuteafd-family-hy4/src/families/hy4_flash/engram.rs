@@ -700,6 +700,17 @@ mod tests {
                 quota_bytes: 0,
                 chunk_bytes: 1,
             },
+            raw_host_quota_bytes: 0,
+            host_geometry: cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 64,
+                page_bytes: 0,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            },
+            prefix_entries: 0,
+            prefix_min_tokens: None,
+            kv_tier_host: None,
             engram_mapped: MappedPlacement {
                 mapped: 4,
                 ..Default::default()

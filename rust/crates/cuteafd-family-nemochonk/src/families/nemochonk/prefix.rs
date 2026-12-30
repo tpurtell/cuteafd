@@ -933,6 +933,7 @@ mod tests {
                 spark_exl3_workspaces: None,
                 partial_expert_cache: None,
                 dmabuf_kv: false,
+                kv_tier_host: None,
             };
             // Cards large enough for every split: this test is about what is charged, not about what fits.
             let budgets = vec![

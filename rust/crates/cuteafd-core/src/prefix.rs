@@ -1446,6 +1446,13 @@ mod staging_tests {
     }
 }
 
+pub use crate::kv_tier_sizing::{
+    plan_kv_tier_host_vault, upper_spark_vault_units, KvTierHostVaultError, KvTierHostVaultPlan,
+    KvTierHostVaultRequest, KvTierMarkSizingMode, KvTierPinnedChunkPlan,
+    AUTO_SPARK_MARK_MAX_BYTES, DEFAULT_KV_TIER_MIN_TOKENS, DEFAULT_MARK_SIZING_TOKENS,
+    KV_TIER_PINNED_CHUNK_CAP_BYTES, MAX_MARK_QUOTA_SHARE_DIVISOR,
+};
+
 /// Structured `[UNQUALIFIED_WORK]` area name for opt-in `#1521` KV tiering (`--kv-tier`).
 pub const KV_TIER_UNQUALIFIED_AREA: &str = "kv_tier";
 

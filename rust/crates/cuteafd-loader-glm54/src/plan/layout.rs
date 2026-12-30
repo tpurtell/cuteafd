@@ -1,7 +1,7 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{admit_with_boundary, gather, plan_transfer, ExpertSwapOptions, FactsRequest, TooSmall},
+    admission::{admit_with_boundary, finalize_kv_tier_host_with_readmit, gather, plan_transfer, ExpertSwapOptions, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
     placement::Glm54Inputs,
@@ -138,6 +138,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         prefix_entries: options.prefix_entries(ID),
         prefix_mark_budget: options.mimo_prefix_mark_bytes,
         prefix_slots: options.prefix_slots,
+        prefix_min_tokens: options.prefix_min_tokens,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
@@ -162,8 +163,25 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         boundary: options.expert_swap_boundary,
         ..Default::default()
     };
-    let (inputs, admitted) = admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+    let base_inputs = inputs;
+    let (inputs, admitted) = admit_with_boundary(launch, base_inputs.clone(), onboard, options.spark_reply_formats, &swap)?;
     let admitted = plan_transfer(launch, &inputs, admitted)?;
+    let (inputs, admitted, mut spark_kv_plan) = finalize_kv_tier_host_with_readmit(
+        inputs,
+        admitted,
+        options.kv_tier,
+        options.host_cache_bytes.is_some(),
+        options.target_pool_tokens,
+        |refined| {
+            let mut candidate = base_inputs.clone();
+            candidate.kv_tier_host = refined.kv_tier_host;
+            candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
+            let (refined_inputs, refined_admitted) =
+                admit_with_boundary(launch, candidate, onboard, options.spark_reply_formats, &swap)?;
+            let refined_admitted = plan_transfer(launch, &refined_inputs, refined_admitted)?;
+            Ok((refined_inputs, refined_admitted))
+        },
+    )?;
     if options.expert_swap_boundary.is_enabled() {
         report
             .unqualified_work_warnings
@@ -178,8 +196,9 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
     let [(_, prefill), (_, decode)] = launch.activations();
     report.exl3_decode = Some(Decision { decode, why_exact: None });
     report.phase_ledger = Some(SolvedPhaseLedger::from(&admitted.solved));
-    report.host_budget_bytes = inputs.host_prefix.quota_bytes;
-    report.host_ledger = Some(crate::families::glm54::placement::host_ledger(&admitted.solved, inputs.host_prefix.quota_bytes)?);
+    let effective_host_budget = inputs.effective_host_budget_bytes();
+    report.host_budget_bytes = effective_host_budget;
+    report.host_ledger = Some(crate::families::glm54::placement::host_ledger(&admitted.solved, effective_host_budget)?);
     if let Some(inventory) = &mut report.fitq2 {
         inventory.expert_tile_order = Some(launch.bank.tile_order);
         inventory.resident_accounting = Some(if let Some(cache) = &admitted.partial_expert_cache {
@@ -224,31 +243,27 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         |gpu| inputs.dense.cards[gpu].arena.bytes(),
         &mut notes,
     )?;
-    if options.kv_tier.uses_spark() {
-        let components = inputs.spark_kv_components()?;
-        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &admitted.solved,
-            inputs.sparks,
-            crate::families::glm54::window::PAGE_ROWS as u16,
-            &components,
-            options.target_pool_tokens,
-        )
-        .with_context(|| {
-            format!(
-                "GLM-5.4 KV_TIER={} Spark vault admission refused",
-                options.kv_tier.label()
-            )
-        })?;
+    if let Some(spark_kv_plan) = spark_kv_plan.take() {
         cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        let host_note = inputs
+            .kv_tier_host
+            .as_ref()
+            .map(cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary)
+            .unwrap_or_default();
         notes.push(format!(
-            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, {host_note})",
             options.kv_tier.label(),
             spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
             spark_kv_plan.cluster_arena_bytes as f64 / GIB,
             spark_kv_plan.complete_vault_tokens,
             spark_kv_plan.complete_native_units,
             spark_kv_plan.per_rank_registration_bytes,
-            inputs.host_prefix.quota_bytes as f64 / GIB,
+        ));
+    } else if let Some(host_plan) = &inputs.kv_tier_host {
+        notes.push(format!(
+            "KV_TIER={}: {}",
+            options.kv_tier.label(),
+            cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
         ));
     }
     if inputs.sparks > 0 {

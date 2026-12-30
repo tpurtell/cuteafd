@@ -497,7 +497,7 @@ fn single_receiver_with_drafter_and_sparks() -> Result<()> {
             &[0],
             planned.launch.bank.sparks,
         )?;
-        let Some(Transfer::Single(rx)) = planned.prepare_transfer(policy, &[0])? else {
+        let Some(Transfer::Single(rx)) = planned.prepare_transfer(&deployment.args, policy, &[0])? else {
             anyhow::bail!("missing single RTX group")
         };
         assert_eq!(

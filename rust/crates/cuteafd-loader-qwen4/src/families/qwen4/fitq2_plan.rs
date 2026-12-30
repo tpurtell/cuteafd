@@ -2574,6 +2574,7 @@ pub fn build_fitq2_qwen_host(
         scoring_logits,
         prefix_quota: prefix_quota_bytes,
         prefix_chunk: prefix_chunk_bytes,
+        kv_tier_host: None,
         loaded_media_cache: 0,
         host_embedding: 0,
         table_reactor,
@@ -2833,7 +2834,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
     } else {
         catalog.max_position_embeddings
     };
-    let qwen_host = build_fitq2_qwen_host(
+    let mut qwen_host = build_fitq2_qwen_host(
         cfg,
         topology,
         host_memory,
@@ -2847,6 +2848,41 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         mark_ring_bytes,
     )?;
     let host_cache_active = qwen_host.prefix_quota > 0;
+    let fitq2_host_geom = if layout.kv_tier.is_enabled() && host_cache_active {
+        let allow_rotated_i4mr =
+            is_public_rht128_i4mr(topology.rtx_ranks, topology.spark_ranks, layout.qwen_kv);
+        let mut geom = crate::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+            cfg,
+            cfg.layers,
+            native_mtp.is_some(),
+            layout.qwen_kv,
+            allow_rotated_i4mr,
+        )
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 KV_TIER host prefix geometry: {e}"))?;
+        geom.mark_bytes = geom
+            .mark_bytes
+            .checked_add(mark_ring_bytes)
+            .context("FITQ 2.0 KV_TIER host prefix mark overflow")?;
+        let spark_caps: Vec<u64> = (0..sparks)
+            .map(|r| spark_budget_fallback.unwrap_or_else(|| layout.spark_capacity(r)))
+            .collect();
+        qwen_host.kv_tier_host = Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                layout.kv_tier,
+                qwen_host.prefix_quota,
+                layout.host_cache_bytes.is_some(),
+                &spark_caps,
+                layout.target_pool_tokens,
+                geom,
+                entries,
+                layout.prefix_min_tokens,
+            )
+            .context("FITQ 2.0 KV_TIER presolve host vault sizing")?,
+        );
+        Some(geom)
+    } else {
+        None
+    };
     if layout.kv_tier.is_enabled() {
         ensure!(
             native_mtp.is_none(),
@@ -4213,27 +4249,6 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         devices.push(dev);
     }
 
-    if let Some(pc) = partial_cache {
-        if let Some(what) = check_fitq2_partial_cache_host_budget(
-            &qwen_host,
-            host_memory,
-            staging,
-            pc,
-            partial_masked_delta,
-            chosen_units.max(1),
-            native_mtp,
-            external_dflash,
-        )? {
-            fits = false;
-            host_shortfall.get_or_insert_with(|| what.clone());
-            hints.push(Hint {
-                what,
-                how: "Free coordinator host RAM or keep whole-layer placement (EXPERT_SWAP_BOUNDARY=off)."
-                    .into(),
-            });
-        }
-    }
-
     let mut kv_tier_note = None;
     if layout.kv_tier.uses_spark() && fits {
         let components = crate::placement::families::qwen4::qwen4_spark_kv_components(
@@ -4257,15 +4272,39 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         ) {
             Ok(kv_plan) => {
                 cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &kv_plan);
+                if let Some(geom) = fitq2_host_geom {
+                    let units = kv_plan
+                        .runtime_capacity_units()
+                        .map_err(|e| anyhow::anyhow!("FITQ 2.0 KV_TIER Spark capacity units: {e}"))?;
+                    let exact_host_plan =
+                        cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                            layout.kv_tier,
+                            qwen_host.prefix_quota,
+                            layout.host_cache_bytes.is_some(),
+                            units,
+                            geom,
+                            entries,
+                            layout.prefix_min_tokens,
+                        )?;
+                    qwen_host.kv_tier_host = Some(exact_host_plan);
+                }
+                let host_summary = qwen_host.kv_tier_host.as_ref().map_or_else(
+                    || {
+                        format!(
+                            "HOST_CACHE_BYTES={:.2} GiB",
+                            qwen_host.effective_prefix_bytes() as f64 / (1u64 << 30) as f64
+                        )
+                    },
+                    cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary,
+                );
                 kv_tier_note = Some(format!(
-                    "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+                    "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks: {host_summary}, other_bytes=0)",
                     layout.kv_tier.label(),
                     kv_plan.per_rank_arena_bytes as f64 / (1u64 << 30) as f64,
                     kv_plan.cluster_arena_bytes as f64 / (1u64 << 30) as f64,
                     kv_plan.complete_vault_tokens,
                     kv_plan.complete_native_units,
                     kv_plan.per_rank_registration_bytes,
-                    qwen_host.prefix_quota as f64 / (1u64 << 30) as f64,
                 ));
             }
             Err(error) => {
@@ -4278,6 +4317,35 @@ pub(super) fn solve_fitq2_memory_layout_inner(
                     how: "Add Spark memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.".into(),
                 });
             }
+        }
+    } else if layout.kv_tier.is_enabled() && fits {
+        if let Some(host_plan) = qwen_host.kv_tier_host.as_ref() {
+            kv_tier_note = Some(format!(
+                "KV_TIER={}: {}, other_bytes=0",
+                layout.kv_tier.label(),
+                cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
+            ));
+        }
+    }
+
+    if let Some(pc) = partial_cache {
+        if let Some(what) = check_fitq2_partial_cache_host_budget(
+            &qwen_host,
+            host_memory,
+            staging,
+            pc,
+            partial_masked_delta,
+            chosen_units.max(1),
+            native_mtp,
+            external_dflash,
+        )? {
+            fits = false;
+            host_shortfall.get_or_insert_with(|| what.clone());
+            hints.push(Hint {
+                what,
+                how: "Free coordinator host RAM or keep whole-layer placement (EXPERT_SWAP_BOUNDARY=off)."
+                    .into(),
+            });
         }
     }
 
@@ -9822,6 +9890,220 @@ mod tests {
             assert!(!explicit.fits && hints(&explicit).contains(&format!("VISION=rtx:0: {reason}")), "{}", hints(&explicit));
             assert!(plan(&input, MediaMode::Off, &[card], None)?.fits);
         }
+        Ok(())
+    }
+
+    /// #1623 R3 regression (Finding 6): `fitq2_plan` MUST propagate `layout.prefix_min_tokens`
+    /// into `qwen_host.kv_tier_host` (both presolve and post-Spark exact vault sizing) instead of
+    /// falling back to `DEFAULT_KV_TIER_MIN_TOKENS`, so loader-side published `qwen_host` matches
+    /// FITQ 2.0 runtime admission for non-default CLI `min_tokens` (e.g. `8192`).
+    #[test]
+    fn fitq2_plan_honors_configured_prefix_min_tokens_for_kv_tier_host_vault() -> Result<()> {
+        use cuteafd_core::prefix::KvTierPlanMode;
+        use cuteafd_loader_plan::plan::layout::{
+            format_kv_tier_host_vault_summary, plan_kv_tier_host_vault_for_plan,
+            SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let bank_dir = tempfile::tempdir()?;
+        let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+        let manifest = install_fitq2_program_bank(bank_dir.path(), SlotClass::M, true, false, 1, true)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topo = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let bank = verify_program_bank(
+            &catalog,
+            &topo,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            bank.resolved_prefill,
+            bank.tile_order,
+        )?;
+
+        // Tighten Spark capacity so Spark KV-tier vault leaves ~256 MiB/rank (token-driven mark
+        // sizing where `min_tokens = 8192` strictly shrinks marks vs `64`).
+        let mut probe_layout = make_layout_options(vec![101_973_491_712], 128 << 30, Some(manifest.clone()));
+        probe_layout.host_memory = Some((512 << 30, 400 << 30));
+        probe_layout.kv_tier = KvTierPlanMode::Spark;
+        probe_layout.host_cache_bytes = Some(8 << 30);
+        probe_layout.mimo_prefix_entries = 64;
+        probe_layout.prefix_min_tokens = Some(64);
+        let (probe_mem, probe_fits, probe_hints) = solve_fitq2_memory_layout(
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &probe_layout,
+            &manifest,
+            None,
+        )?;
+        assert!(probe_fits, "probe layout must fit: {probe_hints:?}");
+        let spark_used_non_kv: u64 = probe_mem
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::Spark)
+            .expect("spark0 device")
+            .items
+            .iter()
+            .filter(|i| {
+                i.group != cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV
+                    && i.group != cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION
+            })
+            .map(|i| i.bytes)
+            .sum();
+        let tight_spark = spark_used_non_kv + SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES + (256 << 20);
+
+        let allow_rht = is_public_rht128_i4mr(topo.rtx_ranks, topo.spark_ranks, probe_layout.qwen_kv);
+        let host_geom = crate::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+            &catalog.geometry,
+            catalog.geometry.layers,
+            false,
+            probe_layout.qwen_kv,
+            allow_rht,
+        )?;
+
+        let run_case = |mode: KvTierPlanMode, min_tokens: Option<u64>| -> Result<MemoryLayout> {
+            let mut opts = make_layout_options(vec![101_973_491_712], tight_spark, Some(manifest.clone()));
+            opts.host_memory = Some((512 << 30, 400 << 30));
+            opts.kv_tier = mode;
+            opts.host_cache_bytes = Some(8 << 30);
+            opts.mimo_prefix_entries = 64;
+            opts.prefix_min_tokens = min_tokens;
+            let (mem, fits, hints) = solve_fitq2_memory_layout(
+                &catalog,
+                &topo,
+                &bank,
+                &table,
+                &staging,
+                &opts,
+                &manifest,
+                None,
+            )?;
+            assert!(fits, "mode={mode:?} min_tokens={min_tokens:?} must fit: {hints:?}");
+            Ok(mem)
+        };
+
+        // 1. Spark KV_TIER: extract solved complete_native_units from the KV_TIER note and verify
+        //    `prefix_min_tokens = Some(8192)` produces exact `plan_kv_tier_host_vault_for_plan`
+        //    output (strictly fewer mark slots & smaller pinned GiB than `Some(64)`).
+        let mem_spark_64 = run_case(KvTierPlanMode::Spark, Some(64))?;
+        let mem_spark_8192 = run_case(KvTierPlanMode::Spark, Some(8192))?;
+        let note_64 = mem_spark_64
+            .notes
+            .iter()
+            .find(|n| n.starts_with("KV_TIER=spark:"))
+            .expect("spark 64 note");
+        let note_8192 = mem_spark_8192
+            .notes
+            .iter()
+            .find(|n| n.starts_with("KV_TIER=spark:"))
+            .expect("spark 8192 note");
+        let owners = topo.layer_owners(None)?;
+        let comps = crate::placement::families::qwen4::qwen4_spark_kv_components(
+            &catalog.geometry,
+            &owners,
+            false,
+            probe_layout.qwen_kv,
+        )?;
+        let spark_leftovers = vec![256u64 << 20; 2];
+        let expected_kv_plan = cuteafd_core::remote_arena::plan_spark_kv_tier_vaults(
+            &spark_leftovers,
+            None,
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+            QWEN_UNIT_ROWS as u16,
+            &comps,
+        )?;
+        let units = expected_kv_plan.runtime_capacity_units()?;
+        let expected_host_64 = plan_kv_tier_host_vault_for_plan(
+            KvTierPlanMode::Spark,
+            8 << 30,
+            true,
+            units,
+            host_geom,
+            64,
+            Some(64),
+        )?;
+        let expected_host_8192 = plan_kv_tier_host_vault_for_plan(
+            KvTierPlanMode::Spark,
+            8 << 30,
+            true,
+            units,
+            host_geom,
+            64,
+            Some(8192),
+        )?;
+        assert!(expected_host_8192.mark_slots() < expected_host_64.mark_slots());
+        assert!(
+            note_64.contains(&format_kv_tier_host_vault_summary(&expected_host_64)),
+            "note_64 mismatch: {note_64}"
+        );
+        assert!(
+            note_8192.contains(&format_kv_tier_host_vault_summary(&expected_host_8192)),
+            "note_8192 must honor prefix_min_tokens=8192, got: {note_8192}"
+        );
+        assert_ne!(note_64, note_8192);
+
+        // 2. HostDdr5 KV_TIER: verify `prefix_min_tokens = Some(8192)` and `Some(65536)` both
+        //    propagate into presolve `qwen_host.kv_tier_host` and match exact runtime sizing.
+        for min_tok in [8192u64, 65536u64] {
+            let mem_ddr5 = run_case(KvTierPlanMode::HostDdr5, Some(min_tok))?;
+            let note = mem_ddr5
+                .notes
+                .iter()
+                .find(|n| n.starts_with(&format!("KV_TIER={}:", KvTierPlanMode::HostDdr5.label())))
+                .expect("host_ddr5 note");
+            let expected = plan_kv_tier_host_vault_for_plan(
+                KvTierPlanMode::HostDdr5,
+                8 << 30,
+                true,
+                0,
+                host_geom,
+                64,
+                Some(min_tok),
+            )?;
+            assert!(
+                note.contains(&format_kv_tier_host_vault_summary(&expected)),
+                "host-ddr5 min_tokens={min_tok} mismatch: {note}"
+            );
+        }
+        let ddr5_64 = plan_kv_tier_host_vault_for_plan(
+            KvTierPlanMode::HostDdr5,
+            8 << 30,
+            true,
+            0,
+            host_geom,
+            64,
+            Some(64),
+        )?;
+        let ddr5_65536 = plan_kv_tier_host_vault_for_plan(
+            KvTierPlanMode::HostDdr5,
+            8 << 30,
+            true,
+            0,
+            host_geom,
+            64,
+            Some(65536),
+        )?;
+        assert!(ddr5_65536.mark_slots() < ddr5_64.mark_slots());
         Ok(())
     }
 }

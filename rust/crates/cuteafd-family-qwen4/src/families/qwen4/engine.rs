@@ -1770,6 +1770,10 @@ pub struct Qwen4Engine<'a> {
     pub(super) spark_kv_tier: RefCell<crate::shared::prefix::SparkKvTierSlot>,
     /// Human-readable topology tag for Spark KV-tier runtime diagnostics (`NxRTX+MxSpark`).
     pub(super) spark_kv_topology: RefCell<String>,
+    /// Exact runtime Spark KV vault unit capacity (`SparkKvTierPlan::runtime_capacity_units`) for `#1623` parity.
+    pub(super) spark_kv_units: Cell<u64>,
+    /// Planner-admitted `#1623` `KV_TIER` host-vault plan verified non-tautologically before runtime allocation.
+    pub(super) planned_kv_tier_host: RefCell<Option<cuteafd_core::prefix::KvTierHostVaultPlan>>,
     /// Per full layer: the K/V record pool ([`Self::cache`]).
     kv: Vec<Option<Dev<'a>>>,
     /// One global layer map; recurrent pools are compact only within an owner.
@@ -2564,7 +2568,7 @@ impl<'a> Qwen4Engine<'a> {
             None
         };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
-        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, half, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, mark_ring_bytes: 0, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_width, mtp_kv_width, bms, kv_arenas, spark_kv_tier: RefCell::new(crate::shared::prefix::SparkKvTierSlot::Unadmitted), spark_kv_topology: RefCell::new(String::new()), kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
+        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, half, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, mark_ring_bytes: 0, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_width, mtp_kv_width, bms, kv_arenas, spark_kv_tier: RefCell::new(crate::shared::prefix::SparkKvTierSlot::Unadmitted), spark_kv_topology: RefCell::new(String::new()), spark_kv_units: Cell::new(0), planned_kv_tier_host: RefCell::new(None), kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
             mtp_kv, mtp_chained: Cell::new(false), mtp_pending,
             last_streams: std::cell::Cell::new((false, 0)), last_stream_offset: Cell::new(0), mtp_streams: std::cell::Cell::new((false, 0)),
             pool_pages, workspace: RefCell::new(None), mtp_prefill_workspace: RefCell::new(None),
@@ -3062,11 +3066,83 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         if args.kv_tier_mode().is_enabled() {
+            let raw_quota = config.as_ref().map_or(0, |c| c.bytes);
             ensure!(
-                config.as_ref().map_or(0, |c| c.bytes) > 0,
+                raw_quota > 0,
                 "Qwen4 KV_TIER={} requires positive admitted HOST_CACHE_BYTES for vaulted positional marks (#1521)",
                 args.kv_tier_mode().label()
             );
+            if let Some((prefix, lanes)) = &args.planner_host_prefix {
+                let layout = super::prefix::Qwen4Prefix::geometry(self)?;
+                let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+                    unit_rows: u64::try_from(layout.page_rows)?,
+                    page_bytes: u64::try_from(layout.page_bytes)?,
+                    mark_bytes: u64::try_from(layout.mark_bytes)?,
+                    draft_bytes: u64::try_from(layout.draft_bytes)?,
+                    draft_page_bytes: u64::try_from(layout.draft_page_bytes)?,
+                };
+                let explicit_host_budget = matches!(
+                    prefix.host_cache_bytes,
+                    crate::shared::prefix::HostBudget::Bytes(_)
+                );
+                let entries = prefix.mark_rule_with_host(*lanes, true).entries as u64;
+                let planned = if let Some(admitted) = &self.admitted_host {
+                    let admitted_plan = admitted.kv_tier_host.with_context(|| {
+                        format!(
+                            "Qwen4 KV_TIER={} missing finalized admitted host vault plan",
+                            args.kv_tier_mode().label()
+                        )
+                    })?;
+                    let expected_admitted =
+                        cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                            args.kv_tier_mode().into_plan_mode(),
+                            admitted.prefix_quota,
+                            explicit_host_budget,
+                            self.spark_kv_units.get(),
+                            host_geom,
+                            entries,
+                            Some(prefix.prefix_cache_min_tokens as u64),
+                        )?;
+                    ensure!(
+                        admitted_plan == expected_admitted,
+                        "Qwen4 KV_TIER={} admitted host vault plan ({admitted_plan:?}) drifted from finalized runtime plan ({expected_admitted:?})",
+                        args.kv_tier_mode().label()
+                    );
+                    if raw_quota == admitted.prefix_quota {
+                        admitted_plan
+                    } else {
+                        let narrowed =
+                            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                                args.kv_tier_mode().into_plan_mode(),
+                                raw_quota,
+                                explicit_host_budget,
+                                self.spark_kv_units.get(),
+                                host_geom,
+                                entries,
+                                Some(prefix.prefix_cache_min_tokens as u64),
+                            )?;
+                        ensure!(
+                            narrowed.total_pinned_bytes <= admitted_plan.total_pinned_bytes,
+                            "Qwen4 KV_TIER={} narrowed runtime host vault ({} B) exceeds admitted plan ({} B)",
+                            args.kv_tier_mode().label(),
+                            narrowed.total_pinned_bytes,
+                            admitted_plan.total_pinned_bytes
+                        );
+                        narrowed
+                    }
+                } else {
+                    cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                        args.kv_tier_mode().into_plan_mode(),
+                        raw_quota,
+                        explicit_host_budget,
+                        self.spark_kv_units.get(),
+                        host_geom,
+                        entries,
+                        Some(prefix.prefix_cache_min_tokens as u64),
+                    )?
+                };
+                *self.planned_kv_tier_host.borrow_mut() = Some(planned);
+            }
         }
         self.host_prefix_config = config;
         self.host_memory_admitted = true;
@@ -3383,11 +3459,18 @@ impl<'a> Qwen4Engine<'a> {
         self.kv_arenas.clone()
     }
 
-    /// Attaches the admitted `#1519` Spark KV-tiering spec and topology tag consumed once by
-    /// `serve::prefix_cache`.
-    pub fn set_spark_kv_tier(&self, spec: crate::shared::prefix::SparkKvTierSpec, topology: String) {
+    /// Attaches the admitted `#1519` Spark KV-tiering spec, topology tag, and exact runtime
+    /// Spark vault unit capacity (`SparkKvTierPlan::runtime_capacity_units`) consumed once by
+    /// `serve::prefix_cache` and `admit_host_memory`.
+    pub fn set_spark_kv_tier(
+        &self,
+        spec: crate::shared::prefix::SparkKvTierSpec,
+        topology: String,
+        spark_kv_units: u64,
+    ) {
         *self.spark_kv_tier.borrow_mut() = crate::shared::prefix::SparkKvTierSlot::Ready(spec);
         *self.spark_kv_topology.borrow_mut() = topology;
+        self.spark_kv_units.set(spark_kv_units);
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {

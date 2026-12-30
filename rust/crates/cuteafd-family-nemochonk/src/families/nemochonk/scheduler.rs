@@ -600,6 +600,7 @@ pub struct Adapter<'r, 'a, E: Execution<'a>> {
     profile: RefCell<[f64; 2]>,
     spark_kv_tier: RefCell<Option<crate::shared::prefix::SparkKvTierSpec>>,
     spark_kv_topology: String,
+    planned_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 }
 
 impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
@@ -639,7 +640,18 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             profile: RefCell::new([0.; 2]),
             spark_kv_tier: RefCell::new(None),
             spark_kv_topology: String::new(),
+            planned_kv_tier_host: None,
         })
+    }
+
+    /// Attaches the planner-admitted `#1623` `KV_TIER` host-vault sizing plan verified
+    /// non-tautologically before runtime vault allocation.
+    pub fn with_planned_kv_tier_host(
+        mut self,
+        plan: cuteafd_core::prefix::KvTierHostVaultPlan,
+    ) -> Self {
+        self.planned_kv_tier_host = Some(plan);
+        self
     }
 
     /// Attaches the admitted `#1519` Spark KV-tiering spec for `KV_TIER=spark|spark-ddr5`.
@@ -966,7 +978,12 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>> {
         let mode = args.kv_tier.into_mode();
         if !mode.uses_spark() {
-            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime_with_plan(
+                args,
+                family,
+                cache,
+                self.planned_kv_tier_host,
+            );
         }
         ensure!(
             self.shape.host_prefix_bytes > 0,
@@ -1009,6 +1026,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
                 vault_limits: None,
                 topology: self.spark_kv_topology.clone(),
                 kv_format: self.shape.kv.dsa.label(),
+                planned_host_vault: self.planned_kv_tier_host,
             },
         )
     }
@@ -1896,6 +1914,7 @@ mod tests {
             profile: RefCell::new([0.; 2]),
             spark_kv_tier: RefCell::new(None),
             spark_kv_topology: String::new(),
+            planned_kv_tier_host: None,
         };
         test(&adapter)
     }

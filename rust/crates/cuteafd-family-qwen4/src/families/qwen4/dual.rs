@@ -114,66 +114,116 @@ impl Opened {
             draft_budget: usize,
         }
 
-        let (admitted_args, chosen) = super::admit_qwen_with_local_fallback(
+        let solve_dual = |cand: &EngineArgs, spark_kv_units: Option<u64>| -> Result<DualCandidate> {
+            let rows = cand.prefill_wave_rows().max(decode_rows);
+            let sparks = cand.peers.as_ref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+            let mut experts = qwen4::QwenExperts::read(catalog, &cand.native_lib, layers, 2, attention, rows as u64)?;
+            experts.remap_devices(&[cand.device, peer])?;
+            let mut fixed = base_fixed.clone();
+            let draft = if mtp { qwen4::dual_draft_demands(catalog, &cand.native_lib, rows as u64)? }
+                else { Vec::new() };
+            let draft_budget = usize::try_from(draft.iter().map(|d| d.bytes).sum::<u64>())?;
+            fixed.extend(draft);
+            let inputs = admission::inputs(cand, &self.cfg, layers, mtp, heads, Some(&manifests[0]), ple_info, 0)?;
+            ensure!(mark_bytes > 0 && inputs.mark_bytes % mark_bytes == 0, "Qwen prefix reservation must name complete marks");
+            let cand_spark_caps = &spark_caps[..sparks.min(spark_caps.len())];
+            let host = admission::host_owners(cand, &self.cfg, layers, mtp, 2, heads, sparks, self.spark_bf16(),
+                ple_info.map(|(row_bytes, _)| row_bytes), host_embedding, cand_spark_caps, spark_kv_units)?;
+            let encoders = if let Some(encoder) = local_rtx_encoder {
+                cuteafd_loader_qwen4::placement::families::qwen4::encoder::QwenEncoders {
+                    candidates: vec![encoder.clone()],
+                    media_cache: cand.planner_media_cache_bytes,
+                    spark_budgets: Vec::new(),
+                }
+            } else {
+                Default::default()
+            };
+            let (placement, solved) = qwen4::dual_admitted_with_dmabuf(&qwen4::QwenDualInputs {
+                attention,
+                decode_graphs: cand.decode_graphs, target_pool: None,
+                experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!cand.mtp_fp8_head),
+                resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), context,
+                owner_manifests: manifests.each_ref().map(Some),
+                mark_slots: inputs.mark_bytes / mark_bytes, admission: inputs,
+                gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: baselines[rank].0,
+                    baseline: baselines[rank].1, reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("qwen4") }),
+                arenas: &weights.arenas, layer_experts: &costs,
+                layer_extra: &weights.layer_extra, fixed, tp2_workspace: [0; 2], pending_code_bytes: pending,
+                max_context: cand.max_context as u64, requested_pool: (cand.pool_tokens > 0).then_some(cand.pool_tokens as u64),
+                spark_ranks: sparks,
+                onboard: cand.onboard.map(|setting| setting.resolve(catalog.routed_experts().routed_layers()))
+                    .unwrap_or(Onboard::Auto),
+                host: host.clone(), encoders,
+            }, cand.kv_tier_mode().uses_spark())?;
+            Ok(DualCandidate { rows, sparks, experts, host, placement, solved, draft_budget })
+        };
+
+        let (admitted_args, mut chosen) = super::admit_qwen_with_local_fallback(
             args.clone(),
             local_fallback_args,
             &spark_caps,
-            |cand| -> Result<DualCandidate> {
-                let rows = cand.prefill_wave_rows().max(decode_rows);
-                let sparks = cand.peers.as_ref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
-                let mut experts = qwen4::QwenExperts::read(catalog, &cand.native_lib, layers, 2, attention, rows as u64)?;
-                experts.remap_devices(&[cand.device, peer])?;
-                let mut fixed = base_fixed.clone();
-                let draft = if mtp { qwen4::dual_draft_demands(catalog, &cand.native_lib, rows as u64)? }
-                    else { Vec::new() };
-                let draft_budget = usize::try_from(draft.iter().map(|d| d.bytes).sum::<u64>())?;
-                fixed.extend(draft);
-                let inputs = admission::inputs(cand, &self.cfg, layers, mtp, heads, Some(&manifests[0]), ple_info, 0)?;
-                ensure!(mark_bytes > 0 && inputs.mark_bytes % mark_bytes == 0, "Qwen prefix reservation must name complete marks");
-                let host = admission::host_owners(cand, &self.cfg, layers, mtp, 2, heads, sparks, self.spark_bf16(),
-                    ple_info.map(|(row_bytes, _)| row_bytes), host_embedding)?;
-                let encoders = if let Some(encoder) = local_rtx_encoder {
-                    cuteafd_loader_qwen4::placement::families::qwen4::encoder::QwenEncoders {
-                        candidates: vec![encoder.clone()],
-                        media_cache: cand.planner_media_cache_bytes,
-                        spark_budgets: Vec::new(),
-                    }
-                } else {
-                    Default::default()
-                };
-                let (placement, solved) = qwen4::dual_admitted_with_dmabuf(&qwen4::QwenDualInputs {
-                    attention,
-                    decode_graphs: cand.decode_graphs, target_pool: None,
-                    experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!cand.mtp_fp8_head),
-                    resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), context,
-                    owner_manifests: manifests.each_ref().map(Some),
-                    mark_slots: inputs.mark_bytes / mark_bytes, admission: inputs,
-                    gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: baselines[rank].0,
-                        baseline: baselines[rank].1, reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("qwen4") }),
-                    arenas: &weights.arenas, layer_experts: &costs,
-                    layer_extra: &weights.layer_extra, fixed, tp2_workspace: [0; 2], pending_code_bytes: pending,
-                    max_context: cand.max_context as u64, requested_pool: (cand.pool_tokens > 0).then_some(cand.pool_tokens as u64),
-                    spark_ranks: sparks,
-                    onboard: cand.onboard.map(|setting| setting.resolve(catalog.routed_experts().routed_layers()))
-                        .unwrap_or(Onboard::Auto),
-                    host: host.clone(), encoders,
-                }, cand.kv_tier_mode().uses_spark())?;
-                Ok(DualCandidate { rows, sparks, experts, host, placement, solved, draft_budget })
-            },
+            |cand| solve_dual(cand, None),
             |cand| &cand.solved,
         )?;
         let args = &admitted_args;
-        let DualCandidate { rows, sparks, experts, mut host, placement, solved, draft_budget } = chosen;
-        let host_headroom = super::engram::host_headroom_from_solved(&solved);
         let kv_owners = if heads { vec![0usize; layers] } else { qwen4::dual_owners(layers) };
-        let (spark_kv_plan, spark_kv_deduct) = self.plan_flash_next_spark_kv_tier(
+        let (mut spark_kv_plan, mut spark_kv_deduct) = self.plan_flash_next_spark_kv_tier(
             args,
-            &placement,
+            &chosen.placement,
             layers,
             &kv_owners,
             heads,
             decode_rows,
         )?;
+        if args.kv_tier_mode().uses_spark() {
+            let chosen_spark_caps = &spark_caps[..chosen.sparks.min(spark_caps.len())];
+            let mut converged = false;
+            for pass in 0..=3 {
+                let units = spark_kv_plan
+                    .as_ref()
+                    .context("Qwen4 dual Spark KV-tier admission missing Spark vault plan")?
+                    .runtime_capacity_units()?;
+                let refined_host = admission::host_owners(
+                    args,
+                    &self.cfg,
+                    layers,
+                    mtp,
+                    2,
+                    heads,
+                    chosen.sparks,
+                    self.spark_bf16(),
+                    ple_info.map(|(row_bytes, _)| row_bytes),
+                    host_embedding,
+                    chosen_spark_caps,
+                    Some(units),
+                )?;
+                if refined_host.kv_tier_host == chosen.host.kv_tier_host {
+                    converged = true;
+                    break;
+                }
+                if pass == 3 {
+                    break;
+                }
+                chosen = solve_dual(args, Some(units))?;
+                let (next_plan, next_deduct) = self.plan_flash_next_spark_kv_tier(
+                    args,
+                    &chosen.placement,
+                    layers,
+                    &kv_owners,
+                    heads,
+                    decode_rows,
+                )?;
+                spark_kv_plan = next_plan;
+                spark_kv_deduct = next_deduct;
+            }
+            ensure!(
+                converged,
+                "Qwen4 dual KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+                args.kv_tier_mode().label()
+            );
+        }
+        let DualCandidate { rows, sparks, experts, mut host, placement, solved, draft_budget } = chosen;
+        let host_headroom = super::engram::host_headroom_from_solved(&solved);
         let mut engram_plan = self.resolve_flash_next_engram_plan(
             args,
             &placement,
@@ -295,6 +345,7 @@ impl Opened {
         if let Some(kv_plan) = spark_kv_plan {
             let peers = super::hybrid::parse_peers(args)?;
             let peer_count = peers.len();
+            let spark_kv_units = kv_plan.runtime_capacity_units()?;
             engine.set_spark_kv_tier(
                 crate::shared::prefix::SparkKvTierSpec {
                     library: std::sync::Arc::clone(&self.library),
@@ -305,6 +356,7 @@ impl Opened {
                     timeout: std::time::Duration::from_secs(30),
                 },
                 format!("2xRTX+{peer_count}xSpark"),
+                spark_kv_units,
             );
         }
         engine.use_graphs = args.decode_graphs;

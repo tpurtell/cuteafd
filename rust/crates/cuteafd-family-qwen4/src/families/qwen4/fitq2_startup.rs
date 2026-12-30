@@ -964,6 +964,10 @@ pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
         draft_kv_cache: args.draft_kv_cache,
         qwen4_moe_drafter_snapshot: args.draft.clone(),
         prefix_draft: if args.mark_ring_bytes > 0 { cuteafd_core::prefix::PrefixDraft::On } else { cuteafd_core::prefix::PrefixDraft::Off },
+        prefix_min_tokens: args
+            .planner_host_prefix
+            .as_ref()
+            .map(|(prefix, _)| prefix.prefix_cache_min_tokens as u64),
         host_cache_bytes,
         host_memory: Some((host_memory.total, host_memory.available)),
         workspace_manifest: Some(args.manifest.clone()),
@@ -1151,6 +1155,7 @@ pub fn admit_fitq2_host_memory(
         draft,
         push,
         None,
+        None,
     )
 }
 
@@ -1168,6 +1173,7 @@ pub fn admit_fitq2_host_memory_with_swap(
     draft: Option<Fitq2HostDraft<'_>>,
     push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
     partial_cache: Option<&Fitq2PartialCacheAdmission>,
+    spark_kv_units: Option<u64>,
 ) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
     assess_fitq2_host(
@@ -1181,6 +1187,7 @@ pub fn admit_fitq2_host_memory_with_swap(
         draft,
         push,
         partial_cache,
+        spark_kv_units,
     )
 }
 
@@ -1213,6 +1220,7 @@ pub fn admit_fitq2_host_memory_with_sample(
         draft,
         None,
         None,
+        None,
     )
 }
 
@@ -1241,6 +1249,37 @@ pub fn admit_fitq2_host_memory_with_sample_and_swap(
         draft,
         None,
         partial_cache,
+        None,
+    )
+}
+
+/// Deterministic variant of [`admit_fitq2_host_memory_with_swap`] over a supplied pre-allocation
+/// [`HostMemory`] sample and finalized `#1519` Spark KV-tier capacity units.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_fitq2_host_memory_with_sample_and_spark_units(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+    memory: HostMemory,
+    draft: Option<Fitq2HostDraft<'_>>,
+    partial_cache: Option<&Fitq2PartialCacheAdmission>,
+    spark_kv_units: Option<u64>,
+) -> Result<Fitq2AdmittedHost> {
+    assess_fitq2_host(
+        args,
+        cfg,
+        checkpoint,
+        live_fitq2,
+        pool_tokens,
+        max_context,
+        memory,
+        draft,
+        None,
+        partial_cache,
+        spark_kv_units,
     )
 }
 
@@ -1256,6 +1295,7 @@ fn assess_fitq2_host(
     draft: Option<Fitq2HostDraft<'_>>,
     push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
     partial_cache: Option<&Fitq2PartialCacheAdmission>,
+    spark_kv_units: Option<u64>,
 ) -> Result<Fitq2AdmittedHost> {
     let native_mtp = match draft {
         Some(Fitq2HostDraft::NativeMtp(mtp)) => Some(mtp),
@@ -1336,6 +1376,53 @@ fn assess_fitq2_host(
         native_mtp.is_some(),
         args.mark_ring_bytes,
     )?;
+    if args.kv_tier_mode().is_enabled() && host.prefix_quota > 0 {
+        if let Some((prefix, _)) = &args.planner_host_prefix {
+            let allow_rotated_i4mr =
+                cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                    topology.rtx_ranks,
+                    topology.spark_ranks,
+                    args.kv_format,
+                );
+            let mut host_geom =
+                cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+                    cfg,
+                    cfg.layers,
+                    native_mtp.is_some(),
+                    args.kv_format,
+                    allow_rotated_i4mr,
+                )
+                .map_err(|e| anyhow::anyhow!("FITQ 2.0 KV_TIER host geometry: {e}"))?;
+            host_geom.mark_bytes = host_geom
+                .mark_bytes
+                .checked_add(args.mark_ring_bytes)
+                .context("FITQ 2.0 KV_TIER host mark overflow")?;
+            let explicit_host_budget = matches!(prefix.host_cache_bytes, HostBudget::Bytes(_));
+            let entries = prefix
+                .mark_rule_with_host(usize::try_from(concurrency)?, true)
+                .entries as u64;
+            let plan_mode = args.kv_tier_mode().into_plan_mode();
+            let resolved_spark_units = if plan_mode.uses_spark() {
+                spark_kv_units.with_context(|| {
+                    format!(
+                        "Qwen4 MoE native FITQ 2.0 KV_TIER={} host admission requires finalized Spark KV-tier capacity units",
+                        args.kv_tier_mode().label()
+                    )
+                })?
+            } else {
+                0
+            };
+            host.kv_tier_host = Some(cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                plan_mode,
+                host.prefix_quota,
+                explicit_host_budget,
+                resolved_spark_units,
+                host_geom,
+                entries,
+                Some(prefix.prefix_cache_min_tokens as u64),
+            )?);
+        }
+    }
     host.loaded_media_cache = args.planner_media_cache_bytes;
 
     let pool_units = units_of(u64::try_from(pool_tokens)?).max(1);
@@ -3997,7 +4084,7 @@ pub(super) mod tests {
                 let push = StartupPush::plan(&pushed)?;
                 let assess = |available| assess_fitq2_host(
                     &args, &cfg, &checkpoint, &pushed, pool_tokens, max_context,
-                    HostMemory { total: ample_host.total, available }, None, Some(&push), None,
+                    HostMemory { total: ample_host.total, available }, None, Some(&push), None, None,
                 );
                 let host = assess(ample_host.available)?;
                 assert_eq!(host.load_staging_peak_bytes, push.staging_bytes()?);
@@ -5496,6 +5583,192 @@ pub(super) mod tests {
         let opened = gate(&auto)?;
         assert_eq!((opened.topology.decode, opened.bank.spark_bank_verified_locally), (fitq_decode::Decode::INT8, false));
         assert_eq!(gate(&args)?.topology.decode.routed, Policy::Int8);
+        Ok(())
+    }
+
+    /// `#1623` R2 Finding 2: verifies Qwen4 MoE native FITQ 2.0 host admission
+    /// (`admit_fitq2_host_memory_with_sample_and_spark_units`) refuses missing Spark capacity
+    /// units under `KV_TIER=spark`, finalizes `host.kv_tier_host` and `facts.allocations`
+    /// (`host.prefix.*` bytes and sorted chunk sizes) from actual small Spark capacity (not
+    /// hardcoded 128 GiB presolve!), and honors CLI `--prefix-cache-min-tokens 8192`.
+    #[test]
+    fn fitq2_host_admission_finalizes_small_spark_capacity_and_cli_min_tokens_8192() -> Result<()> {
+        use cuteafd_core::prefix::KvTierPlanMode;
+        use cuteafd_loader_placement::placement::planner::Location;
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            SlotClass::M,
+            true,
+            false,
+            1,
+            true,
+        )?;
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        let ample_host = HostMemory {
+            total: 256 << 30,
+            available: 200 << 30,
+        };
+        let peers2 = spark_peers(2);
+        let base_args = make_args(snap_dir.path(), &manifest, &["--peers", peers2.as_str()])?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let live = prepare_fitq2_execution_gate(
+            &base_args,
+            &cfg,
+            view,
+            MountMode::DirectMount,
+            &[188],
+        )?;
+        let mut checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        attach_ple_shards(&mut checkpoint, cfg.ple_layers[0], DType::F8E4M3, &[1024], 128);
+
+        let prefix_chunks = |admitted: &Fitq2AdmittedHost| -> Result<Vec<u64>> {
+            let mut chunks: Vec<u64> = admitted
+                .host
+                .components(admitted.pool_units)?
+                .into_iter()
+                .filter_map(|c| match c.kind {
+                    cuteafd_loader_placement::placement::planner::ComponentKind::Allocation {
+                        template,
+                        ..
+                    } if template.location == Location::PINNED
+                        && template.id.starts_with("qwen.host.prefix.") =>
+                    {
+                        c.bytes.at(admitted.pool_units).ok()
+                    }
+                    _ => None,
+                })
+                .collect();
+            chunks.sort_unstable();
+            Ok(chunks)
+        };
+
+        // 1. KV_TIER=spark without finalized spark_kv_units must fail closed.
+        let mut args_missing = base_args.clone();
+        let mut prefix_spark = make_prefix_args(&[
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "auto",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ])?;
+        prefix_spark.resolve_entries(4);
+        args_missing.planner_host_prefix = Some((prefix_spark.clone(), 4));
+        assert!(
+            admit_fitq2_host_memory_with_sample_and_spark_units(
+                &args_missing, &cfg, &checkpoint, &live, 131_072, 65_536, ample_host, None, None, None,
+            )
+            .is_err(),
+            "FITQ 2.0 KV_TIER=spark without finalized spark_kv_units must fail closed"
+        );
+
+        // 2. Small finalized Spark capacity (16 units) shrinks admitted mark vault strictly below
+        //    large Spark capacity (8192 units) and matches `plan_kv_tier_host_vault_for_plan`!
+        let small = admit_fitq2_host_memory_with_sample_and_spark_units(
+            &args_missing, &cfg, &checkpoint, &live, 131_072, 65_536, ample_host, None, None, Some(16),
+        )?;
+        let large = admit_fitq2_host_memory_with_sample_and_spark_units(
+            &args_missing, &cfg, &checkpoint, &live, 131_072, 65_536, ample_host, None, None, Some(8192),
+        )?;
+        let small_plan = small.host.kv_tier_host.context("small spark kv_tier_host")?;
+        let large_plan = large.host.kv_tier_host.context("large spark kv_tier_host")?;
+        let allow_rht = cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+            live.topology.rtx_ranks,
+            live.topology.spark_ranks,
+            args_missing.kv_format,
+        );
+        let mut geom = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+            &cfg, cfg.layers, false, args_missing.kv_format, allow_rht,
+        )?;
+        geom.mark_bytes += args_missing.mark_ring_bytes;
+        let expected_small = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+            KvTierPlanMode::Spark,
+            small.host.prefix_quota,
+            false,
+            16,
+            geom,
+            64,
+            Some(64),
+        )?;
+        assert_eq!(small_plan, expected_small);
+        assert!(
+            small_plan.total_pinned_bytes < large_plan.total_pinned_bytes,
+            "FITQ 2.0 small Spark capacity (16 units) must shrink mark vault ({} vs {})",
+            small_plan.total_pinned_bytes,
+            large_plan.total_pinned_bytes
+        );
+        let mut expected_small_chunks = small_plan.pinned_chunk_sizes();
+        expected_small_chunks.sort_unstable();
+        assert_eq!(prefix_chunks(&small)?, expected_small_chunks);
+        assert_eq!(
+            large.peak_required_bytes - small.peak_required_bytes,
+            large_plan.total_pinned_bytes - small_plan.total_pinned_bytes,
+            "FITQ 2.0 admitted peak_required_bytes must track exact finalized kv_tier_host bytes"
+        );
+
+        // 3. Non-default CLI `--prefix-cache-min-tokens 8192` under both host-ddr5 and spark
+        //    (plus 65536 on HostDdr5 where Qwen4 MoE's GDN mark ratio hits the 25% cap):
+        for (tier_str, mode, units, high_min_str, high_min) in [
+            ("host-ddr5", KvTierPlanMode::HostDdr5, None, "65536", 65536u64),
+            ("spark", KvTierPlanMode::Spark, Some(256u64), "8192", 8192u64),
+        ] {
+            let run_fitq2 = |min_str: &str| -> Result<Fitq2AdmittedHost> {
+                let mut a = base_args.clone();
+                let mut p = make_prefix_args(&[
+                    "--kv-tier", tier_str,
+                    "--host-cache-bytes", "8GiB",
+                    "--prefix-cache-entries", "64",
+                    "--prefix-cache-min-tokens", min_str,
+                ])?;
+                p.resolve_entries(4);
+                a.planner_host_prefix = Some((p, 4));
+                admit_fitq2_host_memory_with_sample_and_spark_units(
+                    &a, &cfg, &checkpoint, &live, 131_072, 65_536, ample_host, None, None, units,
+                )
+            };
+
+            let adm_64 = run_fitq2("64")?;
+            let adm_8192 = run_fitq2("8192")?;
+            let adm_high = run_fitq2(high_min_str)?;
+            let plan_64 = adm_64.host.kv_tier_host.context("64 plan")?;
+            let plan_8192 = adm_8192.host.kv_tier_host.context("8192 plan")?;
+            let plan_high = adm_high.host.kv_tier_host.context("high plan")?;
+            assert_eq!(
+                plan_8192,
+                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    mode, adm_8192.host.prefix_quota, true, units.unwrap_or(0), geom, 64, Some(8192),
+                )?
+            );
+            assert_eq!(
+                plan_high,
+                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    mode, adm_high.host.prefix_quota, true, units.unwrap_or(0), geom, 64, Some(high_min),
+                )?
+            );
+            assert!(
+                plan_high.effective_tokens_per_mark > plan_64.effective_tokens_per_mark,
+                "FITQ 2.0 {tier_str}: min_tokens={high_min} must raise effective_tokens_per_mark ({} vs {})",
+                plan_high.effective_tokens_per_mark,
+                plan_64.effective_tokens_per_mark
+            );
+            assert!(
+                plan_high.mark_slots() < plan_64.mark_slots(),
+                "FITQ 2.0 {tier_str}: min_tokens={high_min} must shrink mark slots ({} vs {})",
+                plan_high.mark_slots(),
+                plan_64.mark_slots()
+            );
+            let mut expected_8192 = plan_8192.pinned_chunk_sizes();
+            expected_8192.sort_unstable();
+            assert_eq!(prefix_chunks(&adm_8192)?, expected_8192);
+            let mut expected_high = plan_high.pinned_chunk_sizes();
+            expected_high.sort_unstable();
+            assert_eq!(prefix_chunks(&adm_high)?, expected_high);
+        }
         Ok(())
     }
 }

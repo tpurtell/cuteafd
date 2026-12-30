@@ -58,14 +58,37 @@ pub fn plan_spark_kv_tier_for_solved(
         let available = budget
             .available()
             .map_err(|e| anyhow::anyhow!("Spark rank {rank} budget unavailable: {e}"))?;
-        let used: u64 = solved
+        let items = solved
             .items(location)
-            .map_err(|e| anyhow::anyhow!("Spark rank {rank} admitted items error: {e}"))?
+            .map_err(|e| anyhow::anyhow!("Spark rank {rank} admitted items error: {e}"))?;
+        let used: u64 = items
             .iter()
             .try_fold(0u64, |acc, item| acc.checked_add(item.bytes))
             .ok_or_else(|| anyhow::anyhow!("Spark rank {rank} admitted byte sum overflow"))?;
+        // Offline forecast budgets (`Baseline::Forecast`) with default `SPARK_RESERVE` (unset ->
+        // `headroom == 0`) do not pre-deduct `SPARK_WORKER_PROCESS_RESIDENT_BYTES`; `family_layout`
+        // appends that calibrated worker baseline via `charge_spark_runtime` whenever the Spark
+        // rank carries resident experts. Deduct it here so offline Spark KV vaults match live
+        // sampled workers and never overflow `device.capacity_bytes`.
+        let forecast_worker_resident = if matches!(
+            budget.baseline,
+            cuteafd_loader_placement::placement::planner::Baseline::Forecast { .. }
+        ) && cuteafd_core::memory_policy::MemoryPolicy::current()
+            .spark_reserve
+            .is_none()
+            && items
+                .iter()
+                .any(|item| item.category == Category::Experts && item.bytes > 0)
+            && !items.iter().any(|item| {
+                item.group == cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_GROUP
+            }) {
+            cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES
+        } else {
+            0
+        };
         let leftover = available
             .saturating_sub(used)
+            .saturating_sub(forecast_worker_resident)
             .saturating_sub(SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
         leftovers.push(leftover);
     }
@@ -113,6 +136,113 @@ pub fn attach_spark_kv_tier_items(
                 Basis::Exact,
             ));
         }
+    }
+}
+
+/// Sizes the exact `#1521`/`#1623` coordinator pinned host-DDR5 vault (KV pages + vaulted
+/// positional marks) from exact solved `spark_vault_units` using the single authoritative
+/// [`cuteafd_core::prefix::plan_kv_tier_host_vault`] function shared with runtime startup.
+pub fn plan_kv_tier_host_vault_for_plan(
+    mode: cuteafd_core::prefix::KvTierPlanMode,
+    host_quota_bytes: u64,
+    explicit_host_budget: bool,
+    spark_vault_units: u64,
+    geometry: cuteafd_core::prefix::HostCacheGeometry,
+    prefix_entries: u64,
+    min_tokens: Option<u64>,
+) -> anyhow::Result<cuteafd_core::prefix::KvTierHostVaultPlan> {
+    let unit_rows = u16::try_from(geometry.unit_rows)
+        .map_err(|_| anyhow::anyhow!("KV-tier unit_rows {} overflows u16", geometry.unit_rows))?;
+    cuteafd_core::prefix::plan_kv_tier_host_vault(cuteafd_core::prefix::KvTierHostVaultRequest {
+        mode,
+        host_quota_bytes,
+        explicit_host_budget,
+        spark_vault_units,
+        native_unit_rows: unit_rows,
+        min_tokens: min_tokens.unwrap_or(cuteafd_core::prefix::DEFAULT_KV_TIER_MIN_TOKENS),
+        page_bytes: geometry.page_bytes,
+        mark_bytes: geometry.mark_bytes,
+        cache_max_entries: prefix_entries,
+    })
+    .map_err(|e| anyhow::anyhow!("KV_TIER={} host vault sizing failed: {e}", mode.label()))
+}
+
+/// Pre-solve coordinator host-DDR5 vault sizing using the monotonic Spark unit upper bound
+/// ([`cuteafd_core::prefix::upper_spark_vault_units`]) for Pass 1 placement before
+/// [`plan_spark_kv_tier_for_solved`] yields the exact post-admission Spark unit count.
+/// For `HostDdr5` (`spark_vault_units == 0`) this is already final on Pass 1.
+pub fn plan_kv_tier_host_vault_presolve(
+    mode: cuteafd_core::prefix::KvTierPlanMode,
+    host_quota_bytes: u64,
+    explicit_host_budget: bool,
+    spark_capacities: &[u64],
+    target_pool_tokens: Option<u64>,
+    geometry: cuteafd_core::prefix::HostCacheGeometry,
+    prefix_entries: u64,
+    min_tokens: Option<u64>,
+) -> anyhow::Result<cuteafd_core::prefix::KvTierHostVaultPlan> {
+    let unit_rows = u16::try_from(geometry.unit_rows)
+        .map_err(|_| anyhow::anyhow!("KV-tier unit_rows {} overflows u16", geometry.unit_rows))?;
+    let spark_units = if mode.uses_spark() {
+        cuteafd_core::prefix::upper_spark_vault_units(
+            spark_capacities,
+            geometry.page_bytes,
+            unit_rows,
+            target_pool_tokens,
+        )
+    } else {
+        0
+    };
+    plan_kv_tier_host_vault_for_plan(
+        mode,
+        host_quota_bytes,
+        explicit_host_budget,
+        spark_units,
+        geometry,
+        prefix_entries,
+        min_tokens,
+    )
+}
+
+/// Concise human-readable summary of the planned `#1521`/`#1623` coordinator host-DDR5 vault
+/// bytes for `cuteafd plan` notes.
+pub fn format_kv_tier_host_vault_summary(
+    plan: &cuteafd_core::prefix::KvTierHostVaultPlan,
+) -> String {
+    let gib = GIB as f64;
+    if plan.kv_slots() > 0 && plan.mark_slots() > 0 {
+        format!(
+            "host DDR5 {:.2} GiB pinned ({} KV units {:.2} GiB + {} marks {:.2} GiB, quota {:.2} GiB, mode={}, other_bytes=0)",
+            plan.total_pinned_bytes as f64 / gib,
+            plan.kv_slots(),
+            plan.kv_chunks.total_pinned_bytes as f64 / gib,
+            plan.mark_slots(),
+            plan.mark_chunks.total_pinned_bytes as f64 / gib,
+            plan.host_quota_bytes as f64 / gib,
+            plan.sizing_mode.label(),
+        )
+    } else if plan.mark_slots() > 0 {
+        format!(
+            "vaulted positional marks {:.2} GiB pinned ({} slots x {} B within HOST_CACHE_BYTES={:.2} GiB, mode={}, other_bytes=0)",
+            plan.total_pinned_bytes as f64 / gib,
+            plan.mark_slots(),
+            plan.mark_chunks.slot_bytes,
+            plan.host_quota_bytes as f64 / gib,
+            plan.sizing_mode.label(),
+        )
+    } else if plan.kv_slots() > 0 {
+        format!(
+            "host DDR5 KV {:.2} GiB pinned ({} units within HOST_CACHE_BYTES={:.2} GiB, mode={}, other_bytes=0)",
+            plan.total_pinned_bytes as f64 / gib,
+            plan.kv_slots(),
+            plan.host_quota_bytes as f64 / gib,
+            plan.sizing_mode.label(),
+        )
+    } else {
+        format!(
+            "host DDR5 0.00 GiB pinned (mode={}, other_bytes=0)",
+            plan.sizing_mode.label()
+        )
     }
 }
 
@@ -265,6 +395,9 @@ pub struct LayoutOptions {
     pub glmf_mark_lanes: Option<u64>,
     /// Prefix mark arena slots; absent selects the family policy.
     pub prefix_slots: Option<u64>,
+    /// Minimum retained-prefix token length (`--prefix-cache-min-tokens`,
+    /// `PREFIX_CACHE_MIN_TOKENS`); `None` falls back to `DEFAULT_KV_TIER_MIN_TOKENS`.
+    pub prefix_min_tokens: Option<u64>,
     /// MiMo's and GLM 5.3 Flash's retained snapshots per bank and device mark budget, matching
     /// serving.
     pub mimo_prefix_entries: u64,
@@ -597,6 +730,7 @@ impl Default for LayoutOptions {
             state_slots: None,
             glmf_mark_lanes: None,
             prefix_slots: None,
+            prefix_min_tokens: None,
             mimo_prefix_entries: u64::MAX,
             mimo_prefix_mark_bytes: 2 * GIB,
             prefix_draft: Default::default(),

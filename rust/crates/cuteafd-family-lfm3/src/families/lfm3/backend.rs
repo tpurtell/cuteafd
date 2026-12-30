@@ -808,6 +808,7 @@ pub struct Runtime<'a> {
     decode_rows: usize,
     served_context: usize,
     host: Option<cuteafd_hostcache::config::Config>,
+    planned_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     profile: RefCell<[f64; 2]>,
     packing: PackingMode,
     elastic: Option<ElasticLfm3Controller<'a>>,
@@ -852,10 +853,21 @@ impl<'a> Runtime<'a> {
             decode_rows,
             served_context,
             host,
+            planned_kv_tier_host: None,
             profile: RefCell::new([0.0; 2]),
             packing,
             elastic: None,
         })
+    }
+
+    /// Attach the planner-admitted `#1623` `KV_TIER` host-vault sizing plan verified
+    /// non-tautologically before runtime vault allocation.
+    pub fn with_planned_kv_tier_host(
+        mut self,
+        plan: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
+    ) -> Self {
+        self.planned_kv_tier_host = plan;
+        self
     }
 
     /// Attach the opt-in elastic VMM controller (`ELASTIC_VMM=on` sidecar mode only).
@@ -1392,7 +1404,12 @@ impl<'a> Backend<'a> for Runtime<'a> {
                 mode.label()
             );
         }
-        crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache)
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_plan(
+            args,
+            family,
+            cache,
+            self.planned_kv_tier_host,
+        )
     }
     fn prepare(
         &self,

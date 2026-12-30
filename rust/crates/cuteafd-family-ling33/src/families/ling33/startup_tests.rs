@@ -377,3 +377,296 @@ fn the_still_tower_follows_the_admitted_device() -> Result<()> {
     }
     Ok(())
 }
+
+/// `#1623` R2 Finding 2: exercises real Ling-3.3 `Planned::solve` (`Fixture::planned_on`) with
+/// (a) small remaining Spark capacity (proving finalized Spark capacity governs BOTH admitted
+/// `host.prefix.*` bytes/chunks and `planned.inputs.kv_tier_host`, strictly smaller than presolve)
+/// and (b) non-default CLI `--prefix-cache-min-tokens 8192` under both `host-ddr5` and `spark`.
+#[test]
+fn ling33_planned_solve_finalizes_small_spark_capacity_and_cli_min_tokens_8192() -> Result<()> {
+    use cuteafd_core::prefix::KvTierPlanMode;
+
+    let sorted_plan_chunks = |plan: &cuteafd_core::prefix::KvTierHostVaultPlan| -> Vec<u64> {
+        let mut chunks = plan.pinned_chunk_sizes();
+        chunks.sort_unstable();
+        chunks
+    };
+
+    let solved_prefix_chunks = |planned: &Planned| -> Vec<u64> {
+        let mut chunks: Vec<u64> = planned
+            .admitted
+            .solved
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.view.is_none()
+                    && a.location == Location::PINNED
+                    && a.id.starts_with("host.prefix.")
+            })
+            .map(|a| a.bytes)
+            .collect();
+        chunks.sort_unstable();
+        chunks
+    };
+
+    // 1. Small remaining Spark capacity under KV_TIER=spark: probe baseline Spark usage, then
+    //    tighten Spark RAM so only ~512 MiB/rank remains for Spark KV-tier vaults.
+    let probe_fixture = Fixture::on(
+        2,
+        testing::expert_code_4bpw,
+        &[
+            "--peers", SPARKS,
+            "--vision", "off",
+            "--rtx-expert-layers", "34",
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "auto",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ],
+    )?;
+    let probe = probe_fixture.planned()?;
+    let probe_kv = probe.spark_kv_plan.as_ref().context("probe SparkKvTierPlan")?;
+    let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+        + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+    let tight_spark = (115 << 30) - probe_leftover + (64u64 << 20);
+    let tight_machine = Machine {
+        sparks: vec![tight_spark; probe_fixture.args.onboard(68).1],
+        ..machine(&probe_fixture.args)
+    };
+    let tight = probe_fixture.planned_on(tight_machine)?;
+    let spark_plan = tight.spark_kv_plan.as_ref().context("tight SparkKvTierPlan")?;
+    let final_host = tight.inputs.kv_tier_host.context("finalized kv_tier_host")?;
+    let presolve_host = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+        KvTierPlanMode::Spark,
+        tight.inputs.raw_host_quota_bytes,
+        false,
+        &vec![tight_spark; probe_fixture.args.onboard(68).1],
+        None,
+        tight.inputs.host_geometry,
+        tight.inputs.prefix_entries,
+        tight.inputs.prefix_min_tokens,
+    )?;
+    let expected_final = tight
+        .inputs
+        .exact_kv_tier_host_plan(KvTierPlanMode::Spark, false, spark_plan.runtime_capacity_units()?)?
+        .context("expected finalized host plan")?;
+    assert_eq!(final_host, expected_final);
+    assert!(
+        final_host.total_pinned_bytes < presolve_host.total_pinned_bytes,
+        "Ling-3.3 small remaining Spark capacity must shrink admitted host mark vault ({} vs presolve {})",
+        final_host.total_pinned_bytes,
+        presolve_host.total_pinned_bytes
+    );
+    let chunks = solved_prefix_chunks(&tight);
+    assert_eq!(chunks, sorted_plan_chunks(&final_host));
+    assert_eq!(chunks.iter().sum::<u64>(), final_host.total_pinned_bytes);
+
+    // 2. Non-default CLI `--prefix-cache-min-tokens 8192` under both HostDdr5 and Spark.
+    let ddr5_64 = Fixture::on(
+        2,
+        testing::expert_code_2bpw,
+        &[
+            "--rtx-expert-layers", "all",
+            "--vision", "off",
+            "--kv-tier", "host-ddr5",
+            "--host-cache-bytes", "8GiB",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ],
+    )?
+    .planned()?;
+    let ddr5_8192 = Fixture::on(
+        2,
+        testing::expert_code_2bpw,
+        &[
+            "--rtx-expert-layers", "all",
+            "--vision", "off",
+            "--kv-tier", "host-ddr5",
+            "--host-cache-bytes", "8GiB",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "8192",
+        ],
+    )?
+    .planned()?;
+    let plan_64 = ddr5_64.inputs.kv_tier_host.context("ddr5 64 plan")?;
+    let plan_8192 = ddr5_8192.inputs.kv_tier_host.context("ddr5 8192 plan")?;
+    assert_eq!(ddr5_8192.inputs.prefix_min_tokens, Some(8192));
+    assert!(plan_8192.mark_slots() <= plan_64.mark_slots());
+    assert_eq!(
+        Some(plan_8192),
+        ddr5_8192.inputs.exact_kv_tier_host_plan(KvTierPlanMode::HostDdr5, true, 0)?
+    );
+    assert_eq!(solved_prefix_chunks(&ddr5_8192), sorted_plan_chunks(&plan_8192));
+
+    let spark_64_fixture = Fixture::on(
+        2,
+        testing::expert_code_4bpw,
+        &[
+            "--peers", SPARKS,
+            "--vision", "off",
+            "--rtx-expert-layers", "34",
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "8GiB",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ],
+    )?;
+    let spark_64 = spark_64_fixture.planned_on(Machine {
+        sparks: vec![tight_spark; spark_64_fixture.args.onboard(68).1],
+        ..machine(&spark_64_fixture.args)
+    })?;
+    let spark_8192_fixture = Fixture::on(
+        2,
+        testing::expert_code_4bpw,
+        &[
+            "--peers", SPARKS,
+            "--vision", "off",
+            "--rtx-expert-layers", "34",
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "8GiB",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "8192",
+        ],
+    )?;
+    let spark_8192 = spark_8192_fixture.planned_on(Machine {
+        sparks: vec![tight_spark; spark_8192_fixture.args.onboard(68).1],
+        ..machine(&spark_8192_fixture.args)
+    })?;
+    let sp_64 = spark_64.inputs.kv_tier_host.context("spark 64 plan")?;
+    let sp_8192 = spark_8192.inputs.kv_tier_host.context("spark 8192 plan")?;
+    let sp_plan = spark_8192.spark_kv_plan.as_ref().context("spark 8192 kv plan")?;
+    assert_eq!(spark_8192.inputs.prefix_min_tokens, Some(8192));
+    assert!(sp_8192.effective_tokens_per_mark > sp_64.effective_tokens_per_mark);
+    assert!(sp_8192.mark_slots() < sp_64.mark_slots());
+    assert_eq!(
+        Some(sp_8192),
+        spark_8192.inputs.exact_kv_tier_host_plan(
+            KvTierPlanMode::Spark,
+            true,
+            sp_plan.runtime_capacity_units()?,
+        )?
+    );
+    assert_eq!(solved_prefix_chunks(&spark_8192), sorted_plan_chunks(&sp_8192));
+    Ok(())
+}
+
+/// #1623 R3 regression (ling33 audit): `ling33::admission::finalize_kv_tier_host_with_readmit`
+/// MUST accept convergence on the 3rd (final) update and bail after 3 updates without a wasted 4th
+/// re-admit.
+#[test]
+fn ling33_kv_tier_refinement_converges_on_third_update_and_bails_without_fourth_readmit() -> Result<()> {
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_loader_ling33::families::ling33::admission;
+
+    let fixture = Fixture::on(
+        2,
+        testing::expert_code_4bpw,
+        &[
+            "--peers", SPARKS,
+            "--vision", "off",
+            "--rtx-expert-layers", "34",
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "auto",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ],
+    )?;
+    let sparks = fixture.args.onboard(68).1;
+    let probe = fixture.planned_on(Machine {
+        sparks: vec![120 << 30; sparks],
+        ..machine(&fixture.args)
+    })?;
+    let probe_kv = probe.spark_kv_plan.as_ref().context("probe spark kv plan")?;
+    let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+        + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+    let spark_base = (120u64 << 30) - probe_leftover;
+
+    let caps = [
+        spark_base + (512u64 << 20),
+        spark_base + (256u64 << 20),
+        spark_base + (128u64 << 20),
+        spark_base + (64u64 << 20),
+    ];
+    let mut states = Vec::new();
+    let mut exacts = Vec::new();
+    for cap in caps {
+        let p = fixture.planned_on(Machine {
+            sparks: vec![cap; sparks],
+            ..machine(&fixture.args)
+        })?;
+        let comps = p.inputs.spark_kv_components()?;
+        let kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &p.admitted.solved,
+            p.inputs.sparks,
+            p.inputs.host_geometry.unit_rows as u16,
+            &comps,
+            None,
+        )?;
+        let exact = p.inputs.exact_kv_tier_host_plan(
+            KvTierPlanMode::Spark,
+            false,
+            kv.runtime_capacity_units()?,
+        )?;
+        states.push(p);
+        exacts.push(exact);
+    }
+    for i in 0..exacts.len() {
+        for j in (i + 1)..exacts.len() {
+            assert_ne!(exacts[i], exacts[j], "Ling-3.3 states {i} and {j} must differ");
+        }
+    }
+
+    // Converges on 3rd update:
+    let mut init_in = states[1].inputs.clone();
+    init_in.kv_tier_host = exacts[0];
+    let mut calls = 0usize;
+    let (final_in, _, _, kv_plan) = admission::finalize_kv_tier_host_with_readmit(
+        init_in,
+        states[1].admitted.clone(),
+        (),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            calls += 1;
+            let next_adm = match calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[3].admitted.clone(),
+                n => panic!("unexpected extra readmit call #{n}"),
+            };
+            Ok((refined, next_adm, ()))
+        },
+    )?;
+    assert_eq!(calls, 3);
+    assert_eq!(final_in.kv_tier_host, exacts[3]);
+    assert!(kv_plan.is_some());
+
+    // Fails after 3 updates without a 4th readmit:
+    let mut fail_in = states[1].inputs.clone();
+    fail_in.kv_tier_host = exacts[0];
+    let mut fail_calls = 0usize;
+    let err = admission::finalize_kv_tier_host_with_readmit(
+        fail_in,
+        states[1].admitted.clone(),
+        (),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            fail_calls += 1;
+            let next_adm = match fail_calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[0].admitted.clone(),
+                n => panic!("must not execute wasted 4th readmit (call #{n})"),
+            };
+            Ok((refined, next_adm, ()))
+        },
+    )
+    .expect_err("non-converging Ling-3.3 refinement must fail");
+    assert_eq!(fail_calls, 3);
+    assert!(format!("{err:#}").contains("failed to converge within 3 refinement passes"));
+    Ok(())
+}

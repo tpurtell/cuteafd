@@ -600,7 +600,7 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
             manifest_path: Some(&installed().programs), coordinator, attention, spark_ranks: sparks,
             spark_bytes: vec![110 << 30; sparks], prefill, decode_rows: 64, context_tokens: 0, pool_tokens: None,
             target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
-            prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, decode_graph_buckets: Default::default(),
+            prefix_mark_budget: 2 << 30, prefix_slots: None, prefix_min_tokens: None, replies, decode_graphs: true, decode_graph_buckets: Default::default(),
             expert_usage: false, resident_weight_limit: None, vision: MediaMode::Auto, vision_replicas: 1, media_cache_bytes: None,
             kv_tier: Default::default(),
         }).map_err(anyhow::Error::from);
@@ -697,7 +697,7 @@ fn a_spark_needs_room_to_load() -> Result<()> {
         manifest_path: Some(&installed().programs), coordinator: Coordinator::Planned { rtx_bytes: vec![SimulatedHost::raptor().gpu_bytes] },
         attention: AttentionPlacement::Heads, spark_ranks: 2, spark_bytes: vec![110 << 30; 2], prefill, decode_rows: 64,
         context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30),
-        host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true,
+        host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, prefix_min_tokens: None, replies, decode_graphs: true,
         decode_graph_buckets: Default::default(), expert_usage: false, resident_weight_limit: None, vision: MediaMode::Auto,
         vision_replicas: 1, media_cache_bytes: None, kv_tier: Default::default(),
     })?;

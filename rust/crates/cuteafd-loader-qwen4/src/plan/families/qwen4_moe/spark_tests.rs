@@ -457,3 +457,100 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `#1623`: Qwen4 MoE `KV_TIER=spark` + `HOST_CACHE_BYTES=auto` charges exact byte-bounded
+/// mark-vault pinned bytes (`<= 4 GiB`, not 32 GiB!) in `report.host_budget_bytes` and
+/// `report.host_ledger`, honors explicit `12 GiB` override, and matches `plan_kv_tier_host_vault`.
+#[test]
+fn qwen4_moe_kv_tier_spark_charges_exact_byte_bounded_mark_vault_bytes() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
+    use cuteafd_core::prefix::{KvTierPlanMode, AUTO_SPARK_MARK_MAX_BYTES};
+    use cuteafd_core::remote_arena::{OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION};
+
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg", 4);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
+
+    // 1. `KV_TIER=spark` + `HOST_CACHE_BYTES=auto`: pinned mark vault <= 4 GiB (NOT 32 GiB).
+    let mut opts_auto = options(1, 4, Some(0), &manifest);
+    {
+        let layout = opts_auto.layout.as_mut().unwrap();
+        layout.fitq_prefill = Request::Exact;
+        layout.kv_tier = KvTierPlanMode::Spark;
+        layout.host_cache_bytes = None;
+    }
+    let rep_auto = input.plan(&opts_auto)?;
+    assert!(
+        rep_auto.fits && rep_auto.placement_supported,
+        "qwen4_moe spark auto: {:?}",
+        rep_auto.hints
+    );
+    assert!(
+        rep_auto.host_budget_bytes > 0 && rep_auto.host_budget_bytes <= AUTO_SPARK_MARK_MAX_BYTES,
+        "Qwen4 MoE Spark auto must stay <= 4 GiB, got {} B",
+        rep_auto.host_budget_bytes
+    );
+    assert_eq!(
+        rep_auto.host_ledger.as_ref().unwrap().host_budget_bytes,
+        rep_auto.host_budget_bytes
+    );
+    let spark0 = rep_auto
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+        .expect("spark0");
+    assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV && i.bytes > 0));
+    assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION && i.bytes > 0));
+
+    // 2. Explicit `HOST_CACHE_BYTES=12 GiB` overrides the 4 GiB auto cap.
+    let mut opts_explicit = options(1, 4, Some(0), &manifest);
+    {
+        let layout = opts_explicit.layout.as_mut().unwrap();
+        layout.fitq_prefill = Request::Exact;
+        layout.kv_tier = KvTierPlanMode::Spark;
+        layout.host_cache_bytes = Some(12 << 30);
+    }
+    let rep_explicit = input.plan(&opts_explicit)?;
+    assert!(
+        rep_explicit.fits && rep_explicit.placement_supported,
+        "qwen4_moe spark explicit: {:?}",
+        rep_explicit.hints
+    );
+    assert!(
+        rep_explicit.host_budget_bytes > AUTO_SPARK_MARK_MAX_BYTES
+            && rep_explicit.host_budget_bytes <= (12 << 30),
+        "Qwen4 MoE explicit 12 GiB override got {} B",
+        rep_explicit.host_budget_bytes
+    );
+    assert_eq!(
+        rep_explicit.host_ledger.as_ref().unwrap().host_budget_bytes,
+        rep_explicit.host_budget_bytes
+    );
+
+    // 3. `KV_TIER=host-ddr5` succeeds and reports exact host_budget_bytes == host_ledger.
+    let mut opts_ddr5 = options(1, 4, Some(0), &manifest);
+    {
+        let layout = opts_ddr5.layout.as_mut().unwrap();
+        layout.fitq_prefill = Request::Exact;
+        layout.kv_tier = KvTierPlanMode::HostDdr5;
+        layout.host_cache_bytes = None;
+    }
+    let rep_ddr5 = input.plan(&opts_ddr5)?;
+    assert!(
+        rep_ddr5.fits && rep_ddr5.placement_supported,
+        "qwen4_moe host-ddr5: {:?}",
+        rep_ddr5.hints
+    );
+    assert_eq!(
+        rep_ddr5.host_ledger.as_ref().unwrap().host_budget_bytes,
+        rep_ddr5.host_budget_bytes
+    );
+    assert!(rep_ddr5.host_budget_bytes > AUTO_SPARK_MARK_MAX_BYTES);
+    Ok(())
+}
