@@ -16,7 +16,6 @@
 //!      `AbortingRepack` and holds the slot + destination bundle until the repack fence is
 //!      proven complete (or permanently `Quarantined` if event query/drain fails!).
 
-use super::policy::{ExpertCodePair, LayerPolicySpec, SwapPoolKey, WidthClass};
 use crate::shared::experts::exl3::execution::{validate_ragged_map, validate_slot_layer};
 use crate::shared::experts::pull::Ticket;
 use anyhow::{ensure, Context, Result};
@@ -29,6 +28,57 @@ use cuteafd_loader_io::formats::fitq2::{fitq2_marker_tile_bytes, RAGGED_MAX_BLOC
 use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
 use cuteafd_loader_placement::{formats::fitq2::compact_slot_blocks, V41Exl3Residency};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Planar code pair of one routed expert (`gate`/`up` share `fc1_marker`; `down` has `fc2_marker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExpertCodePair {
+    pub fc1_marker: u32,
+    pub fc2_marker: u32,
+}
+
+/// Physical capacity in H128 blocks, after rounding in the staging planner.
+/// Derived ordering keeps Uniform first, then Compact by increasing capacity.
+/// A full-width slot and a compact slot have different layouts even at equal width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WidthClass {
+    Uniform,
+    Compact(std::num::NonZeroUsize),
+}
+
+/// Experts of one key fit into each other's slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SwapPoolKey {
+    pub codes: ExpertCodePair,
+    pub width_class: WidthClass,
+    /// Complete pools share RTX slots across groups. Capped swaps reuse a
+    /// physical Spark slot, so both experts must belong to the same group.
+    pub spark_ep_rank: Option<usize>,
+}
+
+impl ExpertCodePair {
+    pub fn uniform(self) -> SwapPoolKey {
+        SwapPoolKey { codes: self, width_class: WidthClass::Uniform, spark_ep_rank: None }
+    }
+}
+
+impl SwapPoolKey {
+    /// Derive groups from global expert IDs before filtering out fixed or
+    /// ineligible experts. A post-selection filter could miss a legal pair.
+    pub(super) fn uniform_layer(
+        codes: Vec<ExpertCodePair>,
+        capped_ep_groups: Option<usize>,
+    ) -> Result<Vec<Self>> {
+        let total = codes.len();
+        let Some(groups) = capped_ep_groups else {
+            return Ok(codes.into_iter().map(ExpertCodePair::uniform).collect());
+        };
+        ensure!(total > 0, "empty capped expert layer");
+        codes.into_iter().enumerate().map(|(eid, codes)| {
+            let slot = cuteafd_core::tp_units::fitq_expert_group(eid, total, groups)?;
+            Ok(Self { spark_ep_rank: Some(slot.ep_rank), ..codes.uniform() })
+        }).collect()
+    }
+}
 
 /// Monotonic residency table commit epoch (`0` = initial post-startup state).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -941,6 +991,17 @@ impl LayerResidentState {
         Some([(t1, p1), (t2, p2)])
     }
 
+    /// The key an expert is swapped within; `None` for one that no swap can bring to the card or take from it.
+    pub fn swap_pool(&self, expert_id: usize) -> Option<SwapPoolKey> {
+        self.active_pools.get(&self.expert_keys[expert_id]).copied()
+    }
+
+    /// Whether a slot is free for an expert of `key`. None is while those of the pool's reserve are being filled or
+    /// still read by an older step.
+    pub fn has_free_slot(&self, key: SwapPoolKey) -> bool {
+        self.available_slots(key).is_some()
+    }
+
     fn fits(&self, bundle: SlotBundle, class: WidthClass) -> bool {
         self.fc1_widths[bundle.fc1_tier].get(bundle.fc1_local) == Some(&class)
             && self.fc2_widths[bundle.fc2_tier].get(bundle.fc2_local) == Some(&class)
@@ -1282,39 +1343,34 @@ impl MasterResidentTable {
         self.layers.iter()
     }
 
+    #[cfg(test)]
+    pub(super) fn layer_mut(&mut self, layer_id: usize) -> &mut LayerResidentState {
+        self.layers.get_mut(&layer_id).unwrap()
+    }
+
+    /// Makes the experts and slots with odd numbers compact: a second pool in every layer, `swapped` or without. Each resident `i` lies in slot `i`.
+    #[cfg(test)]
+    pub(super) fn make_odd_experts_compact(&mut self, swapped: bool) {
+        let small = WidthClass::Compact(std::num::NonZeroUsize::new(4).unwrap());
+        for layer in self.layers.values_mut() {
+            assert!(layer.resident_experts().into_iter().all(|e| {
+                layer.decode_bundle(e).unwrap().is_some_and(|slot| (slot.fc1_tier, slot.fc1_local, slot.fc2_local) == (0, e, e))
+            }));
+            layer.expert_keys.iter_mut().skip(1).step_by(2).for_each(|key| key.width_class = small);
+            for widths in [&mut layer.fc1_widths[0], &mut layer.fc2_widths[0]] {
+                widths.iter_mut().skip(1).step_by(2).for_each(|width| *width = small);
+            }
+            layer.active_pools = layer.expert_keys.iter().copied().filter(|key| swapped || key.width_class != small).collect();
+        }
+    }
+
     pub fn retiring_count(&self) -> usize {
         self.retiring.len()
     }
 
-    /// Build [`LayerPolicySpec`] snapshots reflecting post-`k_stage` initial residency.
-    pub fn policy_specs(&self) -> Vec<LayerPolicySpec> {
-        self.layers
-            .values()
-            .map(|l| LayerPolicySpec {
-                layer_id: l.layer_id,
-                total_experts: l.layout.experts,
-                expert_pools: l.expert_keys.iter().enumerate()
-                    .map(|(eid, key)| {
-                        if l.is_spark_resident(eid) { l.active_pools.get(key).copied() } else { None }
-                    })
-                    .collect(),
-                initial_resident: l.resident_experts(),
-            })
-            .collect()
-    }
-
-    /// Set of `(layer_id, pool)` pools that currently have zero free destination slots
-    /// (because all `k_stage` slack slots are either reserved in flight or awaiting epoch retirement).
-    pub fn pools_without_free_slots(&self) -> BTreeSet<(usize, SwapPoolKey)> {
-        let mut blocked = BTreeSet::new();
-        for (&layer_id, layer) in &self.layers {
-            for &key in &layer.active_pools {
-                if layer.available_slots(key).is_none() {
-                    blocked.insert((layer_id, key));
-                }
-            }
-        }
-        blocked
+    /// Whether the slot of an evicted expert is still read by a step that has not completed.
+    pub fn is_retiring(&self, layer_id: usize, expert_id: usize) -> bool {
+        self.retiring.iter().any(|entry| (entry.layer_id, entry.expert_id) == (layer_id, expert_id))
     }
 
     /// Pop a free physical `(fc1_local, fc2_local)` destination bundle for `(layer_id, pool)`.
@@ -1614,11 +1670,10 @@ fn capped_ep2_keeps_first_victim_and_uses_later_group_spare() -> Result<()> {
     init.spark_resident = Some(build_resident_bitset(8, &[0, 2, 3, 4, 5, 6, 7])?);
     let topology = OnlinePullTopology { rtx_world: 1, spark_world: 4, routed_tp: 2 };
     let mut master = MasterResidentTable::new_capped(vec![init], 2, topology)?;
-    let spec = &master.policy_specs()[0];
-    assert_eq!(spec.initial_resident, [0, 1, 4]);
-    assert_eq!(spec.expert_pools[1], None);
-    let first = spec.expert_pools[0].unwrap();
-    let second = spec.expert_pools[4].unwrap();
+    let layer = master.layer(3).unwrap();
+    assert_eq!(layer.resident_experts(), [0, 1, 4]);
+    let first = layer.swap_pool(0).unwrap();
+    let second = layer.swap_pool(4).unwrap();
     assert_eq!(first.spark_ep_rank, Some(0));
     assert_eq!(second.spark_ep_rank, Some(1));
     let dst = master.reserve_dest_bundle(3, first)?.unwrap();
@@ -1637,17 +1692,17 @@ fn capped_startup_interleaves_short_groups_and_shares_rtx_slack() -> Result<()> 
     let topology = OnlinePullTopology { rtx_world: 1, spark_world: 6, routed_tp: 2 };
     let mut master = MasterResidentTable::new_capped(vec![init], 1, topology)?;
     assert_eq!(master.spark_pool_mode(), SparkPoolMode::Capped);
-    let spec = &master.policy_specs()[0];
-    assert_eq!(spec.initial_resident, [0, 1, 2]);
+    let layer = master.layer(3).unwrap();
+    assert_eq!(layer.resident_experts(), [0, 1, 2]);
     // Group 2 has only an RTX-only resident. Its cold expert 5 cannot swap.
-    let ranks: Vec<_> = spec.expert_pools.iter().map(|p| p.and_then(|k| k.spark_ep_rank)).collect();
+    let ranks: Vec<_> = (0..7).map(|expert| layer.swap_pool(expert).and_then(|key| key.spark_ep_rank)).collect();
     assert_eq!(ranks, [Some(0), Some(1), None, Some(0), Some(1), None, Some(0)]);
-    let inactive = master.layer(3).unwrap().expert_keys[5];
+    let inactive = layer.expert_keys[5];
+    let (a, b) = (layer.swap_pool(0).unwrap(), layer.swap_pool(1).unwrap());
     assert!(master.reserve_dest_bundle(3, inactive)?.is_none());
-    let a = spec.expert_pools[0].unwrap();
-    let b = spec.expert_pools[1].unwrap();
+    assert!(master.layer(3).unwrap().has_free_slot(a) && master.layer(3).unwrap().has_free_slot(b));
     assert!(master.reserve_dest_bundle(3, b)?.is_some());
-    assert_eq!(master.pools_without_free_slots(), BTreeSet::from([(3, a), (3, b)]));
+    assert!(!master.layer(3).unwrap().has_free_slot(a) && !master.layer(3).unwrap().has_free_slot(b));
     Ok(())
 }
 
@@ -1660,12 +1715,12 @@ fn commit_rechecks_fixed_spark_group_before_publishing() -> Result<()> {
     let mut master = MasterResidentTable::new_capped(vec![init], 1, topology)?;
     // EP2 splits after expert 3. Reserve 1 from the first group even though
     // the second group has a higher-ID duplicate (4).
-    let spec = &master.policy_specs()[0];
-    let pool = spec.expert_pools[0].unwrap();
+    let layer = master.layer(3).unwrap();
+    let pool = layer.swap_pool(0).unwrap();
     assert_eq!(pool.spark_ep_rank, Some(0));
-    assert_eq!(spec.expert_pools[3], Some(pool));
-    assert_eq!(spec.expert_pools[4].unwrap().spark_ep_rank, Some(1));
-    assert_eq!(spec.expert_pools[5], None);
+    assert_eq!(layer.swap_pool(3), Some(pool));
+    assert_eq!(layer.swap_pool(4).unwrap().spark_ep_rank, Some(1));
+    assert!(!layer.is_spark_resident(5));
     let dst = master.reserve_dest_bundle(3, pool)?.unwrap();
     let tracker = ReaderEpochTracker::new(1)?;
     let err = master.commit_swap(3, 6, 0, dst, &tracker).unwrap_err();
@@ -1731,10 +1786,10 @@ fn width_matching_is_atomic_across_permuted_projection_slots() -> Result<()> {
     layer.fc2_widths[0] = vec![small, large, large];
     layer.expert_keys.fill(key);
     layer.active_pools = [key].into();
-    assert_eq!(master.pools_without_free_slots(), [(3, key)].into());
+    assert!(!master.layer(3).unwrap().has_free_slot(key));
     assert!(master.reserve_dest_bundle(3, key)?.is_none());
     master.layers.get_mut(&3).unwrap().fc2_widths[0][2] = small;
-    assert!(master.pools_without_free_slots().is_empty());
+    assert!(master.layer(3).unwrap().has_free_slot(key));
     let dst = master.reserve_dest_bundle(3, key)?.unwrap();
     assert_eq!((dst.fc1_local, dst.fc2_local), (1, 2));
     let tracker = ReaderEpochTracker::new(1)?;
@@ -1804,7 +1859,7 @@ pub(super) fn compact_master(widths: &[usize], residents: usize) -> Result<Maste
 #[test]
 fn compact_repack_rechecks_geometry_and_map_limits() -> Result<()> {
     let mut master = compact_master(&[4; 17], 16)?;
-    let key = master.policy_specs()[0].expert_pools[16].unwrap();
+    let key = master.layer(3).unwrap().swap_pool(16).unwrap();
     let dst = master.reserve_dest_bundle(3, key)?.unwrap();
     assert!(master.return_bundle(3, dst, false).is_err());
     let layer = master.layers.get_mut(&3).unwrap();
@@ -1847,27 +1902,27 @@ fn compact_repack_rechecks_geometry_and_map_limits() -> Result<()> {
 fn compact_reserves_follow_four_block_classes_through_retirement() -> Result<()> {
     let widths: Vec<_> = (0..52).map(|eid| [1, 5, 4, 8][eid % 4]).collect();
     let mut master = compact_master(&widths, 48)?;
-    let specs = master.policy_specs();
-    let pools = &specs[0].expert_pools;
-    let small = pools[48].unwrap();
-    let large = pools[49].unwrap();
+    let pool = |master: &MasterResidentTable, eid| master.layer(3).unwrap().swap_pool(eid);
+    let free = |master: &MasterResidentTable, key| master.layer(3).unwrap().has_free_slot(key);
+    let small = pool(&master, 48).unwrap();
+    let large = pool(&master, 49).unwrap();
     assert_eq!(small.width_class, WidthClass::Compact(4usize.try_into().unwrap()));
     assert_eq!(large.width_class, WidthClass::Compact(8usize.try_into().unwrap()));
-    assert_eq!(pools[50], Some(small));
-    assert_eq!(pools[51], Some(large));
+    assert_eq!(pool(&master, 50), Some(small));
+    assert_eq!(pool(&master, 51), Some(large));
     // 48/16 = 3 reserves. Both classes get one before the smaller class
     // gets the remaining slot on the tie in initial population.
-    assert_eq!(specs[0].initial_resident, (0..44).chain([45]).collect::<Vec<_>>());
+    assert_eq!(master.layer(3).unwrap().resident_experts(), (0..44).chain([45]).collect::<Vec<_>>());
     let big = master.reserve_dest_bundle(3, large)?.unwrap();
     assert_eq!((big.fc1_local, big.fc2_local), (47, 0));
-    assert_eq!(master.pools_without_free_slots(), [(3, large)].into());
+    assert!(!free(&master, large) && free(&master, small));
     assert!(master.reserve_dest_bundle(3, large)?.is_none());
     let first = master.reserve_dest_bundle(3, small)?.unwrap();
     assert_eq!((first.fc1_local, first.fc2_local), (46, 1));
     let second = master.reserve_dest_bundle(3, small)?.unwrap();
     assert_eq!((second.fc1_local, second.fc2_local), (44, 3));
     master.release_unused_bundle(3, big)?;
-    assert_eq!(master.pools_without_free_slots(), [(3, small)].into());
+    assert!(free(&master, large) && !free(&master, small));
 
     let mut tracker = ReaderEpochTracker::new(1)?;
     tracker.lane_enter(0, SwapEpoch(0))?;
@@ -1894,16 +1949,14 @@ fn compact_reserves_mask_static_pools_and_reject_unclassified_slots() -> Result<
     for (count, k) in [(15, 2), (16, 0)] {
         let master = build(compact_init(&widths, count), &widths, k)?;
         assert_eq!(master.layer(3).unwrap().resident_experts().len(), count);
-        assert!(master.policy_specs()[0].expert_pools.iter().all(Option::is_none));
-        assert!(master.pools_without_free_slots().is_empty());
+        assert!((0..17).all(|eid| master.layer(3).unwrap().swap_pool(eid).is_none()));
     }
     let mut mixed = [5; 18];
     mixed[..7].fill(4);
     mixed[16] = 4;
     let master = build(compact_init(&mixed, 16), &mixed, 2)?;
-    let specs = master.policy_specs();
-    assert_eq!(specs[0].expert_pools[16], None);
-    assert!(specs[0].expert_pools[17].is_some());
+    assert_eq!(master.layer(3).unwrap().swap_pool(16), None);
+    assert!(master.layer(3).unwrap().swap_pool(17).is_some());
     assert!(!master.layer(3).unwrap().is_resident(15));
 
     let mut bad = compact_init(&widths, 16);

@@ -2718,7 +2718,7 @@ mod tests {
         )?;
         let build = |plan: &RoutedLayerStaging| staged_master("test", &[(3, plan, 0)], &codes, 1);
         let mut master = build(&partial)?.unwrap();
-        let pool = master.policy_specs()[0].expert_pools[16].unwrap();
+        let pool = master.layer(3).unwrap().swap_pool(16).unwrap();
         let dst = master.reserve_dest_bundle(3, pool)?.unwrap();
         master.commit_swap(3, 16, 0, dst, &ReaderEpochTracker::new(1)?)?;
         let words = master.layer(3).unwrap().compact_map_words()?;

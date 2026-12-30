@@ -6,9 +6,9 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    decode_share::DecodeShare, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
-    MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
-    OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
+    decode_share::DecodeShare, Decider, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
+    MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry,
+    OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner,
     SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
 };
 use crate::shared::experts::{
@@ -35,13 +35,6 @@ use std::sync::Arc;
 
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
-
-/// Time between two decisions about swaps. The engine thread makes them, mostly while the card is idle. At
-/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648). A decision waits for
-/// the slots of the repacks that start ([`OnlineSwapCoordinator::decision_due`]), but that alone doesn't bound this: with
-/// free slots and little worth moving, as at 1 request, every tick would decide again. The interval changes how often
-/// that time is spent, not what is chosen (#1711: replayed without it, the share on the card stays within 0.003).
-const DECIDE_EVERY_NS: u64 = 20_000_000;
 
 /// RAII owner for one card's CUDA ordering event ring so any error or unwind during
 /// [`OnlineStepDriver::start_multi`] or driver teardown destroys every created CUDA event handle
@@ -252,7 +245,7 @@ pub struct OnlineStepDriver<'a> {
     free_step_event_slots: VecDeque<usize>,
     /// Stack of active round-level map snapshot pins (`#1520` Step 4 Option C3).
     round_pins: Vec<MapPinId>,
-    delta_scratch: RouteDeltaBatch,
+    decider: Decider,
     /// From [`Self::enable_decode_share`] on.
     share: Option<DecodeShare>,
     last_log_ns: u64,
@@ -332,8 +325,6 @@ impl<'a> OnlineStepDriver<'a> {
             online,
             spark_peers,
             None,
-            DECIDE_EVERY_NS,
-            now_ns(),
             get_target,
             dest_owners_by_card,
             host_bitsets,
@@ -367,8 +358,6 @@ impl<'a> OnlineStepDriver<'a> {
             online,
             &[],
             Some(pull_client),
-            0,
-            0,
             get_target,
             dest_owners_by_card,
             host_bitsets,
@@ -387,8 +376,6 @@ impl<'a> OnlineStepDriver<'a> {
         online: &Fitq2OnlineCacheAdmission,
         spark_peers: &[SocketAddr],
         pull_override: Option<Option<PullTransportClient<'a>>>,
-        decide_every_ns: u64,
-        start_ns: u64,
         mut get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
         host_bitsets: &mut [u8],
@@ -610,14 +597,7 @@ impl<'a> OnlineStepDriver<'a> {
                 .with_context(|| format!("{family_label} missing online pull sizing for card {card}"))?;
             card_slot_strides.push(pull_sizing.pull_slot_stride_bytes);
         }
-        let policy_cfg = OnlinePolicyConfig {
-            max_in_flight: online.sizing.staging_slots,
-            max_swaps_per_step: online.sizing.staging_slots,
-            decide_every_ns,
-            ..Default::default()
-        };
         let coordinator = OnlineSwapCoordinator::new_multi_card(
-            policy_cfg,
             master,
             target_geoms_by_card,
             card_count,
@@ -626,7 +606,6 @@ impl<'a> OnlineStepDriver<'a> {
             online.sizing.spark_world,
             pull_client,
             repack,
-            start_ns,
         )?
         .with_routed_tp(online.sizing.routed_tp)?;
         // Construct the observer BEFORE allocating CUDA ordering event rings so any observer
@@ -635,7 +614,7 @@ impl<'a> OnlineStepDriver<'a> {
         let observer = Arc::new(
             WaveRouteObserver::new(swappable_layer_ids, num_experts)?.with_cards(card_count)?,
         );
-        let coordinator = coordinator.with_observer(Arc::clone(&observer));
+        let decider = Decider::new(&coordinator, Arc::clone(&observer))?;
         let mut cards = Vec::with_capacity(card_count);
         for ((&device_id, stage_alias), layer_maps) in devices
             .iter()
@@ -665,9 +644,9 @@ impl<'a> OnlineStepDriver<'a> {
             active_step_events: BTreeMap::new(),
             free_step_event_slots: (0..ring_depth).collect(),
             round_pins: Vec::new(),
-            delta_scratch: Default::default(),
+            decider,
             share: None,
-            last_log_ns: start_ns,
+            last_log_ns: now_ns(),
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
     }
@@ -742,8 +721,10 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// Lets the decode share, if there is one, decide at a boundary at which the map may change. How many layers got another set.
     fn decide_share(&mut self, now: u64) -> Result<usize> {
+        // So that the use counted before the last plan is not missing.
+        self.decider.receive(now);
         match &mut self.share {
-            Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &mut self.coordinator),
+            Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &self.decider, &mut self.coordinator),
             _ => Ok(0),
         }
     }
@@ -767,7 +748,8 @@ impl<'a> OnlineStepDriver<'a> {
 
     pub fn telemetry(&self) -> OnlineCacheTelemetry {
         let (split_waves, sparks_last) = super::route_observer::CACHE_STATS.split_waves();
-        OnlineCacheTelemetry { split_waves, sparks_last, ..self.coordinator.telemetry() }
+        let (hot_routes, cold_routes, observed_waves) = self.observer.totals();
+        OnlineCacheTelemetry { hot_routes, cold_routes, observed_waves, split_waves, sparks_last, ..self.coordinator.telemetry() }
     }
 
     pub fn is_transport_down(&self) -> bool {
@@ -982,15 +964,15 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     /// Non-blocking mid-round `#1518` transfer pump: advances completed pulls straight into async
-    /// GPU repacks, frees staging slots of completed repacks into `ready_commits`, and schedules
-    /// new `#1518` pulls WITHOUT mutating the active resident-expert map or advancing `global_epoch`.
+    /// GPU repacks, frees staging slots of completed repacks into `ready_commits`, and starts the
+    /// swaps that are due WITHOUT mutating the active resident-expert map or advancing `global_epoch`.
     pub fn pump_transfers(&mut self) -> Result<TickSummary> {
         self.tick_inner(false)
     }
 
-    /// Legal step-boundary hook: drains lock-free route deltas, polls finished step/repack fences
-    /// without blocking, commits ready swaps atomically into `MasterResidentTable` (when unpinned),
-    /// and schedules new `#1518` pulls. Zero `stream.drain()` stalls.
+    /// Legal step-boundary hook: polls finished step/repack fences without blocking, commits ready
+    /// swaps atomically into `MasterResidentTable` (when unpinned), and starts the swaps that are due
+    /// by the last plan ([`Decider`]). Zero `stream.drain()` stalls.
     pub fn tick(&mut self) -> Result<TickSummary> {
         self.tick_inner(true)
     }
@@ -998,6 +980,11 @@ impl<'a> OnlineStepDriver<'a> {
     #[cfg(test)]
     pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
         self.tick_at_inner(now, allow_commit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_plan(&mut self) {
+        self.decider.wait();
     }
 
     #[cfg(test)]
@@ -1021,14 +1008,10 @@ impl<'a> OnlineStepDriver<'a> {
                 return Ok(TickSummary::default());
             }
         }
-        let read = now_ns();
-        let due = self.coordinator.decision_due(now);
-        if due { self.observer.drain_deltas(&mut self.delta_scratch); }
-        let drained = now_ns();
+        let begun = now_ns();
         // Before the tick, which takes the sets over.
         let sets_changed = if allow_commit { self.decide_share(now)? } else { 0 };
         let shared = now_ns();
-        let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
         let cards = &self.cards;
         let active_step_events = &mut self.active_step_events;
@@ -1042,22 +1025,23 @@ impl<'a> OnlineStepDriver<'a> {
                 fence_id,
             )
         };
-        let summary = if allow_commit {
-            self.coordinator.tick(now, deltas, poll_fence)?
+        let mut summary = if allow_commit {
+            self.coordinator.tick(now, poll_fence)?
         } else {
-            self.coordinator
-                .pump_transfers(now, deltas, poll_fence)?
+            self.coordinator.pump_transfers(now, poll_fence)?
         };
+        summary.swaps_requested = self.decider.step(now, &mut self.coordinator)?;
+        summary.transport_down = self.coordinator.is_transport_down();
         if summary.swaps_requested + summary.swaps_committed > 0 {
             let t = self.coordinator.telemetry();
             super::route_observer::CACHE_STATS.swaps(t.swaps_requested, t.swaps_committed);
         }
         if let Some((trace, _)) = &self.trace {
             let (parts, us) = (self.coordinator.spent(), |ns: u64| ns as f64 * 1e-3);
-            trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(drained - read),
-                "share": us(shared - drained), "sets_changed": sets_changed,
-                "fences": us(parts.fences), "observe": us(parts.observe), "commit": us(parts.commit), "repack": us(parts.repack),
-                "advance": us(parts.advance), "select": us(parts.select), "publish": allow_commit,
+            trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - begun),
+                "share": us(shared - begun), "sets_changed": sets_changed,
+                "fences": us(parts.fences), "commit": us(parts.commit), "repack": us(parts.repack),
+                "advance": us(parts.advance), "order": us(parts.order), "publish": allow_commit,
                 "committed": summary.swaps_committed, "requested": summary.swaps_requested}));
         }
         let should_log = summary.slots_quarantined > 0
@@ -1065,7 +1049,8 @@ impl<'a> OnlineStepDriver<'a> {
             || now.saturating_sub(self.last_log_ns) >= ONLINE_TELEMETRY_LOG_INTERVAL_NS;
         if should_log {
             self.last_log_ns = now;
-            let t = self.coordinator.telemetry();
+            let t = self.telemetry();
+            let plan = self.decider.plan();
             let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
             let decode_share = super::route_observer::CACHE_STATS.decode_share();
             tracing::info!(
@@ -1074,11 +1059,8 @@ impl<'a> OnlineStepDriver<'a> {
                 swaps_requested = t.swaps_requested,
                 swaps_committed = t.swaps_committed,
                 swaps_deferred_by_pin = t.swaps_deferred_by_pin,
-                swaps_matured = t.swaps_matured,
-                swap_hits_gained = t.swap_hits_gained,
-                swap_hits_lost = t.swap_hits_lost,
-                hysteresis = self.coordinator.policy().effective_hysteresis(),
-                hold_ms = self.coordinator.policy().effective_hold_ns() / 1_000_000,
+                swaps_planned = plan.map(|plan| plan.0),
+                use_spread = plan.map(|plan| plan.1),
                 ready_commits_pending = t.ready_commits_pending,
                 pull_failed_link = t.pull_failed_link,
                 pull_failed_starved = t.pull_failed_starved,
@@ -1373,7 +1355,7 @@ impl<'a> OnlineStepDriver<'a> {
 
 impl Drop for OnlineStepDriver<'_> {
     fn drop(&mut self) {
-        let t = self.coordinator.telemetry();
+        let t = self.telemetry();
         let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
         tracing::info!(
             family = self.family_label,
@@ -1463,7 +1445,7 @@ fn compact_publication_uses_committed_slots_and_exact_device_ranges() -> Result<
     let before = snapshot(&master)?;
     // The last original resident was released into the reserve before epoch zero.
     assert_eq!((word(&before, 1, 15), word(&before, 4, 15)), (-1, 0));
-    let key = master.policy_specs()[0].expert_pools[16].unwrap();
+    let key = master.layer(3).unwrap().swap_pool(16).unwrap();
     let slot = master.reserve_dest_bundle(3, key)?.unwrap();
     assert_eq!(snapshot(&master)?, before);
     master.commit_swap(3, 16, 0, slot, &ReaderEpochTracker::new(1)?)?;

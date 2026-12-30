@@ -1981,6 +1981,12 @@ times: the Sparks were later in `sparks_last` of them, `tied` are too close to t
 the card computed every expert. `missing` have no times: in `unordered` both sides finished during one pause of the
 worker, and in `overdue` the card's time never came.
 
+With `on`, the card holds the experts that the last few hundred decode waves of their layer used most. Every 2 seconds a
+thread of its own compares the use of each expert with the least used one it could replace, and a swap is planned only when
+the difference is larger than the use varies by chance, so a steady load moves next to nothing. Swaps run one after the
+other at 1.2 GB/s per card port at most, and an expert whose transfer failed is left out for 5 seconds. There is nothing to
+set.
+
 A server of NemoChonk, Ling-3.3-flash or GLM-5.4 with `on` also decides which of the experts the card holds it computes in
 decode. The Sparks hold them as well, so nothing is moved for it: where the card is done last, it leaves its most used
 experts of that layer to the Sparks, and it takes them back where it waits for the Sparks. The rule learns from the finish
@@ -1993,11 +1999,12 @@ only between steps, never within a drafting round.
 
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
-publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at
-the step boundary, and for a quarter of the masked waves the experts on each side and when the card's and the Sparks'
+publication with its bytes and its repack time on the card, how long each plan of the swaps took, the host cost at the
+step boundary, and for a quarter of the masked waves the experts on each side and when the card's and the Sparks'
 part of the layer finished by the card's clock, beside the finish times above. While it is on, the first word of
 `FILE.mode` steers a running server: `run`, `hold` (no new swaps), `freeze` (no work at the boundary) or `pull`
-(transfers without publication); `run` and `pull` take a rate in swaps per second as a second word.
+(transfers without publication); `run` and `pull` take a rate in swaps per second as a second word, which
+can only lower the pace.
 
 `EXPERT_PREFILL_ON_CARD` (`--expert-prefill-on-card`, values `none`, `all`; default `none`) is a test switch for comparing
 the two ways to prefill partially cached layers. Leave it alone in normal use: the engine is meant to balance this by itself

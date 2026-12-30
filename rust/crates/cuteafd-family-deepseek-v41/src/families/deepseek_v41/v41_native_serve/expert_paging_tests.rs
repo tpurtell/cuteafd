@@ -22,8 +22,8 @@ use crate::{
             cache::{
                 fitq2_spark_share_bytes_for_rank, ExpertCodePair, ExpertPullClient,
                 Fitq2RepackPlan, Fitq2TargetGeometry, MasterLayerInit, MasterResidentTable,
-                OnlinePolicyConfig, OnlineSwapCoordinator, PartialExpertCache, RepackDestOwner,
-                RepackExecutor, RepackStartError, RouteDeltaBatch, SwapEpoch,
+                OnlineSwapCoordinator, PartialExpertCache, RepackDestOwner,
+                RepackExecutor, RepackStartError, SwapEpoch,
             },
             exl3::fitq2::residency_for_fitq2_layer,
             pull::{Board, ExpertKey, Failure, PullError, Share, State, Ticket},
@@ -1719,14 +1719,6 @@ fn v41_online_failed_swap_begin_step_termination_and_module_cleanup() -> Result<
     targets.insert(layer_id, geom);
     let pull_state = Arc::new(Mutex::new(FaultPullClient::new(rank_share_bytes)));
     let mut coord = OnlineSwapCoordinator::new(
-        OnlinePolicyConfig {
-            base_hysteresis: 1.35,
-            min_hold_ns: 0,
-            retry_cooldown_ns: 5 * SEC,
-            max_in_flight: staging_slots,
-            max_swaps_per_step: 1,
-            ..Default::default()
-        },
         master,
         targets,
         1,
@@ -1735,29 +1727,21 @@ fn v41_online_failed_swap_begin_step_termination_and_module_cleanup() -> Result<
         spark_world,
         Some(SharedFaultPull(Arc::clone(&pull_state))),
         FaultRepack::new(),
-        0,
     )?;
     let initial_resident = coord.master().layer(layer_id).unwrap().resident_experts();
     assert_eq!(initial_resident, vec![0, 2, 4, 6, 8, 10]);
     assert_eq!(coord.master().global_epoch(), SwapEpoch(0));
 
-    let hot_cold = |cold_expert: usize| RouteDeltaBatch {
-        layers: vec![(layer_id, 5, vec![(cold_expert, 20)])],
-        hot_routes: 0,
-        cold_routes: 20,
-        observed_waves: 5,
-    };
-
     // 1) Inject pull `Failed(Link)` on cold fq2 expert 100 -> slot released, epoch & residency
     //    intact, transport stays alive (`!transport_down`)!
-    let s1 = coord.tick(SEC, Some(&hot_cold(100)), |_| Ok(true))?;
-    assert_eq!(s1.swaps_requested, 1);
+    coord.tick(SEC, |_| Ok(true))?;
+    assert!(coord.order(SEC, layer_id, 100, 10)?);
     let t1 = pull_state.lock().unwrap().last_ticket();
     pull_state
         .lock()
         .unwrap()
         .set_state(t1, State::Failed(Failure::Link));
-    let s2 = coord.tick(2 * SEC, None, |_| Ok(true))?;
+    let s2 = coord.tick(2 * SEC, |_| Ok(true))?;
     assert_eq!(s2.swaps_committed, 0);
     assert_eq!(coord.master().global_epoch(), SwapEpoch(0));
     assert_eq!(
@@ -1772,11 +1756,11 @@ fn v41_online_failed_swap_begin_step_termination_and_module_cleanup() -> Result<
     // 2) Inject `RepackStartError::PreEnqueue` on cold fq2 expert 102 -> aborts cleanly, slot freed,
     //    epoch & residency intact!
     coord.repack_mut().next_error = Some(false);
-    let s3 = coord.tick(3 * SEC, Some(&hot_cold(102)), |_| Ok(true))?;
-    assert_eq!(s3.swaps_requested, 1);
+    coord.tick(3 * SEC, |_| Ok(true))?;
+    assert!(coord.order(3 * SEC, layer_id, 102, 10)?);
     let t2 = pull_state.lock().unwrap().last_ticket();
     pull_state.lock().unwrap().set_state(t2, State::Complete);
-    let s4 = coord.tick(4 * SEC, None, |_| Ok(true))?;
+    let s4 = coord.tick(4 * SEC, |_| Ok(true))?;
     assert_eq!(s4.swaps_committed, 0);
     assert_eq!(coord.master().global_epoch(), SwapEpoch(0));
     assert_eq!(
@@ -1791,11 +1775,11 @@ fn v41_online_failed_swap_begin_step_termination_and_module_cleanup() -> Result<
     // 3) Inject `RepackStartError::PostEnqueue` on cold fq2 expert 104 -> slot quarantined safely,
     //    epoch & residency intact!
     coord.repack_mut().next_error = Some(true);
-    let s5 = coord.tick(5 * SEC, Some(&hot_cold(104)), |_| Ok(true))?;
-    assert_eq!(s5.swaps_requested, 1);
+    coord.tick(5 * SEC, |_| Ok(true))?;
+    assert!(coord.order(5 * SEC, layer_id, 104, 10)?);
     let t3 = pull_state.lock().unwrap().last_ticket();
     pull_state.lock().unwrap().set_state(t3, State::Complete);
-    let s6 = coord.tick(6 * SEC, None, |_| Ok(true))?;
+    let s6 = coord.tick(6 * SEC, |_| Ok(true))?;
     assert_eq!(s6.swaps_committed, 0);
     assert_eq!(coord.master().global_epoch(), SwapEpoch(0));
     assert_eq!(
@@ -1806,15 +1790,15 @@ fn v41_online_failed_swap_begin_step_termination_and_module_cleanup() -> Result<
     assert_eq!(coord.telemetry().slots_quarantined, 1);
     assert_eq!(coord.telemetry().quarantined_staging_slots, 1);
 
-    // 4) Subsequent healthy retry of expert 100 after 5s cooldown expires commits cleanly on the
+    // 4) Subsequent healthy retry of expert 100 commits cleanly on the
     //    remaining healthy staging slot!
-    let s7 = coord.tick(10 * SEC, Some(&hot_cold(100)), |_| Ok(true))?;
-    assert_eq!(s7.swaps_requested, 1);
+    coord.tick(10 * SEC, |_| Ok(true))?;
+    assert!(coord.order(10 * SEC, layer_id, 100, 10)?);
     let t4 = pull_state.lock().unwrap().last_ticket();
     pull_state.lock().unwrap().set_state(t4, State::Complete);
-    let s8 = coord.tick(11 * SEC, None, |_| Ok(true))?;
+    let s8 = coord.tick(11 * SEC, |_| Ok(true))?;
     assert_eq!(s8.swaps_committed, 0, "first tick launches repack");
-    let s9 = coord.tick(12 * SEC, None, |_| Ok(true))?;
+    let s9 = coord.tick(12 * SEC, |_| Ok(true))?;
     assert_eq!(s9.swaps_committed, 1);
     assert_eq!(coord.master().global_epoch(), SwapEpoch(1));
     assert!(coord

@@ -3,8 +3,8 @@
 //!
 //! It moves no expert. A resident the card leaves to the Sparks keeps its slot, and its use counts for the swaps as before:
 //! [`WaveRouteObserver`] counts an expert wherever it is computed, and the order in which residents go to the Sparks comes
-//! from the same counts ([`AdaptivePerLayerPolicy::uses`](super::AdaptivePerLayerPolicy::uses)).
-use super::{route_observer::CACHE_STATS, ExpertPullClient, OnlineSwapCoordinator, RepackExecutor, WaveRouteObserver};
+//! from the same counts ([`Decider::uses`]).
+use super::{route_observer::CACHE_STATS, Decider, ExpertPullClient, OnlineSwapCoordinator, RepackExecutor, WaveRouteObserver};
 use anyhow::{ensure, Result};
 use cuteafd_core::expert_balance::{Observation, Placement, Share};
 use std::sync::mpsc;
@@ -41,15 +41,14 @@ impl DecodeShare {
     /// At a boundary at which the map may change: takes in the waves measured since the last one and asks for the sets that
     /// change. How many layers did.
     pub(super) fn step<C: ExpertPullClient, R: RepackExecutor>(
-        &mut self, now_ns: u64, coordinator: &mut OnlineSwapCoordinator<C, R>,
+        &mut self, now_ns: u64, decider: &Decider, coordinator: &mut OnlineSwapCoordinator<C, R>,
     ) -> Result<usize> {
         // Warm-up says nothing about the load.
         for (at_ns, wave) in self.finishes.try_iter().filter(|_| self.requests > 0) { self.rule.observe(at_ns, &wave); }
         if self.requests == 0 { return Ok(0); }
         let placements: Vec<Placement> = coordinator.master().layers().map(|(_, layer)| layer.placement()).collect();
         ensure!(placements.len() == self.layers.len(), "{} online layers, {} observed", placements.len(), self.layers.len());
-        let policy = coordinator.policy();
-        let changed = self.rule.step(now_ns, self.requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
+        let changed = self.rule.step(now_ns, self.requests, &placements, |layer, uses| decider.uses(self.layers[layer], uses));
         let sets: Vec<_> = changed.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
         for (layer, set) in &sets { coordinator.set_decode_on_card(*layer, set)?; }
         self.sets_changed += sets.len() as u64;

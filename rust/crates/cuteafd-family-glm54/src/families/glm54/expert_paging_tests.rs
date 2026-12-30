@@ -19,8 +19,8 @@ use crate::shared::{
     experts::cache::{
         build_fitq2_spark_export_spec, ExpertCodePair, ExpertPullClient, Fitq2LayerDeviceTarget,
         Fitq2RepackPlan, Fitq2TargetGeometry, MasterLayerInit, MasterResidentTable,
-        OnlinePolicyConfig, OnlineStepDriver, OnlineSwapCoordinator, RepackExecutor,
-        RepackStartError, RouteDeltaBatch, SwapEpoch,
+        OnlineStepDriver, OnlineSwapCoordinator, RepackExecutor,
+        RepackStartError, SwapEpoch,
     },
     experts::exl3::fitq2::residency_for_fitq2_layer,
     experts::pull::{Board, ExpertKey, Failure, PullError, Share, State, Ticket},
@@ -777,7 +777,7 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
     let (slot_stride, _) = cuteafd_core::expert_cache::online_pull_area_logical_bytes(max_pull, 2)?;
 
     // Script outcomes:
-    // 1) First pull -> `Failed(Link)` (must keep transport alive, free slot, recover after cooldown!).
+    // 1) First pull -> `Failed(Link)` (must keep transport alive, free slot, recover!).
     // 2) Second pull -> `Cancelling` (must hold staging slot without reuse until terminal `Cancelled`!).
     // 3) Third pull -> `Complete` (must repack and commit atomically at step boundary!).
     let pull = MockPull {
@@ -789,17 +789,7 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
         next_outcome: Mutex::new(vec![State::Failed(Failure::Link), State::Cancelling, State::Complete]),
         closed: Mutex::new(Vec::new()),
     };
-    let policy_cfg = OnlinePolicyConfig {
-        max_in_flight: 1,
-        max_swaps_per_step: 1,
-        min_hold_ns: 0,
-        retry_cooldown_ns: 1_000_000,
-        base_hysteresis: 1.0,
-        max_hysteresis: 1.0,
-        ..Default::default()
-    };
     let mut coord = OnlineSwapCoordinator::new(
-        policy_cfg,
         master,
         BTreeMap::from([(0, geom)]),
         1,
@@ -808,7 +798,6 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
         2,
         Some(pull),
         MockRepack { ready: true, next_fence: 1 },
-        1_000,
     )?;
 
     // Drive hot demand on cold expert matching expert 0's planar code pair (find cold expert with same code as resident).
@@ -820,49 +809,40 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
         .find(|&e| e != resident_eid && expert_codes[e] == target_code)
         .unwrap();
 
-    let make_delta = |eid: usize| RouteDeltaBatch {
-        hot_routes: 0,
-        cold_routes: 100,
-        observed_waves: 10,
-        layers: vec![(0, 10, vec![(eid, 100)])],
-    };
-
-    // Tick 1: schedules pull #1 (scripted `Failed(Link)`).
-    let s1 = coord.tick(10_000_000, Some(&make_delta(promote_eid)), |_| Ok(true))?;
-    assert_eq!(s1.swaps_requested, 1);
+    // The first order starts pull #1 (scripted `Failed(Link)`).
+    assert!(coord.order(10_000_000, 0, promote_eid, resident_eid)?);
     assert!(!coord.is_transport_down());
 
     // Tick 2: processes `Failed(Link)` -> transport stays UP, slot freed, `pull_failed_link == 1`, no commit!
-    let s2 = coord.tick(10_500_000, None, |_| Ok(true))?;
+    let s2 = coord.tick(10_500_000, |_| Ok(true))?;
     assert_eq!(s2.swaps_committed, 0);
     assert!(!coord.is_transport_down(), "Failed(Link) must NOT mark transport down");
     assert_eq!(coord.telemetry().pull_failed_link, 1);
     assert_eq!(coord.staging().active_count(), 0);
 
-    // Tick 3 (after cooldown): schedules pull #2 (scripted `Cancelling`).
-    let s3 = coord.tick(20_000_000, Some(&make_delta(promote_eid)), |_| Ok(true))?;
-    assert_eq!(s3.swaps_requested, 1);
+    // The next order starts pull #2 (scripted `Cancelling`).
+    assert!(coord.order(20_000_000, 0, promote_eid, resident_eid)?);
 
     // Tick 4: observes `Cancelling` -> staging slot MUST STAY HELD (never reused while Cancelling!).
-    let s4 = coord.tick(21_000_000, Some(&make_delta(promote_eid)), |_| Ok(true))?;
-    assert_eq!(s4.swaps_requested, 0, "Cancelling slot must NOT be reused");
+    coord.tick(21_000_000, |_| Ok(true))?;
+    assert!(!coord.takes_orders(21_000_000), "Cancelling slot must NOT be reused");
     assert_eq!(coord.telemetry().cancelling_observed, 1);
     assert_eq!(coord.staging().active_count(), 1);
 
-    // Transition ticket #2 to terminal `Cancelled` -> Tick 5 resolves `Cancelling`, frees the slot,
-    // and immediately schedules pull #3 (`Complete`) in the same tick (`Cancelled` sets no cooldown).
+    // Transition ticket #2 to terminal `Cancelled` -> Tick 5 resolves `Cancelling` and frees the slot
+    // for pull #3 (`Complete`).
     coord.pull_client().unwrap().set_last_state(State::Cancelled);
-    let s5 = coord.tick(25_000_000, None, |_| Ok(true))?;
+    coord.tick(25_000_000, |_| Ok(true))?;
     assert_eq!(coord.telemetry().cancelling_resolved, 1);
     assert_eq!(coord.telemetry().pull_cancelled, 1);
-    assert_eq!(s5.swaps_requested, 1, "freed slot must immediately schedule pull #3 after Cancelled");
+    assert!(coord.order(25_000_000, 0, promote_eid, resident_eid)?, "the freed slot takes pull #3 after Cancelled");
     assert_eq!(coord.staging().active_count(), 1);
 
     // Tick 6 advances pull #3 (`Complete` -> `Repacking`), then Tick 7 commits atomically at step boundary!
-    let _ = coord.tick(36_000_000, None, |_| Ok(true))?; // Complete -> Repacking
+    let _ = coord.tick(36_000_000, |_| Ok(true))?; // Complete -> Repacking
     let (epoch_before, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
     coord.end_lane_step(0, epoch_before, 42)?;
-    let s7 = coord.tick(37_000_000, None, |_| Ok(true))?; // Repacking done -> Committed!
+    let s7 = coord.tick(37_000_000, |_| Ok(true))?; // Repacking done -> Committed!
     assert_eq!(s7.swaps_committed, 1);
     assert!(coord.master().layer(0).unwrap().is_resident(promote_eid));
     let (epoch_after, changed) = coord.begin_lane_step(0, epoch_before)?;
