@@ -55,6 +55,8 @@ pub enum VisionError {
     JsonFile(#[from] cuteafd_loader_io::JsonFileError),
     #[error("vision native: {0}")]
     Native(#[from] cuteafd_ffi::vision::VisionError),
+    #[error(transparent)]
+    MissingVisionAot(Box<MissingVisionAot>),
     #[error("audio tower: {0}")]
     AudioPlan(#[from] cuteafd_loader_io::media::audio_tower::AudioTowerError),
     #[error("audio native: {0}")]
@@ -860,10 +862,16 @@ impl std::fmt::Display for VisionAotEntry {
 }
 
 #[derive(Debug)]
-struct MissingVisionAot {
-    primary: cuteafd_ffi::vision::VisionError,
-    library: PathBuf,
-    missing: Vec<VisionAotEntry>,
+pub struct MissingVisionAot {
+    pub primary: cuteafd_ffi::vision::VisionError,
+    pub library: PathBuf,
+    pub missing: Vec<VisionAotEntry>,
+}
+
+impl From<MissingVisionAot> for VisionError {
+    fn from(missing: MissingVisionAot) -> Self {
+        Self::MissingVisionAot(Box::new(missing))
+    }
 }
 
 impl std::fmt::Display for MissingVisionAot {
@@ -895,7 +903,7 @@ impl std::fmt::Display for MissingVisionAot {
 
 impl std::error::Error for MissingVisionAot {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        std::error::Error::source(&self.primary)
+        Some(&self.primary)
     }
 }
 
@@ -936,9 +944,7 @@ fn enrich_vision_error(
     err: cuteafd_ffi::vision::VisionError,
 ) -> VisionError {
     match missing_aot_error(library, spec, err) {
-        Ok(missing) => VisionError::Native(
-            cuteafd_ffi::vision::VisionError::Runtime(missing.to_string()),
-        ),
+        Ok(missing) => VisionError::from(missing),
         Err(primary) => VisionError::Native(primary),
     }
 }
@@ -957,7 +963,7 @@ pub fn required_ledger(
     match NativeVision::required(library, &spec.native) {
         Ok(ledger) => Ok(ledger),
         Err(err) => match missing_aot_error(library, spec, err) {
-            Ok(missing) => Err(anyhow::Error::new(missing)),
+            Ok(missing) => Err(VisionError::from(missing).into()),
             Err(primary) => Err(primary.into()),
         },
     }
@@ -2220,12 +2226,106 @@ int32_t cuteafd_vision_required(const void *spec, struct Ledger *out) {
         assert!(msg.contains("vision layer storage/depth mismatch"), "{msg}");
         assert!(!msg.contains("VISION_ATTENTION_AOT"), "{msg}");
 
-        // 7. Direct VitRuntime::load failure against missing-AOT library carries the same guidance.
-        let msg = VitRuntime::load(ling_bf16_spec, &vision_aot_disabled_lib, 0, 1 << 30).err().unwrap().to_string();
-        assert!(msg.contains("vision native status 1"), "{msg}");
+        // 7. Direct VitRuntime::load failure against missing-AOT library carries the same
+        // structured `VisionError::MissingVisionAot` variant and preserves the full FFI
+        // `Failure` -> `FailureSnapshot` -> `Native(1)` source chain on both `required_ledger`
+        // and `VitRuntime::load` (plus direct `Native(status)` from `prepare` paths).
+        let assert_missing_aot_failure_chain = |vision_err: &VisionError, expected_lib: &Path| {
+            let VisionError::MissingVisionAot(missing) = vision_err else {
+                panic!("expected VisionError::MissingVisionAot, got {vision_err:?}");
+            };
+            assert_eq!(missing.library, expected_lib);
+            assert_eq!(
+                missing.missing,
+                vec![VisionAotEntry {
+                    head_dim: 72,
+                    windowed: false,
+                    group: "",
+                    fitq2_vision: false,
+                }]
+            );
+            assert!(
+                matches!(missing.primary, cuteafd_ffi::vision::VisionError::Failure(_)),
+                "expected primary Failure(_), got {:?}",
+                missing.primary
+            );
+            let source = std::error::Error::source(vision_err)
+                .expect("MissingVisionAot must expose original FFI error via source()");
+            assert!(
+                matches!(
+                    source.downcast_ref::<cuteafd_ffi::vision::VisionError>(),
+                    Some(cuteafd_ffi::vision::VisionError::Failure(_))
+                ),
+                "expected source() to be FFI VisionError::Failure(_), got {source:?}"
+            );
+            let snapshot = source
+                .source()
+                .expect("FFI VisionError::Failure must expose FailureSnapshot");
+            assert!(
+                snapshot
+                    .downcast_ref::<cuteafd_ffi::memory_ledger::FailureSnapshot>()
+                    .is_some(),
+                "expected FailureSnapshot in source chain, got {snapshot:?}"
+            );
+            let native = snapshot
+                .source()
+                .expect("FailureSnapshot must expose underlying FFI VisionError::Native(1)");
+            assert!(
+                matches!(
+                    native.downcast_ref::<cuteafd_ffi::vision::VisionError>(),
+                    Some(cuteafd_ffi::vision::VisionError::Native(1))
+                ),
+                "expected FFI VisionError::Native(1) at root of source chain, got {native:?}"
+            );
+            assert!(native.source().is_none());
+        };
+
+        let ledger_err = required_ledger(&vision_aot_disabled_lib, &ling_bf16_spec).unwrap_err();
+        let ledger_vision_err = ledger_err
+            .downcast_ref::<VisionError>()
+            .expect("required_ledger missing-AOT error must downcast to VisionError");
+        assert_missing_aot_failure_chain(ledger_vision_err, &vision_aot_disabled_lib);
+        assert!(
+            ledger_err
+                .chain()
+                .any(|cause| cause.is::<cuteafd_ffi::memory_ledger::FailureSnapshot>()),
+            "required_ledger anyhow chain must retain FailureSnapshot"
+        );
+
+        let load_err = VitRuntime::load(ling_bf16_spec.clone(), &vision_aot_disabled_lib, 0, 1 << 30)
+            .err()
+            .unwrap();
+        assert_missing_aot_failure_chain(&load_err, &vision_aot_disabled_lib);
+        let msg = load_err.to_string();
+        assert!(msg.starts_with("vision native status 1"), "{msg}");
         assert!(msg.contains("`vision_attention_d72` (head_dim=72)"), "{msg}");
+        assert!(msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON"), "{msg}");
         assert!(msg.contains("CUTEAFD_WIP_VISION_ATTENTION_AOT=ON"), "{msg}");
         assert!(!msg.contains("FITQ2_VISION_AOT"), "{msg}");
+        assert!(msg.contains("VISION=off"), "{msg}");
+        let load_anyhow = anyhow::Error::new(load_err);
+        assert!(
+            load_anyhow
+                .chain()
+                .any(|cause| cause.is::<cuteafd_ffi::memory_ledger::FailureSnapshot>()),
+            "VitRuntime::load anyhow chain must retain FailureSnapshot"
+        );
+
+        // Direct FFI `VisionError::Native(status)` (e.g. from `NativeVision::prepare`) is also
+        // preserved verbatim through `source()`.
+        let direct_native_err = enrich_vision_error(
+            &vision_aot_disabled_lib,
+            &ling_bf16_spec,
+            cuteafd_ffi::vision::VisionError::Native(7),
+        );
+        assert!(matches!(direct_native_err, VisionError::MissingVisionAot(_)));
+        let direct_source = std::error::Error::source(&direct_native_err)
+            .expect("MissingVisionAot must expose direct Native(status) via source()");
+        assert!(matches!(
+            direct_source.downcast_ref::<cuteafd_ffi::vision::VisionError>(),
+            Some(cuteafd_ffi::vision::VisionError::Native(7))
+        ));
+        assert!(direct_source.source().is_none());
 
         // 8. Success returns exact native ledger.
         let ledger = required_ledger(&ok_lib, &fq6_spec).unwrap();
