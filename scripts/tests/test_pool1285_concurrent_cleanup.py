@@ -178,7 +178,9 @@ if args[0] == "inspect":
         elif "State.Running" in fmt:
             print("true" if rec.get("running", True) else "false")
         elif "State.Status" in fmt:
-            print("running" if rec.get("running", True) else "exited")
+            running = rec.get("running", True)
+            state = "running" if running else "exited"
+            print(fmt.replace("{{.State.Status}}", state).replace("{{.State.ExitCode}}", "0" if running else "1"))
         elif "Config.Cmd" in fmt:
             print(json.dumps(rec.get("cmd", [])))
         else:
@@ -381,6 +383,11 @@ if args[0] == "run":
         "cmd": args,
         "logs": "native worker bootstrap ready\n",
     }
+    if os.environ.get("FAKE_WORKER_OOM") and name.startswith("cuteafd-spark-expert"):
+        if host == "ostrich":
+            rec.update(logs="still loading")
+        elif host == "dodo":
+            rec.update(running=False, logs="cudaSetDevice failed: out of memory")
     (host_dir / name).write_text(json.dumps(rec))
     if cidfile is not None:
         cidfile.write_text(cid + "\n")
@@ -407,6 +414,10 @@ args_one_line="${*//$'\n'/ }"
 printf 'ssh host=%s args=%s\n' "$host" "$args_one_line" >> "${FAKE_SSH_LOG:?}"
 remote_cmd=("${args[@]:$i}")
 export FAKE_DOCKER_HOST="$host"
+if [[ -n "${FAKE_WORKER_SSH_ONCE:-}" && "${remote_cmd[*]}" == *"State.Status"* && -f "$FAKE_WORKER_SSH_ONCE" ]]; then
+  rm "$FAKE_WORKER_SSH_ONCE"
+  exit 255
+fi
 if [[ "${#remote_cmd[@]}" -eq 0 ]]; then
   exit 0
 fi
@@ -2363,6 +2374,37 @@ def _stage_v41_fixture(tmp_path: Path, rev: str = "f" * 40) -> Path:
         ]) + "\n"
     )
     return v41_cfg
+
+
+def test_v41_worker_exit_before_coordinator(tmp_path):
+    repo, _, base_env, list_containers, docker_log, _, ident_dir = _build_cluster_sandbox(tmp_path)
+    cfg = _stage_v41_fixture(tmp_path)
+    env = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "460",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "FAKE_FAMILY": "deepseek_v41",
+    })
+    cmd = ["bash", str(repo / "run.sh"), "--config", str(cfg)]
+    # Rank 0 stays running without a marker. Rank 1 exits before readiness.
+    failed = subprocess.run(cmd, cwd=repo, env={**env, "FAKE_WORKER_OOM": "1"},
+                            capture_output=True, text=True, timeout=60)
+    assert failed.returncode != 0
+    assert "dodo native expert rank 1 exited during startup (exit code 1)" in failed.stderr
+    assert "cudaSetDevice failed: out of memory" in failed.stderr
+    assert not list_containers()
+    assert not (ident_dir / "t460.json").exists()
+    assert not any("run -d" in line and "--name cuteafd-coordinator" in line for line in docker_log.read_text().splitlines())
+
+    # A transient SSH failure during readiness should only delay startup.
+    drop = tmp_path / "drop-once"
+    drop.touch()
+    ok = subprocess.run(cmd, cwd=repo, env={**env, "FAKE_WORKER_SSH_ONCE": str(drop)},
+                        capture_output=True, text=True, timeout=60)
+    assert ok.returncode == 0, ok.stderr
+    assert not drop.exists()
+
 
 
 def test_p1b_same_instance_changed_port_replaces_old_worker_and_prints_spared_sibling(tmp_path):
