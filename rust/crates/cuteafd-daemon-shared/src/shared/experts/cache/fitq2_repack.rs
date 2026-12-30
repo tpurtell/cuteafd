@@ -22,8 +22,7 @@
 //!   [`Fitq2TargetGeometry`] so heterogeneous-width layers repack cleanly without global width
 //!   assumptions.
 
-use super::epoch::{CompactDestination, LayerResidentState, SlotBundle};
-use super::policy::ExpertCodePair;
+use super::epoch::{CompactDestination, ExpertCodePair, LayerResidentState, SlotBundle};
 use crate::shared::experts::exl3::Exl3Weights;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
@@ -3003,10 +3002,10 @@ mod tests {
         widths[33] = 5;
         widths[32] = 1;
         let mut master = compact_master(&widths, 32)?;
-        let specs = master.policy_specs();
-        let key = specs[0].expert_pools[33].unwrap();
+        let key = master.layer(3).unwrap().swap_pool(33).unwrap();
         let dst = master.reserve_dest_bundle(3, key)?.unwrap();
-        let small = master.reserve_dest_bundle(3, specs[0].expert_pools[32].unwrap())?.unwrap();
+        let small = master.layer(3).unwrap().swap_pool(32).unwrap();
+        let small = master.reserve_dest_bundle(3, small)?.unwrap();
         let layer = master.layer(3).unwrap();
         let e = widths.len();
         let before = layer.compact_map_words()?;

@@ -17,6 +17,8 @@ pub use share::{Finish, Observation, Share};
 mod machine;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod traffic;
 
 /// Where the experts of one layer lie now.
 #[derive(Debug, Clone, Copy)]
@@ -49,14 +51,18 @@ impl UseWindow {
         Self { layers: (0..layers).map(|_| LayerUse { waves: 0.0, uses: vec![0.0; experts] }).collect() }
     }
 
+    /// Waves read together count as if they had come one by one, each with an equal part of `counts`: how often the
+    /// counters are read changes nothing.
     fn observe(&mut self, layer: usize, waves: u64, counts: &[(usize, u64)]) {
         let layer = &mut self.layers[layer];
-        let fade = (-(waves as f64) / WINDOW_WAVES).exp();
-        for &(expert, count) in counts {
-            layer.uses[expert] += count as f64;
-        }
+        let (fade, one) = ((-(waves as f64) / WINDOW_WAVES).exp(), (-1.0 / WINDOW_WAVES).exp());
+        // Mean of `one`, `one`^2, ..., `one`^waves; exactly `one` for a single wave.
+        let new = if waves == 0 { 1.0 } else { one * ((1.0 - fade) / (waves as f64 * (1.0 - one))) };
         layer.uses.iter_mut().for_each(|uses| *uses *= fade);
-        layer.waves = (layer.waves + waves as f64) * fade;
+        for &(expert, count) in counts {
+            layer.uses[expert] += count as f64 * new;
+        }
+        layer.waves = layer.waves * fade + waves as f64 * new;
     }
 }
 

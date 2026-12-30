@@ -4,9 +4,8 @@
 //! - [`route_observer::WaveRouteObserver`]: lock-free distinct-expert & hot/cold telemetry recorded
 //!   on the Spark exchange worker thread after RDMA dispatch.
 //! - [`finish::FinishClock`]: when card and Sparks were done with each decode wave, for the balancing loop.
-//! - [`policy::AdaptivePerLayerPolicy`]: proven Arm 3 adaptive per-layer hot-expert controller
-//!   (dual-timescale EWMA, hysteresis, hold age, `SLOT_ABI_VERSION = 1` `<= 511` cap, planar pool
-//!   matching, deterministic tie-breaking).
+//! - [`residency::Decider`]: which experts lie on the card, by the rules of [`cuteafd_core::expert_balance`].
+//! - [`OnlineSwapCoordinator`]: carries out the swaps it is given.
 //! - [`epoch::ReaderEpochTracker`], [`epoch::StagingAllocator`], [`epoch::MasterResidentTable`]:
 //!   epoch-fenced slot retirement (`None` idle lanes, zero `stream.drain()` stalls), `#1518` seam
 //!   safety (`Failed(Link)` != transport down, `Cancelling` never reused until terminal, permanent
@@ -19,15 +18,15 @@ pub mod finish;
 pub mod fitq2_repack;
 mod partial;
 mod prefill_share;
-pub mod policy;
+pub mod residency;
 pub mod route_observer;
 pub mod trace;
 
 pub use driver::{ExpertMapState, OnlineStepDriver};
 pub use epoch::{
-    CardTransferState, LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable,
+    CardTransferState, ExpertCodePair, LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable,
     PromotionId, ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator,
-    StagingSlotState, SwapEpoch,
+    StagingSlotState, SwapEpoch, SwapPoolKey, WidthClass,
 };
 pub use cuteafd_core::expert_cache::SparkPoolMode;
 pub use fitq2_repack::{
@@ -41,10 +40,8 @@ pub use fitq2_repack::{
 pub(crate) use fitq2_repack::spark_export_layer_for_exl3;
 pub use partial::PartialExpertCache;
 pub use prefill_share::{in_online_step, PrefillShare, PrefillSplit, SplitWave};
-pub use policy::{
-    AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, SwapDecision, SwapValue,
-};
-pub use route_observer::{RouteDeltaBatch, WaveRouteObserver};
+pub use residency::Decider;
+pub use route_observer::WaveRouteObserver;
 
 use crate::shared::experts::pull::{now_ns, ExpertKey, Failure, PullError, Share, State, Ticket, CARDS};
 use crate::shared::experts::pull_transport::{AreaLease, PullTransport};
@@ -99,10 +96,6 @@ pub struct OnlineCacheTelemetry {
     pub hot_routes: u64,
     pub cold_routes: u64,
     pub observed_waves: u64,
-    /// Swaps whose worth is known, and the waves their promoted and evicted experts appeared in since.
-    pub swaps_matured: u64,
-    pub swap_hits_gained: u64,
-    pub swap_hits_lost: u64,
     pub step_boundary_stalls: u64,
     pub current_epoch: u64,
     pub active_staging_slots: usize,
@@ -139,6 +132,18 @@ pub struct TickSummary {
     pub epoch: SwapEpoch,
     pub transport_down: bool,
 }
+
+/// A swap that is no longer on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndedSwap {
+    pub layer_id: usize,
+    pub promote_expert: usize,
+    /// Its transfer failed; otherwise it is in the map, or was given up for another reason.
+    pub failed: bool,
+}
+
+/// What one card pulls of an expert: the overlapping Spark ranks and the bytes of each.
+type CardPull = (Vec<u8>, Vec<usize>);
 
 /// Abstract `#1518` expert pull seam allowing production [`PullTransport`] and deterministic
 /// pure-CPU fault-injecting mock transports to share the exact same coordinator state machine.
@@ -775,7 +780,7 @@ struct MultiCardSlotTransfer {
     layer_id: usize,
     promote_expert: usize,
     evict_expert: usize,
-    pool: policy::SwapPoolKey,
+    pool: SwapPoolKey,
     dst_bundle: SlotBundle,
     started_ns: u64,
     aborting: bool,
@@ -848,11 +853,10 @@ impl MultiCardSlotTransfer {
     }
 }
 
-/// Complete step-boundary online expert swap coordinator unifying Arm 3 policy, epoch-fenced slot
+/// Step-boundary mover of experts: carries out the swaps given to [`Self::order`], with epoch-fenced slot
 /// retirement, `#1518` seam-safe staging management, and async FITQ 2.0 repacking across `1..=2`
 /// RTX cards under one authoritative logical [`SwapEpoch`].
 pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
-    policy: AdaptivePerLayerPolicy,
     master: MasterResidentTable,
     epochs: ReaderEpochTracker,
     staging: StagingAllocator,
@@ -878,9 +882,8 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     controls: trace::Controls,
     /// Earliest time of the next order while the trace sets a rate; `None` before the first.
     next_order_ns: Option<u64>,
-    /// Where the waves since the last drain are counted.
-    observer: Option<Arc<WaveRouteObserver>>,
-    next_decision_ns: u64,
+    /// Swaps that ended since [`Self::take_ended`].
+    ended: Vec<EndedSwap>,
     spent: TickParts,
 }
 
@@ -889,16 +892,14 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
 pub struct TickParts {
     /// Step fences and retired bundles.
     pub fences: u64,
-    /// Decay and new counts of every expert of the observed layers.
-    pub observe: u64,
     /// Publishing ready swaps.
     pub commit: u64,
     /// Building the repack plan and queueing its copies.
     pub repack: u64,
     /// The rest of advancing the staging slots.
     pub advance: u64,
-    /// Choosing swaps, and ordering their pulls.
-    pub select: u64,
+    /// Starting swaps after the tick.
+    pub order: u64,
 }
 
 /// When a swap reached each stage, and its size.
@@ -908,7 +909,6 @@ struct SwapTimes { ordered_ns: u64, landed_ns: u64, repack_ns: u64, repack_us: O
 impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        config: OnlinePolicyConfig,
         master: MasterResidentTable,
         targets: BTreeMap<usize, Fitq2TargetGeometry>,
         num_lanes: usize,
@@ -917,10 +917,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         spark_world: usize,
         pull: Option<C>,
         repack: R,
-        start_ns: u64,
     ) -> Result<Self> {
         Self::new_multi_card(
-            config,
             master,
             vec![targets],
             num_lanes,
@@ -929,13 +927,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             spark_world,
             pull,
             repack,
-            start_ns,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_multi_card(
-        config: OnlinePolicyConfig,
         master: MasterResidentTable,
         targets: Vec<BTreeMap<usize, Fitq2TargetGeometry>>,
         num_lanes: usize,
@@ -944,7 +940,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         spark_world: usize,
         pull: Option<C>,
         repack: R,
-        start_ns: u64,
     ) -> Result<Self> {
         ensure!(spark_world > 0, "OnlineSwapCoordinator requires spark_world > 0");
         let card_count = targets.len();
@@ -1008,8 +1003,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 }
             }
         }
-        let specs = master.policy_specs();
-        let policy = AdaptivePerLayerPolicy::new(config, &specs, start_ns)?;
         let epochs = ReaderEpochTracker::new(num_lanes)?;
         let staging = StagingAllocator::new_multi_card(staging_slots, card_slot_strides)?;
         let transport_down = pull.is_none();
@@ -1033,7 +1026,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             .sum::<usize>()
             .max(staging_slots);
         Ok(Self {
-            policy,
             master,
             epochs,
             staging,
@@ -1052,8 +1044,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             times: BTreeMap::new(),
             controls: trace::Controls::default(),
             next_order_ns: None,
-            observer: None,
-            next_decision_ns: 0,
+            ended: Vec::new(),
             spent: TickParts::default(),
         })
     }
@@ -1109,14 +1100,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         Ok(self)
     }
 
-    pub fn policy(&self) -> &AdaptivePerLayerPolicy {
-        &self.policy
-    }
-
-    pub fn policy_mut(&mut self) -> &mut AdaptivePerLayerPolicy {
-        &mut self.policy
-    }
-
     pub fn master(&self) -> &MasterResidentTable {
         &self.master
     }
@@ -1135,20 +1118,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.next_order_ns = None;
     }
 
-    /// Counts what a swap was worth to the wave although the driver drains `observer` only for decisions.
-    pub fn with_observer(mut self, observer: Arc<WaveRouteObserver>) -> Self {
-        self.observer = Some(observer);
-        self
-    }
-
-    fn buffered(&self, layer_id: usize, expert_id: usize) -> u64 {
-        self.observer.as_ref().map_or(0, |observer| observer.buffered(layer_id, expert_id))
-    }
-
     /// Ends a finished repack without publishing it (`pull`): the residency stays as it is.
     fn discard_repack(&mut self, ready: ReadySwapCommit) -> Result<()> {
         self.master.release_unused_bundle(ready.layer_id, ready.dst_bundle)?;
-        self.policy.abort_promotion(ready.layer_id, ready.promote_expert, ready.evict_expert, None);
+        self.end_swap(ready.layer_id, ready.promote_expert, false);
         if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&ready.promotion_id)) {
             trace.write(serde_json::json!({"type": "unpublished", "layer": ready.layer_id, "promote": ready.promote_expert,
                 "ordered_ns": t.ordered_ns, "landed_ns": t.landed_ns, "repack_ns": t.repack_ns, "repack_us": t.repack_us,
@@ -1161,9 +1134,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     pub fn is_frozen(&self) -> bool {
         self.controls.freeze && self.staging.active_count() == 0 && self.ready_commits.is_empty()
     }
-
-    /// Whether the next tick chooses swaps ([`OnlinePolicyConfig::decide_every_ns`]); only then does it need the route deltas.
-    pub fn decision_due(&self, now_ns: u64) -> bool { now_ns >= self.next_decision_ns }
 
     /// What the last tick spent, by part.
     pub fn spent(&self) -> TickParts { self.spent }
@@ -1269,7 +1239,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         let begun = self.clock();
         let mut committed = 0usize;
         while let Some(ready) = self.ready_commits.front().copied() {
-            let (_, evicted_needs_retire) = self.master.commit_swap(
+            self.master.commit_swap(
                 ready.layer_id,
                 ready.promote_expert,
                 ready.evict_expert,
@@ -1277,18 +1247,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 &self.epochs,
             )?;
             let _ = self.ready_commits.pop_front();
-            // Two loads, a few nanoseconds apart, beside the exchange worker that counts waves. A wave between them counts
-            // for one of the two experts only: one hit, here and again at the end of the watch time (two waves of a layer
-            // are milliseconds apart). A swap is watched for hundreds of waves, and only the throttle reads its worth.
-            let buffered = (self.buffered(ready.layer_id, ready.promote_expert), self.buffered(ready.layer_id, ready.evict_expert));
-            self.policy.commit_swap(
-                ready.layer_id,
-                ready.promote_expert,
-                ready.evict_expert,
-                now_ns,
-                evicted_needs_retire,
-                buffered,
-            );
+            self.end_swap(ready.layer_id, ready.promote_expert, false);
             self.telemetry.swaps_committed += 1;
             committed += 1;
             if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&ready.promotion_id)) {
@@ -1390,7 +1349,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
         if transfer.cards.iter().all(|s| s.is_terminal()) {
-            let _ = self.finalize_aborted_slot(slot, transfer, now_ns)?;
+            let _ = self.finalize_aborted_slot(slot, transfer)?;
         } else {
             let summary = transfer.summary_state();
             self.staging.set_slot_state(slot, summary)?;
@@ -1404,49 +1363,44 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     ///    strictly older than every active lane, round pin, and in-flight GPU step.
     /// 2. When unpinned (`!self.is_map_pinned()`), atomically commit queued [`ReadySwapCommit`]s
     ///    in FIFO order.
-    /// 3. Ingest lock-free route deltas into the Arm 3 controller.
-    /// 4. Advance all in-flight `#1518` pulls, `Cancelling` waits, and async GPU repacks.
+    /// 3. Advance all in-flight `#1518` pulls, `Cancelling` waits, and async GPU repacks.
     ///    When a repack finishes while the map is pinned, its staging slot frees IMMEDIATELY and
     ///    the completed replacement queues into [`Self::ready_commits`] instead of mutating the
     ///    pinned map.
-    /// 5. Schedule up to available free staging slots & Arm 3 swap budget new pulls (runs
-    ///    continuously even while pinned!).
+    ///
+    /// New swaps start in [`Self::order`], pinned or not.
     ///
     /// **Zero `stream.drain()` stalls**, **zero weight corruption**, and **clean static fallback**
     /// if `#1518` transport reports `PullError::Down`.
     pub fn tick<F>(
         &mut self,
         now_ns: u64,
-        route_deltas: Option<&RouteDeltaBatch>,
         is_step_complete: F,
     ) -> Result<TickSummary>
     where
         F: FnMut(u64) -> Result<bool>,
     {
         let allow_commit = !self.is_map_pinned();
-        self.tick_inner(now_ns, route_deltas, is_step_complete, allow_commit)
+        self.tick_inner(now_ns, is_step_complete, allow_commit)
     }
 
     /// Non-blocking mid-round transfer pump (`allow_commit = false`): advances `#1518` pulls into
     /// async GPU repacks, releases staging slots of completed repacks into [`Self::ready_commits`],
-    /// reclaims strictly-older retired bundles, and launches new `#1518` pulls WITHOUT ever
-    /// mutating `MasterResidentTable` or advancing `global_epoch`.
+    /// and reclaims strictly-older retired bundles WITHOUT ever mutating `MasterResidentTable` or advancing `global_epoch`.
     pub fn pump_transfers<F>(
         &mut self,
         now_ns: u64,
-        route_deltas: Option<&RouteDeltaBatch>,
         is_step_complete: F,
     ) -> Result<TickSummary>
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, route_deltas, is_step_complete, false)
+        self.tick_inner(now_ns, is_step_complete, false)
     }
 
     fn tick_inner<F>(
         &mut self,
         now_ns: u64,
-        route_deltas: Option<&RouteDeltaBatch>,
         is_step_complete: F,
         allow_commit: bool,
     ) -> Result<TickSummary>
@@ -1462,39 +1416,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         summary.steps_retired = self.epochs.poll_step_fences(is_step_complete)?;
         let reclaimed = self.master.reclaim_retired(&self.epochs)?;
         summary.bundles_reclaimed = reclaimed.len();
-        for (layer_id, expert_id) in reclaimed {
-            self.policy.clear_retiring(layer_id, expert_id);
-        }
 
         let fenced = self.clock();
         self.spent.fences = fenced - begun;
 
-        // 2. Observe drained route deltas: they belong to steps before the commits below.
-        if let Some(deltas) = route_deltas {
-            self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
-            self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
-            self.telemetry.observed_waves =
-                self.telemetry.observed_waves.saturating_add(deltas.observed_waves);
-            for (layer_id, wave_delta, counts) in &deltas.layers {
-                self.policy
-                    .observe_layer(*layer_id, now_ns, *wave_delta, counts);
-            }
-        }
-        let observer = self.observer.as_deref();
-        for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
-            self.telemetry.swaps_matured += 1;
-            self.telemetry.swap_hits_gained += value.hits_gained;
-            self.telemetry.swap_hits_lost += value.hits_lost;
-            if let Some(trace) = self.trace {
-                trace.write(serde_json::json!({"type": "value", "layer": value.layer_id, "promote": value.promote_expert,
-                    "evict": value.evict_expert, "committed_ns": value.committed_ns, "gained": value.hits_gained, "lost": value.hits_lost}));
-            }
-        }
-
-        let observed = self.clock();
-        self.spent.observe = observed - fenced;
-
-        // 2b. At an unpinned boundary, publish any repacks that completed during a pinned round
+        // 2. At an unpinned boundary, publish any repacks that completed during a pinned round
         //     in exact FIFO completion order before advancing newly finished repacks.
         if !self.controls.publish {
             // Completed before the mode changed, held back by a pin.
@@ -1816,7 +1742,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     summary.swaps_deferred += 1;
                 }
             } else if transfer.aborting && transfer.cards.iter().all(|s| s.is_terminal()) {
-                if self.finalize_aborted_slot(slot, transfer, now_ns)? {
+                if self.finalize_aborted_slot(slot, transfer)? {
                     summary.slots_quarantined += 1;
                 }
             } else {
@@ -1826,326 +1752,218 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
 
-        let advanced = self.clock();
-        self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
+        self.spent.advance = (self.clock() - fenced).saturating_sub(self.spent.commit + self.spent.repack);
 
-        // 4. Schedule new pulls if transport is live and staging/in-flight capacity allows.
-        let due = self.decision_due(now_ns);
-        if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
-        if due && !self.transport_down && self.pull.is_some() && self.controls.order
-            && self.next_order_ns.is_none_or(|at| now_ns >= at) {
-            let max_in_flight = self.policy.config().max_in_flight;
-            let budget = self
-                .staging
-                .free_count()
-                .min(max_in_flight.saturating_sub(self.staging.active_count()))
-                .min(self.policy.config().max_swaps_per_step);
-            let budget = if self.controls.interval_ns > 0 { budget.min(1) } else { budget };
-            if budget > 0 {
-                let blocked = self.master.pools_without_free_slots();
-                let (decisions, stalled) = self.policy.choose_swaps(now_ns, budget, &blocked);
-                self.telemetry.k_stage_stalls += stalled as u64;
-                for dec in decisions {
-                    let Some(slot) = self.staging.first_free_slot() else {
-                        break;
-                    };
-                    let Some(dst_bundle) =
-                        self.master.reserve_dest_bundle(dec.layer_id, dec.pool)?
-                    else {
-                        self.telemetry.k_stage_stalls += 1;
-                        continue;
-                    };
-                    let key = ExpertKey {
-                        layer: dec.layer_id as u32,
-                        expert: dec.promote_expert as u32,
-                    };
-                    // Pre-DMA bounds & layout guard across ALL cards `0..card_count`: verify
-                    // exact Spark EP×TP rank set, per-card overlapping Spark ranks, per-card
-                    // share bytes <= `slot_stride[card]`, and valid `Fitq2RepackPlan` BEFORE
-                    // issuing ANY `#1518` RDMA pull!
-                    let shares = match self.pull.as_ref().unwrap().shares(key) {
-                        Ok(shares) => shares,
-                        Err(PullError::Down) => {
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
-                            self.transport_down = true;
-                            self.telemetry.transport_down_events += 1;
-                            tracing::warn!(
-                                layer_id = dec.layer_id,
-                                expert_id = dec.promote_expert,
-                                "online expert cache: #1518 pull transport reported Down during share validation; falling back to static residency"
-                            );
-                            break;
-                        }
-                        Err(_) => {
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
-                            self.policy.abort_promotion(
-                                dec.layer_id,
-                                dec.promote_expert,
-                                dec.evict_expert,
-                                Some(now_ns),
-                            );
-                            continue;
-                        }
-                    };
-                    let ep_groups = self.spark_world / self.routed_tp;
-                    let expected_ep_rank = cuteafd_core::tp_units::fitq_expert_group(
-                        dec.promote_expert,
-                        self.targets[0][&dec.layer_id].experts,
-                        ep_groups,
-                    )
-                    .map(|slot| slot.ep_rank);
-                    let ranks_ordered = expected_ep_rank.is_ok_and(|ep_rank| {
-                        let rank_base = ep_rank * self.routed_tp;
-                        shares.len() == self.routed_tp
-                            && shares
-                                .iter()
-                                .enumerate()
-                                .all(|(tp, s)| usize::from(s.rank) == rank_base + tp)
-                    });
-                    let mut card_ranks: Vec<Vec<u8>> = Vec::with_capacity(card_count);
-                    let mut pre_dma_valid = ranks_ordered;
-                    if pre_dma_valid {
-                        for card in 0..card_count {
-                            let target = &self.targets[card][&dec.layer_id];
-                            let Ok(ranks_usize) = fitq2_overlapping_spark_ranks(
-                                target,
-                                self.spark_world,
-                                self.routed_tp,
-                                dec.promote_expert,
-                            ) else {
-                                pre_dma_valid = false;
-                                break;
-                            };
-                            let mut ranks_u8 = Vec::with_capacity(ranks_usize.len());
-                            let mut share_lens = Vec::with_capacity(ranks_usize.len());
-                            let mut card_total = 0u64;
-                            for r in ranks_usize {
-                                let Ok(r_u8) = u8::try_from(r) else {
-                                    pre_dma_valid = false;
-                                    break;
-                                };
-                                let Some(share) = shares.iter().find(|s| s.rank == r_u8) else {
-                                    pre_dma_valid = false;
-                                    break;
-                                };
-                                let Some(next_total) =
-                                    card_total.checked_add(u64::from(share.bytes))
-                                else {
-                                    pre_dma_valid = false;
-                                    break;
-                                };
-                                card_total = next_total;
-                                ranks_u8.push(r_u8);
-                                share_lens.push(share.bytes as usize);
-                            }
-                            let slot_stride = self
-                                .staging
-                                .slot_stride_bytes_for_card(card)
-                                .unwrap_or(0);
-                            if !pre_dma_valid
-                                || card_total > slot_stride
-                                || Fitq2RepackPlan::build(
-                                    target,
-                                    self.routed_tp,
-                                    dec.promote_expert,
-                                    dec.pool.codes,
-                                    dst_bundle,
-                                    &share_lens,
-                                )
-                                .is_err()
-                            {
-                                pre_dma_valid = false;
-                                break;
-                            }
-                            card_ranks.push(ranks_u8);
-                        }
-                    }
-                    if !pre_dma_valid {
-                        tracing::warn!(
-                            layer_id = dec.layer_id,
-                            expert_id = dec.promote_expert,
-                            spark_world = self.spark_world,
-                            card_count,
-                            share_count = shares.len(),
-                            "online expert cache: pre-DMA share/slot_stride check failed; skipping pull without issuing DMA"
-                        );
-                        self.telemetry.pull_failed_mismatch += 1;
-                        self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
-                        self.policy.abort_promotion(
-                            dec.layer_id,
-                            dec.promote_expert,
-                            dec.evict_expert,
-                            Some(now_ns),
-                        );
-                        continue;
-                    }
-
-                    // Issue per-card `#1518` pulls targeting ONLY each card's overlapping Spark ranks.
-                    let mut opened: Vec<Ticket> = Vec::with_capacity(card_count);
-                    let mut req_err: Option<PullError> = None;
-                    for card in 0..card_count {
-                        let offset = self
-                            .staging
-                            .slot_offset_for_card(card, slot)
-                            .expect("valid card and staging slot");
-                        match self.pull.as_ref().unwrap().request_on_card(
-                            key,
-                            card as u8,
-                            offset,
-                            &card_ranks[card],
-                        ) {
-                            Ok(ticket) => opened.push(ticket),
-                            Err(err) => {
-                                req_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
-
-                    if let Some(err) = req_err {
-                        let is_down = matches!(err, PullError::Down);
-                        if is_down {
-                            self.transport_down = true;
-                            self.telemetry.transport_down_events += 1;
-                            tracing::warn!(
-                                layer_id = dec.layer_id,
-                                expert_id = dec.promote_expert,
-                                "online expert cache: #1518 pull transport reported Down; falling back to static residency"
-                            );
-                        }
-                        if opened.is_empty() {
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
-                            if matches!(err, PullError::Unknown(_)) {
-                                self.policy.abort_promotion(
-                                    dec.layer_id,
-                                    dec.promote_expert,
-                                    dec.evict_expert,
-                                    Some(now_ns),
-                                );
-                            }
-                            if is_down {
-                                break;
-                            }
-                            continue;
-                        }
-                        // Partial launch failure (card 0 opened a ticket, card 1 failed):
-                        // MUST cancel card 0's ticket and track it in `Cancelling` until `ended()`
-                        // (or quarantine immediately if transport is down) — NEVER reuse slot early!
-                        let promo_id = PromotionId(self.next_promotion_id);
-                        self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
-                        let mut cards = Vec::with_capacity(card_count);
-                        for (c, ticket) in opened.into_iter().enumerate() {
-                            let _ = c;
-                            if let Some(p) = &self.pull {
-                                p.cancel(ticket);
-                            }
-                            self.telemetry.cancelling_observed += 1;
-                            if self.transport_down {
-                                cards.push(CardTransferState::Quarantined {
-                                    reason: "cancelling after transport down",
-                                    bundle_tainted: false,
-                                });
-                            } else {
-                                cards.push(CardTransferState::Cancelling {
-                                    ticket,
-                                    since_ns: now_ns,
-                                });
-                            }
-                        }
-                        while cards.len() < card_count {
-                            cards.push(CardTransferState::Aborted);
-                        }
-                        self.policy.mark_in_flight(
-                            dec.layer_id,
-                            dec.promote_expert,
-                            dec.evict_expert,
-                        );
-                        let transfer = MultiCardSlotTransfer {
-                            promotion_id: promo_id,
-                            layer_id: dec.layer_id,
-                            promote_expert: dec.promote_expert,
-                            evict_expert: dec.evict_expert,
-                            pool: dec.pool,
-                            dst_bundle,
-                            started_ns: now_ns,
-                            aborting: true,
-                            cooldown_on_abort: matches!(err, PullError::Unknown(_)),
-                            card_ranks,
-                            cards,
-                            card_landed_ns: vec![0; card_count],
-                            card_repack_bytes: vec![0; card_count],
-                            card_repack_us: vec![None; card_count],
-                        };
-                        if transfer.cards.iter().all(|s| s.is_terminal()) {
-                            if self.finalize_aborted_slot(slot, transfer, now_ns)? {
-                                summary.slots_quarantined += 1;
-                            }
-                        } else {
-                            let slot_summary = transfer.summary_state();
-                            self.staging.set_slot_state(slot, slot_summary)?;
-                            self.slot_transfers[slot] = Some(transfer);
-                        }
-                        if is_down {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    let promo_id = PromotionId(self.next_promotion_id);
-                    self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
-                    let transfer = MultiCardSlotTransfer {
-                        promotion_id: promo_id,
-                        layer_id: dec.layer_id,
-                        promote_expert: dec.promote_expert,
-                        evict_expert: dec.evict_expert,
-                        pool: dec.pool,
-                        dst_bundle,
-                        started_ns: now_ns,
-                        aborting: false,
-                        cooldown_on_abort: false,
-                        card_ranks,
-                        cards: opened
-                            .into_iter()
-                            .map(|ticket| CardTransferState::Pulling { ticket })
-                            .collect(),
-                        card_landed_ns: vec![0; card_count],
-                        card_repack_bytes: vec![0; card_count],
-                        card_repack_us: vec![None; card_count],
-                    };
-                    let slot_summary = transfer.summary_state();
-                    self.staging.set_slot_state(slot, slot_summary)?;
-                    self.slot_transfers[slot] = Some(transfer);
-                    self.policy.mark_in_flight(
-                        dec.layer_id,
-                        dec.promote_expert,
-                        dec.evict_expert,
-                    );
-                    self.telemetry.swaps_requested += 1;
-                    summary.swaps_requested += 1;
-                    self.next_order_ns = Some(self.controls.next_order(self.next_order_ns, now_ns));
-                    if self.trace.is_some() {
-                        self.times.insert(
-                            promo_id,
-                            SwapTimes {
-                                ordered_ns: now_ns,
-                                ..Default::default()
-                            },
-                        );
-                        // Failed pulls leave their entry behind; the oldest go.
-                        if self.times.len() > 256 {
-                            self.times.pop_first();
-                        }
-                    }
-                }
-            }
-        }
-
-        self.spent.select = self.clock() - advanced;
         summary.epoch = self.master.global_epoch();
         summary.ready_commits_pending = self.ready_commits.len();
         summary.map_pinned = self.is_map_pinned();
         summary.transport_down = self.transport_down;
         Ok(summary)
+    }
+
+    fn end_swap(&mut self, layer_id: usize, promote_expert: usize, failed: bool) {
+        self.ended.push(EndedSwap { layer_id, promote_expert, failed });
+    }
+
+    /// The swaps that ended since the last call.
+    pub fn take_ended(&mut self) -> Vec<EndedSwap> {
+        std::mem::take(&mut self.ended)
+    }
+
+    /// Whether a swap can be ordered at all now: a staging slot is free, and nothing holds the transfers back.
+    pub fn takes_orders(&self, now_ns: u64) -> bool {
+        !self.transport_down && self.pull.is_some() && self.controls.order
+            && self.next_order_ns.is_none_or(|at| now_ns >= at) && self.staging.free_count() > 0
+    }
+
+    /// Whether this swap can start now: its pool has a free slot, and no older step still reads the expert's rows from
+    /// the last time it was on the card.
+    pub fn can_start(&self, layer_id: usize, promote_expert: usize) -> bool {
+        self.master.layer(layer_id).is_some_and(|layer| {
+            layer.swap_pool(promote_expert).is_some_and(|key| layer.has_free_slot(key))
+        }) && !self.master.is_retiring(layer_id, promote_expert)
+    }
+
+    /// A swap was due, but no slot of its pool was free.
+    pub fn count_stall(&mut self) { self.telemetry.k_stage_stalls += 1; }
+
+    /// What each card pulls of an expert; `None` if the Sparks offer other shares than their split of it.
+    fn card_pulls(&self, layer_id: usize, expert: usize) -> Result<Option<Vec<CardPull>>, PullError> {
+        let Some(pull) = &self.pull else { return Err(PullError::Down) };
+        let shares = pull.shares(ExpertKey { layer: layer_id as u32, expert: expert as u32 })?;
+        let ep_groups = self.spark_world / self.routed_tp;
+        let ranks_ordered = cuteafd_core::tp_units::fitq_expert_group(expert, self.targets[0][&layer_id].experts, ep_groups)
+            .is_ok_and(|slot| {
+                let rank_base = slot.ep_rank * self.routed_tp;
+                shares.len() == self.routed_tp
+                    && shares.iter().enumerate().all(|(tp, s)| usize::from(s.rank) == rank_base + tp)
+            });
+        if !ranks_ordered { return Ok(None); }
+        let of_card = |targets: &BTreeMap<usize, Fitq2TargetGeometry>| -> Option<CardPull> {
+            let ranks = fitq2_overlapping_spark_ranks(&targets[&layer_id], self.spark_world, self.routed_tp, expert).ok()?;
+            ranks.into_iter().map(|rank| {
+                let rank = u8::try_from(rank).ok()?;
+                Some((rank, shares.iter().find(|share| share.rank == rank)?.bytes as usize))
+            }).collect::<Option<Vec<_>>>().map(|pulls| pulls.into_iter().unzip())
+        };
+        Ok(self.targets.iter().map(of_card).collect())
+    }
+
+    /// Bytes an expert takes through the port of one card, the busier one of two. An expert the Sparks don't offer as
+    /// they should counts as the largest; its order fails.
+    pub fn pull_bytes(&self, layer_id: usize, expert: usize) -> u64 {
+        let pulls = self.card_pulls(layer_id, expert).ok().flatten();
+        pulls.and_then(|cards| cards.iter().map(|(_, bytes)| bytes.iter().sum::<usize>() as u64).max())
+            .unwrap_or_else(|| (0..self.card_count()).filter_map(|card| self.staging.slot_stride_bytes_for_card(card)).max().unwrap_or(0))
+    }
+
+    /// Starts the swap `evict_expert` -> `promote_expert`: reserves a slot and orders the pulls. `false` if it could
+    /// not start; it is then among [`Self::take_ended`] unless it holds a staging slot until its first pull has ended.
+    pub fn order(&mut self, now_ns: u64, layer_id: usize, promote_expert: usize, evict_expert: usize) -> Result<bool> {
+        let begun = self.clock();
+        let started = self.start_swap(now_ns, layer_id, promote_expert, evict_expert);
+        self.spent.order += self.clock() - begun;
+        started
+    }
+
+    fn start_swap(&mut self, now_ns: u64, layer_id: usize, promote_expert: usize, evict_expert: usize) -> Result<bool> {
+        let layer = self
+            .master
+            .layer(layer_id)
+            .with_context(|| format!("swap ordered on layer {layer_id}, which has no online map"))?;
+        ensure!(
+            layer.swap_pool(promote_expert) == layer.swap_pool(evict_expert),
+            "layer {layer_id}: experts {promote_expert} and {evict_expert} don't fit each other's slots"
+        );
+        let key = layer.swap_pool(promote_expert);
+        let (Some(slot), Some(key)) = (self.staging.first_free_slot(), key) else {
+            self.end_swap(layer_id, promote_expert, false);
+            return Ok(false);
+        };
+        let Some(dst_bundle) = self.master.reserve_dest_bundle(layer_id, key)? else {
+            self.end_swap(layer_id, promote_expert, false);
+            return Ok(false);
+        };
+        let card_count = self.card_count();
+        // Pre-DMA bounds & layout guard across ALL cards `0..card_count`: verify exact Spark EP×TP rank set, per-card
+        // overlapping Spark ranks, per-card share bytes <= `slot_stride[card]`, and valid `Fitq2RepackPlan` BEFORE
+        // issuing ANY `#1518` RDMA pull!
+        let pulls = match self.card_pulls(layer_id, promote_expert) {
+            Ok(pulls) => pulls,
+            Err(err) => {
+                self.master.release_unused_bundle(layer_id, dst_bundle)?;
+                if matches!(err, PullError::Down) {
+                    self.note_transport_down(layer_id, promote_expert);
+                }
+                self.end_swap(layer_id, promote_expert, !matches!(err, PullError::Down));
+                return Ok(false);
+            }
+        };
+        let pulls = pulls.filter(|cards| {
+            cards.iter().enumerate().all(|(card, (_, bytes))| {
+                bytes.iter().sum::<usize>() as u64 <= self.staging.slot_stride_bytes_for_card(card).unwrap_or(0)
+                    && Fitq2RepackPlan::build(
+                        &self.targets[card][&layer_id], self.routed_tp, promote_expert, key.codes, dst_bundle, bytes,
+                    )
+                    .is_ok()
+            })
+        });
+        let Some(pulls) = pulls else {
+            tracing::warn!(
+                layer_id,
+                expert_id = promote_expert,
+                spark_world = self.spark_world,
+                card_count,
+                "online expert cache: pre-DMA share/slot_stride check failed; skipping pull without issuing DMA"
+            );
+            self.telemetry.pull_failed_mismatch += 1;
+            self.master.release_unused_bundle(layer_id, dst_bundle)?;
+            self.end_swap(layer_id, promote_expert, true);
+            return Ok(false);
+        };
+        let card_ranks: Vec<Vec<u8>> = pulls.into_iter().map(|(ranks, _)| ranks).collect();
+
+        // Issue per-card `#1518` pulls targeting ONLY each card's overlapping Spark ranks.
+        let expert_key = ExpertKey { layer: layer_id as u32, expert: promote_expert as u32 };
+        let mut cards: Vec<CardTransferState> = Vec::with_capacity(card_count);
+        let mut failed: Option<PullError> = None;
+        for (card, ranks) in card_ranks.iter().enumerate() {
+            let offset = self
+                .staging
+                .slot_offset_for_card(card, slot)
+                .expect("valid card and staging slot");
+            match self.pull.as_ref().unwrap().request_on_card(expert_key, card as u8, offset, ranks) {
+                Ok(ticket) => cards.push(CardTransferState::Pulling { ticket }),
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        if matches!(failed, Some(PullError::Down)) {
+            self.note_transport_down(layer_id, promote_expert);
+        }
+        let unknown = matches!(failed, Some(PullError::Unknown(_)));
+        if failed.is_some() && cards.is_empty() {
+            self.master.release_unused_bundle(layer_id, dst_bundle)?;
+            self.end_swap(layer_id, promote_expert, unknown);
+            return Ok(false);
+        }
+        let promotion_id = PromotionId(self.next_promotion_id);
+        self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
+        let opened = cards.len();
+        cards.resize(card_count, CardTransferState::Aborted);
+        let mut transfer = MultiCardSlotTransfer {
+            promotion_id,
+            layer_id,
+            promote_expert,
+            evict_expert,
+            pool: key,
+            dst_bundle,
+            started_ns: now_ns,
+            aborting: false,
+            cooldown_on_abort: false,
+            card_ranks,
+            cards,
+            card_landed_ns: vec![0; card_count],
+            card_repack_bytes: vec![0; card_count],
+            card_repack_us: vec![None; card_count],
+        };
+        if failed.is_some() {
+            // Partial launch failure (card 0 opened a ticket, card 1 failed): MUST cancel card 0's ticket and track it
+            // in `Cancelling` until `ended()` (or quarantine immediately if transport is down) — NEVER reuse slot early!
+            self.abort_peer_cards(&mut transfer, opened, now_ns, unknown);
+            if transfer.cards.iter().all(|s| s.is_terminal()) {
+                self.finalize_aborted_slot(slot, transfer)?;
+                return Ok(false);
+            }
+        }
+        let slot_summary = transfer.summary_state();
+        self.staging.set_slot_state(slot, slot_summary)?;
+        self.slot_transfers[slot] = Some(transfer);
+        if failed.is_some() {
+            return Ok(false);
+        }
+        self.telemetry.swaps_requested += 1;
+        self.next_order_ns = Some(self.controls.next_order(self.next_order_ns, now_ns));
+        if self.trace.is_some() {
+            self.times.insert(promotion_id, SwapTimes { ordered_ns: now_ns, ..Default::default() });
+            // Failed pulls leave their entry behind; the oldest go.
+            if self.times.len() > 256 {
+                self.times.pop_first();
+            }
+        }
+        Ok(true)
+    }
+
+    fn note_transport_down(&mut self, layer_id: usize, expert_id: usize) {
+        self.transport_down = true;
+        self.telemetry.transport_down_events += 1;
+        tracing::warn!(
+            layer_id,
+            expert_id,
+            "online expert cache: #1518 pull transport reported Down; falling back to static residency"
+        );
     }
 
     fn abort_peer_cards(
@@ -2201,7 +2019,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         &mut self,
         slot: usize,
         transfer: MultiCardSlotTransfer,
-        now_ns: u64,
     ) -> Result<bool> {
         let first_quarantine = transfer.cards.iter().find_map(|s| match *s {
             CardTransferState::Quarantined { reason, .. } => Some(reason),
@@ -2216,7 +2033,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 }
             )
         });
-        let cooldown = transfer.cooldown_on_abort.then_some(now_ns);
         if let Some(reason) = first_quarantine {
             tracing::error!(
                 slot,
@@ -2233,23 +2049,13 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 self.master
                     .release_unused_bundle(transfer.layer_id, transfer.dst_bundle)?;
             }
-            self.policy.abort_promotion(
-                transfer.layer_id,
-                transfer.promote_expert,
-                transfer.evict_expert,
-                cooldown,
-            );
+            self.end_swap(transfer.layer_id, transfer.promote_expert, transfer.cooldown_on_abort);
             Ok(true)
         } else {
             self.staging.release_free(slot)?;
             self.master
                 .release_unused_bundle(transfer.layer_id, transfer.dst_bundle)?;
-            self.policy.abort_promotion(
-                transfer.layer_id,
-                transfer.promote_expert,
-                transfer.evict_expert,
-                cooldown,
-            );
+            self.end_swap(transfer.layer_id, transfer.promote_expert, transfer.cooldown_on_abort);
             Ok(false)
         }
     }

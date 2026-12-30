@@ -26,8 +26,8 @@ use super::{
 use crate::shared::{
     experts::cache::{
         build_fitq2_spark_export_spec, ExpertCodePair, ExpertPullClient, Fitq2TargetGeometry,
-        MasterLayerInit, MasterResidentTable, OnlinePolicyConfig, OnlineStepDriver,
-        OnlineSwapCoordinator, RepackExecutor, RepackStartError, RouteDeltaBatch, SwapEpoch,
+        MasterLayerInit, MasterResidentTable, OnlineStepDriver,
+        OnlineSwapCoordinator, RepackExecutor, RepackStartError, SwapEpoch,
     },
     experts::exl3::fitq2::residency_for_fitq2_layer,
     experts::pull::{Board, ExpertKey, Failure, PullError, Share, State, Ticket},
@@ -1217,15 +1217,6 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         ]),
     };
     let mut coord = OnlineSwapCoordinator::new(
-        OnlinePolicyConfig {
-            max_in_flight: 1,
-            max_swaps_per_step: 1,
-            min_hold_ns: 0,
-            retry_cooldown_ns: 1_000_000,
-            base_hysteresis: 1.0,
-            max_hysteresis: 1.0,
-            ..Default::default()
-        },
         master,
         BTreeMap::from([(0, geom)]),
         1,
@@ -1234,7 +1225,6 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         2,
         Some(pull),
         MockRepack { next_fence: 1 },
-        1_000,
     )?;
 
     let resident_eid = (0..spark_spec.experts.len())
@@ -1244,33 +1234,25 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
     let promote_eid = (0..spark_spec.experts.len())
         .find(|&e| e != resident_eid && expert_codes[e] == target_code)
         .unwrap();
-    let delta = RouteDeltaBatch {
-        hot_routes: 0,
-        cold_routes: 100,
-        observed_waves: 10,
-        layers: vec![(0, 10, vec![(promote_eid, 100)])],
-    };
 
-    assert_eq!(coord.tick(10_000_000, Some(&delta), |_| Ok(true))?.swaps_requested, 1);
-    let after_link = coord.tick(10_500_000, None, |_| Ok(true))?;
+    assert!(coord.order(10_000_000, 0, promote_eid, resident_eid)?);
+    let after_link = coord.tick(10_500_000, |_| Ok(true))?;
     assert_eq!(after_link.swaps_committed, 0);
     assert!(!coord.is_transport_down());
     assert_eq!(coord.telemetry().pull_failed_link, 1);
 
-    assert_eq!(coord.tick(20_000_000, Some(&delta), |_| Ok(true))?.swaps_requested, 1);
-    assert_eq!(
-        coord.tick(21_000_000, Some(&delta), |_| Ok(true))?.swaps_requested,
-        0,
-        "Cancelling must hold its staging slot without premature reuse"
-    );
+    assert!(coord.order(20_000_000, 0, promote_eid, resident_eid)?);
+    coord.tick(21_000_000, |_| Ok(true))?;
+    assert!(!coord.takes_orders(21_000_000), "Cancelling must hold its staging slot without premature reuse");
     assert_eq!(coord.telemetry().cancelling_observed, 1);
 
     coord.pull_client().unwrap().set_last_state(State::Cancelled);
-    assert_eq!(coord.tick(25_000_000, None, |_| Ok(true))?.swaps_requested, 1);
-    let _ = coord.tick(36_000_000, None, |_| Ok(true))?;
+    coord.tick(25_000_000, |_| Ok(true))?;
+    assert!(coord.order(25_000_000, 0, promote_eid, resident_eid)?);
+    let _ = coord.tick(36_000_000, |_| Ok(true))?;
     let (epoch_before, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
     coord.end_lane_step(0, epoch_before, 7)?;
-    assert_eq!(coord.tick(37_000_000, None, |_| Ok(true))?.swaps_committed, 1);
+    assert_eq!(coord.tick(37_000_000, |_| Ok(true))?.swaps_committed, 1);
     assert!(coord.master().layer(0).unwrap().is_resident(promote_eid));
     let (epoch_after, changed) = coord.begin_lane_step(0, epoch_before)?;
     assert!(epoch_after > epoch_before && changed == vec![0]);
