@@ -794,9 +794,9 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
         for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            for mtp in [false, true] {
-                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 2, mtp);
-                assert!(warning.is_none(), "measured Flash cell on 2 Sparks: {warning:?}");
+            for (sparks, mtp) in [(2, false), (2, true), (4, false), (4, true)] {
+                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, sparks, mtp);
+                assert!(warning.is_none(), "measured Flash cell: {warning:?}");
             }
         }
         assert!(fitq2::expert_swap_unqualified_warning(&slot_cfg, ExpertSwapBoundary::Off, 3, true).is_none());

@@ -97,54 +97,75 @@ See [launch options](../options.md#nemochonk-nano) and
 ## Expert paging
 
 By default (`EXPERT_SWAP_BOUNDARY=off`) the RTX card holds whole expert layers and the Sparks hold the rest. `static` fills
-the same card memory with some experts of every layer, and `on` also swaps experts between steps, following the requests.
-Both were measured on 30 December 2026 (#1575) with the published 2.75-bit Flash package (`6a2e33b5684d`), one RTX PRO 6000
-and 2 Sparks, 16 sequences, 64 decode rows, FP8 trunk KV, INT8 prefill and decode, and default thinking, on commit
-`909bb0639017`. Tokens per second, one run per cell, all arms of a table in one job:
+the same card memory with an even share of every layer, in the order of the expert numbers. It does not know which experts
+are busy: it gains because the card and the Sparks share the work of every layer. `on` starts the same way and then swaps
+experts between steps, following the requests.
 
-| With MTP (default) | `off` | `static` | `on` |
-| --- | ---: | ---: | ---: |
-| Experts on the card | 13 whole layers, 50.85 GB | 6,600 experts, 50.86 GB | 6,595 experts, 50.83 GB |
-| KV pool, tokens | 2,351,296 | 2,351,296 | 2,351,296 |
-| 1 request, coding | 101 | 122 | 118 |
-| 8 requests, coding | 237 | 275 | 400 |
-| 16 requests, coding | 331 | 386 | 534 |
-| 16 requests, half coding, half other subjects | 312 | 352 | 494 |
-| 8 requests right after a change of subject * | 239 | 280 | 323 |
-| 16 requests right after a change of subject * | 353 | 395 | 511 |
-| Prefill of one prompt of 14,965 tokens | 5,085 | 5,729 | 5,774 |
+Which one to use, from the measurements below:
 
-| Without MTP | `off` | `static` | `on` |
-| --- | ---: | ---: | ---: |
-| Experts on the card | 15 whole layers, 58.67 GB | 7,623 experts, 58.66 GB | 7,619 experts, 58.62 GB |
-| KV pool, tokens | 2,363,264 | 2,363,264 | 2,363,264 |
-| 1 request, coding | 76 | 76 | 67 |
-| 8 requests, coding | 220 | 263 | 327 |
-| 16 requests, coding | 300 | 361 | 524 |
-| 16 requests, half coding, half other subjects | 279 | 342 | 494 |
-| 8 requests right after a change of subject | 226 | 276 | 311 |
-| 16 requests right after a change of subject | 320 | 388 | 532 |
-| Prefill of one prompt of 14,965 tokens | 5,139 | 5,797 | 5,917 |
+- `static` is the safe choice. It was faster than `off` or about equal in every row, except for a single request on 4 Sparks
+  without MTP (5% slower).
+- `on` is faster than `static` with 8 or 16 requests at once on 2 Sparks, and on 4 Sparks with MTP.
+- `on` is the wrong choice for a single request, and on 4 Sparks without MTP, where `static` was faster in every decode row.
+  The cause has not been measured yet (#1648).
+
+Measured on 30 December 2026 (#1575) with the published 2.75-bit Flash package (`6a2e33b5684d`), one RTX PRO 6000, 16
+sequences, 64 decode rows, FP8 trunk KV, INT8 prefill and decode, and default thinking, on commit `909bb0639017`. Tokens per
+second, one run per cell, all arms of a table in one job. Within a table the arms have the same KV pool and the same card
+memory for experts to within 0.1%.
+
+**2 Sparks**
+
+| | MTP `off` | MTP `static` | MTP `on` | no MTP `off` | no MTP `static` | no MTP `on` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 request, coding | 101 | 122 | 118 | 76 | 76 | 67 |
+| 8 requests, coding | 237 | 275 | 400 | 220 | 263 | 327 |
+| 16 requests, coding | 331 | 386 | 534 | 300 | 361 | 524 |
+| 16 requests, half coding, half other subjects | 312 | 352 | 494 | 279 | 342 | 494 |
+| 8 requests right after a change of subject | 239 * | 280 * | 323 * | 226 | 276 | 311 |
+| 16 requests right after a change of subject | 353 * | 395 * | 511 * | 320 | 388 | 532 |
+| Prefill of one prompt of 14,965 tokens | 5,085 | 5,729 | 5,774 | 5,139 | 5,797 | 5,917 |
 
 \* From an earlier job on `29d6f5b7fb5c`, whose server had not seen these questions before.
 
-The gain depends on how alike the requests are. The coding rows are different technical questions in English. The other
-subjects are history, literature, medicine and ecology in six languages. No row is recorded user traffic.
+**4 Sparks**
 
-- `on` pays off with several requests. A single request gains nothing from swaps: with MTP it is as fast as with `static`,
-  and without MTP it is about 11 to 15% slower than with `off`. The cause has not been measured yet (#1648).
-- After a start, `on` runs at the speed of `static` and reaches its own after about 25 seconds of load. An idle minute costs
-  nothing. After a change of subject it needs about 15 seconds to adapt.
-- A start takes 35 seconds instead of 18.
+| | MTP `off` | MTP `static` | MTP `on` | no MTP `off` | no MTP `static` | no MTP `on` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 request, coding | 130 | 133 | 116 | 80 | 76 | 64 |
+| 8 requests, coding | 346 | 415 | 463 | 314 | 411 | 337 |
+| 16 requests, coding | 478 | 594 | 683 | 446 | 582 | 521 |
+| 16 requests, half coding, half other subjects | 453 | 541 | 638 | 408 | 546 | 515 |
+| 8 requests right after a change of subject | 359 | 422 | 436 | 323 | 424 | 368 |
+| 16 requests right after a change of subject | 497 | 632 | 642 | 456 | 631 | 574 |
+| Prefill of one prompt of 14,965 tokens | 6,425 | 7,981 | 8,222 | 6,377 | 8,104 | 7,979 |
+
+| | Experts on the card, `off` / `static` / `on` | KV pool, tokens |
+| --- | --- | ---: |
+| MTP, 2 and 4 Sparks | 13 whole layers / 6,600 / 6,595 experts, about 50.8 GB | 2,351,296 / 2,339,584 |
+| No MTP, 2 and 4 Sparks | 15 whole layers / 7,623 / 7,618 or 7,619 experts, about 58.6 GB | 2,363,264 / 2,355,264 |
+
+Both MTP on 2 Sparks and no MTP on 4 Sparks were measured a second time with the arms in reverse order, on other commits. The
+order of the three settings was the same with 8 and 16 coding requests, and each figure there was within 4% of the first.
+
+The coding rows are different technical questions in English. The other subjects are history, literature, medicine and
+ecology in six languages. No row is recorded user traffic, and the gain of `on` depends on how alike the requests are.
+
+- On 2 Sparks with MTP, `on` starts at the speed of `static` and reaches its own after about 25 seconds of load. An idle
+  minute costs nothing. After a change of subject it needs about 15 seconds to adapt.
+- A start takes about 35 seconds instead of 18 (2 Sparks, MTP).
 - Layers with partial residency prefill on the Sparks, in INT8. The card runs only decode and MTP verification for them.
-- Drafting changes no result. With `static`, drafting and plain decode gave the same logits in every bit in 11 self-test cases
-  and for 10 prompts through the server. With `on`, each step was compared with plain decode on the expert map of that step:
-  all 1,260 rows were equal in every bit over 351 rounds and 6,063 swaps (`nemochonk-golden --map-lossless`). Two runs with
-  `on` may still give different texts, because their swaps happen at different times.
+- Drafting changes no result, on 2 and on 4 Sparks. With `static`, drafting and plain decode gave the same logits in every
+  bit in 11 self-test cases and for 10 prompts through the server. With `on`, each step was compared with
+  plain decode on the expert map of that step: all 1,260 rows were equal in every bit over 351 rounds and more than 6,000
+  swaps (`nemochonk-golden --map-lossless`). Two runs with `on` may still give different texts, because their swaps happen
+  at different times.
 - In every arm 20 of 20 arithmetic questions were right, no graph was captured after the start, and `other_bytes` was 0 on
-  the card and both Sparks. No expert pull failed.
-- When one Spark worker was killed during swaps (on `29d6f5b7fb5c`), all 8 running requests ended with an error that names the Spark, and new
-  requests got a 503. The server has to be started again.
+  the card and all Sparks. `off` and `static` each found 24 of 24 codes in six documents of about 15,000 tokens.
+- In one run (4 Sparks, no MTP) two expert transfers took 70 ms instead of less than 20. The server dropped four swaps and
+  went on; no request failed. No other run dropped a swap.
+- When one of 2 Spark workers was killed during swaps (on `29d6f5b7fb5c`), all 8 running requests ended with an error that
+  names the Spark, and new requests got a 503. The server has to be started again.
 
 Nano (no FITQ 2.0 package was at hand), other Spark counts and 16-bit expert programs have not been measured with paging.
 Launches with Nano or another Spark count warn. Packages with compact ragged layers (both 3.4-bit packages) are refused

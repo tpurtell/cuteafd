@@ -1793,9 +1793,9 @@ pub fn plan_core_exact_staging(
 }
 
 /// Expert paging cells measured on hardware under `#1575` with NemoChonk-Flash on 1 RTX PRO 6000,
-/// as `(Sparks, online swaps, MTP)`. Every other cell keeps its `[UNQUALIFIED_WORK]` warning.
-const QUALIFIED_FLASH_EXPERT_SWAP_CELLS: &[(usize, bool, bool)] =
-    &[(2, false, false), (2, false, true), (2, true, false), (2, true, true)];
+/// by Spark count: `static` and `on`, each with and without MTP. Every other cell keeps its
+/// `[UNQUALIFIED_WORK]` warning.
+const QUALIFIED_FLASH_EXPERT_SWAP_SPARKS: &[usize] = &[2, 4];
 /// Expert MLP width of NemoChonk-Flash (Nano: 4096).
 const FLASH_EXPERT_HIDDEN_DIM: usize = 7168;
 
@@ -1808,8 +1808,7 @@ pub fn expert_swap_unqualified_warning(
     mtp: bool,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     let flash = cfg.moe.expert_hidden_dim == FLASH_EXPERT_HIDDEN_DIM;
-    let cell = (sparks, boundary.is_online(), mtp);
-    if !boundary.is_enabled() || flash && QUALIFIED_FLASH_EXPERT_SWAP_CELLS.contains(&cell) {
+    if !boundary.is_enabled() || flash && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks) {
         return None;
     }
     let size = if flash { "flash" } else { "nano" };
