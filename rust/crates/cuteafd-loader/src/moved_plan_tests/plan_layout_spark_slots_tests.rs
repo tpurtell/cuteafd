@@ -630,7 +630,14 @@ mod tests {
                 let bytes = owner_bytes(&input, &working, "deepseek_v41", 0)?;
                 let prefill = bytes(executions.owners().last().unwrap())?;
                 let decode = bytes(executions.owners().next().unwrap())?;
-                charge_executions(&mut device, &input, &working, "deepseek_v41", &executions)?;
+                use cuteafd_loader_plan::plan::layout::{charge_spark_io, spark_ring_geometry};
+                for bf16 in [false, true] {
+                    charge_spark_io(&mut device, &working, cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+                        executions.capacity(), bf16, spark_ring_geometry(1), 0)?;
+                    assert!(device.items.iter().any(|item| item.group == "expert intake"));
+                    charge_executions(&mut device, &input, &working, "deepseek_v41", &executions)?;
+                    assert_eq!(device.items.iter().any(|item| item.group == "expert intake"), nvfp4 || bf16);
+                }
                 let find = |group| device.items.iter().find(|item| item.group == group).unwrap().bytes;
                 assert_eq!(find("execution owners"), prefill.scratch + prefill.io + 2 * (decode.scratch + decode.io));
                 assert_eq!(find("execution staging"), 2 * decode.pinned_staging + waves * prefill.pinned_staging);

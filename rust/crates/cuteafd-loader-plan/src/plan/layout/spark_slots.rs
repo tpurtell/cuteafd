@@ -1002,6 +1002,18 @@ pub fn ml4_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
         &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent)
 }
 
+// V4.1 MXFP4 retains the FP8 K32 request, routes and BF16 reply in each
+// execution. Keep any wider intake and the independent wave residual.
+fn credit_v41_intake(device: &mut DeviceLayout, executions: &cuteafd_core::SparkExecutions,
+    family: &str, backend: crate::plan::spark_executions::SparkBackend) {
+    if family == "deepseek_v41" && backend == crate::plan::spark_executions::SparkBackend::V41 {
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+        let wire = u64::from(geometry.hidden) * 33 / 32;
+        let covered = u64::from(executions.capacity()) * cuteafd_core::spark_worker_intake_row_bytes(geometry, wire, false);
+        remove_covered_io(device, ExecutionCoverage::Intake(covered));
+    }
+}
+
 /// Native width states coexist, while their stream and live I/O are shared.
 pub fn mxfp4_owner_bytes(geometry: cuteafd_core::ExpertGeometry,
     artifacts: &[cuteafd_core::tp_units::NativeArtifact], coded: bool,
@@ -1222,6 +1234,9 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
         return charge_package_owners(device, executions, bytes);
     }
     charge_owners(device, executions, bytes)?;
+    if catalog.nvfp4().is_none() {
+        credit_v41_intake(device, executions, family, backend);
+    }
     // V4 Pro and Mistral Large 4 EXL3 workers allocate wire input, route and
     // Sum-epilogue BF16 output planes inside their execution owners. Preserve
     // larger ingress and the independent legacy wave residual (#897).
@@ -1301,7 +1316,9 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
         let scratch = cuteafd_loader_placement::serving_capacity::spark_waves::native_scratch(&programs, extent, geometry, widths.iter().copied())?;
         owner.scratch = owner.scratch.checked_add(scratch).context("installed wave scratch overflow")?;
         Ok(owner)
-    })
+    })?;
+    credit_v41_intake(device, executions, family, backend);
+    Ok(())
 }
 
 /// Recorded Kimi TP6 Spark owner bytes (`m1..m1024`, sized through the exact
