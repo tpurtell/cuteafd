@@ -94,6 +94,19 @@ fn exl3_worker_slot_layers_keep_their_own_codes_but_never_mix_abis() -> Result<(
         layout.tiers = tiers;
         layout
     };
+    let mut native = [sparse_layout(Backbone(1)), sparse_layout(Backbone(2))];
+    native[1].tiers = vec![2, 3, 5, 6];
+    native[1].projection_counts = vec![[64; 3]; 4];
+    for layout in &mut native {
+        layout.fitq2_abi = Fitq2RoutedAbi::NativeSlots;
+        assert_eq!(layout.package_tiers()?, [2, 3, 4, 5, 6]);
+    }
+    assert_eq!(Exl3Worker::resident_layers(&native)?, [1, 2]);
+    native[0].codebook = cuteafd_loader_io::Exl3Codebook::Mul1;
+    assert!(Exl3Worker::resident_layers(&native).is_err());
+    native[0].codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
+    native[0].fitq2_abi = Fitq2RoutedAbi::Paired;
+    assert!(Exl3Worker::resident_layers(&native).is_err());
     let layouts = || [slot(1, vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]), slot(2, vec![FITQ_FQ1P25, FITQ_FQ2]),
         slot(3, vec![FITQ_FQ1P25])];
     assert_eq!(Exl3Worker::resident_layers(&layouts())?, [1, 2, 3]);

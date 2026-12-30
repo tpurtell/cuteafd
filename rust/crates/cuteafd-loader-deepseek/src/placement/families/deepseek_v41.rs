@@ -509,6 +509,12 @@ fn exl3_draft_scratch(catalog: &cuteafd_loader_placement::OfficialV41Catalog, pr
         }
         Ok(value)
     }).collect::<anyhow::Result<Vec<_>>>()?;
+    let geometry = cuteafd_core::ExpertGeometry {
+        topk: TOP_K as u32, experts: shape.draft_experts.try_into()?, layers: shape.draft_stages.try_into()?,
+        ..shape.geometry()?
+    };
+    rtx_onboard::check_native_rtx_rank(&manifests, geometry, exl3.draft_decoder_tiers())
+        .with_context(|| package.display().to_string())?;
     Ok(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests_with_align(
         &manifests,
         true,

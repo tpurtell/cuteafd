@@ -3085,8 +3085,8 @@ fn glm5_coordinator_takes_bf16_and_per_tensor_fp8_where_decode_reads_fp8() {
 }
 
 #[test]
-fn routed_exl3_multitier_is_unsupported_and_names_tensors() {
-    for tiers in [3, 4] {
+fn routed_exl3_multitier_selects_native_menu_and_names_overflow_tensors() {
+    for tiers in [4, 5] {
         let mut config = glm5_flash_config(2);
         let mut tensors = glm5_flash_tensors(&config);
         tensors.retain(|(name, ..)| !name.contains(".mlp.experts."));
@@ -3103,7 +3103,20 @@ fn routed_exl3_multitier_is_unsupported_and_names_tensors() {
         assert!(!report.executable());
         assert_eq!(component(&report, Component::RoutedExpert).status, Status::MissingKernel);
         let output = render(&report);
-        assert!(output.contains(&format!("unsupported: EXL3 with {tiers} expert tiers (2 supported)")), "{output}");
+        if tiers == 4 {
+            // GLM Flash still restricts its family contract to K3/K4. The
+            // shared catalog can stage four widths without treating them as k34.
+            let catalog = crate::read_expert_catalog(dir.path()).unwrap();
+            let manifest = catalog.exl3().unwrap();
+            assert_eq!(manifest.package_name("glmf"), "exl3-glmf-k23456");
+            assert_eq!(report.experts.as_ref().unwrap().package, "glmf:exl3-k23456");
+            let layout = manifest.balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(1), 4, 1).unwrap();
+            assert_eq!(layout.tiers, [2, 3, 4, 5]);
+            assert_eq!(layout.package_tiers().unwrap(), [2, 3, 4, 5, 6]);
+            assert!(manifest.balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(1), 3, 1).is_err());
+            continue;
+        }
+        assert!(output.contains("5 expert tiers in one layer (4 slots)"), "{output}");
         for bits in 2..2 + tiers {
             assert!(output.contains(&format!("(K{bits})")), "{output}");
         }

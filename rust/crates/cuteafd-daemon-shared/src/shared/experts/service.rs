@@ -3362,7 +3362,7 @@ impl NativeExpertServiceConfig {
             .context("EXL3 package selection requires a resident layer")?;
         let plan = crate::shared::experts::exl3::planned_residency(catalog,
             self.exl3_selection(layer)?)?;
-        Ok(self.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout()))
+        Ok(self.exl3_directory_for(plan.package_tiers()?, plan.codebook, &plan.aot_layout()))
     }
 
     fn validate_exl3_residency(&self, catalog: &OfficialV41Catalog, directory: &std::path::Path) -> Result<()> {

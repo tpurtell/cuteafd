@@ -101,6 +101,11 @@ impl Exl3Codebook {
         }
     }
 
+    /// The format part of a `family:format` Spark package key.
+    pub fn native_slot_format(self) -> Option<String> {
+        self.native_slot_menu().map(|menu| format!("exl3-k{}{}", tier_tag(menu), self.package_suffix()))
+    }
+
     /// Resident tiers occupy the leading slots. An ordinary uniform layer may
     /// have an empty second tier, which still contributes to its table stride.
     pub fn accepts_native_tiers(self, tiers: &[usize]) -> bool {

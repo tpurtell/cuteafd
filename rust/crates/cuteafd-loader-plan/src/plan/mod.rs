@@ -1874,6 +1874,9 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     let catalog = (family.expert_catalog() && census.components.contains_key(&Component::RoutedExpert))
         .then(|| input.expert_catalog());
     report.expert_storage = catalog.as_ref().and_then(|catalog| catalog.as_ref().ok()?.exl3().map(|m| m.storage));
+    let native_menu = catalog.as_ref().and_then(|catalog| catalog.as_ref().ok()?.exl3())
+        .filter(|m| m.fitq2_abi == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::NativeSlots)
+        .and_then(|m| m.codebook().native_slot_format());
     let catalog_error = catalog.and_then(Result::err).map(|error| format!("{error:#}"));
     let mut hinted = BTreeSet::new();
     for (component, facts) in &census.components {
@@ -1938,7 +1941,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             }
         }
     }
-    place(&mut report, options, spec, model, &census.routed_operands);
+    place(&mut report, options, spec, model, &census.routed_operands, native_menu.as_deref());
     if let Some(layout_options) = &options.layout {
         let mut layout_options = layout_options.clone();
         layout_options.lfm3_kv = options.lfm3_kv;
@@ -2176,7 +2179,7 @@ pub fn finalize_media_report(report: &mut PlanReport, checkpoint: &Checkpoint,
 /// Inventory display and routed-package compatibility. Native family owners
 /// enforce coordinator resident-weight admission independently of source bytes.
 fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model: &dyn FamilyModel,
-    routed_operands: &BTreeMap<String, QuantOperand>) {
+    routed_operands: &BTreeMap<String, QuantOperand>, native_menu: Option<&str>) {
     if spec.moe.is_none() {
         if !matches!(report.vision, MediaMode::Spark(_)) && !matches!(report.audio, MediaMode::Spark(_)) {
             report.placement = ExpertPlacement::Local;
@@ -2196,7 +2199,17 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
     }
     // One contract for every routed format present (EXL3 K3 and K4 tiers
     // share theirs); mixed packages keep the layouts they all have.
-    let contracts: Vec<ExpertContract> = routed_operands.values().filter_map(|op| model.experts(op)).collect();
+    let contracts: Vec<ExpertContract> = routed_operands.values().filter_map(|op| {
+        let mut contract = model.experts(op)?;
+        // A single operand only knows its own width. The catalog selects one
+        // menu for the entire rank, including layers with only one active slot.
+        if let (Some(menu), Some(moe), Some((family, _))) =
+            (native_menu, spec.moe.as_ref(), contract.package.split_once(":exl3-")) {
+            contract.package = format!("{family}:{menu}");
+            contract.spark_worlds = cuteafd_loader_placement::plan::experts_core::spark_worlds(&contract.package, moe.intermediate);
+        }
+        Some(contract)
+    }).collect();
     let contract = contracts.first().cloned().map(|mut first| {
         for other in &contracts[1..] {
             first.spark_worlds.retain(|w| other.spark_worlds.contains(w));

@@ -274,15 +274,14 @@ pub struct V41Exl3Manifest {
     pub naming: V41Exl3Naming,
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
     pub projections: BTreeMap<String, V41Exl3Projection>,
-    /// Target/backbone routed-expert decoder tiers (also shared by draft layers when
+    /// Target/backbone package pair or complete slot menu (also shared by draft layers when
     /// `draft_decoder_tiers` is `None`).
     pub decoder_tiers: Vec<usize>,
     /// Independent draft/MTP routed-expert decoder tiers when draft layers run on
     /// their own package family (e.g. DeepSeek-V4.1 dSpark `[3, 4]` beside backbone
     /// `[25, 3]`). `None` means draft layers share `decoder_tiers`.
     pub draft_decoder_tiers: Option<Vec<usize>>,
-    /// The routed layout of the backbone layers: `Slots` for FITQ 2.0, which stages each layer's own codes over
-    /// one expert stride (`decoder_tiers` is then the slot class menu its exports record).
+    /// The routed storage ABI of the backbone. Slot packages bind each layer's own codes.
     pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     /// The same for the draft/MTP layers, whose codes are their own (`draft_decoder_tiers`).
     pub draft_fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
@@ -320,48 +319,34 @@ impl V41Exl3Manifest {
     }
 }
 
-/// The two decoder tiers of MCG or MUL1 routed projections. FITQ 2.0 layers bind slot programs, whose tiers are
-/// each layer's own codes (`formats::fitq2`).
+/// Keep the paired package of every previously supported checkpoint. Widths that
+/// cannot share a pair require the codebook's standalone A16 menu. Its four-slot
+/// bound applies to each layer independently, not to this checkpoint-wide union.
 pub fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
-    use cuteafd_loader_io::formats::exl3_storage::{
-        bits_tag, Exl3Codebook, EXL3_K2P5, MUL1_K2P5_TIERS,
-    };
-    let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
-    ensure!(!projections.values().any(|p| p.codebook.is_fitq()), "FITQ 2.0 routed experts have no decoder pair");
-    // ExLlamaV3 half-rate MUL1 K=2.5 (width key 25, 40 int16/tile) decodes in the
-    // ordered [25, 3] (k2p53-mul1) package, either uniform K=2.5 (leaving K=3 empty;
-    // never synthesizing [25, 26]) or mixed K=2.5 + K=3. Never conflate with FITQ;
-    // MCG and other widths beside K=2.5 fail closed.
-    if bits.contains(&EXL3_K2P5) {
-        if let Some(bad) = projections.values().find(|p| p.codebook != Exl3Codebook::Mul1) {
-            anyhow::bail!(
-                "unsupported: EXL3 K2p5 routed expert {} uses {} codebook (requires MUL1)",
-                bad.name,
-                bad.codebook.marker()
-            );
-        }
-        ensure!(
-            bits.iter().all(|b| MUL1_K2P5_TIERS.contains(b)),
-            "unsupported: EXL3 MUL1 routed experts at K{{{}}} (half-rate MUL1 K2p5 pairs with K3 only); tensors: {}",
-            bits.iter().map(|&b| bits_tag(b)).collect::<Vec<_>>().join(", "),
-            bits.iter()
-                .filter_map(|bit| projections.values().find(|p| p.bits == *bit))
-                .map(|p| format!("{} (K{})", p.name, bits_tag(p.bits)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        return Ok(MUL1_K2P5_TIERS.to_vec());
+    use cuteafd_loader_io::formats::exl3_storage::{bits_tag, Exl3Codebook, EXL3_K2P5, MUL1_K2P5_TIERS};
+    let book = projections.values().next().context("EXL3 decoder family has no projections")?.codebook;
+    let menu = book.native_slot_menu().context("FITQ 2.0 routed experts have no decoder pair")?;
+    let mut bits = BTreeSet::new();
+    for p in projections.values() {
+        ensure!(p.codebook == book, "projection {}: mixed EXL3 routed codebooks", p.name);
+        ensure!(p.bits != EXL3_K2P5 || book == Exl3Codebook::Mul1,
+            "unsupported: EXL3 K2p5 routed expert {} uses {} codebook (requires MUL1)", p.name, book.marker());
+        ensure!(menu.contains(&p.bits), "projection {} has unsupported K{}", p.name, bits_tag(p.bits));
+        bits.insert(p.bits);
     }
-    ensure!(
-        !bits.is_empty() && bits.iter().all(|b| (2..=6).contains(b)),
-        "EXL3 decoder family must contain K2..K6 projections"
-    );
-    ensure!(bits.len() <= 2,
-        "unsupported: EXL3 with {} expert tiers (2 supported); tensors: {}",
-        bits.len(), bits.iter().filter_map(|bit| projections.values().find(|p| p.bits == *bit))
-            .map(|p| format!("{} (K{})", p.name, bits_tag(p.bits))).collect::<Vec<_>>().join(", "));
+    if bits.contains(&EXL3_K2P5) {
+        // Width key 25 sorts after K6 numerically but decodes between K2 and K3.
+        return Ok(if bits.iter().all(|b| MUL1_K2P5_TIERS.contains(b)) {
+            MUL1_K2P5_TIERS.to_vec()
+        } else {
+            menu.to_vec()
+        });
+    }
+    if bits.len() > 2 {
+        return Ok(menu.to_vec());
+    }
     // Native mixed kernels retain an empty adjacent tier for uniform models.
     if bits.len() == 1 {
         let bit = *bits.first().unwrap();
@@ -373,13 +358,13 @@ pub fn decoder_family(
 /// The checkpoint's decoder tiers, or the first tier pair of `preferred` (the pairs the family's
 /// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
 /// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
-/// uniform K3 on k23 and a uniform K5 on k45. MUL1 K=2.5 always uses [25, 3].
+/// uniform K3 on k23 and a uniform K5 on k45. Uniform MUL1 K=2.5 uses [25, 3].
 pub fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
 ) -> Result<Vec<usize>> {
     let family = decoder_family(projections)?;
-    if projections.values().any(|p| p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5) {
+    if family.len() > 2 || family.contains(&cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5) {
         return Ok(family);
     }
     let covering = preferred.chunks_exact(2).find(|pair| {
@@ -573,7 +558,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     // use that package only if it already covers every stored draft width.
     // DeepSeek-V4.1 decouples backbone decoder tiers from draft (dSpark) tiers
     // so multi-tier backbones (e.g. [25, 3]) and distinct draft tiers (e.g. [3, 4])
-    // each select their own 2-tier package family.
+    // each select their own package family.
     let scope = if config["model_type"] == "qwen4_moe" {
         TierScope::Backbone
     } else if deepseek_v41 {
@@ -806,6 +791,7 @@ fn build_deepseek_v4_manifest(
         (true, draft_layers.as_slice(), draft_experts),
     ] {
         for &layer in layers {
+            let mut layer_codes = BTreeMap::new();
             for expert in 0..experts {
                 for &kind in V41Exl3ProjectionKind::for_gated(gated) {
                     let name = naming.projection(draft, layer, expert, kind)
@@ -858,9 +844,18 @@ fn build_deepseek_v4_manifest(
                             target.insert(name.clone(), projection.clone());
                         }
                     }
+                    // Target-only packages check optional MTP layers when MTP is requested.
+                    if !draft || scope != TierScope::Backbone {
+                        layer_codes.entry(module.bits).or_insert_with(|| name.clone());
+                    }
                     projections.insert(name, projection);
                 }
             }
+            use cuteafd_loader_io::formats::{exl3_storage::bits_tag, fitq2::slots::SLOT_COUNT};
+            ensure!(layer_codes.len() <= SLOT_COUNT,
+                "unsupported: EXL3 with {} expert tiers in one layer ({SLOT_COUNT} slots); tensors: {}",
+                layer_codes.len(), layer_codes.iter().map(|(&bits, name)| format!("{name} (K{})", bits_tag(bits)))
+                    .collect::<Vec<_>>().join(", "));
         }
     }
     if let Some(name) = routed.keys().find(|name| !projections.contains_key(**name)) {
@@ -883,14 +878,21 @@ fn build_deepseek_v4_manifest(
     } else {
         None
     };
+    use crate::formats::fitq2::Fitq2RoutedAbi;
+    let codebook = routed_codebook.context("EXL3 checkpoint has no routed projections")?;
+    let abi = |tiers: &[usize]| if codebook.native_slot_menu() == Some(tiers) {
+        Fitq2RoutedAbi::NativeSlots
+    } else {
+        Fitq2RoutedAbi::Paired
+    };
     Ok(V41Exl3Manifest {
         experts: cuteafd_loader_io::RoutedExpertShape { draft_stages, draft_experts, ..backbone },
         naming,
-        codebook: routed_codebook.unwrap_or(cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg),
+        codebook,
+        fitq2_abi: abi(&decoder_tiers),
+        draft_fitq2_abi: abi(draft_decoder_tiers.as_deref().unwrap_or(&decoder_tiers)),
         decoder_tiers,
         draft_decoder_tiers,
-        fitq2_abi: Default::default(),
-        draft_fitq2_abi: Default::default(),
         projections,
         storage,
         resident_bytes: Default::default(),
@@ -1820,20 +1822,19 @@ mod tests {
         assert_eq!(decoder_family_preferring(&BTreeMap::from([proj("a", Exl3Codebook::Mul1, 3)]), &[3, 4]).unwrap(), vec![3, 4]);
         assert_eq!(decoder_family_preferring(&BTreeMap::from([proj("a", Exl3Codebook::Mul1, 4)]), &[3, 4]).unwrap(), vec![3, 4]);
 
-        // 2. MCG with K2.5 fails closed (naming the offending tensor); MUL1 mixing K2.5 with K2 or K4 fails closed.
+        // 2. Only MUL1's menu includes half-rate K2.5.
         let mcg_k2p5 = BTreeMap::from([proj("layers.0.ffn.experts.0.w1", Exl3Codebook::Mcg, EXL3_K2P5)]);
         let err = decoder_family(&mcg_k2p5).unwrap_err().to_string();
         assert!(err.contains("layers.0.ffn.experts.0.w1") && err.contains("requires MUL1"), "{err}");
-        for bad_other in [2usize, 4] {
-            let mixed_bad = BTreeMap::from([
+        for other in [2usize, 4] {
+            let mixed = BTreeMap::from([
                 proj("layers.0.ffn.experts.0.w1", Exl3Codebook::Mul1, EXL3_K2P5),
-                proj("layers.1.ffn.experts.0.w1", Exl3Codebook::Mul1, bad_other),
+                proj("layers.1.ffn.experts.0.w1", Exl3Codebook::Mul1, other),
             ]);
-            let err = decoder_family(&mixed_bad).unwrap_err().to_string();
-            assert!(err.contains("pairs with K3 only") && err.contains("layers.1.ffn.experts.0.w1"), "K{bad_other}: {err}");
+            assert_eq!(decoder_family(&mixed).unwrap(), Exl3Codebook::Mul1.native_slot_menu().unwrap());
         }
 
-        // 3. Full Mia manifest rejects mismatched avg_bits vs bits, MCG w=40, and >2 tiers within one scope.
+        // 3. Full Mia manifest rejects mismatched avg_bits vs bits and MCG w=40.
         let (config, mut bad_full, shape, headers) = mia_v41_fixture(2.92, 4, |l| if l == 0 { 3 } else { EXL3_K2P5 });
         bad_full["bits"] = serde_json::json!(2.53);
         let err = format!("{:#}", read_publication(&config, &[("quantization_config.json", &bad_full)], shape, &headers, &[]).unwrap_err());
@@ -1848,19 +1849,44 @@ mod tests {
         }
         let err = format!("{:#}", read_publication(&mcg_cfg, &[], mcg_shape, &mcg_headers, &[]).unwrap_err());
         assert!(err.contains("last dim 40"), "{err}");
+    }
 
-        // 3 distinct integer tiers within backbone still fail closed (>2 tiers).
-        let (cfg3, _, shape3, mut h3) = mia_v41_fixture(2.92, 4, |l| if l == 0 { 2 } else { 3 });
-        for h in &mut h3 {
-            if h.name == "layers.1.ffn.experts.0.w1.trellis" {
-                h.shape[2] = 64; // K4 inside backbone already holding K2 + K3
-                h.byte_length = 16 * 16 * 64 * 2;
-            }
+    #[test]
+    fn native_exl3_uses_the_package_menu_and_only_each_layers_active_slots() -> Result<()> {
+        use crate::{formats::fitq2::Fitq2RoutedAbi, V41Exl3Layer::{Backbone, Dspark}};
+        use cuteafd_loader_io::formats::exl3_storage::{EXL3_K2P5, trellis_width};
+        let (cfg, _, shape, mut headers) = mia_v41_fixture(2.92, 4, |l| if l == 0 { 2 } else { 5 });
+        for h in &mut headers {
+            let bits = match h.name.as_str() {
+                "layers.0.ffn.experts.0.w1.trellis" => EXL3_K2P5,
+                "layers.0.ffn.experts.1.w3.trellis" => 3,
+                "layers.0.ffn.experts.2.w2.trellis" => 4,
+                "layers.1.ffn.experts.0.w1.trellis" => 6,
+                _ => continue,
+            };
+            h.shape[2] = trellis_width(bits);
+            h.byte_length = (h.shape.iter().product::<usize>() * 2) as u64;
         }
-        let err = format!("{:#}", read_publication(&cfg3, &[], shape3, &h3, &[]).unwrap_err());
-        assert!(err.contains("3 expert tiers (2 supported)"), "{err}");
+        let parsed = read_publication(&cfg, &[], shape, &headers, &[2, 3])?;
+        assert_eq!(parsed.package_name("v41"), "exl3-v41-k22p53456-mul1");
+        assert_eq!(parsed.draft_package_name("v41_dspark"), "exl3-v41_dspark-k34-mul1");
+        let first = parsed.residency(Backbone(0), 2, 0)?;
+        let second = parsed.residency(Backbone(1), 2, 0)?;
+        assert_eq!(first.fitq2_abi, Fitq2RoutedAbi::NativeSlots);
+        assert_eq!(first.tiers, [2, EXL3_K2P5, 3, 4]);
+        assert_eq!(second.tiers, [5, 6]);
+        assert_eq!(first.package_tiers()?, second.package_tiers()?);
+        assert_eq!(first.projection_counts, [[2, 2, 2], [1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+        let descriptor = &first.buffers.iter().find(|b| b.name == "descriptor_map").unwrap().initial_words;
+        let stride = first.experts * first.tiers.len();
+        assert_eq!(descriptor.len(), 3 * stride);
+        assert_eq!([descriptor[0], descriptor[stride + 1], descriptor[2 * stride + 2]], [1 << 9, 2 << 9, 3 << 9]);
+        assert_eq!(first.loads[0].bytes, 16 * 8 * 80);
+        assert_eq!(first.loads[1].destinations.len(), 4);
+        assert_eq!(parsed.resident_arena_bytes(Backbone(0), 2, 0, false)?, first.device_arena_layout()?.1 as u64);
+        assert_eq!(parsed.residency(Dspark(0), 1, 0)?.fitq2_abi, Fitq2RoutedAbi::Paired);
 
-        // 3 distinct integer tiers within draft still fail closed (>2 tiers).
+        // Independent draft menu leaves the target's paired package alone.
         let (mut cfg3d, _, shape3d, mut h3d) = mia_v41_fixture(2.92, 4, |_| EXL3_K2P5);
         cfg3d["quantization_config"].as_object_mut().unwrap().remove("mtp_bits");
         for h in &mut h3d {
@@ -1872,8 +1898,29 @@ mod tests {
                 h.byte_length = 16 * 16 * 48 * 2;
             }
         }
-        let err = format!("{:#}", read_publication(&cfg3d, &[], shape3d, &h3d, &[]).unwrap_err());
-        assert!(err.contains("3 expert tiers (2 supported)"), "{err}");
+        let draft = read_publication(&cfg3d, &[], shape3d, &h3d, &[])?;
+        assert_eq!(draft.decoder_tiers(), &[EXL3_K2P5, 3]);
+        assert_eq!(draft.draft_package_name("v41_dspark"), "exl3-v41_dspark-k22p53456-mul1");
+        assert_eq!(draft.residency(Dspark(0), 1, 0)?.tiers, [2, 3, 4]);
+        assert_eq!(draft.residency(Dspark(1), 1, 0)?.tiers, [4]);
+        Ok(())
+    }
+
+    #[test]
+    fn native_exl3_target_only_scope_defers_the_optional_draft_slot_limit() -> Result<()> {
+        let (mut config, _, shape, headers) = deepseek_v4_publication_with(|name| match name {
+            "mtp.0.mlp.experts.0.gate_proj" => 3,
+            "mtp.0.mlp.experts.0.up_proj" => 4,
+            "mtp.0.mlp.experts.0.down_proj" => 5,
+            "mtp.0.mlp.experts.1.gate_proj" => 6,
+            _ => 2,
+        }, &[]);
+        config["model_type"] = serde_json::json!("qwen4_moe");
+        let parsed = read_publication(&config, &[], shape, &headers, &[])?;
+        assert_eq!(parsed.decoder_tiers(), &[2, 3]);
+        parsed.residency(crate::V41Exl3Layer::Backbone(0), 1, 0)?;
+        assert!(parsed.residency(crate::V41Exl3Layer::Dspark(0), 1, 0).is_err());
+        Ok(())
     }
 
     #[test]
