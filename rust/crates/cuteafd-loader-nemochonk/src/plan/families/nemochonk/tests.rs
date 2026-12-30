@@ -2727,6 +2727,19 @@ pub fn write_mc_mul1_snapshot_with_mtp_linear(
     sha256_hex: &dyn Fn(&[u8]) -> String,
     mtp_linear: crate::families::nemochonk::core::MtpLinear,
 ) -> NemoChonkConfig {
+    write_mc_mul1_snapshot_with_widths(dir, base_params, reply_ref_layers, sha256_hex, mtp_linear, &[2])
+}
+
+/// Distribute the requested routed widths across the experts of each trunk layer.
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_mc_mul1_snapshot_with_widths(
+    dir: &Path,
+    base_params: &Value,
+    reply_ref_layers: Option<&[usize]>,
+    sha256_hex: &dyn Fn(&[u8]) -> String,
+    mtp_linear: crate::families::nemochonk::core::MtpLinear,
+    widths: &[usize],
+) -> NemoChonkConfig {
     use std::collections::{BTreeMap, BTreeSet};
     use cuteafd_loader_placement::plan::testing::{exl3_manifest, exl3_mul1};
     let storage_entry = |stem: &str, bits: usize, k: usize, n: usize| {
@@ -2770,7 +2783,7 @@ pub fn write_mc_mul1_snapshot_with_mtp_linear(
     for &b in &cfg.moe_blocks() {
         let sub = cfg.blocks[b].mixer_sublayer;
         for e in 0..moe.num_experts {
-            let bits_key = 2;
+            let bits_key = widths[e % widths.len()];
             let w1 = format!("layers.{sub}.experts.{e}.w1");
             shared_tensors.extend(exl3_mul1(
                 &w1,
@@ -3321,6 +3334,41 @@ mod mc_mul1_tests {
             .is_err(),
             "malformed SM121 manifest must fail closed"
         );
+    }
+
+    #[test]
+    fn native_exl3_unexported_nemochonk_menus_are_sizing_only() {
+        for (nano, params) in [(true, nano_params_json()), (false, flash_params_json())] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = NemoChonkConfig::from_params(&params).unwrap();
+            write_mc_mul1_snapshot_with_widths(
+                dir.path(), &params, Some(&cfg.moe_blocks()), &|bytes| format!("{:x}", Sha256::digest(bytes)),
+                crate::families::nemochonk::core::MtpLinear::Bf16, &[2, 3, 4],
+            );
+            let manifest = dir.path().join("PROGRAMS.json");
+            std::fs::write(&manifest, r#"{"programs":[]}"#).unwrap();
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+            assert_eq!(input.expert_catalog().unwrap().exl3().unwrap().decoder_tiers(), &[2, 25, 3, 4, 5, 6]);
+            for (rtx, sparks) in [(1, 0), (1, 2), (2, 2), (1, 4)] {
+                let mut opts = plan_options(rtx, sparks, 16, 64);
+                opts.vision = MediaMode::Off;
+                let layout = opts.layout.as_mut().unwrap();
+                layout.native_mtp_layers = 0;
+                layout.decode_graphs = false;
+                layout.host_cache_bytes = Some(0);
+                layout.spark_reply_formats = SparkReplyFormats::default();
+                layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+                layout.workspace_manifest = Some(manifest.clone());
+                let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+                assert!(!report.native_serving_admitted && !report.wip_launchable() && !report.executable());
+                if nano || sparks > 0 {
+                    assert!(report.sizing_admitted, "{rtx} RTX, {sparks} Sparks: {:?}", report.hints);
+                    assert!(report.hints.iter().any(|h| h.what.contains("not yet exported")
+                        && h.what.contains("k22p53456-mul1")), "{rtx} RTX, {sparks} Sparks: {:?}", report.hints);
+                }
+            }
+        }
     }
 
     #[test]

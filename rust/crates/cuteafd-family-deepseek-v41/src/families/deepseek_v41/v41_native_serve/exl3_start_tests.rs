@@ -1906,6 +1906,51 @@ fn v41_mul1_decode_startup_owners_match_placement() -> Result<()> {
 }
 
 #[test]
+fn native_exl3_startup_warns_only_for_selected_slot_programs() -> Result<()> {
+    use cuteafd_loader_placement::plan::testing::{V41_EXL3_NATIVE, V41_EXL3_NATIVE_DRAFT};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::prelude::*;
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if event.metadata().target() != cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET { return; }
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() != "message" { return; }
+                let message = format!("{value:?}");
+                if message.contains("area=native_exl3_a16") {
+                    self.0.lock().unwrap().push(message);
+                }
+            });
+        }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    for gpu in 0..2 { fixture.configure_memory(&library, gpu, 101_970_345_984)?; }
+    let lib = library.artifact_root().join("libcuteafd_native.so");
+    for (quant, dspark, role) in [(V41_EXL3_NATIVE, false, Some("target")),
+        (V41_EXL3_NATIVE_DRAFT, true, Some("draft")), (V41_EXL3_NATIVE_DRAFT, false, None),
+        (V41_EXL3_MIN, true, None)] {
+        let home = tempfile::tempdir()?;
+        let catalog = catalog(home.path(), quant, dspark)?;
+        let args = start_args(V41_EXL3_MAX, catalog.snapshot(), &lib, dspark)?;
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        cuteafd_core::test_tracing::with_default(subscriber, || admission::prepare_preweight(&library, &catalog, &args))?;
+        let observed = warnings.0.lock().unwrap();
+        assert_eq!(observed.len(), usize::from(role.is_some()), "{} dspark={dspark}: {observed:?}", quant.name);
+        if let Some(role) = role {
+            assert!(observed[0].starts_with(&format!(
+                "[UNQUALIFIED_WORK] area=native_exl3_a16 family=deepseek_v41 cell={role}/exl3-k22p53456-mul1:"
+            )), "{observed:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_exl3_a16_startup_owners_match_placement() -> Result<()> {
     use crate::shared::experts::exl3::{execution::{Exl3Exports, Exl3Epilogue, Exl3InputFormat, Exl3Prefill}, worker::Exl3Worker};
     use cuteafd_loader_plan::plan::{PlanInput, decode_rows::DecodeRowsSetting, layout};
@@ -1944,6 +1989,10 @@ fn native_exl3_a16_startup_owners_match_placement() -> Result<()> {
             }
         }
     }
+
+    // No worker packages exist yet. Attached peers are idle for a local backbone.
+    assert_eq!(args.peers.len(), 2);
+    assert!(admission::plan_sparks(&args, &catalog, 40, 2048, false, false)?.is_none());
 
     // Compare all remote owners, including both decode lanes, on both ranks.
     args.decode_rows = DecodeRowsSetting::explicit(64);

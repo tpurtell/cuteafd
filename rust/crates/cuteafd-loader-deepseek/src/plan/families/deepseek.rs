@@ -554,6 +554,12 @@ impl FamilyModel for DeepSeekModel {
     /// Both native DeepSeek contracts declare their own device and host owners.
     fn contract_admission(&self) -> bool { matches!(self.id, "deepseek_v4" | "deepseek_v41") }
 
+    /// The native slot ABI applies to the selected expert ranks only. Auto
+    /// onboarding can leave every attached Spark without any expert layers.
+    fn admits_expert_packages(&self) -> bool {
+        self.id == "deepseek_v41" && self.exl3_tiers.as_deref() == cuteafd_loader_io::Exl3Codebook::Mul1.native_slot_menu()
+    }
+
     /// V4.1's Engram pipeline preloads both layers' tables.
     fn mapped_table_preload(&self) -> bool {
         self.id == "deepseek_v41"

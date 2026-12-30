@@ -288,9 +288,9 @@ pub fn has_exported_spark_package(package: &str) -> bool {
     !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{normalized}"))["native_layout"].is_null()
 }
 
-/// Header-level serving recipes. Native EXL3 menus have exact H128 cuts and
-/// are validated against installed rank manifests by placement and worker
-/// startup. Other provisional sizing policies still need an exported recipe.
+/// Native menus of registered EXL3 families have exact H128 cuts. Placement
+/// and worker startup validate their installed rank manifests separately.
+/// A pre-export sizing policy alone cannot authorize serving.
 pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) -> Result<SparkRecipe, SparkRecipeRefusal> {
     if package.contains(" + ") {
         let mut packages = package.split(" + ");
@@ -305,9 +305,14 @@ pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) ->
         return Ok(first);
     }
     let recipe = spark_recipe(package, intermediate, world)?;
-    let key = package.split_whitespace().next().unwrap_or(package);
-    if !recipe.exported && key.split_once(':').and_then(|(_, format)| native_slot_codebook(format)).is_none() {
-        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    if !recipe.exported {
+        let key = package.split_whitespace().next().unwrap_or(package);
+        let registered_menu = key.split_once(':').is_some_and(|(family, format)| {
+            native_slot_codebook(format).is_some() && has_exported_spark_package(&format!("{family}:exl3"))
+        });
+        if !registered_menu {
+            return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+        }
     }
     Ok(recipe)
 }
@@ -545,6 +550,16 @@ mod tests {
             let serving = spark_serving_recipe(&format!("{package} (expertd-native)"), intermediate, 2).unwrap();
             assert!(serving.same_ownership(&recipe) && !serving.exported);
             assert!(spark_serving_recipe(package, intermediate, 5).is_err());
+        }
+        for (family, width) in [("nemochonk_nano", 4096), ("nemochonk_flash", 7168)] {
+            for format in ["exl3-k22p53456-mul1", "exl3-k23456"] {
+                let package = format!("{family}:{format}");
+                for world in [1, 2, 4] {
+                    assert!(!spark_recipe(&package, width, world).unwrap().exported);
+                    assert!(matches!(spark_serving_recipe(&package, width, world),
+                        Err(SparkRecipeRefusal::MissingPackage { .. })));
+                }
+            }
         }
         for package in ["glmf:exl3-k234", "glmf:exl3-k23456-mul1", "v41:exl3-k23456",
             "muse:exl3-k23456", "ernie55f:exl3-k22p53456-mul1"] {

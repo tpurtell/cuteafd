@@ -6292,6 +6292,28 @@ fn native_exl3_plans_warn_for_the_selected_target_or_draft() -> anyhow::Result<(
         assert!(report.memory_layout.as_ref().unwrap().notes.contains(&warnings[0].format()));
         if sparks != 0 { assert_eq!(report.spark_expert_world(), sparks); }
     }
+
+    // TP2 now lacks rank one, and TP4 has no exact H128 cut. Neither
+    // constraint applies when every expert stays on the two cards.
+    use cuteafd_loader_placement::placement::OnboardSetting::{Auto, Layers};
+    std::fs::remove_dir_all(root.join(target).join("tp2-rank1"))?;
+    let input = crate::plan::open(&target_snapshot)?;
+    for ranks in [2, 4] {
+        for onboard in [Auto, Layers(40), Layers(12), Layers(0)] {
+            let mut options = v41_exl3_two_rtx(&manifest);
+            options.placement = ExpertPlacement::Sparks { ranks };
+            options.layout.as_mut().unwrap().onboard = Some(onboard);
+            let report = input.plan(&options)?;
+            let local = matches!(onboard, Auto | Layers(40));
+            assert_eq!(report.executable(), local, "{ranks} Sparks, {onboard:?}: {:?}", report.hints);
+            if local {
+                assert_eq!(report.onboard_layers, Some(40));
+                assert_eq!(report.spark_expert_world(), 0);
+            } else if ranks == 2 {
+                assert!(report.hints.iter().any(|h| h.what.contains("tp2-rank1")), "{:?}", report.hints);
+            }
+        }
+    }
     Ok(())
 }
 

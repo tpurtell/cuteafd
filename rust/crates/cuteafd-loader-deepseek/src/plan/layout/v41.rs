@@ -286,8 +286,15 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         [d, e, p] => SparkLinks::DualDecode([*d, *e, *p]),
         _ => anyhow::bail!("invalid V4.1 decode lane count {lanes}"),
     };
-    let mut sparks = spark_devices(report, model, input, options, SPARK, &working,
-        endpoints, &mut waste, &mut notes);
+    // Preserve the provisional encoder headroom, but only let the solved
+    // expert suffix below commit native rank manifest and geometry failures.
+    let mut sparks = if model.admits_expert_packages() && matches!(onboard, Onboard::Auto) {
+        spark_devices(&mut report.clone(), model, input, options, SPARK, &working,
+            endpoints, &mut Vec::new(), &mut Vec::new())
+    } else {
+        spark_devices(report, model, input, options, SPARK, &working,
+            endpoints, &mut waste, &mut notes)
+    };
     // Ready-resident owners and the two typed per-GPU reserves. The pool bytes
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
