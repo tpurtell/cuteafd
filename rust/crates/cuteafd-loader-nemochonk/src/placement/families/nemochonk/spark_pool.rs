@@ -1,15 +1,14 @@
-//! Spark expert pool sizing for uniform NemoChonk FITQ 2.0. Only the complete
+//! Spark expert pool sizing for NemoChonk FITQ 2.0. Only the complete
 //! inventory is executable. A capped proposal cannot change the serving mask.
 use super::{spark_weights, Inventory, NemoChonkConfig, WeightArenaLayout};
+use crate::families::nemochonk::weights::{spark_slot_bytes, Packed};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     expert_cache::{PlanarPoolKey, PlanarProjectionKind, StartupFillPlan, StartupLayerSpec},
     memory_layout::spark_arena_driver_overhead_bytes,
     tp_units::{fitq_expert_group, fitq_spark_split},
 };
-use cuteafd_loader_io::formats::{
-    exl3_storage::fitq_srow_header_bytes, fitq2::fitq2_marker_tile_bytes,
-};
+use cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes;
 use cuteafd_loader_placement::{
     formats::fitq2::fitq2_slot_tiers, placement::expert_cache::fitq2_spark_share_bytes_for_codes,
 };
@@ -79,6 +78,69 @@ pub struct SparkPool {
 pub struct Proposal {
     pub ranks: Vec<Rank>,
     pub card_only: BTreeSet<Expert>,
+}
+
+/// Compact layers are absent from the card fill plan. Use the physical
+/// pinned prefix and each rank's own widths, never its TP peer's price.
+pub(crate) fn reconcile_complete(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    pinned: usize,
+    facts: &super::p::Facts,
+    pool: Option<&SparkPool>,
+) -> Result<()> {
+    let mut caps = Vec::with_capacity(inv.sparks);
+    for rank in 0..inv.sparks {
+        let mut packed = Packed::default();
+        for layer in &inv.routed[pinned..] {
+            let staged = layer.spark[rank];
+            if layer.is_ragged {
+                let classes = layer
+                    .compact_spark
+                    .get(rank)
+                    .context("missing compact Spark classes")?;
+                ensure!(
+                    classes.bytes(cfg.moe.expert_latent_dim)? == staged.bytes(),
+                    "Spark {rank} compact slot charges disagree with layer {}",
+                    layer.sublayer
+                );
+            }
+            packed.extend(staged);
+        }
+        let id = format!("nemochonk.spark{rank}.experts.{pinned}");
+        let location = super::Location {
+            device: super::Device::Spark(rank as u8),
+            domain: super::Domain::Managed,
+        };
+        let allocation = facts
+            .allocations
+            .iter()
+            .find(|a| a.id == id && a.location == location)
+            .with_context(|| format!("missing {id}"))?;
+        let table = facts
+            .driver_page_tables
+            .iter()
+            .find(|t| t.backing == id && t.location == location)
+            .with_context(|| format!("missing driver mapping for {id}"))?;
+        let backing = WeightArenaLayout::spark_backing_bytes(packed.bytes())?;
+        ensure!(
+            allocation.bytes == backing
+                && table.mapped_bytes == backing
+                && table.model == super::DriverPageTableModel::Sm121Arena
+                && table.bytes() == spark_arena_driver_overhead_bytes(backing),
+            "{id}: Spark expert charges must match complete backing and driver tables"
+        );
+        caps.push(backing);
+    }
+    if let Some(pool) = pool {
+        let complete = pool.propose(&caps)?;
+        ensure!(
+            complete.card_only.is_empty()
+                && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
+            "NemoChonk Spark pool must retain complete residency"
+        );
+    }
+    Ok(())
 }
 
 impl SparkPool {
@@ -168,20 +230,11 @@ impl SparkPool {
                     if plane.resident == 0 {
                         // The card's own spec may already be TP-sharded. Use only
                         // its marker and the Spark rank's actual H128 width.
-                        let tile = fitq2_marker_tile_bytes(key.code_marker)
-                            .context("unknown Spark code")?;
-                        let rows = if key.projection == PlanarProjectionKind::Down {
-                            h
-                        } else {
-                            split.width
-                        };
-                        let bytes = (h / 16)
-                            .checked_mul(split.width / 16)
-                            .and_then(|v| v.checked_mul(tile))
-                            .and_then(|v| v.checked_add(rows.checked_mul(4)?))
-                            .context("Spark slot overflow")?;
-                        ensure!(bytes > 0 && bytes % 256 == 0, "unaligned Spark slot");
-                        plane.slot_bytes = bytes as u64;
+                        plane.slot_bytes = spark_slot_bytes(key, h, split.width)?;
+                        ensure!(
+                            plane.slot_bytes > 0 && plane.slot_bytes % 256 == 0,
+                            "unaligned Spark slot"
+                        );
                     }
                     *group.counts.entry((id, key)).or_default() += 1;
                     plane.resident += 1;

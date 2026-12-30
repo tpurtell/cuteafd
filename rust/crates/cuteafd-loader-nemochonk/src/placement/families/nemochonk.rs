@@ -3093,30 +3093,15 @@ pub fn admit_with_boundary(
                     sizing,
                     expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
                 });
-                // The pool prices full-width slots; it does not cover packages with compact layers yet (#1646).
+                // Compact layers have exact complete prices but no movable Spark slots.
                 let spark_pool = if inv.routed.iter().any(|l| l.is_ragged) {
                     None
                 } else {
-                    let pool = spark_pool::SparkPool::complete(
+                    Some(spark_pool::SparkPool::complete(
                         cfg, inv, &plan, &layer_specs, swap.ranking.as_ref(),
-                    )?;
-                    // The current loader must have full backing on every rank. Never
-                    // publish a proposed card-only assignment as confirmed ownership.
-                    let caps = (0..inv.sparks)
-                        .map(|rank| {
-                            let id = format!("nemochonk.spark{rank}.experts.{pinned_p}");
-                            solved.facts.allocations.iter().find(|a| a.id == id)
-                                .map(|a| a.bytes).with_context(|| format!("missing {id}"))
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    let complete = pool.propose(&caps)?;
-                    ensure!(
-                        complete.card_only.is_empty()
-                            && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
-                        "NemoChonk Spark expert charges must match complete backing"
-                    );
-                    Some(pool)
+                    )?)
                 };
+                spark_pool::reconcile_complete(cfg, inv, pinned_p, &solved.facts, spark_pool.as_ref())?;
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
                 let mut layers_iter = all_rtx_layers_by_card.into_iter();
                 let mut arenas_iter = arena_layouts.into_iter();

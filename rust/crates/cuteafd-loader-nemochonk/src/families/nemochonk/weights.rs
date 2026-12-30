@@ -2,6 +2,7 @@
 //! sizing (`original` BF16 vs opt-in `fp8-compact` MXFP8 W8A8), and LayerShard
 //! MXFP4 routed-expert slicing.
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::expert_cache::{PlanarPoolKey, PlanarProjectionKind};
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 use cuteafd_loader_placement::{
     families::deepseek_v41::{v41_exl3::V41Exl3Manifest, v41_exl3_residency::V41Exl3Layer},
@@ -976,6 +977,67 @@ pub fn slice_mxfp4_expert_bytes(
     Ok((kept / (intermediate as u128)) as u64)
 }
 
+/// Spark projection payload only. Rotations retain their fixed stride, even for
+/// zero-block shards, and are already charged in the staged arena.
+pub(crate) fn spark_slot_bytes(key: PlanarPoolKey, hidden: usize, width: usize) -> Result<u64> {
+    let tile = cuteafd_loader_io::formats::fitq2::fitq2_marker_tile_bytes(key.code_marker)
+        .context("unknown Spark code")?;
+    ensure!(hidden > 0 && hidden % 16 == 0 && width % 128 == 0, "invalid Spark slot geometry");
+    let rows = if key.projection == PlanarProjectionKind::Down { hidden } else { width };
+    let bytes = (hidden / 16)
+        .checked_mul(width / 16)
+        .and_then(|v| v.checked_mul(tile))
+        .and_then(|v| v.checked_add(rows.checked_mul(4)?))
+        .context("Spark slot overflow")?;
+    Ok(bytes as u64)
+}
+
+/// Complete Spark storage has no spare capacity. Classify by the actual local
+/// H128 count, including empty TP slices whose Down scale rows still exist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CompactSpark {
+    pub counts: BTreeMap<(PlanarPoolKey, usize), usize>,
+    fixed_bytes: u64,
+}
+
+impl CompactSpark {
+    fn from_staging(plan: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging) -> Result<Self> {
+        use cuteafd_loader_placement::formats::fitq2::RoutedProjectionKind;
+        ensure!(plan.spark && plan.is_ragged() && !plan.gated && plan.resident_experts.is_none(),
+            "expected complete compact Spark layer");
+        let mut slots = Self::default();
+        for p in &plan.projections {
+            let (projection, width) = match p.kind {
+                RoutedProjectionKind::Up => (PlanarProjectionKind::Up, p.local_shape[0]),
+                RoutedProjectionKind::Down => (PlanarProjectionKind::Down, p.local_shape[1]),
+                RoutedProjectionKind::Gate => anyhow::bail!("unexpected NemoChonk gate"),
+            };
+            ensure!(width % 128 == 0 && width <= plan.local_intermediate, "invalid compact Spark width");
+            let key = PlanarPoolKey { projection, code_marker: p.marker };
+            *slots.counts.entry((key, width / 128)).or_default() += 1;
+        }
+        // These stay expert-indexed. Headers, guards and internal padding
+        // belong to the layer, never to an individual width class.
+        slots.fixed_bytes = [
+            plan.matrix_bytes.input_signs, plan.matrix_bytes.output_signs,
+            plan.replicated_rotation_bytes, plan.srow_header_bytes, plan.empty_tier_guard_bytes,
+            plan.descriptor_bytes, plan.arena_alignment_bytes,
+        ].into_iter().try_fold(0u64, u64::checked_add).context("compact Spark metadata overflow")?;
+        Ok(slots)
+    }
+
+    pub fn bytes(&self, hidden: usize) -> Result<u64> {
+        let mut total = self.fixed_bytes;
+        for (&(key, blocks), &count) in &self.counts {
+            let width = blocks.checked_mul(128).context("compact Spark width overflow")?;
+            total = spark_slot_bytes(key, hidden, width)?.checked_mul(count as u64)
+                .and_then(|n| total.checked_add(n))
+                .context("compact Spark payload overflow")?;
+        }
+        Ok(total)
+    }
+}
+
 /// One routed MoE block's exact expert bytes: whole on 1 RTX, per-rank TP2 slices on 2 RTX
 /// (symmetric for uniform checkpoints, rank-asymmetric for ragged FITQ 2.0 layers),
 /// and balanced `LayerShard` slices on each Spark rank.
@@ -987,6 +1049,7 @@ pub struct RoutedLayer {
     pub rtx: [Packed; 2],
     pub is_ragged: bool,
     pub spark: Vec<Packed>,
+    pub(crate) compact_spark: Vec<CompactSpark>,
 }
 
 /// Build the per-layer routed-expert inventory from checkpoint headers alone.
@@ -1017,6 +1080,7 @@ pub fn routed_layers(
                 rtx: [Packed::default(), Packed::default()],
                 is_ragged: false,
                 spark: vec![Packed::default(); world],
+                compact_spark: Vec::new(),
             }
         })
         .collect();
@@ -1141,6 +1205,7 @@ pub fn routed_layers_exl3(
             rtx: [halves, halves],
             is_ragged: false,
             spark,
+            compact_spark: Vec::new(),
         });
     }
     Ok(layers)
@@ -1287,10 +1352,14 @@ pub fn routed_layers_fitq2(
             None => [Packed::default(), Packed::default()],
         };
         let mut spark = Vec::with_capacity(world);
+        let mut compact_spark = Vec::new();
         for (rank, map) in spark_plans.iter().enumerate() {
             let plan = map.get(&sublayer).with_context(|| {
                 format!("NemoChonk FITQ 2.0 Spark rank {rank}/{world} missing sublayer {sublayer}")
             })?;
+            if plan.is_ragged() {
+                compact_spark.push(CompactSpark::from_staging(plan)?);
+            }
             spark.push(pack_plan(plan));
         }
         layers.push(RoutedLayer {
@@ -1300,6 +1369,7 @@ pub fn routed_layers_fitq2(
             rtx,
             is_ragged: catalog.sublayer_is_ragged(sublayer),
             spark,
+            compact_spark,
         });
     }
     Ok(layers)
