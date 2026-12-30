@@ -886,6 +886,26 @@ fn admit_requested_expert_swap(
     Ok(admitted)
 }
 
+/// Solves placement from `sample`, taken with the card's expert programs loaded. Where `only_cache_uses_programs` and the
+/// start gets no expert cache, nothing uses them: they are released before anything is allocated, and placement is solved
+/// again as `off` from a new sample, so that their bytes go to the KV pool.
+fn place_and_release_unused_programs<S, T>(
+    sample: S,
+    requested: &recipe::ExpertSwapOptions,
+    only_cache_uses_programs: bool,
+    mut place: impl FnMut(&S, &recipe::ExpertSwapOptions) -> Result<T>,
+    has_cache: impl Fn(&T) -> bool,
+    release_and_sample: impl FnOnce(&S) -> Result<S>,
+) -> Result<(S, T)> {
+    let placed = place(&sample, requested)?;
+    if !only_cache_uses_programs || has_cache(&placed) {
+        return Ok((sample, placed));
+    }
+    let sample = release_and_sample(&sample)?;
+    let placed = place(&sample, &recipe::ExpertSwapOptions::default())?;
+    Ok((sample, placed))
+}
+
 pub(super) fn with_runtime<T>(
     request: Request<'_>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>,
@@ -1487,12 +1507,6 @@ pub(super) fn with_runtime<T>(
         peers.len(),
     )?;
     let refused = |r: p::Refusal| anyhow::anyhow!("NemoChonk placement refused: {r}");
-    let solve_budgets = budgets(
-        &inventory.gpus,
-        &spark_bytes,
-        host,
-        prefix.host_cache_headroom_bytes,
-    );
     let kv_dsa = resolved.kv.dsa;
     let base_settings = settings;
     let requested_swap = recipe::ExpertSwapOptions {
@@ -1501,7 +1515,16 @@ pub(super) fn with_runtime<T>(
         budget_bytes: args.engine.expert_static_budget_bytes,
         ranking: args.engine.load_expert_static_ranking()?,
     };
-    let mut run_solve = |next_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>| -> Result<_> {
+    let mut run_solve = |inventory: &RuntimeInventory,
+                         requested_swap: &recipe::ExpertSwapOptions,
+                         next_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>|
+     -> Result<_> {
+        let solve_budgets = budgets(
+            &inventory.gpus,
+            &spark_bytes,
+            host,
+            prefix.host_cache_headroom_bytes,
+        );
         let mut candidate = base_settings.clone();
         candidate.kv_tier_host = next_kv_tier_host;
         resolved.expert_swap_boundary = requested_swap.boundary;
@@ -1527,7 +1550,7 @@ pub(super) fn with_runtime<T>(
                 .as_deref()
                 .context("NemoChonk FITQ 2.0 expert paging requires RTX package directory")?;
             let routed_progs = routed_programs(&resolved);
-            let admitted = admit_requested_expert_swap(&mut resolved, &requested_swap, |swap| recipe::admit_with_boundary(
+            let admitted = admit_requested_expert_swap(&mut resolved, requested_swap, |swap| recipe::admit_with_boundary(
                 cfg,
                 fitq2_cat,
                 view,
@@ -1603,9 +1626,9 @@ pub(super) fn with_runtime<T>(
             .map_err(&solve_refused)
         }
     };
-    let initial = run_solve(kv_tier_host)?;
-    let spark_cfg = initial.0.clone();
-    let (kv_tier_host, (placed_cfg, inv, (settings, solved, no_onboard, vision_placement, placed, partial_cache)), mut spark_kv_plan) =
+    let place = |inventory: &RuntimeInventory, requested_swap: &recipe::ExpertSwapOptions| {
+        let initial = run_solve(inventory, requested_swap, kv_tier_host)?;
+        let spark_cfg = initial.0.clone();
         recipe::finalize_kv_tier_host_with_readmit(
             &spark_cfg,
             ranks,
@@ -1622,8 +1645,25 @@ pub(super) fn with_runtime<T>(
             kv_tier_host,
             initial,
             |(_, _, (_, solved, _, _, _, _))| solved,
-            run_solve,
-        )?;
+            |next| run_solve(inventory, requested_swap, next),
+        )
+    };
+    let (inventory, placed) = place_and_release_unused_programs(
+        inventory,
+        &requested_swap,
+        partial_only_zero_pin,
+        place,
+        |(_, (_, _, (.., partial_cache)), _)| partial_cache.is_some(),
+        |loaded| {
+            preloaded_trunk_exl3.fill_with(|| None);
+            let mut released = RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |_| Ok(()))?;
+            for (gpu, before) in released.gpus.iter_mut().zip(&loaded.gpus) {
+                gpu.module_bytes = before.module_bytes.saturating_sub(gpu.free_bytes.saturating_sub(before.free_bytes));
+            }
+            Ok(released)
+        },
+    )?;
+    let (kv_tier_host, (placed_cfg, inv, (settings, solved, no_onboard, vision_placement, placed, partial_cache)), mut spark_kv_plan) = placed;
     let _ = no_onboard;
     // From here on every owner reads the chosen split.
     let cfg = &placed_cfg;
@@ -6530,6 +6570,49 @@ mod tests {
                 })?;
                 assert_eq!(admitted.partial_expert_cache.is_some(), budget_bytes.is_none());
                 assert_eq!((resolved.expert_swap_boundary, resolved.expert_prefill_on_card), admits, "{mode_flag}");
+            }
+
+            // 4. Programs loaded for the cache alone: a start that falls back releases them, and its KV pool is the one of
+            //    `off` with those bytes free. A start with a cache keeps them, and so does one whose pinned layers may use them.
+            let (free, programs) = (40u64 << 30, 2u64 << 30);
+            let place = |resolved: &mut Resolved, free: u64, swap: &recipe::ExpertSwapOptions| {
+                let (mut settings, mut budgets) = (make_settings(), make_budgets());
+                // The KV pool takes what the card has, except in the case that is to get a cache.
+                if !swap.boundary.is_enabled() || swap.budget_bytes.is_some() {
+                    settings.pool = None;
+                }
+                budgets[0].baseline = p::Baseline::Sampled { free, phase: p::Phase::Load, source: "test".into() };
+                admit_requested_expert_swap(resolved, swap, |swap| recipe::admit_with_boundary(
+                    &cfg, &cat, &view, &inv, settings, budgets, ExpertTileOrder::InputMajor, swap,
+                    |rows| workspace::rtx_exl3_workspace_parts_for_backend(
+                        &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64, &inv.routed_backend,
+                        cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
+                    ),
+                ))
+            };
+            let pool = |free| place(&mut resolved.clone(), free, &Default::default()).map(|off| off.solved.pool_tokens);
+            let (loaded, released) = (pool(free - programs)?, pool(free)?);
+            assert!(loaded < released, "{mode_flag}: {loaded} and {released} tokens");
+            for (budget_bytes, only_cache_uses_programs, releases) in
+                [(Some(1024), true, true), (None, true, false), (Some(1024), false, false)]
+            {
+                let label = format!("{mode_flag} {budget_bytes:?} {only_cache_uses_programs}");
+                let (left, admitted) = place_and_release_unused_programs(
+                    free - programs,
+                    &recipe::ExpertSwapOptions { budget_bytes, ..requested.clone() },
+                    only_cache_uses_programs,
+                    |&free, swap| place(&mut resolved, free, swap),
+                    |admitted| admitted.partial_expert_cache.is_some(),
+                    |_| Ok(free),
+                )?;
+                assert_eq!(admitted.partial_expert_cache.is_some(), budget_bytes.is_none(), "{label}");
+                assert_eq!(left == free, releases, "{label}");
+                let (tokens, admits) = match budget_bytes {
+                    None => (262_144, (boundary, ExpertPrefillOnCard::All)),
+                    Some(_) => (if releases { released } else { loaded }, (ExpertSwapBoundary::Off, ExpertPrefillOnCard::None)),
+                };
+                assert_eq!(admitted.solved.pool_tokens, tokens, "{label}");
+                assert_eq!((resolved.expert_swap_boundary, resolved.expert_prefill_on_card), admits, "{label}");
             }
             let mut unsplit = installed_admitted;
             unsplit.partial_expert_cache.as_mut().unwrap().split.prefill = None;
