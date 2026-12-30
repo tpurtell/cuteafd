@@ -19,6 +19,7 @@ use super::console;
 use crate::shared::loop_abort::LoopAbort;
 use crate::shared::qwen::scheduler::Prompt;
 use crate::shared::serve::lanes;
+use crate::shared::token_io::{RowSelect, SelectBatch, TracedSelectBatch};
 
 #[cfg(test)]
 pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
@@ -2076,17 +2077,26 @@ impl SamplingPlan {
     }
 }
 
-/// One member's sampling inputs for a round, resolved from `Active` by the
-/// caller so the planner itself is a pure function of its arguments.
+/// Kernel tests supply their own masks without a live grammar.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct SamplingMember {
     pub params: cuteafd_core::TargetSamplingParams,
     pub base_position: u64,
-    /// Per row: the grammar mask, or `None` when the grammar allows every
-    /// token. `needs_mask` is a per-row property, so it decides that row's
-    /// `NO_MASK` flag — a constrained request whose grammar is exhausted on a
-    /// later row must not have the previous row's grammar applied to it.
     pub row_masks: Vec<Option<Vec<u32>>>,
+}
+
+#[cfg(test)]
+pub fn build_target_sampling_plan(members: &[SamplingMember], inputs: &[Vec<u32>]) -> Result<SamplingPlan> {
+    ensure!(members.len() == inputs.len(), "sampling member count differs");
+    let mut batch = SelectBatch::default();
+    for (meta, input) in members.iter().zip(inputs) {
+        ensure!(meta.row_masks.len() == input.len(), "sampling row masks differ from the member's rows");
+        batch.rows.extend(meta.row_masks.iter().enumerate().map(|(index, mask)| RowSelect {
+            sampling: meta.params, position: meta.base_position + index as u64, mask: mask.clone(), logprob: false,
+        }));
+    }
+    sampling_plan(batch)
 }
 
 /// Build the per-row parameter blocks and routes for one round.
@@ -2112,56 +2122,38 @@ pub struct SamplingMember {
 /// publish a token that the host then has to remember to ignore. The CPU
 /// re-sample reads the *planned* parameters, which are kept separately, not
 /// these.
-pub fn build_target_sampling_plan(members: &[SamplingMember], inputs: &[Vec<u32>],
-) -> Result<SamplingPlan> {
+fn sampling_plan(batch: SelectBatch) -> Result<SamplingPlan> {
     let mut plan = SamplingPlan {
         rows: Vec::new(), greedy: Vec::new(), route: Vec::new(), mask: Vec::new(),
         params: Vec::new(), position: Vec::new(),
     };
-    for (meta, input) in members.iter().zip(inputs) {
-        let params = meta.params;
-        ensure!(
-            meta.row_masks.len() == input.len(),
-            "sampling row masks differ from the member's rows"
-        );
-        for index in 0..input.len() {
-            let greedy = params.is_greedy();
-            let output_row = u32::try_from(plan.rows.len()).context("sampled row index overflow")?;
-            let needs_mask = meta.row_masks[index].is_some();
-            let route = sampling_route(params);
-            // `STRICT_FINITE` is set for greedy rows only. Greedy/constrained
-            // rows are checked over the whole row before the mask test
-            // (`scores.rs::argmax`). A stochastic row — masked or not — is
-            // permissive: a masked non-finite value is legal and unread,
-            // matching the CPU arbiter (`target_sampling.rs:430-436`) and
-            // design §4.1/§12.6/D9. `needs_mask` is deliberately NOT part of
-            // this condition (chunk 5b F1 alignment to the reference).
-            let mut flags = 0u32;
-            if greedy {
-                flags |= cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_STRICT_FINITE;
-            }
-            if greedy {
-                flags |= cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_GREEDY;
-            }
-            let mask_row = if needs_mask {
-                output_row
-            } else {
-                flags |= cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_NO_MASK;
-                cuteafd_ffi::CUTEAFD_V41_SAMPLER_NO_MASK_ROW
-            };
-            let row = if route.device_served() {
-                target_sampling_row(params, meta.base_position + index as u64, mask_row,
-                    flags, output_row)
-            } else {
-                fallback_sampling_row(meta.base_position + index as u64, output_row)
-            };
-            plan.rows.push(TargetSamplingRowRequest { row, greedy });
-            plan.greedy.push(greedy);
-            plan.route.push(route);
-            plan.mask.push(meta.row_masks[index].clone());
-            plan.params.push(params);
-            plan.position.push(meta.base_position + index as u64);
-        }
+    for RowSelect { sampling: params, position, mask, logprob } in batch.rows {
+        ensure!(!logprob, "V4.1 sampling does not return log probabilities");
+        let greedy = params.is_greedy();
+        let output_row = u32::try_from(plan.rows.len()).context("sampled row index overflow")?;
+        let route = sampling_route(params);
+        // Greedy checks the entire row before masking. Stochastic selection
+        // ignores masked non-finites just like the CPU sampler.
+        let mut flags = if greedy {
+            cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_STRICT_FINITE | cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_GREEDY
+        } else { 0 };
+        let mask_row = if mask.is_some() {
+            output_row
+        } else {
+            flags |= cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_NO_MASK;
+            cuteafd_ffi::CUTEAFD_V41_SAMPLER_NO_MASK_ROW
+        };
+        let row = if route.device_served() {
+            target_sampling_row(params, position, mask_row, flags, output_row)
+        } else {
+            fallback_sampling_row(position, output_row)
+        };
+        plan.rows.push(TargetSamplingRowRequest { row, greedy });
+        plan.greedy.push(greedy);
+        plan.route.push(route);
+        plan.mask.push(mask);
+        plan.params.push(params);
+        plan.position.push(position);
     }
     Ok(plan)
 }
@@ -2220,32 +2212,23 @@ fn target_sampling_row(params: cuteafd_core::TargetSamplingParams, position: u64
     }
 }
 
-/// Fill the host mask arena: exactly one `ceil(vocab/32)`-word row per batch
-/// row, indexed by row ordinal, so `mask_row == row` is the only mapping.
-///
-/// `row_masks[member][index]` is that row's grammar mask, or `None` when the
-/// grammar allows every token. A `None` row's arena slice stays zero and is
-/// never read (the plan marks it `NO_MASK`), so it can never inherit a
-/// neighbour's grammar.
-///
-/// The §5.3 remainder rule (clear every bit `>= vocab` of the final word) is
-/// applied by [`TargetSamplingWave::upload`] immediately before the H2D copy.
+#[cfg(test)]
 pub fn build_sampling_masks(row_masks: &[Vec<Option<Vec<u32>>>], arena: &mut [u32]) -> Result<()> {
-    let words_per_row = VOCAB.div_ceil(32);
-    let rows: usize = row_masks.iter().map(Vec::len).sum();
-    ensure!(arena.len() >= rows * words_per_row, "grammar mask arena is too small");
-    let mut row = 0usize;
-    for member in row_masks {
-        for mask in member {
-            if let Some(mask) = mask {
-                ensure!(mask.len() == words_per_row, "grammar mask extent differs");
-                let start = row * words_per_row;
-                arena[start..start + words_per_row].copy_from_slice(mask);
-            }
-            row += 1;
+    stage_masks(row_masks.iter().flatten().map(Option::as_deref), arena)
+}
+
+/// Preserve the global row ordinal even for unmasked and host fallback rows.
+/// Their slots stay zeroed. The wave clears padding bits before upload.
+fn stage_masks<'a>(masks: impl Iterator<Item = Option<&'a [u32]>>, arena: &mut [u32]) -> Result<()> {
+    let words = VOCAB.div_ceil(32);
+    let mut slots = arena.chunks_exact_mut(words);
+    for mask in masks {
+        let slot = slots.next().context("grammar mask arena is too small")?;
+        if let Some(mask) = mask {
+            ensure!(mask.len() == words, "grammar mask extent differs");
+            slot.copy_from_slice(mask);
         }
     }
-    ensure!(row == rows, "grammar mask arena row count differs");
     Ok(())
 }
 
@@ -2389,74 +2372,36 @@ impl SamplingRound {
     }
 }
 
-/// Build the per-row plan and the host mask arena for a device-selected round,
-/// returning raw-mask Phase 0 summaries (`all_masks_none`, and `forced_tokens`
-/// when `want_forced_trace` is true) before `StopPolicy` stop masking.
-///
-/// `trace` mirrors the commit-side `cuteafd::logit_trace` gate so both sides
-/// agree on which rows are downloaded.
+/// Both terminal paths draw at the emitted-token index and mask EOS 1.
+/// Keep mask failures request-local so the drained lane can retry siblings.
+fn push_verify_rows(batch: &mut TracedSelectBatch, request: &Active<'_>, input: &[u32]) -> Result<()> {
+    let base = batch.batch.rows.len();
+    batch.push_sequence_with_stop(request.job.sampling, request.constraint.as_ref(), input,
+        request.generated as u64, VOCAB, &[1], request.generated, request.job.stop_policy())
+        .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?;
+    let rows = &batch.batch.rows[base..];
+    if rows.len() != input.len() || rows.iter().filter_map(|r| r.mask.as_ref()).any(|m| m.len() != VOCAB.div_ceil(32)) {
+        return Err(crate::shared::serve::RequestFailure::new(request.id(), "sampling member mask extent differs").into());
+    }
+    Ok(())
+}
+
 fn build_sampling_round<'a>(active: &[Option<Active<'a>>], members: &[usize],
     inputs: &[Vec<u32>], trace: bool, want_forced_trace: bool,
 ) -> Result<(SamplingRound, Vec<bool>, Vec<Vec<Option<u32>>>)> {
-    let mut resolved: Vec<SamplingMember> = Vec::with_capacity(members.len());
-    let mut all_masks_none = Vec::with_capacity(members.len());
-    let mut forced_tokens = if want_forced_trace {
-        Vec::with_capacity(members.len())
-    } else {
-        Vec::new()
-    };
+    ensure!(members.len() == inputs.len(), "sampling member count differs");
+    let mut batch = TracedSelectBatch::new(want_forced_trace);
     for (&slot, input) in members.iter().zip(inputs) {
-        let request = active[slot].as_ref().unwrap();
-        let mut row_masks = match request.constraint.as_ref() {
-            Some(constraint) => constraint.prepare_verification_masks(input)
-                .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
-            None => vec![None; input.len()],
-        };
-        all_masks_none.push(row_masks.iter().all(Option::is_none));
-        if want_forced_trace {
-            forced_tokens.push(
-                row_masks
-                    .iter()
-                    .map(|m| {
-                        m.as_deref()
-                            .and_then(|mask| crate::shared::constraints::single_allowed_token(mask, VOCAB))
-                    })
-                    .collect(),
-            );
-        }
-        let policy = request.job.stop_policy();
-        if policy.any_row_logit_masked(request.generated, input.len()) {
-            for (j, mask) in row_masks.iter_mut().enumerate() {
-                *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
-            }
-        }
-        // These extents still have an owning request, before any kernel reads
-        // the packed arena. Aggregate output extents below remain round faults.
-        if row_masks.len() != input.len() || row_masks.iter().flatten().any(|mask| mask.len() != VOCAB.div_ceil(32)) {
-            return Err(crate::shared::serve::RequestFailure::new(request.id(), "sampling member mask extent differs").into());
-        }
-        resolved.push(SamplingMember {
-            params: request.job.sampling,
-            base_position: request.generated as u64,
-            row_masks,
-        });
+        push_verify_rows(&mut batch, active[slot].as_ref().unwrap(), input)?;
     }
-    let plan = build_target_sampling_plan(&resolved, inputs)?;
-    let rows: usize = inputs.iter().map(Vec::len).sum();
+    let (batch, all_masks_none, forced_tokens) = batch.into_parts();
+    let plan = sampling_plan(batch)?;
+    let rows = plan.rows.len();
     let mut arena = vec![0u32; rows * VOCAB.div_ceil(32)];
-    // Only the rows the device will actually read are staged. A fallback row is
-    // already `NO_MASK` in the plan, so its arena slice stays zero and the
-    // upload skips it; clearing it here as well keeps the mapping explicit.
-    let row_masks: Vec<Vec<Option<Vec<u32>>>> = resolved.iter().enumerate()
-        .map(|(member, meta)| {
-            meta.row_masks.iter().enumerate().map(|(index, mask)| {
-                let global = resolved[..member].iter().map(|m| m.row_masks.len()).sum::<usize>()
-                    + index;
-                if plan.planned_fallback(global) { None } else { mask.clone() }
-            }).collect()
-        })
-        .collect();
-    build_sampling_masks(&row_masks, &mut arena)?;
+    // Keep fallback masks in the plan for host selection only.
+    stage_masks(plan.mask.iter().enumerate().map(|(row, mask)| {
+        if plan.planned_fallback(row) { None } else { mask.as_deref() }
+    }), &mut arena)?;
     let trace_rows = if trace { (0..rows).collect() } else { Vec::new() };
     Ok((SamplingRound { plan, arena, trace_rows }, all_masks_none, forced_tokens))
 }
@@ -3278,48 +3223,25 @@ fn verify_commit_member_traced<'r>(
     round: Option<&'r SamplingRound>,
     want_forced_trace: bool,
 ) -> Result<(std::borrow::Cow<'r, [u32]>, cuteafd_core::GreedyVerification, bool, Vec<Option<u32>>)> {
-    let params = request.job.sampling;
-    let base_position = request.generated as u64;
     let policy = request.job.stop_policy();
     let mut all_masks_none = true;
     let mut forced_tokens = Vec::new();
     let selected = select_routed(next, round, offset, offset, input.len(), || {
-        let state = request.constraint.as_ref();
-        let mut row_masks = match state {
-            Some(state) => state
-                .prepare_verification_masks(input)
-                .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
-            None => vec![None; input.len()],
-        };
-        all_masks_none = row_masks.iter().all(Option::is_none);
-        if want_forced_trace {
-            forced_tokens = row_masks
-                .iter()
-                .map(|m| {
-                    m.as_deref()
-                        .and_then(|mask| crate::shared::constraints::single_allowed_token(mask, VOCAB))
-                })
-                .collect();
-        }
-        if policy.any_row_logit_masked(request.generated, input.len()) {
-            for (j, mask) in row_masks.iter_mut().enumerate() {
-                *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
-            }
-        }
-        if params.is_greedy() && row_masks.iter().all(Option::is_none) {
+        let mut batch = TracedSelectBatch::new(want_forced_trace);
+        push_verify_rows(&mut batch, request, input)?;
+        let (batch, raw_none, mut raw_forced) = batch.into_parts();
+        all_masks_none = raw_none[0];
+        forced_tokens = raw_forced.pop().unwrap_or_default();
+        if request.job.sampling.is_greedy() && batch.rows.iter().all(|row| row.mask.is_none()) {
             return Ok(next.best[offset..offset + input.len()].to_vec());
         }
-        row_masks
-            .iter()
-            .enumerate()
-            .map(|(index, mask)| {
-                if params.is_greedy() {
-                    next.select(offset + index, mask.as_deref())
-                } else {
-                    next.sample(offset + index, mask.as_deref(), params, base_position + index as u64)
-                }
-            })
-            .collect()
+        batch.rows.iter().enumerate().map(|(index, row)| {
+            if row.sampling.is_greedy() {
+                next.select(offset + index, row.mask.as_deref())
+            } else {
+                next.sample(offset + index, row.mask.as_deref(), row.sampling, row.position)
+            }
+        }).collect()
     })?;
     let decision = cuteafd_core::verify_dspark_greedy_policy(
         input,
@@ -5267,7 +5189,23 @@ mod loop_abort_tests {
         assert_eq!(round_sampling_path(true, &active_slots, &[0], false), RoundSamplingPath::DeviceSampled);
         assert_eq!(round_sampling_path(false, &active_slots, &[0], false), RoundSamplingPath::CpuFallback);
         // Build a sampling round crossing min_tokens=3: rows 0, 1 masked (indices 1, 2); row 2 unmasked (index 3).
-        let (round, _, _) = build_sampling_round(&active_slots, &[0], &[vec![65, 66, 67]], false, false).unwrap();
+        let (mut fallback, _rx_fallback) = active_with_stop(&dir, 16, false, 9, shipped());
+        fallback.generated = 7;
+        fallback.job.sampling = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(300), 0.05, 42).unwrap();
+        let [greedy] = active_slots;
+        let (round, raw_none, forced) = build_sampling_round(&[greedy, Some(fallback)], &[0, 1],
+            &[vec![65, 66, 67], vec![79, 80]], false, true).unwrap();
+        assert_eq!(raw_none, [true, true], "stop masks are not grammar constraints");
+        assert_eq!(forced, [vec![None; 3], vec![None; 2]]);
+        assert_eq!(round.plan.position, [1, 2, 3, 7, 8]);
+        let words = VOCAB.div_ceil(32);
+        assert_eq!(&round.arena[..words], round.plan.mask[0].as_deref().unwrap());
+        for row in 3..5 {
+            assert!(round.plan.planned_fallback(row));
+            assert_eq!(round.plan.params[row].seed(), 42);
+            assert_eq!(round.plan.mask[row].as_ref().unwrap()[0] & (1 << 1), 0);
+            assert!(round.arena[row * words..(row + 1) * words].iter().all(|&w| w == 0));
+        }
         assert!(round.plan.mask[0].is_some());
         assert!(round.plan.mask[1].is_some());
         assert!(round.plan.mask[2].is_none());
@@ -5623,7 +5561,7 @@ mod loop_abort_tests {
                 }
 
                 // Build SamplingRound (same production mask builder) and verify cached frontier mask reuse.
-                let (sampling_round, _raw_none, _raw_forced) =
+                let (sampling_round, raw_none, raw_forced) =
                     build_sampling_round(&active, &members, &inputs, false, true).unwrap();
 
                 let mut score_rows = Vec::new();
@@ -5639,8 +5577,15 @@ mod loop_abort_tests {
                 let mut outcomes = Vec::new();
                 for (m_idx, (&slot, input)) in members.iter().zip(&inputs).enumerate() {
                     let req = active[slot].as_ref().unwrap();
-                    let (_selected, decision, _all_none, _forced) =
+                    let (_selected, decision, all_none, forced) =
                         verify_commit_member_traced(req, input, &scores, offset, None, true).unwrap();
+                    assert_eq!(raw_none[m_idx], all_none);
+                    assert_eq!(raw_forced[m_idx], forced);
+                    for j in 0..input.len() {
+                        let row = &sampling_round.plan.rows[offset + j].row;
+                        assert_eq!(row.position, (req.generated + j) as u64);
+                        assert_eq!(row.seed, req.job.sampling.seed());
+                    }
                     // Verify finishing-frontier mask cached in SamplingRound equals prepare_verification_mask_row!
                     let frontier = offset + decision.accepted_inputs as usize - 1;
                     let row_in_round = frontier - offset;
@@ -5791,6 +5736,12 @@ mod loop_abort_tests {
 
         let req1_id = req1.id();
         let mut active: Vec<Option<Active<'static>>> = vec![Some(req1), Some(req2)];
+
+        // The pre-launch terminal must preserve attribution even after a
+        // healthy sibling's rows have been added to the shared batch.
+        let err = build_sampling_round(&active, &[1, 0], &[vec![65], vec![65]], false, true)
+            .err().expect("invalid grammar reached sampled launch");
+        assert_eq!(err.downcast_ref::<crate::shared::serve::RequestFailure>().unwrap().id, req1_id);
 
         // Build scores for a 2-request CPU-fallback round (round = None).
         let make_row = |top: usize| -> Vec<f32> {
