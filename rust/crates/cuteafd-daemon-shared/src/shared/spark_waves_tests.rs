@@ -413,6 +413,8 @@ struct World {
     hold: AtomicBool,
     /// Milliseconds the worker is off its core in its next look at the Sparks.
     stall_ms: AtomicU32,
+    /// Looks at a card's word.
+    looks: AtomicUsize,
 }
 
 impl World {
@@ -421,7 +423,8 @@ impl World {
             posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]), fail_post: None, fail_poll: None, stall_poll: None,
             released: AtomicBool::new(false), polls: AtomicUsize::new(0),
             stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD],
-            decode: Mutex::default(), finished: Mutex::default(), hold: AtomicBool::new(false), stall_ms: AtomicU32::new(0) })
+            decode: Mutex::default(), finished: Mutex::default(), hold: AtomicBool::new(false), stall_ms: AtomicU32::new(0),
+            looks: AtomicUsize::new(0) })
     }
     fn load(&self, counter: Counter) -> u32 { self.words[counter.offset(self.slots) / 4].load(Ordering::Acquire) }
     fn store(&self, counter: Counter, value: u32) { self.words[counter.offset(self.slots) / 4].store(value, Ordering::Release) }
@@ -432,7 +435,10 @@ struct FakeWave { sequence: u32, slot: usize, polls: usize }
 
 impl Backend for Fake {
     type Wave = FakeWave;
-    fn counter(&self, counter: Counter) -> u32 { self.world.load(counter) }
+    fn counter(&self, counter: Counter) -> u32 {
+        self.world.looks.fetch_add(usize::from(matches!(counter, Counter::CardDone { .. })), Ordering::Relaxed);
+        self.world.load(counter)
+    }
     fn post(&mut self, job: Job) -> Result<FakeWave> {
         if self.world.fail_post == Some(job.sequence) { anyhow::bail!("injected post failure"); }
         let mut occupied = self.world.occupied.lock().unwrap();

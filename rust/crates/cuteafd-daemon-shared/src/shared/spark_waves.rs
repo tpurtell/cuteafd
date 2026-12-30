@@ -1060,7 +1060,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
             let mut progressed = false;
             let mut closed = false;
             let empty = queued.is_empty() && inflight.is_empty();
-            if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
+            if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN.max(finish.linger())) {
                 // Nothing outstanding: block until the engine sends, and look for a card that isn't done yet now and then.
                 let command = match finish.nap() {
                     Some(nap) => match inbox.recv_timeout(nap) {
@@ -1150,7 +1150,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                             received_us = (done.times.received * 1e6) as u64, "spark exchange wave");
                     }
                     progressed = true;
-                }
+                } else { finish.unanswered(front.info.sequence); }
             }
             let empty = queued.is_empty() && inflight.is_empty();
             if closed {
@@ -1677,7 +1677,7 @@ impl<T: Transport> Backend for Native<T> {
     fn finished(&mut self, closed: &Finished) {
         crate::shared::experts::cache::route_observer::CACHE_STATS.finished(closed);
         if let Some(observer) = &self.route_observer { observer.finished(closed); }
-        if let Some(trace) = crate::shared::experts::cache::trace::get() { trace.finished(closed.sequence, closed.wave.finish); }
+        if let Some(trace) = crate::shared::experts::cache::trace::get() { trace.finished(closed); }
     }
 
     fn publish(&mut self, sequence: u32) {

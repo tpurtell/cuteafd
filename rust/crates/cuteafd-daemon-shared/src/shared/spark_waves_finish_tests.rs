@@ -1,7 +1,7 @@
 //! When card and Sparks were done, as the real worker finds out (#1667). The test plays the card's stream and the
 //! Sparks. A loaded machine can take the worker off its core at any time, which must cost a time and never the order.
 use super::*;
-use crate::shared::experts::cache::WaveRouteObserver;
+use crate::shared::experts::cache::{finish::Told, WaveRouteObserver};
 use cuteafd_core::expert_balance::{Finish, Observation};
 
 const MS: Duration = Duration::from_millis(1);
@@ -70,13 +70,15 @@ fn the_side_that_is_last_is_told_also_in_the_last_layer() {
                 std::thread::sleep(MS / 4);
                 engine.card_done(sequence, slot, 0);
             }
-            match engine.finished(sequence as usize).wave.finish {
-                Finish::Both { card_ns, spark_ns } => {
+            let closed = engine.finished(sequence as usize);
+            match closed.wave.finish {
+                Finish::Both { card_ns, spark_ns } if closed.told != Told::Tied => {
                     assert_eq!(card_ns > spark_ns, card_last, "wave {sequence}: card {card_ns}, Sparks {spark_ns}");
                     assert!(spark_ns > 2_000_000);
                     known[usize::from(card_last)] += 1;
                 }
-                finish => assert_eq!(finish, Finish::Missing),
+                // Overdue: the test itself was off its core before it let the card finish.
+                _ => assert!(matches!(closed.told, Told::Tied | Told::Unordered | Told::Overdue), "{closed:?}"),
             }
         }
     });
@@ -85,11 +87,43 @@ fn the_side_that_is_last_is_told_also_in_the_last_layer() {
     assert!(known[0] > 0 && known[1] > 0, "{known:?}");
 }
 
+/// After a step's last landing the worker looks without a sleep, then with sleeps, and not at all once the card is done.
+#[test]
+fn the_worker_lingers_for_the_last_card_and_then_sleeps() {
+    let (mut lingering, mut sleeping, mut done) = (0, usize::MAX, usize::MAX);
+    let (result, _) = with_worker(World::new(2), |engine| {
+        let looks = |engine: &Engine, after: Duration, long: Duration| {
+            let spin = |time: Duration| { let from = Instant::now(); while from.elapsed() < time { std::hint::spin_loop(); } };
+            spin(after);
+            let before = engine.world.looks.load(Ordering::Relaxed);
+            spin(long);
+            engine.world.looks.load(Ordering::Relaxed) - before
+        };
+        let us = Duration::from_micros;
+        // The best of many: a loaded machine can disturb any one.
+        for sequence in 1..=2_000 {
+            let slot = engine.send(sequence, wave(3, 4));
+            wait(engine.world, Counter::Landed, sequence).unwrap();
+            lingering = lingering.max(looks(engine, us(50), us(100)));
+            sleeping = sleeping.min(looks(engine, us(300), us(500)));
+            engine.card_done(sequence, slot, 0);
+            engine.finished(sequence as usize);
+            done = done.min(looks(engine, us(200), us(200)));
+            if lingering > 20 && sleeping <= 50 && done == 0 { break; }
+        }
+    });
+    result.unwrap();
+    eprintln!("looks: lingering {lingering} in 100 us, sleeping {sleeping} in 500 us, done {done}");
+    // Sleeps of 10 us allow at most 10 looks in 100 us.
+    assert!(lingering > 20 && sleeping <= 50 && done == 0);
+}
+
 #[test]
 fn a_worker_off_its_core_while_both_finish_reports_no_order() {
     let (result, finished) = with_worker(World::new(1), |engine| {
         engine.hold(true);
         engine.send(1, wave(3, 4));
+        std::thread::sleep(MS);
         engine.world.stall_ms.store(30, Ordering::Release);
         while engine.world.stall_ms.load(Ordering::Acquire) != 0 { std::thread::yield_now(); }
         engine.card_done(1, 0, 0);
@@ -97,7 +131,49 @@ fn a_worker_off_its_core_while_both_finish_reports_no_order() {
         engine.finished(1);
     });
     result.unwrap();
-    assert_eq!(finished[0].wave.finish, Finish::Missing);
+    assert_eq!((finished[0].wave.finish, finished[0].told), (Finish::Missing, Told::Unordered));
+}
+
+/// The card was done before the worker even posted the wave, and the worker was off its core while a card that was last
+/// finished: the times are only bounds, the order is certain.
+#[test]
+fn a_late_worker_still_tells_a_certain_order() {
+    let mut bounded = [0; 2];
+    let (result, _) = with_worker(World::new(2), |engine| {
+        // A loaded machine can spoil a round, but no round may tell a wrong order.
+        for round in 0..200 {
+            let first = round * 4 + 1;
+            engine.hold(true);
+            let slot = (first as usize - 1) % 2;
+            engine.card_done(first, slot, 0);
+            engine.send(first, wave(3, 4));
+            std::thread::sleep(2 * MS);
+            engine.hold(false);
+            let early = engine.finished(2 * round as usize + 1);
+            let slot = engine.send(first + 1, wave(3, 4));
+            wait(engine.world, Counter::Landed, first + 1).unwrap();
+            // Another wave is out, in whose poll the worker loses its core.
+            engine.hold(true);
+            engine.send(first + 2, None);
+            engine.world.stall_ms.store(20, Ordering::Release);
+            while engine.world.stall_ms.load(Ordering::Acquire) != 0 { std::thread::yield_now(); }
+            engine.card_done(first + 1, slot, 0);
+            let late = engine.finished(2 * round as usize + 2);
+            engine.hold(false);
+            engine.send(first + 3, None);
+            wait(engine.world, Counter::Landed, first + 3).unwrap();
+            for (closed, card_last) in [(early, false), (late, true)] {
+                match closed.wave.finish {
+                    Finish::Both { card_ns, spark_ns } if card_ns != spark_ns => assert_eq!(card_ns > spark_ns, card_last, "{closed:?}"),
+                    _ => {}
+                }
+                bounded[usize::from(card_last)] += usize::from(closed.told == Told::Bounded);
+            }
+            if bounded[0] > 0 && bounded[1] > 0 { break; }
+        }
+    });
+    result.unwrap();
+    assert!(bounded[0] > 0 && bounded[1] > 0, "{bounded:?}");
 }
 
 /// The slot's word still holds an older sequence, or gets it late, also across the wraparound.
@@ -126,8 +202,9 @@ fn an_old_waves_word_is_never_taken_for_the_slots_new_wave() {
             }
         });
         result.unwrap();
-        assert!(finished.iter().any(|closed| matches!(closed.wave.finish, Finish::NoSparkRoute { card_ns } if card_ns > 1_500_000)));
-        assert!(finished.iter().all(|closed| !matches!(closed.wave.finish, Finish::Both { .. })));
+        for closed in finished {
+            assert!(matches!(closed.wave.finish, Finish::Missing | Finish::NoSparkRoute { card_ns: 1_500_000.. }), "{closed:?}");
+        }
     }
 }
 
@@ -155,7 +232,7 @@ fn with_two_cards_the_later_one_counts_and_one_alone_is_not_enough() {
     for closed in &finished[..2] {
         assert!(matches!(closed.wave.finish, Finish::Missing | Finish::NoSparkRoute { card_ns: 1_500_000.. }), "{closed:?}");
     }
-    assert_eq!((finished[2].wave.finish, finished[2].overdue), (Finish::Missing, true));
+    assert_eq!((finished[2].wave.finish, finished[2].told), (Finish::Missing, Told::Overdue));
 }
 
 /// Whatever ends the worker, a wave still open is reported without a time, and once. A wave that isn't watched

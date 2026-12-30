@@ -6,6 +6,11 @@
 //! is an interval, from its last look without the word to its first look with it. The Sparks are done when the worker
 //! publishes the landing, which is what the card waits for.
 //!
+//! Where that interval is long (the worker came late or was off its core), the order of the two is often certain all the
+//! same. Then the observation says so with the end of the interval that is nearer to the landing: the distance between
+//! card and Sparks is too small, but never on the wrong side. Leaving such waves out would favour one side, as a pause of
+//! the worker delays its landings.
+//!
 //! [`Waves::card_done`]: crate::shared::spark_waves::Waves::card_done
 
 use crate::shared::experts::pull::now_ns;
@@ -17,7 +22,8 @@ const EXACT_PART: u64 = 4;
 /// How long after the landing a card's finish is still looked for. No card needs that long for one decode layer; the
 /// word of a wave the engine gave up never comes.
 const LATEST_NS: u64 = 5_000_000;
-/// With nothing else to do the worker looks this often.
+/// With nothing else to do the worker first looks all the time for this long, and then every [`LOOK_EVERY`].
+const LINGER: Duration = Duration::from_micros(200);
 const LOOK_EVERY: Duration = Duration::from_micros(10);
 
 /// What a posted decode wave asks of either side.
@@ -33,6 +39,36 @@ pub struct DecodeWave {
     pub cards: usize,
 }
 
+/// What an observation rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    Measured,
+    /// Both came within one short interval: equal times.
+    Tied,
+    /// The order is certain and the card's time only a bound, on the landing's side.
+    Bounded,
+    /// Both came between two looks that lie far apart: missing.
+    Unordered,
+    /// Still without the card's word [`LATEST_NS`] after the landing: missing.
+    Overdue,
+    /// Missing for another reason: a wave without a Spark route seen late, or one that was given up.
+    Lost,
+}
+
+impl Told {
+    /// In the swap trace.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Tied => "tied",
+            Self::Bounded => "bounded",
+            Self::Unordered => "unordered",
+            Self::Overdue => "overdue",
+            Self::Lost => "lost",
+        }
+    }
+}
+
 /// One wave that is no longer open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finished {
@@ -40,8 +76,7 @@ pub struct Finished {
     pub now_ns: u64,
     pub sequence: u32,
     pub wave: Observation,
-    /// Still without the card's word [`LATEST_NS`] after its landing.
-    pub overdue: bool,
+    pub told: Told,
 }
 
 struct Open {
@@ -51,32 +86,46 @@ struct Open {
     /// The card had handed over its routes.
     start_ns: u64,
     landed_ns: Option<u64>,
-    /// The last look at which a card wasn't done.
-    looked_ns: u64,
+    /// The last look at which a card wasn't done. `None`: it was done at the first, maybe before the start.
+    looked_ns: Option<u64>,
     /// The first look at which every card was.
     done_ns: Option<u64>,
+    /// After that look the Sparks' replies were still not all there.
+    unanswered: bool,
 }
 
 impl Open {
     /// `None` while a time is still to come.
-    fn finish(&self) -> Option<Finish> {
+    fn finish(&self) -> Option<(Finish, Told)> {
         let done_ns = self.done_ns?;
-        let exact = |wave_ns: u64| (done_ns - self.looked_ns) * EXACT_PART <= wave_ns;
-        let card_ns = done_ns - self.start_ns;
+        let since = |ns: u64| ns - self.start_ns;
+        // Whether everything since the last look without the word is short against the wave.
+        let short = |end_ns: u64| self.looked_ns.is_some_and(|looked_ns| (end_ns - looked_ns) * EXACT_PART <= since(end_ns));
+        let card_ns = since(done_ns);
         if self.wave.spark_experts == 0 {
             // Such a wave goes through the exchange too, but its landing belongs to no expert.
-            return Some(if exact(card_ns) { Finish::NoSparkRoute { card_ns } } else { Finish::Missing });
+            return Some(if short(done_ns) { (Finish::NoSparkRoute { card_ns }, Told::Measured) } else { (Finish::Missing, Told::Lost) });
         }
         let landed_ns = self.landed_ns?;
-        let spark_ns = landed_ns - self.start_ns;
-        let ordered = landed_ns <= self.looked_ns || done_ns < landed_ns;
-        Some(if ordered && exact(card_ns.max(spark_ns)) { Finish::Both { card_ns, spark_ns } } else { Finish::Missing })
+        let spark_ns = since(landed_ns);
+        // A card that was still out after the landing is last; Sparks that were after the card's word are.
+        let card_out_ns = self.looked_ns.filter(|looked_ns| *looked_ns >= landed_ns);
+        let ordered = card_out_ns.is_some() || self.unanswered;
+        Some(if !ordered && short(done_ns.max(landed_ns)) {
+            (Finish::Both { card_ns: spark_ns, spark_ns }, Told::Tied)
+        } else if !ordered {
+            (Finish::Missing, Told::Unordered)
+        } else if self.looked_ns.is_some_and(|looked_ns| (done_ns - looked_ns) * EXACT_PART <= card_ns.max(spark_ns)) {
+            (Finish::Both { card_ns, spark_ns }, Told::Measured)
+        } else {
+            (Finish::Both { card_ns: card_out_ns.map_or(card_ns, since), spark_ns }, Told::Bounded)
+        })
     }
 
-    fn closed(&self, now_ns: u64, finish: Finish, overdue: bool) -> Finished {
+    fn closed(&self, now_ns: u64, (finish, told): (Finish, Told)) -> Finished {
         let DecodeWave { layer, rows, card_experts, spark_experts, .. } = self.wave;
         let wave = Observation { layer, rows, card_experts, spark_experts, finish };
-        Finished { now_ns, sequence: self.sequence, wave, overdue }
+        Finished { now_ns, sequence: self.sequence, wave, told }
     }
 }
 
@@ -90,8 +139,8 @@ pub struct FinishClock {
 
 impl FinishClock {
     pub fn posted(&mut self, wave: DecodeWave, slot: usize, sequence: u32, start_ns: u64) {
-        self.give_up(start_ns, false, |open| open.slot == slot);
-        self.open.push(Open { wave, slot, sequence, start_ns, landed_ns: None, looked_ns: start_ns, done_ns: None });
+        self.give_up(start_ns, Told::Lost, |open| open.slot == slot);
+        self.open.push(Open { wave, slot, sequence, start_ns, landed_ns: None, looked_ns: None, done_ns: None, unanswered: false });
     }
 
     /// `done(slot, sequence, cards)`: whether every card is done with that wave.
@@ -108,11 +157,18 @@ impl FinishClock {
             if done(open.slot, open.sequence, open.wave.cards) {
                 open.done_ns = Some(clock());
             } else {
-                open.looked_ns = now;
+                open.looked_ns = Some(now);
             }
         }
         self.settle(now);
-        self.give_up(now, true, |open| open.landed_ns.is_some_and(|landed_ns| now.saturating_sub(landed_ns) > LATEST_NS));
+        self.give_up(now, Told::Overdue, |open| open.landed_ns.is_some_and(|landed_ns| now.saturating_sub(landed_ns) > LATEST_NS));
+    }
+
+    /// The worker asked for the replies of `sequence` after its last look, and not all were there.
+    pub fn unanswered(&mut self, sequence: u32) {
+        if let Some(open) = self.open.iter_mut().find(|open| open.sequence == sequence) {
+            open.unanswered = open.done_ns.is_some();
+        }
     }
 
     /// Right after the landing of `sequence` was published.
@@ -129,8 +185,13 @@ impl FinishClock {
         self.settle(now);
     }
 
-    /// How long the worker may sleep although nothing is queued: a step's last layer has no wave behind it that would
-    /// keep the worker looking, and only the waves in which the card is last would lose their time.
+    /// How long the worker keeps looking without a sleep although nothing is queued: a step's last layer has no wave
+    /// behind it that would keep the worker awake, and only the waves in which the card is last would lose their time.
+    pub fn linger(&self) -> Duration {
+        if self.open.is_empty() { Duration::ZERO } else { LINGER }
+    }
+
+    /// How long it may sleep after that.
     pub fn nap(&self) -> Option<Duration> {
         (!self.open.is_empty()).then_some(LOOK_EVERY)
     }
@@ -138,7 +199,7 @@ impl FinishClock {
     /// The worker ends: no word is looked for any more.
     pub fn stop(&mut self) {
         if !self.open.is_empty() {
-            self.give_up(now_ns(), false, |_| true);
+            self.give_up(now_ns(), Told::Lost, |_| true);
         }
     }
 
@@ -146,17 +207,17 @@ impl FinishClock {
         let ready = &mut self.ready;
         self.open.retain(|open| {
             let finish = open.finish();
-            ready.extend(finish.map(|finish| open.closed(now, finish, false)));
+            ready.extend(finish.map(|finish| open.closed(now, finish)));
             finish.is_none()
         });
     }
 
-    fn give_up(&mut self, now: u64, overdue: bool, lost: impl Fn(&Open) -> bool) {
+    fn give_up(&mut self, now: u64, told: Told, lost: impl Fn(&Open) -> bool) {
         let ready = &mut self.ready;
         self.open.retain(|open| {
             let lost = lost(open);
             if lost {
-                ready.push(open.closed(now, Finish::Missing, overdue));
+                ready.push(open.closed(now, (Finish::Missing, told)));
             }
             !lost
         });

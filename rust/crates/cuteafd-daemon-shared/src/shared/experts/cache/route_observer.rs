@@ -3,7 +3,7 @@
 //! Invoked on the Spark exchange worker thread **after** `transport.dispatch()` so zero latency
 //! is added before RDMA sends and zero heap allocations occur on the hot path.
 
-use super::finish::{DecodeWave, Finished};
+use super::finish::{DecodeWave, Finished, Told};
 use cuteafd_core::expert_balance::{Finish, Observation};
 use cuteafd_transport::ExpertProtocolV2RouteEntry;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -29,6 +29,9 @@ pub struct CacheStats {
     missing: AtomicU64,
     sparks_last: AtomicU64,
     /// Those of `missing` whose card was still not done long after the landing.
+    tied: AtomicU64,
+    bounded: AtomicU64,
+    unordered: AtomicU64,
     overdue: AtomicU64,
 }
 
@@ -40,7 +43,7 @@ impl CacheStats {
     pub const fn new() -> Self {
         const ZERO: AtomicU64 = AtomicU64::new(0);
         Self { hot: ZERO, cold: ZERO, waves: ZERO, logged_ns: ZERO, swaps_requested: ZERO, swaps_committed: ZERO,
-            both: ZERO, no_spark_route: ZERO, missing: ZERO, sparks_last: ZERO, overdue: ZERO }
+            both: ZERO, no_spark_route: ZERO, missing: ZERO, sparks_last: ZERO, tied: ZERO, bounded: ZERO, unordered: ZERO, overdue: ZERO }
     }
 
     /// One posted wave with `topk` routes per mask; a set mask bit is a route the Sparks compute.
@@ -65,7 +68,14 @@ impl CacheStats {
     }
 
     pub fn finished(&self, closed: &Finished) {
-        self.overdue.fetch_add(u64::from(closed.overdue), Relaxed);
+        let told = match closed.told {
+            Told::Measured | Told::Lost => None,
+            Told::Tied => Some(&self.tied),
+            Told::Bounded => Some(&self.bounded),
+            Told::Unordered => Some(&self.unordered),
+            Told::Overdue => Some(&self.overdue),
+        };
+        if let Some(told) = told { told.fetch_add(1, Relaxed); }
         match closed.wave.finish {
             Finish::Both { card_ns, spark_ns } => {
                 self.both.fetch_add(1, Relaxed);
@@ -90,8 +100,9 @@ impl CacheStats {
         let [both, no_spark_route, missing] = [&self.both, &self.no_spark_route, &self.missing].map(get);
         // `static` measures no finish times.
         if both + no_spark_route + missing > 0 {
-            stats["finish"] = serde_json::json!({"both": both, "sparks_last": get(&self.sparks_last),
-                "no_spark_route": no_spark_route, "missing": missing, "overdue": get(&self.overdue)});
+            stats["finish"] = serde_json::json!({"both": both, "sparks_last": get(&self.sparks_last), "tied": get(&self.tied),
+                "bounded": get(&self.bounded), "no_spark_route": no_spark_route, "missing": missing,
+                "unordered": get(&self.unordered), "overdue": get(&self.overdue)});
         }
         stats
     }
