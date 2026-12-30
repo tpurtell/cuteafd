@@ -3030,3 +3030,390 @@ fn hy4_flash_kv_tier_tp2_geometry_small_spark_capacity_and_cli_min_tokens_8192()
     }
     Ok(())
 }
+
+/// #1623 R3 regression (Findings 1-5 + hy4_flash audit): `finalize_kv_tier_host_with_readmit`
+/// MUST validate the state produced by the 3rd (final) refinement update so a plan stabilizing on
+/// the 3rd update succeeds cleanly, and MUST bail without executing a wasted 4th re-admit when the
+/// 3rd update still does not converge.
+#[test]
+fn hy4_flash_kv_tier_refinement_converges_on_third_update_and_bails_without_fourth_readmit() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::{
+        admission::{self, Coordinator, Experts, FactsRequest},
+        execution::PAGE_ROWS,
+    };
+    use crate::placement::families::hy4_flash as hy4_place;
+    use cuteafd_core::{prefix::KvTierPlanMode, MlaKvLayout};
+    use cuteafd_loader_placement::placement::{
+        attention::AttentionPlacement,
+        planner::{Operation, PrefillShape},
+        Onboard,
+    };
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+    let checkpoint = input.checkpoint();
+    let model = Model::open(checkpoint)?;
+    let catalog = input.expert_catalog()?;
+    let prefill = PrefillShape { rows: 2048, waves: 1 };
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+
+    let build_for_spark = |spark_bytes: u64| -> anyhow::Result<(hy4_place::Hy4Inputs, hy4_place::AdmittedHy4)> {
+        let inputs = admission::gather(&FactsRequest {
+            checkpoint,
+            experts: Experts::Exl3(catalog),
+            cfg: &model.cfg,
+            model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8,
+            swa_format: MlaKvLayout::Fp8,
+            dfly2: false,
+            tp2_dflash: false,
+            manifest_path: Some(&manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96u64 << 30] },
+            attention: AttentionPlacement::Heads,
+            spark_ranks: 4,
+            spark_bytes: vec![spark_bytes; 4],
+            prefill,
+            decode_rows: hy4_place::DECODE_ROWS,
+            context_tokens: 0,
+            pool_tokens: None,
+            target_pool_tokens: None,
+            sequences: 16,
+            host: (512 << 30, 400 << 30),
+            host_cache_bytes: None,
+            prefix_entries: 64,
+            prefix_mark_budget: 2u64 << 30,
+            prefix_slots: None,
+            prefix_min_tokens: Some(64),
+            replies,
+            decode_graphs: true,
+            decode_graph_buckets: Default::default(),
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+            expert_usage: false,
+            resident_weight_limit: None,
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            kv_tier: KvTierPlanMode::Spark,
+        })?;
+        let req = hy4_place::request(
+            inputs.context,
+            None,
+            Onboard::Layers(0),
+            prefill,
+            Operation::Serving,
+            inputs.resident_weight_limit,
+            replies,
+        );
+        let admitted = inputs.admit(req)?;
+        Ok((inputs, admitted))
+    };
+
+    // Find the baseline Spark consumption so we can pick 4 tight Spark capacities that each produce
+    // a strictly distinct exact host mark vault plan.
+    let (probe_in, probe_adm) = build_for_spark(120u64 << 30)?;
+    let probe_comps = probe_in.spark_kv_components()?;
+    let probe_kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+        &probe_adm.solved,
+        4,
+        PAGE_ROWS as u16,
+        &probe_comps,
+        None,
+    )?;
+    let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+        + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+    let spark_base = (120u64 << 30) - probe_leftover;
+
+    let caps = [
+        spark_base + (512u64 << 20),
+        spark_base + (256u64 << 20),
+        spark_base + (128u64 << 20),
+        spark_base + (64u64 << 20),
+    ];
+    let mut solved_states = Vec::new();
+    let mut exact_plans = Vec::new();
+    for cap in caps {
+        let (inp, adm) = build_for_spark(cap)?;
+        let comps = inp.spark_kv_components()?;
+        let kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &adm.solved,
+            4,
+            PAGE_ROWS as u16,
+            &comps,
+            None,
+        )?;
+        let exact = inp.exact_kv_tier_host_plan(KvTierPlanMode::Spark, false, kv.runtime_capacity_units()?)?;
+        solved_states.push((inp, adm));
+        exact_plans.push(exact);
+    }
+    for i in 0..exact_plans.len() {
+        for j in (i + 1)..exact_plans.len() {
+            assert_ne!(exact_plans[i], exact_plans[j], "state {i} and {j} must have distinct exact host plans");
+        }
+    }
+
+    // 1. Stabilizes on the 3rd (final) update -> MUST succeed with exactly 3 readmit calls!
+    let mut init_in = solved_states[1].0.clone();
+    init_in.kv_tier_host = exact_plans[0];
+    let mut calls = 0usize;
+    let (final_in, _, spark_kv) = admission::finalize_kv_tier_host_with_readmit(
+        init_in,
+        solved_states[1].1.clone(),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            calls += 1;
+            let next_adm = match calls {
+                1 => solved_states[2].1.clone(),
+                2 => solved_states[3].1.clone(),
+                3 => solved_states[3].1.clone(), // stabilizes on 3rd update!
+                n => panic!("unexpected extra readmit call #{n}"),
+            };
+            Ok((refined, next_adm))
+        },
+    )?;
+    assert_eq!(calls, 3, "convergence on the 3rd update must run exactly 3 readmits");
+    assert_eq!(final_in.kv_tier_host, exact_plans[3]);
+    assert!(spark_kv.is_some());
+
+    // 2. Never stabilizes within 3 updates -> MUST fail cleanly with exactly 3 readmits (no wasted 4th!).
+    let mut init_fail = solved_states[1].0.clone();
+    init_fail.kv_tier_host = exact_plans[0];
+    let mut fail_calls = 0usize;
+    let err = admission::finalize_kv_tier_host_with_readmit(
+        init_fail,
+        solved_states[1].1.clone(),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            fail_calls += 1;
+            let next_adm = match fail_calls {
+                1 => solved_states[2].1.clone(),
+                2 => solved_states[3].1.clone(),
+                3 => solved_states[0].1.clone(), // still differs after 3rd update
+                n => panic!("must not execute wasted 4th readmit (got call #{n})"),
+            };
+            Ok((refined, next_adm))
+        },
+    )
+    .expect_err("non-converging refinement must fail after 3 updates");
+    assert_eq!(fail_calls, 3, "must not execute a wasted 4th unvalidated readmit");
+    assert!(
+        format!("{err:#}").contains("failed to converge within 3 refinement passes"),
+        "unexpected convergence error: {err:#}"
+    );
+    Ok(())
+}
+
+/// #1623 R3 regression (Finding 7): post-Engram KV-tier refinement with `EXPERT_SWAP_BOUNDARY`
+/// enabled (`static` and `on`) MUST re-run boundary-aware `admit_with_boundary` instead of
+/// generic `Hy4Inputs::admit`, preserving `partial_expert_cache.is_some()` (and online pull
+/// metadata under `on`) alongside Spark Remote Engram and converged `kv_tier_host`.
+#[test]
+fn hy4_flash_post_engram_kv_tier_refinement_preserves_partial_expert_cache() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::{
+        admission::{self, Coordinator, ExpertSwapOptions, Experts, FactsRequest},
+        execution::PAGE_ROWS,
+        fitq2::{
+            dense::DenseRows,
+            fixture,
+            launch::{Launch, LaunchRequest},
+            Catalog,
+        },
+    };
+    use crate::placement::families::hy4_flash as hy4_place;
+    use cuteafd_core::{
+        expert_cache::{ExpertSwapBoundary, OWNER_PULL_AREA},
+        prefix::KvTierPlanMode,
+        MlaKvLayout, SparkReplyFormat,
+    };
+    use cuteafd_loader_placement::{
+        plan::{fitq_decode, fitq_prefill},
+        placement::{
+            attention::AttentionPlacement,
+            planner::{Location, Operation, PrefillShape},
+            Onboard,
+        },
+        serving_capacity::decode_graph_buckets::BucketsMode,
+    };
+    use cuteafd_loader_plan::plan::MediaMode;
+    use std::sync::Arc;
+
+    let fitq_dir = tempfile::tempdir()?;
+    let installed = fixture::install(fitq_dir.path(), |_| None);
+    let fitq_input = PlanInput::open_view_with_families(&installed.view, crate::FAMILIES)?;
+    let checkpoint = fitq_input.checkpoint();
+    let model = Model::open(checkpoint)?;
+    let catalog: Arc<Catalog> = model.fitq2.clone().expect("FITQ 2.0 catalog");
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    let decode_rows = hy4_place::DECODE_ROWS;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let launch = Launch::open(checkpoint, catalog, &LaunchRequest {
+        programs: &installed.programs,
+        gpus: 1,
+        attention: AttentionPlacement::Heads,
+        sparks: 2,
+        rows: DenseRows { prefill: 2048, decode: decode_rows as usize },
+        prefill: fitq_prefill::Request::Auto,
+        decode: fitq_decode::Request::default(),
+        buckets: BucketsMode::Off,
+        prefill_reply: SparkReplyFormat::Bf16,
+    })?;
+
+    let gather_kv_tier = |spark_bytes: u64| {
+        admission::gather(&FactsRequest {
+            checkpoint,
+            experts: Experts::Fitq2(&launch),
+            cfg: &model.cfg,
+            model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8,
+            swa_format: MlaKvLayout::Fp8,
+            manifest_path: Some(&installed.programs),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30] },
+            attention: AttentionPlacement::Heads,
+            spark_ranks: 2,
+            spark_bytes: vec![spark_bytes; 2],
+            prefill,
+            dfly2: false,
+            tp2_dflash: false,
+            decode_rows,
+            context_tokens: 0,
+            pool_tokens: Some(512 * 1024),
+            target_pool_tokens: None,
+            sequences: 16,
+            host: (512 << 30, 400 << 30),
+            host_cache_bytes: None,
+            prefix_entries: 64,
+            prefix_mark_budget: 2 << 30,
+            prefix_slots: None,
+            prefix_min_tokens: Some(64),
+            replies,
+            decode_graphs: true,
+            decode_graph_buckets: BucketsMode::Off,
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+            expert_usage: false,
+            resident_weight_limit: None,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            kv_tier: KvTierPlanMode::Spark,
+        })
+    };
+
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let swap = ExpertSwapOptions {
+            boundary,
+            budget_bytes: Some(8 << 30),
+            ranking: None,
+        };
+        // Probe with ample 120 GiB Sparks to measure exact post-admission Spark need, then tighten
+        // Spark capacity to leave ~64 MiB/rank for KV vaults so exact Spark capacity strictly
+        // shrinks `kv_tier_host` relative to presolve — guaranteeing post-Engram refinement
+        // executes `readmit`.
+        let probe_base = gather_kv_tier(120 << 30)?;
+        let (probe_in, probe_adm) = admission::admit_with_boundary(
+            Experts::Fitq2(&launch),
+            probe_base,
+            Onboard::Layers(0),
+            Some(512 * 1024),
+            replies,
+            &swap,
+        )?;
+        assert!(probe_adm.partial_expert_cache.is_some());
+        let probe_comps = probe_in.spark_kv_components()?;
+        let probe_kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &probe_adm.solved,
+            2,
+            PAGE_ROWS as u16,
+            &probe_comps,
+            None,
+        )?;
+        let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+            + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+        let tight_spark = (120u64 << 30) - probe_leftover + (64u64 << 20);
+
+        let base_inputs = gather_kv_tier(tight_spark)?;
+        let solve_req = hy4_place::request(
+            base_inputs.context,
+            Some(512 * 1024),
+            Onboard::Layers(0),
+            prefill,
+            Operation::Serving,
+            base_inputs.resident_weight_limit,
+            replies,
+        );
+        // Deliberately start post-Engram upgrade with un-finalized presolve `kv_tier_host` so
+        // `upgrade_spark_engram_with_kv_tier` MUST detect mismatch and run boundary-aware `readmit`.
+        let (pre_inputs, pre_admitted) = admission::admit_with_boundary(
+            Experts::Fitq2(&launch),
+            base_inputs.clone(),
+            Onboard::Layers(0),
+            Some(512 * 1024),
+            replies,
+            &swap,
+        )?;
+        assert!(pre_admitted.partial_expert_cache.is_some(), "{boundary}: pre-Engram partial cache");
+        let presolve_host = pre_inputs.kv_tier_host.expect("presolve kv_tier_host");
+
+        let (final_inputs, final_admitted, spark_kv_plan) = admission::upgrade_spark_engram_with_kv_tier(
+            Experts::Fitq2(&launch),
+            &base_inputs,
+            &pre_inputs,
+            &pre_admitted,
+            solve_req,
+            Onboard::Layers(0),
+            Some(512 * 1024),
+            replies,
+            &swap,
+            KvTierPlanMode::Spark,
+            false,
+            None,
+        )?;
+        let spark_kv_plan = spark_kv_plan.expect("finalized post-Engram SparkKvTierPlan");
+        let final_host = final_inputs.kv_tier_host.expect("finalized kv_tier_host");
+        assert!(
+            final_host.total_pinned_bytes < presolve_host.total_pinned_bytes,
+            "{boundary}: test must actually exercise post-Engram KV-tier readmit ({} vs presolve {})",
+            final_host.total_pinned_bytes,
+            presolve_host.total_pinned_bytes
+        );
+        assert_eq!(
+            Some(final_host),
+            final_inputs.exact_kv_tier_host_plan(
+                KvTierPlanMode::Spark,
+                false,
+                spark_kv_plan.runtime_capacity_units()?,
+            )?
+        );
+        assert!(
+            final_inputs.engram_scratch_bytes > 0,
+            "{boundary}: Spark Remote Engram scratch must remain admitted"
+        );
+        assert!(
+            final_inputs.partial_expert_cache.is_some(),
+            "{boundary}: refined Hy4Inputs must retain PartialCacheContract"
+        );
+        let cache = final_admitted
+            .partial_expert_cache
+            .as_ref()
+            .expect("post-Engram KV-tier refinement must preserve partial_expert_cache");
+        assert_eq!(cache.online.is_some(), boundary.is_online());
+        if boundary.is_online() {
+            let gpu0 = final_admitted.solved.items(Location::coordinator(0))?;
+            assert!(
+                gpu0.iter().any(|i| i.group == OWNER_PULL_AREA && i.bytes > 0),
+                "online pull area must remain admitted on GPU 0"
+            );
+        }
+        for loc in [Location::coordinator(0), Location::HOST, Location::PINNED] {
+            let items = final_admitted.solved.items(loc)?;
+            assert!(
+                items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")),
+                "{boundary}: forbidden other_bytes on {loc:?}"
+            );
+        }
+    }
+    Ok(())
+}

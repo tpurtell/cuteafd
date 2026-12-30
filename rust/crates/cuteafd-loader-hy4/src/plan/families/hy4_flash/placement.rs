@@ -614,7 +614,7 @@ fn layout_for_experts(
         prefix_entries: opts.prefix_entries("hy4_flash"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
         prefix_slots: opts.prefix_slots,
-        prefix_min_tokens: None,
+        prefix_min_tokens: opts.prefix_min_tokens,
         replies: opts.spark_reply_formats,
         decode_graphs: opts.decode_graphs, decode_graph_buckets: opts.decode_graph_buckets,
         expert_usage: opts.expert_usage,
@@ -655,9 +655,10 @@ fn layout_for_experts(
         LocalPackage::Missing(reason) if ranks == 0 => Some(reason.clone()),
         _ => None,
     };
+    let base_inputs = inputs;
     let (inputs, admitted) = match admission::admit_with_boundary(
         experts,
-        inputs,
+        base_inputs.clone(),
         onboard,
         opts.pool_tokens,
         opts.spark_reply_formats,
@@ -695,9 +696,12 @@ fn layout_for_experts(
         opts.host_cache_bytes.is_some(),
         opts.target_pool_tokens,
         |refined| {
+            let mut candidate = base_inputs.clone();
+            candidate.kv_tier_host = refined.kv_tier_host;
+            candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
             admission::admit_with_boundary(
                 experts,
-                refined,
+                candidate,
                 onboard,
                 opts.pool_tokens,
                 opts.spark_reply_formats,
@@ -769,42 +773,34 @@ fn layout_for_experts(
     // Upgrade coordinator host admission to 4 independently 2 MiB THP-rounded RowCaches + 4
     // RegisteredScratchPools ("remote-arena/engram-scratch") whenever Engram resolves to Spark.
     if planned_engram.is_spark() {
-        match admission::re_admit_with_spark_engram(&inputs, &admitted, solve_req.clone()) {
-            Ok((spark_inputs, spark_admitted)) => {
-                match admission::finalize_kv_tier_host_with_readmit(
-                    spark_inputs,
-                    spark_admitted,
-                    opts.kv_tier,
-                    opts.host_cache_bytes.is_some(),
-                    opts.target_pool_tokens,
-                    |refined| {
-                        let admitted = refined.admit(solve_req.clone())?;
-                        Ok((refined, admitted))
-                    },
-                ) {
-                    Ok((converged_inputs, converged_admitted, converged_kv)) => {
-                        inputs = converged_inputs;
-                        admitted = converged_admitted;
-                        spark_kv_plan = converged_kv;
-                    }
-                    Err(error) => {
-                        report.refuse_placement(
-                            format!("Hy4-flash KV_TIER={} Spark/host vault admission refused: {error:#}", opts.kv_tier.label()),
-                            "Add Spark/host memory headroom or use KV_TIER=host-ddr5 or KV_TIER=off.",
-                        );
-                        return empty(notes);
-                    }
-                }
+        match admission::upgrade_spark_engram_with_kv_tier(
+            experts,
+            &base_inputs,
+            &inputs,
+            &admitted,
+            solve_req.clone(),
+            onboard,
+            opts.pool_tokens,
+            opts.spark_reply_formats,
+            &swap,
+            opts.kv_tier,
+            opts.host_cache_bytes.is_some(),
+            opts.target_pool_tokens,
+        ) {
+            Ok((converged_inputs, converged_admitted, converged_kv)) => {
+                inputs = converged_inputs;
+                admitted = converged_admitted;
+                spark_kv_plan = converged_kv;
             }
             Err(error) => match opts.engram_placement {
                 EngramPlacementMode::Auto => {
                     planned_engram.demote_auto_to_local(format!(
-                        "coordinator host headroom cannot fit 4-layer Spark Remote Engram THP RowCaches + registered scratch pools ({error})"
+                        "coordinator host headroom cannot fit 4-layer Spark Remote Engram THP RowCaches + registered scratch pools ({error:#})"
                     ));
                 }
                 EngramPlacementMode::Spark => {
                     report.refuse_placement(
-                        format!("ENGRAM_PLACEMENT=spark refused by coordinator host admission: {error}"),
+                        format!("ENGRAM_PLACEMENT=spark refused by coordinator host admission: {error:#}"),
                         "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.",
                     );
                     return empty(notes);

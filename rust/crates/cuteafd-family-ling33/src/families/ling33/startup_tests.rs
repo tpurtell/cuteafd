@@ -550,3 +550,123 @@ fn ling33_planned_solve_finalizes_small_spark_capacity_and_cli_min_tokens_8192()
     assert_eq!(solved_prefix_chunks(&spark_8192), sorted_plan_chunks(&sp_8192));
     Ok(())
 }
+
+/// #1623 R3 regression (ling33 audit): `ling33::admission::finalize_kv_tier_host_with_readmit`
+/// MUST accept convergence on the 3rd (final) update and bail after 3 updates without a wasted 4th
+/// re-admit.
+#[test]
+fn ling33_kv_tier_refinement_converges_on_third_update_and_bails_without_fourth_readmit() -> Result<()> {
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_loader_ling33::families::ling33::admission;
+
+    let fixture = Fixture::on(
+        2,
+        testing::expert_code_4bpw,
+        &[
+            "--peers", SPARKS,
+            "--vision", "off",
+            "--rtx-expert-layers", "34",
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "auto",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ],
+    )?;
+    let sparks = fixture.args.onboard(68).1;
+    let probe = fixture.planned_on(Machine {
+        sparks: vec![120 << 30; sparks],
+        ..machine(&fixture.args)
+    })?;
+    let probe_kv = probe.spark_kv_plan.as_ref().context("probe spark kv plan")?;
+    let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+        + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+    let spark_base = (120u64 << 30) - probe_leftover;
+
+    let caps = [
+        spark_base + (512u64 << 20),
+        spark_base + (256u64 << 20),
+        spark_base + (128u64 << 20),
+        spark_base + (64u64 << 20),
+    ];
+    let mut states = Vec::new();
+    let mut exacts = Vec::new();
+    for cap in caps {
+        let p = fixture.planned_on(Machine {
+            sparks: vec![cap; sparks],
+            ..machine(&fixture.args)
+        })?;
+        let comps = p.inputs.spark_kv_components()?;
+        let kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &p.admitted.solved,
+            p.inputs.sparks,
+            p.inputs.host_geometry.unit_rows as u16,
+            &comps,
+            None,
+        )?;
+        let exact = p.inputs.exact_kv_tier_host_plan(
+            KvTierPlanMode::Spark,
+            false,
+            kv.runtime_capacity_units()?,
+        )?;
+        states.push(p);
+        exacts.push(exact);
+    }
+    for i in 0..exacts.len() {
+        for j in (i + 1)..exacts.len() {
+            assert_ne!(exacts[i], exacts[j], "Ling-3.3 states {i} and {j} must differ");
+        }
+    }
+
+    // Converges on 3rd update:
+    let mut init_in = states[1].inputs.clone();
+    init_in.kv_tier_host = exacts[0];
+    let mut calls = 0usize;
+    let (final_in, _, _, kv_plan) = admission::finalize_kv_tier_host_with_readmit(
+        init_in,
+        states[1].admitted.clone(),
+        (),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            calls += 1;
+            let next_adm = match calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[3].admitted.clone(),
+                n => panic!("unexpected extra readmit call #{n}"),
+            };
+            Ok((refined, next_adm, ()))
+        },
+    )?;
+    assert_eq!(calls, 3);
+    assert_eq!(final_in.kv_tier_host, exacts[3]);
+    assert!(kv_plan.is_some());
+
+    // Fails after 3 updates without a 4th readmit:
+    let mut fail_in = states[1].inputs.clone();
+    fail_in.kv_tier_host = exacts[0];
+    let mut fail_calls = 0usize;
+    let err = admission::finalize_kv_tier_host_with_readmit(
+        fail_in,
+        states[1].admitted.clone(),
+        (),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            fail_calls += 1;
+            let next_adm = match fail_calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[0].admitted.clone(),
+                n => panic!("must not execute wasted 4th readmit (call #{n})"),
+            };
+            Ok((refined, next_adm, ()))
+        },
+    )
+    .expect_err("non-converging Ling-3.3 refinement must fail");
+    assert_eq!(fail_calls, 3);
+    assert!(format!("{err:#}").contains("failed to converge within 3 refinement passes"));
+    Ok(())
+}

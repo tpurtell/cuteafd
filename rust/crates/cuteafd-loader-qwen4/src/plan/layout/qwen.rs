@@ -664,7 +664,7 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
                         units,
                         geometry,
                         entries,
-                        None,
+                        options.prefix_min_tokens,
                     )
                     .context("qwen4 KV_TIER exact host vault sizing")?,
                 ),
@@ -679,7 +679,7 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
                             options.target_pool_tokens,
                             geometry,
                             entries,
-                            None,
+                            options.prefix_min_tokens,
                         )
                         .context("qwen4 KV_TIER presolve host vault sizing")?,
                     )

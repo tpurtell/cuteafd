@@ -1242,7 +1242,7 @@ pub(super) fn with_runtime<T>(
     let kv_tier_plan_mode = prefix.kv_tier.into_plan_mode();
     let kv_tier_entries = prefix.mark_rule(resolved.concurrency).entries as u64;
     let kv_tier_min_tokens = Some(prefix.prefix_cache_min_tokens as u64);
-    let mut kv_tier_host = if kv_tier_plan_mode.is_enabled() {
+    let kv_tier_host = if kv_tier_plan_mode.is_enabled() {
         Some(
             cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
                 kv_tier_plan_mode,
@@ -1384,7 +1384,13 @@ pub(super) fn with_runtime<T>(
         host,
         prefix.host_cache_headroom_bytes,
     );
-    let run_solve = |settings: recipe::Settings, solve_budgets: Vec<p::Budget>, resolved: &mut Resolved| -> Result<_> {
+    let kv_dsa = resolved.kv.dsa;
+    let base_settings = settings;
+    let requested_expert_swap_boundary = resolved.expert_swap_boundary;
+    let mut run_solve = |next_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>| -> Result<_> {
+        let mut candidate = base_settings.clone();
+        candidate.kv_tier_host = next_kv_tier_host;
+        resolved.expert_swap_boundary = requested_expert_swap_boundary;
         if let Some(fitq2_cat) = fitq2_catalog
             .as_ref()
             .filter(|_| resolved.expert_swap_boundary.is_enabled())
@@ -1406,7 +1412,7 @@ pub(super) fn with_runtime<T>(
             let pkg = trunk_exl3_pkg
                 .as_deref()
                 .context("NemoChonk FITQ 2.0 expert paging requires RTX package directory")?;
-            let routed_progs = routed_programs(resolved);
+            let routed_progs = routed_programs(&resolved);
             let swap = recipe::ExpertSwapOptions {
                 boundary: resolved.expert_swap_boundary,
                 budget_bytes: args.engine.expert_static_budget_bytes,
@@ -1417,8 +1423,8 @@ pub(super) fn with_runtime<T>(
                 fitq2_cat,
                 view,
                 &inv,
-                settings,
-                solve_budgets,
+                candidate,
+                solve_budgets.clone(),
                 tile_order,
                 &swap,
                 |ws_rows| {
@@ -1436,7 +1442,7 @@ pub(super) fn with_runtime<T>(
                     })
                 },
             )?;
-            reconcile_admitted_expert_swap_boundary(resolved, &admitted);
+            reconcile_admitted_expert_swap_boundary(&mut resolved, &admitted);
             Ok((
                 admitted.settings,
                 admitted.solved,
@@ -1447,60 +1453,32 @@ pub(super) fn with_runtime<T>(
             ))
         } else {
             let (solved, no_onboard, vision_placement) =
-                recipe::solve(cfg, &inv, &settings, solve_budgets).map_err(refused)?;
+                recipe::solve(cfg, &inv, &candidate, solve_budgets.clone()).map_err(refused)?;
             let placed =
-                recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
-            Ok((settings, solved, no_onboard, vision_placement, placed, None))
+                recipe::execution(cfg, &inv, &candidate, &solved, no_onboard).map_err(refused)?;
+            Ok((candidate, solved, no_onboard, vision_placement, placed, None))
         }
     };
-    let (mut settings, mut solved, mut no_onboard, mut vision_placement, mut placed, mut partial_cache) =
-        run_solve(settings.clone(), solve_budgets.clone(), &mut resolved)?;
-    let mut spark_kv_plan = if kv_tier_plan_mode.uses_spark() {
-        let components = recipe::spark_kv_components(cfg, ranks, resolved.kv.dsa)?;
-        let mut converged = None;
-        for _ in 0..3 {
-            let spark_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                &solved,
-                peers.len(),
-                cache::PAGE_ROWS as u16,
-                &components,
-                None,
-            )?;
-            let exact = Some(
-                cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
-                    kv_tier_plan_mode,
-                    raw_host_quota,
-                    explicit_host_budget,
-                    spark_plan.runtime_capacity_units()?,
-                    host_geom,
-                    kv_tier_entries,
-                    kv_tier_min_tokens,
-                )
-                .context("NemoChonk KV_TIER exact host vault sizing")?,
-            );
-            if exact == kv_tier_host {
-                converged = Some(spark_plan);
-                break;
-            }
-            kv_tier_host = exact;
-            settings.kv_tier_host = kv_tier_host;
-            let res = run_solve(settings.clone(), solve_budgets.clone(), &mut resolved)?;
-            settings = res.0;
-            solved = res.1;
-            no_onboard = res.2;
-            vision_placement = res.3;
-            placed = res.4;
-            partial_cache = res.5;
-        }
-        Some(converged.with_context(|| {
-            format!(
-                "NemoChonk KV_TIER={} host vault admission failed to converge within 3 refinement passes",
-                kv_tier_plan_mode.label()
-            )
-        })?)
-    } else {
-        None
-    };
+    let initial = run_solve(kv_tier_host)?;
+    let (kv_tier_host, (settings, solved, no_onboard, vision_placement, placed, partial_cache), mut spark_kv_plan) =
+        recipe::finalize_kv_tier_host_with_readmit(
+            cfg,
+            ranks,
+            peers.len(),
+            kv_dsa,
+            kv_tier_plan_mode,
+            raw_host_quota,
+            explicit_host_budget,
+            None,
+            host_geom,
+            kv_tier_entries,
+            kv_tier_min_tokens,
+            "NemoChonk",
+            kv_tier_host,
+            initial,
+            |(_, solved, _, _, _, _)| solved,
+            run_solve,
+        )?;
     let _ = no_onboard;
 
     resolved.context = usize::try_from(solved.served_context())?;

@@ -227,7 +227,7 @@ pub fn finalize_kv_tier_host_with_readmit(
     if !kv_tier.uses_spark() {
         return Ok((inputs, admitted, None));
     }
-    for _ in 0..3 {
+    for pass in 0..=3 {
         let components = inputs.spark_kv_components()?;
         let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
             &admitted.solved,
@@ -249,6 +249,9 @@ pub fn finalize_kv_tier_host_with_readmit(
         )?;
         if inputs.kv_tier_host == exact_host {
             return Ok((inputs, admitted, Some(spark_kv_plan)));
+        }
+        if pass == 3 {
+            break;
         }
         inputs.kv_tier_host = exact_host;
         if let Some(plan) = exact_host {

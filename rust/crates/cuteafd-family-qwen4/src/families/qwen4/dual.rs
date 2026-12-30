@@ -178,7 +178,7 @@ impl Opened {
         if args.kv_tier_mode().uses_spark() {
             let chosen_spark_caps = &spark_caps[..chosen.sparks.min(spark_caps.len())];
             let mut converged = false;
-            for _ in 0..3 {
+            for pass in 0..=3 {
                 let units = spark_kv_plan
                     .as_ref()
                     .context("Qwen4 dual Spark KV-tier admission missing Spark vault plan")?
@@ -199,6 +199,9 @@ impl Opened {
                 )?;
                 if refined_host.kv_tier_host == chosen.host.kv_tier_host {
                     converged = true;
+                    break;
+                }
+                if pass == 3 {
                     break;
                 }
                 chosen = solve_dual(args, Some(units))?;

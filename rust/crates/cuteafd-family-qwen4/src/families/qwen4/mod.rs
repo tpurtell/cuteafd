@@ -2758,13 +2758,16 @@ impl Opened {
         };
         if kv_tier_mode.uses_spark() {
             let mut converged = false;
-            for _ in 0..3 {
+            for pass in 0..=3 {
                 let kv_plan = spark_kv_plan
                     .as_ref()
                     .context("Qwen4 MoE Spark KV-tier admission missing Spark vault plan")?;
                 let refined_host = exact_moe_host_for(&plan, &exec, kv_plan)?;
                 if refined_host == exact_moe_kv_tier_host {
                     converged = true;
+                    break;
+                }
+                if pass == 3 {
                     break;
                 }
                 exact_moe_kv_tier_host = refined_host;
@@ -2848,7 +2851,7 @@ impl Opened {
                     let mut post_engram_host = exact_moe_kv_tier_host;
                     if kv_tier_mode.uses_spark() {
                         let mut converged = false;
-                        for _ in 0..3 {
+                        for pass in 0..=3 {
                             let comps = cuteafd_loader_qwen4::placement::families::qwen4::qwen4_spark_kv_components(
                                 &self.cfg,
                                 &spark_engram_exec.owners,
@@ -2866,6 +2869,9 @@ impl Opened {
                             post_engram_kv_plan = Some(next_kv);
                             if refined_host == post_engram_host {
                                 converged = true;
+                                break;
+                            }
+                            if pass == 3 {
                                 break;
                             }
                             post_engram_host = refined_host;

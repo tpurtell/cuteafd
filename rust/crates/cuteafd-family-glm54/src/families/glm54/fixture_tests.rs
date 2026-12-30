@@ -1720,3 +1720,214 @@ fn glm54_planned_solve_finalizes_small_spark_capacity_and_cli_min_tokens_8192() 
     }
     Ok(())
 }
+
+/// #1623 R3 regression (Findings 4 & 5): `glm54::admission::finalize_kv_tier_host_with_readmit`
+/// and `Planned::finalize_transfer_kv_tier_host` MUST accept a plan stabilizing on the 3rd (final)
+/// refinement update and bail after 3 updates without executing a wasted 4th re-admit.
+#[test]
+fn glm54_kv_tier_refinement_converges_on_third_update_and_bails_without_fourth_readmit() -> Result<()> {
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_loader_glm54::families::glm54::{admission, window::PAGE_ROWS};
+
+    let dir = tempfile::tempdir()?;
+    let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
+    for folder in [&model, &installed] {
+        std::fs::create_dir(folder)?;
+    }
+    let peers = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441";
+    let args = self::options(
+        [
+            "--native-lib", "none",
+            "--max-context-tokens", "16384",
+            "--pool-tokens", "16384",
+            "--max-sequences", "4",
+            "--decode-rows", "64",
+            "--prefill-rows", "256",
+            "--prefill-waves", "1",
+            "--vision", "off",
+            "--snapshot", model.to_str().unwrap(),
+            "--manifest", installed.join("PROGRAMS.json").to_str().unwrap(),
+            "--peers", peers,
+            "--rtx-expert-layers", "0",
+            "--kv-tier", "spark",
+            "--host-cache-bytes", "auto",
+            "--prefix-cache-entries", "64",
+            "--prefix-cache-min-tokens", "64",
+        ]
+        .into_iter()
+        .map(String::from),
+    )?;
+    let cfg = testing::small().with_kv_cache(args.mla_kv_cache);
+    testing::write_as(&cfg, &model, |_| false, |_| {});
+    let view = CheckpointView::select(&model, CoreView::Original)?;
+    let catalog = testing::open(cfg.clone(), &view)?;
+    let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for entry in manifest["programs"].as_array_mut().context("programs")? {
+        for key in ["pointers", "scalars"] {
+            if entry.get(key).is_none() {
+                entry[key] = json!([]);
+            }
+        }
+    }
+    for phase in [Phase::Decode, Phase::Prefill] {
+        operands(&cfg, &mut manifest, 1, phase)?;
+    }
+    std::fs::write(&path, manifest.to_string())?;
+
+    let solve_for_spark = |spark_bytes: u64| -> Result<Planned> {
+        let (launch, prefill) = open_catalog(&args, &view, testing::open(testing::small(), &view)?, &[1])?;
+        Planned::solve(
+            &args,
+            launch,
+            prefill,
+            &[1],
+            Machine {
+                cards: Cards::Planned(vec![95 * GIB]),
+                sparks: vec![spark_bytes; args.peers.len()],
+                host: (256 * GIB, 240 * GIB),
+            },
+            SparkReplyFormats::default(),
+        )
+    };
+
+    let probe = solve_for_spark(115 * GIB)?;
+    let probe_kv = probe.spark_kv_plan.as_ref().context("probe spark kv plan")?;
+    let probe_leftover = probe_kv.spark_plan.per_rank_accounting.total_bytes()
+        + probe_kv.spark_plan.per_rank_remaining_bytes[0];
+    let spark_base = 115 * GIB - probe_leftover;
+
+    let caps = [
+        spark_base + (512u64 << 20),
+        spark_base + (256u64 << 20),
+        spark_base + (128u64 << 20),
+        spark_base + (64u64 << 20),
+    ];
+    let mut states = Vec::new();
+    let mut exacts = Vec::new();
+    for cap in caps {
+        let p = solve_for_spark(cap)?;
+        let comps = p.inputs.spark_kv_components()?;
+        let kv = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &p.admitted.solved,
+            p.inputs.sparks,
+            PAGE_ROWS as u16,
+            &comps,
+            None,
+        )?;
+        let exact = p.inputs.exact_kv_tier_host_plan(
+            KvTierPlanMode::Spark,
+            false,
+            kv.runtime_capacity_units()?,
+        )?;
+        states.push(p);
+        exacts.push(exact);
+    }
+    for i in 0..exacts.len() {
+        for j in (i + 1)..exacts.len() {
+            assert_ne!(exacts[i], exacts[j], "GLM-5.4 states {i} and {j} must differ");
+        }
+    }
+
+    // Converges on 3rd update:
+    let mut init_in = states[1].inputs.clone();
+    init_in.kv_tier_host = exacts[0];
+    let mut calls = 0usize;
+    let (final_in, _, kv_plan) = admission::finalize_kv_tier_host_with_readmit(
+        init_in,
+        states[1].admitted.clone(),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            calls += 1;
+            let next_adm = match calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[3].admitted.clone(),
+                n => panic!("unexpected extra readmit call #{n}"),
+            };
+            Ok((refined, next_adm))
+        },
+    )?;
+    assert_eq!(calls, 3);
+    assert_eq!(final_in.kv_tier_host, exacts[3]);
+    assert!(kv_plan.is_some());
+
+    // Fails after 3 updates without a 4th readmit:
+    let mut fail_in = states[1].inputs.clone();
+    fail_in.kv_tier_host = exacts[0];
+    let mut fail_calls = 0usize;
+    let err = admission::finalize_kv_tier_host_with_readmit(
+        fail_in,
+        states[1].admitted.clone(),
+        KvTierPlanMode::Spark,
+        false,
+        None,
+        |refined| {
+            fail_calls += 1;
+            let next_adm = match fail_calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[0].admitted.clone(),
+                n => panic!("must not execute wasted 4th readmit (call #{n})"),
+            };
+            Ok((refined, next_adm))
+        },
+    )
+    .expect_err("non-converging GLM-5.4 refinement must fail");
+    assert_eq!(fail_calls, 3);
+    assert!(format!("{err:#}").contains("failed to converge within 3 refinement passes"));
+
+    // Finding 5 (`Planned::finalize_transfer_kv_tier_host`):
+    // 1) Converges on the 3rd (final) transfer re-admission -> succeeds and updates `spark_kv_plan`.
+    let mut transfer_ok = solve_for_spark(caps[1])?;
+    transfer_ok.inputs.kv_tier_host = exacts[0];
+    transfer_ok.spark_kv_plan = None;
+    let mut transfer_ok_calls = 0usize;
+    let final_token = transfer_ok.finalize_transfer_kv_tier_host(
+        KvTierPlanMode::Spark,
+        false,
+        0usize,
+        |this| {
+            transfer_ok_calls += 1;
+            this.admitted = match transfer_ok_calls {
+                1 => states[2].admitted.clone(),
+                2 => states[3].admitted.clone(),
+                3 => states[3].admitted.clone(),
+                n => panic!("unexpected extra transfer readmit call #{n}"),
+            };
+            Ok(transfer_ok_calls)
+        },
+    )?;
+    assert_eq!(transfer_ok_calls, 3);
+    assert_eq!(final_token, 3);
+    assert_eq!(transfer_ok.inputs.kv_tier_host, exacts[3]);
+    assert!(transfer_ok.spark_kv_plan.is_some());
+
+    // 2) Never stabilizes within 3 updates -> fails closed without a wasted 4th transfer re-admit.
+    let mut transfer_fail = solve_for_spark(caps[1])?;
+    transfer_fail.inputs.kv_tier_host = exacts[0];
+    transfer_fail.spark_kv_plan = None;
+    let mut transfer_fail_calls = 0usize;
+    let transfer_err = transfer_fail
+        .finalize_transfer_kv_tier_host(
+            KvTierPlanMode::Spark,
+            false,
+            0usize,
+            |this| {
+                transfer_fail_calls += 1;
+                this.admitted = match transfer_fail_calls {
+                    1 => states[2].admitted.clone(),
+                    2 => states[3].admitted.clone(),
+                    3 => states[0].admitted.clone(),
+                    n => panic!("must not execute wasted 4th transfer readmit (call #{n})"),
+                };
+                Ok(transfer_fail_calls)
+            },
+        )
+        .expect_err("non-converging GLM-5.4 push transfer refinement must fail closed");
+    assert_eq!(transfer_fail_calls, 3);
+    assert!(format!("{transfer_err:#}").contains("failed to converge within 3 passes"));
+    Ok(())
+}

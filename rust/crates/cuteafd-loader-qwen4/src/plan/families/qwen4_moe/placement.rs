@@ -419,7 +419,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 opts.target_pool_tokens,
                 host_geom,
                 entries,
-                None,
+                opts.prefix_min_tokens,
             )?)
         } else {
             None
@@ -563,7 +563,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     let mut spark_kv_plan = None;
     if opts.kv_tier.uses_spark() {
         let mut converged = None;
-        for _ in 0..3 {
+        for pass in 0..=3 {
             let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
                 cfg,
                 &exec.owners,
@@ -612,7 +612,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 spark_units,
                 host_geom,
                 kv_tier_entries,
-                None,
+                opts.prefix_min_tokens,
             ) {
                 Ok(plan) => Some(plan),
                 Err(error) => {
@@ -625,6 +625,9 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             };
             if exact_kv_tier_host == kv_tier_host {
                 converged = Some(kv_plan);
+                break;
+            }
+            if pass == 3 {
                 break;
             }
             kv_tier_host = exact_kv_tier_host;
@@ -699,7 +702,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 let mut post_engram_host = kv_tier_host;
                 if opts.kv_tier.uses_spark() {
                     let mut converged = false;
-                    for _ in 0..3 {
+                    for pass in 0..=3 {
                         let components = match crate::placement::families::qwen4::qwen4_spark_kv_components(
                             cfg,
                             &exec2.owners,
@@ -749,7 +752,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                                 units,
                                 host_geom,
                                 kv_tier_entries,
-                                None,
+                                opts.prefix_min_tokens,
                             ) {
                                 Ok(plan) => Some(plan),
                                 Err(error) => {
@@ -766,6 +769,9 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                         post_engram_kv_plan = Some(next_kv);
                         if refined_host == post_engram_host {
                             converged = true;
+                            break;
+                        }
+                        if pass == 3 {
                             break;
                         }
                         post_engram_host = refined_host;

@@ -203,7 +203,7 @@ fn with_sparks(
         prefix_entries: options.prefix_entries(ID),
         prefix_mark_budget: options.mimo_prefix_mark_bytes,
         prefix_slots: options.prefix_slots,
-        prefix_min_tokens: None,
+        prefix_min_tokens: options.prefix_min_tokens,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
@@ -221,22 +221,26 @@ fn fill(
     options: &LayoutOptions,
     onboard: Onboard,
 ) -> Result<MemoryLayout> {
-    let run_admit = |inputs: Ling33Inputs| -> Result<(Ling33Inputs, crate::families::ling33::placement::Admitted)> {
+    let base_inputs = inputs;
+    let run_admit = |refined: Ling33Inputs| -> Result<(Ling33Inputs, crate::families::ling33::placement::Admitted)> {
+        let mut candidate = base_inputs.clone();
+        candidate.kv_tier_host = refined.kv_tier_host;
+        candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
         if options.expert_swap_boundary.is_enabled() {
             let swap = ExpertSwapOptions {
                 boundary: options.expert_swap_boundary,
                 ..Default::default()
             };
             let (inputs, admitted) =
-                admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+                admit_with_boundary(launch, candidate, onboard, options.spark_reply_formats, &swap)?;
             let admitted = plan_transfer(launch, &inputs, admitted)?;
             Ok((inputs, admitted))
         } else {
-            let admitted = admit_by_route(launch, &inputs, onboard, options.spark_reply_formats)?;
-            Ok((inputs, admitted))
+            let admitted = admit_by_route(launch, &candidate, onboard, options.spark_reply_formats)?;
+            Ok((candidate, admitted))
         }
     };
-    let (inputs, admitted) = run_admit(inputs)?;
+    let (inputs, admitted) = run_admit(base_inputs.clone())?;
     let (inputs, admitted, (), mut spark_kv_plan) = finalize_kv_tier_host_with_readmit(
         inputs,
         admitted,

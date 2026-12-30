@@ -166,7 +166,7 @@ pub(super) fn layout(
                 0,
                 host_geom,
                 entries,
-                None,
+                opts.prefix_min_tokens,
             )
             .context("LFM3 KV_TIER host vault sizing")?,
         )

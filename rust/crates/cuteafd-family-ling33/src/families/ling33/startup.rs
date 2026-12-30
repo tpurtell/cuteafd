@@ -138,8 +138,12 @@ impl Planned {
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
         };
-        let run_admit = |mut candidate: Ling33Inputs| -> Result<(Ling33Inputs, Admitted, Option<Transfer>)> {
-            // Reset any prior push-priced fields on refinement so `admit_transfer` re-prices cleanly.
+        let run_admit = |refined: Ling33Inputs| -> Result<(Ling33Inputs, Admitted, Option<Transfer>)> {
+            // Reset any prior push-priced or partial-cache-mutated fields on refinement so
+            // `admit_with_boundary` and `admit_transfer` always solve from clean base inputs.
+            let mut candidate = base_inputs.clone();
+            candidate.kv_tier_host = refined.kv_tier_host;
+            candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
             candidate.push = None;
             let (inputs, admitted) = admission::admit_with_boundary(&launch, candidate, onboard, replies, &swap)?;
             match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
@@ -147,7 +151,7 @@ impl Planned {
                 None => Ok((inputs, admitted, None)),
             }
         };
-        let (inputs, admitted, transfer) = run_admit(base_inputs)?;
+        let (inputs, admitted, transfer) = run_admit(base_inputs.clone())?;
         let (inputs, admitted, transfer, spark_kv_plan) = admission::finalize_kv_tier_host_with_readmit(
             inputs,
             admitted,

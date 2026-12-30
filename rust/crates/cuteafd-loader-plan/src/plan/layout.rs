@@ -395,6 +395,9 @@ pub struct LayoutOptions {
     pub glmf_mark_lanes: Option<u64>,
     /// Prefix mark arena slots; absent selects the family policy.
     pub prefix_slots: Option<u64>,
+    /// Minimum retained-prefix token length (`--prefix-cache-min-tokens`,
+    /// `PREFIX_CACHE_MIN_TOKENS`); `None` falls back to `DEFAULT_KV_TIER_MIN_TOKENS`.
+    pub prefix_min_tokens: Option<u64>,
     /// MiMo's and GLM 5.3 Flash's retained snapshots per bank and device mark budget, matching
     /// serving.
     pub mimo_prefix_entries: u64,
@@ -727,6 +730,7 @@ impl Default for LayoutOptions {
             state_slots: None,
             glmf_mark_lanes: None,
             prefix_slots: None,
+            prefix_min_tokens: None,
             mimo_prefix_entries: u64::MAX,
             mimo_prefix_mark_bytes: 2 * GIB,
             prefix_draft: Default::default(),

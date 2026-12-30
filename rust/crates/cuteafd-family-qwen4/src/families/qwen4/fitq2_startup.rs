@@ -956,6 +956,10 @@ pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
         draft_kv_cache: args.draft_kv_cache,
         qwen4_moe_drafter_snapshot: args.draft.clone(),
         prefix_draft: if args.mark_ring_bytes > 0 { cuteafd_core::prefix::PrefixDraft::On } else { cuteafd_core::prefix::PrefixDraft::Off },
+        prefix_min_tokens: args
+            .planner_host_prefix
+            .as_ref()
+            .map(|(prefix, _)| prefix.prefix_cache_min_tokens as u64),
         host_cache_bytes,
         host_memory: Some((host_memory.total, host_memory.available)),
         workspace_manifest: Some(args.manifest.clone()),

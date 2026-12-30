@@ -1047,28 +1047,32 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 worker_args.prefix.host_cache_bytes,
                 crate::shared::prefix::budget::HostBudget::Bytes(_)
             );
-            let expert_swap_options = if worker_args.expert_swap_boundary.is_enabled() {
-                Some(admission::ExpertSwapOptions {
+            let swap = if worker_args.expert_swap_boundary.is_enabled() {
+                admission::ExpertSwapOptions {
                     boundary: worker_args.expert_swap_boundary,
                     budget_bytes: worker_args.expert_static_budget_bytes,
                     ranking: worker_args.load_expert_static_ranking()?,
-                })
+                }
             } else {
-                None
+                admission::ExpertSwapOptions::default()
             };
             if let Some(why) = inputs.unloadable() { tracing::warn!("{why}"); }
-            let admit_hy4 = |inputs: cuteafd_loader_hy4::placement::families::hy4_flash::Hy4Inputs| -> Result<(
+            let base_inputs = inputs;
+            let admit_hy4 = |refined: cuteafd_loader_hy4::placement::families::hy4_flash::Hy4Inputs| -> Result<(
                 cuteafd_loader_hy4::placement::families::hy4_flash::Hy4Inputs,
                 AdmittedHy4,
             )> {
-                if let Some(swap) = &expert_swap_options {
+                let mut inputs = base_inputs.clone();
+                inputs.kv_tier_host = refined.kv_tier_host;
+                inputs.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
+                if swap.boundary.is_enabled() {
                     admission::admit_with_boundary(
                         experts,
                         inputs,
                         onboard_req,
                         worker_args.pool_tokens,
                         replies,
-                        swap,
+                        &swap,
                     )
                     .map_err(explain_admission)
                 } else {
@@ -1082,7 +1086,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     Ok((inputs, admitted))
                 }
             };
-            let (inputs, admitted) = admit_hy4(inputs)?;
+            let (inputs, admitted) = admit_hy4(base_inputs.clone())?;
 
             // KV-first Spark admission (`SPARK_ADMISSION_ORDER`): finalize `#1519` Spark KV-tier
             // vaults and exact host mark-vault admission BEFORE evaluating Spark Remote Engram or
@@ -1139,33 +1143,22 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             )?;
 
             let (mut inputs, mut admitted, local_backup) = if engram_plan.is_spark() {
-                let upgraded = admission::re_admit_with_spark_engram(&inputs, &admitted, spark_solve_req.clone())
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "Hy4-flash Spark Remote Engram host admission refused: {error}"
-                        )
-                    })
-                    .and_then(|(spark_inputs, spark_admitted)| {
-                        let (refined_inputs, refined_admitted, _) =
-                            admission::finalize_kv_tier_host_with_readmit(
-                                spark_inputs,
-                                spark_admitted,
-                                kv_tier_mode.into_plan_mode(),
-                                explicit_host_budget,
-                                None,
-                                |refined| {
-                                    let admitted = refined.admit(spark_solve_req.clone()).map_err(|error| {
-                                        anyhow::anyhow!(
-                                            "Hy4-flash Spark Remote Engram refined host admission refused: {error}"
-                                        )
-                                    })?;
-                                    Ok((refined, admitted))
-                                },
-                            )?;
-                        Ok((refined_inputs, refined_admitted))
-                    });
+                let upgraded = admission::upgrade_spark_engram_with_kv_tier(
+                    experts,
+                    &base_inputs,
+                    &inputs,
+                    &admitted,
+                    spark_solve_req.clone(),
+                    onboard_req,
+                    worker_args.pool_tokens,
+                    replies,
+                    &swap,
+                    kv_tier_mode.into_plan_mode(),
+                    explicit_host_budget,
+                    None,
+                );
                 match upgraded {
-                    Ok((spark_inputs, spark_admitted)) => {
+                    Ok((spark_inputs, spark_admitted, _)) => {
                         (spark_inputs, spark_admitted, Some((inputs, admitted)))
                     }
                     Err(error) => match engram_plan.requested {
@@ -1366,6 +1359,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
             if onboarded_layers.len() != checked_layers
                 || admitted.partial_expert_cache.is_some() != checked_partial
+                || (engram_active && engram_session.is_none())
             {
                 card_experts = check_cards(&admitted, &onboarded_layers)?;
             }

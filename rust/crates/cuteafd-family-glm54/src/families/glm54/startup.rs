@@ -109,13 +109,17 @@ impl Planned {
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
         };
-        let run_admit = |inputs| {
-            admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
+        let base_inputs = inputs;
+        let run_admit = |refined: Glm54Inputs| {
+            let mut candidate = base_inputs.clone();
+            candidate.kv_tier_host = refined.kv_tier_host;
+            candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
+            admission::admit_with_boundary(&launch, candidate, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
                 Ok(small) => anyhow::anyhow!("GLM-5.4 does not fit: {small}. {}", small.remedy),
                 Err(error) => error,
             })
         };
-        let (inputs, admitted) = run_admit(inputs)?;
+        let (inputs, admitted) = run_admit(base_inputs.clone())?;
         let (inputs, admitted, spark_kv_plan) = admission::finalize_kv_tier_host_with_readmit(
             inputs,
             admitted,
@@ -131,51 +135,66 @@ impl Planned {
     pub fn on_cards(&self) -> Vec<usize> { fitq2::layers(&self.inputs.routed, self.admitted.placement.onboard_layers, true) }
     pub fn on_sparks(&self) -> Vec<usize> { fitq2::layers(&self.inputs.routed, self.admitted.placement.onboard_layers, false) }
 
+    pub(crate) fn finalize_transfer_kv_tier_host<T>(
+        &mut self,
+        kv_tier_mode: cuteafd_core::prefix::KvTierPlanMode,
+        explicit_host_budget: bool,
+        mut transfer: T,
+        mut readmit_transfer: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if !kv_tier_mode.uses_spark() {
+            return Ok(transfer);
+        }
+        for pass in 0..=3 {
+            let components = self.inputs.spark_kv_components()?;
+            let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &self.admitted.solved,
+                self.inputs.sparks,
+                cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS as u16,
+                &components,
+                None,
+            )?;
+            let exact_host = self.inputs.exact_kv_tier_host_plan(
+                kv_tier_mode,
+                explicit_host_budget,
+                spark_kv_plan.runtime_capacity_units()?,
+            )?;
+            if self.inputs.kv_tier_host == exact_host {
+                self.spark_kv_plan = Some(spark_kv_plan);
+                return Ok(transfer);
+            }
+            if pass == 3 {
+                break;
+            }
+            self.inputs.kv_tier_host = exact_host;
+            if let Some(plan) = exact_host {
+                self.inputs.host_prefix.quota_bytes = plan.total_pinned_bytes;
+            }
+            transfer = readmit_transfer(self)?;
+        }
+        anyhow::bail!(
+            "GLM-5.4 KV_TIER={} push transfer host vault admission failed to converge within 3 passes",
+            kv_tier_mode.label()
+        );
+    }
+
     fn prepare_transfer(&mut self, args: &EngineArgs, policy: push::PushPolicy, ids: &[i32]) -> Result<Option<group::Transfer>> {
         let kv_tier_mode = args.prefix.kv_tier.into_plan_mode();
         let explicit_host_budget = matches!(args.prefix.host_cache_bytes, HostBudget::Bytes(_));
         Ok(policy.plan(|| {
             ensure!(!self.on_sparks().is_empty(), "GLM-5.4 SparkNest push requires routed layers on Sparks");
-            let mut transfer = match ids {
+            let transfer = match ids {
                 &[id] => self.admit_transfer([id]).map(group::Transfer::Single),
                 &[a, b] => self.admit_transfer([a, b]).map(group::Transfer::Pair),
                 _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
             }?;
-            if kv_tier_mode.uses_spark() {
-                for _ in 0..3 {
-                    let components = self.inputs.spark_kv_components()?;
-                    let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-                        &self.admitted.solved,
-                        self.inputs.sparks,
-                        cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS as u16,
-                        &components,
-                        None,
-                    )?;
-                    let exact_host = self.inputs.exact_kv_tier_host_plan(
-                        kv_tier_mode,
-                        explicit_host_budget,
-                        spark_kv_plan.runtime_capacity_units()?,
-                    )?;
-                    if self.inputs.kv_tier_host == exact_host {
-                        self.spark_kv_plan = Some(spark_kv_plan);
-                        return Ok(transfer);
-                    }
-                    self.inputs.kv_tier_host = exact_host;
-                    if let Some(plan) = exact_host {
-                        self.inputs.host_prefix.quota_bytes = plan.total_pinned_bytes;
-                    }
-                    transfer = match ids {
-                        &[id] => self.admit_transfer([id]).map(group::Transfer::Single),
-                        &[a, b] => self.admit_transfer([a, b]).map(group::Transfer::Pair),
-                        _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
-                    }?;
+            self.finalize_transfer_kv_tier_host(kv_tier_mode, explicit_host_budget, transfer, |this| {
+                match ids {
+                    &[id] => this.admit_transfer([id]).map(group::Transfer::Single),
+                    &[a, b] => this.admit_transfer([a, b]).map(group::Transfer::Pair),
+                    _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
                 }
-                anyhow::bail!(
-                    "GLM-5.4 KV_TIER={} push transfer host vault admission failed to converge within 3 passes",
-                    kv_tier_mode.label()
-                );
-            }
-            Ok(transfer)
+            })
         })?)
     }
 

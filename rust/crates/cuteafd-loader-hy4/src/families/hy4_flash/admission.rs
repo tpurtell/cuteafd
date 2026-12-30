@@ -982,7 +982,7 @@ pub fn finalize_kv_tier_host_with_readmit(
     if !kv_tier.uses_spark() {
         return Ok((inputs, admitted, None));
     }
-    for _ in 0..3 {
+    for pass in 0..=3 {
         let components = inputs
             .spark_kv_components()
             .map_err(|e| anyhow::anyhow!("Hy4-flash Spark KV-tier component layout refused: {e}"))?;
@@ -1000,6 +1000,9 @@ pub fn finalize_kv_tier_host_with_readmit(
         )?;
         if inputs.kv_tier_host == exact_host {
             return Ok((inputs, admitted, Some(spark_kv_plan)));
+        }
+        if pass == 3 {
+            break;
         }
         inputs.kv_tier_host = exact_host;
         if let Some(plan) = exact_host {
@@ -1120,6 +1123,66 @@ pub fn re_admit_with_spark_engram(
     spark_admitted.partial_expert_cache = prior.partial_expert_cache.clone();
     spark_admitted.partial_cache_fallback = prior.partial_cache_fallback.clone();
     Ok((spark_inputs, spark_admitted))
+}
+
+/// Upgrade an admitted Hy4-flash launch to 4-layer Spark Remote Engram and converge
+/// `#1519`/`#1623` KV-tier host vault sizing while preserving boundary-aware
+/// `admit_with_boundary` (`partial_expert_cache`) whenever refinement re-admits.
+#[allow(clippy::too_many_arguments)]
+pub fn upgrade_spark_engram_with_kv_tier(
+    experts: Experts<'_>,
+    base_inputs: &Hy4Inputs,
+    inputs: &Hy4Inputs,
+    admitted: &hy4_flash::AdmittedHy4,
+    solve_req: cuteafd_loader_placement::placement::planner::Request,
+    onboard: cuteafd_loader_placement::placement::Onboard,
+    pool_tokens: Option<u64>,
+    replies: cuteafd_core::spark_reply::SparkReplyFormats,
+    swap: &ExpertSwapOptions,
+    kv_tier: cuteafd_core::prefix::KvTierPlanMode,
+    explicit_host_budget: bool,
+    target_pool_tokens: Option<u64>,
+) -> anyhow::Result<(
+    Hy4Inputs,
+    hy4_flash::AdmittedHy4,
+    Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
+)> {
+    let (spark_inputs, spark_admitted) =
+        re_admit_with_spark_engram(inputs, admitted, solve_req.clone()).map_err(|error| {
+            anyhow::anyhow!("Hy4-flash Spark Remote Engram host admission refused: {error}")
+        })?;
+    let spark_base = base_inputs.with_spark_engram(true).map_err(|error| {
+        anyhow::anyhow!("Hy4-flash Spark Remote Engram base admission setup refused: {error}")
+    })?;
+    finalize_kv_tier_host_with_readmit(
+        spark_inputs,
+        spark_admitted,
+        kv_tier,
+        explicit_host_budget,
+        target_pool_tokens,
+        |refined| {
+            let mut candidate = spark_base.clone();
+            candidate.kv_tier_host = refined.kv_tier_host;
+            candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
+            if swap.boundary.is_enabled() {
+                admit_with_boundary(
+                    experts,
+                    candidate,
+                    onboard,
+                    pool_tokens,
+                    replies,
+                    swap,
+                )
+            } else {
+                let admitted = candidate.admit(solve_req.clone()).map_err(|error| {
+                    anyhow::anyhow!(
+                        "Hy4-flash Spark Remote Engram refined host admission refused: {error}"
+                    )
+                })?;
+                Ok((candidate, admitted))
+            }
+        },
+    )
 }
 
 /// Solves Hy4-flash admission honoring `swap.boundary`:

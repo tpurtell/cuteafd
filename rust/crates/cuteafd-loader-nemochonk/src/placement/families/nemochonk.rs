@@ -658,6 +658,78 @@ pub fn spark_kv_components(
     Ok(out)
 }
 
+/// Converge NemoChonk `#1519`/`#1623` Spark KV-tier vault capacity with exact host mark-vault
+/// sizing, re-solving at most 3 times and always validating the state produced by the final
+/// (3rd) refinement update before failing closed (never executing an unvalidated 4th re-solve).
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_kv_tier_host_with_readmit<State>(
+    cfg: &NemoChonkConfig,
+    gpus: usize,
+    sparks: usize,
+    kv_dsa: cuteafd_core::GqaRowServingLayout,
+    kv_tier: cuteafd_core::prefix::KvTierPlanMode,
+    raw_host_quota: u64,
+    explicit_host_budget: bool,
+    target_pool_tokens: Option<u64>,
+    host_geom: cuteafd_core::prefix::HostCacheGeometry,
+    entries: u64,
+    prefix_min_tokens: Option<u64>,
+    label: &str,
+    mut kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
+    mut state: State,
+    solved_of: impl Fn(&State) -> &p::ResolvedPlan,
+    mut readmit: impl FnMut(Option<cuteafd_core::prefix::KvTierHostVaultPlan>) -> anyhow::Result<State>,
+) -> anyhow::Result<(
+    Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
+    State,
+    Option<cuteafd_core::remote_arena::SparkKvTierPlan>,
+)> {
+    use anyhow::Context as _;
+    if !kv_tier.uses_spark() {
+        return Ok((kv_tier_host, state, None));
+    }
+    let components = spark_kv_components(cfg, gpus, kv_dsa)?;
+    for pass in 0..=3 {
+        let spark_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            solved_of(&state),
+            sparks,
+            cache::PAGE_ROWS as u16,
+            &components,
+            target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "{label} KV_TIER={} Spark vault admission refused",
+                kv_tier.label()
+            )
+        })?;
+        let exact = Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                kv_tier,
+                raw_host_quota,
+                explicit_host_budget,
+                spark_plan.runtime_capacity_units()?,
+                host_geom,
+                entries,
+                prefix_min_tokens,
+            )
+            .with_context(|| format!("{label} KV_TIER exact host vault sizing"))?,
+        );
+        if exact == kv_tier_host {
+            return Ok((kv_tier_host, state, Some(spark_plan)));
+        }
+        if pass == 3 {
+            break;
+        }
+        kv_tier_host = exact;
+        state = readmit(kv_tier_host)?;
+    }
+    anyhow::bail!(
+        "{label} KV_TIER={} host vault admission failed to converge within 3 refinement passes",
+        kv_tier.label()
+    )
+}
+
 /// Pool bytes per page on `gpu`: owned trunk DSA layers (KV + FP8 indexer) plus MTP on head GPU.
 pub fn page_bytes(cfg: &NemoChonkConfig, s: &Settings, gpu: usize, gpus: usize) -> Result<u64, Refusal> {
     let dsa = DsaPages::new(cfg, gpu, gpus, s.kv.dsa).map_err(refusal)?;

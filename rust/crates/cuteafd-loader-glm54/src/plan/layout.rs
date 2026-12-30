@@ -123,7 +123,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         prefix_entries: options.prefix_entries(ID),
         prefix_mark_budget: options.mimo_prefix_mark_bytes,
         prefix_slots: options.prefix_slots,
-        prefix_min_tokens: None,
+        prefix_min_tokens: options.prefix_min_tokens,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
@@ -148,7 +148,8 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         boundary: options.expert_swap_boundary,
         ..Default::default()
     };
-    let (inputs, admitted) = admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+    let base_inputs = inputs;
+    let (inputs, admitted) = admit_with_boundary(launch, base_inputs.clone(), onboard, options.spark_reply_formats, &swap)?;
     let admitted = plan_transfer(launch, &inputs, admitted)?;
     let (inputs, admitted, mut spark_kv_plan) = finalize_kv_tier_host_with_readmit(
         inputs,
@@ -157,8 +158,11 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         options.host_cache_bytes.is_some(),
         options.target_pool_tokens,
         |refined| {
+            let mut candidate = base_inputs.clone();
+            candidate.kv_tier_host = refined.kv_tier_host;
+            candidate.host_prefix.quota_bytes = refined.host_prefix.quota_bytes;
             let (refined_inputs, refined_admitted) =
-                admit_with_boundary(launch, refined, onboard, options.spark_reply_formats, &swap)?;
+                admit_with_boundary(launch, candidate, onboard, options.spark_reply_formats, &swap)?;
             let refined_admitted = plan_transfer(launch, &refined_inputs, refined_admitted)?;
             Ok((refined_inputs, refined_admitted))
         },
