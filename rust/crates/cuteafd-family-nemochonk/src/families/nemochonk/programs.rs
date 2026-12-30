@@ -2048,43 +2048,57 @@ pub(super) mod tests {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use serde_json::json;
         let cfg = nano_config();
-        let args = Cli::try_parse_from([
-            "nemochonk", "--mtp", "0", "--gqa-kv-cache", "i8", "--host-cache-bytes", "0",
-            "--split-device", "1",
-        ])?.args;
-        let mut resolved = options::resolve(&args, &cfg, true, 0)?;
-        assert_eq!(resolved.ranks(), 2);
-        let mut entries = Vec::new();
-        append_mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows, fixture_program_writer(&mut entries))?;
-        entries.retain(|entry| entry["geometry"]["kv_format"] == "i8");
-        assert_eq!(entries.len(), 3);
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        fixture.register_programs(&library, &entries[..2])?;
-        let decode_only = library.programs()?.with_manifest_value(json!({"programs": &entries[..2]}))?;
-        assert!(check_dsa_kv(&decode_only, &cfg, &resolved, 1).is_err());
-        let mut draft = resolved.clone();
-        draft.mtp = 3;
-        draft.kv.draft = GqaPlaneKvLayout::I8;
-        check_mtp_kv(&decode_only, &cfg, &draft)?;
-        fixture.register_programs(&library, &entries)?;
-        let load = |entries: &[serde_json::Value]| library.programs()?.with_manifest_value(json!({"programs": entries}));
-        let programs = load(&entries)?;
-        for rank in 0..2 {
-            check_dsa_kv(&programs, &cfg, &resolved, rank)?;
-        }
-        resolved.mtp = 3;
-        check_dsa_kv(&programs, &cfg, &resolved, 1)?;
-        for (index, path, wrong) in [
-            (0, "/geometry/page_bytes", json!(33792)), (0, "/capacity_rows", json!(64)),
-            (1, "/geometry/kv_format", json!("fp8")), (1, "/capacity_rows", json!(96)),
-            (2, "/geometry/store_lse", json!(true)), (2, "/geometry/page_bytes", json!(33792)),
-        ] {
-            let mut stale = entries.clone();
-            *stale[index].pointer_mut(path).unwrap() = wrong;
-            let bad = load(&stale)?;
-            assert!(check_dsa_kv(&bad, &cfg, &resolved, 1).is_err(), "{index} {path}");
-            assert_eq!(check_mtp_kv(&bad, &cfg, &draft).is_err(), index != 2, "{index} {path}");
+        for (target, page_bytes) in [("i8", 34_816), ("i8:i4", 26_624)] {
+            let args = Cli::try_parse_from([
+                "nemochonk", "--mtp", "0", "--gqa-kv-cache", target, "--host-cache-bytes", "0",
+                "--split-device", "1",
+            ])?.args;
+            let resolved = options::resolve(&args, &cfg, true, 0)?;
+            assert_eq!(resolved.ranks(), 2);
+            let mut entries = Vec::new();
+            append_mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows, fixture_program_writer(&mut entries))?;
+            let (mut entries, others): (Vec<_>, Vec<_>) = entries.into_iter()
+                .partition(|entry| entry["geometry"]["kv_format"] == target);
+            assert_eq!(entries.len(), 3);
+            assert!(entries.iter().all(|entry| entry["geometry"]["page_bytes"] == page_bytes));
+            // Mixed targets need separate i8 writer and decode exports for MTP.
+            entries.extend(others.into_iter().filter(|entry| {
+                entry["geometry"]["kv_format"] == "i8" && entry["geometry"]["mode"] != "prefill"
+            }));
+            let mut incomplete = entries.clone();
+            incomplete.remove(2); // target prefill
+            fixture.register_programs(&library, &incomplete)?;
+            let decode_only = library.programs()?.with_manifest_value(json!({"programs": incomplete}))?;
+            for rank in 0..2 {
+                assert!(check_dsa_kv(&decode_only, &cfg, &resolved, rank).is_err());
+            }
+            let mut draft = resolved.clone();
+            draft.mtp = 3;
+            draft.kv.draft = GqaPlaneKvLayout::I8;
+            check_mtp_kv(&decode_only, &cfg, &draft)?;
+            fixture.register_programs(&library, &entries)?;
+            let load = |entries: &[serde_json::Value]| library.programs()?.with_manifest_value(json!({"programs": entries}));
+            let programs = load(&entries)?;
+            for rank in 0..2 {
+                check_dsa_kv(&programs, &cfg, &resolved, rank)?;
+                check_dsa_kv(&programs, &cfg, &draft, rank)?;
+            }
+            for (index, path, wrong) in [
+                (0, "/geometry/page_bytes", json!(33792)), (0, "/capacity_rows", json!(64)),
+                (1, "/geometry/kv_format", json!("fp8")), (1, "/capacity_rows", json!(96)),
+                (2, "/geometry/store_lse", json!(true)), (2, "/geometry/page_bytes", json!(33792)),
+            ] {
+                let mut stale = entries.clone();
+                *stale[index].pointer_mut(path).unwrap() = wrong;
+                let bad = load(&stale)?;
+                for rank in 0..2 {
+                    assert!(check_dsa_kv(&bad, &cfg, &draft, rank).is_err(), "{target} {rank} {index} {path}");
+                }
+                assert_eq!(check_mtp_kv(&bad, &cfg, &draft).is_err(), target == "i8" && index != 2,
+                    "{target} {index} {path}");
+            }
         }
         Ok(())
     }

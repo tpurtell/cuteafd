@@ -8,8 +8,8 @@ Capacity-bound live twins (compiler binds ``max_rows`` and emits ``geometry["max
   ``nemochonk_{nano,flash}_gdp_{core,full}_h{24,12,40,20}_m{64,128}`` (prefill ``m4096``
   and verify-by-replay ``gdp_commit`` stay exact-row),
   ``nemochonk_index_topk_decode_h{4,8}_m{64,128}`` (prefill stays exact-row), and
-  ``nemochonk_{sparse,dense}_mqa_{bf16,fp8}_decode_h{8,16,32}_m{64,128}`` (prefill stays
-  exact-row);
+  ``nemochonk_{sparse,dense}_mqa_{bf16,fp8}_decode_h{8,16,32}_m{64,128}`` plus
+  ``nemochonk_sparse_mqa_{i8,i8_i4}_decode_h{8,16,32}_m{64,128}`` (prefill stays exact-row);
 - Wide decode-capped (narrows both descriptor and compiler ``max_rows`` to
   ``wide_decode_rows=128``):
   ``nemochonk_router_{score,logit}``, plus Ask #301 Nano-only ``nemochonk_mxfp8_*`` and
@@ -21,7 +21,7 @@ so the descriptor never fabricates a mismatched narrower capacity):
 - ``nemochonk_wide_residual_{write,read_norm,write_read_norm}_s3_h{3072,5632}*``
   and ``nemochonk_add_rmsnorm_h{3072,5632}*``;
 - ``nemochonk_layernorm_bf16_h{3072,5632}``, ``nemochonk_index_q_quant_h{4,8}``,
-  ``nemochonk_index_k_write_p64[_i64]``, and ``nemochonk_kv_cache_write_{bf16,fp8}_p64[_i64]``;
+  ``nemochonk_index_k_write_p64[_i64]``, and ``nemochonk_kv_cache_write_{bf16,fp8,i8,i8_i4}_p64[_i64]``;
 - ``nemochonk_rmsnorm_h{768,1536,3072,5632}``, ``nemochonk_expert_input_quant_h{768,1536}``,
   and ``nemochonk_clamped_relu2_w*``;
 - ``nemochonk_bf16_projection_k*_n*[_f32]`` (excluding ``lm_head`` ``output_features=262144``,

@@ -3663,6 +3663,19 @@ mod tests {
         assert!(check("off", target).unwrap_err().contains(prefill));
         install(&[write, decode, prefill]);
         check("auto", "GQA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\n").unwrap();
+        let mixed = "GQA_KV_CACHE=i8:i4\nDRAFT_KV_CACHE=i8\n";
+        let mixed_write = "nemochonk_kv_cache_write_i8_i4_p64_i64";
+        let mixed_decode = "nemochonk_sparse_mqa_i8_i4_decode_h16_m64";
+        let mixed_prefill = "nemochonk_sparse_mqa_i8_i4_prefill_h16_m4096";
+        for speculator in ["off", "mtp"] {
+            assert!(check(speculator, mixed).unwrap_err().contains(mixed_write));
+        }
+        install(&[mixed_write, mixed_decode, mixed_prefill]);
+        check("off", mixed).unwrap();
+        assert!(check("mtp", mixed).unwrap_err().contains(write));
+        install(&[mixed_write, mixed_decode, mixed_prefill, write, decode]);
+        check("mtp", mixed).unwrap();
+
         let wide = "GQA_KV_CACHE=i8\nDECODE_ROWS=128\n";
         let wide_decode = "nemochonk_sparse_mqa_i8_decode_h16_m128";
         assert!(check("off", wide).unwrap_err().contains(wide_decode));
