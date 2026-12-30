@@ -1930,8 +1930,9 @@ part of the layer finished. While it is on, the first word of `FILE.mode` steers
 new swaps), `freeze` (no work at the boundary) or `pull` (transfers without publication); `run` and `pull` take a rate
 in swaps per second as a second word.
 
-`EXPERT_PREFILL_ON_CARD` (`--expert-prefill-on-card`, values `none`, `all`; default `none`) says who computes an expert of
-a partially cached layer in prefill when the card and the Sparks both hold it. It needs NemoChonk with
+`EXPERT_PREFILL_ON_CARD` (`--expert-prefill-on-card`, values `none`, `all`; default `none`) is a test switch for comparing
+the two ways to prefill partially cached layers. Leave it alone in normal use: the engine is meant to balance this by itself
+(#1649). It says who computes an expert in prefill when the card and the Sparks both hold it, and needs NemoChonk with
 `EXPERT_SWAP_BOUNDARY=static` or `on`; everything else is refused. It is an option of `cuteafd plan` and the daemon, like
 the one above.
 
@@ -1939,6 +1940,7 @@ the one above.
 - `all`: the card computes every expert it holds, the Sparks the others, and the two sums are added in FP32. This takes
   card memory from the expert cache for an expert workspace of prefill size, and one buffer of
   `PREFILL_ROWS` x latent width in BF16 for each prefill wave. With `on`, a prefill call counts as one step for the swaps.
+  A wave that uses none of the card's experts still starts the card's program, which then adds zero.
 
 The two values may give logits that differ in the last bits, because the split rounds the card's part to BF16 once more.
 Which one is faster depends on the number of Sparks and has not been measured yet (#1645).

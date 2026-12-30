@@ -3246,15 +3246,9 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         if !self.experts.splits_prefill() {
             return run(self);
         }
-        let device = self.ranks[0].stream.device;
-        let stream = self.ranks[0].stream.raw;
-        // SAFETY: `stream` is GPU 0's permanent lane stream; the step ends below on the same stream, also after an error,
-        // and `terminal_teardown` drains it.
-        let step = device.run(|| unsafe { self.experts.begin_online_expert_step(stream) })?;
-        let result = run(self);
-        // SAFETY: as above.
-        let ended = device.run(|| unsafe { self.experts.end_online_expert_step(step, stream) });
-        result.and(ended)
+        let (device, stream) = (self.ranks[0].stream.device, self.ranks[0].stream.raw);
+        // SAFETY: `stream` is GPU 0's permanent lane stream, and `terminal_teardown` drains it.
+        unsafe { super::experts::in_online_expert_step(self, |this| &mut this.experts, device, stream, run) }
     }
 
     fn exact_row_graphs(&self) -> bool {

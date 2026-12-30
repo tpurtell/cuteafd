@@ -60,7 +60,7 @@ pub struct Args {
     /// pinned-map MTP speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: ExpertSwapBoundary,
-    /// `EXPERT_PREFILL_ON_CARD`: who computes an expert of a partially cached layer in prefill when card and Sparks
+    /// `EXPERT_PREFILL_ON_CARD`, a test switch: who computes an expert of a partially cached layer in prefill when card and Sparks
     /// hold it: `none` (the Sparks, default) or `all` (the card). Needs `EXPERT_SWAP_BOUNDARY=static` or `on`.
     #[arg(long, env = "EXPERT_PREFILL_ON_CARD", default_value = "none",
         value_parser = |text: &str| text.parse::<ExpertPrefillOnCard>())]

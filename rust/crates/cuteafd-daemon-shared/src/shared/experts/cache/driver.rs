@@ -398,6 +398,11 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.end_spec_round(pin)
     }
 
+    /// Whether a step or a pin still uses a map, as of the last tick: its slots cannot be refilled yet.
+    pub fn is_map_in_use(&self) -> bool {
+        self.coordinator.epochs().min_active_epoch().is_some()
+    }
+
     pub fn is_map_pinned(&self) -> bool {
         self.coordinator.is_map_pinned()
     }

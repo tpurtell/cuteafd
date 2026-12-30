@@ -416,6 +416,26 @@ pub struct SparkWave {
     hot: Option<Buffer>,
 }
 
+/// Runs `run` as one step of the online expert map of `experts(owner)`. The step ends also when `run` fails, so the map
+/// can move again once `stream` has passed it.
+///
+/// # Safety
+/// As [`RoutedExperts::begin_online_expert_step`] and [`RoutedExperts::end_online_expert_step`]; `run` submits on `stream`.
+pub unsafe fn in_online_expert_step<'a, T>(
+    owner: &mut T,
+    experts: impl Fn(&mut T) -> &mut RoutedExperts<'a>,
+    device: Device<'a>,
+    stream: *mut c_void,
+    run: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<()> {
+    // SAFETY: forwarded caller contract.
+    let step = device.run(|| unsafe { experts(owner).begin_online_expert_step(stream) })?;
+    let result = run(owner);
+    // SAFETY: as above, on the same stream.
+    let ended = device.run(|| unsafe { experts(owner).end_online_expert_step(step, stream) });
+    result.and(ended)
+}
+
 /// Wire transport decision for one Spark send slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WireDispatch {
@@ -3620,7 +3640,8 @@ mod tests {
                     assert_eq!(experts.splits_prefill(), split, "{label}");
 
                     // Sends both unit slots before it lands either, and checks who computes what.
-                    let wave = |experts: &mut RoutedExperts<'_>, card: &BTreeSet<usize>, label: &str| -> Result<()> {
+                    let wave_of = |experts: &mut RoutedExperts<'_>, routes: &[u32], card: &BTreeSet<usize>, label: &str| -> Result<()> {
+                        library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
                         let mut waves = Vec::new();
                         for slot in 0..2 {
                             // SAFETY: live device buffers for `ROWS` rows on a stream without waits.
@@ -3636,7 +3657,7 @@ mod tests {
                         for sent in &sent {
                             assert!(sent.rows.iter().all(|row| row.source_kind == ExpertV2SourceKind::Prefill), "{label}");
                             assert!(sent.device_payload.is_some(), "{label}: the NIC reads the rows from the card");
-                            assert!(sent.routes.iter().zip(&routes).all(|(sent, &id)| sent.expert_id == id), "{label}");
+                            assert!(sent.routes.iter().zip(routes).all(|(sent, &id)| sent.expert_id == id), "{label}");
                             let masks = (!card.is_empty()).then(|| routes.chunks(topk).map(|row| {
                                 row.iter().enumerate().filter(|(_, id)| !card.contains(&(**id as usize)))
                                     .fold(0u32, |mask, (k, _)| mask | 1 << k)
@@ -3660,7 +3681,7 @@ mod tests {
                             assert!(reads(split.rtx_ids.buffer.ptr) && !reads(ids.buffer.ptr), "{label}: {launched:?}");
                             let mut card_ids = vec![0u8; routes.len() * 4];
                             library.copy_d2h_quiescent(&mut card_ids, row_view(split.rtx_ids.buffer, 0, routes.len(), 4)?)?;
-                            for (id, sent) in card_ids.chunks_exact(4).zip(&routes) {
+                            for (id, sent) in card_ids.chunks_exact(4).zip(routes) {
                                 let id = i32::from_le_bytes(id.try_into().unwrap());
                                 assert_eq!(id, if card.contains(&(*sent as usize)) { *sent as i32 } else { -1 }, "{label}");
                             }
@@ -3676,6 +3697,7 @@ mod tests {
                         }
                         stream.drain()
                     };
+                    let wave = |experts: &mut RoutedExperts<'_>, card: &BTreeSet<usize>, label: &str| wave_of(experts, &routes, card, label);
                     // SAFETY: the stream drains before anything the step touches is dropped.
                     let step = |experts: &mut RoutedExperts<'_>| device.run(|| unsafe {
                         let step = experts.begin_online_expert_step(stream.raw)?;
@@ -3701,6 +3723,12 @@ mod tests {
                     };
                     assert!(held.contains(&1) && held.len() > 1, "{label}: {held:?}");
                     wave(&mut experts, &held, &label)?;
+                    // The host does not read the routes, so a wave without a hit takes the same path: the Sparks compute
+                    // every route, and the card's program gets only routes of -1, whose sum is zero.
+                    let cold = (0..total as u32).filter(|id| !held.contains(&(*id as usize))).collect::<Vec<_>>();
+                    assert!(cold.len() >= topk, "{label}");
+                    let missed = (0..ROWS * topk).map(|n| cold[n % cold.len()]).collect::<Vec<_>>();
+                    wave_of(&mut experts, &missed, &held, &format!("{label}, no hit"))?;
                     let set = experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1, total - 1])));
                     if !online {
                         assert!(set.unwrap_err().to_string().contains("fixed at startup"), "{label}");
@@ -3714,6 +3742,41 @@ mod tests {
                     experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::new()))?;
                     step(&mut experts)?;
                     wave(&mut experts, &BTreeSet::new(), &format!("{label}, no expert"))?;
+
+                    // A prefill call that fails with a split wave under way ends its step: more failures than there are
+                    // step events, and the map is free again.
+                    let in_use = |experts: &mut RoutedExperts<'_>| -> Result<bool> {
+                        experts.tick_online_expert_cache()?;
+                        Ok(experts.partial.as_ref().unwrap().online.as_ref().unwrap().is_map_in_use())
+                    };
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&held))?;
+                    for round in 0..=cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING {
+                        let mut sent = None;
+                        // SAFETY: as above.
+                        let failed = unsafe {
+                            in_online_expert_step(&mut experts, |experts| experts, device, stream.raw, |experts| {
+                                let online = experts.partial.as_ref().unwrap().online.as_ref().unwrap();
+                                assert!(online.is_map_in_use(), "round {round}");
+                                sent = Some(device.run(|| experts.send_spark_prefill(&quant, 1, sublayer, 0, ROWS, latent.buffer,
+                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw))?);
+                                bail!("halfway")
+                            })
+                        };
+                        assert_eq!(failed.unwrap_err().to_string(), "halfway", "round {round}");
+                        let wave = sent.unwrap();
+                        assert!(wave.hot.is_some());
+                        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+                        mock.wait_landed(&wave.ticket)?;
+                        mock.take_captured();
+                        // SAFETY: as above.
+                        device.run(|| unsafe { experts.land_spark(wave, out.buffer, stream.raw) })?;
+                        stream.drain()?;
+                        assert!(!in_use(&mut experts)?, "round {round}: the failed step still holds the map");
+                    }
+                    launches()?;
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1])))?;
+                    step(&mut experts)?;
+                    wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, after failures"))?;
                 }
             }
 
