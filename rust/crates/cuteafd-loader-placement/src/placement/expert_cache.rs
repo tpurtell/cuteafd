@@ -566,14 +566,15 @@ impl Fitq2SplitWorkSizing {
         let bytes = |a: usize, b: usize| -> Result<u64> {
             Ok(rows.checked_mul(a).and_then(|n| n.checked_mul(b)).context("prefill split overflow")? as u64)
         };
-        self.bitset_bytes = self.bitset_bytes.max(2 * table as u64);
+        let tables = (table as u64).checked_mul(2).context("prefill bitset table overflow")?;
+        self.bitset_bytes = self.bitset_bytes.max(tables);
         self.prefill = Some(PrefillSplitSizing {
             rows,
             slots,
             bitset_table_offset: table,
             rtx_ids_bytes: bytes(topk, 4)?.max(256),
             cold_masks_bytes: bytes(4, 1)?.max(256),
-            hot_slot_bytes: bytes(hidden, 2)?.next_multiple_of(256),
+            hot_slot_bytes: bytes(hidden, 2)?.checked_next_multiple_of(256).context("prefill split overflow")?,
         });
         Ok(self)
     }
@@ -1187,6 +1188,25 @@ mod tests {
         plan_deterministic_startup_fill, ExpertSwapBoundary, StartupFillBudget,
         PRIORITY_TIER_HIGH, PRIORITY_TIER_STANDARD, V1_MAX_LOCAL_SLOTS_PER_LAYER,
     };
+
+    #[test]
+    fn prefill_split_sizes_are_exact_and_oversized_ones_are_refused() -> Result<()> {
+        let split = Fitq2SplitWorkSizing::compute(64, 1024, 8, 64, 1)?;
+        assert_eq!(split.bitset_stride_bytes, 8);
+        let sized = split.with_prefill(100, 3, 1000, 8, 40)?;
+        let prefill = sized.prefill.unwrap();
+        assert_eq!((sized.bitset_bytes, prefill.bitset_table_offset), (640, 320));
+        assert_eq!((prefill.rtx_ids_bytes, prefill.cold_masks_bytes, prefill.hot_slot_bytes), (3_200, 400, 200_192));
+        for (label, rows, hidden, remote_count) in [
+            ("one table", 100, 1000, usize::MAX / 8 + 1),
+            ("both tables", 100, 1000, usize::MAX / 8),
+            ("one card result", usize::MAX / 1000, 1000, 40),
+            ("one card result rounded to 256 bytes", 1, usize::MAX / 2, 40),
+        ] {
+            assert!(split.with_prefill(rows, 3, hidden, 8, remote_count).is_err(), "{label}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn fitq2_header_specs_drive_deterministic_startup_fill_and_reconciled_components() -> Result<()> {

@@ -35,11 +35,12 @@ impl PrefillShare {
         ensure!(words > 0 && table_offset % 8 == 0, "invalid prefill bitset table");
         let mut out = BTreeMap::new();
         for (layer, bitset_offset, online) in layers {
-            let end = bitset_offset + words * 8;
-            ensure!(
-                end <= table_offset && table_offset + end <= host_bitsets.len(),
-                "prefill bitset of layer {layer} outside the admitted table"
-            );
+            let end = words
+                .checked_mul(8)
+                .and_then(|bytes| bytes.checked_add(bitset_offset))
+                .filter(|&end| end <= table_offset)
+                .filter(|&end| table_offset.checked_add(end).is_some_and(|end| end <= host_bitsets.len()))
+                .with_context(|| format!("prefill bitset of layer {layer} outside the admitted table"))?;
             let (resident, prefill) = host_bitsets.split_at_mut(table_offset);
             let resident = &resident[bitset_offset..end];
             prefill[bitset_offset..end].copy_from_slice(resident);

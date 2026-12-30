@@ -97,8 +97,9 @@ pub struct GoldenArgs {
     #[arg(long)]
     pub map_lossless: bool,
     /// Prove that a prefill split between card and Sparks (`EXPERT_PREFILL_ON_CARD=all`, `EXPERT_SWAP_BOUNDARY=on`) depends
-    /// on nothing but the expert map: one map per call, and equal bits for every repetition on one map, also while
-    /// experts are in flight into free slots. Prints the map before and after every prefill.
+    /// on nothing but the expert map: one map per call, and equal bits for every repetition on one map, also with
+    /// transfers of other experts pending and copies into free slots started right before the call. It does not show that
+    /// such a copy still ran on the card beside the prefill. Prints the map before and after every prefill.
     #[arg(long)]
     pub map_prefill: bool,
     /// Prove byte-identical prefix-cache restore (incl. unaligned, `T > 2048`, markless, and forced 0..=3 accepts).
@@ -1193,7 +1194,7 @@ struct MapPrefill {
     committed: [u64; 2],
     in_flight: [usize; 2],
     ready: [usize; 2],
-    /// Copies into slots started right before the prefill.
+    /// Copies into slots started right before the prefill. They may have ended before its work began on the card.
     writes: u64,
     map: String,
     logits: String,
@@ -1209,14 +1210,14 @@ struct MapPrefillReport {
     same_map_different: usize,
     other_map: usize,
     other_map_different: usize,
-    /// Prefills on a held map that began, and that ended, with experts in flight.
+    /// Prefills on a held map that began, and that ended, with experts being pulled or written into their slots.
     held_in_flight: [usize; 2],
     /// Prefills on a held map with copies into slots started right before them.
-    held_beside_writes: usize,
+    held_after_writes: usize,
 }
 
 /// `--map-prefill`: free running as in `--map-lossless` before the map was held, then held with every transfer done,
-/// then held with transfers under way.
+/// then held with transfers pending and copies into free slots started right before the prefill.
 fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -> Result<MapPrefillReport> {
     fn digest(maps: &BTreeMap<usize, String>) -> String {
         let mut hash = Sha256::new();
@@ -1237,8 +1238,8 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
     }
     fn prefill(harness: &mut Harness<'_, '_, '_>, phase: &'static str, prompt: &PromptEntry) -> Result<MapPrefill> {
         let mut p = harness.open_cold(0, prompt.input_ids.len() + PAGE_ROWS)?;
-        // Experts that have arrived begin to be written into their slots here, and nothing waits for them: the prefill
-        // runs beside these copies.
+        // Copies of the experts that have arrived into their slots are started here, and nothing waits for them. Whether
+        // one still runs when the prefill reaches the card is not measured.
         let writes = map(harness, false)?.writes;
         harness.adapter.pump_expert_transfers()?;
         let before = map(harness, false)?;
@@ -1303,7 +1304,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
     }
     // Every round has its own map: some prefills while experts arrive, then one more after the last arrival.
     for round in 0..10 * MAP_PREFILL_REPEATS {
-        if report.held_in_flight[0] >= 2 * MAP_PREFILL_REPEATS && report.held_beside_writes >= MAP_PREFILL_REPEATS {
+        if report.held_in_flight[0] >= 2 * MAP_PREFILL_REPEATS && report.held_after_writes >= MAP_PREFILL_REPEATS {
             break;
         }
         stir(harness, &prompts[(round + 1) % prompts.len()], 6)?;
@@ -1316,7 +1317,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
             for (count, in_flight) in report.held_in_flight.iter_mut().zip(seen.in_flight) {
                 *count += usize::from(in_flight > 0);
             }
-            report.held_beside_writes += usize::from(seen.writes > 0);
+            report.held_after_writes += usize::from(seen.writes > 0);
             report.prefills.push(seen);
         }
         harness.adapter.end_expert_round();
@@ -1343,7 +1344,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
         );
     }
     let summary = format!(
-        "{} prefills; pairs on one map: {}, other bits in {}; pairs on two maps: {}, other bits in {}; held map with experts in flight at the start of {} and the end of {} prefills, copies into slots started right before {}",
+        "{} prefills; pairs on one map: {}, other bits in {}; pairs on two maps: {}, other bits in {}; held map with experts in flight at the start of {} and the end of {} prefills, copies into slots started right before {} (not proof that they overlapped)",
         report.prefills.len(),
         report.same_map,
         report.same_map_different,
@@ -1351,12 +1352,12 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
         report.other_map_different,
         report.held_in_flight[0],
         report.held_in_flight[1],
-        report.held_beside_writes
+        report.held_after_writes
     );
     ensure!(report.same_map_different == 0, "MAP-PREFILL MISMATCH on one and the same map: {summary}");
     ensure!(
         report.other_map_different > 0 && report.held_in_flight[0] >= MAP_PREFILL_REPEATS
-            && report.held_beside_writes >= MAP_PREFILL_REPEATS,
+            && report.held_after_writes >= MAP_PREFILL_REPEATS,
         "--map-prefill proves nothing: {summary}"
     );
     println!("nemochonk-golden map-prefill [PASS]: {summary}");

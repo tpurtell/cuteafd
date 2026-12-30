@@ -125,6 +125,13 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     }
     assert!(PrefillShare::all(&mut host, 40, 2, layers).is_err(), "tables overlap");
     assert!(PrefillShare::all(&mut host[..88], 48, 2, layers).is_err(), "table outside the buffer");
+    // Extents that do not fit in a `usize` are refused like any other: the words, a layer's end, the end in the buffer.
+    for (table_offset, words, bitset_offset) in
+        [(48, usize::MAX / 8 + 1, 0), (48, 2, usize::MAX - 7), (usize::MAX - 7, 2, 0)]
+    {
+        let refused = PrefillShare::all(&mut host, table_offset, words, [(3, bitset_offset, true)]);
+        assert!(refused.is_err(), "table {table_offset}, {words} words, offset {bitset_offset}");
+    }
     Ok(())
 }
 

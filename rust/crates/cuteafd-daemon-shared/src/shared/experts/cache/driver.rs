@@ -342,10 +342,11 @@ impl<'a> OnlineStepDriver<'a> {
             self.prefill_stage.is_empty() && self.next_step_fence_id == 1 && self.active_step_events.is_empty(),
             "prefill share enabled after the first online step"
         );
-        let mut cursor = self.lane_meta_stage_frame_bytes.next_multiple_of(8);
+        let overflow = "online prefill bitset staging overflow";
+        let mut cursor = self.lane_meta_stage_frame_bytes.checked_next_multiple_of(8).context(overflow)?;
         for (&layer, state) in self.coordinator.master().layers() {
             self.prefill_stage.insert(layer, cursor);
-            cursor += state.bitset_bytes();
+            cursor = cursor.checked_add(state.bitset_bytes()).context(overflow)?;
         }
         let ring_bytes = cursor
             .checked_mul(cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING)
