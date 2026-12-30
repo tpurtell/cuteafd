@@ -3330,11 +3330,17 @@ mod tests {
                     weights.buffer, out.buffer, stream.raw)
             })?;
             stream.drain()?;
-            let launches = || modules.iter().zip(&directories)
-                .filter(|(module, _)| Fixture::take_exl3_launches(module).is_ok_and(|l| !l.is_empty()))
-                .map(|(_, directory)| directory.clone())
-                .collect::<Vec<_>>();
-            let launched = launches();
+            assert_eq!(modules.len(), directories.len());
+            let launches = || -> Result<Vec<PathBuf>> {
+                let mut launched = Vec::new();
+                for (module, directory) in modules.iter().zip(&directories) {
+                    if !Fixture::take_exl3_launches(module)?.is_empty() {
+                        launched.push(directory.clone());
+                    }
+                }
+                Ok(launched)
+            };
+            let launched = launches()?;
             assert!(launched.len() == 1 && launched[0].ends_with(export), "{export}: launched {launched:?}");
             if programs.prefill == int8 {
                 assert!(directories.iter().any(|d| d.ends_with("m256-a8")), "{directories:?}");
@@ -3344,7 +3350,7 @@ mod tests {
                         weights.buffer, out.buffer, stream.raw)
                 });
                 stream.drain()?;
-                let launched = launches();
+                let launched = launches()?;
                 assert!(launched.is_empty(), "INT8 prefill of a partial layer launched {launched:?}");
                 let refused = refused.expect_err("INT8 prefill of a partial layer").to_string();
                 assert!(refused.contains("FITQ WS A8 prefill cannot launch on partial-residency layer"), "{refused}");

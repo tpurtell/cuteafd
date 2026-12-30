@@ -1143,6 +1143,11 @@ fn run_map_lossless(
         batches,
     };
     let sum = |f: fn(&MapLosslessBatch) -> usize| report.batches.iter().map(f).sum::<usize>();
+    let (drafted, accepted) = (sum(|b| b.drafted), sum(|b| b.accepted));
+    ensure!(
+        0 < accepted && accepted < drafted,
+        "--map-lossless needs kept and rejected drafts: {accepted} of {drafted} accepted"
+    );
     ensure!(
         report.swaps_committed > 0 && sum(|b| b.map_changes) > 0 && sum(|b| b.control_sequences_different) > 0,
         "--map-lossless proves nothing: {} swaps, {} map changes, other bits after the first change in {} of {} sequences",
