@@ -608,20 +608,19 @@ release_gpu_device_args() {
   cuteafd_cdi_gpu_args "$1" || return 1
   printf '%s\n' "${CUTEAFD_CDI_ARGS[@]}"
 }
-# LAN-only build seeds: GB10 hosts that compile, export and seal Spark slots but
-# never serve. They sit off the RoCE fabric (10 GbE), so bulk transfers to them go
-# over their LAN address and their sealed slots reach the Sparks through sparknest.
-# Keep in sync with scripts/build/build-resource.py LAN_SEEDS, scripts/hw/hwlock.py
-# ORDER and scripts/bench/wip-cards.py SEED_HOSTS (a script test checks).
+# Dual-use GB10 build seeds (`capacity = 3` counting build slots + companion
+# `HOST-gpu` lock): kakapo and cassowary are on the 200G RoCE fabric as full
+# serving Sparks (ranks 6–7) and remain preferred 3-slot build seeds for
+# `wip.sh --seed kakapo|cassowary` (`--pool lan_seeds`).
+# Keep in sync with scripts/hw/peerswarm_resource.py LAN_SEEDS and
+# scripts/bench/wip-cards.py SEED_HOSTS (a script test checks).
 release_lan_seed_hosts=(kakapo cassowary)
 release_is_lan_seed() {
   [[ " ${release_lan_seed_hosts[*]} " == *" $1 "* ]]
 }
 # release_host_has_rdma HOST: HOST is on the RoCE fabric: at least one RDMA port
-# is ACTIVE. A LAN-only build seed never counts, even with its adapters present
-# (cassowary's are down) or a private seed-to-seed link up.
+# is ACTIVE.
 release_host_has_rdma() {
-  ! release_is_lan_seed "$1" || return 1
   release_ssh "$1" 'grep -qsx "4: ACTIVE" /sys/class/infiniband/*/ports/*/state'
 }
 # release_bulk_ssh HOST ADDR ARGS...: one bulk ssh leg (ADDR may be empty).
@@ -1356,6 +1355,7 @@ release_spark_host_rows() {
     case "$host" in
       ostrich) index=1 ;; dodo) index=2 ;; emu) index=3 ;;
       kiwi) index=4 ;; rhea) index=5 ;; moa) index=6 ;;
+      kakapo) index=7 ;; cassowary) index=8 ;;
       *)
         lane_a= lane_b=
         for index in {0..7}; do
@@ -2429,6 +2429,7 @@ RELEASE_LEASE_KEY=""
 RELEASE_LEASE_LOCKS=()
 RELEASE_LEASE_SPARKS=()
 RELEASE_LEASE_SEED_LOCKS=()
+RELEASE_LEASE_NON_EXCLUSIVE_SEEDS=()
 RELEASE_LEASE_GPUS=()
 RELEASE_LEASE_INSTANCE=""
 RELEASE_LEASE_API_PORT=""
@@ -2480,6 +2481,133 @@ release_host_allowed_by_lease() {
   release_host_in_leased_sparks "$1" || release_host_in_leased_seed_locks "$1"
 }
 
+release_lock_in_lease() {
+  local target="$1" item
+  for item in ${RELEASE_LEASE_LOCKS[@]+"${RELEASE_LEASE_LOCKS[@]}"}; do
+    [[ "$item" != "$target" ]] || return 0
+  done
+  return 1
+}
+
+# True when HOST is a dual-use 3-slot build seed (kakapo/cassowary) held WITHOUT
+# an exclusive all-slot serving lease (either missing its companion `HOST-gpu`
+# lock, or live PeerSwarm status confirms the ticket holds fewer than all slots
+# of `HOST` / `HOST-gpu`). Exclusive serving leases from `sparks:N` or
+# `--exclusive HOST,HOST-gpu` get full leased-worker ownership checks/cleanup
+# just like ostrich..moa.
+release_host_shared_seed_lease() {
+  release_is_lan_seed "$1" || return 1
+  if ! release_lock_in_lease "${1}-gpu"; then
+    return 0
+  fi
+  local s
+  for s in ${RELEASE_LEASE_NON_EXCLUSIVE_SEEDS[@]+"${RELEASE_LEASE_NON_EXCLUSIVE_SEEDS[@]}"}; do
+    [[ "$s" != "$1" ]] || return 0
+  done
+  return 1
+}
+
+# Inspect live PeerSwarm resource status (only when a dual-use seed + companion
+# `-gpu` lock is present) to verify all-slot exclusive ownership of both `seed`
+# and `seed-gpu`. Fails closed by classifying a candidate seed as non-exclusive
+# (shared) whenever ticket metadata, `peerswarm --json resource status`, JSON
+# payload, resource rows, or matching holder/slot data is unavailable or
+# incomplete.
+_release_detect_non_exclusive_seeds() {
+  RELEASE_LEASE_NON_EXCLUSIVE_SEEDS=()
+  local -a candidates=()
+  local seed_host
+  for seed_host in ${RELEASE_LEASE_SEED_LOCKS[@]+"${RELEASE_LEASE_SEED_LOCKS[@]}"}; do
+    if release_lock_in_lease "${seed_host}-gpu"; then
+      candidates+=("$seed_host")
+    fi
+  done
+  ((${#candidates[@]} > 0)) || return 0
+
+  local mark_all_shared=0
+  local ps_bin="${PEERSWARM_BIN:-}"
+  if [[ -z "${RELEASE_LEASE_TICKET:-}" ]]; then
+    mark_all_shared=1
+  elif [[ -z "$ps_bin" || ! -x "$ps_bin" ]]; then
+    if [[ -n "${PEERSWARM_ROOT:-}" && -x "${PEERSWARM_ROOT}/peerswarm/target/release/peerswarm" ]]; then
+      ps_bin="${PEERSWARM_ROOT}/peerswarm/target/release/peerswarm"
+    elif command -v peerswarm >/dev/null 2>&1; then
+      ps_bin="$(command -v peerswarm)"
+    else
+      mark_all_shared=1
+    fi
+  fi
+
+  local status_json=""
+  if ((!mark_all_shared)); then
+    local ps_root="${PEERSWARM_ROOT:-}"
+    if [[ -z "$ps_root" && -n "${repo_root:-}" && -f "${repo_root}/peerswarm.toml" ]]; then
+      ps_root="$repo_root"
+    fi
+    local -a ps_cmd=("$ps_bin")
+    [[ -z "$ps_root" ]] || ps_cmd+=(--root "$ps_root")
+    ps_cmd+=(--json resource status)
+    if ! status_json="$("${ps_cmd[@]}" 2>/dev/null)" || [[ -z "$status_json" ]]; then
+      mark_all_shared=1
+    fi
+  fi
+
+  if ((mark_all_shared)); then
+    for seed_host in "${candidates[@]}"; do
+      _release_append_unique RELEASE_LEASE_NON_EXCLUSIVE_SEEDS "$seed_host"
+    done
+    return 0
+  fi
+
+  local shared_list=""
+  if ! shared_list="$(STATUS_JSON="$status_json" python3 - "$RELEASE_LEASE_TICKET" "${candidates[@]}" <<'PYEXCL' 2>/dev/null
+import json, os, sys
+ticket = sys.argv[1]
+seeds = sys.argv[2:]
+data = json.loads(os.environ.get("STATUS_JSON", ""))
+if not isinstance(data, dict) or not isinstance(data.get("resources"), list):
+    for seed in seeds:
+        print(seed)
+    raise SystemExit(0)
+rows = {r.get("name"): r for r in data["resources"] if isinstance(r, dict)}
+
+def _exclusive_row(row, expected_ticket):
+    if not isinstance(row, dict):
+        return False
+    cap = row.get("capacity")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        return False
+    holders = row.get("holders")
+    if not isinstance(holders, list) or len(holders) != 1:
+        return False
+    holder = holders[0]
+    if not isinstance(holder, dict) or str(holder.get("seq")) != expected_ticket:
+        return False
+    slots = holder.get("slots")
+    return (
+        isinstance(slots, list)
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in slots)
+        and sorted(slots) == list(range(cap))
+    )
+
+for seed in seeds:
+    if not (_exclusive_row(rows.get(seed), ticket) and _exclusive_row(rows.get(f"{seed}-gpu"), ticket)):
+        print(seed)
+PYEXCL
+  )"; then
+    for seed_host in "${candidates[@]}"; do
+      _release_append_unique RELEASE_LEASE_NON_EXCLUSIVE_SEEDS "$seed_host"
+    done
+    return 0
+  fi
+
+  local s
+  while IFS= read -r s; do
+    [[ -n "$s" ]] || continue
+    _release_append_unique RELEASE_LEASE_NON_EXCLUSIVE_SEEDS "$s"
+  done <<<"$shared_list"
+}
+
 release_gpu_in_leased_gpus() {
   local target="$1" item
   for item in ${RELEASE_LEASE_GPUS[@]+"${RELEASE_LEASE_GPUS[@]}"}; do
@@ -2495,6 +2623,7 @@ release_resolve_managed_lease() {
   RELEASE_LEASE_LOCKS=()
   RELEASE_LEASE_SPARKS=()
   RELEASE_LEASE_SEED_LOCKS=()
+  RELEASE_LEASE_NON_EXCLUSIVE_SEEDS=()
   RELEASE_LEASE_GPUS=()
   RELEASE_LEASE_INSTANCE=""
   RELEASE_LEASE_API_PORT=""
@@ -2543,14 +2672,22 @@ release_resolve_managed_lease() {
           ;;
         kakapo|cassowary)
           # Dual-use build seeds (capacity=3) are NOT implicitly owned serving
-          # Sparks unless PeerSwarm grants them in PEERSWARM_SPARK_HOSTS or the
-          # config explicitly names them in SPARK_HOSTS.
+          # Sparks unless PeerSwarm grants them in PEERSWARM_SPARK_HOSTS, their
+          # companion GPU lock (`HOST-gpu`) is also held, or the config
+          # explicitly names them in SPARK_HOSTS.
           _release_append_unique RELEASE_LEASE_SEED_LOCKS "$tok"
           ;;
         gpu[0-9]*)
           _release_append_unique derived_gpus "${tok#gpu}"
           ;;
       esac
+    done
+    _release_detect_non_exclusive_seeds
+    local seed_host
+    for seed_host in ${RELEASE_LEASE_SEED_LOCKS[@]+"${RELEASE_LEASE_SEED_LOCKS[@]}"}; do
+      if ! release_host_shared_seed_lease "$seed_host"; then
+        _release_append_unique derived_sparks "$seed_host"
+      fi
     done
   fi
 
@@ -3487,7 +3624,7 @@ release_stop_all_worker_containers() {
   while IFS= read -r host; do
     [[ -n "$host" ]] || continue
     if ((managed)); then
-      if release_is_lan_seed "$host"; then
+      if release_host_shared_seed_lease "$host"; then
         # Background the group so declare -f emits valid Bash for WIP distribution.
         {
           release_ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" <<'REMOTE'
@@ -3583,8 +3720,9 @@ release_stop_services() {
   mapfile -t active_hosts < <(release_stop_hosts)
   for host in "${active_hosts[@]}"; do
     [[ -n "$host" ]] || continue
-    if ((sweep_leased_leftovers)) && ! release_is_lan_seed "$host"; then
-      # Exclusively leased fabric Spark (capacity=1): remove serving worker
+    if ((sweep_leased_leftovers)) && ! release_host_shared_seed_lease "$host"; then
+      # Exclusively leased fabric Spark (capacity=1, or dual-use seed with
+      # exclusive all-slot + companion GPU lease): remove serving worker
       # containers on this host when sweeping the whole lease (no explicit
       # INSTANCE) or restarting THIS launch's Sparks (sparing same-ticket
       # sibling servers on a distinct INSTANCE).
@@ -3677,7 +3815,7 @@ release_stop_wip_containers() {
   mapfile -t active_hosts < <(release_stop_hosts)
   for host in "${active_hosts[@]}"; do
     [[ -n "$host" ]] || continue
-    if ((${RELEASE_MANAGED_LEASE:-0})) && release_is_lan_seed "$host"; then
+    if ((${RELEASE_MANAGED_LEASE:-0})) && release_host_shared_seed_lease "$host"; then
       echo "  $host: leaving shared build-seed WIP container $spark_container untouched"
       continue
     fi

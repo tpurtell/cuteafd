@@ -9,9 +9,9 @@ usage() {
     '  [--distribute-only] [--publish] [--dry-run]' \
     'Build toolchain-only dev images natively, independent of SparkInfer pins.' \
     '--publish uses only ghcr.io/tpurtell/cuteafd-dev:tc-HASH{-amd64,-arm64} and latest.' \
-    'Publishing never retags local development defaults. Use rhea or a LAN-only seed as the Spark seed.' \
-    '--seed-hosts: build-only Spark seeds that also receive the Spark image' \
-    '  (default: the LAN-only seeds, kakapo,cassowary; empty for none).' \
+    'Publishing never retags local development defaults. Use rhea or a 3-slot build seed (kakapo/cassowary) as the Spark seed.' \
+    '--seed-hosts: extra Spark build seeds that also receive the Spark image' \
+    '  (default: kakapo,cassowary; empty for none).' \
     '--distribute-only: build nothing and retag nothing here or on the seed; copy this toolchain'"'"'s' \
     '  existing images to receivers whose copy differs (layer list). A host that already matches is skipped.' \
     'A copy to or from a host without RoCE goes zstd-compressed over AES-GCM ssh on its LAN address.' \

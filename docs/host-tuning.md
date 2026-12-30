@@ -299,14 +299,14 @@ verifies NVIDIA's DOCA signing key (fingerprint `70454E6B…41B9CC50`), adds the
 pinned DOCA 3.5.0 apt repo for this distro/arch, and pins it so only
 `mlnx-tools` installs from it (DOCA's rdma-core never replaces the distro's).
 Sparks already ship `nvidia-mlnx-tools`, so it is a no-op there. Run outside containers. On raptor use `--role coordinator`; on each
-of ostrich/dodo/emu/kiwi/rhea/moa use `--role spark`. Stage both host files in the
+of ostrich/dodo/emu/kiwi/rhea/moa/kakapo/cassowary use `--role spark`. Stage both host files in the
 same directory on each Spark before invoking tune.sh:
 
 ```bash
 scripts/host/tune.sh fabric-lossless check --role coordinator
 scripts/host/tune.sh fabric-lossless apply --role coordinator --dry-run
 agent-sudo --agent-context "Apply reviewed lossless RoCE NIC policy" scripts/host/tune.sh fabric-lossless apply --role coordinator
-for host in ostrich dodo emu kiwi rhea moa; do
+for host in ostrich dodo emu kiwi rhea moa kakapo cassowary; do
   ssh "$host" 'mkdir -p /home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless'
   scp scripts/host/{tune.sh,fabric-lossless.py} "$host":/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/
   ssh "$host" '/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/tune.sh fabric-lossless apply --role spark --dry-run'
@@ -357,7 +357,7 @@ install commands as root there (use the staged paths):
 
 ```bash
 scripts/host/tune.sh fabric-lossless persist --role spark > fabric-lossless.service
-for host in ostrich dodo emu kiwi rhea moa; do
+for host in ostrich dodo emu kiwi rhea moa kakapo cassowary; do
   scp scripts/host/fabric-lossless.py fabric-lossless.service "$host":/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/
 done
 # On each Spark, as root:
@@ -413,7 +413,7 @@ ECN/WRED ends up off (including SparkNest's queue 2; tell SparkNest first).
 ```bash
 ssh SWITCH_ADMIN@switch.200gb '/import file-name=mikrotik-crs8xx-roce-rollback.rsc verbose=yes'
 agent-sudo --agent-context "Restore captured RoCE NIC policy" scripts/host/tune.sh fabric-lossless rollback --role coordinator
-for host in ostrich dodo emu kiwi rhea moa; do
+for host in ostrich dodo emu kiwi rhea moa kakapo cassowary; do
   ssh -t "$host" 'agent-sudo --agent-context "Restore captured RoCE NIC policy" /home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/tune.sh fabric-lossless rollback --role spark'
 done
 ```

@@ -17321,3 +17321,18 @@ def test_work_data_scratch_protects_expanded_receipt_log_script_data_and_rotated
     assert not disposable.exists()
     for f in protected_files:
         assert f.is_file(), f'protected file must survive apply: {f}'
+
+
+def test_eight_spark_pool_real_peerswarm_toml_dual_use_seed_exclusivity():
+    """#1681: kakapo & cassowary (spark-rank-6/7, capacity=3) stay in both `sparks` and
+    `build-seeds` groups; their capacity=3 build lock is NOT in serving_exclusive_resources,
+    while their capacity=1 companion GPU locks (`kakapo-gpu`, `cassowary-gpu`) ARE."""
+    inv = mh.load_cluster_inventory(ROOT / 'peerswarm.toml')
+    assert [h.name for h in mh.resolve_hosts(inv, 'sparks')] == [
+        'kakapo', 'cassowary', 'ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa',
+    ]
+    assert [h.name for h in mh.resolve_hosts(inv, 'build-seeds')] == ['kakapo', 'cassowary']
+    for host in ('ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'kakapo-gpu', 'cassowary-gpu'):
+        assert host in inv.serving_exclusive_resources
+    for seed in ('kakapo', 'cassowary'):
+        assert seed not in inv.serving_exclusive_resources

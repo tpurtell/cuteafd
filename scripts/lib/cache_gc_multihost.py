@@ -1038,11 +1038,16 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
     if 'sparks' not in resource_hosts:
         resource_hosts['sparks'] = legacy_bare or list(sparks)
 
-    # Serving capacity=1 locks (sparks, concrete ostrich..kiwi, rhea, moa) are
-    # acquired with exclusive=0 in production; treat them as zero-SSH host guards
-    # just like exclusive=1 tickets.
+    # Serving capacity=1 locks (sparks, concrete ostrich..moa, and kakapo-gpu /
+    # cassowary-gpu companion locks) are acquired with exclusive=0 in production;
+    # treat them as zero-SSH host guards just like exclusive=1 tickets.
+    # Multi-slot build-seed locks (kakapo/cassowary capacity=3) remain non-exclusive
+    # when held as single build slots (exclusive=0 without their -gpu companion).
     spark_set = set(sparks)
-    serving_exclusive_resources: set[str] = {'sparks', *spark_set}
+    serving_exclusive_resources: set[str] = {
+        'sparks',
+        *(h for h in spark_set if resource_capacities.get(h, 1) == 1),
+    }
     for rname, cap in resource_capacities.items():
         if cap != 1:
             continue

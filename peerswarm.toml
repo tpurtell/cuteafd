@@ -286,55 +286,88 @@ premium = "gpt-6.2-astra"
 
 [resources]
 # Canonical lock order prevents AB/BA deadlocks across serving GPUs, Sparks, seeds, and host builds.
-order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+order = ["gpu0", "gpu1", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
 compat_env_prefix = "CUTEAFD_HW"
-
-[resources.definitions.sparks]
-capacity = 1
-description = "Serving Spark pool (ostrich, dodo, emu, kiwi, plus rhea/moa when serving)"
 
 [resources.definitions.gpu0]
 capacity = 1
 description = "raptor RTX PRO 6000 GPU 0"
+gc_reserve = false
+device_id = "0"
+fail_closed_teardown = true
 
 [resources.definitions.gpu1]
 capacity = 1
 description = "raptor RTX PRO 6000 GPU 1"
+gc_reserve = false
+device_id = "1"
+fail_closed_teardown = true
+
+[resources.definitions.ostrich]
+capacity = 1
+description = "Spark rank 0 (ostrich, serving Spark pool member)"
+ssh_host = "ostrich"
+fail_closed_teardown = true
+
+[resources.definitions.dodo]
+capacity = 1
+description = "Spark rank 1 (dodo, serving Spark pool member)"
+ssh_host = "dodo"
+fail_closed_teardown = true
+
+[resources.definitions.emu]
+capacity = 1
+description = "Spark rank 2 (emu, serving Spark pool member)"
+ssh_host = "emu"
+fail_closed_teardown = true
+
+[resources.definitions.kiwi]
+capacity = 1
+description = "Spark rank 3 (kiwi, serving Spark pool member)"
+ssh_host = "kiwi"
+fail_closed_teardown = true
 
 [resources.definitions.rhea]
 capacity = 1
 description = "Spark rank 4 (rhea, serving + fallback build seed)"
 ssh_host = "rhea"
+fail_closed_teardown = true
 
 [resources.definitions.moa]
 capacity = 1
 description = "Spark rank 5 (moa, serving + fallback build seed)"
 ssh_host = "moa"
+fail_closed_teardown = true
 
 [resources.definitions.kakapo]
 capacity = 3
-description = "LAN-only GB10 build seed (3 counting build slots; --exclusive for umbrella)"
+description = "Spark rank 6 (kakapo, serving Spark pool member + 3-slot GB10 build seed; exclusive via sparks:N or --exclusive)"
 ssh_host = "kakapo"
 
 [resources.definitions.cassowary]
 capacity = 3
-description = "LAN-only GB10 build seed (3 counting build slots; --exclusive for umbrella)"
+description = "Spark rank 7 (cassowary, serving Spark pool member + 3-slot GB10 build seed; exclusive via sparks:N or --exclusive)"
 ssh_host = "cassowary"
 
 [resources.definitions.kakapo-gpu]
 capacity = 1
-description = "kakapo GPU (one GPU run at a time; take it together with kakapo)"
+description = "kakapo GPU (companion lock acquired automatically by sparks:N, or explicitly with kakapo)"
 ssh_host = "kakapo"
+gc_reserve = false
+fail_closed_teardown = true
 
 [resources.definitions.cassowary-gpu]
 capacity = 1
-description = "cassowary GPU (one GPU run at a time; take it together with cassowary)"
+description = "cassowary GPU (companion lock acquired automatically by sparks:N, or explicitly with cassowary)"
 ssh_host = "cassowary"
+gc_reserve = false
+fail_closed_teardown = true
 
 [resources.definitions.maxq]
 capacity = 1
 description = "maxq WSL2 SM120 GPU lock (quants, GPU numerics, single-GPU correctness)"
 ssh_host = "maxq"
+gc_reserve = false
 
 [resources.definitions.maxq-build]
 capacity = 2
@@ -355,6 +388,20 @@ description = "raptor heavy CuTe-DSL AOT/placement export memory lock (serialize
 capacity = 3
 description = "raptor concurrent full CPU gate leases"
 
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0", "gpu1"]
+export_env = "PEERSWARM_GPU_DEVICES"
+export_locks_env = "PEERSWARM_GPU_LOCKS"
+
+[resources.pools.sparks]
+allocatable = true
+members = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich", "kakapo", "cassowary"]
+export_env = "PEERSWARM_SPARK_HOSTS"
+exclusive_members = true
+member_companions = { kakapo = ["kakapo-gpu"], cassowary = ["cassowary-gpu"] }
+legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
+
 [resources.pools.lan_seeds]
 members = ["kakapo", "cassowary"]
 fallback = ["rhea", "moa"]
@@ -373,13 +420,13 @@ watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "kakapo"
-role = "lan-build-seed"
+role = "spark-rank-6"
 worker_compat = "legacy"
 watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "cassowary"
-role = "lan-build-seed"
+role = "spark-rank-7"
 worker_compat = "legacy"
 watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 

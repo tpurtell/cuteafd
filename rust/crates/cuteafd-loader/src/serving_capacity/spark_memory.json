@@ -47,19 +47,21 @@
       "carveout_bytes": 2143289344
     },
     "kakapo": {
-      "mem_available_kib": 120695860,
-      "measured_at": "2026-11-16T08:23:45Z",
-      "serving": false,
-      "uptime": "not recorded",
-      "fresh_boot": false
+      "mem_available_kib": 120641936,
+      "measured_at": "2026-12-30T16:03:31Z",
+      "serving": true,
+      "uptime": "up 2 hours, 2 minutes",
+      "fresh_boot": false,
+      "carveout_bytes": 0
     },
     "cassowary": {
-      "mem_available_kib": 119820796,
-      "measured_at": "2026-11-16T08:23:46Z",
-      "serving": false,
-      "uptime": "not recorded",
-      "fresh_boot": false
+      "mem_available_kib": 120800452,
+      "measured_at": "2026-12-30T16:03:32Z",
+      "serving": true,
+      "uptime": "up 2 hours, 1 minute",
+      "fresh_boot": false,
+      "carveout_bytes": 0
     }
   },
-  "notes": "MemAvailable is the Nov 16 idle reference. The separate expert-only carveout allowance was verified on Nov 24 with spark-attic 0.1.6. Live startup samples supersede both values."
+  "notes": "MemAvailable is the Nov 16 idle reference for ostrich..moa and the Dec 30 idle reference for kakapo/cassowary (spark-attic not yet installed on kakapo/cassowary, so carveout_bytes is 0). The separate expert-only carveout allowance on ostrich..moa was verified on Nov 24 with spark-attic 0.1.6. Live startup samples supersede both values."
 }

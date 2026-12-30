@@ -46,7 +46,30 @@ if "hold" in args:
     host=lock
     grant={"ticket_seq":42,"resources":[lock],"host":host}
     if counted:
-        grant.update(granted_locks=[host],pool_grants={"sparks":[host]})
+        res_list = [host, f"{host}-gpu"] if (os.environ.get("COMPANION_GPU") == "1" and host in ("kakapo", "cassowary")) else [host]
+        grant.update(resources=res_list,granted_locks=res_list,pool_grants={"sparks":[host]})
+        slots_mode = os.environ.get("SLOTS_MODE", "")
+        if host in ("kakapo", "cassowary"):
+            if slots_mode == "partial":
+                grant["slots"] = {host: [0], f"{host}-gpu": [0]}
+            elif slots_mode == "full":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [0]}
+            elif slots_mode == "non_dict":
+                grant["slots"] = [0, 1, 2]
+            elif slots_mode == "missing_gpu":
+                grant["slots"] = {host: [0, 1, 2]}
+            elif slots_mode == "missing_seed":
+                grant["slots"] = {f"{host}-gpu": [0]}
+            elif slots_mode == "bad_gpu":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [99]}
+            elif slots_mode == "dup_gpu":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [0, 0]}
+            elif slots_mode == "bool_gpu":
+                grant["slots"] = {host: [0, 1, 2], f"{host}-gpu": [True]}
+            elif slots_mode == "bad_seed":
+                grant["slots"] = {host: [0, 1, 9], f"{host}-gpu": [0]}
+            elif slots_mode == "bool_seed":
+                grant["slots"] = {host: [0, 1, True], f"{host}-gpu": [0]}
         if os.environ.get("BAD_GRANT")=="pool": grant["pool_grants"]["sparks"]=["dodo"]
     if os.environ.get("BAD_GRANT")=="1": grant["host"]="foreign"
     ready=pathlib.Path(args[args.index("--ready-file")+1])
@@ -606,6 +629,15 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
         "REPO_ROOT": str(ROOT),
         "HOME": str(tmp_path),
     }
+    if "allocatable = true" in safe_toml:
+        en = subprocess.run(
+            [str(ps_bin), "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+            env=base_env, capture_output=True, text=True, check=False,
+        )
+        if en.returncode != 0:
+            detail = (en.stderr or en.stdout or "").lower()
+            if not (en.returncode == 2 and "pool-mode" in detail and "unrecognized subcommand" in detail):
+                raise AssertionError(f"pool-mode enable failed (rc={en.returncode}): {en.stderr or en.stdout}")
 
     gpu_ready = tmp_path / "gpu0.ready"
     hol_ready = tmp_path / "hol.ready"
@@ -800,6 +832,15 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
         "EXPLICIT": "1",
         "CUTEAFD_WIP_SEED_MAX_RUN_S": "6",
     }
+    if "allocatable = true" in safe_toml:
+        en = subprocess.run(
+            [str(ps_bin), "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+            env=base_env, capture_output=True, text=True, check=False,
+        )
+        if en.returncode != 0:
+            detail = (en.stderr or en.stdout or "").lower()
+            if not (en.returncode == 2 and "pool-mode" in detail and "unrecognized subcommand" in detail):
+                raise AssertionError(f"pool-mode enable failed (rc={en.returncode}): {en.stderr or en.stdout}")
     real_prelude = (
         PRELUDE
         .replace('peerswarm_bin() { command -v peerswarm; }', f'peerswarm_bin() {{ echo "{ps_bin}"; }}')
@@ -910,7 +951,9 @@ wip_read_seed_artifact slots/target/receipt "$state_dir/receipt"
 
 
 @pytest.mark.parametrize("overrides", [{"DENIED": "sparks:1"}, {"BAD_GRANT": "pool"},
-                                       {"BAD_GRANT": "1"}, {"WINNER": "kakapo"}])
+                                       {"BAD_GRANT": "1"}, {"WINNER": "maxq"},
+                                       {"WINNER": "kakapo"}, {"WINNER": "cassowary"},
+                                       {"WINNER": "kakapo", "COMPANION_GPU": "1", "SLOTS_MODE": "partial"}])
 def test_invalid_counted_grant_cannot_start_setup(fixture, overrides):
     result, trace = run(fixture, 'wip_prepare_seed_access\nssh "$seed_host" setup',
                         REQUESTED="moa", **overrides)
@@ -918,6 +961,52 @@ def test_invalid_counted_grant_cannot_start_setup(fixture, overrides):
     assert trace[0] == "request sparks:1"
     assert not any(line.startswith("ssh ") for line in trace)
     assert not Path(fixture[0]["ACTIVE"]).exists()
+
+
+@pytest.mark.parametrize("winner", ["kakapo", "cassowary"])
+@pytest.mark.parametrize("slots_mode", [
+    "",           # missing `slots` field entirely
+    "partial",    # 1/3 build slot
+    "non_dict",   # `slots` is a list instead of dict
+    "missing_gpu",
+    "missing_seed",
+    "bad_gpu",    # companion `[99]`
+    "dup_gpu",    # companion `[0, 0]`
+    "bool_gpu",   # companion `[True]`
+    "bad_seed",   # seed `[0, 1, 9]`
+    "bool_seed",  # seed `[0, 1, True]`
+])
+def test_counted_fabric_seed_grant_rejects_missing_or_malformed_slots(fixture, winner, slots_mode):
+    """#1681 R3 Finding 2: seed grants (`kakapo`/`cassowary`) must fail closed when `slots` is
+    absent, not a dict, or lacks exact `0..cap-1` integer slots for both `host` and `host-gpu`."""
+    result, trace = run(
+        fixture,
+        'wip_prepare_seed_access\nssh "$seed_host" setup',
+        REQUESTED="moa",
+        WINNER=winner,
+        COMPANION_GPU="1",
+        SLOTS_MODE=slots_mode,
+    )
+    assert result.returncode != 0, (winner, slots_mode, result.stdout, result.stderr)
+    assert trace[0] == "request sparks:1"
+    assert not any(line.startswith("ssh ") for line in trace), trace
+    assert not Path(fixture[0]["ACTIVE"]).exists()
+
+
+@pytest.mark.parametrize("winner", ["kakapo", "cassowary"])
+def test_counted_fabric_grant_accepts_seed_with_companion_gpu_and_full_slots(fixture, winner):
+    """#1681 R2 Finding 2 / R3 Finding 2: sparks:1 granting kakapo/cassowary requires
+    [host, host-gpu] AND exact full slot lists (`[0,1,2]` and `[0]`), while host-only grants
+    for dedicated Sparks (ostrich..moa) continue to succeed without `slots`."""
+    result, trace = run(fixture, f'''
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+[[ "$seed_host" == {winner} && "$wip_counted_seed" == {winner} ]]
+ssh "$seed_host" setup
+wip_build_resource_release explicit
+''', REQUESTED="ostrich", WINNER=winner, COMPANION_GPU="1", SLOTS_MODE="full")
+    assert result.returncode == 0, (result.stderr, trace)
+    assert trace[:4] == ["request sparks:1", f"grant {winner}", f"ssh {winner} setup", f"release {winner}"]
 
 
 def test_counted_distribution_rejects_replaced_slot_and_stops_seed(fixture):

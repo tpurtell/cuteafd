@@ -2833,3 +2833,46 @@ def test_pair_power_limits_skip_unmatched_attempts():
     assert not cards._power_limit_mismatch(*rows, metric, wp)
     rows[0]['sweep'][0]['windows'][1]['thermal']['gpus'][0]['power_limit_w'] = dict(min=400, max=400)
     assert cards._power_limit_mismatch(*rows, metric, wp)
+
+
+def test_layout_locks_and_serving_turn_include_seed_gpu_companions_and_parity(monkeypatch):
+    """#1681 R2 Finding 9: layout_locks/serving_locks include -gpu companions for kakapo/cassowary,
+    match the shared smoke.rs parity fixture, pass exclusive=True on fresh seed holds, and
+    reject non-exclusive/host-only enclosing seed leases."""
+    from contextlib import contextmanager
+
+    fixture = json.loads((ROOT / 'rust/crates/cuteafd-bench/tests/fixtures/serving-locks.json').read_text())
+    for case in fixture['cases']:
+        job = {'entry': {'gpus': case['gpus'], 'sparks': case['sparks']}}
+        expected = [lock.removesuffix('.lock') for lock in case['locks']]
+        assert cards.serving_locks([job]) == expected, case['name']
+
+    assert cards.layout_locks([([0], ['kakapo'])]) == ['gpu0', 'kakapo', 'kakapo-gpu']
+    assert cards.layout_locks([([0, 1], ['ostrich', 'kakapo', 'cassowary'])]) == [
+        'sparks', 'gpu0', 'gpu1', 'kakapo', 'cassowary', 'kakapo-gpu', 'cassowary-gpu',
+    ]
+
+    seed_job = {'entry': {'gpus': [0], 'sparks': ['kakapo']}}
+    assert cards.serving_turn_missing([seed_job], ['gpu0', 'kakapo']) == ['kakapo-gpu']
+    assert cards.serving_turn_missing([seed_job], ['gpu0', 'kakapo', 'kakapo-gpu']) == ['kakapo(exclusive)']
+
+    seen = []
+
+    @contextmanager
+    def fake_hold(locks, wait, owner, **kwargs):
+        seen.append((list(locks), dict(kwargs)))
+        yield
+
+    monkeypatch.setattr(cards.hwlock, 'hold', fake_hold)
+    budget = {'max_run_s': 600, 'override': None}
+    with cards.serving_turn([seed_job], {}, 30, budget):
+        pass
+    assert seen == [(['gpu0', 'kakapo', 'kakapo-gpu'], {'cancelled': seen[0][1]['cancelled'], 'max_run': 600, 'exclusive': True})]
+
+    # Enclosing lease holding bare kakapo or unverified kakapo+kakapo-gpu must fail closed.
+    with pytest.raises(ValueError, match=r'kakapo-gpu.*--exclusive'):
+        with cards.serving_turn([seed_job], {'PEERSWARM_LOCKS_HELD': 'gpu0,kakapo'}, 30, budget):
+            pass
+    with pytest.raises(ValueError, match=r'kakapo\(exclusive\).*--exclusive'):
+        with cards.serving_turn([seed_job], {'PEERSWARM_LOCKS_HELD': 'gpu0,kakapo,kakapo-gpu'}, 30, budget):
+            pass

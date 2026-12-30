@@ -1788,24 +1788,24 @@ support draft/MTP comparisons or `--save-logits`.
 | `SERVED_MODEL_ID` | `MODEL_ID` | string | Public id in the API. |
 | `INSTANCE` | unset | `[A-Za-z0-9_.-]` | Namespaces containers and state. |
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
-| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the LAN build pool with fabric fallback. A fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
+| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
 
-LAN-only WIP build seeds (kakapo, cassowary) are contacted only after their
-PeerSwarm seed lease is granted; automatic placement uses the grant's actual
-winner, not a speculative host probe. An unreachable winner fails without
-unleased fallback. Their persistent build containers are CPU-only (no GPU
-device request); old GPU-bound seed containers require an explicit expert-leg
---refresh-containers before reuse. Serving Spark containers are unchanged.
-When building on a LAN seed (`kakapo`, `cassowary`) with remote serving targets
-and SparkNest available (unless `CUTEAFD_WIP_SEED_TRANSFER=stream`), `./wip.sh`
-stages and seals the finished Spark expert half onto SparkNest, replicates it
-to the local fabric host, and writes `slots/NAME/seed-host` and
-`slots/NAME/spark-nest.json` before releasing the build seed lease.
-Distribution then reads directly from SparkNest and locks only the serving
-Sparks, never re-acquiring the build host; fabric seeds (`rhea`, `moa`) stream
-directly without SparkNest staging. Slot cleanup (`--recreate`, failed clone
-rollback, and `wip-cards.py --cleanup`) deletes the slot's SparkNest archive
-folder.
+Dual-use 3-slot WIP build seeds (`kakapo`, `cassowary` — also serving Sparks
+ranks 6–7 on 200G RoCE) are contacted only after their PeerSwarm seed lease is
+granted; automatic placement uses the grant's actual winner, not a speculative
+host probe. An unreachable winner fails without unleased fallback. Their
+persistent build containers are CPU-only (no GPU device request); old GPU-bound
+seed containers require an explicit expert-leg `--refresh-containers` before
+reuse. Serving Spark containers are unchanged. When building on a 3-slot seed
+(`kakapo`, `cassowary`) with remote serving targets and SparkNest available
+(unless `CUTEAFD_WIP_SEED_TRANSFER=stream`), `./wip.sh` stages and seals the
+finished Spark expert half onto SparkNest, replicates it to the local fabric
+host, and writes `slots/NAME/seed-host` and `slots/NAME/spark-nest.json` before
+releasing the build seed lease. Distribution then reads directly from SparkNest
+and locks only the serving Sparks, never re-acquiring the build host; dedicated
+fabric seeds (`ostrich..moa`) stream directly without SparkNest staging. Slot
+cleanup (`--recreate`, failed clone rollback, and `wip-cards.py --cleanup`)
+deletes the slot's SparkNest archive folder.
 
 On raptor, the main checkout's `scripts/dev/cache-gc --hosts local --plan`
 lists SparkNest slots alongside eligible local WIP removals. Only a reviewed
