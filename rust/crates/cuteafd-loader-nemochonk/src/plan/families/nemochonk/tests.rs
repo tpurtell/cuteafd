@@ -10980,6 +10980,51 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 partial_only.placement.onboard_layers, 0,
                 "{label} {boundary}: expected partial-only onboard_layers == 0"
             );
+            let pool = partial_only.spark_pool.as_ref().unwrap();
+            let complete = pool.propose(&[u64::MAX; 2]).unwrap();
+            let full = complete.ranks[0].backing_bytes;
+            assert_eq!(complete, pool.propose(&[full; 2]).unwrap());
+            assert!(complete.card_only.is_empty());
+            for (r, rank) in complete.ranks.iter().enumerate() {
+                let id = format!("nemochonk.spark{r}.experts.0");
+                let charged = partial_only.solved.facts.allocations.iter().find(|a| a.id == id).unwrap();
+                assert_eq!(rank.backing_bytes, charged.bytes);
+                assert_eq!((rank.repack_bytes, rank.staging_bytes), (0, 0));
+                assert_eq!(rank.planes.values().map(|p| p.overlap).sum::<usize>(), 2 * cache.plan.cached_expert_count);
+                assert_eq!(rank.planes.values().map(|p| p.resident).sum::<usize>(), 2 * e * specs.len());
+            }
+            assert!(pool.propose(&[full]).is_err());
+            assert!(pool.propose(&[u64::MAX, 0]).unwrap_err().to_string().contains("rank 1"));
+            // Only the second rank is constrained. Both TP shards must remove
+            // the same experts and retain the same destination credits.
+            let capped = pool.propose(&[u64::MAX, full - 1]).unwrap();
+            assert_eq!(capped.ranks[0], capped.ranks[1]);
+            assert!(!capped.card_only.is_empty());
+            assert!(capped.clean.is_disjoint(&capped.card_only));
+            for &(id, expert) in capped.card_only.iter().chain(&capped.clean) {
+                let layer = cache.plan.layers.iter().find(|l| l.layer_id == id).unwrap();
+                assert!(layer.resident_experts.contains(&expert));
+            }
+            let rank = &capped.ranks[0];
+            assert!(rank.backing_bytes < full && rank.repack_bytes > 0);
+            let mut saved = 0;
+            let mut staged = 0;
+            for (key, old) in &complete.ranks[0].planes {
+                let new = &rank.planes[key];
+                let removed = old.resident - new.resident;
+                assert_eq!(removed, old.overlap - new.overlap);
+                if removed > 0 {
+                    assert_eq!(new.staging, 1);
+                    assert!(new.overlap > 0);
+                }
+                saved += removed as u64 * old.slot_bytes;
+                staged += new.staging as u64 * old.slot_bytes;
+            }
+            assert_eq!(saved, complete.ranks[0].logical_bytes - rank.logical_bytes);
+            assert_eq!(staged, rank.staging_bytes);
+            assert_eq!(rank.backing_bytes, cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(
+                rank.logical_bytes.next_multiple_of(256) + staged + rank.repack_bytes).unwrap());
+            assert_eq!(complete, pool.propose(&[full; 2]).unwrap());
             let range0 = partial_only.placement.expert_ranges[0];
             assert_eq!(
                 (range0.first, range0.layers),
@@ -10992,6 +11037,29 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 range0.peak_bytes,
                 cache.arena_layout.bytes()
             );
+        }
+
+        // EP3 × TP2. A cap on rank 3 affects only the interleaved middle group.
+        if label.starts_with("Nano") {
+            let six = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 6).unwrap();
+            let mut six_budgets = budgets.clone();
+            six_budgets.extend((2..6).map(|r| recipe::spark_budget(r, 115u64 << 30)));
+            let admission = recipe::admit_with_boundary(
+                &cfg, &cat, &view, &six, settings.clone(), six_budgets, ExpertTileOrder::InputMajor,
+                &recipe::ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, ..Default::default() },
+                rtx_ws_parts,
+            ).unwrap();
+            let pool = admission.spark_pool.unwrap();
+            let mut caps = [u64::MAX; 6];
+            let complete = pool.propose(&caps).unwrap();
+            caps[3] = complete.ranks[3].backing_bytes - 1;
+            let capped = pool.propose(&caps).unwrap();
+            assert!(!capped.card_only.is_empty());
+            assert!(capped.card_only.iter().all(|&(_, e)| e % 3 == 1));
+            assert_eq!(capped.ranks[2], capped.ranks[3]);
+            for r in [0, 1, 4, 5] {
+                assert_eq!(capped.ranks[r], complete.ranks[r]);
+            }
         }
 
         // 7b. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
