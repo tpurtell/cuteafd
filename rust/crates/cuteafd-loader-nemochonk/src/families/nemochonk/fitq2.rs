@@ -1792,18 +1792,34 @@ pub fn plan_core_exact_staging(
     Ok(plan)
 }
 
-/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
-/// NemoChonk until `#1575` live GPU qualification clears it.
+/// Expert paging cells measured on hardware under `#1575` with NemoChonk-Flash on 1 RTX PRO 6000,
+/// as `(Sparks, online swaps, MTP)`. Every other cell keeps its `[UNQUALIFIED_WORK]` warning.
+const QUALIFIED_FLASH_EXPERT_SWAP_CELLS: &[(usize, bool, bool)] =
+    &[(2, false, false), (2, false, true), (2, true, false), (2, true, true)];
+/// Expert MLP width of NemoChonk-Flash (Nano: 4096).
+const FLASH_EXPERT_HIDDEN_DIM: usize = 7168;
+
+/// Structured `[UNQUALIFIED_WORK]` warning for `EXPERT_SWAP_BOUNDARY != off` on a NemoChonk cell
+/// that has no live GPU qualification (`#1575`). The planner and startup both emit it.
 pub fn expert_swap_unqualified_warning(
+    cfg: &NemoChonkConfig,
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     sparks: usize,
-) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
-    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+    mtp: bool,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    let flash = cfg.moe.expert_hidden_dim == FLASH_EXPERT_HIDDEN_DIM;
+    let cell = (sparks, boundary.is_online(), mtp);
+    if !boundary.is_enabled() || flash && QUALIFIED_FLASH_EXPERT_SWAP_CELLS.contains(&cell) {
+        return None;
+    }
+    let size = if flash { "flash" } else { "nano" };
+    let suffix = if mtp { "+mtp" } else { "" };
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         "nemochonk",
-        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
-        "NemoChonk EXPERT_SWAP_BOUNDARY is implemented under #1574 and pending live GPU qualification (#1575)",
-    )
+        format!("boundary={boundary}/{size}/1xRTX+{sparks}xSpark{suffix}"),
+        "NemoChonk EXPERT_SWAP_BOUNDARY is implemented under #1574; this cell has no live GPU qualification (#1575)",
+    ))
 }
 
 /// Deterministic startup fill specs for NemoChonk FITQ 2.0 (`#1520` Step 2 / `#1574`):

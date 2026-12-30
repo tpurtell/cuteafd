@@ -793,9 +793,18 @@ mod tests {
             fn enter(&self, _: &tracing::span::Id) {}
             fn exit(&self, _: &tracing::span::Id) {}
         }
+        for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            for mtp in [false, true] {
+                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 2, mtp);
+                assert!(warning.is_none(), "measured Flash cell on 2 Sparks: {warning:?}");
+            }
+        }
+        assert!(fitq2::expert_swap_unqualified_warning(&slot_cfg, ExpertSwapBoundary::Off, 3, true).is_none());
         tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
             for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                fitq2::expert_swap_unqualified_warning(mode, 2).emit();
+                fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 3, true)
+                    .expect("an unmeasured cell")
+                    .emit();
             }
         });
         let captured = events.lock().unwrap();

@@ -10304,7 +10304,7 @@ fn nemochonk_automatic_pool_with_sampled_card_memory_does_not_double_count() {
 ///   NemoChonk-Nano (`latent=768, inter=4096`) and NemoChonk-Flash (`latent=1536, inter=7168`),
 ///   proving it does NOT charge gated 3-projection bytes!
 /// - `static` (with MTP) and `on` (with `--mtp 0`) admission on Nano and Flash (`other_bytes == 0`,
-///   unified arena sizing, `[UNQUALIFIED_WORK]` emitted with `#1575`, `P == 0` decode-row workspace).
+///   unified arena sizing, `[UNQUALIFIED_WORK]` with `#1575` on unmeasured cells only, `P == 0` decode-row workspace).
 /// - Pass-2 capacity-shrink fallback (`budget_bytes` tight enough to trigger Pass-2 shrink) returns
 ///   `Ok` falling back cleanly to `pass1` (never blocking startup with a Pass-2 capacity `Err`).
 /// - Fail-closed rejection of every unsupported cell: plain MXFP4 (non-FITQ2), paired-ABI FITQ 2.0,
@@ -10346,6 +10346,19 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 dev.items
             );
         }
+    };
+
+    // The measured Flash cells plan without the paging warning; no Nano cell has been measured (#1575).
+    let assert_swap_warning = |label: &str, report: &cuteafd_loader_plan::plan::PlanReport| {
+        let warning = report
+            .unqualified_work_warnings
+            .iter()
+            .find(|w| w.area == "expert_swap_boundary");
+        assert_eq!(warning.is_some(), label.starts_with("Nano"), "{label}: {warning:?}");
+        assert!(
+            warning.is_none_or(|w| w.family == "nemochonk" && w.detail.contains("#1575")),
+            "{label}: {warning:?}"
+        );
     };
 
     // Build BOTH Nano (latent=768, inter=4096) and Flash (latent=1536, inter=7168) slot-ABI
@@ -10505,7 +10518,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         );
 
         // 3. `static` admission (with MTP active & onboard=Layers(0), pool=262_144 so P=0 partial cache runs!):
-        //    succeeds (no fallback!), other_bytes == 0, emits [UNQUALIFIED_WORK] citing #1575, and populates partial cache!
+        //    succeeds (no fallback!), other_bytes == 0, warns unless the cell is measured, and populates partial cache!
         let static_report = input
             .plan(&make_opts(
                 ExpertSwapBoundary::Static,
@@ -10531,17 +10544,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             "{label} static must admit partial cache (not fall back): {:?}",
             static_notes
         );
-        let static_warn = static_report
-            .unqualified_work_warnings
-            .iter()
-            .find(|w| w.area == "expert_swap_boundary")
-            .unwrap_or_else(|| panic!("{label} static missing [UNQUALIFIED_WORK] warning"));
-        assert_eq!(static_warn.family, "nemochonk");
-        assert!(
-            static_warn.detail.contains("#1575"),
-            "{label} static warning must cite #1575: {}",
-            static_warn.detail
-        );
+        assert_swap_warning(&format!("{label} static"), &static_report);
         // Verify P == 0 partial cache carries split-work owners on rtx0 (and NO online Spark export owners).
         let static_rtx0 = static_report
             .memory_layout
@@ -10576,7 +10579,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         }
 
         // 4. `on` admission (with `--mtp 0`, P=0, pool=262_144): succeeds (no fallback!), other_bytes == 0,
-        //    charges online Spark export + registration owners AND emits [UNQUALIFIED_WORK] citing #1575!
+        //    charges online Spark export + registration owners and warns unless the cell is measured (#1575).
         let on_report = input
             .plan(&make_opts(
                 ExpertSwapBoundary::On,
@@ -10602,17 +10605,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             "{label} on must admit partial+online cache (not fall back): {:?}",
             on_notes
         );
-        let on_warn = on_report
-            .unqualified_work_warnings
-            .iter()
-            .find(|w| w.area == "expert_swap_boundary")
-            .unwrap_or_else(|| panic!("{label} on missing [UNQUALIFIED_WORK] warning"));
-        assert_eq!(on_warn.family, "nemochonk");
-        assert!(
-            on_warn.detail.contains("#1575"),
-            "{label} on warning must cite #1575: {}",
-            on_warn.detail
-        );
+        assert_swap_warning(&format!("{label} on"), &on_report);
         for rank in 0..sparks {
             let sp_dev = on_report
                 .memory_layout

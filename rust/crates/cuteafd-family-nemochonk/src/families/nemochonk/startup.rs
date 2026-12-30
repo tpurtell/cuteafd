@@ -2368,12 +2368,13 @@ pub(super) fn serve(
                 for warning in cell.unmeasured() {
                     warning.emit();
                 }
-                if runtime.resolved.expert_swap_boundary.is_enabled() {
-                    fitq2::expert_swap_unqualified_warning(
-                        runtime.resolved.expert_swap_boundary,
-                        args.peers.len(),
-                    )
-                    .emit();
+                if let Some(warning) = fitq2::expert_swap_unqualified_warning(
+                    cell.cfg,
+                    runtime.resolved.expert_swap_boundary,
+                    args.peers.len(),
+                    runtime.resolved.mtp > 0,
+                ) {
+                    warning.emit();
                 }
                 if cell.spark_experts
                     && cuteafd_loader_nemochonk::families::nemochonk::fitq2::is_fitq2_checkpoint(
