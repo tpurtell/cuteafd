@@ -23,8 +23,9 @@ pub mod trace;
 
 pub use driver::{ExpertMapState, OnlineStepDriver};
 pub use epoch::{
-    LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable, PromotionId,
-    ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,
+    CardTransferState, LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable,
+    PromotionId, ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator,
+    StagingSlotState, SwapEpoch,
 };
 pub use cuteafd_core::expert_cache::SparkPoolMode;
 pub use fitq2_repack::{
@@ -43,10 +44,12 @@ pub use policy::{
 };
 pub use route_observer::{RouteDeltaBatch, WaveRouteObserver};
 
-use crate::shared::experts::pull::{now_ns, ExpertKey, Failure, PullError, Share, State, Ticket};
+use crate::shared::experts::pull::{now_ns, ExpertKey, Failure, PullError, Share, State, Ticket, CARDS};
 use crate::shared::experts::pull_transport::{AreaLease, PullTransport};
+use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_loader_placement::formats::fitq2::routed_shard;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -139,8 +142,26 @@ pub struct TickSummary {
 /// pure-CPU fault-injecting mock transports to share the exact same coordinator state machine.
 pub trait ExpertPullClient {
     fn spark_world(&self) -> usize;
+    fn card_count(&self) -> usize {
+        1
+    }
     fn shares(&self, key: ExpertKey) -> Result<Vec<Share>, PullError>;
     fn request(&self, key: ExpertKey, offset: u64) -> Result<Ticket, PullError>;
+    /// Pull ONLY the physical Spark `ranks` (strictly ascending) into `card`'s pull area at
+    /// `offset`. Single-card implementations default `card == 0` to [`Self::request`].
+    fn request_on_card(
+        &self,
+        key: ExpertKey,
+        card: u8,
+        offset: u64,
+        _ranks: &[u8],
+    ) -> Result<Ticket, PullError> {
+        if card == 0 {
+            self.request(key, offset)
+        } else {
+            Err(PullError::Range)
+        }
+    }
     fn state(&self, ticket: Ticket) -> State;
     fn cancel(&self, ticket: Ticket);
     fn close(&self, ticket: Ticket);
@@ -148,13 +169,13 @@ pub trait ExpertPullClient {
     fn ended_ns(&self, _ticket: Ticket) -> u64 { 0 }
 }
 
-/// Production [`ExpertPullClient`] backed by `#1518`'s [`PullTransport`] on card `card`.
+/// Production [`ExpertPullClient`] backed by `#1518`'s [`PullTransport`] across `1..=2` RTX cards.
 pub struct PullTransportClient<'a> {
     transport: PullTransport<'a>,
-    card: u8,
+    cards: Vec<u8>,
     spark_world: usize,
-    /// Keeps the card's area lease alive alongside the transport.
-    area: AreaLease<'a>,
+    /// Keeps every attached card's area lease alive alongside the transport.
+    areas: Vec<AreaLease<'a>>,
 }
 
 impl<'a> PullTransportClient<'a> {
@@ -165,14 +186,45 @@ impl<'a> PullTransportClient<'a> {
             .map_err(|e| anyhow::anyhow!("acquiring pull area lease for card {card}: {e}"))?;
         Ok(Self {
             transport,
-            card,
+            cards: vec![card],
             spark_world,
-            area,
+            areas: vec![area],
+        })
+    }
+
+    pub fn new_multi(
+        transport: PullTransport<'a>,
+        card_count: usize,
+        spark_world: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=CARDS).contains(&card_count) && spark_world > 0,
+            "PullTransportClient requires 1..={CARDS} cards and spark_world > 0 (got {card_count}, {spark_world})"
+        );
+        let mut cards = Vec::with_capacity(card_count);
+        let mut areas = Vec::with_capacity(card_count);
+        for c in 0..card_count {
+            let card = u8::try_from(c)?;
+            let area = transport
+                .area(card)
+                .map_err(|e| anyhow::anyhow!("acquiring pull area lease for card {card}: {e}"))?;
+            cards.push(card);
+            areas.push(area);
+        }
+        Ok(Self {
+            transport,
+            cards,
+            spark_world,
+            areas,
         })
     }
 
     pub fn area_lease(&self) -> AreaLease<'a> {
-        self.area.clone()
+        self.areas[0].clone()
+    }
+
+    pub fn area_leases(&self) -> Vec<AreaLease<'a>> {
+        self.areas.clone()
     }
 
     pub fn transport(&self) -> &PullTransport<'a> {
@@ -185,12 +237,28 @@ impl ExpertPullClient for PullTransportClient<'_> {
         self.spark_world
     }
 
+    fn card_count(&self) -> usize {
+        self.cards.len()
+    }
+
     fn shares(&self, key: ExpertKey) -> Result<Vec<Share>, PullError> {
         self.transport.shares(key).map(|s| s.to_vec())
     }
 
     fn request(&self, key: ExpertKey, offset: u64) -> Result<Ticket, PullError> {
-        self.transport.request(key, self.card, offset)
+        self.transport.request(key, self.cards[0], offset)
+    }
+
+    fn request_on_card(
+        &self,
+        key: ExpertKey,
+        card: u8,
+        offset: u64,
+        ranks: &[u8],
+    ) -> Result<Ticket, PullError> {
+        let &transport_card = self.cards.get(card as usize).ok_or(PullError::Range)?;
+        self.transport
+            .request_ranks(key, transport_card, offset, ranks)
     }
 
     fn state(&self, ticket: Ticket) -> State {
@@ -231,11 +299,34 @@ pub trait RepackExecutor {
         plan: &Fitq2RepackPlan,
     ) -> std::result::Result<u64, RepackStartError>;
 
+    /// Start asynchronous repack copies on logical `card` (`0..CARDS`). Single-card executors
+    /// default `card == 0` to [`Self::start_repack`].
+    fn start_repack_on_card(
+        &mut self,
+        card: usize,
+        slot: usize,
+        slot_offset: u64,
+        plan: &Fitq2RepackPlan,
+    ) -> std::result::Result<u64, RepackStartError> {
+        if card == 0 {
+            self.start_repack(slot, slot_offset, plan)
+        } else {
+            Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
+                "RepackExecutor does not support card {card}"
+            )))
+        }
+    }
+
     /// Non-blocking completion query for `fence_id`. Never synchronizes or blocks!
     fn poll_repack(&mut self, fence_id: u64) -> Result<bool>;
 
     /// Card time of the finished repack that used `slot`; `None` without the trace.
     fn repack_us(&self, _slot: usize) -> Option<f64> { None }
+
+    /// Card time of the finished repack on `card` that used `slot`; `None` without the trace.
+    fn repack_us_on_card(&self, card: usize, slot: usize) -> Option<f64> {
+        (card == 0).then(|| self.repack_us(slot)).flatten()
+    }
 
     /// Fallback stream drain attempted ONLY when an `AbortingRepack` event query fails.
     /// Returning `Err` forces permanent quarantine of the staging slot and destination bundle.
@@ -295,10 +386,17 @@ impl<'a> RepackOwnerHold<'a> {
     }
 }
 
-/// Production GPU repack executor running async `copy_d2d_async` + `copy_d2d_2d_async` on a
-/// dedicated non-blocking `repack_stream` with one ordering event per staging slot.
-pub struct GpuRepackExecutor<'a> {
+/// Per-card construction parameters for [`GpuRepackExecutor::new_multi_card`].
+pub struct GpuCardRepackSpec<'a> {
+    pub device_id: i32,
+    pub area: Option<AreaLease<'a>>,
+    pub dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+    pub targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
+}
+
+struct GpuCardRepack<'a> {
     library: &'a NativeLibrary,
+    device_id: i32,
     repack_stream: *mut c_void,
     slot_events: Vec<*mut c_void>,
     /// Per slot, start and end of its repack; empty without the trace.
@@ -308,8 +406,117 @@ pub struct GpuRepackExecutor<'a> {
     /// `repack_stream` is proven quiescent in `Drop`.
     owners: Option<RepackOwnerHold<'a>>,
     targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
+}
+
+impl<'a> GpuCardRepack<'a> {
+    fn new(
+        library: &'a NativeLibrary,
+        spec: GpuCardRepackSpec<'a>,
+        slot_count: usize,
+    ) -> Result<Self> {
+        ensure!(
+            spec.targets.is_empty() || !spec.dest_owners.is_empty(),
+            "GpuRepackExecutor card {} requires owning destination weight-arena handles whenever targets are present",
+            spec.device_id
+        );
+        for (&layer_id, target) in &spec.targets {
+            ensure!(
+                target.descriptor_map.device_id == spec.device_id,
+                "GpuRepackExecutor card {} layer {layer_id} target sits on device {}",
+                spec.device_id,
+                target.descriptor_map.device_id
+            );
+        }
+        let dev = Device {
+            library,
+            id: spec.device_id,
+        };
+        let (repack_stream, slot_events) = dev.run(|| {
+            let repack_stream = library.cuda_stream_create_named("expert-repack")?;
+            let mut slot_events = Vec::with_capacity(slot_count);
+            for _ in 0..slot_count {
+                match library.cuda_event_create_ordering() {
+                    Ok(ev) => slot_events.push(ev),
+                    Err(err) => {
+                        for ev in slot_events {
+                            // SAFETY: newly created unused events on `dev`.
+                            let _ = unsafe { library.cuda_event_destroy(ev) };
+                        }
+                        // SAFETY: newly created unused stream on `dev`.
+                        let _ = unsafe { library.cuda_stream_destroy(repack_stream) };
+                        return Err(err);
+                    }
+                }
+            }
+            Ok((repack_stream, slot_events))
+        })?;
+        let mut card = Self {
+            library,
+            device_id: spec.device_id,
+            repack_stream,
+            slot_events,
+            slot_timers: Vec::new(),
+            owners: Some(RepackOwnerHold::new(spec.area, spec.dest_owners)),
+            targets: spec.targets,
+        };
+        if trace::get().is_some() {
+            // Each handle belongs to `card` at once, so a later failure destroys it on `dev`.
+            dev.run(|| {
+                for _ in 0..2 * slot_count {
+                    card.slot_timers.push(library.cuda_event_create()?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(card)
+    }
+
+    fn drain_shutdown(&self) -> Result<()> {
+        Device {
+            library: self.library,
+            id: self.device_id,
+        }
+        // SAFETY: `repack_stream` belongs to this card and is live until `Drop`.
+        .run(|| unsafe { self.library.cuda_stream_synchronize(self.repack_stream) })
+    }
+}
+
+impl Drop for GpuCardRepack<'_> {
+    fn drop(&mut self) {
+        // Drain all async repacks on this card's device before releasing events, stream, pull area
+        // lease, and destination weight-arena owners. On unproven drain, permanently retain BOTH
+        // pull source and destination owners so GPU DMA cannot UAF freed CUDA memory!
+        let dev = Device {
+            library: self.library,
+            id: self.device_id,
+        };
+        let drained = dev.run(|| unsafe { self.library.cuda_stream_synchronize(self.repack_stream) });
+        let owners_released = self
+            .owners
+            .take()
+            .map_or(drained.is_ok(), |owners| owners.finish(drained));
+        if !owners_released {
+            return;
+        }
+        let _ = dev.run(|| {
+            for event in self.slot_events.drain(..).chain(self.slot_timers.drain(..)) {
+                // SAFETY: repack stream proven quiescent above on `dev`.
+                let _ = unsafe { self.library.cuda_event_destroy(event) };
+            }
+            // SAFETY: repack stream proven quiescent above on `dev`.
+            let _ = unsafe { self.library.cuda_stream_destroy(self.repack_stream) };
+            Ok(())
+        });
+    }
+}
+
+/// Production GPU repack executor running async `copy_d2d_async` + `copy_d2d_2d_async` on each
+/// card's dedicated non-blocking `repack_stream` (`1..=2` RTX cards) with one ordering event per
+/// staging slot per card.
+pub struct GpuRepackExecutor<'a> {
+    cards: Vec<GpuCardRepack<'a>>,
     next_fence_id: u64,
-    active_fences: BTreeMap<u64, usize>,
+    active_fences: BTreeMap<u64, (usize, usize)>,
 }
 
 impl<'a> GpuRepackExecutor<'a> {
@@ -320,52 +527,74 @@ impl<'a> GpuRepackExecutor<'a> {
         targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
         slot_count: usize,
     ) -> Result<Self> {
+        let device_id = targets
+            .values()
+            .next()
+            .map(|t| t.descriptor_map.device_id)
+            .or_else(|| area.as_ref().map(|a| a.buffer().device_id))
+            .unwrap_or(0);
+        Self::new_multi_card(
+            library,
+            vec![GpuCardRepackSpec {
+                device_id,
+                area,
+                dest_owners,
+                targets,
+            }],
+            slot_count,
+        )
+    }
+
+    pub fn new_multi_card(
+        library: &'a NativeLibrary,
+        specs: Vec<GpuCardRepackSpec<'a>>,
+        slot_count: usize,
+    ) -> Result<Self> {
         ensure!(slot_count > 0, "GpuRepackExecutor requires slot_count > 0");
         ensure!(
-            targets.is_empty() || !dest_owners.is_empty(),
-            "GpuRepackExecutor requires owning destination weight-arena handles whenever targets are present"
+            !specs.is_empty() && specs.len() <= CARDS,
+            "GpuRepackExecutor requires 1..={CARDS} cards (got {})",
+            specs.len()
         );
-        let repack_stream = library.cuda_stream_create_named("expert-repack")?;
-        let mut slot_events = Vec::with_capacity(slot_count);
-        for _ in 0..slot_count {
-            match library.cuda_event_create_ordering() {
-                Ok(ev) => slot_events.push(ev),
-                Err(err) => {
-                    for ev in slot_events {
-                        // SAFETY: newly created unused events.
-                        let _ = unsafe { library.cuda_event_destroy(ev) };
-                    }
-                    // SAFETY: newly created unused stream.
-                    let _ = unsafe { library.cuda_stream_destroy(repack_stream) };
-                    return Err(err);
-                }
-            }
+        let mut cards = Vec::with_capacity(specs.len());
+        for spec in specs {
+            cards.push(GpuCardRepack::new(library, spec, slot_count)?);
         }
-        let mut executor = Self {
-            library,
-            repack_stream,
-            slot_events,
-            slot_timers: Vec::new(),
-            owners: Some(RepackOwnerHold::new(area, dest_owners)),
-            targets,
+        Ok(Self {
+            cards,
             next_fence_id: 1,
             active_fences: BTreeMap::new(),
-        };
-        if trace::get().is_some() {
-            // Each handle belongs to the executor at once, so a later failure destroys it.
-            for _ in 0..2 * slot_count { executor.slot_timers.push(library.cuda_event_create()?); }
-        }
-        Ok(executor)
+        })
+    }
+
+    pub fn card_count(&self) -> usize {
+        self.cards.len()
     }
 
     pub fn target(&self, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
-        self.targets.get(&layer_id)
+        self.target_on_card(0, layer_id)
     }
 
-    /// Synchronize the repack stream during orderly shutdown before tearing down device arenas.
+    pub fn target_on_card(&self, card: usize, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
+        self.cards.get(card)?.targets.get(&layer_id)
+    }
+
+    /// Synchronize every card's repack stream during orderly shutdown before tearing down device arenas.
     pub fn drain_shutdown(&self) -> Result<()> {
-        // SAFETY: `repack_stream` belongs to this executor and is live until `Drop`.
-        unsafe { self.library.cuda_stream_synchronize(self.repack_stream) }
+        let mut first_err: Option<anyhow::Error> = None;
+        for card in &self.cards {
+            if let Err(err) = card.drain_shutdown() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                } else {
+                    tracing::error!(device = card.device_id, %err, "online expert repack shutdown drain failed");
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -376,23 +605,53 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         slot_offset: u64,
         plan: &Fitq2RepackPlan,
     ) -> std::result::Result<u64, RepackStartError> {
-        let Some(area) = self.owners.as_ref().and_then(RepackOwnerHold::area) else {
+        self.start_repack_on_card(0, slot, slot_offset, plan)
+    }
+
+    fn start_repack_on_card(
+        &mut self,
+        card_idx: usize,
+        slot: usize,
+        slot_offset: u64,
+        plan: &Fitq2RepackPlan,
+    ) -> std::result::Result<u64, RepackStartError> {
+        let card_count = self.cards.len();
+        let Some(card) = self.cards.get(card_idx) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "no pull area lease attached"
+                "invalid repack card {card_idx} (cards={card_count})"
             )));
         };
-        let Some(&event) = self.slot_events.get(slot) else {
+        if plan.target_world != card_count || plan.target_rank != card_idx {
+            return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
+                "repack plan rank {}/{} disagrees with card {card_idx}/{card_count}",
+                plan.target_rank,
+                plan.target_world
+            )));
+        }
+        let Some(area) = card.owners.as_ref().and_then(RepackOwnerHold::area) else {
+            return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
+                "no pull area lease attached on card {card_idx}"
+            )));
+        };
+        let Some(&event) = card.slot_events.get(slot) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "invalid repack staging slot {slot}"
             )));
         };
-        let Some(target) = self.targets.get(&plan.layer_id) else {
+        let Some(target) = card.targets.get(&plan.layer_id) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "missing Fitq2LayerDeviceTarget for layer {}",
+                "missing Fitq2LayerDeviceTarget for layer {} on card {card_idx}",
                 plan.layer_id
             )));
         };
         let base = area.buffer();
+        if base.device_id != card.device_id {
+            return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
+                "pull area lease on card {card_idx} sits on device {} != {}",
+                base.device_id,
+                card.device_id
+            )));
+        }
         let offset = match usize::try_from(slot_offset) {
             Ok(v) => v,
             Err(e) => return Err(RepackStartError::PreEnqueue(e.into())),
@@ -402,54 +661,70 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             .is_none_or(|end| end > base.bytes)
         {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "repack pull slot {slot} [{offset}..+{}] exceeds area {}",
+                "repack card {card_idx} pull slot {slot} [{offset}..+{}] exceeds area {}",
                 plan.total_pull_bytes,
                 base.bytes
             )));
         }
-        // SAFETY: checked subrange of the live leased pull area.
+        // SAFETY: checked subrange of the live leased pull area on `card.device_id`.
         let pull_slot = CuteafdDeviceBuffer {
             ptr: unsafe { base.ptr.cast::<u8>().add(offset).cast() },
             bytes: plan.total_pull_bytes,
             ..base
         };
-        let timer = self.slot_timers.get(2 * slot..2 * slot + 2).map(|pair| [pair[0], pair[1]]);
-        if let Some([start, _]) = timer {
-            // SAFETY: a live timing event and stream of this executor.
-            if let Err(err) = unsafe { self.library.cuda_event_record(start, self.repack_stream) } {
-                return Err(RepackStartError::PreEnqueue(err));
+        let timer = card
+            .slot_timers
+            .get(2 * slot..2 * slot + 2)
+            .map(|pair| [pair[0], pair[1]]);
+        let dev = Device {
+            library: card.library,
+            id: card.device_id,
+        };
+        let mut enqueued = false;
+        let launch_res = dev.run(|| {
+            if let Some([start, _]) = timer {
+                // SAFETY: live timing event and stream on `dev`.
+                unsafe { card.library.cuda_event_record(start, card.repack_stream)? };
             }
-        }
-        // Once `enqueue_gpu` starts issuing async copies, any subsequent error (including
-        // `cuda_event_record` failure) must be treated as PostEnqueue so the caller quarantines!
-        // SAFETY: `pull_slot` is owned by `self.area` and `target` is live on this GPU.
-        if let Err(err) = unsafe { plan.enqueue_gpu(self.library, pull_slot, target, self.repack_stream) } {
-            return Err(RepackStartError::PostEnqueue(err));
-        }
-        if let Some([_, end]) = timer {
-            // SAFETY: a live timing event and stream of this executor.
-            if let Err(err) = unsafe { self.library.cuda_event_record(end, self.repack_stream) } {
-                return Err(RepackStartError::PostEnqueue(err));
+            // Once `enqueue_gpu` starts issuing async copies, any subsequent error (including
+            // `cuda_event_record` failure) MUST be treated as PostEnqueue so the caller quarantines!
+            enqueued = true;
+            // SAFETY: `pull_slot` is owned by `card.owners` and `target` is live on `dev`.
+            unsafe { plan.enqueue_gpu(card.library, pull_slot, target, card.repack_stream)? };
+            if let Some([_, end]) = timer {
+                // SAFETY: live timing event and stream on `dev`.
+                unsafe { card.library.cuda_event_record(end, card.repack_stream)? };
             }
-        }
-        // SAFETY: `event` and `repack_stream` belong to this executor.
-        if let Err(err) = unsafe { self.library.cuda_event_record(event, self.repack_stream) } {
-            return Err(RepackStartError::PostEnqueue(err));
+            // SAFETY: `event` and `repack_stream` belong to `card` on `dev`.
+            unsafe { card.library.cuda_event_record(event, card.repack_stream)? };
+            Ok(())
+        });
+        if let Err(err) = launch_res {
+            return Err(if enqueued {
+                RepackStartError::PostEnqueue(err)
+            } else {
+                RepackStartError::PreEnqueue(err)
+            });
         }
         let fence_id = self.next_fence_id;
         self.next_fence_id = self.next_fence_id.wrapping_add(1).max(1);
-        self.active_fences.insert(fence_id, slot);
+        self.active_fences.insert(fence_id, (card_idx, slot));
         Ok(fence_id)
     }
 
     fn poll_repack(&mut self, fence_id: u64) -> Result<bool> {
-        let slot = *self
+        let &(card_idx, slot) = self
             .active_fences
             .get(&fence_id)
             .with_context(|| format!("unknown repack fence_id {fence_id}"))?;
-        let event = self.slot_events[slot];
-        // SAFETY: event is live on this executor.
-        let ready = unsafe { self.library.cuda_event_query(event)? };
+        let card = &self.cards[card_idx];
+        let event = card.slot_events[slot];
+        let ready = Device {
+            library: card.library,
+            id: card.device_id,
+        }
+        // SAFETY: event is live on `card.device_id`.
+        .run(|| unsafe { card.library.cuda_event_query(event) })?;
         if ready {
             self.active_fences.remove(&fence_id);
         }
@@ -457,49 +732,132 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
     }
 
     fn repack_us(&self, slot: usize) -> Option<f64> {
-        let &[start, end] = self.slot_timers.get(2 * slot..2 * slot + 2)? else { return None };
+        self.repack_us_on_card(0, slot)
+    }
+
+    fn repack_us_on_card(&self, card_idx: usize, slot: usize) -> Option<f64> {
+        let card = self.cards.get(card_idx)?;
+        let &[start, end] = card.slot_timers.get(2 * slot..2 * slot + 2)? else {
+            return None;
+        };
+        Device {
+            library: card.library,
+            id: card.device_id,
+        }
         // SAFETY: the slot's repack completed, so both events did.
-        unsafe { self.library.cuda_event_elapsed_ms(start, end) }.ok().map(|ms| f64::from(ms) * 1e3)
+        .run(|| unsafe { card.library.cuda_event_elapsed_ms(start, end) })
+        .ok()
+        .map(|ms| f64::from(ms) * 1e3)
     }
 
     fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()> {
-        // SAFETY: live repack stream on this executor.
-        unsafe { self.library.cuda_stream_synchronize(self.repack_stream)? };
+        let &(card_idx, _) = self
+            .active_fences
+            .get(&fence_id)
+            .with_context(|| format!("unknown repack fence_id {fence_id}"))?;
+        let card = &self.cards[card_idx];
+        Device {
+            library: card.library,
+            id: card.device_id,
+        }
+        // SAFETY: live repack stream on `card.device_id`.
+        .run(|| unsafe { card.library.cuda_stream_synchronize(card.repack_stream) })?;
         self.active_fences.remove(&fence_id);
         Ok(())
     }
 }
 
-impl Drop for GpuRepackExecutor<'_> {
-    fn drop(&mut self) {
-        // Drain all async repacks before releasing events, stream, pull area lease, and
-        // destination weight-arena owners. On unproven drain, permanently retain BOTH pull
-        // source and destination owners so GPU DMA cannot UAF freed CUDA memory!
-        let drained = unsafe { self.library.cuda_stream_synchronize(self.repack_stream) };
-        let owners_released = self
-            .owners
-            .take()
-            .map_or(drained.is_ok(), |owners| owners.finish(drained));
-        if !owners_released {
-            return;
+#[derive(Debug, Clone)]
+struct MultiCardSlotTransfer {
+    promotion_id: PromotionId,
+    layer_id: usize,
+    promote_expert: usize,
+    evict_expert: usize,
+    codes: ExpertCodePair,
+    dst_bundle: SlotBundle,
+    started_ns: u64,
+    aborting: bool,
+    cooldown_on_abort: bool,
+    /// Per-card physical Spark ranks requested on card `c`.
+    card_ranks: Vec<Vec<u8>>,
+    /// Per-card transfer state (`len == card_count`).
+    cards: Vec<CardTransferState>,
+    card_landed_ns: Vec<u64>,
+    card_repack_bytes: Vec<u64>,
+    card_repack_us: Vec<Option<f64>>,
+}
+
+impl MultiCardSlotTransfer {
+    fn summary_state(&self) -> StagingSlotState {
+        for &state in &self.cards {
+            if let CardTransferState::AbortingRepack { repack_fence_id } = state {
+                return StagingSlotState::AbortingRepack {
+                    promotion_id: self.promotion_id,
+                    layer_id: self.layer_id,
+                    promote_expert: self.promote_expert,
+                    evict_expert: self.evict_expert,
+                    dst_bundle: self.dst_bundle,
+                    repack_fence_id,
+                };
+            }
         }
-        for event in self.slot_events.drain(..).chain(self.slot_timers.drain(..)) {
-            // SAFETY: repack stream proven quiescent above.
-            let _ = unsafe { self.library.cuda_event_destroy(event) };
+        for &state in &self.cards {
+            if let CardTransferState::Cancelling { ticket, since_ns } = state {
+                return StagingSlotState::Cancelling {
+                    promotion_id: self.promotion_id,
+                    ticket,
+                    layer_id: self.layer_id,
+                    promote_expert: self.promote_expert,
+                    evict_expert: self.evict_expert,
+                    dst_bundle: self.dst_bundle,
+                    since_ns,
+                };
+            }
         }
-        // SAFETY: repack stream proven quiescent above.
-        let _ = unsafe { self.library.cuda_stream_destroy(self.repack_stream) };
+        for &state in &self.cards {
+            if let CardTransferState::Pulling { ticket } = state {
+                return StagingSlotState::Pulling {
+                    promotion_id: self.promotion_id,
+                    ticket,
+                    layer_id: self.layer_id,
+                    promote_expert: self.promote_expert,
+                    evict_expert: self.evict_expert,
+                    codes: self.codes,
+                    dst_bundle: self.dst_bundle,
+                    started_ns: self.started_ns,
+                };
+            }
+        }
+        for &state in &self.cards {
+            if let CardTransferState::Repacking { repack_fence_id } = state {
+                return StagingSlotState::Repacking {
+                    promotion_id: self.promotion_id,
+                    layer_id: self.layer_id,
+                    promote_expert: self.promote_expert,
+                    evict_expert: self.evict_expert,
+                    codes: self.codes,
+                    dst_bundle: self.dst_bundle,
+                    repack_fence_id,
+                };
+            }
+        }
+        // Only reachable transiently while a peer card is still resolving.
+        StagingSlotState::Free
     }
 }
 
 /// Complete step-boundary online expert swap coordinator unifying Arm 3 policy, epoch-fenced slot
-/// retirement, `#1518` seam-safe staging management, and async FITQ 2.0 repacking.
+/// retirement, `#1518` seam-safe staging management, and async FITQ 2.0 repacking across `1..=2`
+/// RTX cards under one authoritative logical [`SwapEpoch`].
 pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     policy: AdaptivePerLayerPolicy,
     master: MasterResidentTable,
     epochs: ReaderEpochTracker,
     staging: StagingAllocator,
-    targets: BTreeMap<usize, Fitq2TargetGeometry>,
+    /// Per-card target geometry (`len in 1..=CARDS`).
+    targets: Vec<BTreeMap<usize, Fitq2TargetGeometry>>,
+    /// Per-slot multi-card transfer state (`len == staging.slot_count()`).
+    slot_transfers: Vec<Option<MultiCardSlotTransfer>>,
     pull: Option<C>,
     repack: R,
     spark_world: usize,
@@ -559,17 +917,99 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         repack: R,
         start_ns: u64,
     ) -> Result<Self> {
+        Self::new_multi_card(
+            config,
+            master,
+            vec![targets],
+            num_lanes,
+            staging_slots,
+            vec![slot_stride_bytes],
+            spark_world,
+            pull,
+            repack,
+            start_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_multi_card(
+        config: OnlinePolicyConfig,
+        master: MasterResidentTable,
+        targets: Vec<BTreeMap<usize, Fitq2TargetGeometry>>,
+        num_lanes: usize,
+        staging_slots: usize,
+        card_slot_strides: Vec<u64>,
+        spark_world: usize,
+        pull: Option<C>,
+        repack: R,
+        start_ns: u64,
+    ) -> Result<Self> {
         ensure!(spark_world > 0, "OnlineSwapCoordinator requires spark_world > 0");
-        for (&layer_id, _) in master.layers() {
+        let card_count = targets.len();
+        ensure!(
+            (1..=CARDS).contains(&card_count),
+            "OnlineSwapCoordinator requires 1..={CARDS} cards (got {card_count})"
+        );
+        ensure!(
+            card_slot_strides.len() == card_count,
+            "card_slot_strides len {} != card_count {card_count}",
+            card_slot_strides.len()
+        );
+        if let Some(p) = &pull {
             ensure!(
-                targets.contains_key(&layer_id),
-                "missing Fitq2TargetGeometry for online partial layer {layer_id}"
+                p.card_count() == card_count,
+                "pull client card_count {} != coordinator card_count {card_count}",
+                p.card_count()
             );
+        }
+        for (&layer_id, _) in master.layers() {
+            let mut ref_geom: Option<&Fitq2TargetGeometry> = None;
+            for (card, card_targets) in targets.iter().enumerate() {
+                let target = card_targets.get(&layer_id).with_context(|| {
+                    format!("missing Fitq2TargetGeometry for online partial layer {layer_id} on card {card}")
+                })?;
+                target.validate()?;
+                ensure!(
+                    target.world == card_count && target.rank == card,
+                    "layer {layer_id} card {card} target world/rank {}/{} != expected {card}/{card_count}",
+                    target.rank,
+                    target.world
+                );
+                let shard = routed_shard(target.global_intermediate, card_count, card).map_err(|err| {
+                    anyhow::anyhow!(
+                        "layer {layer_id} card {card} routed_shard(I={}, world={card_count}) failed: {err}",
+                        target.global_intermediate
+                    )
+                })?;
+                ensure!(
+                    target.intermediate_offset == shard.first
+                        && target.local_intermediate == shard.width,
+                    "layer {layer_id} card {card} slice [{}..+{}) != canonical routed_shard [{}..+{})",
+                    target.intermediate_offset,
+                    target.local_intermediate,
+                    shard.first,
+                    shard.width
+                );
+                if let Some(r0) = ref_geom {
+                    ensure!(
+                        target.hidden == r0.hidden
+                            && target.global_intermediate == r0.global_intermediate
+                            && target.experts == r0.experts
+                            && target.gated == r0.gated
+                            && target.tile_order == r0.tile_order
+                            && target.tiers == r0.tiers
+                            && target.projection_counts == r0.projection_counts,
+                        "layer {layer_id} card {card} geometry diverges from card 0"
+                    );
+                } else {
+                    ref_geom = Some(target);
+                }
+            }
         }
         let specs = master.policy_specs();
         let policy = AdaptivePerLayerPolicy::new(config, &specs, start_ns)?;
         let epochs = ReaderEpochTracker::new(num_lanes)?;
-        let staging = StagingAllocator::new(staging_slots, slot_stride_bytes)?;
+        let staging = StagingAllocator::new_multi_card(staging_slots, card_slot_strides)?;
         let transport_down = pull.is_none();
         let mut telemetry = OnlineCacheTelemetry {
             transport_down,
@@ -596,6 +1036,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             epochs,
             staging,
             targets,
+            slot_transfers: vec![None; staging_slots],
             pull,
             repack,
             spark_world,
@@ -615,12 +1056,25 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         })
     }
 
+    pub fn card_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub fn slot_card_states(&self, slot: usize) -> Option<&[CardTransferState]> {
+        self.slot_transfers
+            .get(slot)?
+            .as_ref()
+            .map(|t| t.cards.as_slice())
+    }
+
     pub fn set_cancelling_quarantine_ns(&mut self, timeout_ns: u64) {
         self.cancelling_quarantine_ns = timeout_ns;
     }
 
     /// Configure expert-parallel / tensor-parallel Spark split (`ep_groups = spark_world / routed_tp`).
     /// For pure TP (`EP1 x TP{spark_world}`), `routed_tp == spark_world`.
+    /// Validates canonical H128 `routed_shard` overlap across every RTX card (`1..=2`, even and
+    /// uneven intermediate splits).
     pub fn with_routed_tp(mut self, routed_tp: usize) -> Result<Self> {
         ensure!(
             routed_tp > 0 && self.spark_world % routed_tp == 0,
@@ -628,14 +1082,26 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             self.spark_world
         );
         let ep_groups = self.spark_world / routed_tp;
-        for (&layer_id, target) in &self.targets {
-            ensure!(
-                cuteafd_core::tp_units::fitq_ep_group_size(target.experts, ep_groups, 0).is_ok()
-                    && target.global_intermediate % routed_tp == 0,
-                "online layer {layer_id} geometry (E={}, I={}) incompatible with EP{ep_groups}xTP{routed_tp}",
-                target.experts,
-                target.global_intermediate
-            );
+        for (card, card_targets) in self.targets.iter().enumerate() {
+            for (&layer_id, target) in card_targets {
+                ensure!(
+                    cuteafd_core::tp_units::fitq_ep_group_size(target.experts, ep_groups, 0).is_ok(),
+                    "online layer {layer_id} experts={} incompatible with ep_groups={ep_groups}",
+                    target.experts
+                );
+                fitq2_overlapping_spark_tp_ranks(
+                    target.global_intermediate,
+                    routed_tp,
+                    target.intermediate_offset,
+                    target.local_intermediate,
+                )
+                .with_context(|| {
+                    format!(
+                        "online layer {layer_id} card {card} geometry (E={}, I={}) incompatible with EP{ep_groups}xTP{routed_tp}",
+                        target.experts, target.global_intermediate
+                    )
+                })?;
+            }
         }
         self.routed_tp = routed_tp;
         Ok(self)
@@ -860,28 +1326,75 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.epochs.lane_leave(lane)
     }
 
-    /// Explicitly cancel an in-flight staging slot (e.g., shutdown or fault-injection test).
+    /// Enter a synchronized multi-card decode/verify step across ALL lanes (`0..lane_count()`),
+    /// locking every card to the exact same [`SwapEpoch`] and returning the ascending layer IDs
+    /// whose tables changed since `synced_epoch`.
+    pub fn begin_all_lanes_step(
+        &mut self,
+        synced_epoch: SwapEpoch,
+    ) -> Result<(SwapEpoch, Vec<usize>)> {
+        let epoch = self.master.global_epoch();
+        self.epochs.enter_all_lanes(epoch);
+        let changed = self.master.changed_layers_since(synced_epoch);
+        Ok((epoch, changed))
+    }
+
+    /// Complete a synchronized multi-card decode/verify step across ALL lanes, recording one
+    /// combined non-blocking step fence covering every card and releasing all logical lanes.
+    pub fn end_all_lanes_step(
+        &mut self,
+        step_epoch: SwapEpoch,
+        step_fence_id: u64,
+    ) -> Result<()> {
+        self.epochs.record_step_fence(step_epoch, step_fence_id);
+        self.epochs.leave_all_lanes();
+        Ok(())
+    }
+
+    /// Explicitly cancel an in-flight staging slot across ALL cards (e.g., shutdown or fault test).
     ///
-    /// - `Pulling`: calls `pull.cancel(ticket)` and enters `Cancelling` (slot NOT reused until
-    ///   terminal `ended()` state!).
-    /// - `Repacking`: enters `AbortingRepack` (holds slot + `dst_bundle` until GPU fence drains!).
+    /// - `Pulling` cards: call `pull.cancel(ticket)` and enter `Cancelling` (slot NOT reused until
+    ///   terminal `ended()` state on every card!).
+    /// - `Repacking` cards: enter `AbortingRepack` (hold slot + `dst_bundle` until GPU fences drain!).
+    /// - `RepackReady` cards: transition immediately to `Aborted` (never published!).
     pub fn cancel_slot(&mut self, slot: usize, now_ns: u64) -> Result<()> {
-        match self.staging.state(slot).cloned() {
-            Some(StagingSlotState::Pulling { ticket, .. }) => {
-                if let Some(pull) = &self.pull {
-                    pull.cancel(ticket);
+        let Some(mut transfer) = self.slot_transfers.get_mut(slot).and_then(Option::take) else {
+            return Ok(());
+        };
+        transfer.aborting = true;
+        for card_state in &mut transfer.cards {
+            match *card_state {
+                CardTransferState::Pulling { ticket } => {
+                    if let Some(pull) = &self.pull {
+                        pull.cancel(ticket);
+                    }
+                    *card_state = CardTransferState::Cancelling {
+                        ticket,
+                        since_ns: now_ns,
+                    };
+                    self.telemetry.cancelling_observed += 1;
                 }
-                self.staging.mark_cancelling(slot, now_ns)?;
-                self.telemetry.cancelling_observed += 1;
-                Ok(())
+                CardTransferState::Repacking { repack_fence_id } => {
+                    *card_state = CardTransferState::AbortingRepack { repack_fence_id };
+                    self.telemetry.repacks_aborted += 1;
+                }
+                CardTransferState::RepackReady => {
+                    *card_state = CardTransferState::Aborted;
+                }
+                CardTransferState::Cancelling { .. }
+                | CardTransferState::AbortingRepack { .. }
+                | CardTransferState::Aborted
+                | CardTransferState::Quarantined { .. } => {}
             }
-            Some(StagingSlotState::Repacking { .. }) => {
-                self.staging.mark_aborting_repack(slot)?;
-                self.telemetry.repacks_aborted += 1;
-                Ok(())
-            }
-            _ => Ok(()),
         }
+        if transfer.cards.iter().all(|s| s.is_terminal()) {
+            let _ = self.finalize_aborted_slot(slot, transfer, now_ns)?;
+        } else {
+            let summary = transfer.summary_state();
+            self.staging.set_slot_state(slot, summary)?;
+            self.slot_transfers[slot] = Some(transfer);
+        }
+        Ok(())
     }
 
     /// Execute one non-blocking step-boundary tick:
@@ -989,370 +1502,325 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
         }
 
-        // 3. Advance every active staging slot.
+        // 3. Advance every active staging slot across all `1..=CARDS` RTX cards.
         let slot_count = self.staging.slot_count();
+        let card_count = self.card_count();
         for slot in 0..slot_count {
-            let state = match self.staging.state(slot) {
-                Some(s) => s.clone(),
-                None => continue,
+            let Some(mut transfer) = self.slot_transfers[slot].take() else {
+                continue;
             };
-            match state {
-                StagingSlotState::Free | StagingSlotState::Quarantined { .. } => {}
-                StagingSlotState::Pulling {
-                    promotion_id,
-                    ticket,
-                    layer_id,
-                    promote_expert,
-                    evict_expert,
-                    codes,
-                    dst_bundle,
-                    ..
-                } => {
-                    let pull_state = self
-                        .pull
-                        .as_ref()
-                        .map_or(State::Cancelling, |p| p.state(ticket));
-                    match pull_state {
-                        State::Queued | State::Ordered | State::Landing => {}
-                        State::Cancelling => {
-                            // MANDATORY #1518 SEAM RULE #2: NEVER reuse while Cancelling!
-                            self.staging.mark_cancelling(slot, now_ns)?;
-                            self.telemetry.cancelling_observed += 1;
-                            if self.transport_down {
-                                // Transport is down without proven drain -> permanent quarantine!
-                                self.quarantine_cancelling_slot(
-                                    slot,
-                                    layer_id,
-                                    promote_expert,
-                                    evict_expert,
-                                    dst_bundle,
-                                    "cancelling after transport down",
-                                )?;
-                                summary.slots_quarantined += 1;
+            let key = ExpertKey {
+                layer: transfer.layer_id as u32,
+                expert: transfer.promote_expert as u32,
+            };
+
+            for card in 0..card_count {
+                match transfer.cards[card] {
+                    CardTransferState::Pulling { ticket } => {
+                        let pull_state = self
+                            .pull
+                            .as_ref()
+                            .map_or(State::Cancelling, |p| p.state(ticket));
+                        match pull_state {
+                            State::Queued | State::Ordered | State::Landing => {}
+                            State::Cancelling => {
+                                // MANDATORY #1518 SEAM RULE #2: NEVER reuse while Cancelling!
+                                self.telemetry.cancelling_observed += 1;
+                                if self.transport_down {
+                                    transfer.cards[card] = CardTransferState::Quarantined {
+                                        reason: "cancelling after transport down",
+                                        bundle_tainted: false,
+                                    };
+                                } else {
+                                    transfer.cards[card] = CardTransferState::Cancelling {
+                                        ticket,
+                                        since_ns: now_ns,
+                                    };
+                                }
+                                self.abort_peer_cards(&mut transfer, card, now_ns, false);
                             }
-                        }
-                        State::Complete => {
-                            // Pre-enqueue ownership transfer: inspect shares, call `close(ticket)`
-                            // ONCE BEFORE enqueuing GPU repack copies!
-                            let share_lens = self.pull.as_ref().and_then(|p| {
-                                p.shares(ExpertKey {
-                                    layer: layer_id as u32,
-                                    expert: promote_expert as u32,
-                                })
-                                .ok()
-                                .map(|shares| {
-                                    shares.iter().map(|s| s.bytes as usize).collect::<Vec<_>>()
-                                })
-                            });
-                            let landed_ns = self.pull.as_ref().map_or(0, |p| p.ended_ns(ticket));
-                            if let Some(p) = &self.pull {
-                                p.close(ticket);
-                            }
-                            let Some(share_lens) = share_lens else {
-                                self.staging.release_free(slot)?;
-                                self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                                self.policy.abort_promotion(
-                                    layer_id,
-                                    promote_expert,
-                                    evict_expert,
-                                    Some(now_ns),
-                                );
-                                continue;
-                            };
-                            let repack_begun = self.clock();
-                            let target = &self.targets[&layer_id];
-                            let plan = match Fitq2RepackPlan::build(
-                                target,
-                                self.routed_tp,
-                                promote_expert,
-                                codes,
-                                dst_bundle,
-                                &share_lens,
-                            ) {
-                                Ok(plan) => plan,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        layer_id,
-                                        promote_expert,
-                                        %err,
-                                        "online expert cache: repack plan validation failed before enqueue"
-                                    );
-                                    self.staging.release_free(slot)?;
-                                    self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                                    self.policy.abort_promotion(
-                                        layer_id,
-                                        promote_expert,
-                                        evict_expert,
-                                        Some(now_ns),
-                                    );
+                            State::Complete => {
+                                // Pre-enqueue ownership transfer: inspect shares, call `close(ticket)`
+                                // ONCE BEFORE enqueuing GPU repack copies!
+                                let share_lens = self.pull.as_ref().and_then(|p| {
+                                    let all = p.shares(key).ok()?;
+                                    let mut lens = Vec::with_capacity(transfer.card_ranks[card].len());
+                                    for &rank in &transfer.card_ranks[card] {
+                                        let share = all.iter().find(|s| s.rank == rank)?;
+                                        lens.push(share.bytes as usize);
+                                    }
+                                    Some(lens)
+                                });
+                                let landed_ns = self.pull.as_ref().map_or(0, |p| p.ended_ns(ticket));
+                                if let Some(p) = &self.pull {
+                                    p.close(ticket);
+                                }
+                                if transfer.aborting {
+                                    // Peer card already aborted this swap: do NOT start GPU repack!
+                                    transfer.cards[card] = CardTransferState::Aborted;
                                     continue;
                                 }
+                                let Some(share_lens) = share_lens else {
+                                    transfer.cards[card] = CardTransferState::Aborted;
+                                    self.abort_peer_cards(&mut transfer, card, now_ns, true);
+                                    continue;
+                                };
+                                let repack_begun = self.clock();
+                                let target = &self.targets[card][&transfer.layer_id];
+                                let plan = match Fitq2RepackPlan::build(
+                                    target,
+                                    self.routed_tp,
+                                    transfer.promote_expert,
+                                    transfer.codes,
+                                    transfer.dst_bundle,
+                                    &share_lens,
+                                ) {
+                                    Ok(plan) => plan,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            card,
+                                            layer_id = transfer.layer_id,
+                                            promote_expert = transfer.promote_expert,
+                                            %err,
+                                            "online expert cache: repack plan validation failed before enqueue"
+                                        );
+                                        transfer.cards[card] = CardTransferState::Aborted;
+                                        self.abort_peer_cards(&mut transfer, card, now_ns, true);
+                                        continue;
+                                    }
+                                };
+                                let slot_offset = self
+                                    .staging
+                                    .slot_offset_for_card(card, slot)
+                                    .expect("valid card and staging slot");
+                                let started =
+                                    self.repack.start_repack_on_card(card, slot, slot_offset, &plan);
+                                self.spent.repack += self.clock() - repack_begun;
+                                match started {
+                                    Ok(fence_id) => {
+                                        transfer.cards[card] = CardTransferState::Repacking {
+                                            repack_fence_id: fence_id,
+                                        };
+                                        transfer.card_landed_ns[card] = landed_ns;
+                                        transfer.card_repack_bytes[card] = plan.total_pull_bytes as u64;
+                                        let max_landed = transfer
+                                            .card_landed_ns
+                                            .iter()
+                                            .copied()
+                                            .max()
+                                            .unwrap_or(0);
+                                        let sum_bytes: u64 =
+                                            transfer.card_repack_bytes.iter().copied().sum();
+                                        self.note(transfer.promotion_id, |t| {
+                                            (t.landed_ns, t.repack_ns, t.bytes) =
+                                                (max_landed, now_ns, sum_bytes);
+                                        });
+                                        self.telemetry.repacks_started += 1;
+                                    }
+                                    Err(RepackStartError::PreEnqueue(err)) => {
+                                        tracing::warn!(
+                                            card,
+                                            layer_id = transfer.layer_id,
+                                            promote_expert = transfer.promote_expert,
+                                            %err,
+                                            "online expert cache: repack failed before GPU enqueue"
+                                        );
+                                        transfer.cards[card] = CardTransferState::Aborted;
+                                        self.abort_peer_cards(&mut transfer, card, now_ns, true);
+                                    }
+                                    Err(RepackStartError::PostEnqueue(err)) => {
+                                        tracing::error!(
+                                            card,
+                                            slot,
+                                            layer_id = transfer.layer_id,
+                                            promote_expert = transfer.promote_expert,
+                                            %err,
+                                            "online expert cache: repack failed after GPU enqueue; permanently quarantining staging slot and destination bundle"
+                                        );
+                                        transfer.cards[card] = CardTransferState::Quarantined {
+                                            reason: "post-enqueue repack failure",
+                                            bundle_tainted: true,
+                                        };
+                                        self.abort_peer_cards(&mut transfer, card, now_ns, true);
+                                    }
+                                }
+                            }
+                            State::Failed(failure) => {
+                                // MANDATORY #1518 SEAM RULE #1:
+                                // `Failed(Link)` does NOT mean transport down! Close the ended
+                                // ticket, abort peer cards cleanly, and keep serving!
+                                if let Some(p) = &self.pull {
+                                    p.close(ticket);
+                                }
+                                match failure {
+                                    Failure::Link => self.telemetry.pull_failed_link += 1,
+                                    Failure::Starved => self.telemetry.pull_failed_starved += 1,
+                                    Failure::Stalled => self.telemetry.pull_failed_stalled += 1,
+                                    Failure::Mismatch => self.telemetry.pull_failed_mismatch += 1,
+                                }
+                                transfer.cards[card] = CardTransferState::Aborted;
+                                self.abort_peer_cards(&mut transfer, card, now_ns, true);
+                            }
+                            State::Cancelled => {
+                                if let Some(p) = &self.pull {
+                                    p.close(ticket);
+                                }
+                                self.telemetry.pull_cancelled += 1;
+                                transfer.cards[card] = CardTransferState::Aborted;
+                                self.abort_peer_cards(&mut transfer, card, now_ns, false);
+                            }
+                            State::Closed => {
+                                transfer.cards[card] = CardTransferState::Aborted;
+                                self.abort_peer_cards(&mut transfer, card, now_ns, false);
+                            }
+                        }
+                    }
+                    CardTransferState::Cancelling { ticket, since_ns } => {
+                        let pull_state = self
+                            .pull
+                            .as_ref()
+                            .map_or(State::Cancelling, |p| p.state(ticket));
+                        if pull_state.ended() {
+                            // Proven terminal: safe to close ticket on this card!
+                            if let Some(p) = &self.pull {
+                                p.close(ticket);
+                            }
+                            self.telemetry.cancelling_resolved += 1;
+                            if matches!(pull_state, State::Cancelled) {
+                                self.telemetry.pull_cancelled += 1;
+                            } else if let State::Failed(f) = pull_state {
+                                match f {
+                                    Failure::Link => self.telemetry.pull_failed_link += 1,
+                                    Failure::Starved => self.telemetry.pull_failed_starved += 1,
+                                    Failure::Stalled => self.telemetry.pull_failed_stalled += 1,
+                                    Failure::Mismatch => self.telemetry.pull_failed_mismatch += 1,
+                                }
+                            }
+                            transfer.cooldown_on_abort |= matches!(pull_state, State::Failed(_));
+                            transfer.cards[card] = CardTransferState::Aborted;
+                        } else if self.transport_down
+                            || now_ns.saturating_sub(since_ns) >= self.cancelling_quarantine_ns
+                        {
+                            // MANDATORY #1518 SEAM RULE #2: unproven Cancelling drain -> permanently
+                            // quarantine this staging slot for the rest of the process!
+                            transfer.cards[card] = CardTransferState::Quarantined {
+                                reason: "permanent unproven cancelling drain",
+                                bundle_tainted: false,
                             };
-                            let slot_offset = self.staging.slot_offset(slot).unwrap();
-                            let started = self.repack.start_repack(slot, slot_offset, &plan);
-                            self.spent.repack += self.clock() - repack_begun;
-                            match started {
-                                Ok(fence_id) => {
-                                    self.staging.transition_to_repacking(slot, fence_id)?;
-                                    self.note(promotion_id, |t| {
-                                        (t.landed_ns, t.repack_ns, t.bytes) = (landed_ns, now_ns, plan.total_pull_bytes as u64);
-                                    });
-                                    self.telemetry.repacks_started += 1;
-                                }
-                                Err(RepackStartError::PreEnqueue(err)) => {
-                                    tracing::warn!(
-                                        layer_id,
-                                        promote_expert,
-                                        %err,
-                                        "online expert cache: repack failed before GPU enqueue"
-                                    );
-                                    self.staging.release_free(slot)?;
-                                    self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                                    self.policy.abort_promotion(
-                                        layer_id,
-                                        promote_expert,
-                                        evict_expert,
-                                        Some(now_ns),
-                                    );
-                                }
-                                Err(RepackStartError::PostEnqueue(err)) => {
-                                    tracing::error!(
-                                        slot,
-                                        layer_id,
-                                        promote_expert,
-                                        %err,
-                                        "online expert cache: repack failed after GPU enqueue; permanently quarantining staging slot and destination bundle"
-                                    );
-                                    self.staging.quarantine(slot, "post-enqueue repack failure")?;
-                                    self.telemetry.slots_quarantined += 1;
-                                    summary.slots_quarantined += 1;
-                                    // Do NOT return `dst_bundle` (GPU copy may still write it!).
-                                    self.policy.abort_promotion(
-                                        layer_id,
-                                        promote_expert,
-                                        evict_expert,
-                                        Some(now_ns),
-                                    );
+                            self.abort_peer_cards(&mut transfer, card, now_ns, false);
+                        }
+                    }
+                    CardTransferState::Repacking { repack_fence_id } => {
+                        match self.repack.poll_repack(repack_fence_id) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                if transfer.aborting {
+                                    transfer.cards[card] = CardTransferState::Aborted;
+                                } else {
+                                    transfer.card_repack_us[card] =
+                                        self.repack.repack_us_on_card(card, slot);
+                                    transfer.cards[card] = CardTransferState::RepackReady;
                                 }
                             }
-                        }
-                        State::Failed(failure) => {
-                            // MANDATORY #1518 SEAM RULE #1:
-                            // `Failed(Link)` does NOT mean transport down! Close the ended ticket,
-                            // free the staging slot & destination bundle, apply cooldown, and keep
-                            // serving + pulling other experts!
-                            if let Some(p) = &self.pull {
-                                p.close(ticket);
-                            }
-                            self.staging.release_free(slot)?;
-                            self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                            match failure {
-                                Failure::Link => self.telemetry.pull_failed_link += 1,
-                                Failure::Starved => self.telemetry.pull_failed_starved += 1,
-                                Failure::Stalled => self.telemetry.pull_failed_stalled += 1,
-                                Failure::Mismatch => self.telemetry.pull_failed_mismatch += 1,
-                            }
-                            self.policy.abort_promotion(
-                                layer_id,
-                                promote_expert,
-                                evict_expert,
-                                Some(now_ns),
-                            );
-                        }
-                        State::Cancelled => {
-                            if let Some(p) = &self.pull {
-                                p.close(ticket);
-                            }
-                            self.staging.release_free(slot)?;
-                            self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                            self.telemetry.pull_cancelled += 1;
-                            self.policy.abort_promotion(
-                                layer_id,
-                                promote_expert,
-                                evict_expert,
-                                None,
-                            );
-                        }
-                        State::Closed => {
-                            self.staging.release_free(slot)?;
-                            self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                            self.policy.abort_promotion(
-                                layer_id,
-                                promote_expert,
-                                evict_expert,
-                                None,
-                            );
-                        }
-                    }
-                }
-                StagingSlotState::Cancelling {
-                    ticket,
-                    layer_id,
-                    promote_expert,
-                    evict_expert,
-                    dst_bundle,
-                    since_ns,
-                    ..
-                } => {
-                    let pull_state = self
-                        .pull
-                        .as_ref()
-                        .map_or(State::Cancelling, |p| p.state(ticket));
-                    if pull_state.ended() {
-                        // Proven terminal: safe to close and reclaim staging slot!
-                        if let Some(p) = &self.pull {
-                            p.close(ticket);
-                        }
-                        self.staging.release_free(slot)?;
-                        self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                        self.telemetry.cancelling_resolved += 1;
-                        if matches!(pull_state, State::Cancelled) {
-                            self.telemetry.pull_cancelled += 1;
-                        } else if let State::Failed(f) = pull_state {
-                            match f {
-                                Failure::Link => self.telemetry.pull_failed_link += 1,
-                                Failure::Starved => self.telemetry.pull_failed_starved += 1,
-                                Failure::Stalled => self.telemetry.pull_failed_stalled += 1,
-                                Failure::Mismatch => self.telemetry.pull_failed_mismatch += 1,
-                            }
-                        }
-                        self.policy.abort_promotion(
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            matches!(pull_state, State::Failed(_)).then_some(now_ns),
-                        );
-                    } else if self.transport_down
-                        || now_ns.saturating_sub(since_ns) >= self.cancelling_quarantine_ns
-                    {
-                        // MANDATORY #1518 SEAM RULE #2: unproven Cancelling drain -> permanently
-                        // quarantine this staging slot for the rest of the process!
-                        self.quarantine_cancelling_slot(
-                            slot,
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            dst_bundle,
-                            "permanent unproven cancelling drain",
-                        )?;
-                        summary.slots_quarantined += 1;
-                    }
-                }
-                StagingSlotState::Repacking {
-                    promotion_id,
-                    layer_id,
-                    promote_expert,
-                    evict_expert,
-                    dst_bundle,
-                    repack_fence_id,
-                    ..
-                } => match self.repack.poll_repack(repack_fence_id) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        // GPU repack DMA from the staging slot is complete and `poll_repack` has
-                        // already consumed `repack_fence_id`: release the staging slot immediately
-                        // and transfer `dst_bundle` ownership into `ready_commits` BEFORE
-                        // attempting publication. If `commit_swap` fails transiently, the swap
-                        // stays safely at the front of `ready_commits` with `dst_bundle` intact
-                        // and the next tick retries publication without re-polling a consumed fence.
-                        self.staging.release_free(slot)?;
-                        let repack_us = self.repack.repack_us(slot);
-                        self.note(promotion_id, |t| (t.repack_us, t.ready_ns) = (repack_us, now_ns));
-                        let ready = ReadySwapCommit {
-                            promotion_id,
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            dst_bundle,
-                            completed_ns: now_ns,
-                        };
-                        if !self.controls.publish {
-                            self.discard_repack(ready)?;
-                            continue;
-                        }
-                        self.ready_commits.push_back(ready);
-                        if allow_commit {
-                            summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
-                        } else {
-                            self.telemetry.swaps_deferred_by_pin += 1;
-                            summary.swaps_deferred += 1;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            slot,
-                            layer_id,
-                            promote_expert,
-                            %err,
-                            "online expert cache: repack event query failed; permanently quarantining staging slot and destination bundle"
-                        );
-                        self.staging.quarantine(slot, "repack event query failed")?;
-                        self.telemetry.slots_quarantined += 1;
-                        summary.slots_quarantined += 1;
-                        // Do NOT return `dst_bundle` while GPU copy completion is unproven!
-                        self.policy.abort_promotion(
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            Some(now_ns),
-                        );
-                    }
-                },
-                StagingSlotState::AbortingRepack {
-                    layer_id,
-                    promote_expert,
-                    evict_expert,
-                    dst_bundle,
-                    repack_fence_id,
-                    ..
-                } => match self.repack.poll_repack(repack_fence_id) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.staging.release_free(slot)?;
-                        self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                        self.policy.abort_promotion(
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            None,
-                        );
-                    }
-                    Err(query_err) => {
-                        // Try proven drain fallback before quarantining permanently.
-                        match self.repack.drain_repack_fallback(repack_fence_id) {
-                            Ok(()) => {
-                                self.staging.release_free(slot)?;
-                                self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                                self.policy.abort_promotion(
-                                    layer_id,
-                                    promote_expert,
-                                    evict_expert,
-                                    None,
-                                );
-                            }
-                            Err(drain_err) => {
+                            Err(err) => {
                                 tracing::error!(
+                                    card,
                                     slot,
-                                    layer_id,
-                                    promote_expert,
-                                    %query_err,
-                                    %drain_err,
-                                    "online expert cache: aborting repack drain unproven; permanently quarantining staging slot and destination bundle"
+                                    layer_id = transfer.layer_id,
+                                    promote_expert = transfer.promote_expert,
+                                    %err,
+                                    "online expert cache: repack event query failed; permanently quarantining staging slot and destination bundle"
                                 );
-                                self.staging
-                                    .quarantine(slot, "aborting repack drain unproven")?;
-                                self.telemetry.slots_quarantined += 1;
-                                summary.slots_quarantined += 1;
-                                self.policy.abort_promotion(
-                                    layer_id,
-                                    promote_expert,
-                                    evict_expert,
-                                    Some(now_ns),
-                                );
+                                transfer.cards[card] = CardTransferState::Quarantined {
+                                    reason: "repack event query failed",
+                                    bundle_tainted: true,
+                                };
+                                self.abort_peer_cards(&mut transfer, card, now_ns, true);
                             }
                         }
                     }
-                },
+                    CardTransferState::AbortingRepack { repack_fence_id } => {
+                        match self.repack.poll_repack(repack_fence_id) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                transfer.cards[card] = CardTransferState::Aborted;
+                            }
+                            Err(query_err) => {
+                                // Try proven drain fallback before quarantining permanently.
+                                match self.repack.drain_repack_fallback(repack_fence_id) {
+                                    Ok(()) => {
+                                        transfer.cards[card] = CardTransferState::Aborted;
+                                    }
+                                    Err(drain_err) => {
+                                        tracing::error!(
+                                            card,
+                                            slot,
+                                            layer_id = transfer.layer_id,
+                                            promote_expert = transfer.promote_expert,
+                                            %query_err,
+                                            %drain_err,
+                                            "online expert cache: aborting repack drain unproven; permanently quarantining staging slot and destination bundle"
+                                        );
+                                        transfer.cards[card] = CardTransferState::Quarantined {
+                                            reason: "aborting repack drain unproven",
+                                            bundle_tainted: true,
+                                        };
+                                        transfer.cooldown_on_abort = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CardTransferState::RepackReady
+                    | CardTransferState::Aborted
+                    | CardTransferState::Quarantined { .. } => {}
+                }
+            }
+
+            // Synchronized slot completion: publish ONLY once ALL cards reach `RepackReady`!
+            if !transfer.aborting
+                && transfer
+                    .cards
+                    .iter()
+                    .all(|s| matches!(s, CardTransferState::RepackReady))
+            {
+                self.staging.release_free(slot)?;
+                let repack_us = transfer
+                    .card_repack_us
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .reduce(f64::max);
+                self.note(transfer.promotion_id, |t| {
+                    (t.repack_us, t.ready_ns) = (repack_us, now_ns);
+                });
+                let ready = ReadySwapCommit {
+                    promotion_id: transfer.promotion_id,
+                    layer_id: transfer.layer_id,
+                    promote_expert: transfer.promote_expert,
+                    evict_expert: transfer.evict_expert,
+                    dst_bundle: transfer.dst_bundle,
+                    completed_ns: now_ns,
+                };
+                if !self.controls.publish {
+                    self.discard_repack(ready)?;
+                    continue;
+                }
+                self.ready_commits.push_back(ready);
+                if allow_commit {
+                    summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
+                } else {
+                    self.telemetry.swaps_deferred_by_pin += 1;
+                    summary.swaps_deferred += 1;
+                }
+            } else if transfer.aborting && transfer.cards.iter().all(|s| s.is_terminal()) {
+                if self.finalize_aborted_slot(slot, transfer, now_ns)? {
+                    summary.slots_quarantined += 1;
+                }
+            } else {
+                let slot_summary = transfer.summary_state();
+                self.staging.set_slot_state(slot, slot_summary)?;
+                self.slot_transfers[slot] = Some(transfer);
             }
         }
 
@@ -1385,15 +1853,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         self.telemetry.k_stage_stalls += 1;
                         continue;
                     };
-                    let offset = self.staging.slot_offset(slot).unwrap();
                     let key = ExpertKey {
                         layer: dec.layer_id as u32,
                         expert: dec.promote_expert as u32,
                     };
-                    // Pre-DMA bounds & layout guard: verify exact Spark rank count, rank order,
-                    // per-rank FITQ 2.0 share sizes, and checked total bytes <= `slot_stride`
-                    // BEFORE issuing any `#1518` RDMA pull so an oversized share can NEVER
-                    // overwrite a neighboring staging slot still being read by GPU repack!
+                    // Pre-DMA bounds & layout guard across ALL cards `0..card_count`: verify
+                    // exact Spark EP×TP rank set, per-card overlapping Spark ranks, per-card
+                    // share bytes <= `slot_stride[card]`, and valid `Fitq2RepackPlan` BEFORE
+                    // issuing ANY `#1518` RDMA pull!
                     let shares = match self.pull.as_ref().unwrap().shares(key) {
                         Ok(shares) => shares,
                         Err(PullError::Down) => {
@@ -1421,7 +1888,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     let ep_groups = self.spark_world / self.routed_tp;
                     let expected_ep_rank = cuteafd_core::tp_units::fitq_expert_group(
                         dec.promote_expert,
-                        self.targets[&dec.layer_id].experts,
+                        self.targets[0][&dec.layer_id].experts,
                         ep_groups,
                     )
                     .map(|slot| slot.ep_rank);
@@ -1433,31 +1900,71 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                 .enumerate()
                                 .all(|(tp, s)| usize::from(s.rank) == rank_base + tp)
                     });
-                    let total_share_bytes = shares
-                        .iter()
-                        .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.bytes)));
-                    let share_lens: Vec<usize> =
-                        shares.iter().map(|s| s.bytes as usize).collect();
-                    let slot_stride = self.staging.slot_stride_bytes();
-                    let pre_dma_valid = ranks_ordered
-                        && total_share_bytes.is_some_and(|total| total <= slot_stride)
-                        && Fitq2RepackPlan::build(
-                            &self.targets[&dec.layer_id],
-                            self.routed_tp,
-                            dec.promote_expert,
-                            dec.codes,
-                            dst_bundle,
-                            &share_lens,
-                        )
-                        .is_ok();
+                    let mut card_ranks: Vec<Vec<u8>> = Vec::with_capacity(card_count);
+                    let mut pre_dma_valid = ranks_ordered;
+                    if pre_dma_valid {
+                        for card in 0..card_count {
+                            let target = &self.targets[card][&dec.layer_id];
+                            let Ok(ranks_usize) = fitq2_overlapping_spark_ranks(
+                                target,
+                                self.spark_world,
+                                self.routed_tp,
+                                dec.promote_expert,
+                            ) else {
+                                pre_dma_valid = false;
+                                break;
+                            };
+                            let mut ranks_u8 = Vec::with_capacity(ranks_usize.len());
+                            let mut share_lens = Vec::with_capacity(ranks_usize.len());
+                            let mut card_total = 0u64;
+                            for r in ranks_usize {
+                                let Ok(r_u8) = u8::try_from(r) else {
+                                    pre_dma_valid = false;
+                                    break;
+                                };
+                                let Some(share) = shares.iter().find(|s| s.rank == r_u8) else {
+                                    pre_dma_valid = false;
+                                    break;
+                                };
+                                let Some(next_total) =
+                                    card_total.checked_add(u64::from(share.bytes))
+                                else {
+                                    pre_dma_valid = false;
+                                    break;
+                                };
+                                card_total = next_total;
+                                ranks_u8.push(r_u8);
+                                share_lens.push(share.bytes as usize);
+                            }
+                            let slot_stride = self
+                                .staging
+                                .slot_stride_bytes_for_card(card)
+                                .unwrap_or(0);
+                            if !pre_dma_valid
+                                || card_total > slot_stride
+                                || Fitq2RepackPlan::build(
+                                    target,
+                                    self.routed_tp,
+                                    dec.promote_expert,
+                                    dec.codes,
+                                    dst_bundle,
+                                    &share_lens,
+                                )
+                                .is_err()
+                            {
+                                pre_dma_valid = false;
+                                break;
+                            }
+                            card_ranks.push(ranks_u8);
+                        }
+                    }
                     if !pre_dma_valid {
                         tracing::warn!(
                             layer_id = dec.layer_id,
                             expert_id = dec.promote_expert,
                             spark_world = self.spark_world,
+                            card_count,
                             share_count = shares.len(),
-                            total_share_bytes = ?total_share_bytes,
-                            slot_stride,
                             "online expert cache: pre-DMA share/slot_stride check failed; skipping pull without issuing DMA"
                         );
                         self.telemetry.pull_failed_mismatch += 1;
@@ -1470,40 +1977,32 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         );
                         continue;
                     }
-                    let req = self.pull.as_ref().unwrap().request(key, offset);
-                    match req {
-                        Ok(ticket) => {
-                            let promo_id = PromotionId(self.next_promotion_id);
-                            self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
-                            self.staging.occupy_pulling(
-                                slot,
-                                promo_id,
-                                ticket,
-                                dec.layer_id,
-                                dec.promote_expert,
-                                dec.evict_expert,
-                                dec.codes,
-                                dst_bundle,
-                                now_ns,
-                            )?;
-                            self.policy.mark_in_flight(
-                                dec.layer_id,
-                                dec.promote_expert,
-                                dec.evict_expert,
-                            );
-                            self.telemetry.swaps_requested += 1;
-                            summary.swaps_requested += 1;
-                            self.next_order_ns = Some(self.controls.next_order(self.next_order_ns, now_ns));
-                            if self.trace.is_some() {
-                                self.times.insert(promo_id, SwapTimes { ordered_ns: now_ns, ..Default::default() });
-                                // Failed pulls leave their entry behind; the oldest go.
-                                if self.times.len() > 256 { self.times.pop_first(); }
+
+                    // Issue per-card `#1518` pulls targeting ONLY each card's overlapping Spark ranks.
+                    let mut opened: Vec<Ticket> = Vec::with_capacity(card_count);
+                    let mut req_err: Option<PullError> = None;
+                    for card in 0..card_count {
+                        let offset = self
+                            .staging
+                            .slot_offset_for_card(card, slot)
+                            .expect("valid card and staging slot");
+                        match self.pull.as_ref().unwrap().request_on_card(
+                            key,
+                            card as u8,
+                            offset,
+                            &card_ranks[card],
+                        ) {
+                            Ok(ticket) => opened.push(ticket),
+                            Err(err) => {
+                                req_err = Some(err);
+                                break;
                             }
                         }
-                        Err(PullError::Down) => {
-                            // MANDATORY #1518 SEAM RULE #1: `PullError::Down` means the transport is
-                            // down — fall back cleanly to static residency without crashing serving!
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                    }
+
+                    if let Some(err) = req_err {
+                        let is_down = matches!(err, PullError::Down);
+                        if is_down {
                             self.transport_down = true;
                             self.telemetry.transport_down_events += 1;
                             tracing::warn!(
@@ -1511,11 +2010,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                 expert_id = dec.promote_expert,
                                 "online expert cache: #1518 pull transport reported Down; falling back to static residency"
                             );
-                            break;
                         }
-                        Err(PullError::Unknown(_) | PullError::Range | PullError::Full) => {
+                        if opened.is_empty() {
                             self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
-                            if matches!(req, Err(PullError::Unknown(_))) {
+                            if matches!(err, PullError::Unknown(_)) {
                                 self.policy.abort_promotion(
                                     dec.layer_id,
                                     dec.promote_expert,
@@ -1523,6 +2021,117 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                     Some(now_ns),
                                 );
                             }
+                            if is_down {
+                                break;
+                            }
+                            continue;
+                        }
+                        // Partial launch failure (card 0 opened a ticket, card 1 failed):
+                        // MUST cancel card 0's ticket and track it in `Cancelling` until `ended()`
+                        // (or quarantine immediately if transport is down) — NEVER reuse slot early!
+                        let promo_id = PromotionId(self.next_promotion_id);
+                        self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
+                        let mut cards = Vec::with_capacity(card_count);
+                        for (c, ticket) in opened.into_iter().enumerate() {
+                            let _ = c;
+                            if let Some(p) = &self.pull {
+                                p.cancel(ticket);
+                            }
+                            self.telemetry.cancelling_observed += 1;
+                            if self.transport_down {
+                                cards.push(CardTransferState::Quarantined {
+                                    reason: "cancelling after transport down",
+                                    bundle_tainted: false,
+                                });
+                            } else {
+                                cards.push(CardTransferState::Cancelling {
+                                    ticket,
+                                    since_ns: now_ns,
+                                });
+                            }
+                        }
+                        while cards.len() < card_count {
+                            cards.push(CardTransferState::Aborted);
+                        }
+                        self.policy.mark_in_flight(
+                            dec.layer_id,
+                            dec.promote_expert,
+                            dec.evict_expert,
+                        );
+                        let transfer = MultiCardSlotTransfer {
+                            promotion_id: promo_id,
+                            layer_id: dec.layer_id,
+                            promote_expert: dec.promote_expert,
+                            evict_expert: dec.evict_expert,
+                            codes: dec.codes,
+                            dst_bundle,
+                            started_ns: now_ns,
+                            aborting: true,
+                            cooldown_on_abort: matches!(err, PullError::Unknown(_)),
+                            card_ranks,
+                            cards,
+                            card_landed_ns: vec![0; card_count],
+                            card_repack_bytes: vec![0; card_count],
+                            card_repack_us: vec![None; card_count],
+                        };
+                        if transfer.cards.iter().all(|s| s.is_terminal()) {
+                            if self.finalize_aborted_slot(slot, transfer, now_ns)? {
+                                summary.slots_quarantined += 1;
+                            }
+                        } else {
+                            let slot_summary = transfer.summary_state();
+                            self.staging.set_slot_state(slot, slot_summary)?;
+                            self.slot_transfers[slot] = Some(transfer);
+                        }
+                        if is_down {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let promo_id = PromotionId(self.next_promotion_id);
+                    self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
+                    let transfer = MultiCardSlotTransfer {
+                        promotion_id: promo_id,
+                        layer_id: dec.layer_id,
+                        promote_expert: dec.promote_expert,
+                        evict_expert: dec.evict_expert,
+                        codes: dec.codes,
+                        dst_bundle,
+                        started_ns: now_ns,
+                        aborting: false,
+                        cooldown_on_abort: false,
+                        card_ranks,
+                        cards: opened
+                            .into_iter()
+                            .map(|ticket| CardTransferState::Pulling { ticket })
+                            .collect(),
+                        card_landed_ns: vec![0; card_count],
+                        card_repack_bytes: vec![0; card_count],
+                        card_repack_us: vec![None; card_count],
+                    };
+                    let slot_summary = transfer.summary_state();
+                    self.staging.set_slot_state(slot, slot_summary)?;
+                    self.slot_transfers[slot] = Some(transfer);
+                    self.policy.mark_in_flight(
+                        dec.layer_id,
+                        dec.promote_expert,
+                        dec.evict_expert,
+                    );
+                    self.telemetry.swaps_requested += 1;
+                    summary.swaps_requested += 1;
+                    self.next_order_ns = Some(self.controls.next_order(self.next_order_ns, now_ns));
+                    if self.trace.is_some() {
+                        self.times.insert(
+                            promo_id,
+                            SwapTimes {
+                                ordered_ns: now_ns,
+                                ..Default::default()
+                            },
+                        );
+                        // Failed pulls leave their entry behind; the oldest go.
+                        if self.times.len() > 256 {
+                            self.times.pop_first();
                         }
                     }
                 }
@@ -1537,29 +2146,110 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         Ok(summary)
     }
 
-    fn quarantine_cancelling_slot(
+    fn abort_peer_cards(
+        &mut self,
+        transfer: &mut MultiCardSlotTransfer,
+        trigger_card: usize,
+        now_ns: u64,
+        cooldown: bool,
+    ) {
+        transfer.aborting = true;
+        transfer.cooldown_on_abort |= cooldown;
+        for (peer, state) in transfer.cards.iter_mut().enumerate() {
+            if peer == trigger_card {
+                continue;
+            }
+            match *state {
+                CardTransferState::Pulling { ticket } => {
+                    if let Some(p) = &self.pull {
+                        p.cancel(ticket);
+                    }
+                    self.telemetry.cancelling_observed += 1;
+                    if self.transport_down {
+                        *state = CardTransferState::Quarantined {
+                            reason: "cancelling after transport down",
+                            bundle_tainted: false,
+                        };
+                    } else {
+                        *state = CardTransferState::Cancelling {
+                            ticket,
+                            since_ns: now_ns,
+                        };
+                    }
+                }
+                CardTransferState::Repacking { repack_fence_id } => {
+                    *state = CardTransferState::AbortingRepack { repack_fence_id };
+                    self.telemetry.repacks_aborted += 1;
+                }
+                CardTransferState::RepackReady => {
+                    // Peer finished repacking into an unpublished `dst_bundle`: safe to discard!
+                    *state = CardTransferState::Aborted;
+                }
+                CardTransferState::Cancelling { .. }
+                | CardTransferState::AbortingRepack { .. }
+                | CardTransferState::Aborted
+                | CardTransferState::Quarantined { .. } => {}
+            }
+        }
+    }
+
+    /// Finalize an aborted slot once EVERY card has reached `Aborted | Quarantined`.
+    /// Returns `Ok(true)` iff the slot was permanently quarantined.
+    fn finalize_aborted_slot(
         &mut self,
         slot: usize,
-        layer_id: usize,
-        promote_expert: usize,
-        evict_expert: usize,
-        dst_bundle: SlotBundle,
-        reason: &'static str,
-    ) -> Result<()> {
-        tracing::error!(
-            slot,
-            layer_id,
-            promote_expert,
-            reason,
-            "online expert cache: permanently quarantining Cancelling staging slot until process exit"
-        );
-        self.staging.quarantine(slot, reason)?;
-        self.telemetry.slots_quarantined += 1;
-        // GPU repack never started for a `Cancelling` pull, so `dst_bundle` was never written.
-        self.master.release_unused_bundle(layer_id, dst_bundle)?;
-        self.policy
-            .abort_promotion(layer_id, promote_expert, evict_expert, None);
-        Ok(())
+        transfer: MultiCardSlotTransfer,
+        now_ns: u64,
+    ) -> Result<bool> {
+        let first_quarantine = transfer.cards.iter().find_map(|s| match *s {
+            CardTransferState::Quarantined { reason, .. } => Some(reason),
+            _ => None,
+        });
+        let any_bundle_tainted = transfer.cards.iter().any(|s| {
+            matches!(
+                *s,
+                CardTransferState::Quarantined {
+                    bundle_tainted: true,
+                    ..
+                }
+            )
+        });
+        let cooldown = transfer.cooldown_on_abort.then_some(now_ns);
+        if let Some(reason) = first_quarantine {
+            tracing::error!(
+                slot,
+                layer_id = transfer.layer_id,
+                promote_expert = transfer.promote_expert,
+                reason,
+                any_bundle_tainted,
+                "online expert cache: permanently quarantining staging slot until process exit"
+            );
+            self.staging.quarantine(slot, reason)?;
+            self.telemetry.slots_quarantined += 1;
+            if !any_bundle_tainted {
+                // No card has unproven GPU writes into `dst_bundle` -> safe to return bundle!
+                self.master
+                    .release_unused_bundle(transfer.layer_id, transfer.dst_bundle)?;
+            }
+            self.policy.abort_promotion(
+                transfer.layer_id,
+                transfer.promote_expert,
+                transfer.evict_expert,
+                cooldown,
+            );
+            Ok(true)
+        } else {
+            self.staging.release_free(slot)?;
+            self.master
+                .release_unused_bundle(transfer.layer_id, transfer.dst_bundle)?;
+            self.policy.abort_promotion(
+                transfer.layer_id,
+                transfer.promote_expert,
+                transfer.evict_expert,
+                cooldown,
+            );
+            Ok(false)
+        }
     }
 }
 

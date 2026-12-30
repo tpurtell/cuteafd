@@ -126,6 +126,10 @@ impl ReaderEpochTracker {
         self.pinned_rounds.values().copied().min()
     }
 
+    pub fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
     pub fn lane_enter(&mut self, lane: usize, epoch: SwapEpoch) -> Result<()> {
         let slot = self
             .lanes
@@ -142,6 +146,21 @@ impl ReaderEpochTracker {
             .with_context(|| format!("invalid decode lane {lane}"))?;
         *slot = None;
         Ok(())
+    }
+
+    /// Lock ALL logical lanes (`0..lane_count()`) to the exact same [`SwapEpoch`] at a
+    /// synchronized multi-card step boundary (`#1657`).
+    pub fn enter_all_lanes(&mut self, epoch: SwapEpoch) {
+        for slot in &mut self.lanes {
+            *slot = Some(epoch);
+        }
+    }
+
+    /// Release ALL logical lanes (`None` while idle so idle cards never block slot retirement).
+    pub fn leave_all_lanes(&mut self) {
+        for slot in &mut self.lanes {
+            *slot = None;
+        }
     }
 
     pub fn lane_epoch(&self, lane: usize) -> Option<SwapEpoch> {
@@ -244,23 +263,71 @@ pub enum StagingSlotState {
     },
 }
 
-/// Fixed-slot allocator for the card's registered `experts/pull-area` (`#1518` seam contract).
+/// Per-card transfer lifecycle inside one staging slot of a `1..=2` card swap (`#1657`).
+///
+/// A swap commits into [`MasterResidentTable`] ONLY once ALL cards reach [`Self::RepackReady`].
+/// If ANY card fails, cancels, or quarantines, every peer card aborts cleanly and the slot stays
+/// held until ALL cards reach a terminal state (`Aborted` or `Quarantined`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardTransferState {
+    Pulling {
+        ticket: Ticket,
+    },
+    Cancelling {
+        ticket: Ticket,
+        since_ns: u64,
+    },
+    Repacking {
+        repack_fence_id: u64,
+    },
+    AbortingRepack {
+        repack_fence_id: u64,
+    },
+    RepackReady,
+    Aborted,
+    Quarantined {
+        reason: &'static str,
+        /// `true` iff GPU DMA into `dst_bundle` on this card may still be in flight. When `true`
+        /// on ANY card, `dst_bundle` is permanently retained and never returned to
+        /// [`MasterResidentTable`].
+        bundle_tainted: bool,
+    },
+}
+
+impl CardTransferState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Aborted | Self::Quarantined { .. })
+    }
+}
+
+/// Fixed-slot allocator for `1..=2` cards' registered `experts/pull-area` (`#1518` seam contract).
 #[derive(Debug)]
 pub struct StagingAllocator {
-    slot_stride_bytes: u64,
+    card_slot_strides: Vec<u64>,
     slots: Vec<StagingSlotState>,
 }
 
 impl StagingAllocator {
     pub fn new(slot_count: usize, slot_stride_bytes: u64) -> Result<Self> {
+        Self::new_multi_card(slot_count, vec![slot_stride_bytes])
+    }
+
+    pub fn new_multi_card(slot_count: usize, card_slot_strides: Vec<u64>) -> Result<Self> {
         ensure!(
-            slot_count > 0 && slot_stride_bytes > 0 && slot_stride_bytes % 4096 == 0,
-            "invalid StagingAllocator geometry ({slot_count} slots x {slot_stride_bytes} B)"
+            slot_count > 0
+                && !card_slot_strides.is_empty()
+                && card_slot_strides.len() <= crate::shared::experts::pull::CARDS
+                && card_slot_strides.iter().all(|&s| s > 0 && s % 4096 == 0),
+            "invalid StagingAllocator geometry ({slot_count} slots x {card_slot_strides:?} B)"
         );
         Ok(Self {
-            slot_stride_bytes,
+            card_slot_strides,
             slots: vec![StagingSlotState::Free; slot_count],
         })
+    }
+
+    pub fn card_count(&self) -> usize {
+        self.card_slot_strides.len()
     }
 
     pub fn slot_count(&self) -> usize {
@@ -268,11 +335,32 @@ impl StagingAllocator {
     }
 
     pub fn slot_stride_bytes(&self) -> u64 {
-        self.slot_stride_bytes
+        self.card_slot_strides[0]
+    }
+
+    pub fn slot_stride_bytes_for_card(&self, card: usize) -> Option<u64> {
+        self.card_slot_strides.get(card).copied()
     }
 
     pub fn slot_offset(&self, slot: usize) -> Option<u64> {
-        (slot < self.slots.len()).then(|| (slot as u64) * self.slot_stride_bytes)
+        self.slot_offset_for_card(0, slot)
+    }
+
+    pub fn slot_offset_for_card(&self, card: usize, slot: usize) -> Option<u64> {
+        (slot < self.slots.len())
+            .then(|| (slot as u64).checked_mul(*self.card_slot_strides.get(card)?))
+            .flatten()
+    }
+
+    /// Synchronize slot summary state from the multi-card coordinator (refuses un-quarantining).
+    pub(crate) fn set_slot_state(&mut self, slot: usize, next: StagingSlotState) -> Result<()> {
+        let entry = self.slots.get_mut(slot).context("invalid staging slot")?;
+        ensure!(
+            !matches!(entry, StagingSlotState::Quarantined { .. }),
+            "refusing to mutate permanently quarantined staging slot {slot}"
+        );
+        *entry = next;
+        Ok(())
     }
 
     pub fn state(&self, slot: usize) -> Option<&StagingSlotState> {

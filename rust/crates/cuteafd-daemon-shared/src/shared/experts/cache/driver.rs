@@ -6,13 +6,20 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    ExpertCodePair, Fitq2LayerDeviceTarget, GpuRepackExecutor, MapPinId, MasterLayerInit,
-    MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig, OnlineSwapCoordinator,
-    PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch, SwapEpoch, TickSummary,
-    WaveRouteObserver,
+    ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
+    MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
+    OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
+    SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
 };
-use crate::shared::experts::{exl3::fitq2::residency_for_fitq2_layer, pull::now_ns, pull_attach};
-use crate::shared::memory::{device::Allocation, HostAllocation, Tag};
+use crate::shared::experts::{
+    exl3::fitq2::residency_for_fitq2_layer,
+    pull::{now_ns, CARDS},
+    pull_attach,
+};
+use crate::shared::memory::{
+    device::{Allocation, Device},
+    HostAllocation, Tag,
+};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
@@ -32,22 +39,32 @@ const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
 /// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648).
 const DECIDE_EVERY_NS: u64 = 20_000_000;
 
-/// RAII owner for the CUDA ordering event ring so any error or unwind during [`OnlineStepDriver::start`]
-/// or driver teardown destroys every created CUDA event handle with zero leaks.
+/// RAII owner for one card's CUDA ordering event ring so any error or unwind during
+/// [`OnlineStepDriver::start_multi`] or driver teardown destroys every created CUDA event handle
+/// on its owning device with zero leaks.
 struct StepEventRing<'a> {
     library: &'a NativeLibrary,
+    device_id: i32,
     events: Vec<*mut c_void>,
 }
 
 impl<'a> StepEventRing<'a> {
-    fn new(library: &'a NativeLibrary, depth: usize) -> Result<Self> {
+    fn new(library: &'a NativeLibrary, device_id: i32, depth: usize) -> Result<Self> {
         let mut ring = Self {
             library,
+            device_id,
             events: Vec::with_capacity(depth),
         };
-        for _ in 0..depth {
-            ring.events.push(library.cuda_event_create_ordering()?);
+        Device {
+            library,
+            id: device_id,
         }
+        .run(|| {
+            for _ in 0..depth {
+                ring.events.push(library.cuda_event_create_ordering()?);
+            }
+            Ok(())
+        })?;
         Ok(ring)
     }
 
@@ -58,13 +75,28 @@ impl<'a> StepEventRing<'a> {
 
 impl Drop for StepEventRing<'_> {
     fn drop(&mut self) {
-        for event in self.events.drain(..) {
-            // SAFETY: every handle in `self.events` was created by `cuda_event_create_ordering`
-            // on `self.library`; during `OnlineStepDriver::start` error unwinds the events are
-            // unrecorded, and during normal teardown the caller drains the compute stream first.
-            let _ = unsafe { self.library.cuda_event_destroy(event) };
+        let _ = Device {
+            library: self.library,
+            id: self.device_id,
         }
+        .run(|| {
+            for event in self.events.drain(..) {
+                // SAFETY: every handle in `self.events` was created by `cuda_event_create_ordering`
+                // on `self.device_id`; during error unwinds the events are unrecorded, and during
+                // normal teardown the caller drains the compute stream first.
+                let _ = unsafe { self.library.cuda_event_destroy(event) };
+            }
+            Ok(())
+        });
     }
+}
+
+struct DriverCard<'a> {
+    device_id: i32,
+    stage_alias: *mut c_void,
+    /// Per swappable layer: this card's fixed `descriptor_map` device pointer.
+    layer_descriptor_ptrs: BTreeMap<usize, *mut c_void>,
+    step_events: StepEventRing<'a>,
 }
 
 /// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, resident
@@ -97,7 +129,8 @@ fn table_at(bitsets: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result
     Ok(CuteafdDeviceBuffer { ptr: bitsets.ptr.wrapping_byte_add(offset), bytes, ..bitsets })
 }
 
-/// Reusable online step-boundary expert swap driver for one single-GPU coordinator lane.
+/// Reusable online step-boundary expert swap driver across `1..=2` RTX cards under one
+/// synchronized logical [`SwapEpoch`].
 pub struct OnlineStepDriver<'a> {
     family_label: &'static str,
     library: &'a NativeLibrary,
@@ -105,15 +138,16 @@ pub struct OnlineStepDriver<'a> {
     coordinator: OnlineSwapCoordinator<PullTransportClient<'a>, GpuRepackExecutor<'a>>,
     lane_synced_epoch: SwapEpoch,
     lane_meta_stage: HostAllocation<'a>,
-    lane_meta_stage_alias: *mut c_void,
     lane_meta_stage_frame_bytes: usize,
     /// Per swappable layer: offset of its prefill bitset in a stage frame (#1645); empty without a prefill share.
     prefill_stage: BTreeMap<usize, usize>,
-    /// Per genuinely partial-residency layer: `(descriptor_stage_offset, bitset_stage_offset, descriptor_device_ptr)`.
-    layer_stage_map: BTreeMap<usize, (usize, usize, *mut c_void)>,
-    step_events: StepEventRing<'a>,
+    /// Per genuinely partial-residency layer: `(descriptor_stage_offset, bitset_stage_offset)`.
+    layer_stage_offsets: BTreeMap<usize, (usize, usize)>,
+    /// Per-card device alias, fixed `descriptor_map` pointers, and ordering event rings (`1..=CARDS`).
+    cards: Vec<DriverCard<'a>>,
     next_step_fence_id: u64,
-    active_step_events: BTreeMap<u64, usize>,
+    /// `fence_id -> (ring_slot, per_card_done_flags)`.
+    active_step_events: BTreeMap<u64, (usize, Vec<bool>)>,
     free_step_event_slots: VecDeque<usize>,
     /// Stack of active round-level map snapshot pins (`#1520` Step 4 Option C3).
     round_pins: Vec<MapPinId>,
@@ -123,18 +157,7 @@ pub struct OnlineStepDriver<'a> {
 }
 
 impl<'a> OnlineStepDriver<'a> {
-    /// Initialize an online step-boundary driver over the genuinely partial-residency layers in
-    /// `partial_layers` (`(layer_id, staging, bitset_device_offset)`).
-    ///
-    /// - Complete layers (`staging.resident_experts.is_none()` or `!layout.partial_residency`) are
-    ///   strictly excluded (`253152d6ee` invariant); if every cached layer filled completely,
-    ///   returns `Ok(None)` so the caller runs cleanly as fixed static residency.
-    /// - Writes post-`k_stage` `descriptor_map`s to the device targets and updates `host_bitsets`
-    ///   and `layer_skip_spark` in place so GPU 0 starts in exact `SwapEpoch(0)` sync before
-    ///   priming or CUDA graph capture.
-    /// - Attaches `#1518` expert pull when `spark_peers.len() == online.sizing.spark_world`; if
-    ///   attach fails, degrades cleanly to static residency (`is_transport_down() == true`) without
-    ///   failing serving startup.
+    /// Single-card convenience entry point delegating to [`Self::start_multi`].
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         family_label: &'static str,
@@ -149,9 +172,78 @@ impl<'a> OnlineStepDriver<'a> {
         host_bitsets: &mut [u8],
         layer_skip_spark: &mut BTreeMap<usize, (usize, bool)>,
     ) -> Result<Option<Self>> {
+        Self::start_multi(
+            family_label,
+            library_arc,
+            &[device],
+            num_experts,
+            partial_layers,
+            online,
+            spark_peers,
+            |card, layer_id| {
+                ensure!(card == 0, "single-card OnlineStepDriver::start got card {card}");
+                get_target(layer_id)
+            },
+            vec![dest_owners],
+            host_bitsets,
+            layer_skip_spark,
+        )
+    }
+
+    /// Initialize an online step-boundary driver across `1..=2` RTX cards (`devices`) over the
+    /// genuinely partial-residency layers in `partial_layers` (`(layer_id, staging, bitset_off)`).
+    ///
+    /// - Complete layers (`staging.resident_experts.is_none()` or `!layout.partial_residency`) are
+    ///   strictly excluded (`253152d6ee` invariant); if every cached layer filled completely,
+    ///   returns `Ok(None)` so the caller runs cleanly as fixed static residency.
+    /// - Writes post-`k_stage` `descriptor_map`s identically onto EVERY card and updates
+    ///   `host_bitsets` and `layer_skip_spark` in place so all cards begin in exact `SwapEpoch(0)`
+    ///   sync before priming or CUDA graph capture.
+    /// - Attaches `#1518` expert pull across all `devices` via `pull_attach::attach_per_card`
+    ///   (allocating each card's exact admitted `pull_area_logical_bytes`); if attach fails,
+    ///   degrades cleanly to static residency (`is_transport_down() == true`) without failing startup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_multi(
+        family_label: &'static str,
+        library_arc: &'a Arc<NativeLibrary>,
+        devices: &[i32],
+        num_experts: usize,
+        partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        online: &Fitq2OnlineCacheAdmission,
+        spark_peers: &[SocketAddr],
+        mut get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
+        host_bitsets: &mut [u8],
+        layer_skip_spark: &mut BTreeMap<usize, (usize, bool)>,
+    ) -> Result<Option<Self>> {
+        let card_count = devices.len();
+        ensure!(
+            (1..=CARDS).contains(&card_count),
+            "{family_label} OnlineStepDriver::start_multi requires 1..={CARDS} devices (got {card_count})"
+        );
+        ensure!(
+            card_count == online.sizing.rtx_world(),
+            "{family_label} OnlineStepDriver devices ({card_count}) != admitted online rtx_world ({})",
+            online.sizing.rtx_world()
+        );
+        ensure!(
+            dest_owners_by_card.len() == card_count,
+            "{family_label} dest_owners_by_card len {} != card_count {card_count}",
+            dest_owners_by_card.len()
+        );
+        let mut seen_devices = BTreeSet::new();
+        for &dev in devices {
+            ensure!(
+                seen_devices.insert(dev),
+                "{family_label} OnlineStepDriver duplicate device id {dev}"
+            );
+        }
+
         let library: &'a NativeLibrary = library_arc;
-        let mut device_targets = BTreeMap::new();
-        let mut target_geoms = BTreeMap::new();
+        let mut device_targets_by_card: Vec<BTreeMap<usize, Fitq2LayerDeviceTarget>> =
+            (0..card_count).map(|_| BTreeMap::new()).collect();
+        let mut target_geoms_by_card: Vec<BTreeMap<usize, super::Fitq2TargetGeometry>> =
+            (0..card_count).map(|_| BTreeMap::new()).collect();
         let mut swappable_layer_ids = Vec::new();
         let mut inits = Vec::with_capacity(partial_layers.len());
 
@@ -166,9 +258,24 @@ impl<'a> OnlineStepDriver<'a> {
             if !layout.partial_residency {
                 continue;
             }
-            let target = get_target(layer_id)?
-                .with_context(|| format!("{family_label} layer {layer_id} does not expose FITQ 2.0 online swap buffers"))?;
-            target_geoms.insert(layer_id, target.geometry());
+            for (card, &device_id) in devices.iter().enumerate() {
+                let target = get_target(card, layer_id)?.with_context(|| {
+                    format!(
+                        "{family_label} card {card} (GPU {device_id}) layer {layer_id} does not expose FITQ 2.0 online swap buffers"
+                    )
+                })?;
+                ensure!(
+                    target.world == card_count
+                        && target.rank == card
+                        && target.descriptor_map.device_id == device_id,
+                    "{family_label} card {card} layer {layer_id} target (rank={}/{}, dev={}) disagrees with expected ({card}/{card_count}, dev={device_id})",
+                    target.rank,
+                    target.world,
+                    target.descriptor_map.device_id
+                );
+                target_geoms_by_card[card].insert(layer_id, target.geometry());
+                device_targets_by_card[card].insert(layer_id, target);
+            }
             let raw_codes = online
                 .expert_codes
                 .get(&layer_id)
@@ -191,7 +298,6 @@ impl<'a> OnlineStepDriver<'a> {
                 bitset_device_offset: bitset_off,
             });
             swappable_layer_ids.push(layer_id);
-            device_targets.insert(layer_id, target);
         }
 
         if inits.is_empty() {
@@ -199,16 +305,27 @@ impl<'a> OnlineStepDriver<'a> {
             return Ok(None);
         }
 
-        let master = MasterResidentTable::new(inits, online.sizing.k_stage)?;
-        // Upload post-k_stage descriptor_map and update host_bitsets once at startup so GPU 0
-        // begins in exact SwapEpoch(0) sync before priming and before any CUDA graph capture.
-        let mut layer_stage_map = BTreeMap::new();
+        let master =
+            MasterResidentTable::new_with_mode(inits, online.sizing.k_stage, SparkPoolMode::Complete)?;
+        // Upload post-k_stage descriptor_map identically onto EVERY card and update host_bitsets
+        // once at startup so all cards begin in exact SwapEpoch(0) sync before priming and before
+        // any CUDA graph capture.
+        let mut layer_stage_offsets = BTreeMap::new();
+        let mut card_descriptor_ptrs: Vec<BTreeMap<usize, *mut c_void>> =
+            (0..card_count).map(|_| BTreeMap::new()).collect();
         let mut stage_cursor = 0usize;
         for (&layer_id, state) in master.layers() {
-            let target = &device_targets[&layer_id];
             let mut desc_le = vec![0u8; state.descriptor_map_bytes()];
             state.write_descriptor_map_le(&mut desc_le)?;
-            library.copy_h2d(target.descriptor_map, &desc_le)?;
+            for (card, &device_id) in devices.iter().enumerate() {
+                let target = &device_targets_by_card[card][&layer_id];
+                Device {
+                    library,
+                    id: device_id,
+                }
+                .run(|| library.copy_h2d(target.descriptor_map, &desc_le))?;
+                card_descriptor_ptrs[card].insert(layer_id, target.descriptor_map.ptr);
+            }
 
             let bit_slice = &mut host_bitsets
                 [state.bitset_device_offset..state.bitset_device_offset + state.bitset_bytes()];
@@ -226,7 +343,7 @@ impl<'a> OnlineStepDriver<'a> {
             stage_cursor += state.descriptor_map_bytes();
             let bit_stage_off = stage_cursor;
             stage_cursor += state.bitset_bytes();
-            layer_stage_map.insert(layer_id, (desc_stage_off, bit_stage_off, target.descriptor_map.ptr));
+            layer_stage_offsets.insert(layer_id, (desc_stage_off, bit_stage_off));
         }
 
         let ring_depth = cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING;
@@ -244,60 +361,94 @@ impl<'a> OnlineStepDriver<'a> {
             stage_bytes,
             Tag::staging(cuteafd_core::expert_cache::OWNER_LANE_META_STAGE),
         )?;
-        let lane_meta_stage_alias = library
-            .cuda_host_buffer_device_alias(lane_meta_stage.buffer)?
+        let mut stage_aliases = Vec::with_capacity(card_count);
+        for &device_id in devices {
+            let alias = Device {
+                library,
+                id: device_id,
+            }
+            .run(|| library.cuda_host_buffer_device_alias(lane_meta_stage.buffer))?
             .ptr;
+            stage_aliases.push(alias);
+        }
 
-        // Attach `#1518` expert pull transport; if attach fails (e.g. Spark export ring
-        // unavailable), degrade cleanly to static residency without crashing serving.
-        let (pull_client, area_lease) = if spark_peers.len() == online.sizing.spark_world {
-            match pull_attach::attach(
-                library_arc,
-                spark_peers,
-                &[device],
-                usize::try_from(online.sizing.pull_area_logical_bytes)?,
-                false,
-            ) {
-                Ok((transport, _)) => match PullTransportClient::new(transport, 0, online.sizing.spark_world) {
-                    Ok(client) => {
-                        let lease = client.area_lease();
-                        (Some(client), Some(lease))
+        // Attach `#1518` expert pull transport across ALL cards; if attach fails (e.g. Spark
+        // export ring unavailable), degrade cleanly to static residency without crashing serving.
+        let (pull_client, area_leases): (Option<PullTransportClient<'a>>, Vec<Option<crate::shared::experts::pull_transport::AreaLease<'a>>>) =
+            if spark_peers.len() == online.sizing.spark_world {
+                let mut card_specs = Vec::with_capacity(card_count);
+                for (card, &device_id) in devices.iter().enumerate() {
+                    let pull_sizing = online
+                        .sizing
+                        .card_pull(card)
+                        .with_context(|| format!("{family_label} missing online pull sizing for card {card}"))?;
+                    card_specs.push((device_id, usize::try_from(pull_sizing.pull_area_logical_bytes)?));
+                }
+                match pull_attach::attach_per_card(library_arc, spark_peers, &card_specs, false) {
+                    Ok((transport, _)) => {
+                        match PullTransportClient::new_multi(
+                            transport,
+                            card_count,
+                            online.sizing.spark_world,
+                        ) {
+                            Ok(client) => {
+                                let leases = client.area_leases().into_iter().map(Some).collect();
+                                (Some(client), leases)
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    family = family_label,
+                                    %err,
+                                    "EXPERT_SWAP_BOUNDARY=on: pull area leases failed; falling back to static residency"
+                                );
+                                (None, vec![None; card_count])
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(
                             family = family_label,
                             %err,
-                            "EXPERT_SWAP_BOUNDARY=on: pull area lease failed; falling back to static residency"
+                            "EXPERT_SWAP_BOUNDARY=on: #1518 pull attach failed; falling back to static residency"
                         );
-                        (None, None)
+                        (None, vec![None; card_count])
                     }
-                },
-                Err(err) => {
-                    tracing::warn!(
-                        family = family_label,
-                        %err,
-                        "EXPERT_SWAP_BOUNDARY=on: #1518 pull attach failed; falling back to static residency"
-                    );
-                    (None, None)
                 }
-            }
-        } else {
-            tracing::warn!(
-                family = family_label,
-                peers = spark_peers.len(),
-                world = online.sizing.spark_world,
-                "EXPERT_SWAP_BOUNDARY=on: peer count disagrees with admitted world; falling back to static residency"
-            );
-            (None, None)
-        };
+            } else {
+                tracing::warn!(
+                    family = family_label,
+                    peers = spark_peers.len(),
+                    world = online.sizing.spark_world,
+                    "EXPERT_SWAP_BOUNDARY=on: peer count disagrees with admitted world; falling back to static residency"
+                );
+                (None, vec![None; card_count])
+            };
 
-        let repack = GpuRepackExecutor::new(
-            library,
-            area_lease,
-            dest_owners,
-            device_targets,
-            online.sizing.staging_slots,
-        )?;
+        let mut repack_specs = Vec::with_capacity(card_count);
+        for (((card, &device_id), area), (dest_owners, targets)) in devices
+            .iter()
+            .enumerate()
+            .zip(area_leases)
+            .zip(dest_owners_by_card.into_iter().zip(device_targets_by_card))
+        {
+            let _ = card;
+            repack_specs.push(GpuCardRepackSpec {
+                device_id,
+                area,
+                dest_owners,
+                targets,
+            });
+        }
+        let repack =
+            GpuRepackExecutor::new_multi_card(library, repack_specs, online.sizing.staging_slots)?;
+        let mut card_slot_strides = Vec::with_capacity(card_count);
+        for card in 0..card_count {
+            let pull_sizing = online
+                .sizing
+                .card_pull(card)
+                .with_context(|| format!("{family_label} missing online pull sizing for card {card}"))?;
+            card_slot_strides.push(pull_sizing.pull_slot_stride_bytes);
+        }
         let start_ns = now_ns();
         let policy_cfg = OnlinePolicyConfig {
             max_in_flight: online.sizing.staging_slots,
@@ -305,25 +456,38 @@ impl<'a> OnlineStepDriver<'a> {
             decide_every_ns: DECIDE_EVERY_NS,
             ..Default::default()
         };
-        let coordinator = OnlineSwapCoordinator::new(
+        let coordinator = OnlineSwapCoordinator::new_multi_card(
             policy_cfg,
             master,
-            target_geoms,
-            1,
+            target_geoms_by_card,
+            card_count,
             online.sizing.staging_slots,
-            online.sizing.pull_slot_stride_bytes,
+            card_slot_strides,
             online.sizing.spark_world,
             pull_client,
             repack,
             start_ns,
         )?
         .with_routed_tp(online.sizing.routed_tp)?;
-        // Construct the observer BEFORE allocating the CUDA ordering event ring so any observer
-        // validation error allocates zero CUDA events, and wrap the ring in `StepEventRing` RAII
-        // so partial event-creation failures destroy all previously created handles automatically.
+        // Construct the observer BEFORE allocating CUDA ordering event rings so any observer
+        // validation error allocates zero CUDA events, and wrap each card's ring in
+        // `StepEventRing` RAII so partial creation failures clean up cleanly per device.
         let observer = Arc::new(WaveRouteObserver::new(swappable_layer_ids, num_experts)?);
         let coordinator = coordinator.with_observer(Arc::clone(&observer));
-        let step_events = StepEventRing::new(library, ring_depth)?;
+        let mut cards = Vec::with_capacity(card_count);
+        for ((&device_id, stage_alias), layer_descriptor_ptrs) in devices
+            .iter()
+            .zip(stage_aliases)
+            .zip(card_descriptor_ptrs)
+        {
+            let step_events = StepEventRing::new(library, device_id, ring_depth)?;
+            cards.push(DriverCard {
+                device_id,
+                stage_alias,
+                layer_descriptor_ptrs,
+                step_events,
+            });
+        }
         Ok(Some(Self {
             family_label,
             library,
@@ -331,11 +495,10 @@ impl<'a> OnlineStepDriver<'a> {
             coordinator,
             lane_synced_epoch: SwapEpoch(0),
             lane_meta_stage,
-            lane_meta_stage_alias,
             lane_meta_stage_frame_bytes: frame_bytes,
             prefill_stage: BTreeMap::new(),
-            layer_stage_map,
-            step_events,
+            layer_stage_offsets,
+            cards,
             next_step_fence_id: 1,
             active_step_events: BTreeMap::new(),
             free_step_event_slots: (0..ring_depth).collect(),
@@ -344,6 +507,10 @@ impl<'a> OnlineStepDriver<'a> {
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
+    }
+
+    pub fn card_count(&self) -> usize {
+        self.cards.len()
     }
 
     /// Before the first step and before [`Self::observer`] is handed out: also publish the experts the card computes
@@ -431,18 +598,46 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.end_spec_round(pin)
     }
 
-    /// The map for diagnosis, read without moving it. Tables on the card change only in `begin_step`, so after a step
-    /// they are the ones it used. `bitsets` owns the buffer of `begin_step`; one that does not hold every table is
-    /// refused. With `card` this waits for all work on that card, then reads the tables there; without, it reads host
-    /// memory only and waits for nothing.
+    /// Single-card convenience wrapper for [`Self::map_state_multi`].
     pub fn map_state(
         &self,
         bitsets: &Allocation<'_>,
         share: Option<&PrefillShare>,
         card: bool,
     ) -> Result<ExpertMapState> {
+        self.map_state_multi(&[bitsets], share, card)
+    }
+
+    /// The map for diagnosis across ALL attached cards, read without moving it. Tables on the cards
+    /// change only in `begin_step*`, so after a step they are the ones it used. Each `bitsets[c]`
+    /// owns card `c`'s bitset buffer of `begin_step*`; one that does not hold every table is
+    /// refused. With `card` this waits for all work on every card, then reads every card and proves
+    /// all cards hold identical `(descriptor_map, resident_bitset, prefill_share)` tables; without,
+    /// it validates buffer bounds and reads host memory only without waiting.
+    pub fn map_state_multi(
+        &self,
+        bitsets: &[&Allocation<'_>],
+        share: Option<&PrefillShare>,
+        card: bool,
+    ) -> Result<ExpertMapState> {
+        ensure!(
+            bitsets.len() == self.cards.len(),
+            "map_state_multi bitsets len {} != card_count {}",
+            bitsets.len(),
+            self.cards.len()
+        );
+        for (c, (bitset, drv_card)) in bitsets.iter().zip(&self.cards).enumerate() {
+            ensure!(
+                bitset.device.id == drv_card.device_id,
+                "map_state_multi card {c} bitsets device {} != driver device {}",
+                bitset.device.id,
+                drv_card.device_id
+            );
+        }
         if card {
-            bitsets.device.run(|| self.library.cuda_device_synchronize())?;
+            for bitset in bitsets {
+                bitset.device.run(|| self.library.cuda_device_synchronize())?;
+            }
         }
         let t = self.coordinator.telemetry();
         let mut state = ExpertMapState {
@@ -454,34 +649,72 @@ impl<'a> OnlineStepDriver<'a> {
             writes: t.repacks_started,
             ..Default::default()
         };
+        let hex = |hash: Sha256| -> String {
+            hash.finalize()[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
         for (&layer, resident) in self.coordinator.master().layers() {
-            let &(_, _, descriptor) = self.layer_stage_map.get(&layer).context("layer without device tables")?;
             let mut slots = vec![0u8; resident.descriptor_map_bytes()];
             resident.write_descriptor_map_le(&mut slots)?;
             let mut bits = vec![0u8; resident.bitset_bytes()];
             resident.write_bitset_le(&mut bits)?;
             let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
-            let at = |offset, table: &[u8]| table_at(bitsets.buffer, offset, table.len()).with_context(|| format!("layer {layer}"));
-            // The upload at startup checked that the descriptor table holds this many bytes.
-            let descriptor = CuteafdDeviceBuffer { ptr: descriptor, bytes: slots.len(), ..bitsets.buffer };
-            let mut tables = vec![(descriptor, slots), (at(resident.bitset_device_offset, &bits)?, bits)];
-            if let Some((offset, table)) = prefill {
-                tables.push((at(offset, &table)?, table));
+            let mut host = Sha256::new();
+            host.update(&slots);
+            host.update(&bits);
+            if let Some((_, ref table)) = prefill {
+                host.update(table);
             }
-            let (mut host, mut held) = (Sha256::new(), Sha256::new());
-            for (source, table) in tables {
-                host.update(&table);
+            let mut ref_digest: Option<String> = None;
+            for (c, (drv_card, bitset)) in self.cards.iter().zip(bitsets).enumerate() {
+                let &descriptor = drv_card
+                    .layer_descriptor_ptrs
+                    .get(&layer)
+                    .with_context(|| format!("card {c} layer {layer} without device descriptor_map"))?;
+                let at = |offset, len| {
+                    table_at(bitset.buffer, offset, len)
+                        .with_context(|| format!("card {c} layer {layer}"))
+                };
+                // The upload at startup checked that the descriptor table holds this many bytes.
+                let descriptor_buf = CuteafdDeviceBuffer {
+                    ptr: descriptor,
+                    bytes: slots.len(),
+                    ..bitset.buffer
+                };
+                let mut tables = vec![
+                    descriptor_buf,
+                    at(resident.bitset_device_offset, bits.len())?,
+                ];
+                if let Some((offset, ref table)) = prefill {
+                    tables.push(at(offset, table.len())?);
+                }
                 if !card {
                     continue;
                 }
-                let mut read = vec![0u8; table.len()];
-                bitsets.device.run(|| self.library.copy_d2h_quiescent(&mut read, source))?;
-                held.update(&read);
+                let mut held = Sha256::new();
+                bitset.device.run(|| {
+                    for source in tables {
+                        let mut read = vec![0u8; source.bytes];
+                        self.library.copy_d2h_quiescent(&mut read, source)?;
+                        held.update(&read);
+                    }
+                    Ok(())
+                })?;
+                let digest = hex(held);
+                if let Some(ref d0) = ref_digest {
+                    ensure!(
+                        &digest == d0,
+                        "layer {layer} card {c} device map digest {digest} disagrees with card 0 {d0}"
+                    );
+                } else {
+                    ref_digest = Some(digest);
+                }
             }
-            let hex = |hash: Sha256| hash.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
             state.host.insert(layer, hex(host));
-            if card {
-                state.card.insert(layer, hex(held));
+            if let Some(digest) = ref_digest {
+                state.card.insert(layer, digest);
             }
         }
         Ok(state)
@@ -500,18 +733,46 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.ready_commit_count()
     }
 
-    fn poll_step_event(&mut self, fence_id: u64) -> Result<bool> {
-        let Some(&slot) = self.active_step_events.get(&fence_id) else {
+    fn poll_step_event_inner(
+        library: &NativeLibrary,
+        cards: &[DriverCard<'_>],
+        active_step_events: &mut BTreeMap<u64, (usize, Vec<bool>)>,
+        free_step_event_slots: &mut VecDeque<usize>,
+        fence_id: u64,
+    ) -> Result<bool> {
+        let Some((ring_slot, done_flags)) = active_step_events.get_mut(&fence_id) else {
             return Ok(true);
         };
-        let event = self.step_events.get(slot);
-        // SAFETY: `event` is live on this driver until `Drop` after stream drain.
-        let done = unsafe { self.library.cuda_event_query(event)? };
-        if done {
-            self.active_step_events.remove(&fence_id);
-            self.free_step_event_slots.push_back(slot);
+        let slot = *ring_slot;
+        for (c, done) in done_flags.iter_mut().enumerate() {
+            if !*done {
+                let card = &cards[c];
+                let event = card.step_events.get(slot);
+                *done = Device {
+                    library,
+                    id: card.device_id,
+                }
+                // SAFETY: live ordering event owned by `card.step_events` on `card.device_id`.
+                .run(|| unsafe { library.cuda_event_query(event) })?;
+            }
         }
-        Ok(done)
+        if done_flags.iter().all(|&d| d) {
+            active_step_events.remove(&fence_id);
+            free_step_event_slots.push_back(slot);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn poll_step_event(&mut self, fence_id: u64) -> Result<bool> {
+        Self::poll_step_event_inner(
+            self.library,
+            &self.cards,
+            &mut self.active_step_events,
+            &mut self.free_step_event_slots,
+            fence_id,
+        )
     }
 
     /// Non-blocking mid-round `#1518` transfer pump: advances completed pulls straight into async
@@ -547,21 +808,17 @@ impl<'a> OnlineStepDriver<'a> {
         let drained = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
-        let step_events = &self.step_events;
+        let cards = &self.cards;
         let active_step_events = &mut self.active_step_events;
         let free_step_event_slots = &mut self.free_step_event_slots;
         let poll_fence = |fence_id| {
-            let Some(&slot) = active_step_events.get(&fence_id) else {
-                return Ok(true);
-            };
-            let event = step_events.get(slot);
-            // SAFETY: live ordering event owned by this driver.
-            let done = unsafe { library.cuda_event_query(event)? };
-            if done {
-                active_step_events.remove(&fence_id);
-                free_step_event_slots.push_back(slot);
-            }
-            Ok(done)
+            Self::poll_step_event_inner(
+                library,
+                cards,
+                active_step_events,
+                free_step_event_slots,
+                fence_id,
+            )
         };
         let summary = if allow_commit {
             self.coordinator.tick(now, deltas, poll_fence)?
@@ -616,42 +873,78 @@ impl<'a> OnlineStepDriver<'a> {
         Ok(summary)
     }
 
-    /// Before layer 0 / CUDA graph replay of a decode step: reserve a verified-idle ring frame and
-    /// sync any layers whose complete `(descriptor_map, resident_bitset)` changed since the last
-    /// step into their exact fixed device addresses via stream-ordered `sm_copy_regions`.
+    /// Single-card convenience wrapper for [`Self::begin_step_multi`].
     ///
     /// # Safety
-    /// - `bitsets_base` must point to a valid, live device allocation on this driver's GPU that
-    ///   covers `state.bitset_device_offset .. state.bitset_device_offset + state.bitset_bytes()`
-    ///   for every swappable layer registered in [`Self::start`], and must not overlap any layer's
-    ///   `descriptor_map` device buffer or this driver's `lane_meta_stage` host-mapped alias.
-    /// - `stream` must be a valid, live CUDA stream handle on this driver's GPU and must remain
-    ///   live until all async copies enqueued on it have completed (including if a multi-chunk
-    ///   `sm_copy_regions` launch returns an error after an earlier chunk was already queued).
-    /// - The caller must pair a successful call with [`Self::end_step`] on the **same** `stream`
-    ///   (same-stream ordering protects this ring frame and any retired expert slots), and must
-    ///   drain `stream` before dropping this [`OnlineStepDriver`] or freeing `bitsets_base`.
+    /// See [`Self::begin_step_multi_with_prefill`].
     pub unsafe fn begin_step(
         &mut self,
         bitsets_base: *mut c_void,
         stream: *mut c_void,
     ) -> Result<(SwapEpoch, usize)> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.begin_step_with_prefill(bitsets_base, None, stream) }
+        unsafe { self.begin_step_multi_with_prefill(&[bitsets_base], None, &[stream]) }
     }
 
-    /// [`Self::begin_step`] that also publishes the prefill bitsets of `share`: of every layer whose resident map
-    /// changed, and of every layer with a new wanted set. A driver with an enabled share takes it in every step.
+    /// Single-card convenience wrapper for [`Self::begin_step_multi_with_prefill`].
     ///
     /// # Safety
-    /// As [`Self::begin_step`]; `bitsets_base` also covers the table of `share`.
+    /// See [`Self::begin_step_multi_with_prefill`].
     pub unsafe fn begin_step_with_prefill(
         &mut self,
         bitsets_base: *mut c_void,
-        mut share: Option<&mut PrefillShare>,
+        share: Option<&mut PrefillShare>,
         stream: *mut c_void,
     ) -> Result<(SwapEpoch, usize)> {
-        ensure!(share.is_some() != self.prefill_stage.is_empty(), "online step with a mismatched prefill share");
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_multi_with_prefill(&[bitsets_base], share, &[stream]) }
+    }
+
+    /// Multi-card step boundary without a prefill share.
+    ///
+    /// # Safety
+    /// See [`Self::begin_step_multi_with_prefill`].
+    pub unsafe fn begin_step_multi(
+        &mut self,
+        bitsets_bases: &[*mut c_void],
+        streams: &[*mut c_void],
+    ) -> Result<(SwapEpoch, usize)> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_multi_with_prefill(bitsets_bases, None, streams) }
+    }
+
+    /// Before layer 0 / CUDA graph replay of a `1..=2` card decode/verify/prefill step: reserve a
+    /// verified-idle ring frame across ALL cards, stage the identical updated
+    /// `(descriptor_map, resident_bitset, prefill_share)` tables ONCE into the shared portable
+    /// mapped host frame, and enqueue stream-ordered `sm_copy_regions` onto EVERY card's compute
+    /// stream so all cards advance to the exact same [`SwapEpoch`] atomically.
+    ///
+    /// # Safety
+    /// - `bitsets_bases.len() == streams.len() == self.card_count()`.
+    /// - Each `bitsets_bases[c]` must point to a valid, live device allocation on card `c`'s GPU
+    ///   covering every swappable layer's resident bitset (and `share`'s table when present),
+    ///   disjoint from `descriptor_map` and `lane_meta_stage`.
+    /// - Each `streams[c]` must be a valid, live CUDA stream on card `c`'s GPU remaining live until
+    ///   all async copies complete.
+    /// - Every successful call must be paired with [`Self::end_step_multi`] on the exact same
+    ///   `streams`, and all streams must be drained before dropping this driver or freeing buffers.
+    pub unsafe fn begin_step_multi_with_prefill(
+        &mut self,
+        bitsets_bases: &[*mut c_void],
+        mut share: Option<&mut PrefillShare>,
+        streams: &[*mut c_void],
+    ) -> Result<(SwapEpoch, usize)> {
+        ensure!(
+            bitsets_bases.len() == self.cards.len() && streams.len() == self.cards.len(),
+            "online step card count mismatch (bitsets={}, streams={}, cards={})",
+            bitsets_bases.len(),
+            streams.len(),
+            self.cards.len()
+        );
+        ensure!(
+            share.is_some() != self.prefill_stage.is_empty(),
+            "online step with a mismatched prefill share"
+        );
         if self.free_step_event_slots.is_empty() {
             let active_ids: Vec<u64> = self.active_step_events.keys().copied().collect();
             for fid in active_ids {
@@ -663,15 +956,22 @@ impl<'a> OnlineStepDriver<'a> {
         let ring_slot = match self.free_step_event_slots.pop_front() {
             Some(slot) => slot,
             None => {
-                let (&oldest_fid, &oldest_slot) = self
+                let (&oldest_fid, &(oldest_slot, ref done_flags)) = self
                     .active_step_events
                     .iter()
                     .next()
                     .context("online step event ring empty with no active events")?;
-                let oldest_event = self.step_events.get(oldest_slot);
-                // SAFETY: live ordering event owned by this driver.
-                unsafe {
-                    self.library.cuda_event_synchronize(oldest_event)?;
+                for (c, &done) in done_flags.iter().enumerate() {
+                    if !done {
+                        let card = &self.cards[c];
+                        let oldest_event = card.step_events.get(oldest_slot);
+                        Device {
+                            library: self.library,
+                            id: card.device_id,
+                        }
+                        // SAFETY: live ordering event owned by `card.step_events`.
+                        .run(|| unsafe { self.library.cuda_event_synchronize(oldest_event) })?;
+                    }
                 }
                 self.active_step_events.remove(&oldest_fid);
                 oldest_slot
@@ -679,68 +979,111 @@ impl<'a> OnlineStepDriver<'a> {
         };
         let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
-        let (epoch, changed) = self.coordinator.begin_lane_step(0, synced)?;
-        let shares: BTreeSet<usize> = share.as_ref().map_or_else(BTreeSet::new, |share| share.due(&changed));
+        let (epoch, changed) = self.coordinator.begin_all_lanes_step(synced)?;
+        let shares: BTreeSet<usize> = share
+            .as_ref()
+            .map_or_else(BTreeSet::new, |share| share.due(&changed));
         if !changed.is_empty() || !shares.is_empty() {
-            let mut regions: Vec<(*mut c_void, *const c_void, u64)> =
-                Vec::with_capacity(changed.len() * 2 + shares.len());
             let frame_base = ring_slot * self.lane_meta_stage_frame_bytes;
-            let alias_base = self.lane_meta_stage_alias.wrapping_byte_add(frame_base);
             let stage_bytes = &mut self.lane_meta_stage.bytes_mut()
                 [frame_base..frame_base + self.lane_meta_stage_frame_bytes];
+            let mut staged_layers: Vec<(usize, usize, usize, usize, usize, usize)> =
+                Vec::with_capacity(changed.len());
             for &layer_id in &changed {
                 let state = self
                     .coordinator
                     .master()
                     .layer(layer_id)
                     .with_context(|| format!("missing online master layer {layer_id}"))?;
-                let &(desc_off, bit_off, desc_dev_ptr) = self
-                    .layer_stage_map
+                let &(desc_off, bit_off) = self
+                    .layer_stage_offsets
                     .get(&layer_id)
                     .with_context(|| format!("missing online stage offsets for layer {layer_id}"))?;
                 let desc_len = state.descriptor_map_bytes();
                 let bit_len = state.bitset_bytes();
                 state.write_descriptor_map_le(&mut stage_bytes[desc_off..desc_off + desc_len])?;
                 state.write_bitset_le(&mut stage_bytes[bit_off..bit_off + bit_len])?;
-                regions.push((
-                    desc_dev_ptr,
-                    alias_base.wrapping_byte_add(desc_off) as *const c_void,
-                    desc_len as u64,
-                ));
-                regions.push((
-                    bitsets_base.wrapping_byte_add(state.bitset_device_offset),
-                    alias_base.wrapping_byte_add(bit_off) as *const c_void,
-                    bit_len as u64,
+                staged_layers.push((
+                    layer_id,
+                    desc_off,
+                    desc_len,
+                    bit_off,
+                    bit_len,
+                    state.bitset_device_offset,
                 ));
             }
+            let mut staged_prefill: Vec<(usize, usize, usize)> = Vec::with_capacity(shares.len());
             if let Some(share) = share.as_deref_mut() {
                 for &layer_id in &shares {
                     let state = self
                         .coordinator
                         .master()
                         .layer(layer_id)
-                        .with_context(|| format!("prefill share of layer {layer_id}, which has no online map"))?;
+                        .with_context(|| {
+                            format!("prefill share of layer {layer_id}, which has no online map")
+                        })?;
                     let offset = *self
                         .prefill_stage
                         .get(&layer_id)
                         .with_context(|| format!("missing prefill stage offset for layer {layer_id}"))?;
                     let len = state.bitset_bytes();
-                    let device = share.publish(layer_id, &state.resident_bitset, &mut stage_bytes[offset..offset + len])?;
+                    let device_off = share.publish(
+                        layer_id,
+                        &state.resident_bitset,
+                        &mut stage_bytes[offset..offset + len],
+                    )?;
+                    staged_prefill.push((device_off, offset, len));
+                }
+            }
+
+            let mut regions: Vec<(*mut c_void, *const c_void, u64)> =
+                Vec::with_capacity(staged_layers.len() * 2 + staged_prefill.len());
+            for (c, card) in self.cards.iter().enumerate() {
+                regions.clear();
+                let alias_base = card.stage_alias.wrapping_byte_add(frame_base);
+                let bitsets_base = bitsets_bases[c];
+                for &(layer_id, desc_off, desc_len, bit_off, bit_len, bit_dev_off) in &staged_layers {
+                    let &desc_dev_ptr = card
+                        .layer_descriptor_ptrs
+                        .get(&layer_id)
+                        .with_context(|| {
+                            format!("missing card {c} descriptor_map pointer for layer {layer_id}")
+                        })?;
                     regions.push((
-                        bitsets_base.wrapping_byte_add(device),
-                        alias_base.wrapping_byte_add(offset) as *const c_void,
+                        desc_dev_ptr,
+                        alias_base.wrapping_byte_add(desc_off) as *const c_void,
+                        desc_len as u64,
+                    ));
+                    regions.push((
+                        bitsets_base.wrapping_byte_add(bit_dev_off),
+                        alias_base.wrapping_byte_add(bit_off) as *const c_void,
+                        bit_len as u64,
+                    ));
+                }
+                for &(device_off, stage_off, len) in &staged_prefill {
+                    regions.push((
+                        bitsets_base.wrapping_byte_add(device_off),
+                        alias_base.wrapping_byte_add(stage_off) as *const c_void,
                         len as u64,
                     ));
                 }
-            }
-            for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
-                // SAFETY: forwarded from caller's `begin_step` safety contract: mapped pinned
-                // `lane_meta_stage_alias` ring frame is verified idle by its prior event completion,
-                // `bitsets_base` and `desc_dev_ptr` are valid non-overlapping device ranges, and
-                // `stream` remains live until async completion / drain before teardown.
-                unsafe {
-                    self.library.sm_copy_regions(chunk, stream)?;
+                let stream = streams[c];
+                Device {
+                    library: self.library,
+                    id: card.device_id,
                 }
+                .run(|| {
+                    for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
+                        // SAFETY: forwarded from caller's `begin_step_multi_with_prefill` safety
+                        // contract: portable mapped `lane_meta_stage` ring frame is verified idle
+                        // across all cards, device ranges are valid and non-overlapping on
+                        // `card.device_id`, and `stream` stays live until completion / drain.
+                        unsafe {
+                            self.library.sm_copy_regions(chunk, stream)?;
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             self.lane_synced_epoch = epoch;
         }
@@ -750,31 +1093,54 @@ impl<'a> OnlineStepDriver<'a> {
         Ok((epoch, ring_slot))
     }
 
-    /// End of a decode step: record a non-blocking GPU completion fence on `stream` into the
-    /// reserved ring slot so evicted slots and this step's `lane_meta_stage` frame stay protected
-    /// until the step completes on GPU (zero `stream.drain()`).
+    /// Single-card convenience wrapper for [`Self::end_step_multi`].
     ///
     /// # Safety
-    /// - `stream` must be the same valid, live CUDA stream handle on this driver's GPU that was
-    ///   passed to the matching [`Self::begin_step`] call, and must remain live until recorded
-    ///   events complete or are drained before dropping this [`OnlineStepDriver`].
-    /// - `(epoch, ring_slot)` must be the exact unreleased token returned by the immediately
-    ///   preceding [`Self::begin_step`] call on this driver.
+    /// See [`Self::end_step_multi`].
     pub unsafe fn end_step(
         &mut self,
-        (epoch, ring_slot): (SwapEpoch, usize),
+        token: (SwapEpoch, usize),
         stream: *mut c_void,
     ) -> Result<()> {
-        let event = self.step_events.get(ring_slot);
-        // SAFETY: `event` belongs to this driver's `StepEventRing` and `stream` is live on GPU 0
-        // per the caller's `end_step` safety contract.
-        unsafe {
-            self.library.cuda_event_record(event, stream)?;
+        // SAFETY: forwarded caller contract.
+        unsafe { self.end_step_multi(token, &[stream]) }
+    }
+
+    /// End of a `1..=2` card decode/verify/prefill step: record a non-blocking GPU completion
+    /// fence on EVERY card's stream into the reserved ring slot so evicted expert slots and this
+    /// step's `lane_meta_stage` frame stay protected until ALL cards complete (zero `stream.drain()`).
+    ///
+    /// # Safety
+    /// - `streams` must match the exact live per-card CUDA streams passed to the immediately
+    ///   preceding [`Self::begin_step_multi_with_prefill`], remaining live until recorded events
+    ///   complete or are drained before dropping this driver.
+    /// - `(epoch, ring_slot)` must be the exact unreleased token from that call.
+    pub unsafe fn end_step_multi(
+        &mut self,
+        (epoch, ring_slot): (SwapEpoch, usize),
+        streams: &[*mut c_void],
+    ) -> Result<()> {
+        ensure!(
+            streams.len() == self.cards.len(),
+            "online end_step_multi streams len {} != card_count {}",
+            streams.len(),
+            self.cards.len()
+        );
+        for (c, card) in self.cards.iter().enumerate() {
+            let event = card.step_events.get(ring_slot);
+            let stream = streams[c];
+            Device {
+                library: self.library,
+                id: card.device_id,
+            }
+            // SAFETY: `event` belongs to `card.step_events` and `stream` is live on `card.device_id`.
+            .run(|| unsafe { self.library.cuda_event_record(event, stream) })?;
         }
         let fence_id = self.next_step_fence_id;
         self.next_step_fence_id = self.next_step_fence_id.wrapping_add(1).max(1);
-        self.active_step_events.insert(fence_id, ring_slot);
-        self.coordinator.end_lane_step(0, epoch, fence_id)
+        self.active_step_events
+            .insert(fence_id, (ring_slot, vec![false; self.cards.len()]));
+        self.coordinator.end_all_lanes_step(epoch, fence_id)
     }
 }
 

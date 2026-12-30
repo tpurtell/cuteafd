@@ -128,8 +128,37 @@ impl<'a> PullTransport<'a> {
     /// order of `shares(key)`.
     pub fn request(&self, key: ExpertKey, card: u8, offset: u64) -> Result<Ticket, PullError> {
         if self.board.down() { return Err(PullError::Down); }
-        let shares = self.shares(key)?;
-        let bytes: u64 = shares.iter().map(|share| u64::from(share.bytes)).sum();
+        let shares = self.shares(key)?.to_vec();
+        self.request_shares(key, card, offset, shares)
+    }
+
+    /// Brings ONLY the Spark ranks listed in `ranks` (strictly ascending, non-empty, all present
+    /// in `shares(key)`) into `card`'s area from `offset` on, back to back in rank order.
+    ///
+    /// Used by 2× RTX (`CARDS = 2`) where each card pulls strictly its overlapping Spark TP ranks
+    /// directly into its own VRAM pull area with zero host-RAM payload hops (`#820`).
+    pub fn request_ranks(&self, key: ExpertKey, card: u8, offset: u64, ranks: &[u8]) -> Result<Ticket, PullError> {
+        if self.board.down() { return Err(PullError::Down); }
+        if ranks.is_empty() || ranks.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(PullError::Range);
+        }
+        let all = self.shares(key)?;
+        let mut selected = Vec::with_capacity(ranks.len());
+        for &rank in ranks {
+            let Some(&share) = all.iter().find(|share| share.rank == rank) else {
+                return Err(PullError::Unknown(key));
+            };
+            selected.push(share);
+        }
+        self.request_shares(key, card, offset, selected)
+    }
+
+    fn request_shares(&self, key: ExpertKey, card: u8, offset: u64, shares: Vec<Share>) -> Result<Ticket, PullError> {
+        if self.board.down() { return Err(PullError::Down); }
+        let bytes = shares
+            .iter()
+            .try_fold(0u64, |acc, share| acc.checked_add(u64::from(share.bytes)))
+            .ok_or(PullError::Range)?;
         let area = self.areas.get(card as usize).ok_or(PullError::Range)?.buffer().bytes as u64;
         let end = offset.checked_add(bytes).filter(|&end| end <= area).ok_or(PullError::Range)?;
         let mut ranges = self.ranges.borrow_mut();
@@ -138,7 +167,7 @@ impl<'a> PullTransport<'a> {
         self.serial.set(self.serial.get() + 1);
         let ticket = self.board.open(self.serial.get()).ok_or(PullError::Full)?;
         ranges.push((ticket, card, offset, end));
-        if self.commands.send(Command::Request { ticket, key, card, offset, shares: shares.to_vec() }).is_err() { return Err(PullError::Down); }
+        if self.commands.send(Command::Request { ticket, key, card, offset, shares }).is_err() { return Err(PullError::Down); }
         Ok(ticket)
     }
 
@@ -352,5 +381,90 @@ mod tests {
             drop(lease);
             assert_eq!(freed.load(Acquire), proven, "without proof the area stays for good");
         }
+    }
+
+    #[test]
+    fn request_ranks_pulls_selected_spark_subsets_across_two_cards() {
+        use std::sync::Mutex;
+        struct RecordingLink {
+            ranks: usize,
+            /// Records `(spark_rank, ticket_serial, order_bytes)` for every 3-word order entry write.
+            orders: Arc<Mutex<Vec<(usize, u64, u64)>>>,
+        }
+        impl Link for RecordingLink {
+            fn ranks(&self) -> usize { self.ranks }
+            fn start(&mut self, rank: usize, op: Op, _: u8) -> Result<bool> {
+                if let Op::Write { words, count: 3, .. } = op {
+                    self.orders.lock().unwrap().push((rank, words[0], words[2]));
+                }
+                Ok(true)
+            }
+            fn done(&mut self, _: usize) -> Result<bool> { Ok(true) }
+            fn head(&self, _: usize, _: usize) -> u64 { 0 }
+            fn fail(&mut self, _: &str) -> bool { true }
+        }
+        let orders = Arc::new(Mutex::new(Vec::new()));
+        let link = RecordingLink { ranks: 3, orders: Arc::clone(&orders) };
+        let freed0 = Arc::new(AtomicBool::new(false));
+        let freed1 = Arc::new(AtomicBool::new(false));
+        let areas: Vec<Box<dyn AreaMemory>> = vec![
+            Box::new(Memory(Arc::clone(&freed0), 6000)),
+            Box::new(Memory(Arc::clone(&freed1), 4000)),
+        ];
+        // 3 Spark ranks, asymmetric share sizes for expert 0: [2000, 1500, 2500] = 6000 B total.
+        let catalogs = [
+            Catalog::new([(3, vec![2000])]),
+            Catalog::new([(3, vec![1500])]),
+            Catalog::new([(3, vec![2500])]),
+        ];
+        let pulls = PullTransport::start(link, areas, &catalogs, stamps(), |_, _| {}).unwrap();
+        let key = ExpertKey { layer: 3, expert: 0 };
+
+        // Invalid rank lists fail closed before opening tickets.
+        assert_eq!(pulls.request_ranks(key, 0, 0, &[]), Err(PullError::Range));
+        assert_eq!(pulls.request_ranks(key, 0, 0, &[1, 1]), Err(PullError::Range));
+        assert_eq!(pulls.request_ranks(key, 0, 0, &[2, 1]), Err(PullError::Range));
+        assert_eq!(pulls.request_ranks(key, 0, 0, &[3]), Err(PullError::Unknown(key)));
+        assert_eq!(pulls.request_ranks(key, 2, 0, &[0]), Err(PullError::Range));
+        // Card 1 area is 4000 B: ranks [1, 2] = 4000 B fits at 0, fails at 1.
+        assert_eq!(pulls.request_ranks(key, 1, 1, &[1, 2]), Err(PullError::Range));
+
+        // Card 0 pulls ranks [0, 1] (3500 B) at offset 0; Card 1 pulls ranks [1, 2] (4000 B) at offset 0.
+        let t0 = pulls.request_ranks(key, 0, 0, &[0, 1]).unwrap();
+        let t1 = pulls.request_ranks(key, 1, 0, &[1, 2]).unwrap();
+        // Card 0 still has [3500..6000) free (2500 B -> fits rank [2] at offset 3500; overlaps at 3499).
+        assert_eq!(pulls.request_ranks(key, 0, 3499, &[2]), Err(PullError::Range));
+        let t0_tail = pulls.request_ranks(key, 0, 3500, &[2]).unwrap();
+
+        // Wait until all 5 rank-order writes (2 for t0, 2 for t1, 1 for t0_tail) have been posted.
+        wait(|| {
+            pulls.state(t0) == State::Ordered
+                && pulls.state(t1) == State::Ordered
+                && pulls.state(t0_tail) == State::Ordered
+                && orders.lock().unwrap().len() >= 5
+        });
+        let recorded = orders.lock().unwrap().clone();
+        let ranks_for_serial = |want_serial: u64| -> Vec<(usize, u64)> {
+            let mut out: Vec<(usize, u64)> = recorded
+                .iter()
+                .filter(|&&(_, serial, _)| serial == want_serial)
+                .map(|&(rank, _, bytes)| (rank, bytes))
+                .collect();
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(ranks_for_serial(1), vec![(0, 2000), (1, 1500)], "card 0 (serial 1) must order ONLY ranks [0, 1]");
+        assert_eq!(ranks_for_serial(2), vec![(1, 1500), (2, 2500)], "card 1 (serial 2) must order ONLY ranks [1, 2]");
+        assert_eq!(ranks_for_serial(3), vec![(2, 2500)], "card 0 tail (serial 3) must order ONLY rank [2]");
+
+        for t in [t0, t1, t0_tail] {
+            pulls.cancel(t);
+        }
+        wait(|| pulls.finished() == 3);
+        for t in [t0, t1, t0_tail] {
+            pulls.close(t);
+        }
+        drop(pulls);
+        assert!(freed0.load(Acquire) && freed1.load(Acquire));
     }
 }
