@@ -19,7 +19,7 @@ import tarfile
 import types
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'MUSE_GLIMMER', 'NEMOCHONK', 'AUDIO', 'CONTEXT_SPLIT', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING33', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'MUSE_GLIMMER', 'ML4', 'NEMOCHONK', 'AUDIO', 'CONTEXT_SPLIT', 'MINIMAX', 'INKLING2', 'INKLING2_MINI', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING33', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'FITQ_DENSE_CODES')
 # The codes besides fq6 and plain8 that a release and the placement export (export-placement-inputs.py) have dense core
@@ -50,7 +50,9 @@ PREVIOUS_RELEASE_FLOOR = {
     } | {'qwen4:nvfp4=6', 'qwen4:nvfp4a4=6'},
 }
 DEFAULT_MATRIX = 'scripts/bench/release-smoke-v7.json'
+V10_MATRIX = 'scripts/bench/release-smoke-v10.json'
 V6_MATRIX = 'scripts/bench/release-smoke-v6.json'
+COMPLETE_RELEASE_MATRICES = (DEFAULT_MATRIX, V10_MATRIX)
 # WIP scope switches with no release key: release images always build V4.1 and vision.
 WIP_ONLY = {'V41_AOT', 'VISION_ATTENTION_AOT'}
 
@@ -140,7 +142,7 @@ def entries_for(repo, matrix, scope):
         # Card retirement does not drop previously released programs. Preserve
         # the v6 export recipes for retired checkpoints in complete releases.
         floor = matrix.with_name(Path(V6_MATRIX).name)
-        if matrix.name == Path(DEFAULT_MATRIX).name and floor.is_file():
+        if matrix.name in {Path(path).name for path in COMPLETE_RELEASE_MATRICES} and floor.is_file():
             old = json.loads(floor.read_text())
             retired = {entry['name'] for entry in payload.get('retired', [])}
             entries += [effective(raw, old.get('defaults', {})) for raw in old['entries']
@@ -205,9 +207,13 @@ V41_EXL3_OFFLINE_PACKAGES = {
     ('Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000', '49a6c3634382ef9d707419d9491aefce83f7256e'):
         ('v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1', 'v41:exl3-k2p53-mul1'),
 }
-# Likewise the FITQ 2.0 packages of Hy4.1-flash, GLM 5.3 Flash, and GLM-5.4: their family and the slot package of their experts
-# (python/tools/lib/_fitq_aot.py).
+# Likewise the FITQ 2.0 packages of V4.1, Hy4.1-flash, GLM 5.3 Flash, GLM-5.4, and NemoChonk-Flash:
+# their family and the slot package of their experts (python/tools/lib/_fitq_aot.py).
 FITQ2_OFFLINE_PACKAGES = {
+    ('Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw', '7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1'):
+        ('deepseek_v41', 'v41:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
+    ('AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw', '4deced772d8aba18858917de3540c6965f528b1a'):
+        ('deepseek_v41', 'v41:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto', '85c792a3c4798ea453ea621cba9c46cfd12b8af5'):
         ('glm5_flash', 'glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', '7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779'):
@@ -224,12 +230,56 @@ FITQ2_OFFLINE_PACKAGES = {
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
         ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'):
+        ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw', '6a2e33b5684de8168d2b7b1916f2088895a8d2af'):
+        ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
 }
 # Pinned FITQ 2.0 checkpoints whose manifests require ragged routed-expert sibling exports (#1537).
 FITQ2_RAGGED_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
         'nemochonk_flash',
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'):
+        'nemochonk_flash',
 }
+# Pinned EXL3 checkpoints whose routed codebook suffix (.mcg -> '', .mul1 -> '-mul1') is recorded for
+# offline release/placement scope derivation without local model.safetensors.index.json (#1625).
+EXL3_OFFLINE_CODEBOOKS = {
+    ('wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1', '7a63f24905223aff19212d65226be708950823ac'):
+        ('deepseek_v4', ''),
+    ('wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC', '1455b31b0acc53f36df916864fb541d9f536b3f8'):
+        ('kimi_k3', ''),
+    ('wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6', '1a28050d2954426a43a3db705e53ca120e5f2b47'):
+        ('kimi_k3', ''),
+    ('wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC', '2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e'):
+        ('glm5', ''),
+    ('wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1', '1bca67feffab2747e0e489e571185bc06336ee26'):
+        ('glm5_flash', '-mul1'),
+    ('wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC', '175fb98fab962a07f9ec77d51c0f7505eb0091b6'):
+        ('glm5_flash', ''),
+    ('wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1', '73a050c27b8c488c65acd6d1c74e45ff02be5fab'):
+        ('qwen4', ''),
+    ('wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC', 'cc5dc2537083177e3f02ea0b2d9dfc179d40425c'):
+        ('muse_spark', ''),
+    ('wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC', 'aedda90d25bd02bb6520bcaf88e06e6c9bc932c4'):
+        ('step5', ''),
+    ('wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC', '6caa0ba08eb564ddc88b98df06ac73e853cc559e'):
+        ('inkling2', ''),
+    ('wrldsuksgo2mars/Hy4-EXL3-K4-MC', '67346c4bdee2d8694606b4b4db9a96442e8667b7'):
+        ('hy4', '-mul1'),
+    ('wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC', '09ff8d43b2f40f687082bb4b6e5eb316bc7ee423'):
+        ('ernie55_flash', '-mul1'),
+}
+# Pinned dense Qwen checkpoints from the retired v6 floor whose geometry maps to QWEN_DENSE offline.
+QWEN_DENSE_OFFLINE_REVISIONS = frozenset({
+    ('Qwen/Qwen3.5-9B', 'c202236235762e1c871ad0ccb60c8ee5ba337b9a'),
+    ('Qwen/Qwen3.8-27B', '1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0'),
+    ('Qwen/Qwen3.8-27B-FP8', '017b9c7af6b5689d5dd426a76e0bc077eb5ca20a'),
+})
+# Pinned Kimi K3.1 checkpoint revisions that additionally require the `kimik31` DSA program family offline.
+KIMI_K31_OFFLINE_REVISIONS = frozenset({
+    ('wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC', '1455b31b0acc53f36df916864fb541d9f536b3f8'),
+})
 # Pinned FITQ 2.0 checkpoints whose bundled vision tower is quantized in fq6 and maps to a
 # `fitq2_<tag>` vision owner in libcuteafd_native.so (CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON).
 FITQ2_VISION_OFFLINE_PACKAGES = {
@@ -284,6 +334,8 @@ def entry_scopes(repo, entry, environ=None):
             require(values.get('FAMILY', 'qwen4_moe') == 'qwen4_moe', 'conflicting pinned Qwen4 family')
             scopes = wip.family_scopes([], wip.read_config)
             scopes['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
+            if values.get('VISION', 'auto') != 'off':
+                scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
@@ -301,7 +353,8 @@ def entry_scopes(repo, entry, environ=None):
             require(values.get('FAMILY', 'mistral_large4') == 'mistral_large4', 'conflicting pinned ML4 family')
             scopes = wip.family_scopes([], wip.read_config)
             scopes['CUTEAFD_WIP_ML4_AOT'] = 'ON'
-            scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
+            if values.get('VISION', 'auto') != 'off':
+                scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
@@ -347,10 +400,11 @@ def entry_scopes(repo, entry, environ=None):
         if package and wip.checkpoint_snapshot(values) is None:
             require(values.get('FAMILY', family) == family, f'{values["MODEL_ID"]} is a {family} package')
             scopes = wip.family_scopes([], wip.read_config)
-            scopes[f'CUTEAFD_WIP_{wip.PROGRAM_SWITCHES[family]}_AOT'] = 'ON'
+            switch = 'V41' if family == 'deepseek_v41' else wip.PROGRAM_SWITCHES[family]
+            scopes[f'CUTEAFD_WIP_{switch}_AOT'] = 'ON'
             if family in ('glm54', 'glm5_flash'):  # As config_scopes.
                 scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
-            if family == 'ling33' and values.get('VISION', 'auto') != 'off':
+            if family in wip.VISION_ATTENTION_FAMILIES and values.get('VISION', 'auto') != 'off':
                 scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
             if ragged := FITQ2_RAGGED_OFFLINE_PACKAGES.get(pin):
                 scopes['CUTEAFD_WIP_FITQ_RAGGED'] = ragged
@@ -362,6 +416,30 @@ def entry_scopes(repo, entry, environ=None):
                         f'{family} FITQ 2.0 packages require Spark TP in {FITQ_SPARK_WORLDS}')
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = ';'.join(f'{g}:fitq={count}' for g in geometries)
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
+            return family, values, scopes
+        exl3_pin = EXL3_OFFLINE_CODEBOOKS.get(pin)
+        if exl3_pin and wip.checkpoint_snapshot(values) is None:
+            pinned_family, pinned_suffix = exl3_pin
+            require(values.get('FAMILY', pinned_family) == pinned_family,
+                    f'{values["MODEL_ID"]} is a {pinned_family} package')
+            def _pinned_exl3_suffix(fam, vals, _pf=pinned_family, _ps=pinned_suffix):
+                if 'EXPERT_CODEBOOK' in vals:
+                    raise ValueError(f'EXPERT_CODEBOOK override is not supported for {fam}; '
+                                     'EXL3 codebook is derived from checkpoint tensor inventory')
+                require(fam == _pf, f'{vals.get("MODEL_ID")} is a {_pf} package')
+                return _ps
+            wip.exl3_codebook_suffix = _pinned_exl3_suffix
+            if pinned_family == 'ernie55_flash':
+                wip.checkpoint_config = lambda vals, default_model=wip.DEFAULT_MODEL_ID: {
+                    'model_type': 'ernie5_5_moe',
+                    'quantization_config': {'quant_method': 'exl3', 'bits': 4},
+                }
+            family, scopes = wip.config_scopes({**values, 'FAMILY': pinned_family})
+            return family, values, scopes
+        if pin in QWEN_DENSE_OFFLINE_REVISIONS and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'qwen3_5') == 'qwen3_5', f'{values["MODEL_ID"]} is a qwen3_5 package')
+            wip.dense_switch = lambda vals: 'QWEN_DENSE'
+            family, scopes = wip.config_scopes({**values, 'FAMILY': 'qwen3_5'})
             return family, values, scopes
         # The pinned local Nano qualification profiles also feed offline placement
         # inventories. Only this exact checkpoint can supply a missing config.
@@ -665,7 +743,8 @@ def requirements(repo, matrix, scope):
             text = checkpoint.get('text_config', checkpoint)
             if (checkpoint.get('model_type') == 'kimi_k31'
                     or 'KimiK31ForConditionalGeneration' in checkpoint.get('architectures', [])
-                    or 'dsa_config' in text):
+                    or 'dsa_config' in text
+                    or (not checkpoint and (values.get('MODEL_ID'), values.get('MODEL_REVISION')) in KIMI_K31_OFFLINE_REVISIONS)):
                 programs.add('kimik31')
         elif family == 'mistral_large4':
             programs = {'ml4', 'dense_trellis_k6'} | ({'ml42'} if dual else set())
@@ -1167,7 +1246,7 @@ def check_inventory(root, role, wanted, symbols=None):
                     if item == 'step5:nvfp4':
                         suffix = '-nvfp4a4'
                     layouts = [f'tp{entry["spark_tp"]}'] if role == 'expert' else ['tp1']
-                    if role == 'coordinator' and entry['dual'] and family != 'glmfdense':
+                    if role == 'coordinator' and entry['dual'] and family not in ('glmfdense', 'inkling2_mini', 'nemochonk_nano'):
                         layouts.append('tp2')
                         if family == 'qwen4' and kind.startswith('nvfp4'):
                             layouts.extend(['tp2-w384', 'tp2-w256'])

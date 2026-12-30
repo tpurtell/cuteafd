@@ -22,8 +22,12 @@ BUILD_SH = ROOT / "build.sh"
 BUILD_RELEASE_ARTIFACTS = ROOT / "scripts/build/build-release-artifacts.sh"
 RELEASE_SCOPE = ROOT / "scripts/build/release-scope.py"
 V10_MATRIX = ROOT / "scripts/bench/release-smoke-v10.json"
+V10_SUPPLEMENTAL_MATRIX = ROOT / "scripts/bench/release-smoke-v10-supplemental.json"
 V7_MATRIX = ROOT / "scripts/bench/release-smoke-v7.json"
 
+NEMOCHONK_FLASH_FITQ_M = (
+    "nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+)
 NEMOCHONK_FLASH_FITQ_X = (
     "nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq"
@@ -32,15 +36,25 @@ HY4F_FITQ_X = (
     "hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq"
 )
+GLM54_FITQ_M = (
+    "glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+)
 GLM54_FITQ_X = (
     "glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
+LING33_FITQ_M = (
+    "ling33_clamp10:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq;"
+    "ling33_unclamped:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
 )
 LING33_FITQ_X = (
     "ling33_clamp10:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq;"
     "ling33_unclamped:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
+V41_FITQ_M = (
+    "v41:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
 )
 V41_FITQ_X = (
     "v41:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
@@ -1218,3 +1232,306 @@ def test_v10_release_fixes_have_zero_placement_sources_overlap() -> None:
         "scripts/tests/test_v10_release_build_defaults.py",
     ):
         assert rel not in tracked, f"{rel} unexpectedly overlaps placement-sources.json"
+
+
+def _load_release_scope():
+    spec = importlib.util.spec_from_file_location("release_scope_v10_complete", RELEASE_SCOPE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_v10_release_scope_offline_complete_parity_and_v7_superset(tmp_path: Path, monkeypatch) -> None:
+    """#1625: release-smoke-v10.json offline derive/requirements match live byte-for-byte, preserve 100% of v7, and cover v10 + supplemental."""
+    release = _load_release_scope()
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    off_env = {
+        k: v
+        for k, v in minimal_env().items()
+        if not k.startswith(("CUTEAFD_RELEASE_", "HF_")) and k != "CUTEAFD_NAMESPACE_ROOT"
+    }
+    off_env.update({
+        "HF_HOME": str(empty_hf),
+        "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+        "HF_HUB_OFFLINE": "1",
+    })
+
+    # 1. Offline CLI derive (--shell) and requirements succeed on v10, v10-supplemental, and v7.
+    cli_outputs: dict[tuple[Path, str], str] = {}
+    for matrix in (V10_MATRIX, V10_SUPPLEMENTAL_MATRIX, V7_MATRIX):
+        for action, extra in (("derive", ["--shell"]), ("requirements", [])):
+            res = subprocess.run(
+                [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(matrix), "--scope", "all", *extra],
+                cwd=ROOT,
+                env=off_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert res.returncode == 0, f"{matrix.name} {action}: {res.stderr}"
+            cli_outputs[(matrix, action)] = res.stdout
+
+    # 2. Strict v7 superset invariant: zero dropped switches, expert families, Spark counts, or list tokens.
+    v7_env, _ = release.derive(ROOT, V7_MATRIX, "all", off_env)
+    v10_env, _ = release.derive(ROOT, V10_MATRIX, "all", off_env)
+    assert set(v7_env) == set(v10_env)
+    for key in sorted(v7_env):
+        if key.endswith("_AOT"):
+            if v7_env[key] == "ON":
+                assert v10_env[key] == "ON", f"v10 dropped release switch {key}"
+        else:
+            dropped = release.tokens(v7_env[key]) - release.tokens(v10_env[key])
+            assert not dropped, f"v10 dropped tokens from {key}: {sorted(dropped)}"
+
+    # 3. Every release switch (including ML4, QWEN_DENSE, INKLING2_MINI, LING33, NEMOCHONK, MUSE_GLIMMER) is ON.
+    for switch in release.SWITCHES:
+        assert v10_env[f"CUTEAFD_RELEASE_{switch}_AOT"] == "ON", switch
+    assert v10_env["CUTEAFD_RELEASE_FITQ_DENSE_CODES"] == ALL_FITQ_DENSE_CODES
+
+    experts = release.tokens(v10_env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
+    counts = release.tokens(v10_env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
+    expected_experts = {
+        V41_FITQ_M,
+        V41_FITQ_X,
+        "v41:exl3-k2p53-mul1",
+        "v41_dspark:exl3-k34-mul1",
+        "ling33:fp8",
+        "ling33_post10:fp8",
+        *LING33_FITQ_M.split(";"),
+        *LING33_FITQ_X.split(";"),
+        "nemochonk_nano:mxfp4",
+        "nemochonk_flash:mxfp4",
+        NEMOCHONK_FLASH_FITQ_M,
+        NEMOCHONK_FLASH_FITQ_X,
+        GLM54_FITQ_M,
+        GLM54_FITQ_X,
+        HY4F_FITQ_X,
+        "hy4f:exl3-k45-mul1",
+        "glmf:exl3-k34-mul1",
+        "ml4:exl3-k45",
+        "qwen4moe:exl3-k45-mul1",
+        "inkling2:mxfp8",
+        "inkling2:nvfp4a4",
+        "inkling2_mini:mxfp8",
+        "inkling2_mini:nvfp4a4",
+        "dsv4f:rtx_backbone",
+        "dsv4f:rtx_tp2",
+        "dsv4f:spark",
+        "ergo:exl3-k45-mul1",
+        *release.qwen4_fitq_packages(ROOT),
+    }
+    assert expected_experts <= experts, sorted(expected_experts - experts)
+    for prefix in (
+        "ling33:fp8",
+        "ling33_post10:fp8",
+        "ling33_clamp10:fitq",
+        "ling33_unclamped:fitq",
+        "nemochonk_flash:fitq",
+        "v41:fitq",
+        "glm:fitq",
+        "glmf:fitq",
+        "hy4f:fitq",
+        "qwen4moe:fitq",
+    ):
+        expected_worlds = {f"{prefix}={w}" for w in range(1, 9)}
+        assert expected_worlds <= counts, sorted(expected_worlds - counts)
+    assert {f"nemochonk_flash:mxfp4={w}" for w in range(2, 9)} <= counts
+    assert {f"hy4f:exl3={w}" for w in range(1, 7)} <= counts
+    assert {f"ml4:exl3={w}" for w in range(5, 9)} <= counts
+    assert {"qwen4moe:exl3=1", "qwen4moe:exl3=2", "qwen4moe:exl3=4", "ergo:exl3=6"} <= counts
+
+    # 4. v10 requirements cover 100% of v10-supplemental, Kimi K3.1, V4.1 FITQ2 vision, Ling-3.3 FP8, and all 16 fitq2 vision symbols.
+    v10_reqs = json.loads(cli_outputs[(V10_MATRIX, "requirements")])
+    supp_reqs = json.loads(cli_outputs[(V10_SUPPLEMENTAL_MATRIX, "requirements")])
+
+    def _collect(records):
+        return {
+            "programs": {p for r in records for p in r.get("programs", [])},
+            "experts": {e for r in records for e in r.get("experts", [])},
+            "spark_experts": {e for r in records for e in r.get("spark_experts", [])},
+            "fitq_slots": {k for r in records for k in r.get("fitq_slot_packages", {})},
+            "fitq_ragged": {k for r in records for k, v in r.get("fitq_slot_packages", {}).items() if v.get("ragged")},
+            "vision_syms": {s for r in records for s in r.get("fitq2_vision_symbols", [])},
+        }
+
+    v10_sets, supp_sets = _collect(v10_reqs), _collect(supp_reqs)
+    for field, wanted in supp_sets.items():
+        assert wanted <= v10_sets[field], f"v10 missing supplemental {field}: {sorted(wanted - v10_sets[field])}"
+    assert {"kimik31", "fitq2_fq6_vision", "ling33", "ling332", "ling3", "ling32", "native_attention", "nemochonk"} <= v10_sets["programs"]
+    assert NEMOCHONK_FLASH_FITQ_X in v10_sets["fitq_ragged"]
+    assert NEMOCHONK_FLASH_FITQ_M in v10_sets["fitq_slots"]
+    assert len(v10_sets["vision_syms"]) == 16  # hy4f (3) + glm54 (7) + ling33 (6)
+    ling_fp8 = next(r for r in v10_reqs if r["name"] == "ling33-fp8-export-max")
+    assert set(ling_fp8["experts"]) == {"ling33:fp8", "ling33_post10:fp8"}
+    assert "native_attention" in ling_fp8["programs"]
+
+    # 5. Live vs offline byte-identical parity when /mnt/sparknest/hf-home snapshots are mounted.
+    live_root = Path("/mnt/sparknest/hf-home/hub")
+    v41_snap = (
+        live_root
+        / "models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw"
+        / "snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1"
+    )
+    if v41_snap.is_dir():
+        live_env = {
+            **off_env,
+            "HF_HOME": "/mnt/sparknest/hf-home",
+            "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
+        }
+        for matrix in (V10_MATRIX, V10_SUPPLEMENTAL_MATRIX):
+            for action, extra in (("derive", ["--shell"]), ("requirements", [])):
+                live_res = subprocess.run(
+                    [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(matrix), "--scope", "all", *extra],
+                    cwd=ROOT,
+                    env=live_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=True,
+                )
+                assert live_res.stdout == cli_outputs[(matrix, action)], f"live/offline mismatch for {matrix.name} {action}"
+
+
+def test_v10_offline_pinned_revisions_fail_closed_on_unpinned_sha(tmp_path: Path, monkeypatch) -> None:
+    """Offline pin tables only match their exact recorded immutable revision; arbitrary SHAs fail closed."""
+    release = _load_release_scope()
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    off_env = {
+        "HF_HOME": str(empty_hf),
+        "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+        "HF_HUB_OFFLINE": "1",
+    }
+    bogus_rev = "0" * 40
+    for entry, pattern in (
+        (
+            {
+                "family": "deepseek_v41",
+                "config": "examples/configs/v41-flash-1214-min.config",
+                "set": {
+                    "MODEL_ID": "Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw",
+                    "MODEL_REVISION": bogus_rev,
+                },
+            },
+            "checkpoint snapshot with config.json and fitq_manifest.json is missing",
+        ),
+        (
+            {
+                "family": "nemochonk",
+                "config": "examples/configs/nemochonk-nano-mxfp4-2rtx.config",
+                "set": {
+                    "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw",
+                    "MODEL_REVISION": bogus_rev,
+                },
+            },
+            "checkpoint snapshot with config.json and fitq_manifest.json is missing",
+        ),
+        (
+            {
+                "family": "deepseek_v4",
+                "config": "examples/configs/deepseek-v4-pro-exl3-max.config",
+                "set": {"MODEL_REVISION": bogus_rev},
+            },
+            "model.safetensors.index.json is missing",
+        ),
+        (
+            {
+                "family": "ernie55_flash",
+                "config": "examples/configs/ernie55-flash-exl3-k4-mc-min.config",
+                "set": {"MODEL_REVISION": bogus_rev},
+            },
+            "ernie55_flash target AOT requires published EXL3 K4 expert metadata",
+        ),
+        (
+            {
+                "family": "qwen3_5",
+                "config": "examples/configs/qwen35-9b-bf16-min.config",
+                "set": {"MODEL_REVISION": bogus_rev},
+            },
+            "dense Qwen WIP AOT scopes require checkpoint config.json",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            release.entry_scopes(ROOT, entry, off_env)
+
+
+def test_build_sh_dry_run_v10_complete_scope_offline(tmp_path: Path) -> None:
+    """build.sh --scope all --dry-run with release-smoke-v10.json succeeds offline and enables all v10 flags."""
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    res = _run_build_dry_run(
+        tmp_path,
+        matrix=V10_MATRIX,
+        scope="all",
+        extra_env={
+            "HF_HOME": str(empty_hf),
+            "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+            "HF_HUB_OFFLINE": "1",
+            "CUTEAFD_RELEASE_FITQ_RAGGED": None,
+            "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None,
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == "nemochonk_flash"
+    assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
+    assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "ON"
+    assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ_DENSE_CODES") == ALL_FITQ_DENSE_CODES
+    for var in (
+        "CUTEAFD_RELEASE_ML4_AOT",
+        "CUTEAFD_RELEASE_QWEN_DENSE_AOT",
+        "CUTEAFD_RELEASE_INKLING2_MINI_AOT",
+        "CUTEAFD_RELEASE_LING33_AOT",
+        "CUTEAFD_RELEASE_NEMOCHONK_AOT",
+        "CUTEAFD_RELEASE_MUSE_GLIMMER_AOT",
+        "CUTEAFD_RELEASE_GLM54_AOT",
+        "CUTEAFD_RELEASE_HY4F_AOT",
+        "CUTEAFD_RELEASE_QWEN4_MOE_AOT",
+        "CUTEAFD_RELEASE_ERGO_AOT",
+    ):
+        assert _extract_exported_var(res.stdout, var) == "ON", var
+
+
+def test_nemochonk_nano_dual_rtx_coordinator_inventory_accepts_tp1_only_package(tmp_path: Path, monkeypatch) -> None:
+    """fp8_moe.cmake builds coordinator fp8-nemochonk_nano with --layouts tp1 only; dual-RTX Nano cards must not demand tp2."""
+    release = _load_release_scope()
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(empty_ns))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    nano_max, = release.requirements(ROOT, V10_MATRIX, "nemochonk-nano-mxfp4-max")
+    assert nano_max["dual"] is True
+    assert nano_max["experts"] == ["nemochonk_nano:mxfp4"]
+
+    pkg_dir = tmp_path / "image/lib/fp8/fp8-nemochonk_nano"
+    so = pkg_dir / "tp1/libcuteafd_fp8moe.so"
+    so.parent.mkdir(parents=True)
+    so.write_bytes(b"nano")
+    manifest = {
+        "schema": "cuteafd.fp8moe-package.v1",
+        "role": "coordinator",
+        "geometry": "nemochonk_nano",
+        "layouts": {"tp1": {"intermediate": 4096}},
+        "files": {"tp1/libcuteafd_fp8moe.so": {"bytes": 4, "sha256": hashlib.sha256(b"nano").hexdigest()}},
+    }
+    (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    nano_pkg_only = {**nano_max, "programs": []}
+    nano_pkg_only.pop("fitq_dense_int8_decode", None)
+    release.check_inventory(tmp_path / "image", "coordinator", [nano_pkg_only], symbols=set())
+
+    # Removing tp1 still fails closed.
+    manifest["layouts"] = {}
+    (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"fp8/fp8-nemochonk_nano: missing layouts \['tp1'\]"):
+        release.check_inventory(tmp_path / "image", "coordinator", [nano_pkg_only], symbols=set())
