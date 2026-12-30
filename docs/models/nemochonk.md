@@ -175,8 +175,43 @@ ecology in six languages. No row is recorded user traffic, and the gain of `on` 
   names the Spark, and new requests got a 503. The server has to be started again.
 
 Nano (no FITQ 2.0 package was at hand), other Spark counts and 16-bit expert programs have not been measured with paging.
-Launches with Nano or another Spark count warn. Packages with compact ragged layers (both 3.4-bit packages) are refused
-with `static` and `on`.
+Launches with Nano or another Spark count warn.
+
+Both 3.4-bit packages store 15 of their 36 expert layers compactly, because so many neurons were removed there. `static` and
+`on` page the other 21 layers. The compact ones stay whole on the Sparks. As they are the first 15 layers,
+`RTX_EXPERT_LAYERS=15` puts them whole on the card instead; the KV pool then needs a fixed `POOL_TOKENS`, or it takes the
+rest of the card. That leaves room for few cached experts and was slower with `on` in every row, so keep the default. For a
+single request the difference is within the spread of two runs.
+
+Measured on 30 December 2026 (#1646) with the 3.4-bit package without zeros (`a659b4786b26`) on one RTX PRO 6000 and 2 Sparks,
+in the same setup as above, on commit `0ce676f17906`, which has the swap rules of #1648. Tokens per second; `off` and `on` are
+means of two runs in opposite order, the others one run:
+
+| | MTP `off` | MTP `static` | MTP `on` | MTP `on`, 15 layers whole on the card | no MTP `off` | no MTP `static` | no MTP `on` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 request, coding | 86 | 94 | 91 | 90 | 65 | 70 | 66 |
+| 8 requests, coding | 219 | 239 | 284 | 233 | 196 | 234 | 260 |
+| 16 requests, coding | 299 | 333 | 418 | 320 | 275 | 297 | 351 |
+| 16 requests, half coding, half other subjects | 278 | 296 | 360 | 285 | 254 | 292 | 339 |
+| 8 requests right after a change of subject | 225 | 232 | 245 | 223 | 200 | 228 | 236 |
+| 16 requests right after a change of subject | 299 | 331 | 383 | 320 | 280 | 305 | 361 |
+
+| | Experts on the card, `off` / `static` / `on` | KV pool, tokens |
+| --- | --- | ---: |
+| MTP | 16 whole layers / 4,539 / 4,534 experts, about 45.0 GB | 2,307,648 |
+| MTP, 15 layers whole on the card | - / - / 15 whole layers and 539 experts, 45.3 GB | 2,271,872 |
+| No MTP | 18 whole layers / 5,601 / 5,595 experts, about 55.5 GB | 2,549,888 |
+
+- The power limit of the card differed between arms, because another job ran on the second card. The card reported a power cap
+  in 5 of the seconds sampled, one sample a second, and in none of an `on` arm; mean clocks were within about 1%.
+- Drafting changes no result here either: `static` and `off` gave the same logits in every bit with and without drafts, and
+  with `on` all 1,260 rows were equal on the expert map of their step, with the compact layers on the Sparks and on the card.
+  The package with only empirically alive neurons (`b9e1e1c3deb8`) passed the same test with `on`.
+- `off` and `on` each found 24 of 24 codes in six documents of about 15,000 tokens and had 20 of 20 arithmetic questions right.
+- In two of the `on` runs the server gave up 8 and 9 expert pulls because a transfer took longer than 20 ms. No request failed.
+
+Not measured with these packages: prefill of a long prompt, 4 Sparks, and the speed of the second package. Launches with
+another number of Sparks than 2 warn.
 
 ## Images
 

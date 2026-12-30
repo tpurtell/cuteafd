@@ -382,7 +382,6 @@ fn resolve_inner(
             reserve_rows: None,
         },
     )?;
-    let fitq2_manifest = view.and_then(|v| v.fitq2());
     let mtp = match args.mtp {
         Some(0) => 0,
         Some(depth) => {
@@ -629,12 +628,6 @@ fn resolve_inner(
         if !is_native_fitq2 || !routed.is_exl3() {
             return Err(OptionError::ExpertSwapBoundary(format!(
                 "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires a native FITQ 2.0 checkpoint"
-            )));
-        }
-        if fitq2_manifest.is_some_and(|m| m.ragged.is_some()) {
-            return Err(OptionError::ExpertSwapBoundary(format!(
-                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} does not yet support ragged FITQ 2.0 checkpoints; \
-                 use EXPERT_SWAP_BOUNDARY=off"
             )));
         }
         if devices.len() != 1 {
@@ -1620,24 +1613,12 @@ pub(super) mod tests {
             assert_eq!(resolved.mtp, depth);
         }
 
-        // 4. `EXPERT_SWAP_BOUNDARY=static|on` fails closed on ragged checkpoints.
+        // 4. `EXPERT_SWAP_BOUNDARY=static|on` pages the full-width layers of a ragged checkpoint (#1646).
         for mode in ["static", "on"] {
-            let err = resolve_for_checkpoint_view(
-                &parse(&[
-                    "--host-cache-bytes", "0", "--mtp", "0", "--vision", "off",
-                    "--expert-swap-boundary", mode,
-                ]),
-                &cfg,
-                &view,
-                true,
-                2,
-                &routed,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(err, OptionError::ExpertSwapBoundary(ref m) if m.contains("ragged")),
-                "expected ExpertSwapBoundary ragged refusal for {mode}, got {err:?}"
-            );
+            let flags = ["--host-cache-bytes", "0", "--mtp", "0", "--vision", "off", "--expert-swap-boundary", mode];
+            let resolved = resolve_for_checkpoint_view(&parse(&flags), &cfg, &view, true, 2, &routed)
+                .unwrap_or_else(|e| panic!("--expert-swap-boundary {mode}: {e}"));
+            assert_eq!(resolved.expert_swap_boundary.to_string(), mode);
         }
 
         // 5. Mixed Spark and RTX placement stays available with MTP and swap off.

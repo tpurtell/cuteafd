@@ -2424,4 +2424,202 @@ mod tests {
 
         Ok(())
     }
+
+    /// Layers of a ragged package that keep full-width storage are cached expert by expert (#1646): a partial layer holds
+    /// each expert as the whole layer does, and an expert pulled from two Sparks has the same blocks, only its zero
+    /// blocks sit behind each Spark's half. A wrong expert or a wrong width is refused, and so is a compact layer.
+    #[test]
+    fn ragged_full_width_layers_cache_and_pull_single_experts_and_refuse_wrong_ones() -> Result<()> {
+        use crate::shared::experts::cache::fitq2_repack::exports_experts;
+        use crate::shared::experts::cache::{
+            build_fitq2_spark_export_spec, ExpertCodePair, Fitq2RepackPlan, Fitq2TargetGeometry, SlotBundle,
+        };
+        use crate::shared::experts::exl3::fitq2::{residency_for_fitq2_layer, verify_fitq2_layer_identity};
+        use cuteafd_loader_placement::formats::fitq2::{
+            plan_partial_routed_layer_staging, plan_routed_layer_staging, RoutedProjectionSource,
+        };
+        use cuteafd_loader_placement::V41Exl3Layer;
+
+        const LAYER: V41Exl3Layer = V41Exl3Layer::Backbone(3);
+        let order = ExpertTileOrder::InputMajor;
+        // 76 of 80 blocks, exactly 95 %. Experts 0 and 1 have an odd count, so one Spark has two of their blocks and the
+        // other one; expert 2 has one block on each.
+        let mut blocks = [4usize; 20];
+        blocks[..3].copy_from_slice(&[3, 3, 2]);
+        let (dir, _) = build_ragged_dir(&blocks, None)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let mut stager = Fitq2Stager::new(dir.path());
+        let mut stage = |plan: &RoutedLayerStaging| -> Result<HostArenaSink> {
+            let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+            stager.routed_layer(plan, &mut sink)?;
+            sink.verify_complete()?;
+            Ok(sink)
+        };
+        let whole = plan_routed_layer_staging(&view, "layers.3", 1, 0, false, false, order)?;
+        assert!(!whole.is_ragged() && whole.local_intermediate == 512);
+        let whole_sink = stage(&whole)?;
+
+        // The parts of a projection that belong to block `b` of the expert's width, and those that all blocks share.
+        type Views<'v> = &'v dyn Fn(&str) -> Vec<u8>;
+        let part = |views: Views, name: &str, start: usize, bytes: usize| views(name)[start..start + bytes].to_vec();
+        let block = |views: Views, p: &RoutedProjectionSource, b: usize| -> [Vec<u8>; 3] {
+            let (n, k, down) = (p.local_shape[0] / 16, p.local_shape[1] / 16, p.kind.is_down());
+            let tiles = part(views, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes);
+            let mine = |tile: &usize| (if down { tile / n } else { tile % n }) / 8 == b;
+            let tiles = (0..n * k).filter(mine).flat_map(|t| tiles[t * p.tile_bytes..][..p.tile_bytes].to_vec()).collect();
+            let scales = if down { Vec::new() } else { part(views, &p.srow_buffer, p.srow_offset + b * 512, 512) };
+            let signs = if down { &p.in_signs_destinations } else { &p.out_signs_destinations };
+            (tiles, scales, signs.iter().flat_map(|(name, at)| part(views, name, at + b * 256, 256)).collect()).into()
+        };
+        let shared = |views: Views, p: &RoutedProjectionSource| -> Vec<Vec<u8>> {
+            let down = p.kind.is_down();
+            let (signs, bytes) = if down { (&p.out_signs_destinations, p.output_signs_bytes) } else { (&p.in_signs_destinations, p.input_signs_bytes) };
+            let scales = down.then(|| part(views, &p.srow_buffer, p.srow_offset, p.row_scales_bytes));
+            signs.iter().map(|(name, at)| part(views, name, *at, bytes)).chain(scales).collect()
+        };
+        let of = |sink: &HostArenaSink, name: &str| sink.view_bytes(name).unwrap().to_vec();
+        let whole_views: Views = &|name| of(&whole_sink, name);
+
+        // A partial layer, as the card loads it at startup.
+        let residents = [0usize, 2, 5, 13];
+        let partial = plan_partial_routed_layer_staging(&view, "layers.3", 1, 0, false, false, order, &residents)?;
+        assert!(partial.is_partial_residency() && !partial.is_ragged());
+        partial.verify_accounting()?;
+        residency_for_fitq2_layer(LAYER, &partial)?;
+        let partial_sink = stage(&partial)?;
+        let partial_views: Views = &|name| of(&partial_sink, name);
+        assert_eq!(partial.projections.len(), 2 * residents.len());
+        for p in &partial.projections {
+            let same = whole.projections.iter().find(|w| w.record_name == p.record_name).unwrap();
+            assert_eq!((p.expert, p.local_shape, p.tiles_bytes), (same.expert, same.local_shape, same.tiles_bytes));
+            assert_eq!(shared(partial_views, p), shared(whole_views, same), "{}", p.record_name);
+            for b in 0..4 {
+                assert_eq!(block(partial_views, p, b), block(whole_views, same, b), "{} block {b}", p.record_name);
+            }
+        }
+
+        // Planted faults in the plan: a wrong expert or a wrong width must not load.
+        let verify = |plan: &RoutedLayerStaging| verify_fitq2_layer_identity(LAYER, plan, Some(&view));
+        verify(&partial)?;
+        let refused = |label: &str, change: &dyn Fn(&mut RoutedLayerStaging)| {
+            let mut plan = partial.clone();
+            change(&mut plan);
+            verify(&plan).err().unwrap_or_else(|| panic!("{label} must be refused"));
+        };
+        let trade = |plan: &mut RoutedLayerStaging, a: usize, b: usize| for p in &mut plan.projections {
+            p.expert = if p.expert == a { b } else if p.expert == b { a } else { p.expert };
+        };
+        refused("experts of unequal width traded", &|plan| trade(plan, 0, 13));
+        refused("experts of equal width traded", &|plan| trade(plan, 5, 13));
+        refused("another resident list", &|plan| plan.resident_experts = Some(vec![0, 2, 5, 14]));
+        for axis in 0..2 {
+            refused("a wider record", &|plan| plan.projections[axis].global_shape[axis] += 128);
+            refused("a narrower slot", &|plan| plan.projections[axis].local_shape[axis] -= 128);
+        }
+        refused("another range of rows", &|plan| plan.projections[0].out_sign_range = 0..512);
+        refused("a slice without the expert's last block", &|plan| {
+            let p = &mut plan.projections[0];
+            (p.n_tile_range, p.s_row_range, p.out_sign_range) = (0..16, 0..256, 0..256);
+        });
+        refused("another full width", &|plan| plan.global_intermediate += 128);
+
+        // The experts as two Sparks export them.
+        let mut sparks = Vec::new();
+        for rank in 0..2 {
+            let plan = plan_routed_layer_staging(&view, "layers.3", 2, rank, true, false, order)?;
+            let residency = residency_for_fitq2_layer(LAYER, &plan)?;
+            assert!(exports_experts(&residency, order) && !exports_experts(&residency, ExpertTileOrder::N64Major));
+            sparks.push((build_fitq2_spark_export_spec(&residency, order)?, stage(&plan)?));
+        }
+        // Pull `expert` into the slot that `plan`, a layer on the card, gives to expert `holder`.
+        let pull = |plan: &RoutedLayerStaging, card: &mut BTreeMap<String, Vec<u8>>, expert: usize, holder: usize| -> Result<()> {
+            let residency = residency_for_fitq2_layer(LAYER, plan)?;
+            let geometry = Fitq2TargetGeometry::from_routed_shard(
+                3, 1, 0, plan.hidden, plan.global_intermediate, plan.experts, false, order, residency.tiers.clone(),
+                residency.projection_counts.clone(),
+            )?;
+            let (mut pulled, mut lengths) = (Vec::new(), Vec::new());
+            for (spec, sink) in &sparks {
+                let export = &spec.experts[expert];
+                assert_eq!(export.expert_id, expert);
+                lengths.push(export.total_bytes);
+                for extent in &export.extents {
+                    pulled.extend_from_slice(&sink.view_bytes(&extent.buffer_name)?[extent.offset..extent.offset + extent.bytes]);
+                }
+            }
+            let export = &sparks[0].0.experts[expert];
+            let codes = ExpertCodePair { fc1_marker: export.fc1_marker, fc2_marker: export.fc2_marker };
+            let slot = |word: i32| ((word >> 9) as usize, (word & 511) as usize);
+            let [(fc1_tier, fc1_local), (fc2_tier, fc2_local)] =
+                [1, 2].map(|row| slot(plan.descriptor_map[row * plan.experts + holder]));
+            let bundle = SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local };
+            Fitq2RepackPlan::build(&geometry, 2, expert, codes, bundle, &lengths)?.execute_cpu(&pulled, card)
+        };
+        // The record `p` of `whole` has arrived at `slot`, the same record's place on the card.
+        let arrived = |card: &BTreeMap<String, Vec<u8>>, slot: &RoutedProjectionSource, p: &RoutedProjectionSource| {
+            let card_views: Views = &|name| card[name].clone();
+            assert_eq!(shared(card_views, slot), shared(whole_views, p), "{}", p.record_name);
+            // Written out by hand: which of the expert's blocks each of the slot's four blocks holds.
+            let holds = match p.expert {
+                0 => [Some(0), Some(1), Some(2), None],
+                1 => [Some(0), None, Some(1), Some(2)],
+                2 => [Some(0), None, Some(1), None],
+                _ => [Some(0), Some(1), Some(2), Some(3)],
+            };
+            for (at, real) in holds.into_iter().enumerate() {
+                let got = block(card_views, slot, at);
+                if let Some(real) = real {
+                    assert_eq!(got, block(whole_views, p, real), "{} slot block {at}", p.record_name);
+                } else {
+                    // Zero scales make every neuron of the block zero, so the other matrix adds nothing for it.
+                    assert!(got[1].iter().all(|&byte| byte == 0), "{} slot block {at}", p.record_name);
+                    assert!(got[2].chunks_exact(2).all(|sign| sign == 0x3c00u16.to_le_bytes()), "{}", p.record_name);
+                    assert!(got[0].iter().any(|&byte| byte != 0), "{}: a real tile fills the block", p.record_name);
+                }
+            }
+        };
+        let mut card = whole.arena_regions.iter().map(|(name, bytes)| (name.clone(), vec![0u8; *bytes])).collect();
+        for expert in 0..whole.experts {
+            pull(&whole, &mut card, expert, expert)?;
+        }
+        whole.projections.iter().for_each(|p| arrived(&card, p, p));
+
+        // The same into the partial layer: expert 1, narrow and not resident, replaces expert 5, which filled its slot.
+        // Expert 13 has the next slot of the same tier.
+        let (new, old) = (1, 5);
+        for row in [1, 2].map(|row| row * partial.experts) {
+            assert_eq!((partial.descriptor_map[row + new], partial.descriptor_map[row + old] + 1), (-1, partial.descriptor_map[row + 13]));
+        }
+        let mut card = partial.arena_regions.iter().map(|(name, _)| (name.clone(), of(&partial_sink, name))).collect();
+        pull(&partial, &mut card, new, old)?;
+        for slot in &partial.projections {
+            let of_expert = |expert: usize| whole.projections.iter().find(|w| w.expert == expert && w.kind == slot.kind).unwrap();
+            if slot.expert == old {
+                // Tiles and scales lie in the slot, signs with the expert's number.
+                let p = of_expert(new);
+                let slot = RoutedProjectionSource {
+                    tiles_buffer: slot.tiles_buffer.clone(), tiles_offset: slot.tiles_offset,
+                    srow_buffer: slot.srow_buffer.clone(), srow_offset: slot.srow_offset, ..p.clone()
+                };
+                arrived(&card, &slot, p);
+            } else {
+                let (views, same): (Views, _) = (&|name| card[name].clone(), of_expert(slot.expert));
+                assert_eq!(shared(views, slot), shared(whole_views, same), "{}", slot.record_name);
+                for b in 0..4 {
+                    assert_eq!(block(views, slot, b), block(whole_views, same, b), "{} block {b}", slot.record_name);
+                }
+            }
+        }
+
+        // Compact layers have no slot of a fixed size: no partial layer on the card, no export on the Sparks.
+        let (compact, _) = build_ragged_dir(&[1, 3, 4, 2], None)?;
+        let view = CheckpointView::select(compact.path(), CoreView::Original)?;
+        let error = plan_partial_routed_layer_staging(&view, "layers.3", 1, 0, false, false, order, &[0, 2]).unwrap_err();
+        assert!(error.to_string().contains("does not support ragged"), "{error:#}");
+        for rank in 0..2 {
+            let plan = plan_routed_layer_staging(&view, "layers.3", 2, rank, true, false, order)?;
+            assert!(plan.is_ragged() && !exports_experts(&residency_for_fitq2_layer(LAYER, &plan)?, order));
+        }
+        Ok(())
+    }
 }

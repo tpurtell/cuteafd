@@ -10953,56 +10953,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         //    must cleanly fall back to pass1 `Ok` with `partial_cache_fallback = Some(CardVramShortfall)`
         //    and NEVER return `Err`!
         let inv = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, sparks).unwrap();
-        let settings = recipe::Settings {
-            context: p::Context::resolve(262_144, Some(262_144)),
-            pool: Some(262_144),
-            target: None,
-            slots: 16,
-            marks: 2,
-            decode_rows: 64,
-            device_sampling: true,
-            prefill: p::PrefillShape { rows: 2752, waves: 3 },
-            kv: NemoChonkKvFormats::DEFAULT,
-            onboard: p::Pin::Exact(0),
-            mtp: false,
-            vision: MediaMode::Off,
-            vision_replicas: 1,
-            vision_peer_ranks: None,
-            media_cache_bytes: 0,
-            graphs: false,
-            host_prefix: None,
-            replies: Default::default(),
-            weight_limit: None,
-            peer_diagnostics: false,
-            rtx_expert_workspace: None,
-            mtp_expert_workspace: None,
-            fitq_prefill: fitq_prefill::Request::Auto,
-            fitq_decode: fitq_decode::Decode::EXACT,
-            trellis_scratch: None,
-            head_trellis_scratch: None,
-            mtp_trellis_scratch: None,
-            spark_exl3_workspaces: None,
-            partial_expert_cache: None,
-            dmabuf_kv: false,
-            kv_tier_host: None,
-        };
-        let budgets = vec![
-            recipe::planned_budget(0, PRO_TOTAL_BYTES),
-            recipe::spark_budget(0, 115u64 << 30),
-            recipe::spark_budget(1, 115u64 << 30),
-            p::Budget {
-                id: "host".into(),
-                locations: vec![p::Location::HOST, p::Location::PINNED],
-                physical_bytes: 256u64 << 30,
-                logical_bytes: 256u64 << 30,
-                headroom: 26u64 << 30,
-                baseline: p::Baseline::Sampled {
-                    free: 200u64 << 30,
-                    phase: p::Phase::Load,
-                    source: "test".into(),
-                },
-            },
-        ];
+        let (settings, budgets) = swap_admission_inputs();
         // 6d. Attention layers move only on two cards without Sparks beside MTP, where swapping is refused, so a plan with
         //     swapping never holds a moved split (#1634). With swapping off, the server's solve and the planner's
         //     admission choose the same split and pool.
@@ -11018,7 +10969,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             recipe::place_dsa(&cfg, &movable, |cfg, inv| {
                 let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card: Default::default(), budget_bytes: None, ranking: None };
                 recipe::admit_with_boundary(cfg, &cat, &view, inv, two_cards.clone(), two_budgets.clone(), ExpertTileOrder::InputMajor, &swap,
-                    |_| unreachable!("no expert cache on two cards"))
+                    |_, _| unreachable!("no expert cache on two cards"))
             }, |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()))
         };
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
@@ -11036,7 +10987,8 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         // 7a. Partial-only (`onboard_layers == 0`) admission for `static` and `on` must report
         //     non-zero GPU 0 expert peak bytes matching the partial arena layout while keeping
         //     `expert_ranges[0].layers == 0` (Review #5415 [IMPORTANT] 4), whereas `off` reports 0.
-        let rtx_ws_parts = |rows: usize| {
+        let rtx_ws_parts = |rows: usize, compact: bool| {
+            assert!(!compact, "{label}: no compact layer");
             workspace::rtx_exl3_workspace_parts_for_backend(
                 &cfg,
                 cfg.moe.expert_hidden_dim as u64,
@@ -12695,12 +12647,13 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
         "missing MTP dense policy must fail closed cleanly: {missing_mtp_err}"
     );
 
-    // 3. Fail-closed checks: EXPERT_SWAP_BOUNDARY=static|on.
+    // 3. Fail-closed checks: EXPERT_SWAP_BOUNDARY=static|on needs one card, whatever the package.
     for bad_swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
         let r = input
             .plan(&make_opts(0, MediaMode::Off, bad_swap))
             .unwrap();
-        assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on ragged must fail closed");
+        assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on two cards must fail closed");
+        assert!(r.hints.iter().any(|h| h.what.contains("requires 1 coordinator GPU")), "{:?}", r.hints);
     }
 
     // 3b. Missing `-ragged` AOT exports must fail closed with a `--fitq-ragged` hint.
@@ -13366,6 +13319,248 @@ fn ragged_routed_decode_auto_requires_each_active_mode_and_never_falls_through()
             );
         }
     }
+}
+
+/// The card and two Sparks of the direct expert paging admissions, without whole layers on the card.
+#[cfg(test)]
+fn swap_admission_inputs() -> (crate::placement::families::nemochonk::Settings, Vec<cuteafd_loader_placement::placement::planner::Budget>) {
+    use crate::placement::families::nemochonk as recipe;
+    use cuteafd_loader_placement::placement::planner as p;
+    use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+
+    let settings = recipe::Settings {
+        context: p::Context::resolve(262_144, Some(262_144)),
+        pool: Some(262_144),
+        target: None,
+        slots: 16,
+        marks: 2,
+        decode_rows: 64,
+        device_sampling: true,
+        prefill: p::PrefillShape { rows: 2752, waves: 3 },
+        kv: NemoChonkKvFormats::DEFAULT,
+        onboard: p::Pin::Exact(0),
+        mtp: false,
+        vision: MediaMode::Off,
+        vision_replicas: 1,
+        vision_peer_ranks: None,
+        media_cache_bytes: 0,
+        graphs: false,
+        host_prefix: None,
+        replies: Default::default(),
+        weight_limit: None,
+        peer_diagnostics: false,
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
+        fitq_prefill: fitq_prefill::Request::Auto,
+        fitq_decode: fitq_decode::Decode::EXACT,
+        trellis_scratch: None,
+        head_trellis_scratch: None,
+        mtp_trellis_scratch: None,
+        spark_exl3_workspaces: None,
+        partial_expert_cache: None,
+        dmabuf_kv: false,
+        kv_tier_host: None,
+    };
+    let budgets = vec![
+        recipe::planned_budget(0, PRO_TOTAL_BYTES),
+        recipe::spark_budget(0, 115u64 << 30),
+        recipe::spark_budget(1, 115u64 << 30),
+        p::Budget {
+            id: "host".into(),
+            locations: vec![p::Location::HOST, p::Location::PINNED],
+            physical_bytes: 256u64 << 30,
+            logical_bytes: 256u64 << 30,
+            headroom: 26u64 << 30,
+            baseline: p::Baseline::Sampled {
+                free: 200u64 << 30,
+                phase: p::Phase::Load,
+                source: "test".into(),
+            },
+        },
+    ];
+    (settings, budgets)
+}
+
+/// Expert paging of a ragged package (#1646): only the layers with full-width storage are cached expert by expert, in
+/// slots of the full width. Compact layers stay whole on the Sparks, or on the card with `--rtx-expert-layers`. A plan
+/// without a layer or without room to page keeps the default's placement.
+#[test]
+fn ragged_packages_page_only_their_full_width_layers() {
+    use crate::families::nemochonk::fitq2::{
+        startup_fill_specs, verify_fitq2_program_bank_with_partial, Fitq2Catalog, Fitq2ProgramBankRequest,
+    };
+    use crate::families::nemochonk::workspace;
+    use crate::placement::families::nemochonk as recipe;
+    use crate::plan::families::nemochonk::header_inventory_for;
+    use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_placement::placement::{expert_cache::fitq2_startup_layer_specs, planner as p, OnboardSetting};
+    use cuteafd_loader_plan::plan::{PlanInput, PlanReport};
+
+    // As in the published packages: the first 15 routed layers are compact, the other 21 keep nearly all of their width.
+    let write = |blocks: &dyn Fn(Option<usize>, usize, usize) -> usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_real_package_ragged_nemochonk_snapshot(dir.path(), &flash_params_json(), blocks, true, false, false, &|_| {});
+        (dir, cfg)
+    };
+    let (dir, cfg) = write(&|sub, e, full| match sub {
+        Some(sub) if sub < 40 => 13 + (sub * 7 + e * 11) % (full - 20),
+        _ => full - usize::from(e % 7 == 0),
+    });
+    let (even_dir, _) = write(&|_, _, full| full);
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let even = CheckpointView::select(even_dir.path(), CoreView::Original).unwrap();
+    let sublayers: Vec<usize> = cfg.moe_blocks().into_iter().map(|b| cfg.blocks[b].mixer_sublayer).collect();
+    let (compact, full) = sublayers.split_at(15);
+    assert!(compact[14] < 40 && full[0] >= 40 && full.len() == 21, "{sublayers:?}");
+
+    // The slots of a full-width layer are those of a package without pruned experts, whatever its records hold.
+    let none = std::collections::BTreeSet::new();
+    let specs = startup_fill_specs(&cfg, &view, &none, 1, 0).unwrap();
+    let even_specs = startup_fill_specs(&cfg, &even, &none, 1, 0).unwrap();
+    assert_eq!(specs.iter().map(|spec| spec.layer_id).collect::<Vec<_>>(), full);
+    assert_eq!(specs, even_specs[15..]);
+    let error = fitq2_startup_layer_specs(&view, &[(compact[0], format!("layers.{}", compact[0]), 1, false)], 1, 0).unwrap_err();
+    assert!(error.to_string().contains("cannot be cached expert by expert"), "{error:#}");
+
+    let bank = tempfile::tempdir().unwrap();
+    let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+    let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank.path(), &cfg, &catalog, &Fitq2BankFixtureOpts {
+        rtx_worlds: vec![1],
+        spark_worlds: vec![2],
+        include_mtp: true,
+        routed_layout: Some("option_c_input_major"),
+        ..Default::default()
+    });
+    let plan = |view: &CheckpointView, boundary, onboard, pool| {
+        let mut opts = plan_options(1, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.spark_rank_bytes = vec![115u64 << 30; 2];
+        layout.native_mtp_layers = 3;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.pool_tokens = pool;
+        layout.onboard = Some(onboard);
+        layout.expert_swap_boundary = boundary;
+        layout.workspace_manifest = Some(manifest.clone());
+        PlanInput::open_view_with_families(view, crate::FAMILIES).unwrap().plan(&opts).unwrap()
+    };
+    let good = |label: &str, report: &PlanReport| {
+        assert!(report.fits && report.placement_supported && report.executable(), "{label}: {:?}", report.hints);
+        assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0, "{label}");
+        assert_device_owners_zero_other(report, label);
+    };
+    let note = |report: &PlanReport| report.memory_layout.as_ref().unwrap().notes.iter()
+        .find(|note| note.contains("EXPERT_SWAP_BOUNDARY")).cloned().unwrap_or_default();
+    let on_card = |report: &PlanReport, group: &str| report.memory_layout.as_ref().unwrap().devices[0].items.iter()
+        .filter(|item| item.group.contains(group)).map(|item| item.bytes).sum::<u64>();
+    let number = |note: &str, key: &str| -> u64 {
+        let tail = &note[note.find(key).unwrap_or_else(|| panic!("{key} in {note}")) + key.len()..];
+        tail[..tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len())].parse().unwrap()
+    };
+
+    let off = plan(&view, ExpertSwapBoundary::Off, OnboardSetting::Auto, None);
+    good("off", &off);
+    assert_eq!(note(&off), "");
+    let pool = off.memory_layout.as_ref().unwrap().pool_tokens;
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        // The compact layers stay on the Sparks.
+        let label = format!("{boundary}");
+        let paged = plan(&view, boundary, OnboardSetting::Auto, None);
+        good(&label, &paged);
+        let text = note(&paged);
+        assert!(text.contains("pinned_layers=0, partial_layers=21,"), "{text}");
+        assert_eq!(paged.memory_layout.as_ref().unwrap().pool_tokens, pool, "{label}: the KV pool comes first");
+        assert!(number(&text, "cached_experts=") > 21 * 64, "{text}");
+        assert!(paged.unqualified_work_warnings.iter().all(|w| w.area != "expert_swap_boundary"), "{label}: measured with 2 Sparks");
+
+        // Asked for by number, they are whole on the card, which then needs the prefill rows and both program packages.
+        let label = format!("{boundary}, 15 layers on the card");
+        let pinned = plan(&view, boundary, OnboardSetting::Layers(15), Some(262_144));
+        good(&label, &pinned);
+        let text = note(&pinned);
+        assert!(text.contains("pinned_layers=15, partial_layers=21,"), "{text}");
+        let open = plan(&view, boundary, OnboardSetting::Layers(0), Some(262_144));
+        good(&label, &open);
+        let scratch = |view, layers| on_card(&plan(view, boundary, OnboardSetting::Layers(layers), Some(262_144)), "onboarded RTX routed-expert scratch");
+        assert!(scratch(&view, 0) > 0, "{label}");
+        assert_eq!(scratch(&view, 0), scratch(&even, 0), "{label}: no compact layer on the card, no ragged program");
+        assert!(scratch(&view, 15) > scratch(&even, 15), "{label}: the ragged programs need their own room");
+        assert!(scratch(&even, 15) > scratch(&even, 0), "{label}: whole layers prefill on the card");
+
+        // No room left: the pool of the default without whole layers on the card takes all of it.
+        let most = plan(&view, ExpertSwapBoundary::Off, OnboardSetting::Layers(0), None);
+        let most = most.memory_layout.as_ref().unwrap().pool_tokens;
+        let tight = plan(&view, boundary, OnboardSetting::Layers(0), Some(most));
+        good(&format!("{boundary}, full pool"), &tight);
+        let text = note(&tight);
+        assert!(text.contains("insufficient card VRAM") && text.contains("kept whole-layer placement"), "{text}");
+    }
+
+    // Every paged layer learns from the admitted split whether it may run INT8 prefill programs; whole layers always may.
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+    let inv = header_inventory_for(&cfg, &input, catalog.core_mode, false, 1, 2).unwrap();
+    for (boundary, whole, prefill_on_card) in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On].into_iter()
+        .flat_map(|boundary| [0, 15].map(|whole| (boundary, whole)))
+        .flat_map(|(boundary, whole)| [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All].map(|on| (boundary, whole, on)))
+    {
+        let label = format!("{boundary}, {whole} whole layers, {prefill_on_card}");
+        let (mut settings, budgets) = swap_admission_inputs();
+        settings.onboard = p::Pin::Exact(whole);
+        let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card, budget_bytes: None, ranking: None };
+        let admitted = recipe::admit_with_boundary(&cfg, &catalog, &view, &inv, settings, budgets, ExpertTileOrder::InputMajor, &swap,
+            |rows, _| workspace::rtx_exl3_workspace_parts_for_backend(&cfg, cfg.moe.expert_hidden_dim as u64, rows as u64,
+                &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into())).unwrap();
+        let cache = admitted.partial_expert_cache.as_ref().unwrap_or_else(|| panic!("{label}: no expert cache"));
+        assert!(admitted.spark_pool.is_none(), "{label}: the Spark pool prices only full-width layers");
+        let on_card = prefill_on_card == ExpertPrefillOnCard::All;
+        assert_eq!(cache.split.prefill.is_some(), on_card, "{label}");
+        let layers = |partial| cache.rtx_layers.iter().filter(|(_, layer)| layer.is_partial_residency() == partial)
+            .map(|(id, layer)| (*id, layer.runs_ws_a8_prefill())).collect::<Vec<_>>();
+        assert_eq!(layers(true), full.iter().map(|&id| (id, on_card)).collect::<Vec<_>>(), "{label}");
+        assert_eq!(layers(false), compact[..whole as usize].iter().map(|&id| (id, true)).collect::<Vec<_>>(), "{label}");
+    }
+
+    // Every layer compact: nothing to page.
+    let (all_dir, _) = write(&|sub, e, full| if sub.is_some() { 13 + (e * 11) % (full - 20) } else { full });
+    let all = CheckpointView::select(all_dir.path(), CoreView::Original).unwrap();
+    assert!(startup_fill_specs(&cfg, &all, &none, 1, 0).unwrap().is_empty());
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let report = plan(&all, boundary, OnboardSetting::Auto, None);
+        good("all compact", &report);
+        assert!(note(&report).contains("stored compactly and stays whole"), "{}", note(&report));
+    }
+
+    // Partial layers run the uniform programs, so their exports are checked even if the whole layers are all compact.
+    let request = |onboard_layers| Fitq2ProgramBankRequest {
+        manifest_path: &manifest,
+        rtx_gpus: 1,
+        sparks: 0,
+        onboard_layers,
+        mtp: false,
+        decode_rows: 64,
+        prefill_rows: 64,
+        prefill_waves: 1,
+        fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+        fitq_decode: Default::default(),
+    };
+    let verify = |partial| verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request(15), partial);
+    verify(Some(64)).unwrap();
+    let entries = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    let cards = entries(&manifest.parent().unwrap().join("exl3")).into_iter().map(|package| package.join("rtx-tp1"));
+    let (ragged, uniform): (Vec<_>, Vec<_>) = cards.filter(|card| card.is_dir()).flat_map(|card| entries(&card))
+        .partition(|export| export.to_string_lossy().ends_with("-ragged"));
+    // Without a compact layer on the card its programs may be missing.
+    assert!(!ragged.is_empty());
+    let moved = |export: &std::path::PathBuf| export.with_extension("moved");
+    ragged.iter().for_each(|export| std::fs::rename(export, moved(export)).unwrap());
+    verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request(0), Some(64)).unwrap();
+    assert!(verify(Some(64)).is_err(), "compact layers without ragged programs");
+    ragged.iter().for_each(|export| std::fs::rename(moved(export), export).unwrap());
+    uniform.iter().for_each(|export| std::fs::remove_dir_all(export).unwrap());
+    verify(None).unwrap();
+    assert!(verify(Some(64)).is_err(), "partial layers without uniform programs");
 }
 
 /// ZeroFilledFull layers use uniform programs even when their on-disk experts differ in width.

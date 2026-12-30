@@ -2072,17 +2072,12 @@ impl<'a> RoutedExperts<'a> {
         cfg: &NemoChonkConfig,
         catalog: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
         view: &CheckpointView,
-        geometry: ExpertGeometry,
         package: &Path,
         cache: &Fitq2PartialCacheAdmission,
         workspace: RtxWorkspace,
         budget: usize,
         preloaded: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<TrunkExperts<'a>> {
-        ensure!(
-            !catalog.is_ragged,
-            "NemoChonk FITQ 2.0 partial expert cache is not supported on ragged checkpoints (use EXPERT_SWAP_BOUNDARY=off)"
-        );
         ensure!(
             !cache.rtx_layers.is_empty(),
             "NemoChonk FITQ 2.0 partial expert cache requires at least one RTX layer"
@@ -2109,11 +2104,13 @@ impl<'a> RoutedExperts<'a> {
             );
             selected.push((V41Exl3Layer::Backbone(sublayer), staging.clone()));
         }
-        let weights = Exl3Tp2Weights::load_fitq2(
+        // Whole compact layers of a ragged package run the ragged programs, all others the uniform ones (#1646).
+        let sublayers: Vec<usize> = cache.rtx_layers.iter().map(|&(sublayer, _)| sublayer).collect();
+        let entries = catalog.trunk_expert_packages(cfg, package, &sublayers);
+        let weights = Exl3Tp2Weights::load_fitq2_packages(
             device,
-            geometry,
             view,
-            package,
+            &entries,
             RtxShard::Whole,
             selected,
             workspace,
@@ -3561,7 +3558,7 @@ mod tests {
                 &root, geometry, 1, ROWS, programs, order,
             )?;
             let mut experts = RoutedExperts::load_trunk_fitq2_partial(
-                device, &cfg, &catalog, &view, geometry, &root, &cache, workspace, 1 << 30, None,
+                device, &cfg, &catalog, &view, &root, &cache, workspace, 1 << 30, None,
             )?;
             let latent = Allocation::new(device, ROWS * cfg.moe.expert_latent_dim * 2, Tag::workspace("test"))?;
             let out = Allocation::new(device, ROWS * cfg.moe.expert_latent_dim * 2, Tag::workspace("test"))?;
@@ -3628,7 +3625,7 @@ mod tests {
                         });
                     }
                     let trunk = RoutedExperts::load_trunk_fitq2_partial(
-                        device, &cfg, &catalog, &view, geometry, &root, &cache, workspace, 1 << 30, None,
+                        device, &cfg, &catalog, &view, &root, &cache, workspace, 1 << 30, None,
                     )?;
                     let partial = PartialExpertCache::new(
                         &library, device, &cfg, DECODE_ROWS, &cache, &[],
@@ -3873,11 +3870,216 @@ mod tests {
 
             workspace.policy.c6_decode = true;
             let refused = RoutedExperts::load_trunk_fitq2_partial(
-                device, &cfg, &catalog, &view, geometry, &root, &cache, workspace, 1 << 30, None,
+                device, &cfg, &catalog, &view, &root, &cache, workspace, 1 << 30, None,
             )
             .err()
             .expect("C6 decode on partial layers");
             assert!(refused.to_string().contains("no C6 decode program"), "{refused:#}");
+        }
+        println!("{RAN}");
+        Ok(())
+    }
+
+    /// A ragged package under expert paging (#1646): a compact layer that is whole on the card runs the ragged INT8 program,
+    /// a full-width layer cached expert by expert the uniform one. The ragged programs are needed only with such a layer.
+    #[test]
+    fn ragged_and_uniform_layers_run_their_own_int8_programs() -> Result<()> {
+        // The expert geometry belongs to the process, so the test runs in its own.
+        const CHILD: &str = "CUTEAFD_NEMOCHONK_RAGGED_PAGING_CHILD";
+        const RAN: &str = "ragged and uniform layers ran their own programs";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "families::nemochonk::experts::tests::ragged_and_uniform_layers_run_their_own_int8_programs", "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            let [out, err] = [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes));
+            ensure!(output.status.success() && out.contains(RAN), "child failed: {}\n{out}\n{err}", output.status);
+            return Ok(());
+        }
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_ragged_siblings, write_slot_programs};
+        use crate::shared::memory::device::Stream;
+        use cuteafd_core::expert_cache::{ExpertSwapBoundary, StartupFillPlan};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::Fitq2Catalog, placement::families::nemochonk as recipe,
+            plan::families::nemochonk::tests::{nano_params_json, write_real_package_ragged_nemochonk_snapshot},
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::{plan_partial_routed_layer_staging, plan_routed_layer_staging, rank_arena_layout},
+            placement::{expert_cache::Fitq2SplitWorkSizing, OnboardSetting},
+            plan::checkpoint::{CheckpointView, CoreView},
+        };
+        use crate::families::nemochonk::{options, startup};
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: options::Args,
+        }
+        const DECODE_ROWS: usize = 64;
+        const ROWS: usize = 1024;
+        let fixture = Fixture::build_for_tests()?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let params = nano_params_json();
+        let first = std::cell::Cell::new(usize::MAX);
+        let cfg = write_real_package_ragged_nemochonk_snapshot(dir.path(), &params, &|sub, e, full| {
+            // The first routed layer is written first; it alone is compact.
+            let Some(sub) = sub else { return full };
+            first.set(first.get().min(sub));
+            if sub == first.get() { full / 2 + e % 3 } else { full - usize::from(e % 2 == 1) }
+        }, false, false, false, &|_| {});
+        // The writer leaves the shards empty, and the loader refuses row scales of zero.
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("fitq_manifest.json"))?)?;
+        for (number, shard) in manifest["meta"]["shards"].as_array().context("shards")?.iter().enumerate() {
+            use std::os::unix::fs::FileExt;
+            let shard = std::fs::File::options().read(true).write(true).open(dir.path().join(shard["file"].as_str().unwrap()))?;
+            let mut length = [0u8; 8];
+            shard.read_exact_at(&mut length, 0)?;
+            let mut header = vec![0u8; u64::from_le_bytes(length) as usize];
+            shard.read_exact_at(&mut header, 8)?;
+            let (start, header) = (8 + header.len() as u64, serde_json::from_slice::<serde_json::Value>(&header)?);
+            for record in manifest["tensors"].as_object().context("tensors")?.values() {
+                let Some(part) = record["parts"]["s_row"].as_str().filter(|_| record["shard"] == number) else { continue };
+                let [from, to] = [0, 1].map(|n| header[part]["data_offsets"][n].as_u64().unwrap());
+                shard.write_all_at(&0.5f32.to_le_bytes().repeat((to - from) as usize / 4), start + from)?;
+            }
+        }
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let [compact, full] = [0, 1].map(|n| cfg.blocks[cfg.moe_blocks()[n]].mixer_sublayer);
+        assert!(catalog.sublayer_is_ragged(compact) && !catalog.sublayer_is_ragged(full));
+        assert_eq!(catalog.trunk_ragged_modes(&cfg, cfg.moe_blocks().len()), [false, true]);
+        let geometry = recipe::geometry(&cfg);
+        cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 8 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let order = ExpertTileOrder::InputMajor;
+        let residents = [0usize, 1, 5];
+        let partial = plan_partial_routed_layer_staging(&view, &format!("layers.{full}"), 1, 0, false, false, order, &residents)?;
+        let whole = plan_routed_layer_staging(&view, &format!("layers.{compact}"), 1, 0, false, false, order)?;
+        assert!(partial.is_partial_residency() && !partial.is_ragged() && whole.is_ragged());
+        let admitted = |pinned: bool| -> Result<Fitq2PartialCacheAdmission> {
+            let mut layers = vec![(full, partial.clone())];
+            if pinned { layers.insert(0, (compact, whole.clone())); }
+            Ok(Fitq2PartialCacheAdmission {
+                plan: StartupFillPlan {
+                    boundary: ExpertSwapBoundary::Static,
+                    pinned_layer_count: usize::from(pinned),
+                    cached_remote_layer_count: 1,
+                    cached_expert_count: residents.len(),
+                    fill_order: vec![full],
+                    layers: Vec::new(),
+                    planar_pools: Default::default(),
+                    ledger: Default::default(),
+                },
+                arena_layout: rank_arena_layout(0, "fitq2", &layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?,
+                rtx_layers: layers,
+                partial_layer_ids: vec![full],
+                workspace_rows: ROWS,
+                card_workspace: [0; 2],
+                card_scratch: Vec::new(),
+                split: Fitq2SplitWorkSizing::compute(
+                    DECODE_ROWS, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, 1,
+                )?,
+                online: None,
+                reference_off_onboard_layers: 0,
+                reference_off_arena_bytes: 0,
+            })
+        };
+        let int8 = fitq_prefill::Policy::Int8;
+        let programs = RoutedPrograms { prefill: int8, decode: int8, c6_decode: false };
+        let package = tempfile::tempdir_in(fixture.directory())?;
+        let suffix = cuteafd_loader_io::Exl3Codebook::FitqF32.package_suffix();
+        let root = package.path().join(format!("nano{suffix}")).join("rtx-tp1");
+        write_slot_programs(&root, geometry, 1, catalog.routed.class, order, programs, false, ROWS)?;
+        let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), ROWS)?;
+        let load = |pinned: bool, prefill_on_card: bool| -> Result<TrunkExperts<'_>> {
+            let mut cache = admitted(pinned)?;
+            for facts in cache.rtx_layers.iter_mut().filter_map(|(_, plan)| plan.layer_wide.as_mut()) {
+                facts.split_prefill = prefill_on_card;
+            }
+            let sublayers: Vec<usize> = cache.rtx_layers.iter().map(|&(sublayer, _)| sublayer).collect();
+            let entries = catalog.trunk_expert_packages(&cfg, &root, &sublayers);
+            let workspace = RoutedExperts::plan_trunk_fitq2_packages_workspace(&entries, 1, ROWS, programs, order)?;
+            RoutedExperts::load_trunk_fitq2_partial(device, &cfg, &catalog, &view, &root, &cache, workspace, 4 << 30, None)
+        };
+
+        // Without a compact layer on the card the uniform programs are enough; with one, its own must be there.
+        let uniform: Vec<_> = capacities.iter().map(|&capacity| root.join(programs.export_for(capacity, false))).collect();
+        let mut modules = install_cpu_slot_modules(&uniform, geometry, 1, catalog.routed.class, 4)?;
+        drop(load(false, false)?);
+        let error = load(true, false).err().expect("a compact layer without ragged programs");
+        assert!(format!("{error:#}").contains("-ragged"), "{error:#}");
+        // The start checks and loads the programs before it knows which layers the card gets. Returns what it loaded.
+        let start = |boundary: &str, sparks: usize, onboard: OnboardSetting| -> Result<Vec<std::path::PathBuf>> {
+            let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0", "--exl3-prefill", "rtx:int8", "--exl3-decode", "rtx:int8",
+                "--expert-swap-boundary", boundary])?.args;
+            let resolved = options::resolve_for_checkpoint_view(&args, &cfg, &view, false, sparks, &catalog.routed_backend())?;
+            let entries = startup::trunk_packages_at_start(&cfg, &catalog, &root, &resolved, sparks, onboard);
+            let plan = startup::plan_fitq2_routed_startup_packages(&resolved, geometry, 1, Some(&entries), ROWS, None, false)?;
+            let order = plan.trunk.context("trunk plan")?.0;
+            let loaded = startup::preload_trunk_exl3(device, &root, Some((&entries, order)), 1, ROWS, geometry, &resolved)?;
+            Ok(loaded.context("one card")?.iter().map(|module| module.directory().to_path_buf()).collect())
+        };
+        use OnboardSetting::{All, Auto, Layers};
+        for boundary in ["static", "on"] {
+            assert_eq!(start(boundary, 2, Layers(0))?, uniform, "{boundary}");
+        }
+        // Everywhere else the card may get a compact layer, so the start asks for its programs at once.
+        let may_hold = [("static", 2, Auto), ("on", 2, Layers(1)), ("static", 2, All), ("off", 2, Auto), ("off", 0, Layers(0))];
+        for (boundary, sparks, onboard) in may_hold {
+            let error = start(boundary, sparks, onboard).expect_err("a start without ragged programs");
+            assert!(format!("{error:#}").contains("-ragged"), "{boundary} {sparks} {onboard:?}: {error:#}");
+        }
+        let compact_only = catalog.trunk_expert_packages(&cfg, &root, &[compact]);
+        assert_eq!(startup::packages_on_card(&compact_only, false).len(), 1, "nothing to page: the entry stays");
+
+        write_ragged_siblings(&root, geometry, programs, ROWS)?;
+        let ragged: Vec<_> = capacities.iter().map(|&capacity| root.join(programs.export_for(capacity, true))).collect();
+        modules.extend(install_cpu_slot_modules(&ragged, geometry, 1, catalog.routed.class, 4)?);
+        assert_eq!(start("static", 2, Layers(0))?, uniform);
+        for (boundary, sparks, onboard) in may_hold {
+            assert_eq!(start(boundary, sparks, onboard)?, [&uniform[..], &ragged[..]].concat(), "{boundary} {sparks} {onboard:?}");
+        }
+        let directories = [uniform, ragged].concat();
+        let topk = cfg.moe.num_experts_per_tok;
+        let plane = |bytes: usize| Allocation::new(device, bytes, Tag::workspace("test"));
+        let (latent, out) = (plane(ROWS * cfg.moe.expert_latent_dim * 2)?, plane(ROWS * cfg.moe.expert_latent_dim * 2)?);
+        let (ids, weights) = (plane(ROWS * topk * 4)?, plane(ROWS * topk * 4)?);
+        library.copy_h2d(ids.buffer, &(0..(ROWS * topk) as u32).flat_map(|n| (n % 4).to_le_bytes()).collect::<Vec<_>>())?;
+        library.copy_h2d(weights.buffer, &0.125f32.to_le_bytes().repeat(ROWS * topk))?;
+        let stream = Stream::new(device)?;
+        for prefill_on_card in [false, true] {
+            let mut experts = load(true, prefill_on_card)?;
+            for (sublayer, ragged) in [(compact, true), (full, false), (compact, true)] {
+                for (phase, rows, int8) in [(UsagePhase::Decode, DECODE_ROWS, "m64-a8-decode"), (UsagePhase::Prefill, ROWS, "m1024-a8")] {
+                    let label = format!("layer {sublayer}, {rows} rows, prefill_on_card={prefill_on_card}");
+                    // SAFETY: live device buffers for `ROWS` rows on an idle stream.
+                    let ran = device.run(|| unsafe {
+                        experts.enqueue_routed(phase, sublayer, rows, latent.buffer, ids.buffer, weights.buffer, out.buffer, stream.raw)
+                    });
+                    stream.drain()?;
+                    let mut launched = Vec::new();
+                    for (module, directory) in modules.iter().zip(&directories) {
+                        if !Fixture::take_exl3_launches(module)?.is_empty() {
+                            launched.push(directory.file_name().unwrap().to_string_lossy().into_owned());
+                        }
+                    }
+                    // A whole layer always prefills on the card, a paged one only when the start admitted it.
+                    if matches!(phase, UsagePhase::Prefill) && !ragged && !prefill_on_card {
+                        let refused = ran.expect_err(&label).to_string();
+                        assert!(launched.is_empty() && refused.contains("cannot launch on partial-residency layer"), "{label}: {launched:?}, {refused}");
+                        continue;
+                    }
+                    ran.with_context(|| label.clone())?;
+                    assert_eq!(launched, [format!("{int8}{}", if ragged { "-ragged" } else { "" })], "{label}");
+                }
+            }
         }
         println!("{RAN}");
         Ok(())
