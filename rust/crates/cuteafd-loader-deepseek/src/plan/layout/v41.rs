@@ -150,7 +150,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         "Spark host, wave residual and native runtime: Estimated pending qualified worker inventory; explicit rank I/O remains formula-derived.".into(),
         "Lazy graph/runtime growth is a typed post-ready reserve, not part of the ready residency claim.".into()];
     if fitq2_core {
-        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. Live qualification is pending.",
+        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. The current INT8 decode programs await live verification.",
             v41::dense_precision(launch), launch.v41_fitq2_routed(), options.fitq_decode.v41_fitq2()));
     }
     if options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding) {

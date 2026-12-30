@@ -42,7 +42,7 @@ container-name characters, [A-Za-z0-9_.-].
 DeepSeek V4.1 keys (cuteafd.config documents each): RTX_GPUS, RTX_EXPERT_LAYERS,
 CONCURRENCY, HTTP_QUEUE_DEPTH, HTTP_QUEUE_WAIT_MS, POOL_TOKENS, EMBEDDING,
 KV_POOL_SIZE, HOST_CACHE_BYTES, GPU_MEMORY_CAP, PREFIX_CACHE_ENTRIES,
-MAX_CONTEXT_TOKENS, MAX_OUTPUT_TOKENS, PREFILL_BATCH_TOKENS, SPECULATOR (dspark|off),
+MAX_CONTEXT_TOKENS, MAX_OUTPUT_TOKENS, PREFILL_BATCH_TOKENS, SPECULATOR (auto|dspark|off),
 DRAFT_LENGTH (positive integer), TP2_ATTENTION, TP2_QUERY_PROJECTION,
 TP2_OUTPUT_PROJECTION, TP2_DSPARK_EXPERTS. The former command-line spellings
 (--listen, --rtx-gpus, --concurrency, --kv-pool-size,
@@ -96,7 +96,7 @@ while [[ $# -gt 0 ]]; do
     --restart|--all|--dry-run|--total-capacity) family_args+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     --dspark|--no-dspark|--tp2-*|--no-tp2-*)
-      release_die "$1 was removed: set the configuration key instead (--set SPECULATOR=dspark|off, --set TP2_<OPTION>=on|off)" ;;
+      release_die "$1 was removed: set the configuration key instead (--set SPECULATOR=auto|dspark|off, --set TP2_<OPTION>=on|off)" ;;
     *)
       legacy="$(legacy_key "$1")" || release_die "unknown run argument: $1"
       release_die "$1 was removed: use --set $legacy=VALUE (or $legacy in the configuration)" ;;

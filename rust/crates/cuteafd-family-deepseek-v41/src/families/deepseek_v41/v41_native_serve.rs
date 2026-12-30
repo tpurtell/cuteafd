@@ -516,7 +516,7 @@ fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_pla
     if catalog.fitq2().is_some() {
         anyhow::ensure!(!args.dspark, fitq2::DSPARK_UNSUPPORTED);
         cuteafd_core::unqualified_work::warn_unqualified_work("serving", "deepseek_v41", "fitq2",
-            "V4.1 FITQ 2.0 target serving awaits generated-row fidelity and live memory reconciliation (#1535)");
+            "The current V4.1 FITQ INT8 decode programs await live verification (#1563)");
     }
     args.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
     anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,

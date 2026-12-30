@@ -3587,6 +3587,30 @@ def test_v41_fitq_restart_refuses_dspark_before_teardown(tmp_path, setting):
     assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
 
 
+@pytest.mark.parametrize("fitq,rtx,rows", [(True, 1, 128), (True, 2, 65), (False, 1, 128)])
+def test_v41_target_only_refuses_excess_decode_rows_before_teardown(tmp_path, fitq, rtx, rows):
+    config = {"model_type": "deepseek_v41"}
+    if fitq:
+        config["quantization_config"] = {"quant_method": "fitq"}
+    keys = f"RTX_GPUS={rtx}\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS={rows}\n"
+    if not fitq:
+        keys += "SPECULATOR=off\n"
+    result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)), restart=True)
+    assert result.returncode != 0 and "Lower DECODE_ROWS to 64" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
+@pytest.mark.parametrize("fitq,rtx", [(True, 1), (False, 2)])
+def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
+    config = {"model_type": "deepseek_v41"}
+    if fitq:
+        config["quantization_config"] = {"quant_method": "fitq"}
+    keys = f"RTX_GPUS={rtx}\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS=64\n"
+    result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)))
+    assert _deployment_plans(result), result.stderr
+
+
 def test_v41_fitq_tp2_zero_refused_before_teardown(tmp_path):
     config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
     keys = "RTX_GPUS=2\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\n"

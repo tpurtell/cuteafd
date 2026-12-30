@@ -2718,6 +2718,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.drafter_snapshot.is_none() && args.role.as_deref() != Some("drafter"), "--no-speculator conflicts with drafter inputs/role");
         args.speculator = "off".into();
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
+        anyhow::ensure!(!v41_fitq, fitq2::DSPARK_UNSUPPORTED);
         args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "muse_glimmer" | "qwen4_moe" | "lfm3") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
             else { default.into() };
@@ -6006,6 +6007,9 @@ mod tests {
             }
         }
         run_plan(request.clone()).unwrap();
+        let mut include = request.clone();
+        include.include_speculator = true;
+        assert_eq!(run_plan(include).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
         request.speculator = "dspark".into();
         assert_eq!(run_plan(request.clone()).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
         request.speculator = "off".into();
@@ -8566,6 +8570,9 @@ mod tests {
     fn resolved_checkpoint_ownership_matches_config_and_legacy_choices() {
         use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let dir = tempfile::tempdir().unwrap();
+        use cuteafd_loader_placement::plan::testing;
+        let config = testing::v41_exl3_config(testing::V41_EXL3_MIN);
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         for (family, key, value, expected) in [
             ("glm5_flash", "SPECULATOR", "dspark", DraftOwnership::None),
             ("glm5", "SPECULATOR", "off", DraftOwnership::None),

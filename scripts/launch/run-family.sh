@@ -2175,6 +2175,11 @@ v41_decode_lanes="$(get DECODE_LANES)"
 v41_decode_rows="$(get DECODE_ROWS)"
 [[ -z "$v41_decode_rows" || "$v41_decode_rows" == auto || "$v41_decode_rows" =~ ^[1-9][0-9]*$ ]] ||
   release_die "DECODE_ROWS must be auto or a positive integer"
+# Without drafting, V4.1's maximum concurrency and boot verify demand are both 64.
+if [[ "$SPECULATOR" == off && "$v41_decode_rows" =~ ^[0-9]+$ ]] &&
+   (( ${#v41_decode_rows} > 2 || v41_decode_rows > 64 )); then
+  release_die "V4.1 without drafting supports at most 64 decode rows. Lower DECODE_ROWS to 64 or use auto. Nothing was stopped."
+fi
 [[ -z "$v41_decode_rows" ]] || count_args+=(--decode-rows "$v41_decode_rows")
 [[ -z "$draft_length" ]] || count_args+=(--draft-length "$draft_length")
 count_args+=("${attention_precision_args[@]}")

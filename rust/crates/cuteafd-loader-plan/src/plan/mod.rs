@@ -1551,6 +1551,19 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
         scale_bytes, table_bytes, routed_operands }
 }
 
+fn v41_fitq_sizing_only(family: &str, fitq2_layout: bool, options: &PlanOptions) -> bool {
+    fitq2_layout && family == "deepseek_v41" && options.layout.is_none()
+}
+
+#[test]
+fn v41_fitq_requires_layout_for_serving() {
+    let mut options = PlanOptions::default();
+    assert!(v41_fitq_sizing_only("deepseek_v41", true, &options));
+    assert!(!v41_fitq_sizing_only("deepseek_v41", false, &options));
+    options.layout = Some(layout::LayoutOptions::default());
+    assert!(!v41_fitq_sizing_only("deepseek_v41", true, &options));
+}
+
 fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanError> {
     options.validate()?;
     let checkpoint = input.checkpoint();
@@ -1744,7 +1757,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }
     }
     // V4.1 validates installed dense and routed programs in its family layout.
-    let sizing_only = fitq2_layout && family.id() == "deepseek_v41" && options.layout.is_none();
+    let sizing_only = v41_fitq_sizing_only(family.id(), fitq2_layout, options);
     if sizing_only {
         report.runtime = Some(RuntimeStatus::Planned);
         report.hints.push(Hint {
