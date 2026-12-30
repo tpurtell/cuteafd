@@ -638,10 +638,6 @@ pub fn admit_with_boundary(
     let mut locked_pool = inputs.pool;
     locked_pool.pin_selected(target_pool_tokens);
 
-    // Conservative upper bound on activation classes bound on GPU 0 during Pass 1b dry-run
-    // (Pass 2 recomputes the exact class subset bound by `all_rtx_layers`).
-    let dry_classes = routed::classes_for_layers(cfg, &inputs.routed);
-
     struct DryCandidate {
         pinned_p: usize,
         workspace_rows: usize,
@@ -660,6 +656,10 @@ pub fn admit_with_boundary(
             } else {
                 launch.shape.most_rows()
             };
+            // Upper bound on the programs bound on GPU 0 (Pass 2 recounts them for `all_rtx_layers`). Without the online
+            // owners this pass stands only if every cached layer fills completely, and those prefill on the card.
+            let dry_classes = bank.card_classes(cfg, inputs.routed.iter().enumerate()
+                .map(|(index, &layer)| (layer, index < pinned_p || !include_online && online_mode)));
             let [ws_scratch, ws_output] =
                 bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
@@ -828,8 +828,8 @@ pub fn admit_with_boundary(
         let mut all_rtx_layers = whole_staged.clone();
         all_rtx_layers.extend(partial_staged);
         all_rtx_layers.sort_by_key(|(id, _)| *id);
-        let all_rtx_ids: Vec<usize> = all_rtx_layers.iter().map(|(id, _)| *id).collect();
-        let actual_classes = routed::classes_for_layers(cfg, &all_rtx_ids);
+        let actual_classes = bank.card_classes(cfg,
+            all_rtx_layers.iter().map(|(id, plan)| (*id, plan.runs_ws_a8_prefill())));
         let [ws_scratch, ws_output] =
             bank.card_workspace_for_rows(&actual_classes, workspace_rows)?;
         let card_workspace = [ws_scratch as u64, ws_output as u64];

@@ -7,7 +7,7 @@
 //! Shared across gated (Qwen4 MoE, GLM Flash, etc.) and ungated (NemoChonk trunk
 //! & MTP) geometries, both `InputMajor` and `N64Major` tile layouts, and both
 //! `Exact` (A16) and `Int8` (WS-A8 prefill) routed policies.
-use super::{Exl3Tp2, Exl3Tp2Weights, LanePackage, RtxSelectionPolicy, RtxShard, validate_layers};
+use super::{Exl3Tp2, Exl3Tp2Weights, LanePackage, PackageExports, RtxSelectionPolicy, RtxShard, validate_layers};
 use crate::shared::{
     experts::exl3::{
         execution::{Exl3Execution, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3WorkspaceAlign},
@@ -15,7 +15,7 @@ use crate::shared::{
     },
     memory::device::Device,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cuteafd_core::{ExpertGeometry, ExpertPackage, expert_geometry};
 use cuteafd_loader_io::Exl3Codebook;
 use cuteafd_loader_placement::{
@@ -51,7 +51,7 @@ pub fn fitq2_rtx_workspace_requests(
     policy: impl Into<RoutedPrograms>,
     tile_order: ExpertTileOrder,
 ) -> Result<[usize; 2]> {
-    packages_workspace_requests(&[(geometry, package, false)], tp, rows, policy.into(), tile_order)
+    packages_workspace_requests(&[(geometry, package, PackageExports::default())], tp, rows, policy.into(), tile_order)
 }
 
 /// [`fitq2_rtx_workspace_requests`] of a rank that binds the programs of several packages, chosen by layer: the
@@ -67,7 +67,7 @@ pub fn fitq2_rtx_packages_workspace_requests(
     lane_geometry(entries)?;
     let packages: Vec<_> = entries
         .iter()
-        .map(|entry| (entry.geometry, entry.package.as_path(), entry.ragged))
+        .map(|entry| (entry.geometry, entry.package.as_path(), entry.into()))
         .collect();
     packages_workspace_requests(&packages, tp, rows, policy.into(), tile_order)
 }
@@ -89,7 +89,7 @@ pub fn lane_geometry(entries: &[ExpertPackage]) -> Result<ExpertGeometry> {
 }
 
 fn packages_workspace_requests(
-    packages: &[(ExpertGeometry, &Path, bool)],
+    packages: &[(ExpertGeometry, &Path, PackageExports)],
     tp: usize,
     rows: usize,
     policy: RoutedPrograms,
@@ -97,10 +97,10 @@ fn packages_workspace_requests(
 ) -> Result<[usize; 2]> {
     let (geometry, _, _) = *packages.first().context("FITQ 2.0 RTX rank without an expert package")?;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    for &(geometry, package, ragged) in packages {
-        check_package_exports(geometry, package, tp, rows, policy, tile_order, ragged)?;
+    for &(geometry, package, exports) in packages {
+        check_package_exports(geometry, package, tp, rows, policy, tile_order, exports)?;
     }
-    let directories: Vec<(&Path, bool)> = packages.iter().map(|&(_, package, ragged)| (package, ragged)).collect();
+    let directories: Vec<_> = packages.iter().map(|&(_, package, exports)| (package, exports)).collect();
     Exl3Tp2::allocation_sizes_for_package_specs(
         &directories,
         geometry.hidden as usize,
@@ -113,6 +113,17 @@ fn packages_workspace_requests(
     )
 }
 
+/// Refuses a package marked decode-only that has a layer for which the card may run WS A8 prefill.
+fn check_decode_only<'l>(held: &[LanePackage], layer: impl Fn(usize) -> &'l RoutedLayerStaging) -> Result<()> {
+    for package in held.iter().filter(|package| package.exports.decode_only) {
+        if let Some(plan) = package.members.iter().map(|&member| layer(member)).find(|plan| plan.runs_ws_a8_prefill()) {
+            bail!("{}: runs INT8 prefill on the card, and {} binds its decode programs only", plan.layer_prefix,
+                package.package.display());
+        }
+    }
+    Ok(())
+}
+
 /// Every capacity record of one package against its own geometry, activation, and ragged mode.
 fn check_package_exports(
     geometry: ExpertGeometry,
@@ -121,8 +132,9 @@ fn check_package_exports(
     rows: usize,
     policy: RoutedPrograms,
     tile_order: ExpertTileOrder,
-    ragged: bool,
+    exports: PackageExports,
 ) -> Result<()> {
+    let ragged = exports.ragged;
     ensure!(
         matches!(tp, 1 | 2) && (geometry.intermediate as usize) % tp == 0,
         "RTX FITQ 2.0 routed package requires TP1 or TP2 dividing intermediate {}",
@@ -130,7 +142,7 @@ fn check_package_exports(
     );
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     let mut paths = Vec::new();
-    for capacity in policy.capacities(row_policy, rows)? {
+    for capacity in policy.package_capacities(row_policy, rows, exports.decode_only)? {
         let meta = routed_capacity_manifest_for(package, Exl3Codebook::FitqF32, capacity, policy, ragged)?;
         if geometry == ExpertGeometry::GLM5_FLASH {
             ensure!(tile_order == ExpertTileOrder::InputMajor, "GLM Flash requires input-major FITQ");
@@ -223,6 +235,7 @@ impl RtxRoutedPreflight {
             package,
             layers: layers.iter().map(|(layer, _)| *layer).collect(),
             ragged: false,
+            decode_only: false,
         };
         Self::check_packages(view, &[entry], [rank, tp], device, rows, policy, tile_order, layers, budget)
     }
@@ -247,10 +260,11 @@ impl RtxRoutedPreflight {
         let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
         ExpertPackage::check_cover(entries, &ids)?;
         let held = LanePackage::held(entries, &ids);
+        check_decode_only(&held, |member| &layers[member].1)?;
         let requests = packages_workspace_requests(
             &held
                 .iter()
-                .map(|package| (package.geometry, package.package.as_path(), package.ragged))
+                .map(|package| (package.geometry, package.package.as_path(), package.exports))
                 .collect::<Vec<_>>(),
             tp,
             rows,
@@ -274,16 +288,16 @@ impl RtxRoutedPreflight {
         let arena_bytes = staging::rank_arena_layout(device, "fitq2", &plans)?.bytes();
         for package in &held {
             let residencies: Vec<&_> = package.members.iter().map(|&member| &residencies[member]).collect();
-            for capacity in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
+            for capacity in policy.package_capacities(Exl3RowPolicy::for_geometry(geometry), rows, package.exports.decode_only)? {
                 Exl3Execution::validate_planned_residencies(
-                    &package.package.join(policy.export_for(capacity, package.ragged)),
+                    &package.package.join(policy.export_for(capacity, package.exports.ragged)),
                     &residencies,
                     package.geometry,
                 )
                 .with_context(|| {
                     format!(
                         "{family} FITQ 2.0 RTX rank {rank} {} routed program",
-                        policy.export_for(capacity, package.ragged)
+                        policy.export_for(capacity, package.exports.ragged)
                     )
                 })?;
             }
@@ -369,7 +383,7 @@ pub fn preload_fitq2_packages_modules<'a>(
             selection(policy),
             format,
             prefill,
-            entry.ragged,
+            entry.into(),
         )?);
     }
     Ok(loaded)
@@ -634,11 +648,12 @@ impl<'a> Exl3Tp2Weights<'a> {
             staged.push((plan, residency));
         }
 
+        check_decode_only(&held, |member| &staged[member].0)?;
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let actual = packages_workspace_requests(
             &held
                 .iter()
-                .map(|package| (package.geometry, package.package.as_path(), package.ragged))
+                .map(|package| (package.geometry, package.package.as_path(), package.exports))
                 .collect::<Vec<_>>(),
             world,
             max_rows,
@@ -648,12 +663,12 @@ impl<'a> Exl3Tp2Weights<'a> {
         ensure!(actual == requests, "FITQ RTX package workspace changed after admission");
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         for package in &held {
-            ensure!(package.members.iter().all(|&member| staged[member].0.is_ragged() == package.ragged),
+            ensure!(package.members.iter().all(|&member| staged[member].0.is_ragged() == package.exports.ragged),
                 "FITQ 2.0 RTX rank {rank} staged storage differs from bound package");
             let residencies: Vec<&_> = package.members.iter().map(|&member| &staged[member].1).collect();
-            for capacity in policy.capacities(row_policy, max_rows)? {
+            for capacity in policy.package_capacities(row_policy, max_rows, package.exports.decode_only)? {
                 Exl3Execution::validate_planned_residencies(
-                    &package.package.join(policy.export_for(capacity, package.ragged)),
+                    &package.package.join(policy.export_for(capacity, package.exports.ragged)),
                     &residencies,
                     package.geometry,
                 )?;
@@ -2142,6 +2157,7 @@ mod tests {
             package: package.to_owned(),
             layers: layers.to_vec(),
             ragged: false,
+            decode_only: false,
         };
         // The deployment's packages: the clamp starts at layer 54.
         let entries = [entry(plain, &plain_dir, &(3..54).collect::<Vec<_>>()), entry(clamped, &clamped_dir, &(54..78).collect::<Vec<_>>())];
@@ -2323,8 +2339,8 @@ mod tests {
         }
 
         let entries = [
-            ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![2, 4], ragged: false },
-            ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![5, 7], ragged: true },
+            ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![2, 4], ragged: false, decode_only: false },
+            ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![5, 7], ragged: true, decode_only: false },
         ];
         let single_uniform = fitq2_rtx_packages_workspace_requests(&entries[..1], 2, 1024, programs, order)?;
         let hybrid = fitq2_rtx_packages_workspace_requests(&entries, 2, 1024, programs, order)?;

@@ -1376,6 +1376,7 @@ impl Fitq2Catalog {
                 package: package.to_path_buf(),
                 layers: uniform_layers,
                 ragged: false,
+                decode_only: false,
             });
         }
         if !ragged_layers.is_empty() {
@@ -1384,6 +1385,7 @@ impl Fitq2Catalog {
                 package: package.to_path_buf(),
                 layers: ragged_layers,
                 ragged: true,
+                decode_only: false,
             });
         }
         entries
@@ -2733,6 +2735,7 @@ pub fn fitq2_package_tile_order_for(
         package: package.to_path_buf(),
         layers: vec![0],
         ragged: false,
+        decode_only: false,
     };
     fitq2_package_tile_order_for_entries(&[entry], max_rows, programs)
 }

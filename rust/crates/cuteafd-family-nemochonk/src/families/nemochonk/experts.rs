@@ -1194,6 +1194,7 @@ impl<'a> MtpExpertsBackend<'a> {
             package: package.to_path_buf(),
             layers: vec![geometry.layers as usize],
             ragged,
+            decode_only: false,
         };
         let requests = fitq2_rtx_packages_workspace_requests(&[entry], 1, max_rows, policy, tile_order)?;
         Ok(RtxWorkspace { rows: max_rows, policy, requests })
@@ -1272,6 +1273,7 @@ impl<'a> MtpExpertsBackend<'a> {
             package: package.to_path_buf(),
             layers: vec![cfg.n_layers],
             ragged: mtp_plan.is_ragged(),
+            decode_only: false,
         };
         let weights = Exl3Tp2Weights::load_fitq2_packages(
             device,

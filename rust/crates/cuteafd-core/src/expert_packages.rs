@@ -13,6 +13,9 @@ pub struct ExpertPackage {
     pub layers: Vec<usize>,
     /// Whether these layers bind the ragged (`-ragged`) sibling exports inside `package` (`#1537`).
     pub ragged: bool,
+    /// Whether a card binds the programs for decode only (#1659): none of its layers here runs FITQ WS A8 prefill, so
+    /// those programs are neither loaded nor given a workspace. The family's plan and its start set it alike.
+    pub decode_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -87,7 +90,7 @@ mod tests {
     use super::*;
 
     fn entry(geometry: ExpertGeometry, name: &str, layers: std::ops::Range<usize>) -> ExpertPackage {
-        ExpertPackage { geometry, package: name.into(), layers: layers.collect(), ragged: false }
+        ExpertPackage { geometry, package: name.into(), layers: layers.collect(), ragged: false, decode_only: false }
     }
 
     #[test]
@@ -151,12 +154,14 @@ mod tests {
             package: "rtx-tp2".into(),
             layers: vec![40, 42, 44],
             ragged: false,
+            decode_only: false,
         };
         let ragged = ExpertPackage {
             geometry: ExpertGeometry::NEMOCHONK_FLASH,
             package: "rtx-tp2".into(),
             layers: vec![5, 7, 9],
             ragged: true,
+            decode_only: false,
         };
         let both = [uniform, ragged];
         ExpertPackage::check_process(&both, ExpertGeometry::NEMOCHONK_FLASH).unwrap();

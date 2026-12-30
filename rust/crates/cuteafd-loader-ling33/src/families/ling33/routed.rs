@@ -112,6 +112,19 @@ pub fn classes_for_layers(cfg: &Ling33Config, layers: &[usize]) -> Vec<Activatio
         .collect()
 }
 
+/// `classes` with all of their programs.
+fn all_programs(classes: &[ActivationClass]) -> Vec<CardClass> {
+    classes.iter().map(|&class| CardClass { class, decode_only: false }).collect()
+}
+
+/// A class of programs a card binds, and which of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardClass {
+    pub class: ActivationClass,
+    /// Without the FITQ WS A8 prefill programs (#1659): no layer of the class on the card runs them.
+    pub decode_only: bool,
+}
+
 /// `(ep_groups, routed_tp)` for `sparks` Spark ranks (`1..=8`), via the universal `tp = gcd(N, U)` rule.
 pub fn ep_tp(sparks: usize) -> Result<(usize, usize)> {
     let split = cuteafd_core::tp_units::fitq_spark_split(sparks, GEOMETRY.intermediate as usize)
@@ -302,8 +315,33 @@ impl RoutedBank {
                     .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
                     .collect(),
                 ragged: false,
+                decode_only: false,
             })
             .collect()
+    }
+
+    /// The classes a card binds for `layers`, each given with whether the card may run WS A8 prefill on it
+    /// ([`RoutedLayerStaging::runs_ws_a8_prefill`]). The plan counts the workspace of these programs and the start binds
+    /// them. An expert cache whose layers of one class are all partial needs that class for decode only, since the
+    /// Sparks prefill them.
+    pub fn card_classes(&self, cfg: &Ling33Config, layers: impl Iterator<Item = (usize, bool)>) -> Vec<CardClass> {
+        let prefills: std::collections::BTreeMap<usize, bool> = layers.collect();
+        ActivationClass::ALL.into_iter().filter_map(|class| {
+            let mut held = prefills.iter().filter(|(&layer, _)| ActivationClass::for_layer(cfg, layer) == Some(class)).peekable();
+            held.peek()?;
+            // Programs of 16-bit prefill may run on a partial layer, so with them a package is always complete.
+            Some(CardClass { class, decode_only: self.programs.prefill.routed() && !held.any(|(_, &prefills)| prefills) })
+        }).collect()
+    }
+
+    /// [`Self::card_packages`] of a card with an expert cache that holds the staged `layers`.
+    pub fn cache_packages(&self, cfg: &Ling33Config, layers: &[(usize, RoutedLayerStaging)]) -> Vec<ExpertPackage> {
+        let classes = self.card_classes(cfg, layers.iter().map(|(layer, plan)| (*layer, plan.runs_ws_a8_prefill())));
+        let mut packages = self.card_packages(cfg);
+        for (package, class) in packages.iter_mut().zip(ActivationClass::ALL) {
+            package.decode_only = classes.iter().any(|bound| bound.class == class && bound.decode_only);
+        }
+        packages
     }
 
     /// The deployment's full list of Spark [`ExpertPackage`] entries for `rank` (`[Unclamped(4..64), Clamp10(64..72)]`).
@@ -319,6 +357,7 @@ impl RoutedBank {
                     .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
                     .collect(),
                 ragged: false,
+                decode_only: false,
             })
             .collect()
     }
@@ -364,14 +403,14 @@ impl RoutedBank {
     /// What one card's expert programs allocate when binding `classes`: `[scratch, output]`.
     /// Empty `classes` returns `[0, 0]`.
     pub fn card_workspace_for(&self, classes: &[ActivationClass]) -> Result<[usize; 2]> {
-        self.card_workspace_for_rows(classes, self.rows)
+        self.card_workspace_for_rows(&all_programs(classes), self.rows)
     }
 
     /// What one card's expert programs allocate when binding `classes` for batches of up to `rows`
     /// rows: `[scratch, output]`. Empty `classes` returns `[0, 0]`.
     pub fn card_workspace_for_rows(
         &self,
-        classes: &[ActivationClass],
+        classes: &[CardClass],
         rows: usize,
     ) -> Result<[usize; 2]> {
         if classes.is_empty() {
@@ -392,14 +431,14 @@ impl RoutedBank {
     /// (widest class) plus private allocations of every bound class via
     /// [`Exl3WorkspaceLayout::from_packages_with_align`].
     pub fn card_scratch_for(&self, classes: &[ActivationClass]) -> Result<Vec<u64>> {
-        self.card_scratch_for_rows(classes, self.rows)
+        self.card_scratch_for_rows(&all_programs(classes), self.rows)
     }
 
     /// Individual scratch allocations on one card when binding `classes` for batches of up to
     /// `rows` rows.
     pub fn card_scratch_for_rows(
         &self,
-        classes: &[ActivationClass],
+        classes: &[CardClass],
         rows: usize,
     ) -> Result<Vec<u64>> {
         if classes.is_empty() {
@@ -410,13 +449,14 @@ impl RoutedBank {
             "Ling-3.3-flash card expert rows {rows} outside 1..={}",
             self.rows
         );
-        let capacities = self
-            .programs
-            .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
         let packages: Vec<Vec<serde_json::Value>> = classes
             .iter()
-            .map(|&class| load_installed_manifests(&self.card_dir(class), &capacities, self.programs))
+            .map(|bound| {
+                let capacities =
+                    self.programs.package_capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows, bound.decode_only)?;
+                load_installed_manifests(&self.card_dir(bound.class), &capacities, self.programs)
+            })
             .collect::<Result<_>>()?;
         let refs: Vec<&[serde_json::Value]> = packages.iter().map(Vec::as_slice).collect();
         Ok(Exl3WorkspaceLayout::from_packages_with_align(&refs, true, Exl3Epilogue::Sum, align)?.requests())
