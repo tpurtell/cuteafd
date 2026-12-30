@@ -2298,7 +2298,9 @@ verify and graph replay keep their existing paths.
 
 The build-only CMake option `CUTEAFD_V41_MUL1_A8_DECODE=ON` adds INT8 routed decode programs
 for 1, 16 and 64 rows to ordinary V4.1 RTX and Spark packages. It defaults to off and requires
-a SparkInfer revision with MUL1 INT8 slots. Compact Spark layouts and dSpark keep their existing
+a SparkInfer revision with MUL1 INT8 slots. For WIP, set `CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON`
+on `./wip.sh --role both` to build both packages with EXL3 enabled. This switch is independent
+of `CUTEAFD_WIP_FITQ_A8_DECODE`. Compact Spark layouts and dSpark keep their existing
 programs. With these exports installed, set `EXL3_DECODE=rtx:int8` to run routed decode and
 verify on RTX and Sparks for up to 64 rows. Compact Spark slices are unsupported. The dense
 core and drafter stay at 16 bits. Both `auto` and `exact` keep 16-bit routed decode.

@@ -109,6 +109,14 @@ fitq_ragged="${fitq_ragged//,/;}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
+v41_mul1_a8_decode="${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}"
+case "$v41_mul1_a8_decode" in
+  OFF) ;;
+  ON)
+    [[ "$exl3_aot" == ON ]] || { echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON requires EXL3 AOT" >&2; exit 2; }
+    ;;
+  *) echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE must be ON or OFF" >&2; exit 2 ;;
+esac
 nvfp4_aot="${CUTEAFD_WIP_NVFP4_AOT:-ON}"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
 case "$audio_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_AUDIO_AOT must be ON or OFF, got: $audio_aot" >&2; exit 2 ;; esac
@@ -383,6 +391,7 @@ wip_native_key() {
     [[ "${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq2-non128-aot ON\n'
     [[ "${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}" != ON || "$vision_attention_aot" != ON ]] || printf 'fitq2-vision-aot ON\n'
     [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
+    [[ "${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}" != ON ]] || printf 'v41-mul1-a8-decode ON\n'
     [[ -z "${fitq_ragged:-}" ]] || printf 'fitq-ragged %s\n' "$(_wip_sorted_tokens "$fitq_ragged")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
@@ -485,6 +494,7 @@ cmake \
   -DCUTEAFD_FP8_MOE_BF16_FAMILIES="$bf16_families" \
   -DCUTEAFD_ENABLE_V41_NVFP4_AOT="$v41_nvfp4_aot" \
   -DCUTEAFD_HY4F_LIVE_CORE="$hy4f_live_core" \
+  -DCUTEAFD_V41_MUL1_A8_DECODE="$v41_mul1_a8_decode" \
   -DCUTEAFD_FITQ_A8_DECODE="$fitq_a8_decode" \
   -DCUTEAFD_FITQ_RAGGED="$fitq_ragged" \
   -DCUTEAFD_FITQ_DENSE_CODES="$fitq_dense_codes" \
