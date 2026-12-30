@@ -203,6 +203,29 @@ serves without.
   differ from the official checkpoint's.
 - It loads by the route of its own snapshot, pushed or from the mount, whatever the package does.
 
+Drafts do not change a reply. Checked on 2026-12-31 with the 2.60 bpw package on 1 RTX + 3 Sparks (17 expert layers on
+the RTX, build `a34db5c11b`): 16 requests at once, drafts on against off, gave the same tokens and the same 2,048 rows
+bit for bit. This held for cold prompts, for prompts resumed from the prefix cache with `PREFILL_PACKING=exact`, and with
+`DECODE_GRAPHS=off`.
+
+## FITQ 2.0 packed prompts
+
+Short prompts that arrive together share one prefill unit, and a FITQ 2.0 reply can then differ from that of the same
+prompt sent alone. The likely cause is that INT8 prefill uses other programs in wider steps
+([details](../options.md#fitq-int8-prefill)); it was not traced to a program here. Measured on the first output row of 320 prompts of about 1,100 tokens, packed in pairs against alone (same setup as above):
+
+| Place in the unit | KL, median / 95% / max | Log-prob of the best token, change in nats, median / 95% / max | Other first token |
+| --- | --- | --- | --- |
+| First | 0.0008 / 0.044 / 0.099 | 0.003 / 0.23 / 0.38 | 4 of 160 |
+| Second | 0.0004 / 0.089 / 0.146 | 0.001 / 0.28 / 0.55 | 8 of 160 |
+
+- KL is over the 1,024 most likely tokens and one bucket for the rest, so it is a lower bound.
+- A prompt sent alone twice gave the same bits each time (40 of 40).
+- The neighbour's text does not matter. With another neighbour of the same length, the saved state and the first row were
+  identical (160 of 160).
+- The official MXFP4 checkpoint gave identical first rows packed and alone (320 of 320, v9.0.0).
+- `PREFILL_PACKING=exact` prefills each prompt alone and avoids the difference.
+
 ## EXL3 fidelity
 
 The two full EXL3 quants against the published reference of official 1214, Standard-v2 generated rows (11,463 for decode,
