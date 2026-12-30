@@ -8,7 +8,8 @@
 //! - `<attention>.w_kc_t`: BF16 `[64, 512, 128]` (load-transposed `w_kc`)
 //! - `<attention>.w_vc_t`: BF16 `[64, 128, 512]` (load-transposed `w_vc`)
 //! - `inv_freq`: FP32 `[32]` once per card (M-RoPE theta `20_000_000`)
-//! - `<matrix>` and `<matrix>_scale_inv`: an FP8 matrix of the vendor's checkpoint and its block scales, as stored
+//! - `<matrix>` and `<matrix>_scale_inv`: an FP8 matrix and its block scales, as the vendor's checkpoint or a package
+//!   (KDA `f_proj` and `g_proj`) stores them
 //! - Decoded BF16 matrices (`word_embeddings`, `lm_head` without `rot_out`, `kv_a_proj_with_mqa`):
 //!   `2 * rows * cols` on device, plus peak [`Bf16Rows::host_bytes`] tracked in `decoded_host_bytes`.
 use super::{
@@ -89,7 +90,7 @@ pub struct StagedDensePrograms {
 pub struct DenseCard {
     /// Everything the card holds except routed experts and the vision tower.
     pub arena: WeightArenaLayout,
-    /// FP8 matrices of the vendor's checkpoint, cut to this card.
+    /// FP8 matrices, cut to this card.
     pub fp8: Vec<Fp8Matrix>,
     /// Bytes of the scratch that the FP8 programs share, 0 without FP8 matrices.
     pub fp8_scratch: usize,
@@ -604,6 +605,11 @@ fn check_dense_refusals(
 }
 
 impl DenseCard {
+    /// Bytes per value of the halves that two cards exchange: FP32 if an FP8 matrix is split by its inputs, BF16 otherwise.
+    pub fn half_bytes(&self) -> usize {
+        if self.fp8.iter().any(|matrix| matrix.output() == ProjectionOutput::F32) { 4 } else { 2 }
+    }
+
     /// Resolve FITQ 2.0 encoded dense scratch, 2-way INT8 decode stacks, and bound
     /// program names directly from one card's staging list (without requiring a full [`Catalog`]).
     pub fn resolve_staging(

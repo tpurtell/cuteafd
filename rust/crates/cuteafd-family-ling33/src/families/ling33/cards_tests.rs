@@ -135,59 +135,74 @@ fn check_exchange(mut rig: Rig<'_>, fp8: bool, wanted: &[usize]) -> Result<()> {
 #[test]
 fn every_fp8_matrix_runs_its_program_on_its_weights_and_scales() -> Result<()> {
     for gpus in [1, 2] {
-        on_official_cards(Setup { gpus, ..TWO }, |mut rig| {
-            let mut request = rig.request(0, 600)?;
-            for decode in [false, true] {
-                rig.record()?;
-                let rows = if decode { rig.step(&mut request, &[7], false)?; 1 } else { rig.prefill(&mut request, &text(100))?; 100 };
-                let launched = rig.all_launched()?;
-                let engine = &rig.backend.engine;
-                for (n, gpu) in engine.gpus.iter().enumerate() {
-                    let own = launched.iter().filter(|launch| launch.gpu == n && launch.name.starts_with("native_attention_")).collect::<Vec<_>>();
-                    // All parts go to one place, which is no buffer of the list.
-                    let sum = own.iter().find(|launch| launch.name.contains("_f32")).map(|launch| launch.pointers[3]);
-                    let mut expected = Vec::new();
-                    let address = |buf| rig.address_on(n, usize::from(!decode), buf);
-                    let mut parts = 0;
-                    for (at, op) in engine.list.ops.iter().enumerate().filter(|&(at, _)| engine.list.runs_on(at, n)) {
-                        let (layer, matrices) = match *op {
-                            Op::Project { layer, matrix, input, output } | Op::ProjectHalf { layer, matrix, input, output } => (layer, vec![(matrix, input, output)]),
-                            Op::ProjectStack { layer, ref matrices, input, ref outputs } =>
-                                (layer, matrices.iter().zip(outputs).map(|(&matrix, &output)| (matrix, input, output)).collect()),
-                            _ => continue,
-                        };
-                        for (matrix, input, output) in matrices {
-                            let Loaded::Fp8(weights) = gpu.weights.matrix(layer, matrix)? else {
-                                assert!(matches!(matrix, Matrix::Beta | Matrix::HeadGate), "{matrix:?} of layer {layer} is not in FP8");
-                                continue;
-                            };
-                            let [inputs, outputs] = matrix_shape(&engine.cfg, layer, matrix, gpus);
-                            let part = weights.output == ProjectionOutput::F32;
-                            let name = format!("native_attention_n{outputs}_k{inputs}_m{}{}{}", if decode { DECODE } else { 4096 }, if part { "_f32" } else { "" },
-                                if decode { "_live" } else { "_static" });
-                            // A part of the sum lands in FP32, and a half stays there until the join, which comes next on this GPU.
-                            if part { parts += 1; }
-                            if matches!(op, Op::ProjectHalf { .. }) {
-                                assert!(part);
-                                let next = (at + 1..engine.list.ops.len()).find(|&at| engine.list.runs_on(at, n)).unwrap();
-                                assert!(matches!(engine.list.ops[next], Op::Join { join: Join::Matrix { layer: of, matrix: which }, .. } if (of, which) == (layer, matrix)));
-                            }
-                            let (output, sum) = (address(output)?, sum.unwrap_or_default());
-                            assert!(!part || sum != output);
-                            expected.push((name, vec![address(input)?, weights.weight.ptr as usize, weights.scales.ptr as usize, if part { sum } else { output }]));
-                        }
+        // `o` of two KDA layers, `down` of the dense layer and of three shared experts come in parts.
+        on_official_cards(Setup { gpus, ..TWO }, |rig|
+            check_fp8_matrices(rig, gpus, |_, matrix| matches!(matrix, Matrix::Beta | Matrix::HeadGate), if gpus == 2 { 2 + 1 + 3 } else { 0 }))?;
+    }
+    Ok(())
+}
+
+/// A package with `f_proj` and `g_proj` in FP8 runs these two, and only these, with the same programs, beside a core in 16 bits
+/// or INT8. What two cards exchange stays in BF16.
+#[test]
+fn fp8_gates_of_a_package_run_the_programs_of_the_official_checkpoint() -> Result<()> {
+    let bf16 = |layer: usize, matrix: Matrix| !matches!((layer, matrix), (0 | 1, Matrix::OutGate) | (0, Matrix::Decay));
+    for policy in [Policy::Exact, Policy::Int8] {
+        for gpus in [1, 2] { on_gated_cards(Setup { gpus, ..TWO }, policy, |rig| check_fp8_matrices(rig, gpus, bf16, 0))?; }
+    }
+    on_gated_cards(TWO, Policy::Exact, |rig| check_exchange(rig, false, &[0, 1]))
+}
+
+/// `other`: the matrices that are not in FP8. `wanted`: how many on each card give a part of their product.
+fn check_fp8_matrices(mut rig: Rig<'_>, gpus: usize, other: impl Fn(usize, Matrix) -> bool, wanted: usize) -> Result<()> {
+    let mut request = rig.request(0, 600)?;
+    for decode in [false, true] {
+        rig.record()?;
+        let rows = if decode { rig.step(&mut request, &[7], false)?; 1 } else { rig.prefill(&mut request, &text(100))?; 100 };
+        let launched = rig.all_launched()?;
+        let engine = &rig.backend.engine;
+        for (n, gpu) in engine.gpus.iter().enumerate() {
+            let own = launched.iter().filter(|launch| launch.gpu == n && launch.name.starts_with("native_attention_")).collect::<Vec<_>>();
+            // All parts go to one place, which is no buffer of the list.
+            let sum = own.iter().find(|launch| launch.name.contains("_f32")).map(|launch| launch.pointers[3]);
+            let mut expected = Vec::new();
+            let address = |buf| rig.address_on(n, usize::from(!decode), buf);
+            let mut parts = 0;
+            for (at, op) in engine.list.ops.iter().enumerate().filter(|&(at, _)| engine.list.runs_on(at, n)) {
+                let (layer, matrices) = match *op {
+                    Op::Project { layer, matrix, input, output } | Op::ProjectHalf { layer, matrix, input, output } => (layer, vec![(matrix, input, output)]),
+                    Op::ProjectStack { layer, ref matrices, input, ref outputs } =>
+                        (layer, matrices.iter().zip(outputs).map(|(&matrix, &output)| (matrix, input, output)).collect()),
+                    _ => continue,
+                };
+                for (matrix, input, output) in matrices {
+                    let Loaded::Fp8(weights) = gpu.weights.matrix(layer, matrix)? else {
+                        assert!(other(layer, matrix), "{matrix:?} of layer {layer} is not in FP8");
+                        continue;
+                    };
+                    let [inputs, outputs] = matrix_shape(&engine.cfg, layer, matrix, gpus);
+                    let part = weights.output == ProjectionOutput::F32;
+                    let name = format!("native_attention_n{outputs}_k{inputs}_m{}{}{}", if decode { DECODE } else { 4096 }, if part { "_f32" } else { "" },
+                        if decode { "_live" } else { "_static" });
+                    // A part of the sum lands in FP32, and a half stays there until the join, which comes next on this GPU.
+                    if part { parts += 1; }
+                    if matches!(op, Op::ProjectHalf { .. }) {
+                        assert!(part);
+                        let next = (at + 1..engine.list.ops.len()).find(|&at| engine.list.runs_on(at, n)).unwrap();
+                        assert!(matches!(engine.list.ops[next], Op::Join { join: Join::Matrix { layer: of, matrix: which }, .. } if (of, which) == (layer, matrix)));
                     }
-                    let found = own.iter().map(|launch| (launch.name.clone(), launch.pointers[..4].to_vec())).collect::<Vec<_>>();
-                    assert_eq!(found, expected, "GPU {n} of {gpus}, decode {decode}");
-                    let scratch = own.iter().map(|launch| (launch.pointers[4], launch.scalars[0] as usize)).collect::<BTreeSet<_>>();
-                    assert_eq!(scratch.len(), 1, "one scratch and all rows: {scratch:?}");
-                    if !decode { assert_eq!(scratch.first().unwrap().1, rows); }
-                    // `o` of two KDA layers, `down` of the dense layer and of three shared experts.
-                    assert_eq!(parts, if gpus == 2 { 2 + 1 + 3 } else { 0 });
+                    let (output, sum) = (address(output)?, sum.unwrap_or_default());
+                    assert!(!part || sum != output);
+                    expected.push((name, vec![address(input)?, weights.weight.ptr as usize, weights.scales.ptr as usize, if part { sum } else { output }]));
                 }
             }
-            Ok(())
-        })?;
+            let found = own.iter().map(|launch| (launch.name.clone(), launch.pointers[..4].to_vec())).collect::<Vec<_>>();
+            assert_eq!(found, expected, "GPU {n} of {gpus}, decode {decode}");
+            let scratch = own.iter().map(|launch| (launch.pointers[4], launch.scalars[0] as usize)).collect::<BTreeSet<_>>();
+            assert_eq!(scratch.len(), 1, "one scratch and all rows: {scratch:?}");
+            if !decode { assert_eq!(scratch.first().unwrap().1, rows); }
+            assert_eq!(parts, wanted);
+        }
     }
     Ok(())
 }

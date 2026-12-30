@@ -1262,7 +1262,7 @@ const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
 /// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
 const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
-const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, ragged_experts: false, unused: None, decoded: &[
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, ragged_experts: false, block_float: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
 
 /// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
@@ -2203,5 +2203,76 @@ fn ragged_layer_threshold_95pct_boundary_and_zero_block_rank_shard() -> Result<(
     assert_eq!((e1_r0.start_blocks, e1_r0.count_blocks), (0, 0));
     assert_eq!((e1_r1.start_blocks, e1_r1.count_blocks), (0, 1));
 
+    Ok(())
+}
+
+/// An FP8 matrix as the source stores it, with partial blocks at both edges: taken with its scales by a family that opted in,
+/// and refused by name whenever a key, the scales or the feature flag say something else.
+#[test]
+fn an_exact_matrix_may_stay_in_fp8_with_block_scales() -> Result<()> {
+    const GATE: &str = "model.layers.0.attention.f_proj.weight";
+    const SCALE: &str = "model.layers.0.attention.f_proj.weight_scale_inv";
+    let forms = Forms { block_float: true, ..Forms::default() };
+    let build = |edit: &dyn Fn(&mut Value)| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = block_float_records(GATE, [320, 200], Some(5)).into_iter().map(|(name, record)| (name, 0, record)).collect::<Vec<_>>();
+        let plain = |shape: Vec<usize>| (json!({"kind":"exact","dtype":"F32","role":"norm","shape":shape}), vec![PartSpec("data", "F32", shape, Vec::new())]);
+        records.push(("few".into(), 0, plain(vec![5])));
+        let [mut second, scales] = block_float_records("second.weight", [128, 128], None);
+        second.1.0["block_float"]["scale"] = json!("second.weight_scale_inv");
+        records.extend([second, scales].map(|(name, record)| (name, 0, record)));
+        write_package(dir.path(), json!({}), records, |root| edit(root));
+        dir
+    };
+    let open = |edit: &dyn Fn(&mut Value), forms| open_package(build(edit).path(), forms);
+
+    let manifest = open(&|_| {}, forms)?;
+    let record = &manifest.records[GATE];
+    assert_eq!(record.kind, Kind::BlockFloat { scale: SCALE.into() });
+    assert_eq!((record.parts["data"].dtype.clone(), record.parts["data"].byte_length), (cuteafd_core::DType::F8E4M3, 320 * 200));
+    let scales = &manifest.records[SCALE];
+    assert_eq!((&scales.kind, &scales.shape, scales.parts["data"].byte_length), (&Kind::Exact, &vec![3, 2], 3 * 2 * 4));
+
+    // A role that asks for the matrix alone gets its scales too.
+    let dir = build(&|_| {});
+    let read = |name: &str| fs::read(dir.path().join(name)).unwrap();
+    let role = Manifest::read_role(dir.path(), forms, &read(MANIFEST), &read(INDEX), None, |name| name == GATE)?;
+    assert_eq!(role.records.keys().map(String::as_str).collect::<Vec<_>>(), [GATE, SCALE]);
+
+    let refuse = |edit: &dyn Fn(&mut Value), forms, wanted: &str| {
+        let error = format!("{:#}", open(edit, forms).expect_err(wanted));
+        assert!(error.contains(wanted), "{error}\nwithout: {wanted}");
+    };
+    refuse(&|_| {}, Forms::default(), "unsupported required_features");
+    refuse(&|root| root["meta"]["required_features"] = json!([BLOCK_FLOAT_FEATURE, "more"]), forms, "unsupported required_features");
+    refuse(&|root| root["meta"]["required_features"] = json!([]), forms, "block_float without");
+    refuse(&|root| { root["meta"].as_object_mut().unwrap().remove("required_features"); }, forms, "block_float without");
+    refuse(&|root| for name in [GATE, "second.weight"] {
+        root["tensors"][name].as_object_mut().unwrap().remove("block_float");
+    }, forms, "no record has block_float");
+    let key = |name: &'static str, value: Value| move |root: &mut Value| root["tensors"][GATE]["block_float"][name] = value.clone();
+    for (name, value, wanted) in [
+        ("format", json!("fp4"), "no program for"), ("format", json!("mxfp8"), "no program for"), ("format", Value::Null, "no program for"),
+        ("block", json!([32, 32]), "no program for"), ("block", json!([128]), "no program for"), ("block", json!(128), "no program for"),
+        ("more", json!(1), "exact keys"), ("scale", Value::Null, "must name a record"), ("scale", json!("nobody"), "nobody is no exact F32 record"),
+        // One scale too few, a record that is no exact F32, and the matrix itself.
+        ("scale", json!("few"), "few is no exact F32 record"), ("scale", json!(GATE), "is no exact F32 record"),
+    ] {
+        refuse(&key(name, value), forms, wanted);
+    }
+    for (name, field, value, wanted) in [
+        (GATE, "dtype", json!("F8_E5M2"), "no program for"), (GATE, "dtype", json!("BF16"), "no program for"),
+        (GATE, "block_float", json!("fp8"), "must be a JSON object"), (GATE, "block_float", Value::Null, "must be a JSON object"),
+        (SCALE, "dtype", json!("BF16"), "is no exact F32 record"), (SCALE, "shape", json!([3, 3]), "is no exact F32 record"),
+        (SCALE, "role", json!("norm"), "has another role or layer"), (SCALE, "layer", json!(1), "has another role or layer"),
+        (GATE, "other", json!(1), "unexpected tensor record fields"),
+    ] {
+        refuse(&|root| root["tensors"][name][field] = value.clone(), forms, wanted);
+    }
+    // Two matrices of one shape with the same scales.
+    refuse(&|root| {
+        root["tensors"]["second.weight"]["block_float"] = root["tensors"][GATE]["block_float"].clone();
+        root["tensors"]["second.weight"]["shape"] = json!([320, 200]);
+    }, forms, "shares its block scales");
     Ok(())
 }

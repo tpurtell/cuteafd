@@ -77,6 +77,13 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("thinkingmachines/Inkling-2-Small-MXFP8", &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"]),
 ];
 
+/// Whether a FITQ manifest's `required_features` leave what the fidelity tools read of it, the kinds and codes of the experts
+/// and the core, as it is. Whether the engine runs the package is its own check.
+pub(crate) fn known_fitq_features(features: &serde_json::Value) -> bool {
+    use cuteafd_loader_io::formats::fitq2::BLOCK_FLOAT_FEATURE;
+    features.as_array().is_some_and(|features| features.iter().all(|feature| feature == BLOCK_FLOAT_FEATURE))
+}
+
 pub fn official_root(model: &str) -> Option<&'static str> {
     OFFICIAL_ROOTS.iter().find(|(_, siblings)| siblings.contains(&model)).map(|(root, _)| *root)
         .or_else(|| official(model).map(|p| p.root))

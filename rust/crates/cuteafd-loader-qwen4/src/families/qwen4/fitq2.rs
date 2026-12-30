@@ -312,6 +312,10 @@ pub fn manifest_shard_inventory_sha256(
                 hasher.update([9u8]);
                 hash_str(&mut hasher, sign_in);
             }
+            Kind::BlockFloat { scale } => {
+                hasher.update([10u8]);
+                hash_str(&mut hasher, scale);
+            }
         }
         hasher.update(rec.layer.to_le_bytes());
         hash_str(&mut hasher, &rec.role);

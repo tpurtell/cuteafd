@@ -361,7 +361,7 @@ fn linear_outputs_refuse_shapes_without_whole_blocks() {
 const KV_A: &str = "model.layers.15.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
 /// What a family with these two parts names.
-const DECODED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, ragged_experts: false, unused: None, decoded: &[
+const DECODED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, ragged_experts: false, block_float: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight",
     "model.visual.pos_embed.weight",
     "model.visual.blocks.*.attn.qkv.weight",

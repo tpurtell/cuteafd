@@ -63,6 +63,10 @@ pub const FITQ2_PLAIN8_KIND: &str = "plain8";
 pub const FITQ2_PLAIN8_MARKER: u32 = 8;
 /// Feature flag required in `meta.required_features` iff `meta.ragged_expert_intermediate` is present (`FORMAT-3b.md` §1).
 pub const RAGGED_FEATURE: &str = "ragged_expert_intermediate";
+/// Feature flag in `meta.required_features` if and only if an exact record has the key `block_float` ([`Kind::BlockFloat`]).
+pub const BLOCK_FLOAT_FEATURE: &str = "exact_block_float";
+/// Rows and columns that share a scale of a [`Kind::BlockFloat`] matrix. The last block of a side may be smaller.
+pub const BLOCK_FLOAT_BLOCK: [usize; 2] = [128, 128];
 /// Kernel `ragged_map` 12-bit block-count ceiling (`n_e <= 4095`).
 pub const RAGGED_MAX_BLOCKS: usize = 4095;
 /// Kernel `ragged_map` 19-bit prefix-sum block-offset ceiling (`offset <= 2^19 - 1`, `KERNEL-DESIGN.md` §2).
@@ -137,6 +141,9 @@ impl A8Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Exact,
+    /// A matrix as its FP8 source has it: `F8_E4M3` values, times one FP32 scale per [`BLOCK_FLOAT_BLOCK`]. `scale` is the
+    /// record of the scales, an [`Kind::Exact`] one of its own.
+    BlockFloat { scale: String },
     Signs,
     Linear { marker: u32, sign_in: String },
     /// A head without output rotation (`rot_out` 1). No program runs it: [`Bf16Rows`] decodes it.
@@ -207,6 +214,8 @@ pub struct Forms {
     /// `"ragged_expert_intermediate"` and `meta.ragged_expert_intermediate` summary, `FORMAT-3b.md` §1).
     /// Fail-closed (`false`) for every family that has not opted in.
     pub ragged_experts: bool,
+    /// Exact matrices in FP8 with block scales, read as [`Kind::BlockFloat`]. The catalog of the family says which ones.
+    pub block_float: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
     /// When paired with `native_fq6_vision`, packed `fq6` `rot_out=1` vision matrices still take
     /// the native `fq6` path while non-`fq6` (e.g. `fq4`, `plain8`) or legacy `rot_out > 1`
@@ -245,6 +254,8 @@ struct Package<'a> {
     /// Input signs that a decoded matrix or non-128 native vision matrix (`rot_in=16`) links to.
     /// An H128-encoded matrix that shares them still validates `block == 128`.
     decoded_signs: BTreeSet<&'a str>,
+    /// Whether `meta.required_features` announces [`BLOCK_FLOAT_FEATURE`].
+    block_float: bool,
 }
 
 fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
@@ -281,7 +292,9 @@ impl<'a> Package<'a> {
             }
         }
         unused_signs.retain(|link| !used.contains(link));
-        Self { tensors, embedding: name("embedding"), head, forms, unused_signs, decoded_signs }
+        let block_float = root["meta"]["required_features"].as_array()
+            .is_some_and(|features| features.iter().any(|feature| feature == BLOCK_FLOAT_FEATURE));
+        Self { tensors, embedding: name("embedding"), head, forms, unused_signs, decoded_signs, block_float }
     }
 }
 #[derive(Debug, Clone)]
@@ -496,6 +509,27 @@ fn rotation(r: &Value, field: &str, size: usize) -> Result<usize> {
         .with_context(|| format!("invalid {field} for {size} values"))
 }
 
+/// The record of the scales of the exact matrix `r`, which has the key `block_float`. The only place that reads its keys.
+fn block_float_scale(r: &Value, shape: &[usize], package: &Package<'_>) -> Result<String> {
+    ensure!(package.block_float, "block_float without \"{BLOCK_FLOAT_FEATURE}\" in required_features");
+    let form = r["block_float"].as_object().context("block_float must be a JSON object")?;
+    ensure!(form.len() == 3 && ["format", "block", "scale"].iter().all(|key| form.contains_key(*key)),
+        "block_float must have exact keys [\"format\", \"block\", \"scale\"]");
+    ensure!(r["dtype"] == "F8_E4M3" && form["format"] == "fp8" && form["block"] == serde_json::json!(BLOCK_FLOAT_BLOCK),
+        "no program for {} in block_float format {} with blocks of {}", r["dtype"], form["format"], form["block"]);
+    let &[n, k] = shape else { bail!("invalid block_float shape {shape:?}") };
+    ensure!(n > 0 && k > 0, "invalid block_float shape {shape:?}");
+    let name = form["scale"].as_str().context("block_float.scale must name a record")?;
+    let (scale, [rows, columns]) = (&package.tensors[name], BLOCK_FLOAT_BLOCK);
+    // The scales lie row by row, whatever shape their record has.
+    let count = scale["shape"].as_array().and_then(|sides| sides.iter().try_fold(1u64, |count, side| count.checked_mul(side.as_u64()?)));
+    ensure!(scale["kind"] == "exact" && scale["dtype"] == "F32" && scale.get("block_float").is_none()
+        && count == Some((n.div_ceil(rows) * k.div_ceil(columns)) as u64),
+        "block_float.scale {name} is no exact F32 record with one scale per block");
+    ensure!(scale["role"] == r["role"] && scale["layer"] == r["layer"], "block_float.scale {name} has another role or layer");
+    Ok(name.to_owned())
+}
+
 type Specs<'a> = Vec<(&'static str, &'a str, Vec<usize>)>;
 fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
     let kind = r["kind"].as_str().context("missing kind")?;
@@ -506,8 +540,12 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
     let fields = r.as_object().context("expected tensor record")?;
     let (extra, kind, parts): (&[&str], _, _) = match kind {
         "exact" => (
-            &["dtype"],
-            Kind::Exact,
+            if fields.contains_key("block_float") { &["dtype", "block_float"] } else { &["dtype"] },
+            if fields.contains_key("block_float") {
+                Kind::BlockFloat { scale: block_float_scale(r, shape, package)? }
+            } else {
+                Kind::Exact
+            },
             vec![(
                 "data",
                 r["dtype"].as_str().context("missing dtype")?,
@@ -815,6 +853,7 @@ fn features(meta: &Value, forms: Forms) -> Result<bool> {
                 );
                 has_ragged = true;
             }
+            BLOCK_FLOAT_FEATURE => ensure!(forms.block_float, "unsupported required_features {v}"),
             _ => bail!("unsupported required_features {v}"),
         }
     }

@@ -9,7 +9,7 @@ use super::{
 use cuteafd_core::{Exl3RowPolicy, MlaKvLayout};
 use cuteafd_loader_io::formats::exl3_storage::{core_width, Exl3Codebook};
 use cuteafd_loader_io::formats::fitq2::{
-    fixture::{linear_extents, signs_record, write_package, PartSpec},
+    fixture::{block_float_records, linear_extents, signs_record, write_package, PartSpec},
     slots::FITQ2_CODE_LADDER,
     MANIFEST,
 };
@@ -141,6 +141,17 @@ pub fn write_stock_package(
     expert_code: fn(usize) -> &'static str,
     edit: impl Fn(&mut Value),
 ) {
+    write_gated_package(dir, dense_code, expert_code, |_| false, edit);
+}
+
+/// As [`write_stock_package`], with those of KDA `f_proj` and `g_proj` in FP8 with block scales that `fp8` names (#1666).
+pub fn write_gated_package(
+    dir: &Path,
+    dense_code: fn(&str) -> &'static str,
+    expert_code: fn(usize) -> &'static str,
+    fp8: impl Fn(&str) -> bool,
+    edit: impl Fn(&mut Value),
+) {
     let config = fitq2_config();
     let cfg = Ling33Config::from_hf(&config).unwrap();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
@@ -167,8 +178,13 @@ pub fn write_stock_package(
             }
             sign
         };
+        if tensor.forms == Forms::Bf16OrFp8 && fp8(&name) {
+            let &[n, k] = shape.as_slice() else { unreachable!("{name}") };
+            records.extend(block_float_records(&name, [n, k], None).map(|(name, record)| (name, layer, record)));
+            continue;
+        }
         let record = match (tensor.forms, tensor.role) {
-            (Forms::Bf16, _) => exact("BF16"),
+            (Forms::Bf16 | Forms::Bf16OrFp8, _) => exact("BF16"),
             (Forms::F32, _) => exact("F32"),
             (Forms::Embedding, _) => (
                 json!({"kind":"int8row","role":"embedding","shape":shape}),
@@ -2108,6 +2124,10 @@ mod tests {
             assert_eq!((placed.onboard_layers, placed.pool_tokens), (held, pool), "{case}");
             let layout = report.memory_layout.as_ref().unwrap();
             assert!(layout.notes.iter().any(|note| note.contains(&format!("untested on {cards} RTX and {sparks} Spark(s)"))), "{:?}", layout.notes);
+            // The halves of `o_proj` and `down_proj` go over in FP32: 4096 values for each of 2752 rows, in two places on each card.
+            let exchange: u64 = layout.devices.iter().flat_map(|device| &device.items).filter(|item| item.group == "TP2 peer exchange").map(|item| item.bytes).sum();
+            let halves = if cards == 2 { 2 * 2 * 2752 * 4096 * 4 } else { 0 };
+            assert!(exchange >= halves && exchange - halves <= 4096, "{case}: {exchange} for {halves}");
             // Every weight byte is on a card or a Spark once: 512 experts of three 4096 x 1280 matrices with 320 scales each.
             let experts: u64 = layout.devices.iter().flat_map(|device| &device.items).filter(|item| item.group == "routed experts" || item.group == "weight arena" && item.category == cuteafd_core::memory_layout::Category::Experts)
                 .map(|item| item.bytes).sum();
@@ -2130,6 +2150,122 @@ mod tests {
             (64, FfnActivation::SiluPostClampFp32Product { limit: 10.0 }), (71, FfnActivation::SiluPostClampFp32Product { limit: 10.0 })] {
             assert_eq!(experts.activation(layer), Some(activation), "layer {layer}");
         }
+    }
+
+    /// KDA `f_proj` and `g_proj` of a package as the vendor has them, or one layer's only (#1666): the plan charges what is
+    /// stored, the same programs as for the vendor's checkpoint run them, and all else in the plan stays.
+    #[test]
+    fn a_package_with_fp8_gates_is_charged_what_it_stores() {
+        let any = |name: &str| !name.is_empty();
+        let some = |name: &str| name.contains("layers.5.") || name == "model.layers.6.attention.g_proj.weight";
+        let build = |fp8: &dyn Fn(&str) -> bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let programs = write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_4bpw);
+            write_gated_package(dir.path(), full_dense_ladder_code, expert_code_4bpw, fp8, |_| {});
+            (dir, programs)
+        };
+        let shape = |gpus| StepShape { gpus, gpu: 0, owners: MlaOwners::ByTurns, decode_rows: 64, prefill_rows: 4096, waves: 2, context: 32768, sequences: 8 };
+        let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+        let (plain, programs) = build(&|_| false);
+        let list: Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
+        let mut with_fp8 = list.clone();
+        with_fp8["programs"].as_array_mut().unwrap().extend(fp8_programs_of(&[(8192, 4096, false), (4096, 4096, false)]));
+        let open = |dir: &tempfile::TempDir| {
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            (Catalog::open(&view).unwrap(), view)
+        };
+        let (old, old_view) = open(&plain);
+        for (fp8, count) in [(&any as &dyn Fn(&str) -> bool, 126), (&some, 3)] {
+            let (gated, _) = build(fp8);
+            let (catalog, view) = open(&gated);
+            assert_eq!(catalog.format, catalog::Format::Fitq2);
+            let names = catalog.tensors.iter().filter(|(_, tensor)| tensor.stored == Stored::Fp8).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+            assert_eq!(names.len(), count);
+            for (name, tensor) in &old.tensors {
+                if !names.contains(name) { assert_eq!(catalog.get(name).unwrap(), tensor); }
+            }
+            for gpus in [1, 2] {
+                let case = format!("{count} matrices on {gpus} cards");
+                let error = DenseCore::resolve(&catalog, &view, &list, &shape(gpus), precision).unwrap_err().to_string();
+                assert!(error.contains(&format!("_proj.weight (FP8 K4096 N{})", 8192 / gpus)) && error.contains(&format!("native_attention_n{}_k4096_m", 8192 / gpus)), "{error}");
+                let core = DenseCore::resolve(&catalog, &view, &with_fp8, &shape(gpus), precision).unwrap();
+                let before = DenseCore::resolve(&old, &old_view, &with_fp8, &shape(gpus), precision).unwrap();
+                let added = core.programs.difference(&before.programs).cloned().collect::<BTreeSet<_>>();
+                assert_eq!(added, ["m64", "m64_live", "m4096_static"].map(|stage| format!("native_attention_n{}_k4096_{stage}", 8192 / gpus)).into(), "{case}");
+                for (gpu, (card, before)) in core.cards.iter().zip(&before.cards).enumerate() {
+                    assert_eq!((card.fp8.len(), card.fp8_scratch, card.half_bytes()), (count, 256, 2), "{case}");
+                    assert_eq!((before.fp8.len(), before.fp8_scratch, before.half_bytes()), (0, 0, 2), "{case}");
+                    // The other matrices as before; only their place in the smaller file differs.
+                    let staged = |card: &DenseCard| card.staging.iter().map(|part| (part.record_name.clone(), part.marker, part.local_shape, part.output_bands.clone(), part.resident_bytes)).collect::<Vec<_>>();
+                    assert_eq!(staged(card), staged(before), "{case}");
+                    assert_eq!((&card.stacks, card.joined_bytes), (&before.stacks, before.joined_bytes), "{case}");
+                    // What the card is charged for a matrix is what is read for it.
+                    let stored = |name: &str| catalog.part(&view, name).unwrap().byte_length as usize;
+                    for (name, extent) in card.arena.views() {
+                        let matrix = name.strip_suffix("_scale_inv").unwrap_or(name);
+                        let wanted = if names.contains(matrix) { stored(name) / gpus } else { before.arena.view(name).unwrap().bytes() };
+                        assert_eq!(extent.bytes(), wanted, "{case}, card {gpu}: {name}");
+                    }
+                    assert_eq!(card.arena.views().len(), before.arena.views().len() + count);
+                    assert_eq!(before.arena.view_bytes() - card.arena.view_bytes(), count * (8192 * 4096 - 64 * 32 * 4) / gpus, "{case}");
+                }
+            }
+        }
+
+        // The planner a user calls: a layer more on the card of 1 RTX + 2 Sparks.
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let host = SimulatedHost::raptor();
+        let (gated, gated_programs) = build(&any);
+        for path in [&programs, &gated_programs] { std::fs::write(path, serde_json::to_vec(&with_fp8).unwrap()).unwrap(); }
+        let held = [(&plain, &programs), (&gated, &gated_programs)].map(|(dir, programs)| {
+            let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+            let report = input.plan(&PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(2),
+                vision: MediaMode::Auto,
+                layout: Some(LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![101_973_278_720], spark_bytes: 115 << 30,
+                    workspace_manifest: Some(programs.clone()), pool_tokens: Some(1 << 20), ..Default::default() }),
+                ..Default::default()
+            }).unwrap();
+            assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+            report.solver_placement.unwrap().onboard_layers
+        });
+        assert!(held[1] > held[0], "{held:?}");
+    }
+
+    /// What no program runs in FP8, or what names its scales in another way, is refused with its name.
+    #[test]
+    fn fp8_with_block_scales_is_for_the_gates_of_kda_only() {
+        let refuse = |fp8: &dyn Fn(&str) -> bool, edit: &dyn Fn(&mut Value), wanted: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            write_gated_package(dir.path(), |_| "fq6", |_| "fq4", fp8, edit);
+            let error = match CheckpointView::select(dir.path(), CoreView::Original) {
+                Ok(view) => Catalog::open(&view).map(|_| ()).expect_err(wanted),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains(wanted), "{error:#}\nwithout: {wanted}");
+        };
+        const GATE: &str = "model.layers.5.attention.f_proj.weight";
+        const FREE: &str = "model.layers.5.attention.g_proj.weight";
+        let gate = |name: &str| name == GATE;
+        refuse(&gate, &|root| root["meta"]["required_features"] = json!(["exact_block_float", "unheard_of"]), "unsupported required_features");
+        refuse(&gate, &|root| root["meta"]["required_features"] = json!([]), "block_float without");
+        // FP8 without the key that says where its scales are.
+        refuse(&|name| name == GATE || name == FREE, &|root| { root["tensors"][FREE].as_object_mut().unwrap().remove("block_float"); },
+            &format!("{FREE}: expected Bf16, found F8E4M3"));
+        // The scales under another name than the vendor's.
+        refuse(&gate, &|root| {
+            let tensors = root["tensors"].as_object_mut().unwrap();
+            let scales = tensors.remove(&catalog::scale_name(GATE)).unwrap();
+            tensors.insert("scales".into(), scales);
+            tensors[GATE]["block_float"]["scale"] = json!("scales");
+        }, "its block scales are in scales");
+        // Scales that belong to no matrix.
+        refuse(&gate, &|root| {
+            let mut other = root["tensors"][GATE].clone();
+            other["shape"] = json!([8192, 4096]);
+            root["tensors"].as_object_mut().unwrap().remove(GATE);
+            root["tensors"]["model.layers.5.attention.x_proj.weight"] = other;
+        }, "x_proj.weight is not a tensor of Ling-3.3-flash");
     }
 
     #[test]

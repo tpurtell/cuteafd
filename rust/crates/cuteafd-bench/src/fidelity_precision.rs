@@ -1163,7 +1163,7 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                     }
                     "required_features" => {
                         let v: Value = map.next_value()?;
-                        features_ok = v.as_array().is_some_and(Vec::is_empty);
+                        features_ok = crate::fidelity_match::known_fitq_features(&v);
                     }
                     _ => {
                         let _: IgnoredAny = map.next_value()?;

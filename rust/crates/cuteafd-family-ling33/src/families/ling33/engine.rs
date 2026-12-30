@@ -334,7 +334,7 @@ impl<'a> Engine<'a> {
         let halves = (gpus.len() == 2).then(|| {
             let library = gpus[0].stream.device.library;
             // The halves go over in BF16, those of FP8 matrices in FP32.
-            let row = cfg.hidden * if gpus.iter().any(|gpu| gpu.weights.has_fp8()) { 4 } else { 2 };
+            let row = cfg.hidden * if gpus.iter().any(|gpu| gpu.weights.has_fp8_halves()) { 4 } else { 2 };
             PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * row, plan.decode_rows * row)
         }).transpose()?;
         Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, state_rows, graphs: None, issued: Default::default(), gpus })

@@ -323,7 +323,7 @@ fn read_fitq_manifest_provenance(path: &std::path::Path) -> Result<FitqManifestP
                     }
                     "required_features" => {
                         let v: Value = map.next_value()?;
-                        out.features_ok = v.as_array().is_some_and(Vec::is_empty);
+                        out.features_ok = crate::fidelity_match::known_fitq_features(&v);
                     }
                     _ => { let _: IgnoredAny = map.next_value()?; }
                 }

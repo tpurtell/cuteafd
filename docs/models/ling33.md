@@ -40,6 +40,9 @@ before the packages were ready. Its answers and its quality don't stand for the 
 
 - The number of bits can differ from layer to layer, between the experts of a layer, and between an expert's two matrices (`gate_up` and `down`).
   The head has 8 bits. The vision matrices have 6 bits and are decoded to BF16 when they are loaded.
+- `f_proj` and `g_proj` of the 63 KDA layers are BF16 in both packages. A package may also have them as the original does, in FP8 with
+  block scales (`block_float` in the manifest, feature `exact_block_float`; #1666). They then take 4.23 GB on the cards and not 8.46 GB, and run
+  with the FP8 programs of the original. No published package has that form yet, and no hardware has run it.
 - A package needs `cuteafd.json` with its source beside FITQ's own files, and `base_model: inclusionAI/Ling-3.3-flash` with
   `base_model_relation: quantized` in its `README.md`. The quality test refuses it otherwise.
 
