@@ -2226,10 +2226,10 @@ int32_t cuteafd_vision_required(const void *spec, struct Ledger *out) {
         assert!(msg.contains("vision layer storage/depth mismatch"), "{msg}");
         assert!(!msg.contains("VISION_ATTENTION_AOT"), "{msg}");
 
-        // 7. Direct VitRuntime::load failure against missing-AOT library carries the same
-        // structured `VisionError::MissingVisionAot` variant and preserves the full FFI
-        // `Failure` -> `FailureSnapshot` -> `Native(1)` source chain on both `required_ledger`
-        // and `VitRuntime::load` (plus direct `Native(status)` from `prepare` paths).
+        // 7a. `required_ledger`, `VitRuntime::load`, and `EncoderService::start_media` all
+        // return structured `VisionError::MissingVisionAot` when `NativeVision::required` fails
+        // due to absent AOT entries, preserving the full FFI `Failure` -> `FailureSnapshot` ->
+        // `Native(1)` source chain.
         let assert_missing_aot_failure_chain = |vision_err: &VisionError, expected_lib: &Path| {
             let VisionError::MissingVisionAot(missing) = vision_err else {
                 panic!("expected VisionError::MissingVisionAot, got {vision_err:?}");
@@ -2311,21 +2311,89 @@ int32_t cuteafd_vision_required(const void *spec, struct Ledger *out) {
             "VitRuntime::load anyhow chain must retain FailureSnapshot"
         );
 
-        // Direct FFI `VisionError::Native(status)` (e.g. from `NativeVision::prepare`) is also
-        // preserved verbatim through `source()`.
-        let direct_native_err = enrich_vision_error(
-            &vision_aot_disabled_lib,
-            &ling_bf16_spec,
-            cuteafd_ffi::vision::VisionError::Native(7),
+        let start_media_err = EncoderService::start_media(
+            Some((ling_bf16_spec.clone(), 1 << 30)),
+            vision_aot_disabled_lib.clone(),
+            0,
+            None,
+            false,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_missing_aot_failure_chain(&start_media_err, &vision_aot_disabled_lib);
+        let start_media_msg = start_media_err.to_string();
+        assert!(start_media_msg.starts_with("vision native status 1"), "{start_media_msg}");
+        assert!(start_media_msg.contains("`vision_attention_d72` (head_dim=72)"), "{start_media_msg}");
+        assert!(start_media_msg.contains("CUTEAFD_WIP_VISION_ATTENTION_AOT=ON"), "{start_media_msg}");
+        assert!(!start_media_msg.contains("FITQ2_VISION_AOT"), "{start_media_msg}");
+
+        // 7b. Fixture where `cuteafd_vision_required` succeeds and `cuteafd_vision_create`
+        // (native prepare) returns a direct status while AOT entries are absent: assert both
+        // `VitRuntime::load` and `VitRuntime::prepare` preserve direct `Native(7)` in `source()`.
+        let prepare_fail_missing_aot_lib = compile(
+            "prepare_fail_missing_aot",
+            r#"
+#include <stdint.h>
+struct Ledger { uint64_t weights, scratch, blas_workspace, device_allocations, encodes; };
+int32_t cuteafd_vision_required(const void *spec, struct Ledger *out) {
+    (void)spec;
+    *out = (struct Ledger){1234, 5678, 0, 0, 0};
+    return 0;
+}
+int32_t cuteafd_vision_create(const void *spec, int32_t device, uint64_t admitted, const void *tags, void **owner) {
+    (void)spec; (void)device; (void)admitted; (void)tags;
+    *owner = (void *)0;
+    return 7;
+}
+int32_t cuteafd_vision_upload(void *owner, uint64_t off, const uint8_t *src, uint64_t n) {
+    (void)owner; (void)off; (void)src; (void)n;
+    return 0;
+}
+int32_t cuteafd_vision_encode(void *owner, const void *rgb, int32_t gh, int32_t gw, const float *lut, void *out) {
+    (void)owner; (void)rgb; (void)gh; (void)gw; (void)lut; (void)out;
+    return 0;
+}
+int32_t cuteafd_vision_get_ledger(void *owner, struct Ledger *out) {
+    (void)owner; (void)out;
+    return 0;
+}
+int32_t cuteafd_vision_attention_has_entry(int32_t dim, int32_t windowed, const char *group) {
+    (void)dim; (void)windowed; (void)group;
+    return 0;
+}
+"#,
         );
-        assert!(matches!(direct_native_err, VisionError::MissingVisionAot(_)));
-        let direct_source = std::error::Error::source(&direct_native_err)
-            .expect("MissingVisionAot must expose direct Native(status) via source()");
-        assert!(matches!(
-            direct_source.downcast_ref::<cuteafd_ffi::vision::VisionError>(),
-            Some(cuteafd_ffi::vision::VisionError::Native(7))
-        ));
-        assert!(direct_source.source().is_none());
+        for prepare_err in [
+            VitRuntime::load(ling_bf16_spec.clone(), &prepare_fail_missing_aot_lib, 0, 1 << 30)
+                .err()
+                .unwrap(),
+            VitRuntime::prepare(ling_bf16_spec.clone(), &prepare_fail_missing_aot_lib, 0, 1 << 30)
+                .err()
+                .unwrap(),
+        ] {
+            let VisionError::MissingVisionAot(ref missing) = prepare_err else {
+                panic!("expected VisionError::MissingVisionAot from prepare path, got {prepare_err:?}");
+            };
+            assert_eq!(missing.library, prepare_fail_missing_aot_lib);
+            assert!(matches!(missing.primary, cuteafd_ffi::vision::VisionError::Native(7)));
+            let msg = prepare_err.to_string();
+            assert!(msg.starts_with("vision native status 7"), "{msg}");
+            assert!(msg.contains("`vision_attention_d72` (head_dim=72)"), "{msg}");
+            assert!(msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON"), "{msg}");
+            assert!(msg.contains("CUTEAFD_WIP_VISION_ATTENTION_AOT=ON"), "{msg}");
+            assert!(!msg.contains("FITQ2_VISION_AOT"), "{msg}");
+            let source = std::error::Error::source(&prepare_err)
+                .expect("MissingVisionAot must expose direct Native(7) via source()");
+            assert!(
+                matches!(
+                    source.downcast_ref::<cuteafd_ffi::vision::VisionError>(),
+                    Some(cuteafd_ffi::vision::VisionError::Native(7))
+                ),
+                "expected FFI VisionError::Native(7), got {source:?}"
+            );
+            assert!(source.source().is_none());
+        }
 
         // 8. Success returns exact native ledger.
         let ledger = required_ledger(&ok_lib, &fq6_spec).unwrap();
