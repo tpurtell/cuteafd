@@ -510,6 +510,11 @@ pub struct PrefixCacheSource {
     unstable_tail: bool,
 }
 impl PrefixCacheSource {
+    /// Mark before a template control token that changes on a follow-up.
+    pub fn before_last_token() -> Self {
+        Self { unstable_tail: true, ..Self::default() }
+    }
+
     pub fn prompt_mark(&self, len: usize) -> usize {
         if self.unstable_tail && len > 1 { len - 1 } else { len }
     }
@@ -1622,7 +1627,7 @@ fn build_shielded(
         .with_include_usage(!streaming || include_usage), tap: tap.clone() };
     let expanded_media_probe = probe.as_ref().is_some_and(|p| !p.spec.media.is_empty() || !p.spec.audio.is_empty());
     let mut direct_literals = None;
-    let mut prefix_cache_source = PrefixCacheSource::default();
+    let mut unstable_tail = false;
     let mut glm_request = glm_request;
     let mut response_format = response_format;
     // Shield tool schemas and response_format on prompt-rendering copies only,
@@ -1918,9 +1923,8 @@ fn build_shielded(
                     .with_finish_detail(finish_detail.clone())))
             } else {
             converted.conversation.tools = prompt_tools;
-            if matches!(profile.encoding, ModelEncoding::DeepseekV41) {
-                prefix_cache_source.unstable_tail = profile.v41_turns.drops_reasoning(&converted.conversation);
-            }
+            unstable_tail = matches!(profile.encoding, ModelEncoding::DeepseekV41)
+                && profile.v41_turns.drops_reasoning(&converted.conversation);
             if !v41_isolated {
                 shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
             }
@@ -1968,6 +1972,7 @@ fn build_shielded(
     }
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
         else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
+    let prefix_cache_source = if unstable_tail { PrefixCacheSource::before_last_token() } else { PrefixCacheSource::default() };
     Ok(Built { prefix_cache_source, receipt, prompt, literal_spans, constraint, max_tokens, ignore_eos, min_tokens, sampling, stop_token_ids, processor, validator,
         work: MediaWork { images: image_sources, media: media_sources, videos, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })

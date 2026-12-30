@@ -1100,16 +1100,34 @@ mod tests {
         for reasoning in [None, Some("reason")] {
             let mut assistant = json!({"role":"assistant","content":"answer"});
             if let Some(text) = reasoning { assistant["reasoning_content"] = json!(text); }
-            let (next, end) = encode(json!({"messages":[user, assistant, {"role":"user","content":"Next?"}]}));
+            let second = json!({"messages":[user, assistant, {"role":"user","content":"Next?"}]});
+            let (next, end) = encode(second.clone());
             assert_eq!(next[mark], 128_822);
             assert_eq!(cache.lookup_reusable(&next[..end]), Some((mark, mark, &"prompt")));
             assert!(ReuseRule::V41.skipped(mark, turn.len()) < mark);
+            let mut third = second;
+            third["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant", "content":"second answer", "reasoning_content":"thinking"}),
+                json!({"role":"user", "content":"One more?"}),
+            ]);
+            let (third, third_end) = encode(third);
+            let mut second_cache = Retention::with_rule(4, ReuseRule::V41);
+            second_cache.bank_mut(SnapshotKind::Prompt).insert(&next[..end], "second");
+            assert_eq!(second_cache.lookup_reusable(&third[..third_end]), Some((end, end, &"second")));
         }
         let mut off = first.clone();
         off["thinking"] = json!({"type":"disabled"});
         let mut tools = first.clone();
         tools["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
-        for body in [off, tools] {
+        let mut no_thinking = first.clone();
+        no_thinking["enable_thinking"] = json!(false);
+        let mut required = tools.clone();
+        required["tool_choice"] = json!("required");
+        let mut unused = tools.clone();
+        unused["tool_choice"] = json!("none");
+        let (tokens, end) = encode(unused);
+        assert_eq!(end + 1, tokens.len());
+        for body in [off, tools, no_thinking, required] {
             let (tokens, end) = encode(body);
             assert_eq!(end, tokens.len());
         }
