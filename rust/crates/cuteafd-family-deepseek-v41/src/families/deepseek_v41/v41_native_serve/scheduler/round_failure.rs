@@ -106,8 +106,11 @@ pub(super) fn resets() -> u64 { RESETS.load(std::sync::atomic::Ordering::Relaxed
 
 /// Reset only after a round-wide fault; callers invoke this after both lanes
 /// drain. The callback keeps the classification and reset decision inseparable.
-pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: &anyhow::Error,
+pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: anyhow::Error,
     reset: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    // A typed request fault can carry a failed drain as context. Leave every
+    // member for terminal cleanup after the RemoteArena failure fence.
+    if error.is::<crate::shared::serve::lanes::UnprovenDrain>() { return Err(error); }
     if let Some(failure) = error.downcast_ref::<crate::shared::serve::RequestFailure>() {
         if fail_request(active, failure) { return Ok(()); }
     }
@@ -117,15 +120,14 @@ pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: &anyhow::E
             return Ok(());
         }
     }
-    fail_round(active, error);
-    reset()
+    fail_round(active, &error);
+    reset().map_err(|reset| error.context(format!("resetting expert links failed: {reset:#}")))
 }
 
-/// Take every done member out of the round and release it. A release error is
-/// logged with the request id and counted; it never stops the pass, so one bad
-/// release cannot strand the rest (today `retire_request(...)?` did).
+/// Per-request errors do not strand the remaining owners. An unproven
+/// device drain is terminal and leaves those owners pinned for quarantine.
 pub(super) fn retire_done<M: RoundMember, R: Releaser<M>>(active: &mut [Option<M>],
-    releaser: &mut R) -> RetireReport {
+    releaser: &mut R) -> anyhow::Result<RetireReport> {
     let mut report = RetireReport::default();
     for entry in active.iter_mut() {
         if !entry.as_ref().is_some_and(RoundMember::is_done) { continue; }
@@ -133,6 +135,7 @@ pub(super) fn retire_done<M: RoundMember, R: Releaser<M>>(active: &mut [Option<M
         let member = entry.take().unwrap();
         match releaser.release(member) {
             Ok(()) => report.retired += 1,
+            Err(error) if error.is::<crate::shared::serve::lanes::UnprovenDrain>() => return Err(error),
             Err(error) => {
                 report.errors += 1;
                 tracing::error!(request_id = id, %error,
@@ -140,15 +143,14 @@ pub(super) fn retire_done<M: RoundMember, R: Releaser<M>>(active: &mut [Option<M
             }
         }
     }
-    report
+    Ok(report)
 }
 
 /// RV3-4: the serve loop is exiting (a fatal `?` or the channel closed). Fail
-/// every member that is not done yet (once) and release EVERY member, so no
-/// console ticket, KV lease or draft slot outlives `serve`. Release errors are
-/// logged and counted, never returned.
+/// every member that is not done yet (once) and release drained owners.
+/// A failed device drain still interrupts release during normal shutdown.
 pub(super) fn drain_on_exit<M: RoundMember, R: Releaser<M>>(active: &mut [Option<M>],
-    releaser: &mut R, message: &str) -> RetireReport {
+    releaser: &mut R, message: &str) -> anyhow::Result<RetireReport> {
     for member in active.iter_mut().flatten() {
         if !member.is_done() { member.fail(message.into()); }
     }
@@ -406,16 +408,16 @@ pub(super) mod tests {
         let (bad, mut bo, _) = active_fixture(11, 0);
         let (c, mut co, _) = active_fixture(12, 1);
         let mut active = [Some(a), Some(bad), Some(c)];
-        let failure = anyhow::Error::new(crate::shared::serve::RequestFailure::new(11, "member shape differs"))
+        let failure = || anyhow::Error::new(crate::shared::serve::RequestFailure::new(11, "member shape differs"))
             .context("decode validation");
-        for _ in 0..2 { handle(&mut active, &failure, || panic!("request fault must not reset links")).unwrap(); }
+        for _ in 0..2 { handle(&mut active, failure(), || panic!("request fault must not reset links")).unwrap(); }
         assert!(matches!(bo.try_recv(), Ok(Err(cuteafd_api::openai::NativeFailure::Retry(message)))
             if message.contains("11") && message.contains("retry")));
         assert!(bo.try_recv().is_err());
         let mut owners = Owners { kv: HashSet::from([10, 11, 12]), draft: HashSet::from([10, 11, 12]),
             marks: HashSet::from([10, 11, 12]), released: Vec::new() };
-        assert_eq!(retire_done(&mut active, &mut owners).retired, 1);
-        assert_eq!(retire_done(&mut active, &mut owners).retired, 0);
+        assert_eq!(retire_done(&mut active, &mut owners).unwrap().retired, 1);
+        assert_eq!(retire_done(&mut active, &mut owners).unwrap().retired, 0);
         assert_eq!(owners.released, [11]);
         assert!(active[1].is_none());
         for (index, output) in [(0, &mut ao), (2, &mut co)] {
@@ -427,8 +429,8 @@ pub(super) mod tests {
             assert_eq!(bytes(output), bytes(&mut reference), "peer output is byte-identical without failing member");
             baseline.console_retire();
         }
-        assert_eq!(retire_done(&mut active, &mut owners).retired, 2);
-        assert_eq!(retire_done(&mut active, &mut owners).retired, 0);
+        assert_eq!(retire_done(&mut active, &mut owners).unwrap().retired, 2);
+        assert_eq!(retire_done(&mut active, &mut owners).unwrap().retired, 0);
         assert!(owners.kv.is_empty() && owners.draft.is_empty() && owners.marks.is_empty());
     }
 
@@ -437,11 +439,11 @@ pub(super) mod tests {
         let errors = ErrorLog::default();
         let mut active = round(3, 0, &errors);
         let mut resets = 0;
-        handle(&mut active, &fault("retained frontier download extent differs"), || { resets += 1; Ok(()) }).unwrap();
+        handle(&mut active, fault("retained frontier download extent differs"), || { resets += 1; Ok(()) }).unwrap();
         assert_eq!(resets, 1);
         assert_eq!(errors.lock().unwrap().len(), 3);
         let mut releaser = FakeReleaser { leases: leases(3), retired: 0, fail_on: None };
-        assert_eq!(retire_done(&mut active, &mut releaser).retired, 3);
+        assert_eq!(retire_done(&mut active, &mut releaser).unwrap().retired, 3);
         assert!(releaser.leases.is_empty());
     }
 
@@ -460,10 +462,27 @@ pub(super) mod tests {
             assert!(format!("{error:#}").contains("member shape differs"));
             assert!(!error.is::<RequestFailure>(), "local fault is context text, not a downcastable cause");
             let mut resets = 0;
-            handle(&mut active, &error, || { resets += 1; Ok(()) }).unwrap();
+            handle(&mut active, error, || { resets += 1; Ok(()) }).unwrap();
             assert_eq!(resets, 1);
             assert_eq!(errors.lock().unwrap().len(), 3);
         }
+    }
+
+    #[test]
+    fn failed_cleanup_does_not_retry_a_request_or_reset_links() {
+        use crate::shared::serve::{lanes, RequestFailure};
+        let (member, mut rx, _) = active_fixture(10, 0);
+        let mut active = [Some(member)];
+        let original = RequestFailure::new(10, "verification mask failed");
+        let error = lanes::after_cleanup(Err(original.into()), Err(fault("discard failed"))).unwrap_err();
+        let error = handle(&mut active, error, || panic!("unsafe reset")).unwrap_err();
+        assert!(error.is::<lanes::UnprovenDrain>() && error.is::<RequestFailure>());
+        assert!(format!("{error:#}").contains("discard failed"));
+        assert!(rx.try_recv().is_err(), "terminal drain must precede client completion");
+        assert!(!active[0].as_ref().unwrap().is_done());
+        fail_round(&mut active, &error);
+        assert!(rx.try_recv().unwrap().is_err());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -475,7 +494,7 @@ pub(super) mod tests {
         let error = runtime.block_on(LaneSet::default().join(
             async { Err(RequestFailure::new(0, "shape").into()) },
             async { Err(RequestFailure::new(1, "capacity").into()) })).unwrap_err();
-        handle(&mut active, &error, || panic!("local faults must not reset links")).unwrap();
+        handle(&mut active, error, || panic!("local faults must not reset links")).unwrap();
         assert_eq!(errors.lock().unwrap().len(), 2);
         assert!(!active[2].as_ref().unwrap().done);
     }
@@ -515,7 +534,7 @@ pub(super) mod tests {
         let mut active = round(48, 0, &errors);
         fail_round(&mut active, &fault("window batch shape differs"));
         let mut releaser = FakeReleaser { leases: leases(48), retired: 0, fail_on: None };
-        let report = retire_done(&mut active, &mut releaser);
+        let report = retire_done(&mut active, &mut releaser).unwrap();
         assert!(active.iter().all(Option::is_none), "every slot is released");
         assert_eq!(report, RetireReport { retired: 48, errors: 0 });
         assert_eq!(releaser.retired, 48);
@@ -524,12 +543,27 @@ pub(super) mod tests {
 
     /// One member's release error must not strand the other 47.
     #[test]
+    fn unproven_retirement_preserves_later_owners() {
+        use crate::shared::serve::lanes::UnprovenDrain;
+        struct FailedDrain;
+        impl Releaser<FakeMember> for FailedDrain {
+            fn release(&mut self, member: FakeMember) -> anyhow::Result<()> {
+                assert_eq!(member.id, 0);
+                Err(UnprovenDrain.into())
+            }
+        }
+        let mut active = round(2, 2, &ErrorLog::default());
+        assert!(retire_done(&mut active, &mut FailedDrain).unwrap_err().is::<UnprovenDrain>());
+        assert!(active[1].is_some());
+    }
+
+    #[test]
     fn release_error_does_not_strand_the_rest() {
         let errors: ErrorLog = Arc::new(Mutex::new(Vec::new()));
         let mut active = round(48, 0, &errors);
         fail_round(&mut active, &fault("invalid vocabulary projection rows"));
         let mut releaser = FakeReleaser { leases: leases(48), retired: 0, fail_on: Some(3) };
-        let report = retire_done(&mut active, &mut releaser);
+        let report = retire_done(&mut active, &mut releaser).unwrap();
         assert!(active.iter().all(Option::is_none), "the failing member still leaves its slot");
         assert_eq!(report, RetireReport { retired: 47, errors: 1 });
         assert_eq!(releaser.retired, 47);
@@ -545,7 +579,7 @@ pub(super) mod tests {
         fail_round(&mut active, &fault("window batch shape differs"));
         assert_eq!(errors.lock().unwrap().len(), 24, "closed clients get no error event");
         let mut releaser = FakeReleaser { leases: leases(48), retired: 0, fail_on: None };
-        let report = retire_done(&mut active, &mut releaser);
+        let report = retire_done(&mut active, &mut releaser).unwrap();
         assert!(active.iter().all(Option::is_none));
         assert_eq!(report, RetireReport { retired: 48, errors: 0 });
         assert!(releaser.leases.is_empty());
@@ -557,7 +591,7 @@ pub(super) mod tests {
         let errors: ErrorLog = Arc::new(Mutex::new(Vec::new()));
         let mut active = round(48, 24, &errors);
         let mut releaser = FakeReleaser { leases: leases(48), retired: 0, fail_on: None };
-        let report = drain_on_exit(&mut active, &mut releaser, "serve loop stopped");
+        let report = drain_on_exit(&mut active, &mut releaser, "serve loop stopped").unwrap();
         assert_eq!(errors.lock().unwrap().len(), 24, "only the not-done members are answered");
         assert!(active.iter().all(Option::is_none), "every slot is released");
         assert_eq!(report, RetireReport { retired: 48, errors: 0 });
@@ -570,7 +604,7 @@ pub(super) mod tests {
         let errors: ErrorLog = Arc::new(Mutex::new(Vec::new()));
         let mut active = round(48, 0, &errors);
         let mut releaser = FakeReleaser { leases: leases(48), retired: 0, fail_on: Some(7) };
-        let report = drain_on_exit(&mut active, &mut releaser, "serve loop stopped");
+        let report = drain_on_exit(&mut active, &mut releaser, "serve loop stopped").unwrap();
         assert_eq!(errors.lock().unwrap().len(), 48);
         assert!(active.iter().all(Option::is_none));
         assert_eq!(report, RetireReport { retired: 47, errors: 1 });
@@ -592,6 +626,11 @@ pub(super) mod tests {
         let ra_engram = source.find("requests.fail_and_drain_remote_arenas(reason);").expect("engram drain on exit");
         let ra_kv = source.find("prefixes.fail_and_drain_remote_arena(reason);").expect("kv drain on exit");
         let drain_exit = source.find("round_failure::drain_on_exit(").expect("drain_on_exit");
+        let latch = source.find("let mut result = lanes::check_drain(lib, result)").unwrap();
+        let notify = source.find("if let Some(events) = fatal_admission").unwrap();
+        let fail_active = source.find("round_failure::fail_round(&mut active").unwrap();
+        assert!(latch < rec_health && rec_health < ra_engram && ra_engram < ra_kv);
+        assert!(ra_kv < notify && ra_kv < fail_active, "both RemoteArenas must drain before client wakeup");
         assert!(
             rec_health < drain_exit && ra_engram < drain_exit && ra_kv < drain_exit,
             "terminal health record and RemoteArena drain must precede drain_on_exit so 503 and drain_ms precede client wakeup"
@@ -614,7 +653,7 @@ pub(super) mod tests {
     fn serve_admission_releases_never_propagate() {
         let source = include_str!("../scheduler.rs");
         let start = source.find(concat!("pub(super) fn ", "serve<")).expect("serve");
-        let end = start + source[start..].find(concat!("media.stop(", "requests")).expect("end of serve");
+        let end = start + source[start..].find(concat!("media.stop(", "&mut release")).expect("end of serve");
         let body = &source[start..end];
         assert!(!body.contains(concat!("release_if_present(lease)", "?")), "KV release `?` in serve");
         assert!(!body.contains(concat!("draft.release(id)", "?")), "draft release `?` in serve");

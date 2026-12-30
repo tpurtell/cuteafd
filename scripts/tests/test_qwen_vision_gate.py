@@ -487,7 +487,7 @@ def test_qwen_graph_cache_precedes_ready_and_diagnostics_bypass_capture():
     # Probed decode is served by the same graphed step as unprobed decode (#2898).
     round_ = serve[serve.index("async fn decode_round"):]
     assert "active.iter().any(|a| a.job.probe.is_some())" not in round_
-    assert "let step = engine.verify_device(&mut rows, spec, cache.pool())" in round_
+    assert "let step = engine.verify_device_async(&mut rows, spec, cache.pool()).await" in round_
     assert "Self::region(&w.select, rows * 4, rows * 4)" in engine
     assert engine.count("decode_graph::begin_capture(") == 1
     replay_start = engine.index("\n    fn replay(&self, key: GraphKey")

@@ -211,6 +211,15 @@ mod tests {
 
     #[test]
     fn failed_drain_in_shutdown_elastic_vmm_delivers_worker_error_to_clients_and_quarantines_owners() -> Result<()> {
+        check_scheduler_drain_failure(false)
+    }
+
+    #[test]
+    fn retained_prefill_quarantines_owners_and_notifies_clients_without_elastic_shutdown() -> Result<()> {
+        check_scheduler_drain_failure(true)
+    }
+
+    fn check_scheduler_drain_failure(retained_at_prefill: bool) -> Result<()> {
         let _health_guard =
             crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
         use super::super::engine::MimoPlacement;
@@ -224,7 +233,7 @@ mod tests {
         };
         use crate::shared::speculation::dflash::RingSpan;
         use crate::shared::token_io::{DeviceLogits, SelectPlacement, TokenSelector};
-        use cuteafd_api::openai::{NativeFailure, NativeRequest};
+        use cuteafd_api::openai::{InferenceChunk, NativeFailure, NativeRequest};
         use cuteafd_engine::media::{EmbeddingCache, EncodeJob, MediaAdmission, MediaKeys, RequestMedia};
         use cuteafd_engine::prefix::{
             BoxError, FamilyKvTierSpec, FamilyLayout, MarkSlot, RefPagePool, TailCopy,
@@ -268,6 +277,8 @@ mod tests {
             engine: &'e MimoEngine<'a>,
             profile: RefCell<[f64; 2]>,
             family_drops: Arc<AtomicUsize>,
+            prefill_failed: Cell<bool>,
+            shutdown_fault: Option<&'e cuteafd_ffi::native_library_lifetime_fixture::Fixture>,
             shutdown_calls: Cell<usize>,
         }
 
@@ -313,11 +324,20 @@ mod tests {
             }
             fn bind_request(&self, _: &mut MimoPlacement, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
             fn history(&self, _: &MimoPlacement) {}
-            fn require_live(&self) -> Result<()> { self.engine.require_live() }
+            fn require_live(&self) -> Result<()> {
+                self.engine.require_live()?;
+                anyhow::ensure!(!self.prefill_failed.get(), "terminal prefill failure");
+                Ok(())
+            }
             fn prefill_device(&self, _: &mut MimoPlacement, _: &[u32], _: usize, _: &RefPagePool) -> Result<Option<DeviceLogits>> {
-                // Simulate a fatal mid-step fault that leaves the engine Retained before teardown.
-                self.engine.retain_serving_storage();
-                anyhow::bail!("injected retained prefill failure")
+                // Both faults stop scheduling. Only an already retained engine
+                // fails the prefix drain during request retirement.
+                self.prefill_failed.set(true);
+                if self.shutdown_fault.is_none() {
+                    self.engine.retain_serving_storage();
+                    anyhow::bail!("injected retained prefill failure")
+                }
+                anyhow::bail!("injected prefill failure")
             }
             fn verify_device(&self, _: &mut [(&mut MimoPlacement, &[u32])], _: bool, _: &RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
             fn score_device(&self, _: &mut [(&mut MimoPlacement, &[u32])], _: &RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
@@ -335,6 +355,9 @@ mod tests {
                 family: &DropTrackedPrefix<'e, 'a>,
             ) -> Result<()> {
                 self.shutdown_calls.set(self.shutdown_calls.get() + 1);
+                if let Some(fixture) = self.shutdown_fault {
+                    fixture.peer_stream_fault(self.engine.library, self.engine.stream_of(0))?;
+                }
                 retire_serving_queues(self.engine, cache, &family.inner)
             }
         }
@@ -352,6 +375,8 @@ mod tests {
             engine: &engine,
             profile: RefCell::new([0.0; 2]),
             family_drops: Arc::clone(&family_drops),
+            prefill_failed: Cell::new(false),
+            shutdown_fault: (!retained_at_prefill).then_some(&fixture),
             shutdown_calls: Cell::new(0),
         };
 
@@ -416,11 +441,18 @@ mod tests {
             || Ok(()),
         )
         .expect_err("retained engine teardown must return Err instead of aborting");
-        assert!(
-            err.to_string().contains("injected retained prefill failure"),
-            "unexpected scheduler error: {err:#}"
-        );
-        assert_eq!(backend.shutdown_calls.get(), 1, "shutdown_elastic_vmm must invoke retire_serving_queues");
+        fixture.peer_stream_fault(&library, std::ptr::null_mut())?;
+        assert!(err.is::<crate::shared::serve::lanes::UnprovenDrain>(), "{err:#}");
+        let cause = if retained_at_prefill {
+            assert_eq!(backend.shutdown_calls.get(), 0, "unproven DMA must prevent elastic teardown");
+            assert!(format!("{err:#}").contains("MiMo engine storage retained after failed compute drain"), "{err:#}");
+            "injected retained prefill failure"
+        } else {
+            assert_eq!(backend.shutdown_calls.get(), 1, "shutdown_elastic_vmm must invoke retire_serving_queues");
+            "injected prefill failure"
+        };
+        assert_eq!(err.root_cause().to_string(), cause, "{err:#}");
+        assert!(engine.retain_queued_storage());
         assert!(library.is_quarantined_after_failed_drain(), "failed drain must quarantine NativeLibrary");
         assert_eq!(
             family_drops.load(Ordering::SeqCst),
@@ -428,16 +460,16 @@ mod tests {
             "SchedulerGpuOwners must quarantine (not drop) serving GPU owners after failed drain"
         );
 
-        // Both the in-flight request (slot 0) and the queued request (in `rx`) must receive
-        // terminal `NativeFailure::Worker` rather than a silently dropped connection.
-        for (label, rx_out) in [("in-flight", &mut rx1), ("queued", &mut rx2)] {
-            let mut saw_worker_err = false;
-            while let Ok(item) = rx_out.try_recv() {
-                if let Err(NativeFailure::Worker(_)) = item {
-                    saw_worker_err = true;
-                }
-            }
-            assert!(saw_worker_err, "{label} client did not receive NativeFailure::Worker on failed drain");
+        // Prefill retirement reports the operation failure to the admitted request.
+        // The queued request gets the scheduler's full terminal error after quarantine.
+        assert!(matches!(rx1.try_recv(), Ok(Ok(InferenceChunk::Ready { .. }))));
+        let terminal = format!("{err:#}");
+        for (label, rx_out, expected) in [("in-flight", &mut rx1, cause), ("queued", &mut rx2, terminal.as_str())] {
+            let Ok(Err(NativeFailure::Worker(message))) = rx_out.try_recv() else {
+                panic!("expected {label} client to receive a Worker error");
+            };
+            assert_eq!(message, expected, "{label} client");
+            assert!(matches!(rx_out.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
         }
         Ok(())
     }

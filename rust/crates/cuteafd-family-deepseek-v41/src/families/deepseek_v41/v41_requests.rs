@@ -534,9 +534,9 @@ impl<'a> Requests<'a> {
         Ok(ready)
     }
     pub fn abort_mark(&mut self, lane: usize) -> Result<()> {
-        let drained = self.cache.abort_mark(lane);
-        if let Some(lease) = self.prefix_leases.get_mut(lane) { *lease = None; }
-        drained
+        self.cache.abort_mark(lane)?;
+        self.prefix_leases[lane] = None;
+        Ok(())
     }
     /// Restore an exact snapshot (`saved`, its bytes in `mark`) into a fresh request whose
     /// sources hold its rows. With `prompt_end`, the restored frontier continues the encoder

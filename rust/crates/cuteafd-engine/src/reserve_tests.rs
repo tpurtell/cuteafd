@@ -621,6 +621,46 @@ fn draft_pool_headroom_is_charged_so_the_last_top_up_never_livelocks() {
     }
 }
 
+#[test]
+fn aborted_ledger_stops_before_deadlock_break_or_another_retirement() {
+    struct Abort {
+        demand: Demand<'static>,
+        room: Room,
+        failed: bool,
+    }
+    impl Ledger for Abort {
+        fn aborted(&self) -> bool { self.failed }
+        fn room(&self) -> Room { self.room }
+        fn settled(&self) -> bool { true }
+        fn demands(&self) -> (Vec<Demand<'_>>, Vec<bool>) {
+            assert!(!self.failed, "replanning after a terminal failure");
+            (vec![self.demand; 2], vec![false; 2])
+        }
+        fn grow(&mut self, _: usize, _: usize) -> bool {
+            assert!(!self.failed);
+            self.failed = true;
+            false
+        }
+        fn end(&mut self, _: usize) {
+            assert!(!self.failed, "ending a request after a terminal failure");
+            self.failed = true;
+        }
+        fn set_stalled(&mut self, _: usize, _: bool) { panic!("stall after abort"); }
+    }
+
+    // With room, the first grant fails terminally; without room, the
+    // first early termination fails. Both leave the other request alone.
+    for available in [10_000, 0] {
+        let mut p = policy(16_384, 0, 1_000, 131_072);
+        let demand = decoding(&p, 1_000, 131_072, 271, 17_340);
+        let mut ledger = Abort { demand, room: Room::uniform(available), failed: false };
+        p.round(&mut ledger);
+        assert!(ledger.failed);
+        assert_eq!((p.stats().deadlock_breaks, p.stats().refused_grants), (0, 0));
+        assert_eq!(p.stats().early_terminations, u64::from(available == 0));
+    }
+}
+
 /// A grant the pool refuses (the plan and the pool disagree) is not counted as a top-up, stalls
 /// the request for the round, and a settled pool that keeps refusing ends the largest request
 /// instead of repeating the same round forever.

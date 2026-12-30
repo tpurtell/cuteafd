@@ -91,6 +91,14 @@ pub enum PrefixError {
     ElasticVmmFailStop(String),
 }
 
+impl PrefixError {
+    /// A failed copy drain or failed rollback leaves the placement unsafe
+    /// to recycle, even when the cache has quarantined its page references.
+    pub fn requires_quarantine(&self) -> bool {
+        matches!(self, Self::Drain { .. } | Self::Rollback { .. })
+    }
+}
+
 /// Opt-in hook wired into [`PrefixCache`] when `ELASTIC_VMM=on` (`#1290` Track 5).
 ///
 /// When not installed (`None`, the default `ELASTIC_VMM=off`), `PrefixCache` and `RefPagePool`

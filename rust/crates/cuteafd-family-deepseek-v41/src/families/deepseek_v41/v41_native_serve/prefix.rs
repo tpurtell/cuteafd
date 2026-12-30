@@ -48,7 +48,7 @@ use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::prefix::{cuda_copy::range, HostCopyEngine};
 use cuteafd_engine::prefix::{
     After, BoxError, CaptureTicket, Captured, Eviction, FamilyLayout, Mark, MarkSlot, MarkStore,
-    PrefixCache, PrefixConfig, PrefixFamily, RestoreCandidate, RestoreContext, RestorePlan, ReuseRule, TailCopy,
+    PrefixCache, PrefixConfig, PrefixError, PrefixFamily, RestoreCandidate, RestoreContext, RestorePlan, ReuseRule, TailCopy,
 };
 use cuteafd_hostcache::copy::DeviceRange;
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,19 @@ impl<'r, 'a, 'w, C: DraftChain<'a>> V41Prefix<'r, 'a, 'w, C> {
         -> Self {
         let units = requests.cache().unit_capacity();
         Self { requests: RefCell::new(requests), draft: RefCell::new(draft), arena, units, lane: Cell::new(0) }
+    }
+    /// Retention misses are advisory, but a failed drain or rollback must
+    /// stop the scheduler before releasing any request bound to this bank.
+    fn prefix_result<T>(&self, result: Result<T, PrefixError>) -> Result<T> {
+        let library = self.requests.borrow().cache().prefix_library();
+        let result = result.map_err(|error| {
+            if error.requires_quarantine() {
+                anyhow::Error::new(error).context(crate::shared::serve::lanes::UnprovenDrain)
+            } else {
+                error.into()
+            }
+        });
+        crate::shared::serve::lanes::check_drain(library, result)
     }
     /// Capture lane for the next queued capture.
     pub fn on_lane(&self, lane: usize) -> &Self {
@@ -570,7 +583,7 @@ impl<'a> V41Cache<'a> {
         if released.is_empty() { return Ok(()); }
         let family = V41Prefix::new(requests, draft, &self.arenas);
         for units in released {
-            self.cache.release(&family, &units).map_err(|e| anyhow::anyhow!("{e}"))?;
+            family.prefix_result(self.cache.release(&family, &units))?;
         }
         Ok(())
     }
@@ -589,12 +602,11 @@ impl<'a> V41Cache<'a> {
         let cold = cold || !self.cache.enabled();
         let admitted = prompt.admit_prefix(&mut self.cache, &family, prefill_end, capacity, cold, None, build);
         let admitted = match admitted {
-            Ok(admitted) => admitted,
-            Err(cuteafd_engine::prefix::PrefixError::Pages(pages)) => {
+            Err(PrefixError::Pages(pages)) => {
                 return Err(crate::families::deepseek_v41::v41_compressor::SourcePoolExhausted {
                     work_index: 0, needed: pages.needed, available: pages.free }.into());
             }
-            Err(error) => return Err(anyhow::anyhow!("{error}")),
+            result => family.prefix_result(result)?,
         };
         // Hits attached their spans in restore_with. A cold retry has
         // discarded the failed attempt's state but kept the same lease.
@@ -622,7 +634,7 @@ impl<'a> V41Cache<'a> {
         let len = requests.cache().committed_end(lease)? as usize;
         let mut placement = V41Placement { units, lease, draft: None, len, plan: None };
         let family = V41Prefix::new(requests, draft, &self.arenas);
-        self.cache.extend(&family, &mut placement, rows).map_err(|e| anyhow::anyhow!("{e}"))
+        family.prefix_result(self.cache.extend(&family, &mut placement, rows))
     }
 
     /// Units a reservation may still take: free units and units only retained snapshots hold.
@@ -644,8 +656,7 @@ impl<'a> V41Cache<'a> {
         let placement = V41Placement { units, lease, draft: draft_id, len: end, plan: None };
         let after = After::from_logits(&next.logits()?, true);
         let family = V41Prefix::new(requests, draft, &self.arenas);
-        self.cache.capture_media(&family, kind, &keys[..end], media, &placement, after)
-            .map(drop).map_err(|e| anyhow::anyhow!("{e}"))
+        family.prefix_result(self.cache.capture_media(&family, kind, &keys[..end], media, &placement, after)).map(drop)
     }
     /// [`V41Cache::retain`] with its copies queued on capture lane `lane`; poll it with
     /// [`V41Cache::poll_retain`]. `Ok(false)` when nothing was queued.
@@ -662,8 +673,7 @@ impl<'a> V41Cache<'a> {
         let after = After::from_logits(&next.logits()?, true);
         let family = V41Prefix::new(requests, draft, &self.arenas);
         family.on_lane(lane);
-        match self.cache.queue_capture(&family, kind, &keys[..end], media, &placement, after)
-            .map_err(|e| anyhow::anyhow!("{e}"))? {
+        match family.prefix_result(self.cache.queue_capture(&family, kind, &keys[..end], media, &placement, after))? {
             Captured::Queued(ticket) => {
                 self.pending[lane] = Some(ticket);
                 Ok(true)
@@ -675,15 +685,17 @@ impl<'a> V41Cache<'a> {
         draft: Option<&mut DraftRuntime<'_, 'a, C>>) -> Result<bool> {
         let ticket = self.pending.get(lane).copied().flatten().context("retention is not pending")?;
         let family = V41Prefix::new(requests, draft, &self.arenas);
-        let done = self.cache.poll_capture(&family, ticket).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let done = family.prefix_result(self.cache.poll_capture(&family, ticket))?;
         if done { self.pending[lane] = None; }
         Ok(done)
     }
     pub fn abort_retain<C: DraftChain<'a>>(&mut self, lane: usize, requests: &mut Requests<'a>,
         draft: Option<&mut DraftRuntime<'_, 'a, C>>) -> Result<()> {
-        let Some(ticket) = self.pending.get_mut(lane).and_then(Option::take) else { return Ok(()) };
+        let Some(ticket) = self.pending.get(lane).copied().flatten() else { return Ok(()) };
         let family = V41Prefix::new(requests, draft, &self.arenas);
-        self.cache.abort_capture(&family, ticket).map_err(|e| anyhow::anyhow!("{e}"))
+        family.prefix_result(self.cache.abort_capture(&family, ticket))?;
+        self.pending[lane] = None;
+        Ok(())
     }
 }
 
@@ -736,6 +748,79 @@ mod tests {
         let hit = RestoreCandidate { common, snapshot_end, target_end: prompt.len(),
             resume: rule.skipped(common, snapshot_end), media: &[], saved_media: &[] };
         Some(plan(hit))
+    }
+
+    #[test]
+    fn aligned_snapshot_drain_failure_quarantines_the_live_request() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_placement::{EngramPipeline, EngramStagingShape};
+        // A failed backbone capture publishes process-wide terminal health.
+        const CHILD: &str = "CUTEAFD_V41_CAPTURE_DRAIN_CHILD";
+        let Some(mode) = std::env::var_os(CHILD) else {
+            for mode in ["mark", "capture", "abort"] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "families::deepseek_v41::v41_native_serve::prefix::tests::aligned_snapshot_drain_failure_quarantines_the_live_request", "--nocapture"])
+                    .env(CHILD, mode).output()?;
+                ensure!(output.status.success(), "{mode} failure path exited {}: {} {}",
+                    output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            }
+            return Ok(());
+        };
+        let fixture = Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        fixture.configure_memory(&lib, 0, 1 << 30)?;
+        fixture.immediate_copies(&lib)?;
+        let home = super::super::exl3_start_tests::engram_snapshot()?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(home.path())?;
+        let map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
+        // SAFETY: the fixture snapshot remains immutable and outlives requests and the pipeline.
+        let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, EngramStagingShape::new(80, 2, 1)?, 0)? };
+        let mut requests = Requests::new(&lib, pipeline, 1, [4, 4, 4, 8], usize::MAX)?;
+        requests.use_engine_pages()?;
+        let lease = requests.admit(0, 7)?;
+        let arenas = Arenas::new(Device { library: &lib, id: 0 }, None, 1)?;
+        let config = PrefixConfig { entries: 1, mark_slots: 1, keep_logits: false, min_tokens: 1 };
+        let mut cache = V41Cache::new(arenas, config, None, layout(4, false))?;
+        let family = V41Prefix::new(&mut requests, None::<&mut DraftRuntime>, &cache.arenas);
+        let placed = cache.cache.admit_cold(&family, UNIT_TOKENS, UNIT_TOKENS, |units|
+            V41Placement { units, lease, draft: None, len: 0, plan: None })?.placement;
+        // Restore one complete unit. No tail copy can mask the mark's failed drain.
+        family.bind_units(&placed, UNIT_TOKENS)?;
+        let mark = RequestMark {
+            backbone: BackboneMark { end: 512, windows: vec![(384, 512); 40] },
+            engram_position: 512, engram_recent: vec![Some(509), Some(510), Some(511)],
+        };
+        requests.restore_mark(lease, &mark, cache.arenas.target(MarkSlot(0))?, None)?;
+        let keys = (0..UNIT_TOKENS as u32).collect::<Vec<_>>();
+        let scores = RetainedScores::new(1, 1f32.to_ne_bytes().to_vec())?;
+        let result = if mode == "mark" {
+            // Observe the original failure before a higher-level rollback
+            // can attempt a second drain and mask a missing quarantine.
+            fixture.configure_pack(&lib, 0, 1)?;
+            let result = requests.capture_mark(lease, cache.arenas.target(MarkSlot(0))?);
+            assert!(result.is_err() && lib.is_quarantined_after_failed_drain());
+            assert!(cuteafd_transport::health::failure_reason().is_some_and(|s| s.contains("prefix copy drain failed")));
+            return Ok(());
+        } else if mode == "abort" {
+            assert!(cache.queue_retain(0, &mut requests, None::<&mut DraftRuntime>, SnapshotKind::Turn,
+                &keys, &[], &scores, lease, None)?);
+            fixture.configure_pack(&lib, 0, 1)?;
+            let result = cache.abort_retain(0, &mut requests, None::<&mut DraftRuntime>);
+            assert!(requests.mark_pending(0) && cache.pending[0].is_some());
+            assert_eq!(cache.stats().quarantined, 1);
+            result
+        } else {
+            fixture.configure_pack(&lib, 0, 1)?;
+            let result = cache.retain(&mut requests, None::<&mut DraftRuntime>, SnapshotKind::Prompt,
+                &keys, &[], &scores, lease, None);
+            assert!(cuteafd_transport::health::failure_reason().is_some_and(|s| s.contains("prefix copy drain failed")));
+            result
+        };
+        assert!(lib.is_quarantined_after_failed_drain());
+        assert!(result.unwrap_err().is::<crate::shared::serve::lanes::UnprovenDrain>());
+        assert_eq!(requests.release_epoch(), 0);
+        assert_eq!(cache.cache.pool().refs(placed.units[0]), 2);
+        Ok(())
     }
 
     #[test]

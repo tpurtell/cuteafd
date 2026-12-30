@@ -137,6 +137,12 @@ impl RequestImages {
 mod tests {
     use super::*;
     #[test]
+    fn rejects_audio_spans_before_installing_image_barriers() {
+        let audio = MediaSpan { start: 1, len: 1, key: cuteafd_core::AudioKey([1; 32]).into() };
+        assert!(RequestImages::from_media(&[audio]).is_err());
+    }
+
+    #[test]
     fn chunk_and_replay_masks_include_every_image_delimiter() -> Result<()> {
         let images = RequestImages::from_ranges([(63, 10), (128, 7)].into_iter())?;
         assert_eq!(

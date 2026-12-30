@@ -167,11 +167,11 @@ impl<C: EncoderClient> Media<C> {
         ready
     }
     /// Answer every waiter and release its owners (the scheduler stopped).
-    pub fn stop<'a, D: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>,
-        mut draft: Option<&mut DraftRuntime<'_, 'a, D>>) {
+    pub fn stop(&mut self, mut release: impl FnMut(CacheLease, u64)) {
         let unavailable = || cuteafd_api::openai::NativeFailure::Unavailable("vision admission stopped".into());
         for request in self.leased.iter_mut().filter_map(Option::take) {
-            request.fail(anyhow::anyhow!(unavailable()), requests, draft.as_deref_mut());
+            let _ = request.prepared.job.events.send(Err(unavailable()));
+            release(request.lease, request.id);
         }
         for prepared in self.backlog.drain(..) { let _ = prepared.request.job.events.send(Err(unavailable())); }
         let _ = self.admission.poll(|_| true);
@@ -337,6 +337,21 @@ mod tests {
         job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
         let failure = reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(1024, 4).unwrap());
         assert!(matches!(failure, cuteafd_api::openai::NativeFailure::BadRequest(_)), "{failure:?}");
+    }
+
+    #[test]
+    fn foreign_prepared_images_are_rejected_with_or_without_native_payloads() -> Result<()> {
+        use cuteafd_loader_io::media::{DecodedPixels, EncoderId, ImageFamily, ProcessorConfig, RgbImage};
+        let group = ProcessorConfig::for_family(ImageFamily::Qwen).prepare_group(
+            DecodedPixels::Rgb(RgbImage { width: 1, height: 1, data: vec![1, 2, 3] }), EncoderId([7; 32]))?;
+        for mixed in [false, true] {
+            let mut job = with_ids(vec![cuteafd_loader_io::V41_IMAGE_TOKEN_ID]);
+            if mixed { job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[1, 2, 3])?); }
+            job.media = group.images.clone();
+            let failure = reject_then_admit(job, Default::default());
+            assert!(matches!(failure, cuteafd_api::openai::NativeFailure::BadRequest(_)));
+        }
+        Ok(())
     }
 
     #[test]

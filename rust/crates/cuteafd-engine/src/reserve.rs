@@ -242,6 +242,9 @@ pub struct ReserveStats {
 /// policy plans, ended requests release their pages, and grants are applied against the pool
 /// as it then stands.
 pub trait Ledger {
+    /// A terminal error during a grant or retirement forbids further actions,
+    /// including ending a request to break a capacity deadlock.
+    fn aborted(&self) -> bool { false }
     /// Free capacity now.
     fn room(&self) -> Room;
     /// No pages come back by themselves (a queued snapshot capture): an all-stalled round is a
@@ -541,25 +544,30 @@ impl KvReserve {
             let settled = ledger.settled() && decoding == demands.len();
             let idle = settled && plan.is_empty() && refused.len() == decoding && decoding > 0;
             drop(demands);
-            if ending.is_empty() && idle {
+            let deadlock = ending.is_empty() && idle;
+            if deadlock {
                 // Every request waits for capacity and none can come back: end the largest.
                 let (demands, _) = ledger.demands();
                 let victim = (0..decoding).max_by_key(|&i| (self.potential(&demands[i]), i)).expect("decoding");
                 drop(demands);
                 ending.push(victim);
                 self.stats.deadlock_breaks += 1;
-            } else {
-                self.stats.early_terminations += ending.len() as u64;
             }
             if !ending.is_empty() {
                 ending.sort_unstable();
-                for &i in ending.iter().rev() { ledger.end(i); }
+                for &i in ending.iter().rev() {
+                    if !deadlock { self.stats.early_terminations += 1; }
+                    ledger.end(i);
+                    if ledger.aborted() { return; }
+                }
                 continue;
             }
             let mut stalled_now: Vec<usize> = refused;
             for (k, &(i, pages)) in plan.iter().enumerate() {
                 let before = held[i];
-                if ledger.grow(i, pages) {
+                let grown = ledger.grow(i, pages);
+                if ledger.aborted() { return; }
+                if grown {
                     self.stats.top_ups += 1;
                     self.stats.top_up_pages += (pages - before) as u64;
                 } else {
@@ -578,6 +586,7 @@ impl KvReserve {
                 drop(demands);
                 self.stats.deadlock_breaks += 1;
                 ledger.end(victim);
+                if ledger.aborted() { return; }
                 continue;
             }
             for i in 0..decoding {

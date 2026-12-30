@@ -58,8 +58,8 @@ impl LaneSet {
 
     /// Poll two lanes to completion. Neither is cancelled when the other fails;
     /// a failing lane stops its peers at their next boundary ([`LaneLease::run`]).
-    /// A round-wide fault outranks a request-local fault. Otherwise the first
-    /// lane's error wins; keep its peer's error as text, not a downcastable cause.
+    /// Failed drainage outranks a round fault, which outranks a request fault.
+    /// Keep the winning cause typed so the caller can quarantine its owners.
     pub async fn join(&self, first: impl Future<Output = Result<()>>, second: impl Future<Output = Result<()>>)
         -> Result<()> {
         let joined = std::pin::pin!(async { tokio::join!(first, second) });
@@ -67,7 +67,9 @@ impl LaneSet {
         match (first, second) {
             (Err(first), Err(second)) => {
                 let local = |error: &anyhow::Error| error.is::<super::RequestFailure>();
-                if local(&first) && !local(&second) {
+                if first.is::<UnprovenDrain>() {
+                    Err(first.context(format!("peer lane also failed: {second:#}")))
+                } else if second.is::<UnprovenDrain>() || (local(&first) && !local(&second)) {
                     Err(second.context(format!("peer lane also failed: {first:#}")))
                 } else if !local(&first) {
                     Err(first.context(format!("peer lane also failed: {second:#}")))
@@ -156,8 +158,44 @@ pub trait LaneCommit {
     fn abort_and_drain(&mut self) -> Result<()>;
 }
 
-/// Begin, wait (yielding to peer lanes) and publish one commit; on failure
-/// drain it first and return the original error.
+/// Marks a failure after which a scheduler must stop before resetting links,
+/// recycling a slot, or dropping storage that may still be in use.
+#[derive(Debug, thiserror::Error)]
+#[error("device or transport drainage could not be established")]
+pub struct UnprovenDrain;
+
+fn mark_unproven(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<UnprovenDrain>() { error } else { error.context(UnprovenDrain) }
+}
+
+/// Reconcile typed lane failures with lower-level stream owners, which can
+/// latch the library and return an ordinary error. Do this before any recovery
+/// or publication, even when the enclosing operation appears to have succeeded.
+pub fn check_drain<T>(library: &cuteafd_ffi::NativeLibrary, result: Result<T>) -> Result<T> {
+    if !library.is_quarantined_after_failed_drain()
+        && !result.as_ref().is_err_and(|error| error.is::<UnprovenDrain>()) {
+        return result;
+    }
+    library.quarantine_module_after_failed_drain();
+    Err(match result {
+        Err(error) => mark_unproven(error),
+        Ok(_) => UnprovenDrain.into(),
+    })
+}
+
+/// Keep the original error downcastable, including when the failed operation
+/// was request-local. Check for UnprovenDrain before any narrower recovery.
+pub fn after_cleanup(operation: Result<()>, cleanup: Result<()>) -> Result<()> {
+    let Err(cleanup) = cleanup else { return operation };
+    let error = match operation {
+        Ok(()) => cleanup,
+        Err(error) => error.context(format!("cleanup failed: {cleanup:#}")),
+    };
+    Err(mark_unproven(error))
+}
+
+/// Begin, wait (yielding to peer lanes) and publish one commit. Failure drains
+/// both halves and propagates the original fault plus any failed cleanup.
 pub async fn commit(commit: &mut impl LaneCommit) -> Result<()> {
     let result = async {
         commit.begin()?;
@@ -165,10 +203,7 @@ pub async fn commit(commit: &mut impl LaneCommit) -> Result<()> {
         commit.publish()
     }.await;
     if let Err(error) = result {
-        if let Err(cleanup) = commit.abort_and_drain() {
-            tracing::error!(%cleanup, "draining a failed lane commit");
-        }
-        return Err(error);
+        return after_cleanup(Err(error), commit.abort_and_drain());
     }
     Ok(())
 }
@@ -292,6 +327,7 @@ mod tests {
     struct Fake {
         fail_begin: bool,
         fail_publish: bool,
+        fail_drain: bool,
         polls: usize,
         log: Vec<&'static str>,
     }
@@ -312,7 +348,31 @@ mod tests {
         }
         fn abort_and_drain(&mut self) -> Result<()> {
             self.log.push("abort");
+            anyhow::ensure!(!self.fail_drain, "abort failed");
             Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_commit_drain_survives_another_lanes_round_error() {
+        for first in [false, true] {
+            for local in [false, true] {
+                let mut late = Fake { fail_publish: true, fail_drain: true, ..Fake::default() };
+                let peer = async {
+                    if local { return Err(super::super::RequestFailure::new(42, "peer verify failed").into()); }
+                    anyhow::bail!("peer verify failed")
+                };
+                let set = LaneSet::default();
+                let joined = if first { block_on(set.join(commit(&mut late), peer)) }
+                    else { block_on(set.join(peer, commit(&mut late))) };
+                let error = after_cleanup(joined, Err(anyhow::anyhow!("second cleanup failed"))).unwrap_err();
+                assert!(error.is::<UnprovenDrain>());
+                assert_eq!(format!("{error:#}").matches(&UnprovenDrain.to_string()).count(), 1);
+                assert_eq!(error.root_cause().to_string(), "publish failed");
+                assert!(format!("{error:#}").contains("abort failed"));
+                assert!(format!("{error:#}").contains("peer verify failed"));
+                assert_eq!(late.log, ["begin", "publish", "abort"]);
+            }
         }
     }
 

@@ -989,6 +989,7 @@ fn a_failed_discard_stops_admission_and_quarantines_its_pages() {
         Placement { pages, ring: 1, len: 0, ring_from: 0 }
     });
     assert!(matches!(result, Err(super::cache::PrefixError::Rollback { .. })));
+    assert!(result.as_ref().is_err_and(|error| error.requires_quarantine()));
     assert_eq!(builds.get(), 1, "no cold bind over a failed rollback");
     assert_eq!(cache.stats().quarantined, 1);
 }
@@ -1010,6 +1011,7 @@ fn failed_restore_drain_stops_admission_and_keeps_pages_quarantined() {
         Placement { pages, ring: 1, len: 0, ring_from: 0 }
     });
     assert!(matches!(result, Err(super::cache::PrefixError::Rollback { .. })));
+    assert!(result.as_ref().is_err_and(|error| error.requires_quarantine()));
     assert_eq!(builds.get(), 1);
     assert_eq!(cache.stats().quarantined, 1);
     assert!(cache.pool().free() < free);

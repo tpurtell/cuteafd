@@ -18,7 +18,7 @@ impl<'a> DsparkWindow<'a> {
     /// Copy `lease`'s ring into `destination` (`SLOT_BYTES`) synchronously; returns its end.
     pub fn capture_ring(&mut self, lease: WindowLease, destination: CuteafdDeviceBuffer) -> Result<u64> {
         let end = self.copy_ring(lease, destination, self.stream.raw)?;
-        self.synchronize()?;
+        self.synchronize().inspect_err(|_| self.stream.library.quarantine_module_after_failed_drain())?;
         Ok(end)
     }
     /// [`DsparkWindow::capture_ring`] queued on capture lane `lane`'s stream; the slot stays
@@ -65,7 +65,11 @@ impl<'a> DsparkWindow<'a> {
             )
         };
         if let Err(error) = copied {
-            unsafe { self.stream.library.cuda_stream_synchronize(stream)?; }
+            // SAFETY: the window owns this stream and the caller retains
+            // the ring and snapshot storage until the copy is settled.
+            unsafe { self.stream.library.cuda_stream_synchronize(stream) }
+                .inspect_err(|_| self.stream.library.quarantine_module_after_failed_drain())
+                .with_context(|| format!("draining partial dSpark snapshot after {error:#}"))?;
             return Err(error);
         }
         Ok(end)
@@ -107,7 +111,7 @@ mod tests {
     fn poisoned_restore_cleanup_drains_or_retains_without_abort() -> Result<()> {
         const CHILD: &str = "CUTEAFD_DSPARK_DROP_CHILD";
         let Some(mode) = std::env::var_os(CHILD) else {
-            for mode in ["recovered", "persistent"] {
+            for mode in ["recovered", "persistent", "capture"] {
                 let output = std::process::Command::new(std::env::current_exe()?)
                     .args(["--exact", "families::deepseek_v41::v41_dspark_cache::prefix::tests::poisoned_restore_cleanup_drains_or_retains_without_abort", "--nocapture"])
                     .env(CHILD, mode).output()?;
@@ -124,6 +128,13 @@ mod tests {
         let mut window = DsparkWindow::new(&lib, 1, 8, usize::MAX)?;
         let lease = window.begin_request(0, 1)?;
         let saved = DeviceAllocation::new(&lib, V41DsparkCache::SLOT_BYTES, crate::shared::memory::TEST)?;
+        if mode == "capture" {
+            window.restore_ring(lease, 63, saved.buffer)?;
+            fixture.configure_pack(&lib, 0, 1)?;
+            assert!(window.capture_ring(lease, saved.buffer).is_err());
+            assert!(lib.is_quarantined_after_failed_drain());
+            return Ok(());
+        }
         fixture.configure_pack(&lib, 0, 1)?;
         assert!(window.restore_ring(lease, 63, saved.buffer).is_err());
         if !persistent {

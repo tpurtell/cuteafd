@@ -1173,6 +1173,21 @@ fn only_the_first_prefill_slot_runs_its_head() -> Result<()> {
     Ok(())
 }
 
+/// Sparse official-layout checkpoint with the full tokenizer compression map.
+pub(super) fn engram_snapshot() -> Result<tempfile::TempDir> {
+    let home = tempfile::tempdir()?;
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(home.path());
+    let vocab_entries: String = (0..129_280usize)
+        .map(|i| if i < 99_092 { format!("\"t{i}\":{i}") } else { format!("\"T{}\":{i}", i - 99_092) })
+        .collect::<Vec<_>>()
+        .join(",");
+    std::fs::write(
+        home.path().join("tokenizer.json"),
+        format!(r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{vocab_entries}}},"unk_token":"t0"}}}}"#),
+    )?;
+    Ok(home)
+}
+
 /// Attempting to run, capture, sample, or read logits from a target head on any non-slot-0 prefill pass
 /// fails closed with the typed `MissingTargetHead` error on both 1-GPU `TargetPass` and 2-GPU `DistributedTargetPass`.
 #[test]
@@ -1207,16 +1222,7 @@ fn non_slot_zero_prefill_pass_rejects_target_head_execution_and_capture() -> Res
     for gpu in 0..2 { fixture.configure_memory(library, gpu, 64 << 30)?; }
     fixture.immediate_copies(library)?;
     fixture.extent_only(library)?;
-    let home = tempfile::tempdir()?;
-    cuteafd_loader_placement::plan::testing::write_v41_snapshot(home.path());
-    let vocab_entries: String = (0..129_280usize)
-        .map(|i| if i < 99_092 { format!("\"t{i}\":{i}") } else { format!("\"T{}\":{i}", i - 99_092) })
-        .collect::<Vec<_>>()
-        .join(",");
-    std::fs::write(
-        home.path().join("tokenizer.json"),
-        format!(r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{vocab_entries}}},"unk_token":"t0"}}}}"#),
-    )?;
+    let home = engram_snapshot()?;
     let catalog = &read_official_v41_catalog(home.path())?;
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let devices = [0, 1].map(|id| Device { library, id });
