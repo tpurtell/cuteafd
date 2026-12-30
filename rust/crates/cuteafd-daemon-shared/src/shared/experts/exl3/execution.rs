@@ -450,7 +450,7 @@ const RAGGED_OFFSET_SHIFT: u32 = 12;
 const RAGGED_MAX_OFFSET: usize = (1 << 19) - 1;
 
 /// Whether a resident FITQ 2.0 slot layer carries a ragged per-expert width map (`"ragged_map"`).
-pub(super) fn residency_is_ragged(layout: &cuteafd_loader_placement::V41Exl3Residency) -> bool {
+pub(crate) fn residency_is_ragged(layout: &cuteafd_loader_placement::V41Exl3Residency) -> bool {
     layout.buffers.iter().any(|buffer| buffer.name == "ragged_map")
 }
 

@@ -175,8 +175,12 @@ ecology in six languages. No row is recorded user traffic, and the gain of `on` 
   names the Spark, and new requests got a 503. The server has to be started again.
 
 Nano (no FITQ 2.0 package was at hand), other Spark counts and 16-bit expert programs have not been measured with paging.
-Launches with Nano or another Spark count warn. Packages with compact ragged layers (both 3.4-bit packages) are refused
-with `static` and `on`.
+Launches with Nano or another Spark count warn.
+
+Both 3.4-bit packages store 15 of their 36 expert layers compactly, because so many neurons were removed there. `static` and
+`on` page the other 21 layers. The compact ones stay whole on the Sparks. As they are the first 15 layers,
+`RTX_EXPERT_LAYERS=15` puts them whole on the card instead; the KV pool then needs a fixed `POOL_TOKENS`, or it takes the
+rest of the card. Paging has not been measured with these packages yet, so launches warn.
 
 ## Images
 

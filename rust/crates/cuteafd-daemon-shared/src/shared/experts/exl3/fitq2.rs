@@ -152,11 +152,13 @@ pub fn verify_fitq2_layer_identity(
         ensure!(plan.is_ragged() == summary.is_some_and(|s| s.uses_ragged_storage()),
             "{}: FITQ ragged storage disagrees with the checkpoint", plan.layer_prefix);
         if let Some(summary) = summary {
-            ensure!(summary.full_intermediate() == plan.global_intermediate && !plan.is_partial_residency(),
+            ensure!(summary.full_intermediate() == plan.global_intermediate
+                && !(plan.is_ragged() && plan.is_partial_residency()),
                 "{}: wrong full intermediate width or partial ragged residency", plan.layer_prefix);
             let experts = global.into_iter().collect::<Vec<_>>();
             for p in &plan.projections {
-                let expert = experts[p.expert];
+                // A partial plan names its experts by their global number.
+                let expert = if plan.is_partial_residency() { p.expert } else { experts[p.expert] };
                 let blocks = summary.expert_blocks(expert).context("missing ragged expert count")?;
                 let shard = cuteafd_loader_io::formats::fitq2::RaggedExpertShard::for_expert(
                     blocks, expert, plan.world, plan.rank,

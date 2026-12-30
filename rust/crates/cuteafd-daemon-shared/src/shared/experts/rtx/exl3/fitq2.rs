@@ -1016,6 +1016,23 @@ pub mod fixture {
         Ok(())
     }
 
+    /// Write the `-ragged` sibling of every export `programs` run for steps of up to `rows` rows.
+    pub fn write_ragged_siblings(root: &Path, geometry: ExpertGeometry, programs: RoutedPrograms, rows: usize) -> Result<()> {
+        for capacity in programs.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
+            let uniform = std::fs::read(root.join(programs.export_for(capacity, false)).join("v41_exl3.json"))?;
+            let mut doc: serde_json::Value = serde_json::from_slice(&uniform)?;
+            doc["ragged"] = true.into();
+            if capacity <= Exl3Prefill::DECODE_ROWS {
+                doc["tile"] = serde_json::json!([64, 128, 64, 128]);
+            }
+            doc["objects"][0]["pointer_slots"].as_array_mut().context("pointer_slots")?.push("ragged_map_ptr".into());
+            let dir = root.join(programs.export_for(capacity, true));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+        }
+        Ok(())
+    }
+
     /// Write a full FITQ 2.0 slot package (`m<c>`, optional `m<c>-c6`, optional `m<c>-a8`)
     /// using SparkInfer `f59acd76fc8f`-exact buffer sizes.
     #[allow(clippy::too_many_arguments)]
@@ -2299,28 +2316,11 @@ mod tests {
             tmp.path(), geom, 2, SlotClass::M, order, [12, 0], "fp32", &caps, false, false,
         )?;
         // Emit sibling `-ragged` manifests alongside the uniform exports in the same package dir.
-        let mut uniform_docs = Vec::new();
-        let mut ragged_docs = Vec::new();
-        for &cap in &caps {
-            let uniform_name = programs.export_for(cap, false);
-            let ragged_name = programs.export_for(cap, true);
-            let raw = std::fs::read(tmp.path().join(&uniform_name).join("v41_exl3.json"))?;
-            let uniform_doc: serde_json::Value = serde_json::from_slice(&raw)?;
-            let mut ragged_doc = uniform_doc.clone();
-            ragged_doc["ragged"] = true.into();
-            if cap <= 128 {
-                ragged_doc["tile"] = serde_json::json!([64, 128, 64, 128]);
-            }
-            ragged_doc["objects"][0]["pointer_slots"]
-                .as_array_mut()
-                .unwrap()
-                .push("ragged_map_ptr".into());
-            let rdir = tmp.path().join(&ragged_name);
-            std::fs::create_dir_all(&rdir)?;
-            std::fs::write(rdir.join("v41_exl3.json"), serde_json::to_vec(&ragged_doc)?)?;
-            uniform_docs.push(uniform_doc);
-            ragged_docs.push(ragged_doc);
-        }
+        fixture::write_ragged_siblings(tmp.path(), geom, programs, 1024)?;
+        let docs = |ragged: bool| caps.iter().map(|&cap| {
+            Ok(serde_json::from_slice(&std::fs::read(tmp.path().join(programs.export_for(cap, ragged)).join("v41_exl3.json"))?)?)
+        }).collect::<Result<Vec<serde_json::Value>>>();
+        let (uniform_docs, ragged_docs) = (docs(false)?, docs(true)?);
 
         let entries = [
             ExpertPackage { geometry: geom, package: tmp.path().to_path_buf(), layers: vec![2, 4], ragged: false },

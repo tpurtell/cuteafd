@@ -430,6 +430,8 @@ pub struct PartialCacheContract {
 pub enum PartialCacheFallback {
     /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
     AllLayersOnCards,
+    /// Every layer the Sparks hold is stored compactly, and those are never cached expert by expert (#1646).
+    OnlyCompactLayers,
     /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
     CardVramShortfall { detail: String },
     /// One or more Sparks lacked capacity for the remote expert layers plus online export buffers.
@@ -2523,7 +2525,11 @@ fn classify_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
 /// - `Static` / `On`: runs exact 2-pass discovery -> `P_min` -> zero-partial dry-run -> balanced
 ///   ungated (`ClampedRelu2`) startup fill convergence (`other_bytes == 0`), failing closed on
 ///   unsupported topologies/formats/speculation and filtering complete layers out of online
-///   swapping (`253152d6ee`).
+///   swapping (`253152d6ee`). Compact layers of a ragged package stay whole: on the Sparks, or on the
+///   card when they are among the first layers and the Sparks are too small for all (#1646).
+///
+/// `rtx_workspace_for(rows, compact)` sizes the card's expert workspace: the uniform programs, and with `compact` the
+/// ragged ones as well.
 #[allow(clippy::too_many_arguments)]
 pub fn admit_with_boundary(
     cfg: &NemoChonkConfig,
@@ -2534,7 +2540,7 @@ pub fn admit_with_boundary(
     budgets: Vec<p::Budget>,
     tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     swap: &ExpertSwapOptions,
-    rtx_workspace_for_rows: impl Fn(usize) -> anyhow::Result<workspace::RtxExpertWorkspace>,
+    rtx_workspace_for: impl Fn(usize, bool) -> anyhow::Result<workspace::RtxExpertWorkspace>,
 ) -> anyhow::Result<AdmittedFitq2Boundary> {
     use anyhow::{ensure, Context as _};
     use cuteafd_core::expert_cache::{StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER};
@@ -2584,11 +2590,6 @@ pub fn admit_with_boundary(
     ensure!(
         inv.routed_backend.is_exl3(),
         "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires a native FITQ 2.0 checkpoint"
-    );
-    ensure!(
-        !catalog.is_ragged && view.fitq2().is_none_or(|m| m.ragged.is_none()),
-        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} does not yet support ragged FITQ 2.0 checkpoints; \
-         use EXPERT_SWAP_BOUNDARY=off"
     );
     // NemoChonk FITQ 2.0 `catalog.routed` is unconditionally `SlotPrograms` (slot-ABI).
     if online_mode {
@@ -2735,8 +2736,12 @@ pub fn admit_with_boundary(
             } else {
                 most_rows
             };
-            let rtx_workspace = rtx_workspace_for_rows(workspace_rows)?;
-            let remote_count = inv.routed.len() - pinned_p;
+            let (pinned, remote) = inv.routed.split_at(pinned_p);
+            let rtx_workspace = rtx_workspace_for(workspace_rows, pinned.iter().any(|l| l.is_ragged))?;
+            let paged_count = remote.iter().filter(|l| !l.is_ragged).count();
+            if paged_count == 0 {
+                return Ok((None, Some(PartialCacheFallback::OnlyCompactLayers)));
+            }
             // CRITICAL: NemoChonk routed experts run in latent space (`expert_latent_dim`),
             // and are UNGATED (`ClampedRelu2`: 2 projections `w1`/`w2`, NO `gate`, `gated = false`).
             let mut split = Fitq2SplitWorkSizing::compute(
@@ -2744,7 +2749,7 @@ pub fn admit_with_boundary(
                 cfg.moe.expert_latent_dim,
                 cfg.moe.num_experts_per_tok,
                 cfg.moe.num_experts,
-                remote_count,
+                paged_count,
             )?;
             if splits_prefill {
                 split = split.with_prefill(
@@ -2752,7 +2757,7 @@ pub fn admit_with_boundary(
                     usize::try_from(settings.prefill.waves)?,
                     cfg.moe.expert_latent_dim,
                     cfg.moe.num_experts_per_tok,
-                    remote_count,
+                    paged_count,
                 )?;
             }
             let online_sizing = if include_online {
@@ -2776,10 +2781,10 @@ pub fn admit_with_boundary(
                     false,
                     inv.sparks,
                     spark_split.tp,
-                    remote_count,
+                    paged_count,
                 )?;
                 Some(if splits_prefill {
-                    sizing.with_prefill_bitsets(cfg.moe.num_experts, remote_count)?
+                    sizing.with_prefill_bitsets(cfg.moe.num_experts, paged_count)?
                 } else {
                     sizing
                 })
@@ -2991,24 +2996,30 @@ pub fn admit_with_boundary(
                     sizing,
                     expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
                 });
-                let spark_pool = spark_pool::SparkPool::complete(
-                    cfg, inv, &plan, &layer_specs, swap.ranking.as_ref(),
-                )?;
-                // The current loader must have full backing on every rank. Never
-                // publish a proposed card-only assignment as confirmed ownership.
-                let caps = (0..inv.sparks)
-                    .map(|rank| {
-                        let id = format!("nemochonk.spark{rank}.experts.{pinned_p}");
-                        solved.facts.allocations.iter().find(|a| a.id == id)
-                            .map(|a| a.bytes).with_context(|| format!("missing {id}"))
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                let complete = spark_pool.propose(&caps)?;
-                ensure!(
-                    complete.card_only.is_empty()
-                        && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
-                    "NemoChonk Spark expert charges must match complete backing"
-                );
+                // The pool prices full-width slots; it does not cover packages with compact layers yet (#1646).
+                let spark_pool = if inv.routed.iter().any(|l| l.is_ragged) {
+                    None
+                } else {
+                    let pool = spark_pool::SparkPool::complete(
+                        cfg, inv, &plan, &layer_specs, swap.ranking.as_ref(),
+                    )?;
+                    // The current loader must have full backing on every rank. Never
+                    // publish a proposed card-only assignment as confirmed ownership.
+                    let caps = (0..inv.sparks)
+                        .map(|rank| {
+                            let id = format!("nemochonk.spark{rank}.experts.{pinned_p}");
+                            solved.facts.allocations.iter().find(|a| a.id == id)
+                                .map(|a| a.bytes).with_context(|| format!("missing {id}"))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let complete = pool.propose(&caps)?;
+                    ensure!(
+                        complete.card_only.is_empty()
+                            && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
+                        "NemoChonk Spark expert charges must match complete backing"
+                    );
+                    Some(pool)
+                };
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
                 return Ok(AdmittedFitq2Boundary {
                     settings: pass2_settings,
@@ -3016,7 +3027,7 @@ pub fn admit_with_boundary(
                     no_onboard,
                     encoder,
                     placement,
-                    spark_pool: Some(spark_pool),
+                    spark_pool,
                     partial_expert_cache: Some(Fitq2PartialCacheAdmission {
                         plan,
                         rtx_layers: all_rtx_layers,

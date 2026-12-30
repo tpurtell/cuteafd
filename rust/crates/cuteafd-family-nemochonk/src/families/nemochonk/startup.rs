@@ -1546,9 +1546,6 @@ pub(super) fn with_runtime<T>(
                     "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {tile_order:?}"
                 );
             }
-            let pkg = trunk_exl3_pkg
-                .as_deref()
-                .context("NemoChonk FITQ 2.0 expert paging requires RTX package directory")?;
             let routed_progs = routed_programs(&resolved);
             let admitted = admit_requested_expert_swap(&mut resolved, requested_swap, |swap| recipe::admit_with_boundary(
                 cfg,
@@ -1559,10 +1556,15 @@ pub(super) fn with_runtime<T>(
                 solve_budgets.clone(),
                 tile_order,
                 swap,
-                |ws_rows| {
-                    let ws = RoutedExperts::plan_trunk_fitq2_workspace(
-                        pkg,
-                        geom,
+                |ws_rows, compact| {
+                    let entries: Vec<_> = trunk_fitq2_entries
+                        .iter()
+                        .flatten()
+                        .filter(|entry| compact || !entry.ragged)
+                        .cloned()
+                        .collect();
+                    let ws = RoutedExperts::plan_trunk_fitq2_packages_workspace(
+                        &entries,
                         1,
                         ws_rows,
                         routed_progs,
@@ -1950,9 +1952,10 @@ pub(super) fn with_runtime<T>(
                 let (tile_order, _) = trunk_fitq2_plan.context(
                     "NemoChonk FITQ 2.0 partial cache requires Option-C tile order",
                 )?;
-                let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
-                    pkg,
-                    geom,
+                let card_sublayers: Vec<usize> = cache.rtx_layers.iter().map(|&(sublayer, _)| sublayer).collect();
+                let entries = fitq2_cat.trunk_expert_packages(cfg, pkg, &card_sublayers);
+                let workspace = RoutedExperts::plan_trunk_fitq2_packages_workspace(
+                    &entries,
                     1,
                     cache.workspace_rows,
                     routed_programs(&resolved),
@@ -1962,9 +1965,10 @@ pub(super) fn with_runtime<T>(
                 let selected_preloaded = preloaded_trunk_exl3[0]
                     .take()
                     .map(|mods| {
-                        Exl3Tp2::select_preloaded_modules(
+                        Exl3Tp2::select_preloaded_modules_for_packages(
                             mods,
-                            pkg,
+                            &entries,
+                            &card_sublayers,
                             cache.workspace_rows,
                             geom,
                             rtx_selection,
@@ -1979,7 +1983,6 @@ pub(super) fn with_runtime<T>(
                     cfg,
                     fitq2_cat,
                     view,
-                    geom,
                     pkg,
                     cache,
                     workspace,
@@ -2486,12 +2489,18 @@ pub(super) fn serve(
                 for warning in cell.unmeasured() {
                     warning.emit();
                 }
+                let compact_layers = checkpoint
+                    .view
+                    .as_ref()
+                    .and_then(|view| view.fitq2()?.ragged.as_ref())
+                    .is_some_and(|ragged| ragged.has_ragged_layers());
                 if let Some(warning) = fitq2::expert_swap_unqualified_warning(
                     cell.cfg,
                     runtime.resolved.expert_swap_boundary,
                     runtime.resolved.ranks(),
                     args.peers.len(),
                     runtime.resolved.mtp > 0,
+                    compact_layers,
                 ) {
                     warning.emit();
                 }
@@ -6436,7 +6445,7 @@ mod tests {
                     budget_bytes: Some(1024),
                     ranking: None,
                 },
-                |rows| {
+                |rows, _| {
                     workspace::rtx_exl3_workspace_parts_for_backend(
                         &cfg,
                         cfg.moe.expert_hidden_dim as u64,
@@ -6512,7 +6521,7 @@ mod tests {
                     budget_bytes: None,
                     ranking: None,
                 },
-                |rows| {
+                |rows, _| {
                     workspace::rtx_exl3_workspace_parts_for_backend(
                         &cfg,
                         cfg.moe.expert_hidden_dim as u64,
@@ -6557,7 +6566,7 @@ mod tests {
                         make_budgets(),
                         ExpertTileOrder::InputMajor,
                         &recipe::ExpertSwapOptions { budget_bytes, ..swap.clone() },
-                        |rows| {
+                        |rows, _| {
                             workspace::rtx_exl3_workspace_parts_for_backend(
                                 &cfg,
                                 cfg.moe.expert_hidden_dim as u64,
@@ -6584,7 +6593,7 @@ mod tests {
                 budgets[0].baseline = p::Baseline::Sampled { free, phase: p::Phase::Load, source: "test".into() };
                 admit_requested_expert_swap(resolved, swap, |swap| recipe::admit_with_boundary(
                     &cfg, &cat, &view, &inv, settings, budgets, ExpertTileOrder::InputMajor, swap,
-                    |rows| workspace::rtx_exl3_workspace_parts_for_backend(
+                    |rows, _| workspace::rtx_exl3_workspace_parts_for_backend(
                         &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64, &inv.routed_backend,
                         cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
                     ),

@@ -1794,7 +1794,7 @@ pub fn plan_core_exact_staging(
 
 /// Expert paging cells measured on hardware under `#1575` with NemoChonk-Flash on exactly 1 RTX PRO
 /// 6000, by Spark count: `static` and `on`, each with and without MTP. Every other cell keeps its
-/// `[UNQUALIFIED_WORK]` warning.
+/// `[UNQUALIFIED_WORK]` warning, and so do packages with compact layers (#1646).
 const QUALIFIED_FLASH_EXPERT_SWAP_SPARKS: &[usize] = &[2, 4];
 /// Expert MLP width of NemoChonk-Flash (Nano: 4096).
 const FLASH_EXPERT_HIDDEN_DIM: usize = 7168;
@@ -1807,25 +1807,28 @@ pub fn expert_swap_unqualified_warning(
     rtx: usize,
     sparks: usize,
     mtp: bool,
+    compact_layers: bool,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     let flash = cfg.moe.expert_hidden_dim == FLASH_EXPERT_HIDDEN_DIM;
-    let measured = flash && rtx == 1 && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks);
+    let measured = flash && !compact_layers && rtx == 1 && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks);
     if !boundary.is_enabled() || measured {
         return None;
     }
     let size = if flash { "flash" } else { "nano" };
     let suffix = if mtp { "+mtp" } else { "" };
+    let layers = if compact_layers { "/compact-layers" } else { "" };
     Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         "nemochonk",
-        format!("boundary={boundary}/{size}/{rtx}xRTX+{sparks}xSpark{suffix}"),
+        format!("boundary={boundary}/{size}/{rtx}xRTX+{sparks}xSpark{suffix}{layers}"),
         "NemoChonk EXPERT_SWAP_BOUNDARY is implemented under #1574; this cell has no live GPU qualification (#1575)",
     ))
 }
 
 /// Deterministic startup fill specs for NemoChonk FITQ 2.0 (`#1520` Step 2 / `#1574`):
 /// every trunk routed MoE sublayer (`layers.{sublayer}`, ungated `ClampedRelu2` 2-projection
-/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order.
+/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order. Compact layers of a ragged
+/// package are left out: they are never cached expert by expert (#1646).
 /// Header-only (zero weight reads).
 pub fn startup_fill_specs(
     cfg: &NemoChonkConfig,
@@ -1835,10 +1838,11 @@ pub fn startup_fill_specs(
     rank: usize,
 ) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
     use cuteafd_core::expert_cache::PRIORITY_TIER_STANDARD;
-    ensure!(
-        view.fitq2().is_none_or(|m| m.ragged.is_none()),
-        "NemoChonk EXPERT_SWAP_BOUNDARY does not yet support ragged FITQ 2.0 checkpoints; use EXPERT_SWAP_BOUNDARY=off"
-    );
+    let compact = |prefix: &str| {
+        view.fitq2()
+            .and_then(|manifest| manifest.ragged_layer(prefix))
+            .is_some_and(io_fitq2::RaggedLayerSummary::uses_ragged_storage)
+    };
     let layers: Vec<(usize, String, u8, bool)> = cfg
         .moe_blocks()
         .into_iter()
@@ -1851,6 +1855,7 @@ pub fn startup_fill_specs(
                 pinned_sublayers.contains(&sub),
             )
         })
+        .filter(|(_, prefix, ..)| !compact(prefix))
         .collect();
     let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
         view, &layers, world, rank,
@@ -3860,11 +3865,11 @@ pub fn verify_fitq2_program_bank_with_partial(
         );
         let expected_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
-        let active_modes = if req.onboard_layers > 0 {
-            catalog.trunk_ragged_modes(cfg, req.onboard_layers)
-        } else {
-            vec![false]
-        };
+        let mut active_modes = catalog.trunk_ragged_modes(cfg, req.onboard_layers);
+        // Layers cached expert by expert run the uniform programs, whatever the whole layers need.
+        if rtx_partial_rows.is_some() && !active_modes.contains(&false) {
+            active_modes.insert(0, false);
+        }
         for ragged in active_modes {
             for cap in programs.capacities(row_policy, max_rows)? {
                 let export_name = programs.export_for(cap, ragged);

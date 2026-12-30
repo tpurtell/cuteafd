@@ -796,17 +796,20 @@ mod tests {
         }
         for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
             for (sparks, mtp) in [(2, false), (2, true), (4, false), (4, true)] {
-                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, sparks, mtp);
+                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, sparks, mtp, false);
                 assert!(warning.is_none(), "measured Flash cell: {warning:?}");
-                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 2, sparks, mtp)
+                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, sparks, mtp, true)
+                    .expect("no package with compact layers has been measured");
+                assert!(format!("{warning:?}").contains("/compact-layers"), "{warning:?}");
+                let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 2, sparks, mtp, false)
                     .expect("no 2 RTX cell has been measured");
                 assert!(format!("{warning:?}").contains(&format!("/2xRTX+{sparks}xSpark")), "{warning:?}");
             }
         }
-        assert!(fitq2::expert_swap_unqualified_warning(&slot_cfg, ExpertSwapBoundary::Off, 2, 3, true).is_none());
+        assert!(fitq2::expert_swap_unqualified_warning(&slot_cfg, ExpertSwapBoundary::Off, 2, 3, true, false).is_none());
         tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
             for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, 3, true)
+                fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, 3, true, false)
                     .expect("an unmeasured cell")
                     .emit();
             }

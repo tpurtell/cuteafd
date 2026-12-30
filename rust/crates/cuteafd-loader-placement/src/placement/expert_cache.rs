@@ -139,7 +139,8 @@ fn static_cache_components_inner(
 /// Read FITQ 2.0 manifest headers only (zero weight file reads) and construct exact
 /// checked-`u64` [`StartupLayerSpec`]s for `layers` on `(world, rank)`.
 ///
-/// Each element of `layers` is `(layer_id, layer_prefix, priority_tier, pinned_whole)`.
+/// Each element of `layers` is `(layer_id, layer_prefix, priority_tier, pinned_whole)`. Layers of a ragged package that
+/// keep full-width storage have full-width slots; compact ones have no slot size per code and are refused.
 pub fn fitq2_startup_layer_specs(
     view: &CheckpointView,
     layers: &[(usize, String, u8, bool)],
@@ -156,6 +157,11 @@ pub fn fitq2_startup_layer_specs(
     let mut specs = Vec::with_capacity(layers.len());
 
     for &(layer_id, ref layer_prefix, priority_tier, pinned_whole) in layers {
+        let ragged = manifest.ragged_layer(layer_prefix);
+        ensure!(
+            ragged.is_none_or(|summary| !summary.uses_ragged_storage()),
+            "{layer_prefix}: a compact ragged FITQ 2.0 layer cannot be cached expert by expert"
+        );
         let prefix_with_sep = format!("{layer_prefix}.experts.");
         struct Raw<'a> {
             gate: Option<(&'a str, &'a Record)>,
@@ -262,6 +268,9 @@ pub fn fitq2_startup_layer_specs(
                 raw.up,
                 family_gated,
             )?;
+            // The record of a pruned expert is narrower than its slot, which zero rows fill up.
+            let slot_intermediate = ragged.map(|summary| summary.full_intermediate());
+            let global_intermediate = slot_intermediate.as_ref().unwrap_or(global_intermediate);
             let gated = fc1.is_gated();
             let fc1_marker = marker_of(fc1.primary_record());
             if let Some(prev) = expected_gated {

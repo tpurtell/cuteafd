@@ -1057,13 +1057,6 @@ pub(super) fn solve_fitq2(
     );
 
     let mtp = opts.native_mtp_layers > 0 && catalog.has_mtp;
-    if opts.expert_swap_boundary.is_enabled() && catalog.is_ragged {
-        anyhow::bail!(
-            "NemoChonk EXPERT_SWAP_BOUNDARY={} does not yet support ragged FITQ 2.0 checkpoints; \
-             use EXPERT_SWAP_BOUNDARY=off",
-            opts.expert_swap_boundary
-        );
-    }
     if opts.kv_tier.is_enabled() {
         ensure!(
             !mtp,
@@ -1315,13 +1308,9 @@ pub(super) fn solve_fitq2(
     else {
         unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
     };
-    let rtx_ws_for_rows = |ws_rows: usize| -> Result<workspace::RtxExpertWorkspace> {
+    let rtx_ws_for = |ws_rows: usize, compact: bool| -> Result<workspace::RtxExpertWorkspace> {
         let rows_u64 = u64::try_from(ws_rows)?;
-        let modes = if trunk_ragged_modes.is_empty() {
-            vec![false]
-        } else {
-            trunk_ragged_modes.clone()
-        };
+        let modes: &[bool] = if compact { &[false, true] } else { &[false] };
         if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_packages_if_installed(
             cfg,
             *routed_codebook,
@@ -1332,7 +1321,7 @@ pub(super) fn solve_fitq2(
             effective_decode,
             inv.a8_block,
             manifest_path,
-            &modes,
+            modes,
         )
         .ok()
         .flatten()
@@ -1371,7 +1360,7 @@ pub(super) fn solve_fitq2(
                 budgets.clone(),
                 cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
                 &swap,
-                &rtx_ws_for_rows,
+                &rtx_ws_for,
             )
         },
         |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()),
@@ -1411,7 +1400,7 @@ pub(super) fn solve_fitq2(
                             budgets.clone(),
                             cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
                             &swap,
-                            &rtx_ws_for_rows,
+                            &rtx_ws_for,
                         )
                     },
                     |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()),
@@ -1576,6 +1565,9 @@ pub(super) fn solve_fitq2(
             Some(recipe::PartialCacheFallback::HostOrOtherShortfall { detail }) => format!(
                 "EXPERT_SWAP_BOUNDARY={mode}: host/staging capacity could not fit partial cache staging ({detail}); kept whole-layer placement"
             ),
+            Some(recipe::PartialCacheFallback::OnlyCompactLayers) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: every layer on the Sparks is stored compactly and stays whole; kept whole-layer placement"
+            ),
             Some(recipe::PartialCacheFallback::AllLayersOnCards) => format!(
                 "EXPERT_SWAP_BOUNDARY={mode}: all {onboarded} routed layers already live on cards; kept whole-layer placement"
             ),
@@ -1617,6 +1609,7 @@ pub(super) fn solve_fitq2(
         gpus,
         sparks,
         mtp,
+        catalog.has_ragged_trunk_layers(),
     ));
     let partial_rtx_workspace_rows = admitted
         .partial_expert_cache

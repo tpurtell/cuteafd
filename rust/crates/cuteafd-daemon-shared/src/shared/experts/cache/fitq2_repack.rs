@@ -636,20 +636,24 @@ pub fn build_fitq2_spark_export_spec(
     })
 }
 
+/// Whether a card can pull single experts of this Spark layer. Compact ragged layers stay whole on the Sparks (#1646).
+pub(crate) fn exports_experts(layout: &V41Exl3Residency, tile_order: ExpertTileOrder) -> bool {
+    tile_order == ExpertTileOrder::InputMajor
+        && layout.fitq2_abi == Fitq2RoutedAbi::Slots
+        && !layout.partial_residency
+        && !crate::shared::experts::exl3::execution::residency_is_ragged(layout)
+        && matches!(layout.layer, V41Exl3Layer::Backbone(_))
+}
+
 /// Bind a Spark `Exl3Weights` backbone FITQ 2.0 layer into a `pull_export::Layer` with exact
-/// device-buffer extents. Returns `Ok(None)` for non-FITQ2, non-Slots, or non-InputMajor weights.
+/// device-buffer extents. Returns `Ok(None)` for non-FITQ2 weights and for layers without [`exports_experts`].
 pub(crate) fn spark_export_layer_for_exl3(
     weight: &Exl3Weights<'_>,
 ) -> Result<Option<crate::shared::experts::service::pull_export::Layer>> {
     let Some(tile_order) = weight.fitq2_tile_order() else {
         return Ok(None);
     };
-    if tile_order != ExpertTileOrder::InputMajor
-        || weight.layout.fitq2_abi != Fitq2RoutedAbi::Slots
-        || weight.layout.partial_residency
-        || !matches!(weight.layout.layer, V41Exl3Layer::Backbone(_))
-        || weight.layout.buffers.iter().any(|b| b.name == "ragged_map")
-    {
+    if !exports_experts(&weight.layout, tile_order) {
         return Ok(None);
     }
     let spec = build_fitq2_spark_export_spec(&weight.layout, tile_order)?;
