@@ -1676,12 +1676,12 @@ impl Fitq2RepackPlan {
                     // SAFETY: checked subranges of live device buffers on the same GPU and `stream`.
                     unsafe {
                         let src = CuteafdDeviceBuffer {
-                            ptr: pull_slot.ptr.cast::<u8>().add(src_offset).cast(),
+                            ptr: pull_slot.ptr.wrapping_byte_add(src_offset),
                             bytes,
                             ..pull_slot
                         };
                         let dst = CuteafdDeviceBuffer {
-                            ptr: dst_base.ptr.cast::<u8>().add(dst_offset).cast(),
+                            ptr: dst_base.ptr.wrapping_byte_add(dst_offset),
                             bytes,
                             ..dst_base
                         };
@@ -1735,12 +1735,12 @@ impl Fitq2RepackPlan {
                     // SAFETY: checked 2D subranges of live device buffers on the same GPU and `stream`.
                     unsafe {
                         let src = CuteafdDeviceBuffer {
-                            ptr: pull_slot.ptr.cast::<u8>().add(src_offset).cast(),
+                            ptr: pull_slot.ptr.wrapping_byte_add(src_offset),
                             bytes: pull_slot.bytes - src_offset,
                             ..pull_slot
                         };
                         let dst = CuteafdDeviceBuffer {
-                            ptr: dst_base.ptr.cast::<u8>().add(dst_offset).cast(),
+                            ptr: dst_base.ptr.wrapping_byte_add(dst_offset),
                             bytes: dst_base.bytes - dst_offset,
                             ..dst_base
                         };
@@ -2374,9 +2374,8 @@ impl Fitq2InversePlan {
                     fragment.exact_length,
                     base.bytes
                 );
-                // SAFETY: bounds checked above within live device arena buffer.
                 Ok(CuteafdDeviceBuffer {
-                    ptr: unsafe { base.ptr.cast::<u8>().add(offset).cast() },
+                    ptr: base.ptr.wrapping_byte_add(offset),
                     bytes: fragment.exact_length,
                     ..base
                 })
@@ -2390,9 +2389,8 @@ impl Fitq2InversePlan {
                     fragment.exact_length,
                     outbound_slot.bytes
                 );
-                // SAFETY: bounds checked above within live device outbound staging buffer.
                 Ok(CuteafdDeviceBuffer {
-                    ptr: unsafe { outbound_slot.ptr.cast::<u8>().add(staging_offset).cast() },
+                    ptr: outbound_slot.ptr.wrapping_byte_add(staging_offset),
                     bytes: fragment.exact_length,
                     ..outbound_slot
                 })
@@ -2545,12 +2543,12 @@ impl Fitq2InversePlan {
                     // SAFETY: checked subranges of live device buffers on the same GPU and `stream`.
                     unsafe {
                         let src = CuteafdDeviceBuffer {
-                            ptr: src_base.ptr.cast::<u8>().add(src_offset).cast(),
+                            ptr: src_base.ptr.wrapping_byte_add(src_offset),
                             bytes,
                             ..src_base
                         };
                         let dst = CuteafdDeviceBuffer {
-                            ptr: outbound_slot.ptr.cast::<u8>().add(dst_offset).cast(),
+                            ptr: outbound_slot.ptr.wrapping_byte_add(dst_offset),
                             bytes,
                             ..outbound_slot
                         };
@@ -2604,12 +2602,12 @@ impl Fitq2InversePlan {
                     // SAFETY: checked 2D subranges of live device buffers on the same GPU and `stream`.
                     unsafe {
                         let src = CuteafdDeviceBuffer {
-                            ptr: src_base.ptr.cast::<u8>().add(src_offset).cast(),
+                            ptr: src_base.ptr.wrapping_byte_add(src_offset),
                             bytes: src_base.bytes - src_offset,
                             ..src_base
                         };
                         let dst = CuteafdDeviceBuffer {
-                            ptr: outbound_slot.ptr.cast::<u8>().add(dst_offset).cast(),
+                            ptr: outbound_slot.ptr.wrapping_byte_add(dst_offset),
                             bytes: outbound_slot.bytes - dst_offset,
                             ..outbound_slot
                         };
