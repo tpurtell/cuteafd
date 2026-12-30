@@ -80,6 +80,10 @@ impl<'a> ContextWriter<'a> {
         &self.programs.reader
     }
 
+    pub(in crate::families::kimi_k3) fn seal_commit(&self, seals: &[BmsSeal]) -> Result<()> {
+        crate::shared::bms_seal::seal_commits(&self.sealer, seals)
+    }
+
     pub fn gather(&self) -> &cuteafd_ffi::programs::BoundProgram<'a> { &self.programs.gather }
 }
 
@@ -191,7 +195,10 @@ impl ContextUnit {
     /// on failure. On failure discard the unit without advancing its frontier.
     pub unsafe fn execute_layer<'a>(&self, layer: usize, writers: [&ContextWriter<'a>; 2],
         streams: [&Stream<'a>; 2], inputs: [WriterInputs; 2], sealed: &mut [Event<'a>; 2],
-        published: &mut [Event<'a>; 2], mut attend: impl FnMut(usize) -> Result<()>) -> Result<()> {
+        published: &mut [Event<'a>; 2], speculative: bool, mut attend: impl FnMut(usize) -> Result<()>) -> Result<()> {
+        ensure!(!speculative || (self.before.is_empty() && self.rows.len() <= cuteafd_core::max_verify_drafts(self.rows.start) + 1
+            && self.ranks.iter().all(|rank| rank.commit_before.is_empty())),
+            "Kimi BMS verify cannot publish pages before acceptance");
         let validate = |r: usize| self.check_writer(r, writers[r], streams[r], layer, inputs[r]);
         let layers = [validate(0)?, validate(1)?];
         ensure!(inputs[0].projection.stride() == inputs[1].projection.stride(),
@@ -244,6 +251,9 @@ impl ContextUnit {
         // these events. Each peer waits for both full-page copies.
         unsafe { self.copy_pages(&spans, streams, banks, gathered, sealed, published)?; }
         for r in 0..2 { attend(r)?; }
+        // The caller saves the owner's gathered page before the next layer.
+        // Staged BF16 rows past the frontier stay invisible until acceptance.
+        if speculative { return Ok(()); }
         for r in 0..2 {
             let (ordinal, target) = layers[r];
             let (w, i, stream) = (writers[r], inputs[r], streams[r]);

@@ -161,6 +161,8 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
         Ok(Some(crate::shared::probe::ScoreLogits::Recorded))
     }
     fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
+        // Paired prefill still owns one sequence across its metadata banks.
+        if self.bms_pages() { return None; }
         self.engine.packed_limits().ok()
     }
     fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftState>],
@@ -192,11 +194,16 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
             on_logits(i, logits)
         })
     }
+    // Clamp each proposal at its own page end. Acceptance seals on the
+    // owning rank streams, so there is no scheduler-wide sealer.
+    fn bms_pages(&self) -> bool { self.engine.bms_pages() }
+
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool,
         pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        if speculative { return self.engine.verify_device(sequences, pool, true).map(Some); }
+        let replay = !self.bms_pages();
+        if speculative { return self.engine.verify_device(sequences, pool, replay).map(Some); }
         let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
-        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, true).map(Some)
+        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, replay).map(Some)
     }
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
@@ -321,7 +328,8 @@ mod tests {
         let score = body("    fn score_device(", "    fn verify_bucket_rows(");
         let live = body("    fn verify_device(", "    fn score_device(");
         let step = "step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, ";
-        assert!(score.contains(&format!("{step}false)")) && live.contains(&format!("{step}true)")));
+        assert!(score.contains(&format!("{step}false)")) && live.contains(&format!("{step}replay)")));
+        assert!(live.contains("let replay = !self.bms_pages();"));
         assert!(!score.contains("Prefill"));
         assert!(body("    fn prefill_device(", "    fn streamed_prefill_scoring(").contains("UsagePhase::Prefill"));
     }

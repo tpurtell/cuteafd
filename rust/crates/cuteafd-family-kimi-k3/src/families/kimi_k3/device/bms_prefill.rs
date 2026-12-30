@@ -1,4 +1,4 @@
-//! Private singleton ContextSplit prefill on the two admitted rank streams.
+//! Private ContextSplit prefill, batched decode and verify on the two admitted rank streams.
 use super::*;
 use super::super::{bms::{ContextUnit as Plan, ContextWriter, ParityBinding, RankUnit, WriterInputs, WriterProjection},
     mla::CacheBank};
@@ -14,6 +14,7 @@ struct Rank<'a> {
     metadata: Allocation<'a>,
     launch: Allocation<'a>,
     list: Allocation<'a>,
+    provisional: Allocation<'a>,
 }
 
 struct Publication<'a> { sealed: [Event<'a>; 2], published: [Event<'a>; 2] }
@@ -25,10 +26,17 @@ pub(in crate::families::kimi_k3) struct Pair<'a> {
 }
 
 pub(in crate::families::kimi_k3) fn metadata(plan: &KimiBmsOwners, bank: usize, unit: &RankUnit, destination: &mut [u8]) -> Result<()> {
+    metadata_at(plan, bank, unit, destination, 0)
+}
+
+pub(in crate::families::kimi_k3) fn metadata_at(plan: &KimiBmsOwners, bank: usize, unit: &RankUnit, destination: &mut [u8],
+    first_row: usize) -> Result<()> {
     let mut write = |key: &str, bytes: &[u8]| -> Result<()> {
+        if bytes.is_empty() { return Ok(()); }
         let region = plan.metadata.view(&format!("{key}.{bank}")).context("Kimi BMS metadata bank")?;
-        ensure!(bytes.len() <= region.bytes(), "Kimi BMS upload exceeds {key}");
-        destination.get_mut(region.offset()..region.offset()+bytes.len())
+        ensure!(first_row * 4 + bytes.len() <= region.bytes(), "Kimi BMS upload exceeds {key}");
+        let first = region.offset() + first_row * 4;
+        destination.get_mut(first..first+bytes.len())
             .context("Kimi BMS upload exceeds backing")?.copy_from_slice(bytes);
         Ok(())
     };
@@ -60,6 +68,8 @@ impl<'a> Pair<'a> {
             let device = l.stream().device;
             let launch = Allocation::bms(device, BmsOwner::LaunchRows, plan.launch_rows.bytes()? as usize,
                 Tag::workspace("kimi/bms-launch-rows"))?;
+            let provisional = Allocation::new(device, plan.provisional_bytes()?,
+                Tag::workspace("kimi/bms-provisional-pages"))?;
             let list = Allocation::bms(device, BmsOwner::SealList, plan.seals.bytes()? as usize,
                 Tag::kv("kimi/bms-seal-list"))?;
             let metadata = Allocation::bms(device, BmsOwner::StagingSlots, plan.metadata.bytes(),
@@ -68,7 +78,7 @@ impl<'a> Pair<'a> {
             device.run(|| unsafe { device.library.reserve_h2d_ordered(metadata.buffer, l.stream().raw) })?;
             // SAFETY: execution owns the allocations and retained bank through both stream drains.
             let writer = unsafe { l.mla.bind_bms_writer(0, binding, &plan, launch.buffer, list.buffer)? };
-            Ok(Rank { writer, cache: l.mla.clone(), plan, metadata, launch, list })
+            Ok(Rank { writer, cache: l.mla.clone(), plan, metadata, launch, list, provisional })
         };
         let [a,b] = bindings;
         let [left,right] = plans;
@@ -117,6 +127,7 @@ impl<'a> Pair<'a> {
                 device(format!("kimi_k3.cache.{rank}.bms_marks"), marks)?;
             }
             device(format!("kimi_k3.bms.{rank}.launch_rows"), &live.launch)?;
+            device(format!("kimi_k3.bms.{rank}.provisional"), &live.provisional)?;
             device(format!("kimi_k3.bms.{rank}.seal_list"), &live.list)?;
             device(live.plan.metadata.id().to_owned(), &live.metadata)?;
             for (id, dst) in [(format!("kimi_k3.bms.{rank}.seal_list.upload"), live.list.buffer),
@@ -138,42 +149,78 @@ impl<'a> Pair<'a> {
         pool: &cuteafd_engine::prefix::RefPagePool, units: &[Unit], waves: usize, layers: usize) -> Result<Vec<Plan>> {
         let owners = self.ranks.each_ref().map(|r| &r.plan);
         let plans = Plan::plan_call(owners[0].layout, owners, sequence, pool, waves, layers)?;
-        ensure!(local.len() == 2 && plans.iter().map(|p| &p.0).eq(units),
+        ensure!(local.len() == 2 && plans.iter().map(|p| &p.0).eq(units)
+            && units.iter().enumerate().all(|(index, unit)| index == unit.index),
             "Kimi BMS scheduler differs from page-aware call");
+        let plans = plans.into_iter().map(|p| p.1).collect::<Vec<_>>();
+        self.upload(local, &plans, false)?;
+        Ok(plans)
+    }
+
+    pub(in crate::families::kimi_k3) fn stage_decode(&self, local: &[LocalLane<'a>],
+        sequences: &[SequenceRows<'_>], pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Vec<Plan>> {
+        let owners = self.ranks.each_ref().map(|r| &r.plan);
+        let plans = sequences.iter().map(|sequence| {
+            ensure!((1..=cuteafd_core::max_verify_drafts(sequence.start) + 1).contains(&sequence.rows),
+                "Kimi BMS packed member crosses a seal boundary");
+            let end = sequence.start.checked_add(sequence.rows).context("Kimi BMS decode position")?;
+            Plan::plan(owners[0].layout, owners, sequence.slot, sequence.pages, pool, sequence.start..end, end)
+        }).collect::<Result<Vec<_>>>()?;
+        self.upload(local, &plans, true)?;
+        Ok(plans)
+    }
+
+    fn upload(&self, local: &[LocalLane<'a>], plans: &[Plan], packed: bool) -> Result<()> {
+        ensure!(local.len() == 2, "Kimi BMS lane count");
         for (i, rank) in self.ranks.iter().enumerate() {
             let lane = &local[i];
             ensure!(lane.rank == i && Rc::ptr_eq(&lane.mla, &rank.cache), "Kimi BMS cache owner changed");
             rank.cache.check_reader(0, lane.stream())?;
             let mut bytes = vec![0; rank.plan.metadata.bytes()];
-            for (unit, plan) in &plans {
-                metadata(&rank.plan, unit.index, plan.rank(i)?, &mut bytes)?;
+            let mut first = 0;
+            for (index, plan) in plans.iter().enumerate() {
+                if packed {
+                    let unit = plan.rank(i)?;
+                    ensure!(unit.staging_slots.len() == plan.rows().len() && unit.commit_before.is_empty()
+                        && unit.commit_after.len() <= 1, "Kimi BMS packed metadata shape");
+                    metadata_at(&rank.plan, 0, unit, &mut bytes, first)?;
+                    first += plan.rows().len();
+                } else {
+                    metadata(&rank.plan, index, plan.rank(i)?, &mut bytes)?;
+                }
             }
             let stream = lane.stream();
-            // SAFETY: one ordered upload per rank, all unit banks remain immutable across layers.
+            // SAFETY: one ordered upload per rank, all tables remain immutable across layers.
             stream.device.run(|| unsafe { stream.device.library.copy_h2d_reserved(
                 rank.metadata.buffer, &bytes, stream.raw) })?;
         }
-        Ok(plans.into_iter().map(|p| p.1).collect())
+        Ok(())
     }
 
     pub(in crate::families::kimi_k3) fn layer(&self, local: &[LocalLane<'a>], layer: usize, rows: usize,
-        plans: &[Plan]) -> Result<()> {
+        plans: &[Plan], speculative: bool, member: Option<usize>) -> Result<()> {
         let bank = local[0].lane.metadata_bank;
-        let plan = plans.get(bank).context("Kimi BMS layer outside staged call")?;
+        let plan = plans.get(member.unwrap_or(bank)).context("Kimi BMS layer outside staged call")?;
+        let first_row = if member.is_some() {
+            let span = local[0].lane.window.as_ref().context("Kimi BMS packed row window")?;
+            ensure!(bank == 1 && (speculative || rows == 1) && span.len() == rows && span.end <= PAGE
+                && local[1].lane.window.as_ref() == Some(span), "Kimi BMS packed attention row span");
+            Some(span.start)
+        } else { None };
         ensure!(plan.rows().len() == rows && local.iter().all(|l| l.lane.metadata_bank == bank
             && l.active_step_header().is_none() && l.cfg.attention.get(layer) == Some(&KimiAttention::Mla))
             && local[0].native_attention(layer)? == local[1].native_attention(layer)?,
             "Kimi BMS projected layer differs between ranks");
         let batches = [local[0].gathered_batch(layer, rows)?, local[1].gathered_batch(layer, rows)?];
         let streams = [local[0].stream().as_ref(), local[1].stream().as_ref()];
-        let build = |r: usize| streams[r].device.run(|| self.ranks[r].prepare(&local[r], layer, batches[r], plan));
+        let build = |r: usize| streams[r].device.run(|| self.ranks[r].prepare(&local[r], layer, batches[r], plan, first_row));
         let inputs = [build(0)?, build(1)?];
         let writers = self.ranks.each_ref().map(|r| &r.writer);
         let mut events = self.events.try_borrow_mut()?;
         let Publication { sealed, published } = &mut *events;
         // SAFETY: both producer streams joined prior owner commits before gather.
         // The retained banks, events and per-unit tables survive queued consumers.
-        unsafe { plan.execute_layer(layer, writers, streams, inputs, sealed, published, |r| {
+        unsafe { plan.execute_layer(layer, writers, streams, inputs, sealed, published, speculative, |r| {
             // The callback is called in rank order after both writers publish.
             // Both index producers and both sends must precede the first merge.
             if r == 0 {
@@ -188,12 +235,87 @@ impl<'a> Pair<'a> {
             }
             self.ranks[r].read(&local[r], batches[r])?;
             local[r].mla_output(layer, batches[r])
-        }) }
+        }) }?;
+        if speculative {
+            // Later MLA layers reuse gathered scratch. Retain only proposed
+            // records, in layer order, on the parity owner's producer stream.
+            let logical = plan.rows().start / PAGE;
+            let owner = logical % 2;
+            let rank = &self.ranks[owner];
+            let dst = rank.proposed(layer, first_row.unwrap_or(0), rows)?;
+            let offset = logical * rank.plan.layout.page_bytes(64, PAGE)
+                + plan.rows().start % PAGE * rank.plan.layout.record_bytes();
+            let src = view(inputs[owner].gathered, offset, dst.bytes)?;
+            let stream = streams[owner];
+            // SAFETY: the pair and lane retain non-overlapping device storage
+            // through drain. A pending verify excludes any subsequent step.
+            stream.device.run(|| unsafe { stream.device.library.copy_d2d_async(dst, src, dst.bytes, stream.raw) })?;
+        }
+        Ok(())
+    }
+
+    /// Called after provisional identity, page table and keep validation.
+    /// Cancellation leaves only scratch and out-of-frontier staging/index rows,
+    /// which the next writer overwrites before any reader can observe them.
+    pub(in crate::families::kimi_k3) fn commit(&self, local: &[LocalLane<'a>],
+        accepted: &[super::super::state::Accepted<'_>]) -> Result<()> {
+        let mut seals = [Vec::new(), Vec::new()];
+        let mut copies = [Vec::new(), Vec::new()];
+        // Plan all retained spans before changing either compact bank. Never
+        // renumber first_row after cancellation or a discarded selection.
+        for sequence in accepted {
+            let Some(keep) = sequence.kept else { continue; };
+            let start = sequence.start;
+            let logical = start / PAGE;
+            let placement = sequence.placement;
+            let page = *placement.units.get(logical).context("Kimi BMS commit page")?;
+            let owner = logical % 2;
+            let rank = &self.ranks[owner];
+            ensure!(rank.cache.owns_page(page) && (1..=sequence.rows.len()).contains(&keep)
+                && sequence.rows.len() <= cuteafd_core::max_verify_drafts(start) + 1
+                && placement.len == start + keep, "Kimi BMS commit outside provisional page");
+            seals[owner].extend(crate::shared::bms_seal::commit_seals(i32::try_from(placement.slot)?,
+                &placement.units, PAGE, start, placement.len)?);
+            rank.cache.check_reader(0, local[owner].stream())?;
+            let offset = start % PAGE * rank.plan.layout.record_bytes();
+            for &layer in &rank.plan.layers {
+                let src = rank.proposed(layer, sequence.first_row, keep)?;
+                let full = rank.cache.page(layer, page as usize, PAGE)?;
+                let dst = view(full, offset, src.bytes)?;
+                let end = offset + src.bytes;
+                copies[owner].push((src, dst, view(full, end, full.bytes - end)?));
+            }
+        }
+        for (owner, rank) in self.ranks.iter().enumerate() {
+            let stream = local[owner].stream();
+            stream.device.run(|| {
+                for &(src, dst, tail) in &copies[owner] {
+                    // SAFETY: same retained stream as the writer, disjoint
+                    // private pages, checked record spans and open headers.
+                    unsafe {
+                        stream.device.library.copy_d2d_async(dst, src, src.bytes, stream.raw)?;
+                        stream.device.library.cuda_zero_bytes_async(tail, tail.bytes, stream.raw)?;
+                    }
+                }
+                Ok(())
+            })?;
+            rank.writer.seal_commit(&seals[owner])?;
+        }
+        Ok(())
     }
 }
 
+const PAGE: usize = cuteafd_core::KV_BMS_SEAL_ROWS;
+
 impl Rank<'_> {
-    fn prepare(&self, lane: &LocalLane<'_>, layer: usize, b: Batch, plan: &Plan) -> Result<WriterInputs> {
+    fn proposed(&self, layer: usize, first: usize, rows: usize) -> Result<CuteafdDeviceBuffer> {
+        let ordinal = self.plan.layer_ordinal(layer).context("Kimi BMS provisional layer")?;
+        ensure!(first < PAGE && (1..=PAGE - first).contains(&rows), "Kimi BMS provisional batch rows");
+        let record = self.plan.layout.record_bytes();
+        view(self.provisional.buffer, (ordinal * PAGE + first) * record, rows * record)
+    }
+
+    fn prepare(&self, lane: &LocalLane<'_>, layer: usize, b: Batch, plan: &Plan, first_row: Option<usize>) -> Result<WriterInputs> {
         let stream = lane.stream();
         let bank = lane.lane.metadata_bank;
         let ctx = &lane.context.as_ref().context("Kimi BMS context")?.0;
@@ -239,14 +361,24 @@ impl Rank<'_> {
             lane.programs.mla[0].extend.bms_projection(weights.mla()?, b, stream.raw, false)?;
             WriterProjection::Packed(b.producer_scratch)
         };
+        // Packed BMS tables are immutable slices of bank zero. Only the
+        // lane's gathered attention metadata rotates through bank one.
+        let table_bank = if first_row.is_some() { 0 } else { bank };
         let operand = |name: &str| -> Result<_> {
-            let region = self.plan.metadata.view(&format!("{name}.{bank}")).context("Kimi BMS metadata")?;
-            view(self.metadata.buffer,region.offset(),region.bytes())
+            let region = self.plan.metadata.view(&format!("{name}.{table_bank}")).context("Kimi BMS metadata")?;
+            view(self.metadata.buffer, region.offset(), region.bytes())
+        };
+        let selected = |name: &str, count: usize| -> Result<_> {
+            let table = operand(name)?;
+            match first_row {
+                Some(first) => view(table, first * 4, count * 4),
+                None => Ok(table),
+            }
         };
         Ok(WriterInputs { projection, q_norm: weights.buffer("mla.q_norm")?, kv_norm: weights.buffer("mla.kv_norm")?,
-            slots: b.slots, q_resid: b.q_resid, gathered: b.cache, staging_slots: operand("staging_slots")?,
+            slots: b.slots, q_resid: b.q_resid, gathered: b.cache, staging_slots: selected("staging_slots", b.rows)?,
             before: [operand("commit.before.logical")?, operand("commit.before.physical")?],
-            after: [operand("commit.after.logical")?, operand("commit.after.physical")?] })
+            after: [selected("commit.after.logical", 1)?, selected("commit.after.physical", 1)?] })
     }
 
     fn read(&self, lane: &LocalLane<'_>, b: Batch) -> Result<()> {

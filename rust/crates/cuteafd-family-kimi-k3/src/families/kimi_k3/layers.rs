@@ -212,13 +212,21 @@ impl<'a> Execution<'a> {
         local: &'e mut [LocalLane<'a>], routed: &'e mut RoutedLane<'a>,
         experts: &'e mut [Option<LocalExpert<'a>>],
         sequences: &[super::device::SequenceRows<'_>], pool: &cuteafd_engine::prefix::RefPagePool,
-        draft: Option<&'e super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
+        speculative: bool, draft: Option<&'e super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
+        ensure!(!speculative || self.bms.is_some(), "Kimi packed verify needs paired BMS replay");
         let rows = sequences.iter().map(|sequence| sequence.rows).sum();
         let protocol = self.protocol(peer, hops)?;
-        let mut binding = Bindings::new(local, routed, experts, self, peer, hops, scope, 0, rows, false)?;
+        let mut binding = Bindings::new(local, routed, experts, self, peer, hops, scope, 0, rows, speculative)?;
         binding.draft = draft;
         // Validate all slots/pages before any member can update recurrent state.
-        binding.packed = Some(binding.local[0].packed_attention(sequences, pool)?);
+        let members = binding.local[0].packed_attention(sequences, pool)?;
+        if let Some(pair) = &self.bms {
+            ensure!(draft.is_none() && rows <= binding.local[0].decode_rows()
+                && (speculative || sequences.iter().all(|s| s.rows == 1)), "Kimi paired decode batch geometry");
+            binding.bms_units = pair.stage_decode(binding.local, sequences, pool)?;
+            for lane in binding.local.iter_mut() { lane.stage_bms_kda(&members)?; }
+        }
+        binding.packed = Some(members);
         // Selecting a row view also disables replay: captured singleton attention
         // cannot stand in for a pack's member-specific state and positions.
         for local in binding.local.iter_mut() { local.select_subwave(Some(0..rows))?; }
@@ -254,8 +262,11 @@ impl<'a> Execution<'a> {
         hops: Option<&HopLink<'a>>, local: &mut [LocalLane<'a>], routed: &mut RoutedLane<'a>,
         experts: &mut [Option<LocalExpert<'a>>], units: &[crate::shared::prefill_pipeline::Unit], waves: usize,
         sequence: &super::device::SequenceRows<'_>, pool: &cuteafd_engine::prefix::RefPagePool,
-        draft: Option<&super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
+        speculative: bool, draft: Option<&super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
         let protocol = self.protocol(peer, hops)?;
+        ensure!(!speculative || (self.bms.is_some() && units.len() == 1
+            && sequence.rows <= cuteafd_core::max_verify_drafts(sequence.start) + 1),
+            "Kimi speculative unit must fit a single BMS page");
         ensure!(!units.is_empty(), "Kimi prefill has no units");
         let plans = if let Some(pair) = &self.bms {
             ensure!(draft.is_none(), "Kimi BMS private prefill cannot draft");
@@ -268,7 +279,7 @@ impl<'a> Execution<'a> {
         // Spark waves build, post and land on the routed link's exchange
         // worker while this thread queues GPU work.
         let mut binding = Bindings::new(local, routed, experts, self, peer, hops, scope, 0,
-            units[0].rows.len(), false)?;
+            units[0].rows.len(), speculative)?;
         binding.draft = draft;
         binding.defer_publication = true;
         binding.bms_units = plans;
@@ -286,18 +297,22 @@ impl<'a> Execution<'a> {
         hooks.binding.local[self.plan.spec().head_gpu as usize].buffer("normalized")
     }
 
-    /// Accepted replay writes every KDA layer on this lane. Publish those exact
-    /// streams into the same dependency chain consumed by the next attention.
-    pub fn commit_kda(&self, locals: &[LocalLane<'a>], tables: &[i32]) -> Result<()> {
+    /// A discarded batch publishes neither replay nor proposed BMS pages.
+    /// Both peer readers must join the new events after any owner seal.
+    pub fn commit_verified(&self, locals: &[LocalLane<'a>], tables: &[i32],
+        accepted: &[super::state::Accepted<'_>]) -> Result<()> {
         if tables.is_empty() { return Ok(()); }
         let lane = locals[0].lane_index();
         let bound = self.lanes.get(lane).context("Kimi commit lane outside admission")?;
         ensure!(locals.len() == bound.streams.len() && locals.iter().all(|local| local.lane_index() == lane) && (0..locals.len()).all(|rank|
             Rc::ptr_eq(locals[rank].stream(), &bound.streams[rank])),
             "Kimi commit streams differ from replay lane");
+        if let Some(pair) = &self.bms {
+            pair.commit(locals, accepted)?;
+        }
         for local in locals { local.commit_kda(tables)?; }
         for (layer, kind) in locals[0].config().attention.iter().enumerate() {
-            if *kind != cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda { continue; }
+            if self.bms.is_none() && *kind != cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda { continue; }
             let mut ready = self.state_ready[layer].borrow_mut();
             for rank in 0..locals.len() {
                 ready[rank].record(locals[rank].stream())?;
@@ -1213,7 +1228,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
                 unsafe { stream.device.library.cuda_stream_wait_event(stream.raw, ready[rank].raw) }
             })?;
         }
-        if let Some(members) = &self.packed {
+        if let Some(members) = self.packed.as_ref().filter(|_| execution.bms.is_none()) {
             self.local[rank].attention_packed(layer, members)?;
         } else {
             self.local[rank].attention(layer, self.rows, self.speculative)?;
@@ -1376,7 +1391,11 @@ impl LayerKernels for Bindings<'_, '_, '_> {
     }
     fn context(&mut self, layer: usize, _: usize) -> Result<()> {
         self.before_attention(layer)?;
-        struct Pair<'b, 'e, 'a, 's> { binding: &'b mut Bindings<'e, 'a, 's>, layer: usize }
+        struct Pair<'b, 'e, 'a, 's> {
+            binding: &'b mut Bindings<'e, 'a, 's>,
+            layer: usize,
+            member: Option<usize>,
+        }
         impl ContextRankKernels for Pair<'_, '_, '_, '_> {
             fn wait_prior_commit(&mut self, reader: usize, owner: usize) -> Result<()> {
                 let execution = self.binding.protocol.execution;
@@ -1393,9 +1412,10 @@ impl LayerKernels for Bindings<'_, '_, '_> {
             }
             fn paired_prefill(&mut self) -> Result<bool> {
                 let Some(pair) = &self.binding.execution.bms else { return Ok(false); };
-                ensure!(!self.binding.speculative && self.binding.packed.is_none() && self.binding.lane == 0,
-                    "Kimi BMS requires singleton prefill units");
-                pair.layer(self.binding.local, self.layer, self.binding.rows, &self.binding.bms_units)?;
+                ensure!(self.binding.packed.is_none() && self.binding.lane == 0,
+                    "Kimi BMS requires an isolated attention member");
+                pair.layer(self.binding.local, self.layer, self.binding.rows, &self.binding.bms_units,
+                    self.binding.speculative, self.member)?;
                 Ok(true)
             }
             fn gathered_dsa_rows(&self) -> Option<usize> {
@@ -1425,16 +1445,17 @@ impl LayerKernels for Bindings<'_, '_, '_> {
                 Ok(())
             }
         }
-        if self.local[0].context_dsa_diagnostic() && self.packed.is_some() {
+        let paired = self.execution.bms.is_some();
+        if (paired || self.local[0].context_dsa_diagnostic()) && self.packed.is_some() {
             let members = self.packed.take().context("Kimi packed context members absent")?;
             let total = self.rows;
             let saved = self.local.iter().map(LocalLane::save_context_member).collect::<Vec<_>>();
             let result: Result<()> = (|| {
                 let mut first = 0;
-                for member in &members {
-                    for local in self.local.iter_mut() { local.stage_context_member(member, first)?; }
+                for (index, member) in members.iter().enumerate() {
+                    for local in self.local.iter_mut() { local.stage_context_member(member, first, paired)?; }
                     self.rows = LocalLane::context_member_rows(member);
-                    context_pair_with(&mut Pair { binding: self, layer })?;
+                    context_pair_with(&mut Pair { binding: self, layer, member: Some(index) })?;
                     self.local[0].context_dsa_dump(layer, self.rows)?;
                     first += self.rows;
                 }
@@ -1445,7 +1466,7 @@ impl LayerKernels for Bindings<'_, '_, '_> {
             self.packed = Some(members);
             result?;
         } else {
-            context_pair_with(&mut Pair { binding: self, layer })?;
+            context_pair_with(&mut Pair { binding: self, layer, member: None })?;
             // Diagnostic only: both peers have enqueued before either readback.
             self.local[0].context_dsa_dump(layer, self.rows)?;
         }
@@ -1626,8 +1647,8 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_>
         Ok(())
     }
     fn commit_unit(&mut self, _: &crate::shared::prefill_pipeline::Unit) -> Result<()> {
-        // KDA state and MLA records were written in attention; the caller
-        // commits the frontier once for the whole call.
+        // The caller publishes the frontier after the whole call, or after
+        // selecting and committing the verified prefix.
         Ok(())
     }
 }

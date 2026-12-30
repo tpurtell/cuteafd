@@ -376,6 +376,8 @@ impl<'a> Engine<'a> {
             self.depth.unit_rows, self.depth.waves, self.execution.plan.modes().len())
     }
 
+    pub(super) fn bms_pages(&self) -> bool { self.execution.has_bms_prefill() }
+
     pub fn geometry(&self) -> Result<crate::shared::qwen::scheduler::Geometry> {
         let lanes = self.lanes.try_borrow()?;
         let local = &lanes.local[0][0];
@@ -459,10 +461,10 @@ impl<'a> Engine<'a> {
                 ensure!(metadata.len() == 1, "Kimi private BMS requires one prefill member");
                 let units = self.prefill_units(metadata[0].start, metadata[0].rows)?;
                 self.execution.run_units(scope, self.peer.as_deref(), self.hops.as_ref(), &mut local[0],
-                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool, self.draft.as_deref())?
+                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool, false, self.draft.as_deref())?
             } else {
                 self.execution.run_packed(scope, self.peer.as_deref(), self.hops.as_ref(),
-                    &mut local[0], &mut routed[0], &mut experts[0], &metadata, pool, self.draft.as_deref())?
+                    &mut local[0], &mut routed[0], &mut experts[0], &metadata, pool, false, self.draft.as_deref())?
             };
             drop(metadata);
             for (placement, tokens) in sequences.iter_mut() {
@@ -784,6 +786,24 @@ impl<'a> Engine<'a> {
         ensure!(self.provisional.borrow().is_none(), "Kimi pending verify must be accepted or discarded before reuse");
         let family = self.prefix_family()?;
         let geometry = self.geometry()?;
+        // The paired writer owns one open page per slot. Reject a crossing
+        // before submission, while the caller can still shorten its window.
+        let paired = self.execution.has_bms_prefill();
+        if paired {
+            ensure!(!sequences.is_empty() && self.draft.is_none(),
+                "Kimi private BMS needs input without a draft");
+            if speculative {
+                ensure!(!graphed && sequences.iter().all(|(p, ids)|
+                    ids.len() <= cuteafd_core::max_verify_drafts(p.len) + 1),
+                    "Kimi private BMS verify requires one eager open page per sequence");
+            } else if self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Decode {
+                ensure!(!graphed && sequences.len() <= geometry.decode_rows
+                    && sequences.iter().all(|(_, ids)| ids.len() == 1),
+                    "Kimi private BMS decode requires one eager token per sequence");
+            } else {
+                ensure!(sequences.len() == 1, "Kimi private BMS prefill requires one sequence");
+            }
+        }
         let provisional = if speculative { Some(super::state::Provisional::with_limit(sequences, geometry.slots, geometry.decode_rows)?) }
             else { None };
         let rows = sequences.iter().try_fold(0usize, |rows, (_, tokens)|
@@ -797,6 +817,14 @@ impl<'a> Engine<'a> {
         for (placement, tokens) in sequences.iter() {
             family.check_append(placement, tokens.len())?;
         }
+        let metadata = sequences.iter().map(|(placement, tokens)| SequenceRows {
+            slot: placement.slot, start: placement.len, rows: tokens.len(), pages: &placement.units,
+        }).collect::<Vec<_>>();
+        let paired_batch = paired && sequences.len() > 1;
+        if paired_batch {
+            super::device::validate_sequence_pages_with_limit(&metadata, geometry.decode_rows, geometry.slots,
+                geometry.max_context, geometry.decode_rows, pool)?;
+        }
         if let Some(draft) = &self.draft { draft.prepare_target()?; }
         let output = submit_scoped(|| self.require_live(), || self.shutdown(), |scope| {
             self.begin_graph_cycle()?;
@@ -807,14 +835,9 @@ impl<'a> Engine<'a> {
                 else if speculative { crate::shared::decode_graph::device::Cycle::Verify }
                 else { crate::shared::decode_graph::device::Cycle::Decode };
             for local in &mut lanes.local[0] { local.graph_cycle(cycle); }
-            let metadata = sequences.iter().map(|(placement, tokens)| SequenceRows {
-                slot: placement.slot, start: placement.len, rows: tokens.len(), pages: &placement.units,
-            }).collect::<Vec<_>>();
             // Unit calls stage all metadata banks before the pipeline; a single
             // pass stages its whole step (at most one unit) here.
-            let unit_call = !speculative && sequences.len() == 1 && (rows > geometry.decode_rows
-                || (self.execution.has_bms_prefill()
-                    && self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Prefill));
+            let unit_call = paired || (!speculative && sequences.len() == 1 && rows > geometry.decode_rows);
             if !unit_call { for local in &mut lanes.local[0] { local.stage_attention_mode(&metadata, pool, speculative)?; } }
             let tokens = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
             lanes.io[0][0].embed(&tokens, lanes.local[0][0].buffer("delta")?)?;
@@ -828,10 +851,14 @@ impl<'a> Engine<'a> {
             }
             let Lanes { local, routed, io, experts } = &mut *lanes;
             for binding in &mut local[0] { binding.enable_replay(graphed); }
-            let result = if unit_call {
+            let result = if paired_batch {
+                self.execution.run_packed(scope, self.peer.as_deref(), self.hops.as_ref(),
+                    &mut local[0], &mut routed[0], &mut experts[0], &metadata, pool, speculative, None)
+                    .map(|output| vec![output])
+            } else if unit_call {
                 let units = self.prefill_units(metadata[0].start, rows)?;
                 self.execution.run_units(scope, self.peer.as_deref(), self.hops.as_ref(), &mut local[0],
-                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool,
+                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool, speculative,
                     self.draft.as_deref()).map(|output| vec![output])
             } else {
                 let capacity = self.prefill.unit_rows;
@@ -895,7 +922,7 @@ impl<'a> Engine<'a> {
             }
             submit_scoped(|| self.require_live(), || self.shutdown(), |_| {
                 let lanes = self.lanes.try_borrow()?;
-                self.execution.commit_kda(&lanes.local[0], &tables)
+                self.execution.commit_verified(&lanes.local[0], &tables, &accepted)
             })?;
             // Host publication follows the all-rank enqueue; future attention
             // joins the exact accepted-state events, without a compute drain.
@@ -1072,7 +1099,7 @@ impl<'a> Engine<'a> {
             let normalized = if unit_call {
                 let units = self.prefill_units(sequences[0][0].start, rows[0])?;
                 vec![self.execution.run_units(scope, self.peer.as_deref(), self.hops.as_ref(), &mut local[0],
-                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &sequences[0][0], pool, None)?]
+                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &sequences[0][0], pool, false, None)?]
             } else {
                 ensure!(rows.iter().sum::<usize>() <= self.prefill.unit_rows,
                     "Kimi multi-sequence diagnostic step exceeds one prefill unit");

@@ -1,4 +1,4 @@
-//! Kimi ContextSplit BMS prefill. Only the checked private native role may
+//! Kimi ContextSplit BMS prefill, eager decode and batched verify. Only the checked private native role may
 //! bind this path. Public serving remains disabled.
 mod writer;
 pub use writer::{ContextWriter, WriterInputs, WriterProjection};
@@ -245,7 +245,13 @@ impl ContextUnit {
                 && before[0].unit == pages[unit.start / PAGE], "Kimi BMS resumed seal differs from writable page");
         }
         let before_ids = before.iter().map(|s| s.unit).collect::<BTreeSet<_>>();
-        let slots = mla_staging_slots([(slot, unit.clone(), Some(call_end))])?;
+        // A final unit confined to one page (including a singleton decode)
+        // stages every row on its owner. Intermediate pages may seal directly
+        // from launch rows and must keep the whole-call prefill predicate.
+        let open_only = unit.end == call_end && unit.start / PAGE == (unit.end - 1) / PAGE;
+        let slots = if open_only { None } else {
+            Some(mla_staging_slots([(slot, unit.clone(), Some(call_end))])?)
+        };
         let rank_plan = |rank: usize| -> Result<RankUnit> {
             let owner = owners[rank];
             let mapping = SealPages::Parity { pool_rows: PAGE, rank, ranks: 2,
@@ -265,8 +271,12 @@ impl ContextUnit {
                 && commit_before.len() == before_seals.launched + before_seals.staged.len()
                 && after_seals.launched == 0
                 && after_seals.staged.len() <= commit_after.len(), "Kimi BMS commit/seal metadata differs");
-            let staging_slots = unit.clone().zip(&slots).map(|(position, &stage)|
-                if position / PAGE % 2 == rank { stage } else { -1 }).collect();
+            let staging_slots = if let Some(slots) = &slots {
+                unit.clone().zip(slots).map(|(position, &stage)|
+                    if position / PAGE % 2 == rank { stage } else { -1 }).collect()
+            } else {
+                decode_staging_slots(slot, unit.start, unit.len(), rank, true)?
+            };
             let zero_open_tail = if unit.end % PAGE != 0 && unit.end / PAGE % 2 == rank {
                 let start = unit.end % PAGE * format.record_bytes();
                 Some((i32::try_from(unit.end / PAGE)?, start..PAGE * format.record_bytes()))
@@ -609,6 +619,70 @@ mod tests {
                 "shared writable page requires COW before any seal/commit");
             assert!(ContextUnit::plan(format, [&o[0], &o[1]], 3, &pages, &pool, 64..128, 128).is_ok(),
                 "immutable shared sealed history is legal");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_units_commit_only_the_owner_and_seal_after_the_last_query() -> Result<()> {
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = pool.alloc_for(0..3)?;
+        for &format in MlaKvLayout::BMS {
+            let owners = owners(format);
+            for start in [0, 62, 63, 64, 65, 126, 127, 128] {
+                let seq = SequenceRows { slot: 3, start, rows: 1, pages: &pages };
+                let plans = ContextUnit::plan_call(format, owners.each_ref(), &seq, &pool, 1, 2)?;
+                assert_eq!(plans.len(), 1);
+                let plan = &plans[0].1;
+                let logical = start / PAGE;
+                let rank = logical % 2;
+                let physical = (pages[logical] >> 1) as i32;
+                let owner = plan.rank(rank)?;
+                let peer = plan.rank(1 - rank)?;
+                assert_eq!(owner.staging_slots, [3]);
+                assert_eq!(peer.staging_slots, [-1]);
+                assert!(plan.ranks.iter().all(|r| r.commit_before.is_empty()));
+                assert!(peer.commit_after.is_empty() && peer.after.staged.is_empty());
+                assert_eq!(owner.commit_after, [PageCopy { logical: logical as i32, physical }]);
+                if (start + 1) % PAGE == 0 {
+                    assert_eq!(owner.after.staged, [physical]);
+                    assert!(owner.zero_open_tail.is_none());
+                } else {
+                    assert!(owner.after.staged.is_empty());
+                    assert!(owner.zero_open_tail.is_some());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_decode_and_verify_index_by_first_row_and_stage_by_slot_and_owner() -> Result<()> {
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = [pool.alloc_for(0..2)?, pool.alloc_for(0..2)?, pool.alloc_for(0..2)?];
+        for &format in MlaKvLayout::BMS {
+            let owners = owners(format);
+            for (rank, owner) in owners.iter().enumerate() {
+                let mut arena = vec![0; owner.metadata.bytes()];
+                for (member, (slot, start, rows, first)) in [(3, 61, 3, 0), (0, 127, 1, 3), (2, 61, 2, 4)].into_iter().enumerate() {
+                    let plan = ContextUnit::plan(format, owners.each_ref(), slot, &pages[member], &pool,
+                        start..start+rows, start+rows)?;
+                    let unit = plan.rank(rank)?;
+                    super::super::device::bms_prefill::metadata_at(owner, 0, unit, &mut arena, first)?;
+                    assert_eq!(unit.after.staged.len(), usize::from(member < 2 && member == rank));
+                }
+                let table = |name| {
+                    let base = owner.metadata.view(name).unwrap().offset();
+                    [0, 4, 8, 12, 16, 20].map(|offset| i32::from_le_bytes(arena[base+offset..base+offset+4].try_into().unwrap()))
+                };
+                assert_eq!(table("staging_slots.0"), if rank == 0 { [3, 3, 3, -1, 2, 2] } else { [-1, -1, -1, 0, -1, -1] });
+                assert_eq!(table("commit.after.logical.0"), [0, 0, 0, rank as i32, 0, 0]);
+                for (member, first) in [0, 3, 4].into_iter().enumerate() {
+                    if member % 2 == rank {
+                        assert_eq!(table("commit.after.physical.0")[first], (pages[member][rank] >> 1) as i32);
+                    }
+                }
+            }
         }
         Ok(())
     }

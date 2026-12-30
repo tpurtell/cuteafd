@@ -414,7 +414,7 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
             // SAFETY: sealed history remains in the same gathered planes.
             // The paired guard drains both streams before releasing storage.
             unsafe { context.execute_layer(0, ranks.each_ref().map(|r| &r.writer),
-                ranks.each_ref().map(|r| &r.stream), inputs, &mut sealed, &mut published, attend) }
+                ranks.each_ref().map(|r| &r.stream), inputs, &mut sealed, &mut published, false, attend) }
         })?;
     }
     for rank in &ranks {rank.stream.drain()?;}

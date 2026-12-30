@@ -686,7 +686,7 @@ mod tests {
         let diagnostic = device.split("pub fn context_dsa_dump").nth(1).unwrap().split("fn context_dsa_merge").next().unwrap();
         assert!(diagnostic.find("return Ok(())").unwrap() < diagnostic.find("owner.metadata").unwrap());
         assert!(diagnostic.find("return Ok(())").unwrap() < diagnostic.find("record_selected").unwrap());
-        let paired = layers.rsplit("context_pair_with(&mut Pair { binding: self, layer })?;").next().unwrap();
+        let paired = layers.rsplit("context_pair_with(&mut Pair { binding: self, layer, member: None })?;").next().unwrap();
         assert!(paired.contains("context_dsa_dump"));
         assert!(paired.find("context_dsa_dump").unwrap() < paired.find("self.publish").unwrap());
         let graph = device.split("fn graph_step(").nth(1).unwrap().split("pub fn attention(").next().unwrap();
@@ -1002,6 +1002,86 @@ mod tests {
                 cache.release(&family, &hit.placement.units)?;
             }
             cache.clear(&family)?;
+            if bms {
+                use crate::shared::qwen::scheduler::{Backend, Verified};
+                use super::super::backend::{DraftState, KimiBackend};
+                use cuteafd_ffi::expert_usage::UsagePhase;
+                let backend = KimiBackend::new(&engine)?;
+                assert!(backend.bms_pages() && backend.bms_sealer().is_none());
+                // Verify different lengths on the same owner. The second
+                // proposal must survive rejection and cancellation in other
+                // slots without compacting KDA replay or MLA record offsets.
+                let mut reference_bits = Vec::new();
+                let mut reference_states = Vec::new();
+                let other = &tokens[64..128];
+                for verify in [false, true] {
+                    engine.reset_cold_state()?;
+                    let mut left = cache.admit(&family, &tokens, 132, false, build)?.placement;
+                    let mut right = cache.admit(&family, other, 132, false, |units|
+                        super::super::prefix::Placement { slot: 1, ..build(units) })?.placement;
+                    for (member, prompt) in [(&mut left, &tokens[..60]), (&mut right, &other[..61])] {
+                        engine.prefill_packed(&mut [(member, prompt)], cache.pool(), &mut |_, _| Ok(Ok(())))?
+                            .pop().context("missing verify member prefill")??;
+                    }
+                    let a = &tokens[60..64];
+                    let b = &other[61..64];
+                    if !verify {
+                        for (member, rows) in [(&mut right, b), (&mut left, a)] {
+                            for row in rows.chunks_exact(1) {
+                                let logits = engine.step_device(UsagePhase::Decode,
+                                    &mut [(&mut *member, row)], cache.pool(), 1, false)?;
+                                reference_bits.extend(logits.to_host(engine.library())?.into_iter().map(f32::to_bits));
+                                reference_states.push(family.live_digest(member)?);
+                            }
+                        }
+                    } else {
+                        let before = [family.live_digest(&left)?, family.live_digest(&right)?];
+                        assert!(backend.verify_device(&mut [(&mut right, b), (&mut left, &tokens[60..65])],
+                            true, cache.pool()).is_err());
+                        let logits = backend.verify_device(&mut [(&mut right, b), (&mut left, a)], true, cache.pool())?.context("missing packed logits")?;
+                        assert!(logits.to_host(engine.library())?.into_iter().map(f32::to_bits)
+                            .eq(reference_bits.iter().copied()), "Kimi batched verify changed decode logits");
+                        assert_eq!([family.live_digest(&left)?, family.live_digest(&right)?], before);
+                        right.len += 1;
+                        left.len += 4;
+                        backend.accept(&mut [
+                            Verified { placement: &mut right, seq: &mut DraftState::default(), start: 61, history: (), rows: b,
+                                first_row: 0, kept: Some((1, 0)), finished: false, neural: false },
+                            Verified { placement: &mut left, seq: &mut DraftState::default(), start: 60, history: (), rows: a,
+                                first_row: 3, kept: Some((4, 0)), finished: false, neural: false },
+                        ], true)?;
+                        assert_eq!(family.live_digest(&left)?, reference_states[6]);
+                        assert_eq!(family.live_digest(&right)?, reference_states[0]);
+
+                        // Cancel the first member. The surviving second member
+                        // still starts at row one in the original replay.
+                        backend.verify_device(&mut [(&mut left, &tokens[64..65]), (&mut right, &b[1..])],
+                            true, cache.pool())?;
+                        backend.cancel(&left)?;
+                        right.len += 1;
+                        backend.accept(&mut [Verified { placement: &mut right, seq: &mut DraftState::default(),
+                            start: 62, history: (), rows: &b[1..], first_row: 1, kept: Some((1, 0)),
+                            finished: false, neural: false }], true)?;
+                        assert_eq!(family.live_digest(&left)?, reference_states[6]);
+                        assert_eq!(family.live_digest(&right)?, reference_states[1]);
+
+                        // Discard one complete proposal while sealing the other.
+                        backend.verify_device(&mut [(&mut left, &tokens[64..66]), (&mut right, &b[2..])],
+                            true, cache.pool())?;
+                        right.len += 1;
+                        backend.accept(&mut [
+                            Verified { placement: &mut left, seq: &mut DraftState::default(), start: 64, history: (), rows: &tokens[64..66],
+                                first_row: 0, kept: None, finished: true, neural: false },
+                            Verified { placement: &mut right, seq: &mut DraftState::default(), start: 63, history: (), rows: &b[2..],
+                                first_row: 2, kept: Some((1, 0)), finished: false, neural: false },
+                        ], true)?;
+                        assert_eq!((left.len, left.state_len), (0, 0));
+                        assert_eq!(family.live_digest(&right)?, reference_states[2]);
+                    }
+                    cache.release(&family, &left.units)?;
+                    cache.release(&family, &right.units)?;
+                }
+            }
             Ok(())
         })
     }
