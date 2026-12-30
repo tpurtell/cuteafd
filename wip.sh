@@ -2707,8 +2707,7 @@ if [[ -n "$wip_build_key" && "$wip_reuse_mode" == on ]]; then
   seed_wip_root=""
   ((wip_spark_leg == 0 || wip_from_slot_nest_source == 1)) ||
     seed_wip_root="$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container'")"
-  # This opt-in coordinator must seal the current worker receipt, even on a native cache hit.
-  if [[ "$role" != expert && "${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" != ON ]] && wip_reuse_role coordinator "" "$(realpath "$state_dir")" "$wip_coordinator_key"; then
+  if [[ "$role" != expert ]] && wip_reuse_role coordinator "" "$(realpath "$state_dir")" "$wip_coordinator_key"; then
     wip_reused_coordinator=1
   fi
   if [[ "$role" != coordinator && -n "$seed_wip_root" ]]; then
@@ -3062,14 +3061,8 @@ build_coordinator() {
   fi
   [[ "$phase" != rust ]] || return 0
   local -a coordinator_finalize_env=()
-  local spark_exl3_rel=""
-  if [[ "${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" == ON && "${wip_spark_leg:-0}" == 1 ]]; then
-    spark_exl3_rel="incoming/spark-exl3.$slot.$wip_generation.json"
-    wip_spark_exl3_tmp="$state_dir/$spark_exl3_rel"
-    mkdir -p "$state_dir/incoming"
-    wip_read_seed_artifact "slots/$slot/spark-expert/workspace/.cuteafd-wip/spark-exl3.json" "$wip_spark_exl3_tmp" ||
-      release_die "missing Spark EXL3 planning receipt for $slot"
-    coordinator_finalize_env+=(-e "CUTEAFD_WIP_SPARK_EXL3_RECEIPT=/wip/$spark_exl3_rel")
+  if [[ -n "${wip_spark_exl3_tmp:-}" ]]; then
+    coordinator_finalize_env+=(-e "CUTEAFD_WIP_SPARK_EXL3_RECEIPT=/wip/${wip_spark_exl3_tmp#"$state_dir"/}")
   fi
   local qwen4_spark_receipt_host=""
   if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
@@ -3128,10 +3121,6 @@ build_coordinator() {
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source coordinator "$slot" /wip/output/coordinator \
     "$COORDINATOR_DOCKER_DEV" "$image_id" "$image_layers"
-  if [[ -n "$spark_exl3_rel" ]]; then
-    rm -f "$wip_spark_exl3_tmp"
-    wip_spark_exl3_tmp=""
-  fi
   if [[ -n "$qwen4_spark_receipt_host" ]]; then
     rm -f "$qwen4_spark_receipt_host"
     wip_qwen4_spark_receipt_tmp=""
@@ -3609,6 +3598,27 @@ wip_distribute_sealed_expert() (
   wip_run_distribute_under_locks distribute_expert_slot "$bytes" "WIP Spark distribution"
 )
 
+# Require the worker receipt only for opt-in builds with configured Spark hosts.
+# The seed probe also covers coordinator-only retries and --from-slot clones.
+wip_prepare_spark_exl3() {
+  local coord="$state_dir/slots/$slot/coordinator"
+  ((SPARK_COUNT > 0)) || return 0
+  ((wip_spark_leg)) || release_die "V4.1 MUL1 INT8 requires a sealed Spark counterpart for $slot; rebuild --role both"
+  # A fresh expert-only slot has no coordinator to update.
+  if [[ "$role" == expert && -z "$from_slot" && ! -e "$coord" ]]; then
+    return 0
+  fi
+  mkdir -p "$state_dir/incoming"
+  wip_spark_exl3_tmp="$state_dir/incoming/spark-exl3.$slot.$wip_generation.json"
+  wip_read_seed_artifact "slots/$slot/spark-expert/workspace/.cuteafd-wip/spark-exl3.json" "$wip_spark_exl3_tmp" ||
+    release_die "missing Spark EXL3 planning receipt for $slot; rebuild --role both"
+  if ((!wip_build_coordinator)); then
+    wip_slot_writer '' attach-spark-exl3 --root "$state_dir" --slot "$slot" --generation "$wip_generation" \
+      --spark-receipt "$wip_spark_exl3_tmp" --kit-helper "$staging_dir/scripts/build/spark-exl3-metadata.py" \
+      --expected-build-key "${wip_coordinator_key:-}" || release_die "cannot refresh Spark EXL3 receipt for $slot"
+  fi
+}
+
 wip_build_selected_roles() {
   wip_build_coordinator=0
   wip_build_expert=0
@@ -3653,6 +3663,9 @@ wip_build_selected_roles() {
     ((wip_build_coordinator == 0)) || build_coordinator rust "$staging_dir"
   fi
   echo "WIP build resources released before Spark distribution and coordinator export"
+  if [[ "${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" == ON ]]; then
+    wip_prepare_spark_exl3
+  fi
   wip_distribute_sealed_expert
   if ((wip_build_coordinator)); then
     build_coordinator native "$staging_dir"

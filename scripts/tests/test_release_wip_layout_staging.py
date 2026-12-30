@@ -1446,3 +1446,18 @@ def test_wip_cards_stop_memory_worker_accepts_content_addressed_and_rejects_fore
         "/home/tj/Developer/cuteafd/peerswarm.state/caches/wip-run/ch483d/other-slot/serve-foo@0123456789abcdef/bin",
         {"io.cuteafd.serving.instance": "foo"},
     ).returncode != 0
+
+
+def test_v41_mul1_preflight_rejects_missing_coordinator_receipt(tmp_path):
+    sb = _setup_launcher_sandbox(tmp_path, family="deepseek_v41", spark_count=1, execute_remote_stage=True)
+    for rel in ("scripts/build/spark-exl3-metadata.py", "python/tools/lib/_fitq_aot.py"):
+        (sb["repo"] / rel).parent.mkdir(parents=True, exist_ok=True)
+        copy_input(ROOT / rel, sb["repo"] / rel)
+    raw = sb["wip_root"] / "slots/slot-569/coordinator/workspace/.cuteafd-wip"
+    package = raw / "exl3/exl3-v41-k2p53-mul1"
+    package.mkdir(parents=True)
+    (package / "manifest.json").write_text(json.dumps({"mul1_a8_decode": True}))
+    result = _run_launcher(sb, "--dry-run")
+    assert result.returncode != 0
+    assert "missing or invalid coordinator Spark EXL3 receipt" in result.stderr
+    assert not list(sb["dryrun_tmp"].iterdir())

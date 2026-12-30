@@ -2386,6 +2386,8 @@ if [[ "$wip_slot" != __none__ ]]; then
     actual_exl3="$(LC_ALL=C; cat "$raw"/exl3/exl3-v41-k*-mul1/manifest.json | sha256sum)" ||
       die "missing Spark MUL1 package inventory"
     [[ "${actual_exl3%% *}" == "$expected_exl3" ]] || die "Spark MUL1 package differs from coordinator planning metadata"
+  elif [[ -e "$raw/spark-exl3.json" ]]; then
+    die "Spark MUL1 package requires coordinator planning metadata; rebuild the WIP slot with --role both"
   fi
   mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
   mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
@@ -2414,9 +2416,11 @@ fi
 REMOTE
 )"
 expected_exl3=none
-if [[ -n "$wip_slot" && -d "$wip_layout/share/exl3" ]]; then
-  expected_exl3="$(LC_ALL=C; cat "$wip_layout"/share/exl3/exl3-v41-k*-mul1/manifest.json | sha256sum)"
-  expected_exl3="${expected_exl3%% *}"
+if [[ -n "$wip_slot" ]] && ((spark_expert_world > 0)) &&
+   { [[ -e "$wip_layout/share/exl3" ]] || compgen -G "$wip_layout/lib/exl3/exl3-v41-k*-mul1/manifest.json" >/dev/null; }; then
+  expected_exl3="$(python3 "$repo_root/scripts/build/spark-exl3-metadata.py" \
+    "$wip_layout/lib/exl3" "$wip_layout/share/exl3" --inventory-digest)" ||
+    release_die "missing or invalid coordinator Spark EXL3 receipt; rebuild the WIP slot with --role both"
 fi
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"

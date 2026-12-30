@@ -183,7 +183,48 @@ def load_qwen4moe_kit_helper(helper_path: Path | None):
     return module
 
 
-def attach_qwen4moe_spark(args) -> int:
+def prepare_qwen4moe(args, source, artifacts, listed):
+    if not (artifacts / 'qwen4moe/kit.json').is_file():
+        raise ValueError(f'coordinator slot lacks Qwen4 MoE ProgramKit: {artifacts / "qwen4moe/kit.json"}')
+    kit_mod = load_qwen4moe_kit_helper(args.kit_helper)
+    spark_bytes = args.spark_receipt.read_bytes()
+    source_lock = args.sparkinfer_lock if args.sparkinfer_lock is not None else (
+        source / 'workspace/third_party/sparkinfer.lock.json'
+        if (source / 'workspace/third_party/sparkinfer.lock.json').is_file() else None
+    )
+    existing_spark = artifacts / 'qwen4moe/roles/spark/role-receipt.json'
+    if (existing_spark.is_file()
+            and existing_spark.read_bytes() == spark_bytes
+            and 'qwen4moe/roles/spark/role-receipt.json' in listed):
+        try:
+            kit_mod.verify_kit(
+                role='coordinator',
+                manifest_path=artifacts / 'PROGRAMS.json',
+                kit_dir=artifacts / 'qwen4moe',
+                native_lib_path=artifacts / 'libcuteafd_native.so',
+                sparkinfer_lock_path=source_lock,
+                require_spark=True,
+            )
+            print(f'WIP slot already has verified Qwen4 MoE Spark receipt: slot={args.slot} role=coordinator')
+            return None
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            pass
+
+    def install(inc_artifacts, inc_kit):
+        shutil.copytree(artifacts / 'qwen4moe', inc_kit)
+        kit_mod.attach_spark_role(kit_dir=inc_kit, spark_receipt_path=args.spark_receipt)
+        kit_mod.verify_kit(
+            role='coordinator',
+            manifest_path=inc_artifacts / 'PROGRAMS.json',
+            kit_dir=inc_kit,
+            native_lib_path=inc_artifacts / 'libcuteafd_native.so',
+            sparkinfer_lock_path=source_lock,
+            require_spark=True,
+        )
+    return install
+
+
+def attach_spark(args) -> int:
     root = Path(args.root)
     source = (root / 'slots' / args.slot / 'coordinator').resolve()
     if not (source / 'META.json').is_file() or not (source / 'FINGERPRINT').is_file():
@@ -210,33 +251,19 @@ def attach_qwen4moe_spark(args) -> int:
             raise ValueError('artifact mismatch: ' + name)
         artifact_lines.append((expected, name))
         listed[name] = expected
-    if not (artifacts / 'qwen4moe/kit.json').is_file():
-        raise ValueError(f'coordinator slot lacks Qwen4 MoE ProgramKit: {artifacts / "qwen4moe/kit.json"}')
     if not args.spark_receipt.is_file():
         raise ValueError(f'missing Spark role receipt: {args.spark_receipt}')
-    kit_mod = load_qwen4moe_kit_helper(args.kit_helper)
-    spark_bytes = args.spark_receipt.read_bytes()
-    source_lock = args.sparkinfer_lock if args.sparkinfer_lock is not None else (
-        source / 'workspace/third_party/sparkinfer.lock.json'
-        if (source / 'workspace/third_party/sparkinfer.lock.json').is_file() else None
-    )
-    existing_spark = artifacts / 'qwen4moe/roles/spark/role-receipt.json'
-    if (existing_spark.is_file()
-            and existing_spark.read_bytes() == spark_bytes
-            and 'qwen4moe/roles/spark/role-receipt.json' in listed):
-        try:
-            kit_mod.verify_kit(
-                role='coordinator',
-                manifest_path=artifacts / 'PROGRAMS.json',
-                kit_dir=artifacts / 'qwen4moe',
-                native_lib_path=artifacts / 'libcuteafd_native.so',
-                sparkinfer_lock_path=source_lock,
-                require_spark=True,
-            )
-            print(f'WIP slot already has verified Qwen4 MoE Spark receipt: slot={args.slot} role=coordinator')
+    if args.command == 'attach-spark-exl3':
+        kit = 'spark-exl3'
+
+        def install(inc_artifacts, inc_kit):
+            subprocess.run([sys.executable, str(args.kit_helper), str(inc_artifacts / 'exl3'),
+                            str(args.spark_receipt), '--install', str(inc_kit)], check=True)
+    else:
+        kit = 'qwen4moe'
+        install = prepare_qwen4moe(args, source, artifacts, listed)
+        if install is None:
             return 0
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
-            pass
 
     incoming = root / 'incoming' / f'{args.slot}.coordinator.{args.generation}.{os.getpid()}'
     incoming.parent.mkdir(parents=True, exist_ok=True)
@@ -249,24 +276,12 @@ def attach_qwen4moe_spark(args) -> int:
         for rel in ('META.json', 'FINGERPRINT', 'workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS'):
             (incoming / rel).unlink()
         inc_artifacts = incoming / 'workspace/.cuteafd-wip'
-        inc_kit = inc_artifacts / 'qwen4moe'
-        # Break hardlinks across qwen4moe/ so cloned or reused ancestor slots stay untouched.
-        shutil.rmtree(inc_kit)
-        shutil.copytree(artifacts / 'qwen4moe', inc_kit)
-        kit_mod.attach_spark_role(kit_dir=inc_kit, spark_receipt_path=args.spark_receipt)
-        inc_lock = args.sparkinfer_lock if args.sparkinfer_lock is not None else (
-            incoming / 'workspace/third_party/sparkinfer.lock.json'
-            if (incoming / 'workspace/third_party/sparkinfer.lock.json').is_file() else None
-        )
-        kit_mod.verify_kit(
-            role='coordinator',
-            manifest_path=inc_artifacts / 'PROGRAMS.json',
-            kit_dir=inc_kit,
-            native_lib_path=inc_artifacts / 'libcuteafd_native.so',
-            sparkinfer_lock_path=inc_lock,
-            require_spark=True,
-        )
-        kept = [(digest, name) for digest, name in artifact_lines if not name.startswith('qwen4moe/')]
+        inc_kit = inc_artifacts / kit
+        # Never mutate files hardlinked to the source or a cloned ancestor.
+        if inc_kit.exists():
+            shutil.rmtree(inc_kit)
+        install(inc_artifacts, inc_kit)
+        kept = [(digest, name) for digest, name in artifact_lines if not name.startswith(kit + '/')]
         kit_files = sorted(
             path.relative_to(inc_artifacts).as_posix()
             for path in inc_kit.rglob('*') if path.is_file()
@@ -286,7 +301,7 @@ def attach_qwen4moe_spark(args) -> int:
         publish(root, args.slot, 'coordinator', args.generation, incoming)
     finally:
         shutil.rmtree(incoming, ignore_errors=True)
-    print(f'WIP slot Qwen4 MoE Spark receipt attached: slot={args.slot} role=coordinator fingerprint={fingerprint}')
+    print(f'WIP slot {kit} Spark receipt attached: slot={args.slot} role=coordinator fingerprint={fingerprint}')
     return 0
 
 
@@ -315,14 +330,17 @@ def main() -> int:
             writer.add_argument('--wip-root', default='')
         if operation == 'publish':
             writer.add_argument('--incoming', type=Path, required=True)
-    attach = sub.add_parser('attach-qwen4moe-spark')
-    attach.add_argument('--root', type=Path, required=True)
-    attach.add_argument('--slot', required=True)
-    attach.add_argument('--generation', required=True)
-    attach.add_argument('--spark-receipt', type=Path, required=True)
-    attach.add_argument('--sparkinfer-lock', type=Path)
-    attach.add_argument('--kit-helper', type=Path)
-    attach.add_argument('--expected-build-key', default=None)
+    for operation in ('attach-qwen4moe-spark', 'attach-spark-exl3'):
+        attach = sub.add_parser(operation)
+        exl3 = operation == 'attach-spark-exl3'
+        attach.add_argument('--root', type=Path, required=True)
+        attach.add_argument('--slot', required=True)
+        attach.add_argument('--generation', required=True)
+        attach.add_argument('--spark-receipt', type=Path, required=True)
+        attach.add_argument('--kit-helper', type=Path, required=exl3)
+        attach.add_argument('--expected-build-key', default='' if exl3 else None)
+        if not exl3:
+            attach.add_argument('--sparkinfer-lock', type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', args.slot):
         parser.error('invalid slot name')
@@ -340,8 +358,8 @@ def main() -> int:
             claim(args.root, args.slot, args.generation)
         elif args.command == 'publish':
             publish(args.root, args.slot, args.role, args.generation, args.incoming)
-        elif args.command == 'attach-qwen4moe-spark':
-            return attach_qwen4moe_spark(args)
+        elif args.command in ('attach-qwen4moe-spark', 'attach-spark-exl3'):
+            return attach_spark(args)
         else:
             return copy_slot(args, clone=args.command == 'clone')
     except (OSError, ValueError, KeyError) as error:

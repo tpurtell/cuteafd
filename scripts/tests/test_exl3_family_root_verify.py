@@ -568,7 +568,21 @@ def test_spark_mul1_planning_metadata(tmp_path):
     (coordinator / name).mkdir(parents=True)
     (coordinator / name / "manifest.json").write_text(json.dumps(dict(common, role="coordinator", compute=[12, 0])))
     receipt = helper["pack"](worker)
+    digest = helper["inventory_digest"]
+    assert digest(tmp_path / "no-opt-in", dest) == "none"
+    with pytest.raises(ValueError, match="missing MUL1"):
+        digest(coordinator, dest)
+    dest.mkdir()
+    with pytest.raises(ValueError, match="missing MUL1"):
+        digest(coordinator, dest)
     helper["install"](receipt, coordinator, dest)
+    assert digest(coordinator, dest) == hashlib.sha256((worker / name / "manifest.json").read_bytes()).hexdigest()
+    stale = dest / name / next(iter(files))
+    saved = stale.read_bytes()
+    stale.write_bytes(saved + b" ")
+    with pytest.raises(ValueError, match="v41_exl3.json"):
+        digest(coordinator, dest)
+    stale.write_bytes(saved)
     assert len(files) == 2 * len(package.FITQ_A8_DECODE_CAPACITIES)
     for rel in [*files, "manifest.json"]:
         assert (dest / name / rel).read_bytes() == (worker / name / rel).read_bytes()
@@ -581,3 +595,43 @@ def test_spark_mul1_planning_metadata(tmp_path):
     receipt[name]["manifest"] = json.dumps(manifest)
     with pytest.raises(ValueError, match="tp2-rank"):
         helper["install"](receipt, coordinator, dest)
+
+
+@pytest.mark.parametrize("role,hosts,leg,rebuild,retained,source,expected", [
+    ("coordinator", 0, 0, 1, False, "", ""),
+    ("coordinator", 2, 0, 1, True, "", "missing"),
+    ("coordinator", 2, 1, 1, True, "", "read"),
+    ("coordinator", 2, 1, 1, True, "parent", "read"),
+    ("expert", 2, 1, 0, False, "", ""),
+    ("expert", 2, 1, 0, True, "", "read attach"),
+    ("expert", 2, 1, 0, True, "parent", "read attach"),
+    ("both", 2, 1, 1, False, "", "read"),
+    ("both", 2, 1, 0, True, "", "read attach"),
+])
+def test_mul1_wip_receipt_paths(tmp_path, role, hosts, leg, rebuild, retained, source, expected):
+    import subprocess
+
+    script = (REPO / "wip.sh").read_text()
+    start = script.index("wip_prepare_spark_exl3() {")
+    fn = script[start:script.index("\n}", start) + 2]
+    if retained:
+        (tmp_path / "slots/current/coordinator").mkdir(parents=True)
+    result = subprocess.run(["bash", "-eu", "-c", fn + r'''
+role=$1 SPARK_COUNT=$2 wip_spark_leg=$3 wip_build_coordinator=$4 from_slot=$5
+slot=current state_dir=$PWD staging_dir=$PWD wip_generation=abc
+release_die() { echo "$*" >&2; exit 2; }
+wip_read_seed_artifact() {
+  [[ $1 == slots/current/spark-expert/workspace/.cuteafd-wip/spark-exl3.json ]] || exit 3
+  echo read
+}
+wip_slot_writer() {
+  [[ $2 == attach-spark-exl3 && $6 == current && $8 == abc ]] || exit 4
+  echo attach
+}
+wip_prepare_spark_exl3
+''', "_", role, str(hosts), str(leg), str(rebuild), source], cwd=tmp_path, text=True, capture_output=True)
+    if expected == "missing":
+        assert result.returncode == 2 and "sealed Spark counterpart" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == expected.split()

@@ -50,7 +50,7 @@ def pack(exl3):
     return packages
 
 
-def install(packages, exl3, dest):
+def install(packages, exl3, dest=None):
     check(packages, "empty receipt")
     for name, package in packages.items():
         spark = json.loads(package["manifest"])
@@ -60,23 +60,44 @@ def install(packages, exl3, dest):
               and rtx["geometry"] == spark["geometry"] and rtx["codebook"] == spark["codebook"]
               and rtx.get("mul1_a8_decode") is True
               and rtx["sparkinfer_revision"] == spark["sparkinfer_revision"], name)
-        (dest / name).mkdir(parents=True, exist_ok=True)
-        (dest / name / "manifest.json").write_text(package["manifest"])
+        if dest is not None:
+            (dest / name).mkdir(parents=True, exist_ok=True)
+            (dest / name / "manifest.json").write_text(package["manifest"])
         for rel in paths:
             data = package["files"][rel].encode()
             check(hashlib.sha256(data).hexdigest() == spark["files"][rel]["sha256"], rel)
+            if dest is None:
+                continue
             target = dest / name / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+
+
+def inventory_digest(exl3, staged):
+    required = {path.parent.name for path in exl3.glob("exl3-v41-k*-mul1/manifest.json")
+                if json.loads(path.read_bytes()).get("mul1_a8_decode")}
+    if not required and not staged.exists():
+        return "none"
+    packages = pack(staged)
+    check(required == set(packages), "coordinator and Spark package sets differ")
+    install(packages, exl3)
+    digest = hashlib.sha256()
+    for name in sorted(packages):
+        digest.update(packages[name]["manifest"].encode())
+    return digest.hexdigest()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exl3", type=Path)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("--install", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", type=Path)
+    mode.add_argument("--inventory-digest", action="store_true")
     args = parser.parse_args()
-    if args.install:
+    if args.inventory_digest:
+        print(inventory_digest(args.exl3, args.receipt))
+    elif args.install:
         install(json.loads(args.receipt.read_bytes()), args.exl3, args.install)
     else:
         args.receipt.write_text(json.dumps(pack(args.exl3), sort_keys=True))
