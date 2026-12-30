@@ -5,7 +5,8 @@
 //! - `value`: what a swap was worth, once it matured: appearances of the promoted against the evicted expert.
 //! - `step`, `tick`: host cost at the step boundary.
 //! - `waves`: a block of consecutive masked waves (`static` and `on`), with the time on the card at which
-//!   the staged copies, the card's own part of the layer and the wait for the Sparks ended.
+//!   the staged copies, the card's own part of the layer and the wait for the Sparks ended, and what the balancing
+//!   loop was told of it (`on`; empty if it wasn't told yet).
 //! - `usage`: per layer, how many waves each expert appeared in since the start.
 //! - `mode`, `map`: the control file's mode and the resident experts at that moment.
 //!
@@ -15,6 +16,8 @@
 use crate::shared::experts::pull::now_ns;
 use crate::shared::speculation_trace::Trace;
 use anyhow::Result;
+use super::finish::{Finished, Told};
+use cuteafd_core::expert_balance::Finish;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_transport::ExpertProtocolV2RouteEntry;
 use serde_json::json;
@@ -39,6 +42,8 @@ struct WaveStamp {
     distinct_cold: AtomicU32, staged_ns: AtomicU64, posted_ns: AtomicU64, landed_ns: AtomicU64,
     /// The distinct experts, one bit each: on the card, then on the Sparks.
     sets: [[AtomicU64; 16]; 2],
+    /// What the balancing loop was told (`on` only), to be held against the card's own clock.
+    finish: Mutex<Option<(Finish, Told)>>,
 }
 #[derive(Default)]
 struct Usage { layers: BTreeMap<u32, Vec<u64>>, written_ns: u64 }
@@ -119,6 +124,7 @@ impl SwapTrace {
         stamp.staged_ns.store(staged_ns, Relaxed);
         stamp.posted_ns.store(now, Relaxed);
         stamp.landed_ns.store(0, Relaxed);
+        *stamp.finish.lock().unwrap_or_else(|p| p.into_inner()) = None;
         stamp.sequence.store(sequence, Release);
     }
 
@@ -126,6 +132,13 @@ impl SwapTrace {
     pub fn landed(&self, sequence: u32) {
         let stamp = &self.waves[sequence as usize % STAMPS];
         if stamp.sequence.load(Relaxed) == sequence { stamp.landed_ns.store(now_ns(), Release); }
+    }
+
+    pub fn finished(&self, closed: &Finished) {
+        let stamp = &self.waves[closed.sequence as usize % STAMPS];
+        if stamp.sequence.load(Relaxed) == closed.sequence {
+            *stamp.finish.lock().unwrap_or_else(|p| p.into_inner()) = Some((closed.wave.finish, closed.told));
+        }
     }
 
     /// The control file's words when they changed since `last`.
@@ -278,13 +291,21 @@ impl<'a> WaveClock<'a> {
             let stamp = &self.trace.waves[sequence as usize % STAMPS];
             if stamp.sequence.load(Acquire) != sequence { return None; }
             let word = |field: &AtomicU32| field.load(Relaxed);
+            let finish = match *stamp.finish.lock().unwrap_or_else(|p| p.into_inner()) {
+                None => json!([null, null, null]),
+                Some((Finish::Both { card_ns, spark_ns }, told)) => json!([told.name(), card_ns, spark_ns]),
+                Some((Finish::NoSparkRoute { card_ns }, _)) => json!(["no_spark_route", card_ns, null]),
+                Some((Finish::Missing, told)) => json!([told.name(), null, null]),
+            };
             Some(json!([sequence, word(&stamp.layer), word(&stamp.rows), word(&stamp.hot), word(&stamp.cold), word(&stamp.distinct_hot),
                 word(&stamp.distinct_cold), stamp.staged_ns.load(Relaxed), stamp.posted_ns.load(Relaxed), stamp.landed_ns.load(Acquire),
-                us(3 * wave), us(3 * wave + 1), us(3 * wave + 2), experts(&stamp.sets[0]), experts(&stamp.sets[1])]))
+                us(3 * wave), us(3 * wave + 1), us(3 * wave + 2), experts(&stamp.sets[0]), experts(&stamp.sets[1]),
+                finish[0], finish[1], finish[2]]))
         }).collect();
         if !rows.is_empty() {
             self.trace.write(json!({"type": "waves", "columns": ["sequence", "layer", "rows", "hot", "cold", "distinct_hot", "distinct_cold",
-                "staged_ns", "posted_ns", "landed_ns", "card_staged_us", "card_done_us", "card_go_us", "hot_experts", "cold_experts"], "rows": rows}));
+                "staged_ns", "posted_ns", "landed_ns", "card_staged_us", "card_done_us", "card_go_us", "hot_experts", "cold_experts",
+                "finish", "finish_card_ns", "finish_spark_ns"], "rows": rows}));
         }
         self.block = block;
         self.block.clear();
@@ -303,6 +324,7 @@ impl Drop for WaveClock<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_core::expert_balance::Observation;
 
     #[test]
     fn modes_parse_and_unknown_ones_are_refused() {
@@ -367,6 +389,8 @@ mod tests {
                 mark(&mut clock, WaveClock::waiting, sequence);
                 mark(&mut clock, WaveClock::waited, sequence);
                 trace.landed(sequence);
+                let wave = Observation { layer: 0, rows: 1, card_experts: 1, spark_experts: 1, finish: Finish::Both { card_ns: 8, spark_ns: 9 } };
+                if sequence == 2 { trace.finished(&Finished { now_ns: 1, sequence, wave, told: Told::Bounded }); }
             }
         }
         drop(clock);
@@ -379,6 +403,8 @@ mod tests {
         let rows = waves[0]["rows"].as_array().unwrap();
         assert_eq!(rows.iter().map(|row| row[0].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2], "the open wave is left out");
         assert_eq!(rows[1].as_array().unwrap()[10..13], [json!(3.0), json!(4.0), json!(5.0)]);
+        assert_eq!(rows[0].as_array().unwrap()[15..], [json!(null), json!(null), json!(null)]);
+        assert_eq!(rows[1].as_array().unwrap()[15..], [json!("bounded"), json!(8), json!(9)]);
     }
 
     #[test]

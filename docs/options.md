@@ -1938,14 +1938,19 @@ these are not `KEY=VALUE` launch-config keys.
 
 `/v1/stats` reports the route hits of every masked decode wave under `expert_cache` for `static` and `on` (`hit_rate`,
 `hot_routes`, `cold_routes`, `waves`, and the swap counts of `on`), and `static` logs its hit rate every 10 seconds.
+With `on`, `finish` counts the decode waves by what is known of when the card and the Sparks were done. `both` have two
+times: the Sparks were later in `sparks_last` of them, `tied` are too close to tell apart and get equal times, and in
+`bounded` only the order is certain and the card's time is a bound that makes the distance too small. In `no_spark_route`
+the card computed every expert. `missing` have no times: in `unordered` both sides finished during one pause of the
+worker, and in `overdue` the card's time never came.
 
-`CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off
-by default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
+`CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
+default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
 publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at
 the step boundary, and for a quarter of the masked waves the experts on each side and when the card's and the Sparks'
-part of the layer finished. While it is on, the first word of `FILE.mode` steers a running server: `run`, `hold` (no
-new swaps), `freeze` (no work at the boundary) or `pull` (transfers without publication); `run` and `pull` take a rate
-in swaps per second as a second word.
+part of the layer finished by the card's clock, beside the finish times above. While it is on, the first word of
+`FILE.mode` steers a running server: `run`, `hold` (no new swaps), `freeze` (no work at the boundary) or `pull`
+(transfers without publication); `run` and `pull` take a rate in swaps per second as a second word.
 
 `EXPERT_PREFILL_ON_CARD` (`--expert-prefill-on-card`, values `none`, `all`; default `none`) is a test switch for comparing
 the two ways to prefill partially cached layers. Leave it alone in normal use: the engine is meant to balance this by itself

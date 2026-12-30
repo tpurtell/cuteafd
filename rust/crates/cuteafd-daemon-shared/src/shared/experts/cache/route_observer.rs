@@ -3,8 +3,11 @@
 //! Invoked on the Spark exchange worker thread **after** `transport.dispatch()` so zero latency
 //! is added before RDMA sends and zero heap allocations occur on the hot path.
 
+use super::finish::{DecodeWave, Finished, Told};
+use cuteafd_core::expert_balance::{Finish, Observation};
 use cuteafd_transport::ExpertProtocolV2RouteEntry;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
 
 /// Maximum experts per layer supported by the stack-allocated wave deduplication bitset.
 const MAX_OBSERVED_EXPERTS: usize = 1024;
@@ -20,6 +23,16 @@ pub struct CacheStats {
     logged_ns: AtomicU64,
     swaps_requested: AtomicU64,
     swaps_committed: AtomicU64,
+    /// Decode waves by what is known of their finish ([`super::finish`]), and those of `both` with the Sparks last.
+    both: AtomicU64,
+    no_spark_route: AtomicU64,
+    missing: AtomicU64,
+    sparks_last: AtomicU64,
+    /// Those of `missing` whose card was still not done long after the landing.
+    tied: AtomicU64,
+    bounded: AtomicU64,
+    unordered: AtomicU64,
+    overdue: AtomicU64,
 }
 
 pub static CACHE_STATS: CacheStats = CacheStats::new();
@@ -29,7 +42,8 @@ impl CacheStats {
 
     pub const fn new() -> Self {
         const ZERO: AtomicU64 = AtomicU64::new(0);
-        Self { hot: ZERO, cold: ZERO, waves: ZERO, logged_ns: ZERO, swaps_requested: ZERO, swaps_committed: ZERO }
+        Self { hot: ZERO, cold: ZERO, waves: ZERO, logged_ns: ZERO, swaps_requested: ZERO, swaps_committed: ZERO,
+            both: ZERO, no_spark_route: ZERO, missing: ZERO, sparks_last: ZERO, tied: ZERO, bounded: ZERO, unordered: ZERO, overdue: ZERO }
     }
 
     /// One posted wave with `topk` routes per mask; a set mask bit is a route the Sparks compute.
@@ -53,6 +67,25 @@ impl CacheStats {
         self.swaps_committed.store(committed, Relaxed);
     }
 
+    pub fn finished(&self, closed: &Finished) {
+        let told = match closed.told {
+            Told::Measured | Told::Lost => None,
+            Told::Tied => Some(&self.tied),
+            Told::Bounded => Some(&self.bounded),
+            Told::Unordered => Some(&self.unordered),
+            Told::Overdue => Some(&self.overdue),
+        };
+        if let Some(told) = told { told.fetch_add(1, Relaxed); }
+        match closed.wave.finish {
+            Finish::Both { card_ns, spark_ns } => {
+                self.both.fetch_add(1, Relaxed);
+                self.sparks_last.fetch_add(u64::from(spark_ns > card_ns), Relaxed);
+            }
+            Finish::NoSparkRoute { .. } => { self.no_spark_route.fetch_add(1, Relaxed); }
+            Finish::Missing => { self.missing.fetch_add(1, Relaxed); }
+        }
+    }
+
     fn hit_rate(&self) -> Option<f64> {
         let (hot, cold) = (self.hot.load(Relaxed), self.cold.load(Relaxed));
         (hot + cold > 0).then(|| hot as f64 / (hot + cold) as f64)
@@ -62,8 +95,16 @@ impl CacheStats {
     pub fn snapshot(&self) -> serde_json::Value {
         let Some(hit_rate) = self.hit_rate() else { return serde_json::Value::Null };
         let get = |counter: &AtomicU64| counter.load(Relaxed);
-        serde_json::json!({"hit_rate": hit_rate, "hot_routes": get(&self.hot), "cold_routes": get(&self.cold),
-            "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed)})
+        let mut stats = serde_json::json!({"hit_rate": hit_rate, "hot_routes": get(&self.hot), "cold_routes": get(&self.cold),
+            "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed)});
+        let [both, no_spark_route, missing] = [&self.both, &self.no_spark_route, &self.missing].map(get);
+        // `static` measures no finish times.
+        if both + no_spark_route + missing > 0 {
+            stats["finish"] = serde_json::json!({"both": both, "sparks_last": get(&self.sparks_last), "tied": get(&self.tied),
+                "bounded": get(&self.bounded), "no_spark_route": no_spark_route, "missing": missing,
+                "unordered": get(&self.unordered), "overdue": get(&self.overdue)});
+        }
+        stats
     }
 }
 
@@ -98,9 +139,35 @@ pub struct WaveRouteObserver {
     observed_waves: AtomicU64,
     /// The same counters for prefill waves split between card and Sparks (#1645).
     prefill: std::sync::OnceLock<Box<WaveRouteObserver>>,
+    /// Cards that compute a part of every wave.
+    cards: usize,
+    /// Where the finish times go once someone reads them.
+    finishes: std::sync::OnceLock<mpsc::SyncSender<(u64, Observation)>>,
 }
 
 impl WaveRouteObserver {
+    /// Every wave is computed by `cards` cards, each with a word of its own for its finish.
+    pub fn with_cards(mut self, cards: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!((1..=crate::shared::spark_waves::MAX_CARDS).contains(&cards), "waves of {cards} cards");
+        self.cards = cards;
+        Ok(self)
+    }
+
+    /// From now on hands out when card and Sparks were done with each decode wave, with the time of the observation
+    /// ([`now_ns`](crate::shared::experts::pull::now_ns)). The worker never waits: what doesn't fit into `capacity`
+    /// is lost. `Observation::layer` counts within [`Self::layer_ids`].
+    pub fn finish_times(&self, capacity: usize) -> anyhow::Result<mpsc::Receiver<(u64, Observation)>> {
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        anyhow::ensure!(self.finishes.set(sender).is_ok(), "the finish times are read already");
+        Ok(receiver)
+    }
+
+    pub fn finished(&self, closed: &Finished) {
+        if let Some(finishes) = self.finishes.get() {
+            let _ = finishes.try_send((closed.now_ns, closed.wave));
+        }
+    }
+
     /// From now on counts split prefill waves as well, apart from decode. In place: the swap coordinator and the
     /// exchange worker hold this same observer.
     pub fn enable_prefill(&self) -> anyhow::Result<()> {
@@ -146,6 +213,8 @@ impl WaveRouteObserver {
             cold_routes: AtomicU64::new(0),
             observed_waves: AtomicU64::new(0),
             prefill: std::sync::OnceLock::new(),
+            cards: 1,
+            finishes: std::sync::OnceLock::new(),
         })
     }
 
@@ -171,21 +240,21 @@ impl WaveRouteObserver {
     ///
     /// Deduplicates expert appearances within the wave using a stack-allocated bitset so each
     /// distinct expert appearing in the wave increments its per-layer counter by 1 (matching
-    /// Arm 3 distinct-appearance scoring in `glm53-replay-report.md`).
+    /// Arm 3 distinct-appearance scoring in `glm53-replay-report.md`). Returns what the wave asks of card and Sparks,
+    /// `None` for a layer that isn't tracked.
     pub fn record_masked_wave(
         &self,
         layer_id: usize,
         topk: usize,
         routes: &[ExpertProtocolV2RouteEntry],
         masks: &[u32],
-    ) {
-        let Ok(layer_idx) = self.layer_ids.binary_search(&layer_id) else {
-            return;
-        };
+    ) -> Option<DecodeWave> {
+        let layer_idx = self.layer_ids.binary_search(&layer_id).ok()?;
         if topk == 0 || topk > 32 || masks.is_empty() || routes.len() < masks.len() * topk {
-            return;
+            return None;
         }
         let mut seen = [0u64; BITSET_WORDS];
+        let mut on_sparks = [0u64; BITSET_WORDS];
         let mut hot = 0u64;
         let mut cold = 0u64;
         let e = self.experts_per_layer;
@@ -193,16 +262,22 @@ impl WaveRouteObserver {
             let row_base = row * topk;
             for k in 0..topk {
                 let eid = routes[row_base + k].expert_id as usize;
+                let spark = ((mask >> k) & 1) as u64;
                 if eid < e {
                     seen[eid / 64] |= 1u64 << (eid % 64);
+                    on_sparks[eid / 64] |= spark << (eid % 64);
                 }
-                if ((mask >> k) & 1) != 0 {
+                if spark != 0 {
                     cold += 1;
                 } else {
                     hot += 1;
                 }
             }
         }
+        let distinct = |set: &[u64; BITSET_WORDS]| set.iter().map(|word| word.count_ones() as usize).sum::<usize>();
+        let spark_experts = distinct(&on_sparks);
+        let wave = DecodeWave { layer: layer_idx, rows: masks.len(), card_experts: distinct(&seen) - spark_experts,
+            spark_experts, cards: self.cards };
         let base = layer_idx * e;
         let words = e.div_ceil(64);
         for (w, mut bits) in seen.into_iter().take(words).enumerate() {
@@ -219,6 +294,7 @@ impl WaveRouteObserver {
         self.hot_routes.fetch_add(hot, Relaxed);
         self.cold_routes.fetch_add(cold, Relaxed);
         self.observed_waves.fetch_add(1, Relaxed);
+        Some(wave)
     }
 
     /// Atomically drain accumulated deltas into `out` at a step boundary.
