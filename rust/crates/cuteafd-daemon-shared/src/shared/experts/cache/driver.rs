@@ -19,6 +19,7 @@ use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
     V41Exl3Layer,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::net::SocketAddr;
@@ -64,6 +65,26 @@ impl Drop for StepEventRing<'_> {
             let _ = unsafe { self.library.cuda_event_destroy(event) };
         }
     }
+}
+
+/// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, resident
+/// set and prefill set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpertMapState {
+    pub epoch: u64,
+    /// Steps ended so far.
+    pub steps: u64,
+    /// Experts being pulled or written into their slots.
+    pub in_flight: usize,
+    /// Experts complete in their slots, waiting for a commit.
+    pub ready: usize,
+    pub committed: u64,
+    /// Experts whose copy into their slot has been started so far.
+    pub writes: u64,
+    /// What the next step publishes.
+    pub host: BTreeMap<usize, String>,
+    /// What the card holds; empty if not asked for.
+    pub card: BTreeMap<usize, String>,
 }
 
 /// Reusable online step-boundary expert swap driver for one single-GPU coordinator lane.
@@ -396,6 +417,57 @@ impl<'a> OnlineStepDriver<'a> {
     /// Explicit-token round unpin API (fails closed on unknown or double-released tokens).
     pub fn unpin_map(&mut self, pin: MapPinId) -> Result<SwapEpoch> {
         self.coordinator.end_spec_round(pin)
+    }
+
+    /// The map for diagnosis, read without moving it. Tables on the card change only in `begin_step`, so after a step
+    /// they are the ones it used. `bitsets` is the buffer of `begin_step`. With `card` its stream must be drained;
+    /// without, this reads host memory only and waits for nothing.
+    pub fn map_state(
+        &self,
+        bitsets: cuteafd_ffi::CuteafdDeviceBuffer,
+        share: Option<&PrefillShare>,
+        card: bool,
+    ) -> Result<ExpertMapState> {
+        let t = self.coordinator.telemetry();
+        let mut state = ExpertMapState {
+            epoch: t.current_epoch,
+            steps: self.next_step_fence_id - 1,
+            in_flight: t.active_staging_slots,
+            ready: t.ready_commits_pending,
+            committed: t.swaps_committed,
+            writes: t.repacks_started,
+            ..Default::default()
+        };
+        for (&layer, resident) in self.coordinator.master().layers() {
+            let &(_, _, descriptor) = self.layer_stage_map.get(&layer).context("layer without device tables")?;
+            let mut slots = vec![0u8; resident.descriptor_map_bytes()];
+            resident.write_descriptor_map_le(&mut slots)?;
+            let mut bits = vec![0u8; resident.bitset_bytes()];
+            resident.write_bitset_le(&mut bits)?;
+            let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
+            let at = |offset| bitsets.ptr.wrapping_byte_add(offset);
+            let mut tables = vec![(descriptor, slots), (at(resident.bitset_device_offset), bits)];
+            tables.extend(prefill.map(|(offset, table)| (at(offset), table)));
+            let (mut host, mut held) = (Sha256::new(), Sha256::new());
+            for (ptr, table) in tables {
+                host.update(&table);
+                if !card {
+                    continue;
+                }
+                let mut read = vec![0u8; table.len()];
+                self.library.copy_d2h_quiescent(
+                    &mut read,
+                    cuteafd_ffi::CuteafdDeviceBuffer { ptr, bytes: table.len(), ..bitsets },
+                )?;
+                held.update(&read);
+            }
+            let hex = |hash: Sha256| hash.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
+            state.host.insert(layer, hex(host));
+            if card {
+                state.card.insert(layer, hex(held));
+            }
+        }
+        Ok(state)
     }
 
     /// Whether a step or a pin still uses a map, as of the last tick: its slots cannot be refilled yet.

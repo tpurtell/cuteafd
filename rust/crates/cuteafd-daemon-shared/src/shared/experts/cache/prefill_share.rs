@@ -85,6 +85,13 @@ impl PrefillShare {
         changed.iter().copied().chain(dirty).collect()
     }
 
+    /// Device offset and little-endian content of `layer`'s table for the map `resident`.
+    pub(super) fn table(&self, layer: usize, resident: &[u64]) -> Option<(usize, Vec<u8>)> {
+        let share = self.layers.get(&layer)?;
+        let words = resident.iter().zip(&share.wanted).flat_map(|(&resident, &wanted)| (resident & wanted).to_le_bytes());
+        Some((self.table_offset + share.bitset_offset, words.collect()))
+    }
+
     /// Writes `layer`'s new table for `resident` into `staged` and returns its device offset.
     pub(super) fn publish(&mut self, layer: usize, resident: &[u64], staged: &mut [u8]) -> Result<usize> {
         let share = self.layers.get_mut(&layer).with_context(|| format!("layer {layer} has no prefill share"))?;

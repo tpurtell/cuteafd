@@ -3569,6 +3569,22 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 }
 
+impl NemoChonkExecution<'_> {
+    /// The online expert map for diagnosis. With `card` it drains and reads the tables on the card too.
+    pub fn expert_map_state(&mut self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
+        if card {
+            self.drain()?;
+        }
+        let device = self.ranks[0].stream.device;
+        device.run(|| self.experts.expert_map_state(card))
+    }
+
+    /// Whether prefill computes on the online expert map (`EXPERT_PREFILL_ON_CARD`).
+    pub fn splits_prefill(&self) -> bool {
+        self.experts.splits_prefill()
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

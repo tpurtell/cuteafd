@@ -1939,7 +1939,10 @@ the one above.
 - `none`: the Sparks compute the whole prefill wave of these layers. The card uses its experts in decode only.
 - `all`: the card computes every expert it holds, the Sparks the others, and the two sums are added in FP32. This takes
   card memory from the expert cache for an expert workspace of prefill size, and one buffer of
-  `PREFILL_ROWS` x latent width in BF16 for each prefill wave. With `on`, a prefill call counts as one step for the swaps.
+  `PREFILL_ROWS` x latent width in BF16 for each prefill wave. With `on`, a prefill call counts as one step for the swaps:
+  all its layers and waves compute on one expert map. A long prompt may take several calls, and swaps may commit between
+  them, so its parts can use different maps, like the steps of decode. The same prompt can therefore give logits that
+  differ in the last bits from one time to the next.
   A wave that uses none of the card's experts still starts the card's program, which then adds zero.
 
 The two values may give logits that differ in the last bits, because the split rounds the card's part to BF16 once more.

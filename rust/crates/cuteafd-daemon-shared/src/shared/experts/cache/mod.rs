@@ -21,7 +21,7 @@ pub mod policy;
 pub mod route_observer;
 pub mod trace;
 
-pub use driver::OnlineStepDriver;
+pub use driver::{ExpertMapState, OnlineStepDriver};
 pub use epoch::{
     LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable, PromotionId,
     ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,

@@ -15,7 +15,7 @@ use crate::shared::{
     dense_trellis::retain_partial,
     experts::{
         cache::{
-            Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillShare,
+            ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillShare,
             RepackDestOwner, SwapEpoch, WaveRouteObserver,
         },
         exl3::{
@@ -2274,6 +2274,13 @@ impl<'a> RoutedExperts<'a> {
             .is_some_and(PartialExpertCache::has_online)
     }
 
+    /// The online expert map for diagnosis; `None` without online swaps. With `card` the engine stream must be drained.
+    pub fn expert_map_state(&self, card: bool) -> Result<Option<ExpertMapState>> {
+        let Some(partial) = &self.partial else { return Ok(None) };
+        let Some(online) = &partial.online else { return Ok(None) };
+        online.map_state(partial.bitsets.buffer, partial.prefill.as_ref().map(|p| &p.share), card).map(Some)
+    }
+
     /// Whether a prefill wave of any layer may use card slots of partial layers (#1645).
     pub fn splits_prefill(&self) -> bool {
         self.partial.as_ref().is_some_and(PartialExpertCache::splits_prefill)
@@ -3736,9 +3743,13 @@ mod tests {
                     }
                     // A new set waits for the step boundary, and names only experts the card holds.
                     set?;
+                    let map = experts.expert_map_state(true)?.unwrap();
+                    assert_ne!(map.host, map.card, "{label}: the card still has the old set");
                     wave(&mut experts, &held, &format!("{label}, before the boundary"))?;
                     step(&mut experts)?;
                     wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, one expert"))?;
+                    let after = experts.expert_map_state(true)?.unwrap();
+                    assert_eq!((&after.host, &after.card, after.steps), (&map.host, &map.host, map.steps + 1), "{label}");
                     experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::new()))?;
                     step(&mut experts)?;
                     wave(&mut experts, &BTreeSet::new(), &format!("{label}, no expert"))?;
