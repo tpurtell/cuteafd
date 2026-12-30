@@ -1584,7 +1584,7 @@ pub(super) fn with_runtime<T>(
                     let entries = packages_on_card(trunk_fitq2_entries.as_deref().unwrap_or_default(), compact);
                     let ws = RoutedExperts::plan_trunk_fitq2_packages_workspace(
                         &entries,
-                        1,
+                        ranks,
                         ws_rows,
                         routed_progs,
                         tile_order,
@@ -1956,7 +1956,7 @@ pub(super) fn with_runtime<T>(
         },
         || -> Result<_> {
             // Mount optional onboarded RTX trunk prefix (or unified whole-pinned + partial-cached
-            // GPU 0 arena when `EXPERT_SWAP_BOUNDARY=static|on`).
+            // 1..=2 GPU arenas when `EXPERT_SWAP_BOUNDARY=static|on`).
             if let Some(cache) = partial_cache.as_ref() {
                 let pkg = trunk_exl3_pkg
                     .as_deref()
@@ -1975,37 +1975,42 @@ pub(super) fn with_runtime<T>(
                 let entries = fitq2_cat.trunk_expert_packages(cfg, pkg, &card_sublayers);
                 let workspace = RoutedExperts::plan_trunk_fitq2_packages_workspace(
                     &entries,
-                    1,
+                    ranks,
                     cache.workspace_rows,
                     routed_programs(&resolved),
                     tile_order,
                 )?;
-                let budget0 = devices[0].run(|| library.cuda_allocatable_memory_info())?.0;
-                let selected_preloaded = preloaded_trunk_exl3[0]
-                    .take()
-                    .map(|mods| {
-                        Exl3Tp2::select_preloaded_modules_for_packages(
-                            mods,
-                            &entries,
-                            &card_sublayers,
-                            cache.workspace_rows,
-                            geom,
-                            rtx_selection,
-                            trunk_prefill,
-                        )
+                let trunk_budgets: Vec<usize> = devices
+                    .iter()
+                    .map(|d| Ok(d.run(|| library.cuda_allocatable_memory_info())?.0))
+                    .collect::<Result<_>>()?;
+                let selected_preloaded = preloaded_trunk_exl3
+                    .into_iter()
+                    .map(|opt| {
+                        opt.map(|mods| {
+                            Exl3Tp2::select_preloaded_modules_for_packages(
+                                mods,
+                                &entries,
+                                &card_sublayers,
+                                cache.workspace_rows,
+                                geom,
+                                rtx_selection,
+                                trunk_prefill,
+                            )
+                        })
+                        .transpose()
                     })
-                    .transpose()?;
+                    .collect::<Result<Vec<_>>>()?;
                 drop(preloaded_trunk_fp8);
-                drop(preloaded_trunk_exl3);
-                let loaded = RoutedExperts::load_trunk_fitq2_partial(
-                    devices[0],
+                let loaded = RoutedExperts::load_trunk_fitq2_partial_multi(
+                    &devices,
                     cfg,
                     fitq2_cat,
                     view,
                     pkg,
                     cache,
                     workspace,
-                    budget0,
+                    &trunk_budgets,
                     selected_preloaded,
                 )?;
                 let charged_total = cache
@@ -2233,18 +2238,23 @@ pub(super) fn with_runtime<T>(
     let device0 = devices[0];
     let partial_expert_cache = if let Some(cache) = partial_cache.as_ref() {
         let trunk_ref = trunk_experts.as_ref().context(
-            "NemoChonk partial expert cache requires mounted RTX trunk expert lane on GPU 0",
+            "NemoChonk partial expert cache requires mounted RTX trunk expert lane(s)",
         )?;
-        let weights_owner = trunk_ref.exl3_immutable_weights()?;
-        Some(experts::PartialExpertCache::new(
+        let dest_owners_by_card: Vec<Vec<Box<dyn crate::shared::experts::cache::RepackDestOwner>>> =
+            trunk_ref
+                .exl3_immutable_weights_per_card()?
+                .into_iter()
+                .map(|w| vec![Box::new(w) as Box<dyn crate::shared::experts::cache::RepackDestOwner>])
+                .collect();
+        Some(experts::PartialExpertCache::new_multi(
             &library,
-            device0,
+            &devices,
             cfg,
             resolved.decode_rows,
             cache,
             peers,
-            |sublayer| trunk_ref.exl3_fitq2_swap_target(sublayer),
-            vec![Box::new(weights_owner)],
+            |card, sublayer| trunk_ref.exl3_fitq2_swap_target_on_card(card, sublayer),
+            dest_owners_by_card,
         )?)
     } else {
         None

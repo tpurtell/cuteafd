@@ -1057,6 +1057,13 @@ pub(super) fn solve_fitq2(
     );
 
     let mtp = opts.native_mtp_layers > 0 && catalog.has_mtp;
+    if opts.expert_swap_boundary.is_enabled() && gpus > 1 && catalog.is_ragged {
+        anyhow::bail!(
+            "NemoChonk EXPERT_SWAP_BOUNDARY={} on {gpus} coordinator GPUs does not yet support ragged FITQ 2.0 checkpoints; \
+             use 1 coordinator GPU or EXPERT_SWAP_BOUNDARY=off",
+            opts.expert_swap_boundary
+        );
+    }
     if opts.kv_tier.is_enabled() {
         ensure!(
             !mtp,
@@ -1538,19 +1545,21 @@ pub(super) fn solve_fitq2(
     }
     if let Some(cache) = &admitted.partial_expert_cache {
         let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
-            format!(
-                ", pull_area_bytes={}, k_stage={}",
-                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
-            )
+            let pull_raw: u64 = (0..o.sizing.rtx_world())
+                .filter_map(|c| o.sizing.card_pull(c).ok())
+                .map(|c| c.pull_area_raw_bytes)
+                .sum();
+            format!(", pull_area_bytes={pull_raw}, k_stage={}", o.sizing.k_stage)
         });
         let prefill_note = if cache.split.prefill.is_some() { ", prefill_on_card=all" } else { "" };
         notes.push(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}{prefill_note}",
+            "EXPERT_SWAP_BOUNDARY={}: rtx_world={}, pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}{prefill_note}",
             cache.plan.boundary,
+            cache.rtx_world(),
             onboarded,
             cache.partial_layer_ids.len(),
             cache.plan.cached_expert_count,
-            cache.arena_layout.bytes(),
+            cache.total_arena_bytes(),
         ));
     } else if opts.expert_swap_boundary.is_enabled() {
         let mode = opts.expert_swap_boundary;
