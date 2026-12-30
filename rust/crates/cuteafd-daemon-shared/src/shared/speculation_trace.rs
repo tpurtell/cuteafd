@@ -1,12 +1,13 @@
 //! One bounded, buffered append owner per file, shared by every producer.
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, OnceLock, TryLockError, Weak};
-use std::thread::{JoinHandle, ThreadId};
+use std::thread::JoinHandle;
 
 // Field expressions only capture owned data. JSON trees are built by the writer.
 #[macro_export]
@@ -39,13 +40,16 @@ const CAPACITY: usize = 4096;
 type FileId = (u64, u64);
 type Writers = HashMap<FileId, Weak<Writer>>;
 static WRITERS: OnceLock<Mutex<Writers>> = OnceLock::new();
+thread_local! {
+    /// Whether this thread writes a trace.
+    static WORKER: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Clone)]
 pub struct Trace(Arc<Writer>);
 struct Writer {
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
-    worker: ThreadId,
 }
 
 impl Writer {
@@ -112,8 +116,9 @@ impl Trace {
             if !writer.closed() { return Ok(Self(writer)); }
             // Its file may be gone and the inode in use again. If not, its last records go before the new writer's.
             if writer.drained() { break (writers, file, id); }
-            if writer.worker == std::thread::current().id() {
-                return Err(io::Error::new(io::ErrorKind::Deadlock, "a closing speculation trace opened again by its own writer"));
+            // A writer that waits for another, or for itself, may be what that one waits for.
+            if WORKER.get() {
+                return Err(io::Error::new(io::ErrorKind::Deadlock, "a closing speculation trace opened by a trace writer"));
             }
             // Its last records may open traces themselves. Meanwhile another thread may install the new writer.
             drop(writers);
@@ -122,10 +127,10 @@ impl Trace {
         writers.retain(|_, writer| writer.strong_count() != 0);
         let (sender, receiver) = mpsc::sync_channel::<Job>(CAPACITY);
         let thread = std::thread::Builder::new().name("speculation-trace".into()).spawn(move || {
+            WORKER.set(true);
             write_records(file, receiver)
         })?;
-        let worker = thread.thread().id();
-        let writer = Arc::new(Writer { sender: Mutex::new(Some(sender)), thread: Mutex::new(Some(thread)), worker });
+        let writer = Arc::new(Writer { sender: Mutex::new(Some(sender)), thread: Mutex::new(Some(thread)) });
         writers.insert(id, Arc::downgrade(&writer));
         Ok(Self(writer))
     }
@@ -331,5 +336,37 @@ mod tests {
         first.close_for_test().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"old\":true}\n{\"new\":true}\n");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "{\"from\":\"the old writer\"}\n");
+    }
+
+    #[test]
+    fn closing_writers_that_open_each_others_file_end() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ["a.jsonl", "b.jsonl"].map(|name| directory.path().join(name));
+        let traces = paths.each_ref().map(|path| Trace::open_path(path).unwrap());
+        // The last records start when both writers are closing, and end when both have tried the other file.
+        let (start, tried) = (Arc::new(std::sync::Barrier::new(3)), Arc::new(std::sync::Barrier::new(2)));
+        let (opened, results) = mpsc::channel();
+        let (closed, done) = mpsc::channel();
+        for (trace, other) in traces.iter().zip([&paths[1], &paths[0]]) {
+            let (start, tried, opened, other) = (start.clone(), tried.clone(), opened.clone(), other.clone());
+            trace.defer(move || {
+                start.wait();
+                opened.send(Trace::open_path(&other).map(drop).map_err(|error| error.kind())).unwrap();
+                tried.wait();
+                Ok(serde_json::json!({"last": true}))
+            }).unwrap();
+            // Nobody joins these threads, so that a deadlock fails the test instead of hanging it.
+            let (closing, closed) = (trace.clone(), closed.clone());
+            std::thread::spawn(move || closed.send(closing.close_for_test()).unwrap());
+        }
+        let since = std::time::Instant::now();
+        while !traces.iter().all(|trace| trace.0.closed()) { assert!(since.elapsed() < WAIT); std::thread::yield_now(); }
+        start.wait();
+        for _ in 0..2 {
+            assert_eq!(results.recv_timeout(WAIT).expect("two writers wait for each other"), Err(io::ErrorKind::Deadlock));
+        }
+        for _ in 0..2 { done.recv_timeout(WAIT).unwrap().unwrap(); }
+        for path in &paths { assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"last\":true}\n"); }
     }
 }

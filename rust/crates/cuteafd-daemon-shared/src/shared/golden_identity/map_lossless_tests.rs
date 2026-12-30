@@ -50,6 +50,9 @@ struct Host {
     drafts: usize,
     open: usize,
     opened: usize,
+    /// The call that fails, counted from 1. Every call behind it fails too, with another error.
+    fails: usize,
+    calls: usize,
 }
 
 const VOCAB: u64 = 11;
@@ -58,7 +61,14 @@ fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rota
 
 impl Host {
     fn new(fault: Fault, only: Option<bool>) -> Self {
-        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0 }
+        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+    }
+
+    fn call(&mut self) -> Result<()> {
+        self.calls += 1;
+        ensure!(self.calls != self.fails, "call {} fails", self.calls);
+        ensure!(self.calls < self.fails, "an error behind the first");
+        Ok(())
     }
 
     /// The single runs come first, with three sequences for each prompt.
@@ -93,6 +103,7 @@ impl Host {
 impl Runner for Host {
     type Sequence = Sequence;
     fn open(&mut self, _: usize, capacity: usize) -> Result<Sequence> {
+        self.call()?;
         self.open += 1;
         self.opened += 1;
         // The check opens a control last.
@@ -101,6 +112,7 @@ impl Runner for Host {
     fn prefill(&mut self, _: &mut Sequence, _: &[u32], _: usize, _: usize) -> Result<Rows> { anyhow::bail!("no plain prefill") }
     fn step(&mut self, s: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> {
         assert!(route == Route::Served && s.len() == 1 && s[0].1.len() == 1, "serial decode is one row per step");
+        self.call()?;
         let row = self.row(s[0].0, s[0].1[0]);
         if self.has(Fault::Again) && s[0].0.third { s[0].0.fold ^= 1; }
         self.tick();
@@ -108,18 +120,20 @@ impl Runner for Host {
     }
     fn replayed(&self) -> u64 { 0 }
     fn state(&mut self, s: &Sequence) -> Result<Vec<Part>> {
+        self.call()?;
         let part = |name: &str, value: String| Part { name: name.into(), sha256: value };
         Ok(vec![part("fold", s.fold.to_string()), part("records", format!("{:?}", s.rows))])
     }
     fn retain_on(&mut self, _: Tier) -> Result<()> { anyhow::bail!("no snapshots") }
     fn retain(&mut self, _: &Sequence, _: &[u32], _: &[f32]) -> Result<()> { anyhow::bail!("no snapshots") }
     fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> { anyhow::bail!("no snapshots") }
-    fn close(&mut self, _: Sequence) -> Result<()> { self.open -= 1; Ok(()) }
+    fn close(&mut self, _: Sequence) -> Result<()> { self.open -= 1; self.call() }
 }
 
 impl Drafting for Host {
     type Draft = Option<u32>;
     fn prefill_drafting(&mut self, s: &mut Sequence, draft: &mut Option<u32>, prompt: &[u32]) -> Result<Vec<f32>> {
+        self.call()?;
         self.prefills += 1;
         if self.has(Fault::Prefill) { s.fold = self.prefills as u64; }
         let last = prompt.iter().map(|&token| self.row(s, token)).last().context("an empty prompt")?;
@@ -132,6 +146,7 @@ impl Drafting for Host {
     /// What the model will say, from the first token that a drafter gets wrong on replaced by another.
     fn draft(&mut self, s: &mut [(&Sequence, &mut Option<u32>, usize)]) -> Result<Vec<Vec<u32>>> {
         assert!(self.held, "a draft while the map may change");
+        self.call()?;
         let mut out = Vec::new();
         for (s, draft, depth) in s {
             let (mut ahead, mut next, mut tokens) = ((*s).clone(), draft.context("no token to draft from")?, Vec::new());
@@ -148,6 +163,7 @@ impl Drafting for Host {
     }
     fn verify(&mut self, s: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
         assert!(self.held, "a verify step while the map may change");
+        self.call()?;
         self.verified = s.iter().map(|(s, _)| (**s).clone()).collect();
         let mut out = Rows::new();
         for (n, (s, tokens)) in s.iter_mut().enumerate() {
@@ -158,6 +174,7 @@ impl Drafting for Host {
         Ok(out)
     }
     fn commit_kept(&mut self, s: &mut [Kept<'_, Sequence, Option<u32>>]) -> Result<()> {
+        self.call()?;
         for (kept, before) in s.iter_mut().zip(std::mem::take(&mut self.verified)) {
             *kept.sequence = before;
             for &token in &kept.rows[..kept.keep] { self.row(kept.sequence, token); }
@@ -173,10 +190,12 @@ impl Drafting for Host {
     }
     fn hold_map(&mut self, hold: bool) -> Result<()> {
         assert_ne!(self.held, hold, "holds do not nest here");
+        if hold { self.call()?; }
         self.held = hold;
-        Ok(())
+        if hold { Ok(()) } else { self.call() }
     }
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
+        self.call()?;
         if commit { self.tick(); }
         self.telemetry.transport_down = self.has(Fault::TransportDown) && self.ticks > 20;
         Ok(self.telemetry)
@@ -191,9 +210,12 @@ fn run(fault: Fault) -> Result<(Report, Host)> { run_with(fault, None, GROUP) }
 
 fn run_with(fault: Fault, only: Option<bool>, group: usize) -> Result<(Report, Host)> {
     let (mut host, mut report) = (Host::new(fault, only), Report::new("test"));
-    let prompts = (0..PROMPTS as u32).map(|n| (0..9 + n).map(|at| (at * 5 + n) % VOCAB as u32).collect()).collect::<Vec<Vec<u32>>>();
-    map_lossless(&mut host, &prompts, ROWS, group, &mut report)?;
+    map_lossless(&mut host, &prompts(), ROWS, group, &mut report)?;
     Ok((report, host))
+}
+
+fn prompts() -> Vec<Vec<u32>> {
+    (0..PROMPTS as u32).map(|n| (0..9 + n).map(|at| (at * 5 + n) % VOCAB as u32).collect()).collect()
 }
 
 #[test]
@@ -277,6 +299,23 @@ fn a_launch_without_a_group_says_so_and_fails() -> Result<()> {
     assert_eq!(last.detail, "no grouped run: nothing grouped was checked");
     assert!(report.verdict().is_err());
     Ok(())
+}
+
+/// Whatever call fails, the map is let go, every sequence is closed, and the first error is the one that is returned.
+#[test]
+fn an_error_leaves_no_held_map_and_no_open_sequence() {
+    let run = |fails| {
+        let mut host = Host { fails, ..Host::new(Fault::None, None) };
+        let result = map_lossless(&mut host, &prompts(), 6, GROUP, &mut Report::new("test"));
+        assert!(!host.held && host.open == 0, "call {fails}: held {}, {} open", host.held, host.open);
+        (result, host.calls)
+    };
+    let (whole, calls) = run(usize::MAX);
+    whole.unwrap();
+    assert!(calls > 200, "{calls} calls");
+    for fails in 1..=calls {
+        assert_eq!(run(fails).0.unwrap_err().root_cause().to_string(), format!("call {fails} fails"));
+    }
 }
 
 #[test]
