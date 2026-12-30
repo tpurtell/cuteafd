@@ -1221,6 +1221,15 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales(inpu
         assert!(report.fits, "{gpus} {format:?}: {:?}", report.hints);
         let placed = report.solver_placement.as_ref().unwrap();
         assert_eq!(placed.pool_tokens, 262144);
+        let planes = placed.items[0].iter().find(|item| item.group == "Muse Spark partial reply planes").unwrap();
+        let plane = planes.bytes / sparks as u64;
+        let expected = (plane.div_ceil(2 << 20) * (2 << 20) - plane) * sparks as u64;
+        assert!(expected > 0);
+        for (rank, items) in placed.items.iter().enumerate() {
+            let tails = items.iter().filter(|item| item.format.starts_with("muse.partial_planes.tail "))
+                .map(|item| item.bytes).collect::<Vec<_>>();
+            assert_eq!(tails, if rank == 0 { vec![expected] } else { vec![] });
+        }
         let record = format.record_bytes(16 / gpus, 64) as u64;
         for rank in 0..gpus {
             let group = |prefix: &str| placed.items[rank].iter().filter(|item| item.group.starts_with(prefix))
