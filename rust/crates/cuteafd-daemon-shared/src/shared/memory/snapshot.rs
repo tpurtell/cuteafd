@@ -20,9 +20,12 @@ impl<'a, T> SnapshotCopies<'a, T> {
     }
     pub fn abort(&mut self) -> Result<()> {
         if self.pending.is_none() { return Ok(()); }
-        let drained = unsafe { self.stream.library.cuda_stream_synchronize(self.stream.raw) };
+        // SAFETY: this owner keeps its stream and pending copy reservation
+        // live through the drain. A failed drain leaves the reservation pinned.
+        unsafe { self.stream.library.cuda_stream_synchronize(self.stream.raw) }
+            .inspect_err(|_| self.stream.library.quarantine_module_after_failed_drain())?;
         self.pending = None;
-        drained
+        Ok(())
     }
 }
 
@@ -92,6 +95,25 @@ impl Drop for SnapshotStorage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_snapshot_abort_keeps_the_slot_and_quarantines_the_library() -> Result<()> {
+        // A quarantined module stays loaded through process exit. Its
+        // destructor needs the event log to outlive this test's scope.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let pool = SnapshotPool::new(&library, 256, 1)?;
+        let mut copies = SnapshotCopies::new(&library)?;
+        copies.pending = Some(pool.take(256)?);
+        copies.abort()?;
+        assert!(copies.pending.is_none());
+        copies.pending = Some(pool.take(256)?);
+        fixture.configure_pack(&library, 0, 1)?;
+        assert!(copies.abort().is_err());
+        assert!(library.is_quarantined_after_failed_drain());
+        assert!(copies.pending.is_some() && pool.take(256).is_err());
+        Ok(())
+    }
+
     #[test]
     fn snapshot_census_charges_shared_backing_once_without_native_work() -> Result<()> {
         use cuteafd_core::memory_layout::Category;

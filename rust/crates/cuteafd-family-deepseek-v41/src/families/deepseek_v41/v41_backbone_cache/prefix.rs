@@ -133,7 +133,7 @@ impl<'a> BackboneCache<'a> {
     pub fn capture_mark(&mut self, lease: CacheLease, mark: CuteafdDeviceBuffer) -> Result<BackboneMark> {
         let stream = self.prefix_stream.raw;
         let saved = self.copy_mark(lease, mark, stream)?;
-        unsafe { self.prefix_stream.library.cuda_stream_synchronize(stream)?; }
+        self.prefix_drain()?;
         Ok(saved)
     }
     /// [`BackboneCache::capture_mark`] queued on capture lane `lane`'s own stream; the request
@@ -197,7 +197,13 @@ impl<'a> BackboneCache<'a> {
         match result {
             Ok(windows) => Ok(BackboneMark { end, windows }),
             Err(error) => {
-                unsafe { self.prefix_stream.library.cuda_stream_synchronize(stream)?; }
+                // SAFETY: this is the cache's prefix stream or the selected
+                // capture lane. The caller still owns the mark and lease.
+                unsafe { self.prefix_stream.library.cuda_stream_synchronize(stream) }
+                    .inspect_err(|cleanup| {
+                        self.prefix_stream.library.quarantine_module_after_failed_drain();
+                        self.poison(cleanup);
+                    }).with_context(|| format!("draining partial backbone mark after {error:#}"))?;
                 Err(error)
             }
         }

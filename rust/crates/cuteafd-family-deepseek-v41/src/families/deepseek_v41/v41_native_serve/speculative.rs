@@ -440,8 +440,9 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         for window in &mut self.windows {
             if let Err(error) = window.abort_ring(lane) { failure.get_or_insert(error); }
         }
+        if let Some(error) = failure { return Err(error); }
         self.pending_prefix_ids[lane] = None;
-        failure.map_or(Ok(()), Err)
+        Ok(())
     }
     /// Drain every restore stream before discard can recycle a draft slot.
     pub fn drain_prefix(&self) -> Result<()> {

@@ -521,6 +521,7 @@ impl<'a, C: DraftChain<'a>> V41Ledger<'_, 'a, '_, '_, '_, C> {
 }
 
 impl<'a, C: DraftChain<'a>> Ledger for V41Ledger<'_, 'a, '_, '_, '_, C> {
+    fn aborted(&self) -> bool { self.error.is_some() }
     fn room(&self) -> Room { self.prefixes.room() }
     fn settled(&self) -> bool { self.prefixes.settled() }
     fn demands(&self) -> (Vec<Demand<'_>>, Vec<bool>) {
@@ -533,6 +534,7 @@ impl<'a, C: DraftChain<'a>> Ledger for V41Ledger<'_, 'a, '_, '_, '_, C> {
         }
     }
     fn end(&mut self, index: usize) {
+        if self.aborted() { return; }
         let slot = self.slots()[index];
         let mut request = self.active[slot].take().unwrap();
         request.stalled = false;
@@ -543,7 +545,7 @@ impl<'a, C: DraftChain<'a>> Ledger for V41Ledger<'_, 'a, '_, '_, '_, C> {
         if let Err(error) = self.prefixes.tick(self.requests, self.draft.as_deref_mut()) { self.fail(error); }
     }
     fn grow(&mut self, index: usize, pages: usize) -> bool {
-        if self.error.is_some() { return false; }
+        if self.aborted() { return false; }
         let slot = self.slots()[index];
         let lease = self.active[slot].as_ref().unwrap().lease;
         match self.prefixes.extend(self.requests, self.draft.as_deref_mut(), lease, pages * UNIT_TOKENS) {
@@ -1077,6 +1079,7 @@ fn prepare_round<'w, 'a, P: ServingTarget<'w, 'a>>(round: &mut Round<'_, 'w, 'a,
     waiting: &mut crate::shared::prefill_share::PrefillQueue<QueuedPrompt<'a, P::Suffix>>) -> Result<()> {
     pack_waiting::<P>(round.lib, round.runtime, round.requests, round.prefill, waiting,
         round.args, round.draft.as_deref_mut(), round.prefixes, round.whole, round.turn)?;
+    lanes::check_drain(round.lib, Ok(()))?;
     queue::recover_packed(round, waiting.iter_mut())
 }
 
@@ -2929,7 +2932,9 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     // Both sampled and logits commits relinquish the batch on success. A
     // request-local rejection still leaves a Ready pass to discard.
     let result = lanes::check_drain(lib, result);
-    finish_decode_pass(result, || batch.as_mut().map_or(Ok(()), |batch| pass.discard(batch)))
+    lanes::check_drain(lib, finish_decode_pass(result, || {
+        batch.as_mut().map_or(Ok(()), |batch| pass.discard(batch))
+    }))
 }
 
 /// Sample one unconstrained stochastic request's verification rows.

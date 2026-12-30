@@ -449,11 +449,11 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 Ok(())
             }.await;
             let operation = lanes::check_drain(library, operation);
-            super::finish_decode_pass(operation, || {
+            lanes::check_drain(library, super::finish_decode_pass(operation, || {
                 let stopped_capture = pass.set_route_capture(false);
                 let discarded = batch.as_mut().map_or(Ok(()), |batch| pass.discard(batch));
                 lanes::after_cleanup(stopped_capture, discarded)
-            })?;
+            }))?;
             // Commit/discard settled this lane's host state; its graphs complete
             // by event on every stream they launched on (no host drain here).
             graph_cycles.complete()?;
