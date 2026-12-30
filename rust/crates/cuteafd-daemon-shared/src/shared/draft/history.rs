@@ -762,7 +762,7 @@ mod tests {
         let v41_shape = v41_src.split_once("\npub(super) fn shape_inputs<").unwrap().1
             .split_once("\npub(super) fn record_v41_constrained_round").unwrap().0;
         assert!(v41_shape.contains("request.constraint.as_ref()"), "deepseek_v41 shape_inputs must pass constraint");
-        assert!(v41_shape.contains("r.constraint.as_ref()"), "deepseek_v41 shape_inputs_without_draft must pass constraint");
+        assert!(v41_shape.contains("None => Ok(plan_verification("), "anchor-only rounds use the same scheduler");
 
         let glm5_src = crate::shared::source_paths::read_family_source("glm5", "serve.rs");
         let glm5 = decode_body(&glm5_src, "\nasync fn decode_round");

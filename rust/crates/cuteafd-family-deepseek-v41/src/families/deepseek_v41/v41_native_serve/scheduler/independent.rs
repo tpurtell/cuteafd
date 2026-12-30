@@ -269,15 +269,9 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             } };
             let mut inputs = drafted;
             let round_meta = super::capture_round_meta(&active.borrow(), &members);
-            validate_proposals(&active.borrow(), &members, &inputs)?;
-            let shaped = if let Some(draft) = draft.borrow_mut().as_deref_mut() {
-                shape_inputs(draft, &active.borrow(), &members, &mut inputs)
-            } else {
-                super::shape_inputs_without_draft(&active.borrow(), &members, &mut inputs)
-            };
+            let shaped = shape_inputs(draft.borrow_mut().as_deref_mut(), &active.borrow(), &members, &mut inputs,
+                V41Verify::new(|batch| requests.borrow().prefetch_decode(lane, lane_rows, batch)))?;
             let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
-            // Issue Engram prefetches AFTER grammar truncation so rejected rows never read host tables.
-            super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, lane_rows, Some(&inputs));
             let shared = active.borrow().iter().flatten().any(|r| r.lane() != lane);
             let (inputs, mut batch, capture) = {
                 let active = active.borrow();

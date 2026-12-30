@@ -5054,6 +5054,74 @@ fn prefetch_anchors<'a, 't, B: Backend<'a>>(engine: &B, members: impl Iterator<I
     if !batch.is_empty() { engine.prefetch_decode(&batch); }
 }
 
+/// Facts needed between the neural pass and target execution. The history
+/// ends at the emitted anchor. The mutable proposals contain drafts only.
+pub struct VerifyMember<'r, 'c> {
+    pub id: u64,
+    pub anchor: u32,
+    pub history: &'r [u32],
+    pub head: Option<&'r [f32]>,
+    pub greedy: bool,
+    pub constraint: Option<&'r crate::shared::constraints::State<'c>>,
+    pub draft_cap: usize,
+    pub live: bool,
+}
+
+/// A lane may have a native sharded target and still use the scheduler's
+/// complete verification plan, including its post-truncation prefetch.
+pub trait VerifyBackend<'a> {
+    fn explore_bucket(&self, _rows: usize) -> Option<usize> { None }
+    fn row_shape(&self, rows: usize, _anchors: usize) -> usize { rows }
+    fn on_draft_tokens(&self, members: &[(&[u32], &[u32])]);
+}
+
+impl<'a, B: Backend<'a>> VerifyBackend<'a> for &B {
+    fn explore_bucket(&self, rows: usize) -> Option<usize> { self.verify_explore_bucket(rows) }
+    fn row_shape(&self, rows: usize, anchors: usize) -> usize { self.verify_row_shape(rows, anchors) }
+    fn on_draft_tokens(&self, members: &[(&[u32], &[u32])]) { self.prefetch_decode(members); }
+}
+
+/// Settle grammar and copy extensions before clamping to the backend's
+/// physical shape. Reuse each proposal buffer for the final anchored input.
+pub fn plan_verification<'a, 'r, 'c: 'r>(
+    backend: impl VerifyBackend<'a>, policy: Option<&mut Policy>, decode_rows: usize,
+    per_sequence: Option<usize>, members: impl ExactSizeIterator<Item = VerifyMember<'r, 'c>> + Clone,
+    sequences: &mut [Vec<u32>],
+) -> Result<(history::ShapedRound, bool)> {
+    anyhow::ensure!(members.len() == sequences.len(), "verify proposal count differs from cohort");
+    let mut shaped_round = match policy {
+        Some(policy) => {
+            let mut shaped: Vec<_> = members.clone().zip(sequences.iter_mut()).map(|(m, tokens)| Proposal {
+                id: m.id, tokens, head: m.head, history: m.history, greedy: m.greedy, constraint: m.constraint,
+            }).collect();
+            policy.shape_with_padding(&mut shaped, decode_rows, per_sequence, |rows| backend.explore_bucket(rows))
+        }
+        None => history::ShapedRound::truncate_without_policy(sequences, members.clone().map(|m| m.constraint)),
+    };
+    for (member, tokens) in members.clone().zip(sequences.iter_mut()) {
+        tokens.truncate(member.draft_cap);
+        tokens.insert(0, member.anchor);
+    }
+    let step_rows: usize = sequences.iter().map(Vec::len).sum();
+    let shape_rows = backend.row_shape(step_rows, sequences.len());
+    if shape_rows < step_rows {
+        anyhow::ensure!(shape_rows >= sequences.len(), "verify row shape {shape_rows} below {} anchors", sequences.len());
+        trim_copy_rows(sequences, shape_rows);
+    }
+    for (rows, neural) in sequences.iter().zip(&mut shaped_round.neural) {
+        *neural = (*neural).min(rows.len() - 1);
+    }
+    // Boundary 2: a replacement hint must include all live anchors. If
+    // every draft was rejected, leave the earlier anchor hint in place.
+    let spec = sequences.iter().any(|rows| rows.len() > 1);
+    if spec {
+        let batch: Vec<_> = members.zip(sequences.iter()).filter(|(m, _)| m.live)
+            .filter_map(|(m, rows)| decode_hint(m.history, rows)).collect();
+        if !batch.is_empty() { backend.on_draft_tokens(&batch); }
+    }
+    Ok((shaped_round, spec))
+}
+
 /// One round of lane 0: draft, verify, select, emit and commit. `None` when
 /// the step failed and its requests were released.
 #[allow(clippy::too_many_arguments)]
@@ -5142,49 +5210,16 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             .min(a.capacity.saturating_sub(a.placement.len()));
         crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
     }).collect();
-    // Cut each proposal to its plan, extend agreeing ones with a history copy,
-    // truncate against request grammars before settlement, then fit the row budget.
-    let shaped_round = match shared.as_mut() {
-        Some(policy) => {
-            let mut shaped: Vec<_> = active.iter().zip(proposals.iter_mut()).map(|(a, tokens)| Proposal {
-                id: a.ticket.id(), tokens, head: engine.draft_head(&a.draft), history: &a.history,
-                greedy: a.job.sampling.is_greedy(), constraint: a.constraint.as_ref(),
-            }).collect();
-            policy.shape_with_padding(&mut shaped, geometry.decode_rows, per_sequence, |rows|
-                engine.verify_explore_bucket(rows))
-        }
-        None => crate::shared::draft::history::ShapedRound::truncate_without_policy(
-            &mut proposals,
-            active.iter().map(|a| a.constraint.as_ref()),
-        ),
-    };
-    let mut neural_lengths = shaped_round.neural;
-    // The BMS page clamp, after the policy cut: drafted and copied tokens alike end in the anchor's page.
-    for ((a, tokens), neural) in active.iter().zip(proposals.iter_mut()).zip(neural_lengths.iter_mut()) {
-        let cap = DraftLength::page_clamp(bms, a.placement.len());
-        tokens.truncate(cap);
-        *neural = (*neural).min(cap);
-    }
-    let mut sequences: Vec<Vec<u32>> = active.iter().zip(&proposals)
-        .map(|(a, drafted)| std::iter::once(a.next).chain(drafted.iter().copied()).collect())
-        .collect();
-    let step_rows: usize = sequences.iter().map(Vec::len).sum();
-    let shape_rows = engine.verify_row_shape(step_rows, sequences.len());
-    if shape_rows < step_rows {
-        anyhow::ensure!(shape_rows >= sequences.len(), "verify row shape {shape_rows} below {} anchors", sequences.len());
-        trim_copy_rows(&mut sequences, shape_rows);
-    }
-    for (rows, neural) in sequences.iter().zip(neural_lengths.iter_mut()) {
-        *neural = (*neural).min(rows.len() - 1);
-    }
-    // Boundary 2: replace pending hints only with a complete verify batch.
-    // The full draft batch includes the anchors; the prior hint may not have started.
-    let spec = sequences.iter().any(|rows| rows.len() > 1);
-    if spec {
-        let batch: Vec<_> = active.iter().zip(&sequences).filter(|(a, _)| !a.job.events.is_closed())
-            .filter_map(|(a, rows)| decode_hint(&a.history, rows)).collect();
-        if !batch.is_empty() { engine.prefetch_decode(&batch); }
-    }
+    let mut sequences = proposals;
+    let members = active.iter().map(|a| VerifyMember {
+        id: a.ticket.id(), anchor: a.next, history: &a.history,
+        head: engine.draft_head(&a.draft), greedy: a.job.sampling.is_greedy(),
+        constraint: a.constraint.as_ref(), draft_cap: DraftLength::page_clamp(bms, a.placement.len()),
+        live: !a.job.events.is_closed(),
+    });
+    let (shaped_round, spec) = plan_verification(engine, shared.as_mut(), geometry.decode_rows,
+        per_sequence, members, &mut sequences)?;
+    let neural_lengths = shaped_round.neural;
     let mut poisoned: Vec<Option<String>> = vec![None; sequences.len()];
     let draft_us = console::us(cycle);
     let starts: Vec<usize> = active.iter().map(|a| a.placement.len()).collect();

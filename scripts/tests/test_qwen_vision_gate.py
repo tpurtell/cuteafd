@@ -451,14 +451,15 @@ def test_shared_copy_extensions_precede_grammar_and_exact_verify_width():
     # (and `ShapedRound::truncate_without_policy` when no policy is active)
     # after `copy::continuation` and BEFORE budget settlement, sequence build,
     # exact verify-width clamping, and `spec` detection.
-    shaped = serve[serve.index("    let shaped_round = match shared.as_mut()"):serve.index("    let starts: Vec<usize>")]
+    shaped = serve[serve.index("pub fn plan_verification"):serve.index("    let starts: Vec<usize>")]
     assert "constraint: a.constraint.as_ref()" in shaped
     assert "ShapedRound::truncate_without_policy(" in shaped
     assert (
-        shaped.index("policy.shape_with_padding(&mut shaped, geometry.decode_rows")
-        < shaped.index("let mut sequences: Vec<Vec<u32>>")
-        < shaped.index("trim_copy_rows(&mut sequences, shape_rows)")
+        shaped.index("policy.shape_with_padding(&mut shaped, decode_rows")
+        < shaped.index("tokens.insert(0, member.anchor)")
+        < shaped.index("trim_copy_rows(sequences, shape_rows)")
         < shaped.index("let spec = sequences.iter().any")
+        < shaped.index("backend.on_draft_tokens(&batch)")
     )
     policy = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/draft/history.rs").read_text()
     shape_fn = policy[policy.index("pub fn shape_with_padding("):]

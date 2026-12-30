@@ -17,7 +17,7 @@ use crate::families::deepseek_v41::v41_backbone_lane::Capture;
 use super::prefix::{draft_id, keyed, ImageKeys, V41Cache as PrefixCache, SnapshotKind};
 use super::console;
 use crate::shared::loop_abort::LoopAbort;
-use crate::shared::qwen::scheduler::Prompt;
+use crate::shared::qwen::scheduler::{plan_verification, Prompt, VerifyBackend, VerifyMember};
 use crate::shared::serve::lanes;
 use crate::shared::token_io::{RowSelect, SelectBatch, TracedSelectBatch};
 
@@ -2677,59 +2677,46 @@ pub(super) fn capture_round_meta(
         .collect()
 }
 
-/// Fit the lane's proposals to the shared draft policy's plan: the confidence
-/// head may skip an explore, an agreeing history copy extends a draft, grammar
-/// truncation trims illegal drafts and reclaims budget before settlement, and
-/// the verifier row budget caps the round.
-pub(super) fn shape_inputs<'a, C: DraftChain<'a>>(
-    draft: &mut DraftRuntime<'_, 'a, C>,
-    active: &[Option<Active<'_>>],
-    members: &[usize],
-    inputs: &mut [Vec<u32>],
-) -> crate::shared::draft::history::ShapedRound {
-    for (&slot, input) in members.iter().zip(inputs.iter_mut()) {
-        if crate::shared::probe::no_speculation(&active[slot].as_ref().unwrap().job.probe) {
-            input.truncate(1);
-        }
-    }
-    let lane: Vec<_> = members.iter().map(|&slot| {
-        let request = active[slot].as_ref().unwrap();
-        (
-            request.id(),
-            request.tokens.as_slice(),
-            request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe),
-            request.constraint.as_ref(),
-        )
-    }).collect();
-    draft.shape(&lane, inputs)
+/// Native verification runs exactly the settled rows on either layout.
+/// The callback borrows the lane's request bank only for synchronous hints.
+pub(super) struct V41Verify<F>(F);
+
+impl<F: Fn(&[(&[u32], &[u32])])> V41Verify<F> {
+    pub(super) fn new(prefetch: F) -> Self { Self(prefetch) }
 }
 
-/// Fallback shaping when no drafter is installed: still truncates any inputs
-/// against request constraints / `no_speculation`.
-pub(super) fn shape_inputs_without_draft(
-    active: &[Option<Active<'_>>],
-    members: &[usize],
-    inputs: &mut [Vec<u32>],
-) -> crate::shared::draft::history::ShapedRound {
-    let mut shaped = crate::shared::draft::history::ShapedRound::empty(members.len());
-    for (i, (&slot, input)) in members.iter().zip(inputs.iter_mut()).enumerate() {
-        let r = active[slot].as_ref().unwrap();
-        if crate::shared::probe::no_speculation(&r.job.probe) {
-            input.truncate(1);
+impl<F: Fn(&[(&[u32], &[u32])])> VerifyBackend<'_> for V41Verify<F> {
+    fn on_draft_tokens(&self, members: &[(&[u32], &[u32])]) { (self.0)(members); }
+}
+
+pub(super) fn shape_inputs<'a, C: DraftChain<'a>>(
+    draft: Option<&mut DraftRuntime<'_, 'a, C>>,
+    active: &[Option<Active<'_>>], members: &[usize], inputs: &mut [Vec<u32>],
+    backend: impl VerifyBackend<'a>,
+) -> Result<crate::shared::draft::history::ShapedRound> {
+    validate_proposals(active, members, inputs)?;
+    // dSpark returns anchored proposals. The shared scheduler settles
+    // drafts alone, then restores each anchor before issuing any hints.
+    for (&slot, input) in members.iter().zip(inputs.iter_mut()) {
+        let request = active[slot].as_ref().unwrap();
+        if input.remove(0) != request.anchor {
+            return Err(crate::shared::serve::RequestFailure::new(request.id(), "decode proposal anchor differs").into());
         }
-        let raw = input.get(1..).unwrap_or_default().to_vec();
-        shaped.raw_draft_len[i] = raw.len();
-        shaped.pre_truncation[i] = raw;
-        if let Some(constraint) = r.constraint.as_ref() {
-            let report = constraint.truncate_proposal_report(input);
-            if report.truncated_at.is_some() {
-                shaped.truncated_sources[i] = cuteafd_core::TruncatedSource::Neural;
-            }
-            shaped.truncations[i] = report;
-        }
-        shaped.neural[i] = input.len().saturating_sub(1);
+        if crate::shared::probe::no_speculation(&request.job.probe) { input.clear(); }
     }
-    shaped
+    let lane = members.iter().map(|&slot| {
+        let request = active[slot].as_ref().unwrap();
+        VerifyMember {
+            id: request.id(), anchor: request.anchor, history: &request.tokens, head: None,
+            greedy: request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe),
+            constraint: request.constraint.as_ref(), draft_cap: usize::MAX,
+            live: !request.finished && !request.job.events.is_closed(),
+        }
+    });
+    match draft {
+        Some(draft) => draft.shape(backend, lane, inputs),
+        None => Ok(plan_verification(backend, None, members.len(), None, lane, inputs)?.0),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2834,15 +2821,9 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             Err(error) => draft.anchor_fallback(lane, &seeds, &error)?,
         }
     } else { seeds.iter().map(|r| vec![r.1]).collect() };
-    validate_proposals(active, members, &inputs)?;
-    let shaped = if let Some(draft) = draft.as_deref_mut() {
-        shape_inputs(draft, active, members, &mut inputs)
-    } else {
-        shape_inputs_without_draft(active, members, &mut inputs)
-    };
+    let shaped = shape_inputs(draft.as_deref_mut(), active, members, &mut inputs,
+        V41Verify::new(|batch| requests.prefetch_decode(lane, lane_rows, batch)))?;
     let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
-    // Issue Engram prefetches AFTER grammar truncation so rejected rows never read host tables.
-    prefetch_drafts(lane, requests, active, members, lane_rows, Some(&inputs));
     let draft_us = draft_start.elapsed().as_micros() as u64;
     let prepare_start = Instant::now();
     // Chunk-4a scope: every decode round takes one of three paths decided once
@@ -5662,21 +5643,6 @@ mod loop_abort_tests {
             assert!(!on[1].2, "slot 1 finished grammar must be dropped");
         }
 
-        // Structural guard: both single_lane_round and independent::lane run shape_inputs
-        // (including grammar truncation) BEFORE prefetch_drafts, and capture pre-truncation proposals.
-        let sched_src = include_str!("scheduler.rs");
-        let single_fn = sched_src.split_once("\nfn single_lane_round").unwrap().1
-            .split_once("\n/// Sample one unconstrained").unwrap().0;
-        let shape_pos = single_fn.find("shape_inputs(draft,").unwrap();
-        let prop_pos = single_fn.find("console::Proposal::capture_pre_truncation(&shaped.pre_truncation").unwrap();
-        let prefetch_pos = single_fn[shape_pos..].find("prefetch_drafts(lane,").unwrap() + shape_pos;
-        assert!(shape_pos < prop_pos && prop_pos < prefetch_pos, "single_lane_round must truncate before Engram prefetch");
-
-        let indep_src = include_str!("scheduler/independent.rs");
-        let indep_shape = indep_src.find("shape_inputs(draft,").unwrap();
-        let indep_prop = indep_src.find("console::Proposal::capture_pre_truncation(&shaped.pre_truncation").unwrap();
-        let indep_prefetch = indep_src[indep_shape..].find("super::prefetch_drafts(lane,").unwrap() + indep_shape;
-        assert!(indep_shape < indep_prop && indep_prop < indep_prefetch, "independent::lane must truncate before Engram prefetch");
     }
 
     #[test]
@@ -5693,7 +5659,13 @@ mod loop_abort_tests {
         let mut inputs = [vec![68], vec![65, 66, 70]];
         let anchors = decode_hints(&slots, &members, None);
         assert_eq!(anchors, [(&[][..], &[68][..]), (&[7, 8, 9][..], &[65][..])]);
-        shape_inputs_without_draft(&slots, &members, &mut inputs);
+        let issued = std::cell::Cell::new(false);
+        shape_inputs::<crate::families::deepseek_v41::v41_experts::dspark::DsparkChain<'_, '_>>(
+            None, &slots, &members, &mut inputs, V41Verify::new(|batch| {
+                assert!(!issued.replace(true));
+                assert_eq!(batch, [anchors[0], (anchors[1].0, &[65, 66][..])]);
+            })).unwrap();
+        assert!(issued.get());
         assert_eq!(inputs[1], [65, 66]);
         let shaped = decode_hints(&slots, &members, Some(&inputs));
         assert_eq!(shaped, [anchors[0], (anchors[1].0, &[65, 66][..])]);
