@@ -48,7 +48,7 @@ impl ReadyVision {
         use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
         if vision_config_view(mode, view)?.is_none() { return Ok(None); }
         let spec = crate::shared::vision::TowerSpec::glm_flash_view(view, 4096)?;
-        let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
+        let ledger = crate::shared::vision::required_ledger(&args.native_lib, &spec)?;
         let (kind, replicas) = if let Some(remote) = remote {
             remote.placement(mode)?
         } else {
@@ -107,7 +107,7 @@ impl ReadyVision {
         let revision = args.snapshot.file_name().and_then(|v| v.to_str()).context("snapshot revision")?;
         let preparer = Arc::new(MediaPreparer::for_loaded_encoder(processor.clone(), spec.encoder_id(revision, sm), 4)?);
         anyhow::ensure!(preparer.config().max_image_tokens <= 4096, "GLM Flash tower capacity is 4096 tokens per image");
-        let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
+        let ledger = crate::shared::vision::required_ledger(&args.native_lib, &spec)?;
         let rank = std::iter::once(args.device).chain(args.split_device).position(|device| device == gpu)
             .context("Flash vision GPU absent from target topology")?;
         anyhow::ensure!(admitted.kind == cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu: rank }

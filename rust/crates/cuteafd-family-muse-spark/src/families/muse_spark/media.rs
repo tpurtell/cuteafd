@@ -272,7 +272,7 @@ impl Ready {
         let image_gpu = match admitted.vision.kind { EncoderKind::Rtx { gpu } => Some(physical(gpu)?), _ => None };
         if image_on {
             let spec = vision::TowerSpec::muse(&args.snapshot, 4096)?;
-            let bytes = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?.total_bytes();
+            let bytes = vision::required_ledger(&args.native_lib, &spec)?.total_bytes();
             ensure!(bytes == admitted.vision.admitted_bytes(), "Muse vision native ledger differs from admission");
             let (id, remote) = match admitted.vision.kind {
                 EncoderKind::Rtx { .. } => {
