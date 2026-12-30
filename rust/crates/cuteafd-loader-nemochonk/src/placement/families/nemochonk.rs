@@ -1557,6 +1557,20 @@ pub fn contract(
             continue;
         }
         if let Some(pc) = active_partial_cache.filter(|pc| pc.pinned_layers == count) {
+            if let Some(online) = pc.online.as_ref() {
+                if online.rtx_world() != gpus {
+                    return Err(invalid(format!(
+                        "NemoChonk online pull sizing rtx_world ({}) != coordinator GPUs ({gpus})",
+                        online.rtx_world()
+                    )));
+                }
+                if online.spark_world != inv.sparks {
+                    return Err(invalid(format!(
+                        "NemoChonk online pull sizing spark_world ({}) != Spark ranks ({})",
+                        online.spark_world, inv.sparks
+                    )));
+                }
+            }
             let rtx_ws = pc.rtx_workspace;
             for gpu in 0..gpus {
                 let location = Location::coordinator(gpu as u8);
@@ -2582,6 +2596,7 @@ pub fn admit_with_boundary(
             expert_cache::{
                 extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
                 Fitq2PartialCacheCard, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+                OnlinePullTopology,
             },
             fitq2_admission::rising,
         },
@@ -2823,9 +2838,11 @@ pub fn admit_with_boundary(
                     cfg.moe.expert_hidden_dim,
                     cfg.moe.num_experts,
                     false,
-                    inv.sparks,
-                    spark_split.tp,
-                    inv.gpus,
+                    OnlinePullTopology {
+                        rtx_world: inv.gpus,
+                        spark_world: inv.sparks,
+                        routed_tp: spark_split.tp,
+                    },
                     paged_count,
                 )?;
                 Some(if splits_prefill {
@@ -3111,6 +3128,56 @@ pub fn admit_with_boundary(
                         arena_layout,
                     }
                 });
+                let cache = Fitq2PartialCacheAdmission {
+                    plan,
+                    rtx_layers,
+                    partial_layer_ids,
+                    arena_layout,
+                    card1,
+                    spark_pool_mode: SparkPoolMode::Complete,
+                    workspace_rows,
+                    card_workspace,
+                    card_scratch: Vec::new(),
+                    split,
+                    online,
+                    reference_off_onboard_layers: ref_off_onboard_layers,
+                    reference_off_arena_bytes: ref_off_arena_bytes,
+                };
+                ensure!(
+                    cache.rtx_world() == inv.gpus,
+                    "NemoChonk partial expert cache rtx_world ({}) != admitted coordinator GPUs ({})",
+                    cache.rtx_world(),
+                    inv.gpus
+                );
+                if let Some(online_adm) = &cache.online {
+                    let expected_split = cuteafd_core::tp_units::fitq_spark_split(
+                        inv.sparks,
+                        cfg.moe.expert_hidden_dim,
+                    )
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "NemoChonk EXPERT_SWAP_BOUNDARY=on invalid FITQ 2.0 Spark split \
+                             (sparks={}, intermediate={}): {err}",
+                            inv.sparks,
+                            cfg.moe.expert_hidden_dim
+                        )
+                    })?;
+                    ensure!(
+                        cache.rtx_world() == online_adm.sizing.rtx_world(),
+                        "NemoChonk partial expert cache rtx_world ({}) != online pull sizing rtx_world ({})",
+                        cache.rtx_world(),
+                        online_adm.sizing.rtx_world()
+                    );
+                    ensure!(
+                        online_adm.sizing.spark_world == inv.sparks
+                            && online_adm.sizing.routed_tp == expected_split.tp,
+                        "NemoChonk online pull sizing (spark_world={}, routed_tp={}) != admitted Spark split (spark_world={}, routed_tp={})",
+                        online_adm.sizing.spark_world,
+                        online_adm.sizing.routed_tp,
+                        inv.sparks,
+                        expected_split.tp
+                    );
+                }
                 return Ok(AdmittedFitq2Boundary {
                     settings: pass2_settings,
                     solved,
@@ -3118,21 +3185,7 @@ pub fn admit_with_boundary(
                     encoder,
                     placement,
                     spark_pool,
-                    partial_expert_cache: Some(Fitq2PartialCacheAdmission {
-                        plan,
-                        rtx_layers,
-                        partial_layer_ids,
-                        arena_layout,
-                        card1,
-                        spark_pool_mode: SparkPoolMode::Complete,
-                        workspace_rows,
-                        card_workspace,
-                        card_scratch: Vec::new(),
-                        split,
-                        online,
-                        reference_off_onboard_layers: ref_off_onboard_layers,
-                        reference_off_arena_bytes: ref_off_arena_bytes,
-                    }),
+                    partial_expert_cache: Some(cache),
                     partial_cache_fallback: None,
                 });
             }

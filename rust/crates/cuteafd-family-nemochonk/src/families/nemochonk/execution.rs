@@ -1717,9 +1717,15 @@ impl<'a> NemoChonkExecution<'a> {
                         .signal(0, Self::attn_slot(unit.slot))?;
                 }
             }
+            let peer_ref = self.peer.as_ref();
+            let mut abort = || {
+                if let Some(peer) = peer_ref {
+                    let _ = peer.publish_abort();
+                }
+            };
             // SAFETY: `device.run` selects rank 0; `ctx0` owns unit `unit.slot`'s workspace on
             // rank 0 and `self.experts` retains the Spark link until `land_experts`/teardown.
-            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts) }
+            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts, &mut abort) }
         })
     }
 
@@ -2230,6 +2236,10 @@ impl<'a> NemoChonkExecution<'a> {
                                         "NemoChonk partial expert cache supports 1 or 2 coordinator GPUs"
                                     );
                                     if ranks.len() == 2 {
+                                        let peer_ref = peer.context("TP2 partial SparkDispatch without PeerExchange")?;
+                                        let mut abort = || {
+                                            let _ = peer_ref.publish_abort();
+                                        };
                                         let latent = cfg.moe.expert_latent_dim;
                                         if skip_spark {
                                             r0.stream.device.run(|| {
@@ -2248,7 +2258,7 @@ impl<'a> NemoChonkExecution<'a> {
                                                         ids,
                                                         weights,
                                                         r0.stream.raw,
-                                                        &mut || {},
+                                                        &mut abort,
                                                     )?;
                                                     Ok(())
                                                 }
@@ -2291,7 +2301,7 @@ impl<'a> NemoChonkExecution<'a> {
                                                         rtx_ids,
                                                         weights,
                                                         r0.stream.raw,
-                                                        &mut || {},
+                                                        &mut abort,
                                                     ) {
                                                         experts.abort_spark(dispatched);
                                                         return Err(err);
@@ -2404,6 +2414,10 @@ impl<'a> NemoChonkExecution<'a> {
                                 let st1 = carve_ffn_stage(ws1, cfg, shared_w, rows)?;
                                 let (latent_down, ids, weights) = (st1[2], st1[5], st1[6]);
                                 let latent = cfg.moe.expert_latent_dim;
+                                let peer_ref = peer.context("TP2 PartialTp2Dispatch without PeerExchange")?;
+                                let mut abort = || {
+                                    let _ = peer_ref.publish_abort();
+                                };
                                 r1.stream.device.run(|| {
                                     // SAFETY: `device.run` selects GPU 1; `latent_down`, `ids`, and
                                     // `weights` are live stage views populated by rank 1's
@@ -2434,7 +2448,7 @@ impl<'a> NemoChonkExecution<'a> {
                                             rtx_ids,
                                             weights,
                                             r1.stream.raw,
-                                            &mut || {},
+                                            &mut abort,
                                         )?;
                                         Ok(())
                                     }
@@ -2480,7 +2494,7 @@ impl<'a> NemoChonkExecution<'a> {
                                             }
                                         })?;
                                     } else {
-                                        let landed = wave.take().with_context(|| {
+                                        let landed = wave.as_ref().with_context(|| {
                                             format!("NemoChonk TP2 partial SparkLand block {block} sublayer {sublayer} without wave")
                                         })?;
                                         ensure!(
@@ -2505,6 +2519,7 @@ impl<'a> NemoChonkExecution<'a> {
                                                     latent_count,
                                                     r0.stream.raw,
                                                 )?;
+                                                let landed = wave.take().expect("checked wave present above");
                                                 experts.land_spark_with_hot_latent(
                                                     landed,
                                                     rows,
@@ -3205,6 +3220,10 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
                     };
                     let r1_stream = self.ranks[1].stream.raw;
                     let lib = self.library;
+                    let peer_ref = self.peer.as_ref().context("TP2 split prefill without PeerExchange")?;
+                    let mut abort = || {
+                        let _ = peer_ref.publish_abort();
+                    };
                     let experts = &mut self.experts;
                     self.ranks[1].stream.device.run(|| {
                         // SAFETY: rank 1 is active; `latent_down`, `ids`, `weights` were populated
@@ -3218,6 +3237,7 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
                                 latent_down,
                                 (ids, weights),
                                 r1_stream,
+                                &mut abort,
                             )?;
                             Ok(())
                         }

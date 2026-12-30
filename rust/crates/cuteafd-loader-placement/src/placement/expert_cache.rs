@@ -807,6 +807,15 @@ pub struct CardPullAreaSizing {
     pub pull_area_raw_bytes: u64,
 }
 
+/// Named topology for sizing `#1518` online expert pull staging across `rtx_world` (`1..=2`)
+/// coordinator GPUs and `spark_world` Spark ranks (`ep_groups = spark_world / routed_tp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnlinePullTopology {
+    pub rtx_world: usize,
+    pub spark_world: usize,
+    pub routed_tp: usize,
+}
+
 /// Exact card, pinned-host, and Spark byte sizes for `#1520` Step 3 / `#1657` online expert swapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnlinePullPlanSizing {
@@ -937,9 +946,11 @@ impl OnlinePullPlanSizing {
             global_intermediate,
             experts,
             gated,
-            1,
-            spark_world,
-            routed_tp,
+            OnlinePullTopology {
+                rtx_world: 1,
+                spark_world,
+                routed_tp,
+            },
             remote_count,
         )
     }
@@ -954,11 +965,14 @@ impl OnlinePullPlanSizing {
         global_intermediate: usize,
         experts: usize,
         gated: bool,
-        rtx_world: usize,
-        spark_world: usize,
-        routed_tp: usize,
+        topology: OnlinePullTopology,
         remote_count: usize,
     ) -> Result<Self> {
+        let OnlinePullTopology {
+            rtx_world,
+            spark_world,
+            routed_tp,
+        } = topology;
         use cuteafd_core::expert_cache::{
             lane_meta_table_bytes, online_pull_area_logical_bytes, online_pull_area_raw_bytes,
             online_pull_words_bytes, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
@@ -1981,7 +1995,17 @@ mod tests {
             .with_prefill_for_cards(2, 128, 2, hidden, 2, 1)?;
         assert!(split.prefill.unwrap().hot_reduced_bytes > 0);
         let online = OnlinePullPlanSizing::compute_with_tp_for_cards(
-            &view, hidden, inter, num_experts, false, 2, 2, 2, 1,
+            &view,
+            hidden,
+            inter,
+            num_experts,
+            false,
+            OnlinePullTopology {
+                rtx_world: 2,
+                spark_world: 2,
+                routed_tp: 2,
+            },
+            1,
         )?;
         assert_eq!(online.rtx_world(), 2);
         let p0 = online.card_pull(0)?;

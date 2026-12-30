@@ -211,6 +211,74 @@ impl<'a> OnlineStepDriver<'a> {
         partial_layers: &[(usize, &RoutedLayerStaging, usize)],
         online: &Fitq2OnlineCacheAdmission,
         spark_peers: &[SocketAddr],
+        get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
+        host_bitsets: &mut [u8],
+        layer_skip_spark: &mut BTreeMap<usize, (usize, bool)>,
+    ) -> Result<Option<Self>> {
+        Self::start_multi_inner(
+            family_label,
+            library_arc,
+            devices,
+            num_experts,
+            partial_layers,
+            online,
+            spark_peers,
+            None,
+            DECIDE_EVERY_NS,
+            now_ns(),
+            get_target,
+            dest_owners_by_card,
+            host_bitsets,
+            layer_skip_spark,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_multi_with_pull_for_test(
+        family_label: &'static str,
+        library_arc: &'a Arc<NativeLibrary>,
+        devices: &[i32],
+        num_experts: usize,
+        partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        online: &Fitq2OnlineCacheAdmission,
+        pull_client: Option<PullTransportClient<'a>>,
+        get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
+        host_bitsets: &mut [u8],
+        layer_skip_spark: &mut BTreeMap<usize, (usize, bool)>,
+    ) -> Result<Option<Self>> {
+        Self::start_multi_inner(
+            family_label,
+            library_arc,
+            devices,
+            num_experts,
+            partial_layers,
+            online,
+            &[],
+            Some(pull_client),
+            0,
+            0,
+            get_target,
+            dest_owners_by_card,
+            host_bitsets,
+            layer_skip_spark,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_multi_inner(
+        family_label: &'static str,
+        library_arc: &'a Arc<NativeLibrary>,
+        devices: &[i32],
+        num_experts: usize,
+        partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        online: &Fitq2OnlineCacheAdmission,
+        spark_peers: &[SocketAddr],
+        pull_override: Option<Option<PullTransportClient<'a>>>,
+        decide_every_ns: u64,
+        start_ns: u64,
         mut get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
         host_bitsets: &mut [u8],
@@ -374,8 +442,9 @@ impl<'a> OnlineStepDriver<'a> {
 
         // Attach `#1518` expert pull transport across ALL cards; if attach fails (e.g. Spark
         // export ring unavailable), degrade cleanly to static residency without crashing serving.
-        let (pull_client, area_leases): (Option<PullTransportClient<'a>>, Vec<Option<crate::shared::experts::pull_transport::AreaLease<'a>>>) =
-            if spark_peers.len() == online.sizing.spark_world {
+        let pull_client: Option<PullTransportClient<'a>> = match pull_override {
+            Some(client) => client,
+            None if spark_peers.len() == online.sizing.spark_world => {
                 let mut card_specs = Vec::with_capacity(card_count);
                 for (card, &device_id) in devices.iter().enumerate() {
                     let pull_sizing = online
@@ -391,17 +460,14 @@ impl<'a> OnlineStepDriver<'a> {
                             card_count,
                             online.sizing.spark_world,
                         ) {
-                            Ok(client) => {
-                                let leases = client.area_leases().into_iter().map(Some).collect();
-                                (Some(client), leases)
-                            }
+                            Ok(client) => Some(client),
                             Err(err) => {
                                 tracing::warn!(
                                     family = family_label,
                                     %err,
                                     "EXPERT_SWAP_BOUNDARY=on: pull area leases failed; falling back to static residency"
                                 );
-                                (None, vec![None; card_count])
+                                None
                             }
                         }
                     }
@@ -411,19 +477,26 @@ impl<'a> OnlineStepDriver<'a> {
                             %err,
                             "EXPERT_SWAP_BOUNDARY=on: #1518 pull attach failed; falling back to static residency"
                         );
-                        (None, vec![None; card_count])
+                        None
                     }
                 }
-            } else {
+            }
+            None => {
                 tracing::warn!(
                     family = family_label,
                     peers = spark_peers.len(),
                     world = online.sizing.spark_world,
                     "EXPERT_SWAP_BOUNDARY=on: peer count disagrees with admitted world; falling back to static residency"
                 );
-                (None, vec![None; card_count])
-            };
+                None
+            }
+        };
 
+        let area_leases: Vec<Option<crate::shared::experts::pull_transport::AreaLease<'a>>> =
+            match &pull_client {
+                Some(client) => client.area_leases().into_iter().map(Some).collect(),
+                None => vec![None; card_count],
+            };
         let mut repack_specs = Vec::with_capacity(card_count);
         for (((card, &device_id), area), (dest_owners, targets)) in devices
             .iter()
@@ -449,11 +522,10 @@ impl<'a> OnlineStepDriver<'a> {
                 .with_context(|| format!("{family_label} missing online pull sizing for card {card}"))?;
             card_slot_strides.push(pull_sizing.pull_slot_stride_bytes);
         }
-        let start_ns = now_ns();
         let policy_cfg = OnlinePolicyConfig {
             max_in_flight: online.sizing.staging_slots,
             max_swaps_per_step: online.sizing.staging_slots,
-            decide_every_ns: DECIDE_EVERY_NS,
+            decide_every_ns,
             ..Default::default()
         };
         let coordinator = OnlineSwapCoordinator::new_multi_card(
@@ -789,8 +861,21 @@ impl<'a> OnlineStepDriver<'a> {
         self.tick_inner(true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
+        self.tick_at_inner(now, allow_commit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn coordinator_slot_card_states(&self, slot: usize) -> Option<&[super::CardTransferState]> {
+        self.coordinator.slot_card_states(slot)
+    }
+
     fn tick_inner(&mut self, allow_commit: bool) -> Result<TickSummary> {
-        let now = now_ns();
+        self.tick_at_inner(now_ns(), allow_commit)
+    }
+
+    fn tick_at_inner(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
         if let Some((trace, mode)) = &mut self.trace {
             if let Some(controls) = mode.poll(now) {
                 self.coordinator.set_controls(controls);

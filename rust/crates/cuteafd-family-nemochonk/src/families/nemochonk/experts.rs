@@ -3010,6 +3010,7 @@ impl<'a> RoutedExperts<'a> {
         wire_scratch: Buffer,
         origins: Option<ReplyOrigins>,
         stream: *mut c_void,
+        abort: &mut dyn FnMut(),
     ) -> Result<SparkWave> {
         let spark = self
             .spark
@@ -3079,25 +3080,28 @@ impl<'a> RoutedExperts<'a> {
                             // `rtx_ids`, `routes.1`, `latent_in`, `pair[0].output()`, and `hot`
                             // are disjoint device buffers sized for `rows` rows.
                             unsafe {
-                                pair[0].enqueue_phase(
-                                    UsagePhase::Prefill,
-                                    sublayer,
-                                    rows,
-                                    ExpertInput::Bf16(latent_in.ptr),
-                                    Routes {
-                                        ids: rtx_ids.ptr,
-                                        weights: routes.1.ptr,
-                                    },
-                                    stream,
-                                    &mut || {},
-                                )?;
-                                let src = Buffer {
-                                    ptr: pair[0].output(),
-                                    bytes: hot.bytes,
-                                    device_id: pair[0].device(),
-                                    flags: 0,
-                                };
-                                copy_device_ordered(spark.library, hot, src, hot.bytes, stream)
+                                pair[0]
+                                    .enqueue_phase(
+                                        UsagePhase::Prefill,
+                                        sublayer,
+                                        rows,
+                                        ExpertInput::Bf16(latent_in.ptr),
+                                        Routes {
+                                            ids: rtx_ids.ptr,
+                                            weights: routes.1.ptr,
+                                        },
+                                        stream,
+                                        abort,
+                                    )
+                                    .and_then(|()| {
+                                        let src = Buffer {
+                                            ptr: pair[0].output(),
+                                            bytes: hot.bytes,
+                                            device_id: pair[0].device(),
+                                            flags: 0,
+                                        };
+                                        copy_device_ordered(spark.library, hot, src, hot.bytes, stream)
+                                    })
                             }
                         }
                         _ => Err(anyhow::anyhow!(
@@ -3163,6 +3167,7 @@ impl<'a> RoutedExperts<'a> {
         latent_in: Buffer,
         routes: (Buffer, Buffer),
         stream: *mut c_void,
+        abort: &mut dyn FnMut(),
     ) -> Result<Buffer> {
         let partial = self
             .partial
@@ -3218,7 +3223,7 @@ impl<'a> RoutedExperts<'a> {
                     weights: routes.1.ptr,
                 },
                 stream,
-                &mut || {},
+                abort,
             )?;
             let src = Buffer {
                 ptr: pair[1].output(),
@@ -4173,7 +4178,7 @@ mod tests {
                             // SAFETY: live device buffers for `ROWS` rows on a stream without waits.
                             waves.push(device.run(|| unsafe {
                                 experts.send_spark_prefill(&quant, 1, sublayer, slot, ROWS, latent.buffer,
-                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw)
+                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw, &mut || {})
                             })?);
                             let launched = modules.iter().zip(&directories)
                                 .map(|(module, directory)| (directory, Fixture::take_exl3_launches(module).unwrap()))
@@ -4345,7 +4350,7 @@ mod tests {
                                 let online = experts.partial.as_ref().unwrap().online.as_ref().unwrap();
                                 assert!(online.is_map_in_use(), "round {round}");
                                 sent = Some(device.run(|| experts.send_spark_prefill(&quant, 1, sublayer, 0, ROWS, latent.buffer,
-                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw))?);
+                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw, &mut || {}))?);
                                 bail!("halfway")
                             })
                         };
@@ -5650,7 +5655,7 @@ mod tests {
             formats::fitq2::{plan_partial_routed_layer_staging, rank_arena_layout},
             placement::expert_cache::{
                 extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheCard,
-                Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+                Fitq2SplitWorkSizing, OnlinePullPlanSizing, OnlinePullTopology,
             },
             plan::checkpoint::{CheckpointView, CoreView},
         };
@@ -5752,7 +5757,17 @@ mod tests {
         assert_eq!(split_sizing.prefill.unwrap().hot_slot_bytes, (ROWS * latent_dim * 4) as u64);
         assert_eq!(split_sizing.prefill.unwrap().hot_reduced_bytes, (ROWS * latent_dim * 2) as u64);
         let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
-            &view, latent_dim, cfg.moe.expert_hidden_dim, total, false, 2, 2, 2, 1,
+            &view,
+            latent_dim,
+            cfg.moe.expert_hidden_dim,
+            total,
+            false,
+            OnlinePullTopology {
+                rtx_world: 2,
+                spark_world: 2,
+                routed_tp: 2,
+            },
+            1,
         )?
         .with_prefill_bitsets(total, 1)?;
         let cache = Fitq2PartialCacheAdmission {
@@ -5951,6 +5966,7 @@ mod tests {
                     out0.buffer,
                     None,
                     stream0.raw,
+                    &mut || {},
                 )
             })?;
             assert!(wave.has_hot());
@@ -5967,6 +5983,7 @@ mod tests {
                     latent1.buffer,
                     (ids1.buffer, weights1.buffer),
                     stream1.raw,
+                    &mut || {},
                 )
             })?;
             assert_eq!(hot1.device_id, 1);
