@@ -85,6 +85,9 @@ pub struct TtsOwnerBytes {
 #[derive(Debug, Serialize)]
 pub struct TtsSparkSizing {
     pub solo_existing_worker: super::sidecar::SparkSidecarPrice,
+    /// Media encoder owns GEMM. TTS still pays for the first Lt plan.
+    pub shared_gemm_existing_worker: super::sidecar::SparkSidecarPrice,
+    /// Another audio sidecar owns both GEMM and Lt initialization.
     pub shared_blas_existing_worker: super::sidecar::SparkSidecarPrice,
     pub sidecar_only_new_worker: super::sidecar::SparkSidecarPrice,
 }
@@ -229,24 +232,9 @@ impl<'a> DeploymentSpec<'a> {
             let native_ledger_bytes = ledger
                 .total_bytes()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let solo_existing_worker = super::sidecar::price_spark_sidecar(
-                super::sidecar::SidecarKind::Tts,
-                native_ledger_bytes,
-                true,
-                SparkBlas::Cold,
-            )?;
-            let shared_blas_existing_worker = super::sidecar::price_spark_sidecar(
-                super::sidecar::SidecarKind::Tts,
-                native_ledger_bytes,
-                true,
-                SparkBlas::GemmAndLt,
-            )?;
-            let sidecar_only_new_worker = super::sidecar::price_spark_sidecar(
-                super::sidecar::SidecarKind::Tts,
-                native_ledger_bytes,
-                false,
-                SparkBlas::Cold,
-            )?;
+            let price = |worker, blas| super::sidecar::price_spark_sidecar(
+                super::sidecar::SidecarKind::Tts, native_ledger_bytes, worker, blas,
+            );
             self.tts_sizing = Some(TtsSizing {
                 native_ledger_bytes,
                 owner_bytes: TtsOwnerBytes {
@@ -256,9 +244,10 @@ impl<'a> DeploymentSpec<'a> {
                     graphs: ledger.graphs_bytes,
                 },
                 spark: TtsSparkSizing {
-                    solo_existing_worker,
-                    shared_blas_existing_worker,
-                    sidecar_only_new_worker,
+                    solo_existing_worker: price(true, SparkBlas::Cold)?,
+                    shared_gemm_existing_worker: price(true, SparkBlas::Gemm)?,
+                    shared_blas_existing_worker: price(true, SparkBlas::GemmAndLt)?,
+                    sidecar_only_new_worker: price(false, SparkBlas::Cold)?,
                 },
             });
         }
@@ -753,6 +742,10 @@ mod tests {
         assert_eq!(
             value["tts_sizing"]["spark"]["solo_existing_worker"]["total_bytes"],
             solo.total_bytes
+        );
+        assert_eq!(
+            value["tts_sizing"]["spark"]["shared_gemm_existing_worker"]["total_bytes"],
+            shared.total_bytes + super::super::sidecar::SM121_CUBLASLT_INIT_BYTES
         );
         assert_eq!(
             value["tts_sizing"]["spark"]["shared_blas_existing_worker"]["total_bytes"],

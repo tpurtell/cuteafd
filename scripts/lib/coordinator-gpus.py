@@ -212,6 +212,7 @@ def planned_tts_sidecar_sizing(deployment: dict) -> dict:
         variant: _validate_spark_price(raw_spark.get(variant), native, variant)
         for variant in (
             "solo_existing_worker",
+            "shared_gemm_existing_worker",
             "shared_blas_existing_worker",
             "sidecar_only_new_worker",
         )
@@ -236,11 +237,7 @@ def price_spark_tts_from_sizing(
     if has_lt:
         return spark["shared_blas_existing_worker"]
     if has_blas:
-        # Primary media only reserved GEMM. Keep the first audio Lt plan.
-        price = spark["shared_blas_existing_worker"].copy()
-        for key in ("runtime_overhead_bytes", "post_context_bytes", "total_bytes"):
-            price[key] += SM121_CUBLASLT_INIT_BYTES
-        return price
+        return spark["shared_gemm_existing_worker"]
     return spark["solo_existing_worker"]
 
 
@@ -377,7 +374,7 @@ def parse_args() -> argparse.Namespace:
     sidecar.add_argument("--reserved-bytes", action="append", default=[],
                          help="already-admitted co-resident sidecar bytes per logical rank as RANK:BYTES (repeatable)")
     sidecar.add_argument("--reserved-spark-rank", action="append", default=[],
-                         help="already-admitted Spark sidecar reservation as RANK:BYTES:HAS_BLAS (repeatable)")
+                         help="already-admitted Spark sidecar reservation as RANK:BYTES:OWNS_GEMM_AND_LT (1 for ASR/TTS, 0 otherwise, repeatable)")
     sidecar.add_argument("--min-primary-kv-bytes", type=int, default=MIN_PRIMARY_KV_HEADROOM_BYTES)
     sidecar.add_argument("--elastic-vmm", action="store_true",
                          help="ELASTIC_VMM=on: require RTX PRO 6000 (1 GPU) and verify lendable KV >= elastic slot")
@@ -761,11 +758,11 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             match = re.fullmatch(r"([0-7]):([0-9]+):([01])", entry.strip())
             if not match:
                 raise SelectionError(
-                    f"invalid --reserved-spark-rank entry {entry!r} (expected RANK:BYTES:HAS_BLAS)"
+                    f"invalid --reserved-spark-rank entry {entry!r} (expected RANK:BYTES:OWNS_GEMM_AND_LT)"
                 )
-            r_idx, r_bytes, r_blas = int(match.group(1)), int(match.group(2)), match.group(3) == "1"
-            prev_bytes, prev_cnt, prev_blas = reserved_spark_by_rank.get(r_idx, (0, 0, False))
-            reserved_spark_by_rank[r_idx] = (prev_bytes + r_bytes, prev_cnt + 1, prev_blas or r_blas)
+            r_idx, r_bytes, r_lt = int(match.group(1)), int(match.group(2)), match.group(3) == "1"
+            prev_bytes, prev_cnt, prev_lt = reserved_spark_by_rank.get(r_idx, (0, 0, False))
+            reserved_spark_by_rank[r_idx] = (prev_bytes + r_bytes, prev_cnt + 1, prev_lt or r_lt)
         live_spark_free_by_rank: dict[int, int] = {}
         raw_spark_samples = getattr(args, "spark_memory_samples", None)
         has_live_spark_samples = (raw_spark_samples is not None) and (not args.total_capacity)
@@ -806,12 +803,12 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             has_engram = bool(role.get("engram"))
             has_media = bool(role.get("encoder")) or bool(role.get("audio_encoder"))
             has_drafter = bool(role.get("drafter"))
-            res_bytes, res_cnt, res_blas = reserved_spark_by_rank.get(rank, (0, 0, False))
+            res_bytes, res_cnt, res_lt = reserved_spark_by_rank.get(rank, (0, 0, False))
             sidecar_count = len(role.get("sidecars") or []) + res_cnt
             is_idle = (not has_experts) and (not has_engram)
             has_worker = has_experts or has_engram or has_media or has_drafter or (sidecar_count > 0)
             # run-family.sh sets the reservation bit only for ASR and TTS.
-            has_lt = res_blas or any(
+            has_lt = res_lt or any(
                 sidecar.get("kind") in ("asr", "tts") for sidecar in role.get("sidecars") or []
             )
             has_blas = has_media or has_lt

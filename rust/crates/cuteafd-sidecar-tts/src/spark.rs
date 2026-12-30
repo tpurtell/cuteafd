@@ -775,7 +775,7 @@ impl RemoteSparkTtsSpec {
                 format!("shared expert Spark spark{spark_rank}")
             }
         });
-        let paired = args.paired_audio_prices()?.map(|prices| prices[1]);
+        let (deduction_bytes, blas_bytes) = args.spark_audio_charges(SidecarKind::Tts)?;
         Ok(Self {
             peer,
             secret,
@@ -785,9 +785,9 @@ impl RemoteSparkTtsSpec {
             revision: args.tts_revision.clone(),
             aliases,
             default_voice: args.tts_default_voice.clone(),
-            deduction_bytes: args.tts_deduction_bytes.or_else(|| paired.map(|p| p.total_bytes)),
+            deduction_bytes,
             native_ledger_bytes: args.tts_native_ledger_bytes,
-            blas_bytes: args.tts_blas_bytes.or_else(|| paired.map(|p| p.total_blas_bytes())),
+            blas_bytes,
             sidecar_only,
             dedicated: args.tts_dedicated,
             placement_reason,
@@ -1756,7 +1756,11 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
         Some(bytes) => bytes,
         None => {
             let blas = if blas_bytes > SM121_CUBLAS_THREAD_BYTES { SparkBlas::Cold } else { SparkBlas::Gemm };
-            price_spark_sidecar(SidecarKind::Tts, native_ledger_bytes, true, blas)?.total_bytes
+            price_spark_sidecar(SidecarKind::Tts, native_ledger_bytes, true, blas)
+                .with_context(|| format!(
+                    "pricing TTS for spark{} preweight reconcile (native_ledger_bytes={native_ledger_bytes})", spec.spark_rank
+                ))?
+                .total_bytes
         }
     };
 

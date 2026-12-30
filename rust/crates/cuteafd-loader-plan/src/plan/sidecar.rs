@@ -357,8 +357,10 @@ pub fn price_spark_sidecar(
     };
     let lt_init = if blas == SparkBlas::GemmAndLt { 0 } else { SM121_CUBLASLT_INIT_BYTES };
     let runtime_overhead_bytes = match kind {
-        SidecarKind::Asr => lt_init + SM121_CUFFT_INIT_BYTES + ASR_SPARK_RUNTIME_HOST_BYTES,
-        SidecarKind::Tts => lt_init + TTS_SPARK_RUNTIME_HOST_BYTES,
+        SidecarKind::Asr => lt_init
+            .saturating_add(SM121_CUFFT_INIT_BYTES)
+            .saturating_add(ASR_SPARK_RUNTIME_HOST_BYTES),
+        SidecarKind::Tts => lt_init.saturating_add(TTS_SPARK_RUNTIME_HOST_BYTES),
         SidecarKind::Lfm3 => 0,
     };
     let rpc_buffer_bytes = kind.rpc_buffer_bytes();

@@ -4629,7 +4629,7 @@ impl RemoteSparkAsrSpec {
                 format!("shared expert Spark spark{spark_rank}")
             }
         });
-        let paired = args.paired_audio_prices()?.map(|prices| prices[0]);
+        let (deduction_bytes, blas_bytes) = args.spark_audio_charges(cuteafd_loader_plan::plan::sidecar::SidecarKind::Asr)?;
         Ok(Self {
             peer,
             secret,
@@ -4639,9 +4639,9 @@ impl RemoteSparkAsrSpec {
             aliases,
             pool_tokens: args.asr_pool_tokens,
             max_new_tokens: args.asr_max_new_tokens,
-            deduction_bytes: args.asr_deduction_bytes.or_else(|| paired.map(|p| p.total_bytes)),
+            deduction_bytes,
             native_ledger_bytes: args.asr_native_ledger_bytes,
-            blas_bytes: args.asr_blas_bytes.or_else(|| paired.map(|p| p.total_blas_bytes())),
+            blas_bytes,
             sidecar_only,
             dedicated: args.asr_dedicated,
             placement_reason,
@@ -5017,7 +5017,11 @@ pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
         None => {
             use cuteafd_loader_plan::plan::sidecar::{price_spark_sidecar, SidecarKind, SparkBlas, SM121_CUBLAS_THREAD_BYTES};
             let blas = if blas_bytes > SM121_CUBLAS_THREAD_BYTES { SparkBlas::Cold } else { SparkBlas::Gemm };
-            price_spark_sidecar(SidecarKind::Asr, native_ledger_bytes, true, blas)?.total_bytes
+            price_spark_sidecar(SidecarKind::Asr, native_ledger_bytes, true, blas)
+                .with_context(|| format!(
+                    "pricing ASR for spark{} preweight reconcile (native_ledger_bytes={native_ledger_bytes})", spec.spark_rank
+                ))?
+                .total_bytes
         }
     };
 

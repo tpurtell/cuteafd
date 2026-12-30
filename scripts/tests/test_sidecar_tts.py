@@ -47,9 +47,9 @@ def _make_tts_sizing() -> dict:
     rpc = 8_454_144
     proc = 1_596_606_464
 
-    def price(existing_worker: bool, has_blas: bool) -> dict:
+    def price(existing_worker: bool, has_blas: bool, has_lt: bool = False) -> dict:
         blas_init = 0 if has_blas else bi
-        runtime = (0 if has_blas else blt) + host
+        runtime = (0 if has_lt else blt) + host
         resident = 0 if existing_worker else proc
         return {
             "native_ledger_bytes": native,
@@ -72,7 +72,8 @@ def _make_tts_sizing() -> dict:
         },
         "spark": {
             "solo_existing_worker": price(True, False),
-            "shared_blas_existing_worker": price(True, True),
+            "shared_gemm_existing_worker": price(True, True),
+            "shared_blas_existing_worker": price(True, True, True),
             "sidecar_only_new_worker": price(False, False),
         },
     }
@@ -419,6 +420,7 @@ def test_tts_admit_spark_placement_idle_shared_and_cohosted(tmp_path: Path) -> N
     pin0_data = json.loads(pin0.stdout)
     assert pin0_data["spark_rank"] == 0
     assert picked["blas_bytes"] - pin0_data["blas_bytes"] == 158_674_944
+    assert pin0_data["estimated_bytes"] == TTS_SIZING["spark"]["shared_gemm_existing_worker"]["total_bytes"]
     assert pin0_data["estimated_bytes"] == picked["estimated_bytes"] - 158_674_944
 
 
