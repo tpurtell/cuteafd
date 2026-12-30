@@ -196,17 +196,29 @@ def test_record_store_keeps_order_dtypes_and_segments(tmp_path, memory):
             j.RecordStore(tmp_path / "d", durable=True, memory=True)
 
 
-def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
+def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    # Use an exact integer-valued monotonic clock so exact boundary checks (beat + 900 / + 300)
+    # cannot lose 1 ULP to IEEE-754 float64 rounding of ambient time.monotonic() uptimes (#1677).
+    now = 1000.0
+    real_time = j.time
+    monkeypatch.setattr(
+        j,
+        "time",
+        SimpleNamespace(time=real_time.time, monotonic=lambda: now, monotonic_ns=real_time.monotonic_ns),
+    )
+
     journal = open_journal(tmp_path)
     journal.progress(phase="experts", unit="a")
     beat = journal._beat
     assert journal.stall(beat + 449) is None and journal.stall(beat + 451) == "alert"      # no group of this run yet
     assert journal.stall(beat + 900) == "stop"
-    journal._beat -= 12
+    now += 12
     journal.progress(groups_done=1)
     assert journal.stall(journal._beat + 149) is None and journal.stall(journal._beat + 151) == "alert"
     assert journal.stall(journal._beat + 299) == "alert" and journal.stall(journal._beat + 300) == "stop"
-    journal._beat -= 100                                                                   # a model with slow groups
+    now += 100                                                                             # a model with slow groups
     journal.progress(groups_done=2)
     assert journal.stall(journal._beat + 399) == "alert" and journal.stall(journal._beat + 401) == "stop"
     journal.progress(phase="predict", groups_done=1)                                       # every phase has its own pace
