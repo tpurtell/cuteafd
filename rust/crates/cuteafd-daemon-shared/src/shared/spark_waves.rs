@@ -2567,12 +2567,12 @@ pub mod test_support {
 
     /// Owns a live [`Waves`] backed by [`CaptureTransport`] plus its device intake
     /// range and staging arenas. `waves` is declared first so it drops (and joins its
-    /// worker thread) before `_intake_range` is freed.
+    /// worker thread) before `intake_range` is freed.
     pub struct MockExchange<'a> {
         pub waves: Waves<'a>,
         captured: Arc<Mutex<Vec<CapturedWave>>>,
         arenas: Vec<StagingArena>,
-        _intake_range: crate::shared::memory::DeviceAllocation<'a>,
+        intake_range: crate::shared::memory::DeviceAllocation<'a>,
     }
 
     impl<'a> MockExchange<'a> {
@@ -2729,9 +2729,12 @@ pub mod test_support {
                 waves,
                 captured,
                 arenas,
-                _intake_range: intake_range,
+                intake_range,
             })
         }
+
+        /// The device range the replies land in; a wave's `landing` offsets count from its start.
+        pub fn intake(&self) -> CuteafdDeviceBuffer { self.intake_range.buffer }
 
         /// Zeroes all pinned host staging arenas (only safe when no waves are in flight).
         pub fn zero_staging(&self) {

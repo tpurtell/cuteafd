@@ -3745,7 +3745,7 @@ mod tests {
                             assert!(hot.iter().all(|h| h.bytes == ROWS * row_bytes), "{label}");
                             assert!(hot[1].ptr as usize >= hot[0].ptr as usize + hot[0].bytes, "{label}: slots overlap");
                         }
-                        let mut intake = BTreeSet::new();
+                        let intake = mock.intake().ptr as usize;
                         for (wave, landing) in waves.into_iter().zip(landing) {
                             let hot = wave.hot.map_or(0, |hot| hot.ptr as usize);
                             fixture.record_program_launches(&library)?;
@@ -3754,12 +3754,10 @@ mod tests {
                             // `expert_reply_reduce` adds the slot's own card result to the sum that landed for this wave.
                             let reduced = fixture.program_launches(&library)?;
                             assert_eq!(
-                                reduced.iter().map(|l| (l.index, l.ptrs[8], l.ptrs[9])).collect::<Vec<_>>(),
-                                [(1, hot, out.buffer.ptr as usize)], "{label}"
+                                reduced.iter().map(|l| (l.index, l.ptrs[0], l.ptrs[8], l.ptrs[9])).collect::<Vec<_>>(),
+                                [(1, intake + landing.offset, hot, out.buffer.ptr as usize)], "{label}"
                             );
-                            intake.insert(reduced[0].ptrs[0] - landing.offset);
                         }
-                        assert_eq!(intake.len(), 1, "{label}: a sum was read where another wave landed");
                         stream.drain()
                     };
                     let reversed = routes.iter().rev().copied().collect::<Vec<_>>();
