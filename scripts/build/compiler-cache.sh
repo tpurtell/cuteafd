@@ -65,6 +65,13 @@ cuteafd_kache_locked_env() {
 # release (up to 5s for the control request and 35s for the daemon).
 cuteafd_kache_drain() {
   if [[ -n "${CUTEAFD_KACHE_IMMUTABLE_SHA256:-}" && -n "${CUTEAFD_KACHE_ACTIVE:-}" ]]; then
+    # During an L2 outage only a compiler invocation can start a daemon.
+    # Never infer a clean shutdown from a missing socket after a compile.
+    if [[ "${CUTEAFD_KACHE_L1_ONLY:-0}" == 1 && ! -e "$KACHE_CONFIG.used" ]]; then
+      # The daemon can also use a pull-request scoped socket.
+      local sockets=("$KACHE_RUNTIME_DIR"/daemon*.sock)
+      [[ -e "${sockets[0]:-}" || -L "${sockets[0]:-}" ]] || return 0
+    fi
     (cuteafd_kache_locked_env; timeout -k 1 41 "$CUTEAFD_KACHE_ACTIVE" daemon stop) ||
       printf 'warning: Spark kache daemon did not confirm drain\n' >&2
   fi
@@ -245,6 +252,10 @@ PY
     export KACHE_INPUT_PREDICTIONS=0
   fi
   export KACHE_VERIFY_RESTORES=always
+  unset CUTEAFD_KACHE_L1_ONLY
+  if [[ -n "$pin" && -z "$remote" ]] && rm -f "$config.used"; then
+    export CUTEAFD_KACHE_L1_ONLY=1
+  fi
   # kache auto-starts for publication, but the first lookup skips a stopped
   # daemon. Start before the first compiler invocation on a cold Spark.
   if [[ -n "$pin" && -n "$remote" ]] && ! (cuteafd_kache_locked_env; timeout -k 1 10 "$wrapper" daemon start); then
@@ -402,6 +413,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   # Preserve genuine compiler errors, but never let an optional cache break a build.
   [[ -n "${CUTEAFD_KACHE_ACTIVE:-}" ]] || exec "$@"
   if [[ -n "${CUTEAFD_KACHE_IMMUTABLE_SHA256:-}" ]]; then
+    if [[ "${CUTEAFD_KACHE_L1_ONLY:-0}" == 1 && ! -e "$KACHE_CONFIG.used" ]]; then
+      : > "$KACHE_CONFIG.used"
+    fi
     cuteafd_kache_locked_env
   fi
   status=0

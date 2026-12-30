@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tomllib
@@ -177,8 +178,11 @@ python3() {
     assert result.stdout.strip() == 'abc'
 
 
-@pytest.mark.parametrize('readonly', [False, True])
-def test_phase_drains_before_exit_and_keeps_original_status(tmp_path, readonly):
+@pytest.mark.parametrize('readonly,activity', [
+    (False, 'idle'), (True, 'idle'), (True, 'compile'),
+    (True, 'daemon.sock'), (True, 'daemon-pr123.sock'),
+])
+def test_phase_drains_before_exit_and_keeps_original_status(tmp_path, readonly, activity, monkeypatch):
     wrapper = tmp_path / 'kache'
     wrapper.write_text('#!/bin/sh\necho "$*" >>"$HOME/log"\nif [ "$2" = stop ]; then exit 1; fi\n')
     wrapper.chmod(0o755)
@@ -190,14 +194,29 @@ def test_phase_drains_before_exit_and_keeps_original_status(tmp_path, readonly):
                CUTEAFD_KACHE_IMMUTABLE_SHA256=hashlib.sha256(wrapper.read_bytes()).hexdigest())
     phase = (BUILD / 'build-wip-artifacts.sh').read_text()
     body = phase[phase.index('cuteafd_compiler_cache_setup "$build_dir"'):phase.index('# kache restores')]
-    script = 'source "$1"\nbuild_dir="$HOME/build"\n' + body + 'test "$CUTEAFD_KACHE_MODE" = enabled\nexit 17'
+    script = 'source "$1"\nbuild_dir="$HOME/build"\n' + body + 'test "$CUTEAFD_KACHE_MODE" = enabled\n'
+    if activity.endswith('.sock'):
+        runtime = tmp_path / 'build/kache-run'
+        runtime.mkdir(parents=True)
+        monkeypatch.chdir(runtime)  # Keep the AF_UNIX address short on deep worktrees.
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(activity)
+    if activity == 'compile':
+        script += '"$RUSTC_WRAPPER" rustc test.rs\n'
+    script += 'exit 17'
     result = subprocess.run(['bash', '-euc', script, 'bash', BUILD / 'compiler-cache.sh'],
                             env=env, text=True, capture_output=True)
     assert result.returncode == 17, result.stderr
     cfg = tomllib.loads((tmp_path / 'build/compiler-cache/config.toml').read_text())['cache']
     assert ('remote' not in cfg) == readonly
     calls = (tmp_path / 'log').read_text().splitlines()
-    assert calls == ['--version'] + ([] if readonly else ['daemon start']) + ['daemon stop']
+    expected = ['--version'] + ([] if readonly else ['daemon start'])
+    if activity == 'compile':
+        expected.append('rustc test.rs')
+    drain = not readonly or activity != 'idle'
+    assert calls == expected + (['daemon stop'] if drain else [])
+    assert ('did not confirm drain' in result.stderr) == drain
+    assert ('L2 unavailable, keeping L1' in result.stderr) == readonly
 
 
 @pytest.mark.parametrize('existing,running,pin,deferred,old_deferred,code', [
@@ -226,3 +245,10 @@ docker() {
                             env=dict(container='wip', existing=existing, running=running, l2=pin,
                                      deferred_l2=deferred, previous=old_deferred))
     assert result.returncode == code, result.stderr
+    if code == 2:
+        assert '--recreate' in result.stderr
+        if running == 'false':
+            assert 'SparkNest is unavailable' in result.stderr
+            assert 'retry after recovery' in result.stderr
+        else:
+            assert 'L2 changed' in result.stderr
