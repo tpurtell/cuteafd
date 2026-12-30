@@ -19,7 +19,7 @@
 //!    header/length/trailer fault.
 
 use crate::tcp_m2af::{
-    decode_bf16_le, decode_m2ax_header, encode_bf16_le, encode_m2ax_header, M2afSparkHandler,
+    decode_bf16_le, decode_m2ax_header, encode_bf16_le_into, encode_m2ax_header, M2afSparkHandler,
     M2afTransportMode, MoeWaveReply, MoeWaveRequest, M2AF_MAX_PAYLOAD_BYTES, M2AX_MAGIC,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -1690,11 +1690,11 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
             "wave payload {tensor_bytes} B exceeds lane MR capacity {} B",
             self.layout.max_payload_bytes
         );
-        let payload_bytes = encode_bf16_le(&req.payload_bf16);
+        let payload_len = req.payload_bf16.len() * 2;
         ensure!(
-            payload_bytes.len() == tensor_bytes as usize,
+            payload_len == tensor_bytes as usize,
             "payload len {} != expected {tensor_bytes}",
-            payload_bytes.len()
+            payload_len
         );
 
         let strict_m2af = usize::from(req.head_dim) == MOE_HEAD_DIM;
@@ -1704,17 +1704,20 @@ impl<E: RoceRcEndpointOps> RoceM2afLane<E> {
             encode_m2ax_header(req, kind)?
         };
         let tr_raw = M2afTrailer::new(req.seq).encode();
-        let wire_len = M2AF_HEADER_BYTES + payload_bytes.len() + M2AF_TRAILER_BYTES;
+        let wire_len = M2AF_HEADER_BYTES + payload_len + M2AF_TRAILER_BYTES;
 
-        // Write header + payload + trailer directly into preallocated pinned TX MR slot!
+        // Write header + BF16 payload + trailer directly into preallocated pinned TX MR slot
+        // with ZERO intermediate payload heap allocation!
         let slot = (self.tx_seq % u64::from(self.layout.ring_depth)) as u8;
         let tx_off = self.layout.tx_slot_offset(slot)?;
         {
             let dst = self.endpoint.buffer_mut().slice_mut(tx_off, wire_len)?;
             dst[0..M2AF_HEADER_BYTES].copy_from_slice(&hdr_raw);
-            dst[M2AF_HEADER_BYTES..M2AF_HEADER_BYTES + payload_bytes.len()]
-                .copy_from_slice(&payload_bytes);
-            dst[M2AF_HEADER_BYTES + payload_bytes.len()..wire_len].copy_from_slice(&tr_raw);
+            encode_bf16_le_into(
+                &req.payload_bf16,
+                &mut dst[M2AF_HEADER_BYTES..M2AF_HEADER_BYTES + payload_len],
+            )?;
+            dst[M2AF_HEADER_BYTES + payload_len..wire_len].copy_from_slice(&tr_raw);
         }
 
         let wr_id = WR_TAG_SEND | self.tx_seq;

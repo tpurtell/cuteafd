@@ -357,3 +357,211 @@ fn loopback_6_sparkd_workers_full_40_layer_4plus12_denoise_step_with_spark_attn_
     drop(transport);
     cluster.shutdown_and_join();
 }
+
+#[test]
+fn loopback_6_sparkd_workers_overlapped_vs_serialized_40_layer_bitwise_identical_and_packed_bridge() {
+    use magi2_dit::cuda_dit::CudaClusterFabricCallbacks;
+    use magi2_fabric::NetworkedCudaFabricBridge;
+
+    // 1. 40-layer (4 mm_layers + 36 MoE layers) bitwise comparison: overlapped RTX+6xSpark MoE
+    //    vs serialized RTX->6xSpark MoE vs single-rank CPU oracle!
+    let geom = DitGeometry {
+        num_layers: 40,
+        hidden_size: 32,
+        num_stream: 4,
+        num_heads_q: 16,
+        num_heads_kv: 8,
+        head_dim: 16,
+        rope_dim: 8,
+        intermediate_size: 32,
+        video_in_channels: 8,
+        audio_in_channels: 12,
+        text_in_channels: 16,
+        num_modalities: 3,
+        mm_layers: vec![0, 1, 38, 39],
+        num_moe_heads: 16,
+        moe_head_dim: 8,
+        experts_per_head: 4,
+        top_k: 2,
+        route_scale: 5.16,
+        expert_intermediate_size: 8,
+        shared_intermediate_size: 8,
+        modality_intermediate_size: 8,
+        mm_mlp_chunk_rows: 4,
+        moe_wave_cap: 4,
+    };
+    let (engine, ref_moe) = Magi2DitEngine::build_deterministic_test_engine(geom.clone()).unwrap();
+    let ref_moe = Arc::new(ref_moe);
+
+    let req = DenoiseRequest {
+        seq_spec: SequenceBuildSpec {
+            video_t: 2,
+            video_h: 1,
+            video_w: 2,
+            audio_len: 2,
+            text_len: 3,
+            fps: 12.5,
+            sp_world_size: 2,
+            ref_standalone_audios: vec![],
+            ref_images: vec![],
+            ref_videos: vec![],
+        },
+        text_embeds_f32: vec![0.17f32; 3 * geom.text_in_channels],
+        ref_features_f32: vec![],
+        steps: 1,
+        video_shift: 7.0,
+        audio_shift: 3.0,
+        seed: 2026,
+        schedule: DenoiseScheduleKind::FlowEuler,
+        guidance_scale: 1.0,
+        uncond_text_embeds_f32: None,
+        attention_precision: AttentionPrecision::Bf16,
+        first_frame_f32: None,
+        video_edit: None,
+        audio_edit: None,
+        initial_noise_override: None,
+    };
+
+    let mut topo = ClusterTopology::rtx2_spark6_4plus12(AttentionPrecision::Bf16, 0);
+    topo.wave_cap = 4;
+    let plan = ExecutionPlan::build(topo, 9, 16, 8, 16, 16).unwrap();
+
+    let cluster = RunningSparkCluster::spawn_6_workers(&plan, Arc::clone(&ref_moe));
+    let transport = Arc::new(
+        NetworkFabricTransport::connect_tcp(P2pTransportMode::StagedWireLoopback, &cluster.endpoints)
+            .unwrap(),
+    );
+    let attn_exec = ReferenceCpuAttentionExecutor {
+        sink_mode: SinkMode::OnlineFused,
+    };
+
+    let moe_serialized = NetworkedSparkMoEExecutor::new(
+        plan.clone(),
+        Arc::clone(&transport),
+        Some(Arc::clone(&ref_moe)),
+        9101,
+        0x5E51_0001,
+        1,
+    )
+    .with_overlap_local_and_remote(false);
+
+    let moe_overlapped = NetworkedSparkMoEExecutor::new(
+        plan,
+        Arc::clone(&transport),
+        Some(Arc::clone(&ref_moe)),
+        9102,
+        0x5E51_0002,
+        2,
+    );
+    assert!(moe_overlapped.overlap_local_and_remote);
+
+    let res_oracle = engine
+        .denoise(&req, &attn_exec, ref_moe.as_ref(), |_, _| true)
+        .unwrap();
+    let res_serial = engine
+        .denoise(&req, &attn_exec, &moe_serialized, |_, _| true)
+        .unwrap();
+    let res_overlap = engine
+        .denoise(&req, &attn_exec, &moe_overlapped, |_, _| true)
+        .unwrap();
+
+    // Exact bitwise equality across all 40 layers!
+    assert_eq!(res_overlap.video_latents_f32, res_serial.video_latents_f32);
+    assert_eq!(res_overlap.audio_latents_f32, res_serial.audio_latents_f32);
+    assert_eq!(res_overlap.video_latents_f32, res_oracle.video_latents_f32);
+    assert_eq!(res_overlap.audio_latents_f32, res_oracle.audio_latents_f32);
+
+    drop(moe_serialized);
+    drop(moe_overlapped);
+    drop(transport);
+    cluster.shutdown_and_join();
+
+    // 2. Verify `NetworkedCudaFabricBridge::dispatch_remote_moe_wave_packed` (12 remote heads
+    //    `0xFFF0` at full `head_dim = 512`) matches `dispatch_remote_moe_wave` bitwise!
+    let mut layers512 = BTreeMap::new();
+    layers512.insert(
+        2u16,
+        ReferenceLayerMoE {
+            router_weight: (0..(16 * 2 * 512))
+                .map(|i| ((i as f32) * 0.017).cos() * 0.04)
+                .collect(),
+            router_bias: vec![0.01f32; 16 * 2],
+            experts: ReferenceExpertWeights::DenseF32 {
+                gate_up: vec![vec![vec![0.012f32; 2 * 4 * 512]; 2]; 16],
+                down: vec![vec![vec![0.012f32; 512 * 4]; 2]; 16],
+            },
+        },
+    );
+    let ref512 = Arc::new(ReferenceCpuMoEExecutor {
+        num_heads: 16,
+        head_dim: 512,
+        experts_per_head: 2,
+        expert_inter: 4,
+        top_k: 2,
+        route_scale: 5.16,
+        layers: layers512,
+    });
+    let topo512 = ClusterTopology::rtx2_spark6_4plus12(AttentionPrecision::Bf16, 0);
+    let plan512 = ExecutionPlan::build_full_magi2(topo512, 8).unwrap();
+    let cluster512 = RunningSparkCluster::spawn_6_workers(&plan512, Arc::clone(&ref512));
+    let transport512 = Arc::new(
+        NetworkFabricTransport::connect_tcp(
+            P2pTransportMode::StagedWireLoopback,
+            &cluster512.endpoints,
+        )
+        .unwrap(),
+    );
+    let bridge = NetworkedCudaFabricBridge::new(
+        plan512,
+        Arc::clone(&transport512),
+        0,
+        9201,
+        0xABCD_1234,
+        7,
+    );
+
+    let rows = 6usize;
+    let full_in: Vec<u16> = (0..(rows * 16 * 512))
+        .map(|i| f32_to_bf16_rne(((i as f32) * 0.011).sin() * 0.6))
+        .collect();
+    let mut full_out = vec![0u16; full_in.len()];
+    bridge
+        .dispatch_remote_moe_wave(0, 2, 0, rows as u32, &full_in, &mut full_out)
+        .unwrap();
+
+    let remote_mask: u16 = 0xFFF0; // heads 4..15 (12 Spark heads)
+    let mut packed_in = vec![0u16; rows * 12 * 512];
+    for r in 0..rows {
+        for lh in 0..12usize {
+            let gh = lh + 4;
+            let s = (r * 16 + gh) * 512;
+            let d = (r * 12 + lh) * 512;
+            packed_in[d..d + 512].copy_from_slice(&full_in[s..s + 512]);
+        }
+    }
+    let mut packed_out = vec![0u16; packed_in.len()];
+    bridge
+        .dispatch_remote_moe_wave_packed(
+            0,
+            2,
+            0,
+            rows as u32,
+            remote_mask,
+            &packed_in,
+            &mut packed_out,
+        )
+        .unwrap();
+
+    for r in 0..rows {
+        for lh in 0..12usize {
+            let gh = lh + 4;
+            let exp = &full_out[(r * 16 + gh) * 512..(r * 16 + gh + 1) * 512];
+            let got = &packed_out[(r * 12 + lh) * 512..(r * 12 + lh + 1) * 512];
+            assert_eq!(got, exp, "packed vs full remote MoE wave mismatch at row={r} head={gh}");
+        }
+    }
+
+    drop(bridge);
+    drop(transport512);
+    cluster512.shutdown_and_join();
+}

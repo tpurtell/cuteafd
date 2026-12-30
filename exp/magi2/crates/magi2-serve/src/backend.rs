@@ -152,6 +152,7 @@ pub struct ProductionMagi2Backend {
     pub gpu_executor_ready: bool,
     pub topology: ClusterTopology,
     pub transport_mode: M2afTransportMode,
+    pub profile_step: bool,
     pub cuda_backend: Option<Arc<CudaMagi2Backend>>,
 }
 
@@ -168,6 +169,7 @@ impl ProductionMagi2Backend {
             gpu_executor_ready,
             topology,
             transport_mode: M2afTransportMode::Auto,
+            profile_step: false,
             cuda_backend: None,
         }
     }
@@ -184,6 +186,7 @@ impl ProductionMagi2Backend {
                 gpu_executor_ready: gpu_ready,
                 topology: topo,
                 transport_mode: spec.transport_mode,
+                profile_step: false,
                 cuda_backend: Some(cuda),
             }
         } else {
@@ -193,6 +196,7 @@ impl ProductionMagi2Backend {
                 gpu_executor_ready: false,
                 topology: topo,
                 transport_mode: spec.transport_mode,
+                profile_step: false,
                 cuda_backend: None,
             }
         }
@@ -200,6 +204,11 @@ impl ProductionMagi2Backend {
 
     pub fn with_transport_mode(mut self, mode: M2afTransportMode) -> Self {
         self.transport_mode = mode;
+        self
+    }
+
+    pub fn with_profile_step(mut self, enabled: bool) -> Self {
+        self.profile_step = enabled;
         self
     }
 
@@ -235,6 +244,7 @@ impl ProductionMagi2Backend {
             gpu_executor_ready: gpu_ready,
             topology,
             transport_mode: M2afTransportMode::Auto,
+            profile_step: false,
             cuda_backend: Some(cuda_backend),
         }
     }
@@ -460,6 +470,9 @@ impl ServeBackend for ProductionMagi2Backend {
             let load_t0 = std::time::Instant::now();
             let mut session = magi2_dit::cuda_dit::CudaDitSession::open_cluster(cuda, workload)
                 .map_err(|e| ServeError::BackendUnavailable(format!("CUDA DiT session open: {e}")))?;
+            session.set_profile_step(
+                self.profile_step || magi2_dit::cuda_dit::profile_step_enabled_from_env(),
+            );
             eprintln!(
                 "[magi2-serve] loaded 2xRTX cluster session in {:.2}s (dual_rtx={}, rtx0_arena={:.2}GiB, rtx0_ws={:.2}GiB, rtx1_arena={:.2}GiB, rtx1_ws={:.2}GiB)",
                 load_t0.elapsed().as_secs_f64(),
@@ -770,6 +783,9 @@ impl ServeBackend for ProductionMagi2Backend {
             );
             let mut session = magi2_dit::cuda_dit::CudaDitSession::open_cluster(cuda, workload)
                 .map_err(|e| ServeError::BackendUnavailable(format!("CUDA DiT session open: {e}")))?;
+            session.set_profile_step(
+                self.profile_step || magi2_dit::cuda_dit::profile_step_enabled_from_env(),
+            );
             let valid_rows = v_tokens + audio_len + enc_rep.text_tokens;
             let exec_plan = ExecutionPlan::build_full_magi2(self.topology.clone(), valid_rows)
                 .map_err(|e| ServeError::Internal(format!("execution plan: {e}")))?;

@@ -64,7 +64,7 @@ fn default_transport_mode() -> M2afTransportMode {
     M2afTransportMode::Auto
 }
 fn default_attention_precision() -> AttentionPrecision {
-    AttentionPrecision::Fp8E4m3
+    AttentionPrecision::Bf16
 }
 fn default_companion_mode() -> CompanionMode {
     CompanionMode::Spark0And1
@@ -111,7 +111,7 @@ impl ClusterSpec {
             transport_mode: M2afTransportMode::Auto,
             heads_rtx: 4,
             spark_attn_heads: 0,
-            attention_precision: AttentionPrecision::Fp8E4m3,
+            attention_precision: AttentionPrecision::Bf16,
             wave_cap: DEFAULT_WAVE_CAP,
             omit_unused_rtx_routers: false,
             rtx_nodes: vec![
@@ -298,6 +298,7 @@ mod tests {
         assert_eq!(spec.rtx_nodes.len(), 2);
         assert_eq!(spec.spark_nodes.len(), 6);
         assert_eq!(spec.heads_rtx, 4);
+        assert_eq!(spec.attention_precision, AttentionPrecision::Bf16);
         assert_eq!(spec.rtx_device_ids(), vec![0, 1]);
         assert_eq!(spec.spark_endpoints_ordered().len(), 6);
 

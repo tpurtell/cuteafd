@@ -290,6 +290,7 @@ pub struct GenerateCliArgs {
     pub guidance_scale: f32,
     pub schedule: String,
     pub attention_precision: String,
+    pub profile_step: bool,
     pub chunks: usize,
     pub sp_ranks: usize,
     pub first_frame: Option<String>,
@@ -670,7 +671,8 @@ pub fn run_generate(args: &GenerateCliArgs) -> Result<String> {
         None,
         None,
     )?;
-    let backend = ProductionMagi2Backend::from_cluster_spec(&spec);
+    let backend =
+        ProductionMagi2Backend::from_cluster_spec(&spec).with_profile_step(args.profile_step);
     let cancel = Arc::new(AtomicBool::new(false));
     let ctx = JobProgressContext::new(cancel, |step, total| {
         eprintln!("[cuteafd-magi2] step {step}/{total}");
@@ -807,6 +809,7 @@ mod tests {
             guidance_scale: 1.0,
             schedule: "flow_euler".into(),
             attention_precision: "bf16".into(),
+            profile_step: false,
             chunks: 1,
             sp_ranks: 2,
             first_frame: None,

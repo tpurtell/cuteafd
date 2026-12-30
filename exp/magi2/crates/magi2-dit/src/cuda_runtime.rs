@@ -168,6 +168,32 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn magi2_runtime_event_create(
+        device_id: i32,
+        enable_timing: i32,
+        out_event: *mut *mut c_void,
+    ) -> i32;
+    pub fn magi2_runtime_event_destroy(device_id: i32, event: *mut c_void) -> i32;
+    pub fn magi2_runtime_event_record(
+        device_id: i32,
+        event: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn magi2_runtime_stream_wait_event(
+        device_id: i32,
+        stream: *mut c_void,
+        event: *mut c_void,
+    ) -> i32;
+    pub fn magi2_runtime_event_synchronize(device_id: i32, event: *mut c_void) -> i32;
+    pub fn magi2_runtime_event_elapsed_ms(
+        start_event: *mut c_void,
+        stop_event: *mut c_void,
+        out_ms: *mut f32,
+    ) -> i32;
+
+    pub fn magi2_runtime_host_alloc_pinned(byte_len: u64, out_host_ptr: *mut *mut c_void) -> i32;
+    pub fn magi2_runtime_host_free_pinned(host_ptr: *mut c_void) -> i32;
+
     pub fn magi2_runtime_create(
         device_id: i32,
         spec: *const Magi2WorkspaceSpec,
@@ -176,12 +202,21 @@ extern "C" {
 
     pub fn magi2_runtime_destroy(ctx: *mut c_void) -> i32;
     pub fn magi2_runtime_stream(ctx: *mut c_void) -> *mut c_void;
+    pub fn magi2_runtime_aux_stream(ctx: *mut c_void) -> *mut c_void;
     pub fn magi2_runtime_workspace_ptr(ctx: *mut c_void) -> u64;
     pub fn magi2_runtime_get_workspace_plan(
         ctx: *const c_void,
         out_plan: *mut Magi2WorkspacePlan,
     ) -> i32;
     pub fn magi2_runtime_stream_sync(ctx: *mut c_void) -> i32;
+    pub fn magi2_runtime_cublas_cache_stats(
+        ctx: *const c_void,
+        out_hits: *mut u64,
+        out_misses: *mut u64,
+        out_evictions: *mut u64,
+        out_entries: *mut u32,
+    ) -> i32;
+    pub fn magi2_runtime_test_cublas_lru_cpu() -> i32;
 
     pub fn magi2_runtime_alloc_arena(
         device_id: i32,
@@ -356,6 +391,27 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn magi2_slice_heads_u8(
+        src_u8: *const u8,
+        dst_u8: *mut u8,
+        rows: i64,
+        total_heads: i32,
+        head_start: i32,
+        slice_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_slice_f32_cols(
+        src_f32: *const f32,
+        dst_f32: *mut f32,
+        rows: i64,
+        total_cols: i32,
+        col_start: i32,
+        slice_cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn magi2_flash_attn_bf16(
         q_bf16: *const u16,
         k_bf16: *const u16,
@@ -410,6 +466,41 @@ extern "C" {
         num_heads_kv: i32,
         head_dim: i32,
         block_size: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_flash_attn_fp8_e4m3_on_device(
+        device_id: i32,
+        q_fp8: *const u8,
+        q_scales_f32: *const f32,
+        k_fp8: *const u8,
+        k_scales_f32: *const f32,
+        v_fp8: *const u8,
+        v_scales_f32: *const f32,
+        sinks_eff_f32: *const f32,
+        out_bf16: *mut u16,
+        lse_out_f32: *mut f32,
+        q_rows: i64,
+        valid_rows: i64,
+        kv_total_rows: i64,
+        num_heads_q: i32,
+        num_heads_kv: i32,
+        head_dim: i32,
+        block_size: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_runtime_prepare_fp8_qkv(
+        ctx: *mut c_void,
+        q_bf16: *const u16,
+        k_bf16: *const u16,
+        v_bf16: *const u16,
+        sinks_f32: *const f32,
+        q_rows: i64,
+        valid_rows: i64,
+        num_heads_q: i32,
+        num_heads_kv: i32,
+        head_dim: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -924,6 +1015,210 @@ impl Drop for CudaStreamHandle {
     }
 }
 
+/// Owned CUDA event (`cudaEventDisableTiming` for GPU-only stream sync, or `cudaEventDefault`
+/// for `--profile-step` GPU stage timing) with RAII cleanup.
+#[cfg(feature = "cuda-ops")]
+pub struct CudaEventHandle {
+    device_id: i32,
+    raw: *mut c_void,
+}
+
+#[cfg(feature = "cuda-ops")]
+unsafe impl Send for CudaEventHandle {}
+#[cfg(feature = "cuda-ops")]
+unsafe impl Sync for CudaEventHandle {}
+
+#[cfg(feature = "cuda-ops")]
+impl CudaEventHandle {
+    pub fn create(device_id: i32, enable_timing: bool) -> Result<Self, DitError> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: allocates CUDA event on `device_id`.
+        let rc = unsafe {
+            magi2_runtime_event_create(device_id, i32::from(enable_timing), &mut raw)
+        };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_event_create",
+                code: rc,
+            });
+        }
+        if raw.is_null() {
+            return Err(DitError::InvalidArgument(
+                "magi2_runtime_event_create returned null event".into(),
+            ));
+        }
+        Ok(Self { device_id, raw })
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.raw
+    }
+
+    pub fn record(&self, stream: *mut c_void) -> Result<(), DitError> {
+        validate_non_null_stream("CudaEventHandle::record", stream)?;
+        // SAFETY: `self.raw` and `stream` are live non-null CUDA handles.
+        let rc = unsafe { magi2_runtime_event_record(self.device_id, self.raw, stream) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_event_record",
+                code: rc,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn wait_on_stream(&self, dst_device_id: i32, dst_stream: *mut c_void) -> Result<(), DitError> {
+        validate_non_null_stream("CudaEventHandle::wait_on_stream", dst_stream)?;
+        // SAFETY: GPU-side cross-stream/cross-device event dependency (ZERO host sync!).
+        let rc = unsafe { magi2_runtime_stream_wait_event(dst_device_id, dst_stream, self.raw) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_stream_wait_event",
+                code: rc,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn sync(&self) -> Result<(), DitError> {
+        // SAFETY: `self.raw` is a live owned event until Drop.
+        let rc = unsafe { magi2_runtime_event_synchronize(self.device_id, self.raw) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_event_synchronize",
+                code: rc,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn elapsed_ms(&self, stop: &CudaEventHandle) -> Result<f32, DitError> {
+        let mut ms = 0.0f32;
+        // SAFETY: both events are completed timing-enabled CUDA events.
+        let rc = unsafe { magi2_runtime_event_elapsed_ms(self.raw, stop.raw, &mut ms) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_event_elapsed_ms",
+                code: rc,
+            });
+        }
+        Ok(ms)
+    }
+}
+
+#[cfg(feature = "cuda-ops")]
+impl Drop for CudaEventHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: exclusively owned event.
+            unsafe {
+                let _ = magi2_runtime_event_destroy(self.device_id, self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Preallocated page-locked (`cudaHostAlloc`) host staging buffer for true async PCIe Gen5 DMA
+/// D2H/H2D transfers with zero per-wave heap allocations!
+#[cfg(feature = "cuda-ops")]
+pub struct CudaPinnedU16Buffer {
+    ptr: *mut u16,
+    len: usize,
+}
+
+#[cfg(feature = "cuda-ops")]
+unsafe impl Send for CudaPinnedU16Buffer {}
+#[cfg(feature = "cuda-ops")]
+unsafe impl Sync for CudaPinnedU16Buffer {}
+
+#[cfg(feature = "cuda-ops")]
+impl CudaPinnedU16Buffer {
+    pub fn allocate(elems: usize) -> Result<Self, DitError> {
+        if elems == 0 {
+            return Err(DitError::InvalidArgument(
+                "CudaPinnedU16Buffer requires elems > 0".into(),
+            ));
+        }
+        let byte_len = (elems as u64)
+            .checked_mul(2)
+            .ok_or_else(|| DitError::InvalidArgument("pinned host buffer overflow".into()))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: allocates `byte_len` bytes of page-locked host memory.
+        let rc = unsafe { magi2_runtime_host_alloc_pinned(byte_len, &mut raw) };
+        if rc != 0 || raw.is_null() {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_host_alloc_pinned",
+                code: rc,
+            });
+        }
+        // SAFETY: freshly allocated memory of `byte_len` bytes; initialize to zero once at startup.
+        unsafe {
+            std::ptr::write_bytes(raw.cast::<u8>(), 0, byte_len as usize);
+        }
+        Ok(Self {
+            ptr: raw.cast::<u16>(),
+            len: elems,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn as_ptr(&self) -> *const u16 {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u16 {
+        self.ptr
+    }
+
+    pub fn as_slice(&self, elems: usize) -> Result<&[u16], DitError> {
+        if elems > self.len {
+            return Err(DitError::ShapeMismatch(format!(
+                "pinned buffer read {elems} > capacity {}",
+                self.len
+            )));
+        }
+        // SAFETY: `elems <= self.len` inside live pinned allocation.
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, elems) })
+    }
+
+    pub fn as_mut_slice(&mut self, elems: usize) -> Result<&mut [u16], DitError> {
+        if elems > self.len {
+            return Err(DitError::ShapeMismatch(format!(
+                "pinned buffer write {elems} > capacity {}",
+                self.len
+            )));
+        }
+        // SAFETY: exclusive `&mut self`, `elems <= self.len` inside live pinned allocation.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, elems) })
+    }
+}
+
+#[cfg(feature = "cuda-ops")]
+impl Drop for CudaPinnedU16Buffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: exclusively owned pinned host allocation.
+            unsafe {
+                let _ = magi2_runtime_host_free_pinned(self.ptr.cast::<c_void>());
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Telemetry counters from the bounded LRU cuBLASLt heuristic & descriptor cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CublasCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: u32,
+}
+
 /// Owned single preplanned device static weight arena (strictly quantized NVFP4 for Shards 2..37!).
 #[cfg(feature = "cuda-ops")]
 pub struct CudaWeightArena {
@@ -1055,6 +1350,40 @@ impl CudaRuntimeHandle {
     pub fn stream(&self) -> *mut c_void {
         // SAFETY: ctx is live until Drop.
         unsafe { magi2_runtime_stream(self.ctx) }
+    }
+
+    pub fn aux_stream(&self) -> *mut c_void {
+        // SAFETY: ctx is live until Drop.
+        unsafe { magi2_runtime_aux_stream(self.ctx) }
+    }
+
+    pub fn sync_aux(&self) -> Result<(), DitError> {
+        let aux = self.aux_stream();
+        validate_non_null_stream("CudaRuntimeHandle::sync_aux", aux)?;
+        // SAFETY: aux stream is owned by `self.ctx` until Drop.
+        let rc = unsafe { magi2_runtime_stream_synchronize(self.device_id, aux) };
+        if rc != 0 {
+            return Err(DitError::CudaOpFailed {
+                op: "magi2_runtime_stream_synchronize(aux)",
+                code: rc,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn cublas_cache_stats(&self) -> CublasCacheStats {
+        let mut st = CublasCacheStats::default();
+        // SAFETY: ctx is live until Drop.
+        unsafe {
+            let _ = magi2_runtime_cublas_cache_stats(
+                self.ctx,
+                &mut st.hits,
+                &mut st.misses,
+                &mut st.evictions,
+                &mut st.entries,
+            );
+        }
+        st
     }
 
     pub fn workspace_ptr(&self) -> u64 {
@@ -1638,6 +1967,13 @@ mod tests {
 
             let c_scratch = unsafe { magi2_moe_cubin_scratch_bytes(2, 8192) };
             assert_eq!(c_scratch, cubin_scratch);
+
+            // Pure-CPU bounded cuBLASLt LRU cache self-test (hits, misses, eviction, zero leaks!)
+            assert_eq!(
+                unsafe { magi2_runtime_test_cublas_lru_cpu() },
+                0,
+                "C++ FixedLruCache self-test must pass with zero leaks"
+            );
 
             // Direct native FFI null-stream rejection checks (return -1 BEFORE any CUDA call -> zero GPU touch!)
             let fake_handle = 0x1000usize as *mut c_void;

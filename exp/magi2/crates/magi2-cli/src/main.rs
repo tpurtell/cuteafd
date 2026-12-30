@@ -127,8 +127,12 @@ enum Commands {
         guidance_scale: f32,
         #[arg(long, default_value = "flow_euler")]
         schedule: String,
-        #[arg(long, default_value = "fp8_e4m3")]
+        /// Attention compute/transport precision (`bf16`, `fp8`, `fp8_e4m3`, `nvfp4`; default `bf16`).
+        #[arg(long, default_value = "bf16")]
         attention_precision: String,
+        /// Record per-stage CUDA-event step timings (`MAGI2_PROFILE_STEP=1`; zero overhead when off).
+        #[arg(long, env = "MAGI2_PROFILE_STEP", default_value_t = false)]
+        profile_step: bool,
         #[arg(long, default_value_t = 1)]
         chunks: usize,
         #[arg(long, default_value_t = 2)]
@@ -186,8 +190,12 @@ enum Commands {
         guidance_scale: f32,
         #[arg(long, default_value = "flow_euler")]
         schedule: String,
-        #[arg(long, default_value = "fp8_e4m3")]
+        /// Attention compute/transport precision (`bf16`, `fp8`, `fp8_e4m3`, `nvfp4`; default `bf16`).
+        #[arg(long, default_value = "bf16")]
         attention_precision: String,
+        /// Record per-stage CUDA-event step timings (`MAGI2_PROFILE_STEP=1`; zero overhead when off).
+        #[arg(long, env = "MAGI2_PROFILE_STEP", default_value_t = false)]
+        profile_step: bool,
         #[arg(long)]
         source_video: Option<String>,
         #[arg(long)]
@@ -237,9 +245,12 @@ enum Commands {
         /// Optional Spark-distributed attention Q head count (`0`, `16`, `32`, `48`).
         #[arg(long, default_value_t = 0)]
         spark_attn_heads: u8,
-        /// Default attention transport/compute precision (`bf16`, `fp8_e4m3`, `nvfp4`).
-        #[arg(long, default_value = "fp8_e4m3")]
+        /// Default attention transport/compute precision (`bf16`, `fp8`, `fp8_e4m3`, `nvfp4`; default `bf16`).
+        #[arg(long, default_value = "bf16")]
         attention_precision: String,
+        /// Record per-stage CUDA-event step timings (`MAGI2_PROFILE_STEP=1`; zero overhead when off).
+        #[arg(long, env = "MAGI2_PROFILE_STEP", default_value_t = false)]
+        profile_step: bool,
         /// `M2AF` fabric transport mode: `tcp`, `roce`, or `auto`.
         #[arg(long, default_value = "auto")]
         transport: String,
@@ -330,6 +341,7 @@ fn main() -> Result<()> {
             guidance_scale,
             schedule,
             attention_precision,
+            profile_step,
             chunks,
             sp_ranks,
             first_frame,
@@ -359,6 +371,7 @@ fn main() -> Result<()> {
             guidance_scale,
             schedule,
             attention_precision,
+            profile_step,
             chunks,
             sp_ranks,
             first_frame,
@@ -389,6 +402,7 @@ fn main() -> Result<()> {
             guidance_scale,
             schedule,
             attention_precision,
+            profile_step,
             source_video,
             source_audio,
             video_noise_mask,
@@ -415,6 +429,7 @@ fn main() -> Result<()> {
             guidance_scale,
             schedule,
             attention_precision,
+            profile_step,
             chunks: 1,
             sp_ranks: 2,
             first_frame: None,
@@ -439,6 +454,7 @@ fn main() -> Result<()> {
             heads_rtx,
             spark_attn_heads,
             attention_precision,
+            profile_step,
             transport,
             programs,
             spark_endpoints,
@@ -479,7 +495,10 @@ fn main() -> Result<()> {
                     spec.companion_endpoint.clone(),
                 ))
             } else {
-                std::sync::Arc::new(magi2_serve::ProductionMagi2Backend::from_cluster_spec(&spec))
+                std::sync::Arc::new(
+                    magi2_serve::ProductionMagi2Backend::from_cluster_spec(&spec)
+                        .with_profile_step(profile_step),
+                )
             };
             let cfg = magi2_serve::ServeConfig {
                 storage_dir: std::path::PathBuf::from(storage_dir),
@@ -498,4 +517,68 @@ fn main() -> Result<()> {
     };
     println!("{output}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magi2_core::quant_attn::AttentionPrecision;
+
+    #[test]
+    fn cli_defaults_keep_bf16_attention_and_parse_fp8_and_profile_step() {
+        let cli_def = Cli::try_parse_from(["cuteafd-magi2", "generate", "--prompt", "hi"]).unwrap();
+        match cli_def.command {
+            Commands::Generate {
+                attention_precision,
+                profile_step,
+                ..
+            } => {
+                assert_eq!(attention_precision, "bf16");
+                assert_eq!(
+                    AttentionPrecision::parse_str(&attention_precision).unwrap(),
+                    AttentionPrecision::Bf16
+                );
+                assert!(!profile_step);
+            }
+            _ => panic!("expected Generate"),
+        }
+
+        let cli_fp8 = Cli::try_parse_from([
+            "cuteafd-magi2",
+            "generate",
+            "--prompt",
+            "hi",
+            "--attention-precision",
+            "fp8",
+            "--profile-step",
+        ])
+        .unwrap();
+        match cli_fp8.command {
+            Commands::Generate {
+                attention_precision,
+                profile_step,
+                ..
+            } => {
+                assert_eq!(
+                    AttentionPrecision::parse_str(&attention_precision).unwrap(),
+                    AttentionPrecision::Fp8E4m3
+                );
+                assert!(profile_step);
+            }
+            _ => panic!("expected Generate"),
+        }
+
+        let cli_srv = Cli::try_parse_from(["cuteafd-magi2", "serve"]).unwrap();
+        match cli_srv.command {
+            Commands::Serve {
+                attention_precision,
+                profile_step,
+                ..
+            } => {
+                assert_eq!(attention_precision, "bf16");
+                assert!(!profile_step);
+            }
+            _ => panic!("expected Serve"),
+        }
+    }
 }

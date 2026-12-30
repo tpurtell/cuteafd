@@ -192,19 +192,73 @@ pub struct SparkAttentionRequest {
     pub payload: Vec<u8>,
 }
 
+pub(crate) fn encode_bf16_le_into(slice: &[u16], dst: &mut [u8]) -> Result<()> {
+    let byte_len = slice
+        .len()
+        .checked_mul(2)
+        .context("BF16 byte_len overflow")?;
+    ensure!(
+        dst.len() == byte_len,
+        "BF16 encode dst len {} != expected {byte_len}",
+        dst.len()
+    );
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u16` has identical little-endian representation; lengths verified equal and non-overlapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr().cast::<u8>(), dst.as_mut_ptr(), byte_len);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (&v, chunk) in slice.iter().zip(dst.chunks_exact_mut(2)) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_bf16_le(slice: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(slice.len() * 2);
-    for &v in slice {
-        out.extend_from_slice(&v.to_le_bytes());
+    let byte_len = slice.len() * 2;
+    let mut out = Vec::with_capacity(byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `out` has capacity `byte_len`; `copy_nonoverlapping` initializes all `byte_len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr().cast::<u8>(), out.as_mut_ptr(), byte_len);
+            out.set_len(byte_len);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in slice {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
     }
     out
 }
 
 pub(crate) fn decode_bf16_le(bytes: &[u8]) -> Result<Vec<u16>> {
     ensure!(bytes.len() % 2 == 0, "odd BF16 payload byte length {}", bytes.len());
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    let elems = bytes.len() / 2;
+    let mut out: Vec<u16> = Vec::with_capacity(elems);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `out` has capacity `elems` (`bytes.len()` bytes); `copy_nonoverlapping` initializes all elements.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                out.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+            out.set_len(elems);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for chunk in bytes.chunks_exact(2) {
+            out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
     }
     Ok(out)
 }

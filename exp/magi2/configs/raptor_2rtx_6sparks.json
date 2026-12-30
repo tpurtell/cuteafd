@@ -7,7 +7,7 @@
   "transport_mode": "auto",
   "heads_rtx": 4,
   "spark_attn_heads": 0,
-  "attention_precision": "fp8_e4m3",
+  "attention_precision": "bf16",
   "wave_cap": 8192,
   "omit_unused_rtx_routers": false,
   "rtx_nodes": [

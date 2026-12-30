@@ -485,8 +485,12 @@ fn scatter_heads(
 }
 
 /// Real networked `MoEExecutor` executing RTX-owned local heads over `CudaP2pUlyssesTransport`
-/// AND fanning out Spark-owned remote heads **concurrently across all 6 live TCP `magi2-sparkd`
+/// AND fanning out Spark-owned remote heads **concurrently across all 6 live TCP/RoCE `magi2-sparkd`
 /// sockets** using exact `M2AF` 64B header + 16B trailer framing!
+///
+/// When `overlap_local_and_remote` is enabled (the default), Spark worker threads for remote heads
+/// (`4..15`) are dispatched FIRST and run **concurrently** with RTX local heads (`0..3`), then
+/// joined and scattered into disjoint head slots for bitwise-identical results.
 pub struct NetworkedSparkMoEExecutor {
     pub plan: ExecutionPlan,
     pub transport: Arc<NetworkFabricTransport>,
@@ -494,6 +498,7 @@ pub struct NetworkedSparkMoEExecutor {
     pub session_id: u64,
     pub plan_tag: u64,
     pub request_id: u64,
+    pub overlap_local_and_remote: bool,
     link_seqs: Mutex<BTreeMap<(u8, u8), u64>>,
     step_counter: AtomicU64,
 }
@@ -529,9 +534,15 @@ impl NetworkedSparkMoEExecutor {
             session_id,
             plan_tag,
             request_id,
+            overlap_local_and_remote: true,
             link_seqs: Mutex::new(BTreeMap::new()),
             step_counter: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_overlap_local_and_remote(mut self, enabled: bool) -> Self {
+        self.overlap_local_and_remote = enabled;
+        self
     }
 
     pub fn advance_step(&self) {
@@ -544,6 +555,79 @@ impl NetworkedSparkMoEExecutor {
         let seq = *e;
         *e += 1;
         seq
+    }
+
+    fn execute_local_rtx_heads_for_wave(
+        &self,
+        layer_idx: u16,
+        split_bf16: &[u16],
+        wave: &magi2_core::memory_ledger::WaveSlice,
+        padded_per_rank: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<Vec<(Vec<usize>, Vec<(Vec<u16>, usize, usize)>)>, DitError> {
+        let rtx_count = self.plan.topology.rtx_count;
+        let mut local_outputs = Vec::new();
+        for owner_r in 0..rtx_count {
+            let rank = DeviceRank::Rtx(owner_r);
+            let bank = match self.local_rtx_banks.get(&rank) {
+                Some(b) => b,
+                None => continue,
+            };
+            let owned_usize: Vec<usize> =
+                bank.owned_heads.iter().map(|&h| usize::from(h)).collect();
+            let mut agg_in = Vec::new();
+            let mut spans = Vec::new();
+            for origin_r in 0..rtx_count {
+                let n_rows = wave.per_rtx_rows[usize::from(origin_r)] as usize;
+                if n_rows == 0 {
+                    continue;
+                }
+                let global_start = usize::from(origin_r) * padded_per_rank
+                    + wave.per_rtx_starts[usize::from(origin_r)] as usize;
+                let packed = extract_heads(
+                    split_bf16,
+                    global_start,
+                    n_rows,
+                    num_heads,
+                    head_dim,
+                    &owned_usize,
+                );
+                let landed = if origin_r == owner_r {
+                    packed
+                } else {
+                    self.transport
+                        .transfer_p2p_moe(origin_r, owner_r, packed)
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?
+                };
+                agg_in.extend_from_slice(&landed);
+                spans.push((origin_r, global_start, n_rows));
+            }
+            let total_rows: usize = spans.iter().map(|s| s.2).sum();
+            if total_rows == 0 {
+                continue;
+            }
+            self.transport.record_rank_moe_wave(rank);
+            let agg_out =
+                bank.execute_owned_heads(layer_idx, &agg_in, total_rows, head_dim)?;
+            let mut off = 0usize;
+            let mut slices = Vec::with_capacity(spans.len());
+            for (origin_r, global_start, n_rows) in spans {
+                let elems = n_rows * owned_usize.len() * head_dim;
+                let slice = agg_out[off..off + elems].to_vec();
+                off += elems;
+                let returned = if origin_r == owner_r {
+                    slice
+                } else {
+                    self.transport
+                        .transfer_p2p_moe(owner_r, origin_r, slice)
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?
+                };
+                slices.push((returned, global_start, n_rows));
+            }
+            local_outputs.push((owned_usize, slices));
+        }
+        Ok(local_outputs)
     }
 }
 
@@ -575,74 +659,8 @@ impl MoEExecutor for NetworkedSparkMoEExecutor {
         let step_idx = self.step_counter.load(Ordering::Relaxed) as u16;
 
         for wave in &waves.slices {
-            // 1. Local RTX-owned heads (`4` heads in `4+12`: [0,1] on RTX0, [2,3] on RTX1)
-            for owner_r in 0..rtx_count {
-                let rank = DeviceRank::Rtx(owner_r);
-                let bank = match self.local_rtx_banks.get(&rank) {
-                    Some(b) => b,
-                    None => continue,
-                };
-                let owned_usize: Vec<usize> =
-                    bank.owned_heads.iter().map(|&h| usize::from(h)).collect();
-                let mut agg_in = Vec::new();
-                let mut spans = Vec::new();
-                for origin_r in 0..rtx_count {
-                    let n_rows = wave.per_rtx_rows[usize::from(origin_r)] as usize;
-                    if n_rows == 0 {
-                        continue;
-                    }
-                    let global_start = usize::from(origin_r) * padded_per_rank
-                        + wave.per_rtx_starts[usize::from(origin_r)] as usize;
-                    let packed = extract_heads(
-                        split_bf16,
-                        global_start,
-                        n_rows,
-                        num_heads,
-                        head_dim,
-                        &owned_usize,
-                    );
-                    let landed = if origin_r == owner_r {
-                        packed
-                    } else {
-                        self.transport
-                            .transfer_p2p_moe(origin_r, owner_r, packed)
-                            .map_err(|e| DitError::InvalidArgument(e.to_string()))?
-                    };
-                    agg_in.extend_from_slice(&landed);
-                    spans.push((origin_r, global_start, n_rows));
-                }
-                let total_rows: usize = spans.iter().map(|s| s.2).sum();
-                if total_rows == 0 {
-                    continue;
-                }
-                self.transport.record_rank_moe_wave(rank);
-                let agg_out =
-                    bank.execute_owned_heads(layer_idx, &agg_in, total_rows, head_dim)?;
-                let mut off = 0usize;
-                for (origin_r, global_start, n_rows) in spans {
-                    let elems = n_rows * owned_usize.len() * head_dim;
-                    let slice = agg_out[off..off + elems].to_vec();
-                    off += elems;
-                    let returned = if origin_r == owner_r {
-                        slice
-                    } else {
-                        self.transport
-                            .transfer_p2p_moe(owner_r, origin_r, slice)
-                            .map_err(|e| DitError::InvalidArgument(e.to_string()))?
-                    };
-                    scatter_heads(
-                        &mut out_bf16,
-                        &returned,
-                        global_start,
-                        n_rows,
-                        num_heads,
-                        head_dim,
-                        &owned_usize,
-                    );
-                }
-            }
-
-            // 2. Concurrent fanout across all 6 live TCP `magi2-sparkd` workers!
+            // Prepare all 6 Spark wave jobs up-front so we can issue them FIRST and overlap
+            // RTX local MoE (heads 0..3) concurrently with 6xSpark RoCE/TCP execution (heads 4..15)!
             let mut spark_jobs: Vec<(u8, Vec<usize>, Vec<(MoeWaveRequest, usize, usize)>)> =
                 Vec::new();
             for owner_s in 0..self.plan.topology.spark_count {
@@ -694,8 +712,49 @@ impl MoEExecutor for NetworkedSparkMoEExecutor {
             }
 
             let transport = &self.transport;
-            let results: Vec<Result<(Vec<usize>, Vec<(Vec<u16>, usize, usize)>), DitError>> =
+            let (local_res, spark_results): (
+                Result<Vec<(Vec<usize>, Vec<(Vec<u16>, usize, usize)>)>, DitError>,
+                Vec<Result<(Vec<usize>, Vec<(Vec<u16>, usize, usize)>), DitError>>,
+            ) = if self.overlap_local_and_remote {
                 std::thread::scope(|scope| {
+                    // Launch all 6 Spark RoCE/TCP dispatches FIRST
+                    let handles: Vec<_> = spark_jobs
+                        .into_iter()
+                        .map(|(_owner_s, owned_usize, reqs)| {
+                            scope.spawn(move || {
+                                let mut out_slices = Vec::with_capacity(reqs.len());
+                                for (req, global_start, n_rows) in reqs {
+                                    let reply = transport
+                                        .exchange_moe_wave_live(&req)
+                                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                                    out_slices.push((reply, global_start, n_rows));
+                                }
+                                Ok((owned_usize, out_slices))
+                            })
+                        })
+                        .collect();
+                    // Execute RTX local heads (0..3) CONCURRENTLY while Sparks run heads (4..15)!
+                    let loc = self.execute_local_rtx_heads_for_wave(
+                        layer_idx,
+                        split_bf16,
+                        wave,
+                        padded_per_rank,
+                        num_heads,
+                        head_dim,
+                    );
+                    let rem = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                    (loc, rem)
+                })
+            } else {
+                let loc = self.execute_local_rtx_heads_for_wave(
+                    layer_idx,
+                    split_bf16,
+                    wave,
+                    padded_per_rank,
+                    num_heads,
+                    head_dim,
+                );
+                let rem = std::thread::scope(|scope| {
                     let handles: Vec<_> = spark_jobs
                         .into_iter()
                         .map(|(_owner_s, owned_usize, reqs)| {
@@ -713,8 +772,23 @@ impl MoEExecutor for NetworkedSparkMoEExecutor {
                         .collect();
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
                 });
+                (loc, rem)
+            };
 
-            for res in results {
+            for (owned_usize, out_slices) in local_res? {
+                for (returned, global_start, n_rows) in out_slices {
+                    scatter_heads(
+                        &mut out_bf16,
+                        &returned,
+                        global_start,
+                        n_rows,
+                        num_heads,
+                        head_dim,
+                        &owned_usize,
+                    );
+                }
+            }
+            for res in spark_results {
                 let (owned_usize, out_slices) = res?;
                 for (returned, global_start, n_rows) in out_slices {
                     scatter_heads(
@@ -1110,6 +1184,119 @@ impl CudaClusterFabricCallbacks for NetworkedCudaFabricBridge {
                 num_heads,
                 head_dim,
                 &owned_usize,
+            );
+        }
+        Ok(())
+    }
+
+    fn dispatch_remote_moe_wave_packed(
+        &self,
+        step: u16,
+        layer_idx: u16,
+        row_start: u32,
+        live_rows: u32,
+        remote_head_mask: u16,
+        packed_remote_in: &[u16],
+        packed_remote_out: &mut [u16],
+    ) -> Result<(), DitError> {
+        let rows = live_rows as usize;
+        let remote_heads = remote_head_mask.count_ones() as usize;
+        if rows == 0 || remote_heads == 0 {
+            return Ok(());
+        }
+        let head_dim = magi2_core::config::MOE_HEAD_DIM;
+        let expected = rows * remote_heads * head_dim;
+        if packed_remote_in.len() != expected || packed_remote_out.len() != expected {
+            return Err(DitError::ShapeMismatch(format!(
+                "NetworkedCudaFabricBridge packed wave len {}/{} != expected {expected}",
+                packed_remote_in.len(),
+                packed_remote_out.len()
+            )));
+        }
+
+        // Map global head id (0..16) -> compact slot index inside `packed_remote_{in,out}`.
+        let mut global_to_packed = [None::<usize>; 16];
+        let mut slot = 0usize;
+        for h in 0..16usize {
+            if ((remote_head_mask >> h) & 1) != 0 {
+                global_to_packed[h] = Some(slot);
+                slot += 1;
+            }
+        }
+
+        let mut spark_jobs: Vec<(Vec<usize>, MoeWaveRequest)> = Vec::new();
+        for owner_s in 0..self.plan.topology.spark_count {
+            let rank = DeviceRank::Spark(owner_s);
+            let owned = match self.plan.moe_assignment.rank_heads.get(&rank) {
+                Some(hs) if !hs.is_empty() => hs,
+                _ => continue,
+            };
+            let mut packed_slots = Vec::with_capacity(owned.len());
+            for &gh in owned {
+                let Some(local_slot) = global_to_packed.get(usize::from(gh)).and_then(|&x| x) else {
+                    return Err(DitError::InvalidArgument(format!(
+                        "spark{owner_s} owns head {gh} missing from remote_head_mask=0x{remote_head_mask:04x}"
+                    )));
+                };
+                packed_slots.push(local_slot);
+            }
+            let head_mask = self.plan.moe_assignment.head_mask_for(rank);
+            let packed = extract_heads(
+                packed_remote_in,
+                0,
+                rows,
+                remote_heads,
+                head_dim,
+                &packed_slots,
+            );
+            let seq = self.next_seq(owner_s);
+            spark_jobs.push((
+                packed_slots,
+                MoeWaveRequest {
+                    session: self.session_id,
+                    seq,
+                    step,
+                    layer: layer_idx,
+                    origin: self.origin_rtx,
+                    owner: owner_s,
+                    head_mask,
+                    row_start,
+                    live_rows,
+                    head_dim: head_dim as u16,
+                    plan_tag: self.plan_tag,
+                    request_id: self.request_id,
+                    payload_bf16: packed,
+                },
+            ));
+        }
+
+        let transport = &self.transport;
+        let results: Vec<Result<(Vec<usize>, Vec<u16>), DitError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = spark_jobs
+                    .into_iter()
+                    .map(|(packed_slots, req)| {
+                        scope.spawn(move || {
+                            let rep = transport
+                                .exchange_moe_wave_live(&req)
+                                .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                            Ok((packed_slots, rep))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+        for res in results {
+            let (packed_slots, returned) = res?;
+            scatter_heads(
+                packed_remote_out,
+                &returned,
+                0,
+                rows,
+                remote_heads,
+                head_dim,
+                &packed_slots,
             );
         }
         Ok(())

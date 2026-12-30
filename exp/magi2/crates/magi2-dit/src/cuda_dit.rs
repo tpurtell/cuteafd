@@ -14,7 +14,9 @@
 //!   bitwise unmasked token preservation (`r == 0.0`).
 //! - Live SM121a Spark worker GPU MoE wave executor (`CudaSparkWorkerSession`) for `magi2-sparkd`.
 
-use crate::cuda_runtime::{required_moe_scratch_bytes, Magi2WorkspacePlan};
+use crate::cuda_runtime::{
+    required_moe_scratch_bytes, CublasCacheStats, Magi2WorkspacePlan,
+};
 use crate::weight_arena::DeviceWeightArenaPlan;
 use crate::DitError;
 use magi2_core::abi::{
@@ -25,6 +27,161 @@ use magi2_core::config::{is_mm_layer, MOE_HEAD_DIM, NUM_LAYERS, NUM_MODALITIES, 
 use magi2_core::extent_plan::align_up_u64;
 use magi2_core::quant_attn::AttentionPrecision;
 use std::collections::BTreeMap;
+
+/// Environment toggle enabling per-stage CUDA-event step profiling (`MAGI2_PROFILE_STEP=1`).
+pub const MAGI2_PROFILE_STEP_ENV: &str = "MAGI2_PROFILE_STEP";
+
+/// Returns `true` when `MAGI2_PROFILE_STEP` is set to a truthy value (`1`, `true`, `yes`, `on`).
+pub fn profile_step_enabled_from_env() -> bool {
+    match std::env::var(MAGI2_PROFILE_STEP_ENV) {
+        Ok(val) => matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Six canonical per-step profiling stages logged by `--profile-step` / `MAGI2_PROFILE_STEP=1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepProfileStage {
+    Attention,
+    DenseGemm,
+    RtxMoe,
+    SparkRoceDispatchWait,
+    MhcRopeElementwise,
+    Sp2All2All,
+}
+
+/// Per-step accumulated GPU-event / wall-clock stage timings (zero overhead when profiling is off).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepStageTotals {
+    pub attention_ms: f64,
+    pub dense_gemm_ms: f64,
+    pub rtx_moe_ms: f64,
+    pub spark_roce_dispatch_wait_ms: f64,
+    pub mhc_rope_elementwise_ms: f64,
+    pub sp2_all2all_ms: f64,
+    pub wall_ms: f64,
+    pub layers: usize,
+    pub moe_layers: usize,
+}
+
+impl StepStageTotals {
+    pub fn new_canonical(wall_ms: f64) -> Self {
+        Self {
+            wall_ms,
+            layers: NUM_LAYERS,
+            moe_layers: NUM_LAYERS - 4,
+            ..Self::default()
+        }
+    }
+
+    pub fn add_ms(&mut self, stage: StepProfileStage, ms: f64) {
+        match stage {
+            StepProfileStage::Attention => self.attention_ms += ms,
+            StepProfileStage::DenseGemm => self.dense_gemm_ms += ms,
+            StepProfileStage::RtxMoe => self.rtx_moe_ms += ms,
+            StepProfileStage::SparkRoceDispatchWait => self.spark_roce_dispatch_wait_ms += ms,
+            StepProfileStage::MhcRopeElementwise => self.mhc_rope_elementwise_ms += ms,
+            StepProfileStage::Sp2All2All => self.sp2_all2all_ms += ms,
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &StepStageTotals) {
+        self.attention_ms += other.attention_ms;
+        self.dense_gemm_ms += other.dense_gemm_ms;
+        self.rtx_moe_ms += other.rtx_moe_ms;
+        self.spark_roce_dispatch_wait_ms += other.spark_roce_dispatch_wait_ms;
+        self.mhc_rope_elementwise_ms += other.mhc_rope_elementwise_ms;
+        self.sp2_all2all_ms += other.sp2_all2all_ms;
+        self.wall_ms += other.wall_ms;
+    }
+
+    pub fn sum_stages_ms(&self) -> f64 {
+        self.attention_ms
+            + self.dense_gemm_ms
+            + self.rtx_moe_ms
+            + self.spark_roce_dispatch_wait_ms
+            + self.mhc_rope_elementwise_ms
+            + self.sp2_all2all_ms
+    }
+
+    /// Positive when RTX local MoE / shared / specific overlap hides Spark RoCE latency.
+    pub fn overlap_saved_ms(&self) -> f64 {
+        (self.sum_stages_ms() - self.wall_ms).max(0.0)
+    }
+
+    pub fn format_step_report(
+        &self,
+        step_one_based: usize,
+        total_steps: usize,
+        attention_precision: AttentionPrecision,
+        cublas_stats: Option<CublasCacheStats>,
+    ) -> String {
+        let denom_l = self.layers.max(1) as f64;
+        let denom_moe = self.moe_layers.max(1) as f64;
+        let wall = self.wall_ms.max(1e-6);
+        let pct = |ms: f64| 100.0 * ms / wall;
+        let cublas_str = match cublas_stats {
+            Some(c) => format!(
+                " | cublasLt_cache(hits={} misses={} evictions={} entries={})",
+                c.hits, c.misses, c.evictions, c.entries
+            ),
+            None => String::new(),
+        };
+        format!(
+            "[magi2-profile] step {step_one_based}/{total_steps} wall={:.1}ms ({:.2}ms/L, prec={:?}, overlap_saved={:.1}ms){cublas_str}\n\
+             [magi2-profile]   attention               : {:8.1} ms ({:6.2} ms/40L, {:5.1}%)\n\
+             [magi2-profile]   dense_gemm              : {:8.1} ms ({:6.2} ms/40L, {:5.1}%)\n\
+             [magi2-profile]   rtx_moe                 : {:8.1} ms ({:6.2} ms/36M, {:5.1}%)\n\
+             [magi2-profile]   spark_roce_dispatch_wait: {:8.1} ms ({:6.2} ms/36M, {:5.1}%)\n\
+             [magi2-profile]   mhc_rope_elementwise    : {:8.1} ms ({:6.2} ms/40L, {:5.1}%)\n\
+             [magi2-profile]   sp2_all2all             : {:8.1} ms ({:6.2} ms/40L, {:5.1}%)",
+            self.wall_ms,
+            self.wall_ms / denom_l,
+            attention_precision,
+            self.overlap_saved_ms(),
+            self.attention_ms,
+            self.attention_ms / denom_l,
+            pct(self.attention_ms),
+            self.dense_gemm_ms,
+            self.dense_gemm_ms / denom_l,
+            pct(self.dense_gemm_ms),
+            self.rtx_moe_ms,
+            self.rtx_moe_ms / denom_moe,
+            pct(self.rtx_moe_ms),
+            self.spark_roce_dispatch_wait_ms,
+            self.spark_roce_dispatch_wait_ms / denom_moe,
+            pct(self.spark_roce_dispatch_wait_ms),
+            self.mhc_rope_elementwise_ms,
+            self.mhc_rope_elementwise_ms / denom_l,
+            pct(self.mhc_rope_elementwise_ms),
+            self.sp2_all2all_ms,
+            self.sp2_all2all_ms / denom_l,
+            pct(self.sp2_all2all_ms),
+        )
+    }
+}
+
+/// Decodes `(status_code, completed_seq)` from a pinned `u16` buffer holding a raw
+/// `MagiMoeV1DeviceStatus` (32 bytes = 16 `u16` words in little-endian layout:
+/// `status_code` at bytes `0..4`, `completed_seq` at bytes `16..24`).
+pub fn decode_status_from_u16_words(words: &[u16]) -> (u32, u64) {
+    if words.len() < 12 {
+        return (u32::MAX, 0);
+    }
+    let w0 = words[0].to_le_bytes();
+    let w1 = words[1].to_le_bytes();
+    let status_code = u32::from_le_bytes([w0[0], w0[1], w1[0], w1[1]]);
+
+    let s0 = words[8].to_le_bytes();
+    let s1 = words[9].to_le_bytes();
+    let s2 = words[10].to_le_bytes();
+    let s3 = words[11].to_le_bytes();
+    let completed_seq = u64::from_le_bytes([s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1]]);
+    (status_code, completed_seq)
+}
 
 #[cfg(feature = "cuda-ops")]
 use crate::engine::{
@@ -50,14 +207,17 @@ use crate::cuda_ops::{
 #[cfg(feature = "cuda-ops")]
 use crate::cuda_runtime::{
     cuda_p2p_copy_async, magi2_f32_to_bf16, magi2_flash_attn_bf16,
-    magi2_flash_attn_bf16_on_device, magi2_gemm_bf16_tn, magi2_gemm_bf16_x_f32_tn,
+    magi2_flash_attn_bf16_on_device, magi2_flash_attn_fp8_e4m3,
+    magi2_flash_attn_fp8_e4m3_on_device, magi2_gemm_bf16_tn, magi2_gemm_bf16_x_f32_tn,
     magi2_gemm_f32_tn, magi2_grouped_gemm_bf16, magi2_moe_combine_3way_bf16,
     magi2_pack_moe_heads_bf16, magi2_permute_rows_bf16, magi2_permute_rows_f32,
     magi2_runtime_alloc_arena, magi2_runtime_dispatch_attention, magi2_runtime_download_slice,
-    magi2_runtime_free_arena, magi2_runtime_set_device, magi2_runtime_upload_arena_slice,
-    magi2_scatter_heads_bf16, magi2_slice_heads_bf16, magi2_split_qkv_bf16,
+    magi2_runtime_free_arena, magi2_runtime_prepare_fp8_qkv, magi2_runtime_set_device,
+    magi2_runtime_upload_arena_slice, magi2_scatter_heads_bf16, magi2_slice_f32_cols,
+    magi2_slice_heads_bf16, magi2_slice_heads_u8, magi2_split_qkv_bf16,
     magi2_unpack_moe_heads_bf16, magi2_unscaled_rmsnorm_bf16_to_f32, validate_non_null_stream,
-    CudaMagi2Backend, CudaMoeCubin, CudaRuntimeHandle, CudaStreamHandle, CudaWeightArena,
+    CudaEventHandle, CudaMagi2Backend, CudaMoeCubin, CudaPinnedU16Buffer, CudaRuntimeHandle,
+    CudaStreamHandle, CudaWeightArena,
 };
 #[cfg(feature = "cuda-ops")]
 use crate::grouped::RMS_NORM_EPS;
@@ -246,6 +406,67 @@ pub trait CudaClusterFabricCallbacks: Send + Sync {
         split_wave_bf16: &[u16],
         merged_wave_bf16: &mut [u16],
     ) -> Result<(), DitError>;
+
+    /// Packed remote-head fast path receiving ONLY the remote Spark-owned heads packed in
+    /// ascending global head bit order of `remote_head_mask` (e.g. `0xFFF0` = 12 heads `[4..15]`,
+    /// cutting PCIe D2H/H2D traffic by 25% vs transferring all 16 heads!).
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_remote_moe_wave_packed(
+        &self,
+        step: u16,
+        layer_idx: u16,
+        row_start: u32,
+        live_rows: u32,
+        remote_head_mask: u16,
+        packed_remote_in: &[u16],
+        packed_remote_out: &mut [u16],
+    ) -> Result<(), DitError> {
+        let rows = live_rows as usize;
+        let remote_heads = remote_head_mask.count_ones() as usize;
+        if remote_heads == 0 || rows == 0 {
+            return Ok(());
+        }
+        let expected = rows * remote_heads * MOE_HEAD_DIM;
+        if packed_remote_in.len() != expected || packed_remote_out.len() != expected {
+            return Err(DitError::ShapeMismatch(format!(
+                "packed remote MoE wave len {} / {} != expected {expected}",
+                packed_remote_in.len(),
+                packed_remote_out.len()
+            )));
+        }
+        let mut full_in = vec![0u16; rows * 16 * MOE_HEAD_DIM];
+        let mut full_out = vec![0u16; rows * 16 * MOE_HEAD_DIM];
+        let mut remote_list = Vec::with_capacity(remote_heads);
+        for h in 0..16usize {
+            if ((remote_head_mask >> h) & 1) != 0 {
+                remote_list.push(h);
+            }
+        }
+        for r in 0..rows {
+            for (lh, &gh) in remote_list.iter().enumerate() {
+                let s = (r * remote_heads + lh) * MOE_HEAD_DIM;
+                let d = (r * 16 + gh) * MOE_HEAD_DIM;
+                full_in[d..d + MOE_HEAD_DIM].copy_from_slice(&packed_remote_in[s..s + MOE_HEAD_DIM]);
+            }
+        }
+        self.dispatch_remote_moe_wave(
+            step,
+            layer_idx,
+            row_start,
+            live_rows,
+            &full_in,
+            &mut full_out,
+        )?;
+        for r in 0..rows {
+            for (lh, &gh) in remote_list.iter().enumerate() {
+                let s = (r * 16 + gh) * MOE_HEAD_DIM;
+                let d = (r * remote_heads + lh) * MOE_HEAD_DIM;
+                packed_remote_out[d..d + MOE_HEAD_DIM]
+                    .copy_from_slice(&full_out[s..s + MOE_HEAD_DIM]);
+            }
+        }
+        Ok(())
+    }
 
     /// Optional Spark-distributed attention offload (`spark_attn_heads > 0` via `M2AT`) or
     /// `2× RTX` Ulysses SP2 attention exchange. Returning `Ok(false)` instructs `CudaDitSession`
@@ -534,6 +755,10 @@ pub struct PeerRtxWorkspacePlan {
     pub attn_v_offset: u64,
     pub attn_out_offset: u64,
     pub attn_lse_offset: u64,
+    pub attn_sinks_eff_offset: u64,
+    pub attn_q_scales_offset: u64,
+    pub attn_k_scales_offset: u64,
+    pub attn_v_scales_offset: u64,
     pub total_bytes: u64,
 }
 
@@ -583,12 +808,19 @@ impl PeerRtxWorkspacePlan {
         let lse_bytes = max_rows
             .checked_mul(u64::from(peer_q_heads) * 4)
             .ok_or_else(|| DitError::InvalidArgument("peer attn_lse overflow".into()))?;
+        let kv_scales_bytes = max_rows
+            .checked_mul(u64::from(peer_kv_heads) * 4)
+            .ok_or_else(|| DitError::InvalidArgument("peer attn_kv_scales overflow".into()))?;
 
         let (attn_q_offset, _) = push(q_bytes)?;
         let (attn_k_offset, _) = push(kv_bytes)?;
         let (attn_v_offset, _) = push(kv_bytes)?;
         let (attn_out_offset, _) = push(q_bytes)?;
         let (attn_lse_offset, _) = push(lse_bytes)?;
+        let (attn_sinks_eff_offset, _) = push(lse_bytes)?;
+        let (attn_q_scales_offset, _) = push(lse_bytes)?;
+        let (attn_k_scales_offset, _) = push(kv_scales_bytes)?;
+        let (attn_v_scales_offset, _) = push(kv_scales_bytes)?;
 
         Ok(Self {
             max_rows,
@@ -607,8 +839,71 @@ impl PeerRtxWorkspacePlan {
             attn_v_offset,
             attn_out_offset,
             attn_lse_offset,
+            attn_sinks_eff_offset,
+            attn_q_scales_offset,
+            attn_k_scales_offset,
+            attn_v_scales_offset,
             total_bytes: cursor,
         })
+    }
+}
+
+/// Reusable pool of timing-enabled CUDA events for `--profile-step` / `MAGI2_PROFILE_STEP=1`.
+/// Allocated ONLY when profiling is enabled (zero overhead when off).
+#[cfg(feature = "cuda-ops")]
+struct CudaStepProfiler {
+    device_id: i32,
+    pairs: Vec<(CudaEventHandle, CudaEventHandle)>,
+    recorded: Vec<(StepProfileStage, usize)>,
+    host_totals: StepStageTotals,
+}
+
+#[cfg(feature = "cuda-ops")]
+impl CudaStepProfiler {
+    fn new(device_id: i32) -> Self {
+        Self {
+            device_id,
+            pairs: Vec::with_capacity(512),
+            recorded: Vec::with_capacity(512),
+            host_totals: StepStageTotals::default(),
+        }
+    }
+
+    fn reset_pass(&mut self) {
+        self.recorded.clear();
+        self.host_totals = StepStageTotals::default();
+    }
+
+    fn begin(&mut self, stage: StepProfileStage, stream: *mut c_void) -> Result<usize, DitError> {
+        let idx = self.recorded.len();
+        if idx >= self.pairs.len() {
+            let start = CudaEventHandle::create(self.device_id, true)?;
+            let stop = CudaEventHandle::create(self.device_id, true)?;
+            self.pairs.push((start, stop));
+        }
+        self.pairs[idx].0.record(stream)?;
+        self.recorded.push((stage, idx));
+        Ok(idx)
+    }
+
+    fn end(&mut self, idx: usize, stream: *mut c_void) -> Result<(), DitError> {
+        self.pairs[idx].1.record(stream)
+    }
+
+    fn add_host_ms(&mut self, stage: StepProfileStage, ms: f64) {
+        self.host_totals.add_ms(stage, ms);
+    }
+
+    fn collect_pass(&mut self, wall_ms: f64) -> Result<StepStageTotals, DitError> {
+        let mut totals = StepStageTotals::new_canonical(wall_ms);
+        totals.merge_from(&self.host_totals);
+        totals.wall_ms = wall_ms;
+        for &(stage, idx) in &self.recorded {
+            let ms = self.pairs[idx].0.elapsed_ms(&self.pairs[idx].1)?;
+            totals.add_ms(stage, f64::from(ms));
+        }
+        self.reset_pass();
+        Ok(totals)
     }
 }
 
@@ -706,10 +1001,96 @@ pub struct CudaDitSession {
     pub spark_attn_heads: u8,
     pub default_precision: AttentionPrecision,
     moe_seq: u64,
+    ev_split_done: CudaEventHandle,
+    ev_packs_done: CudaEventHandle,
+    ev_rtx0_moe_done: CudaEventHandle,
+    ev_spark_h2d_done: CudaEventHandle,
+    ev_p2p_to_peer_done: CudaEventHandle,
+    ev_peer_done: Option<CudaEventHandle>,
+    pinned_moe_tx: CudaPinnedU16Buffer,
+    pinned_moe_rx: CudaPinnedU16Buffer,
+    pinned_status: CudaPinnedU16Buffer,
+    profiler: Option<CudaStepProfiler>,
+    pub last_pass_profile: Option<StepStageTotals>,
 }
 
 #[cfg(feature = "cuda-ops")]
 impl CudaDitSession {
+    fn init_session_sync_resources(
+        dev: i32,
+        peer_dev: Option<i32>,
+        wave_cap: u32,
+    ) -> Result<
+        (
+            CudaEventHandle,
+            CudaEventHandle,
+            CudaEventHandle,
+            CudaEventHandle,
+            CudaEventHandle,
+            Option<CudaEventHandle>,
+            CudaPinnedU16Buffer,
+            CudaPinnedU16Buffer,
+            CudaPinnedU16Buffer,
+            Option<CudaStepProfiler>,
+        ),
+        DitError,
+    > {
+        let ev_split_done = CudaEventHandle::create(dev, false)?;
+        let ev_packs_done = CudaEventHandle::create(dev, false)?;
+        let ev_rtx0_moe_done = CudaEventHandle::create(dev, false)?;
+        let ev_spark_h2d_done = CudaEventHandle::create(dev, false)?;
+        let ev_p2p_to_peer_done = CudaEventHandle::create(dev, false)?;
+        let ev_peer_done = match peer_dev {
+            Some(pd) => {
+                let ev = CudaEventHandle::create(pd, false)?;
+                // SAFETY: restore active CUDA device back to primary coordinator GPU `dev`.
+                unsafe {
+                    check_rc("restore_dev0_after_ev", magi2_runtime_set_device(dev))?;
+                }
+                Some(ev)
+            }
+            None => None,
+        };
+        let wave_elems = (wave_cap.max(1) as usize) * NUM_MOE_HEADS * MOE_HEAD_DIM;
+        let pinned_moe_tx = CudaPinnedU16Buffer::allocate(wave_elems)?;
+        let pinned_moe_rx = CudaPinnedU16Buffer::allocate(wave_elems)?;
+        // 32 u16 = 64 bytes: bytes 0..32 for RTX 0 status, bytes 32..64 for RTX 1 status
+        let pinned_status = CudaPinnedU16Buffer::allocate(32)?;
+        let profiler = if profile_step_enabled_from_env() {
+            Some(CudaStepProfiler::new(dev))
+        } else {
+            None
+        };
+        Ok((
+            ev_split_done,
+            ev_packs_done,
+            ev_rtx0_moe_done,
+            ev_spark_h2d_done,
+            ev_p2p_to_peer_done,
+            ev_peer_done,
+            pinned_moe_tx,
+            pinned_moe_rx,
+            pinned_status,
+            profiler,
+        ))
+    }
+
+    /// Enables or disables per-stage CUDA-event step profiling (zero overhead when `false`).
+    pub fn set_profile_step(&mut self, enabled: bool) {
+        if enabled {
+            if self.profiler.is_none() {
+                self.profiler = Some(CudaStepProfiler::new(self.runtime.device_id));
+            }
+        } else {
+            self.profiler = None;
+            self.last_pass_profile = None;
+        }
+    }
+
+    pub fn is_profile_step_enabled(&self) -> bool {
+        self.profiler.is_some()
+    }
+
     /// Initializes a live GPU 482B coordinator session for `rtx_rank` from `CudaMagi2Backend`.
     pub fn open(
         backend: &CudaMagi2Backend,
@@ -723,6 +1104,19 @@ impl CudaDitSession {
             .moe_split_bf16_offset
             .saturating_sub(plan.f32_gemm_cast_offset);
         let mm_chunk_rows = (cast_bytes / ((WIDE_HIDDEN_SIZE as u64) * 4)).max(1) as usize;
+        let wave_cap = backend.config.wave_cap.max(1);
+        let (
+            ev_split_done,
+            ev_packs_done,
+            ev_rtx0_moe_done,
+            ev_spark_h2d_done,
+            ev_p2p_to_peer_done,
+            ev_peer_done,
+            pinned_moe_tx,
+            pinned_moe_rx,
+            pinned_status,
+            profiler,
+        ) = Self::init_session_sync_resources(runtime.device_id, None, wave_cap)?;
         Ok(Self {
             rtx_rank,
             runtime,
@@ -730,12 +1124,23 @@ impl CudaDitSession {
             cubin,
             weights,
             peer_rtx1: None,
-            wave_cap: backend.config.wave_cap.max(1),
+            wave_cap,
             mm_chunk_rows,
             rtx_count: backend.config.rtx_count,
             spark_attn_heads: backend.config.spark_attn_heads,
             default_precision: backend.config.attention_precision,
             moe_seq: 0,
+            ev_split_done,
+            ev_packs_done,
+            ev_rtx0_moe_done,
+            ev_spark_h2d_done,
+            ev_p2p_to_peer_done,
+            ev_peer_done,
+            pinned_moe_tx,
+            pinned_moe_rx,
+            pinned_status,
+            profiler,
+            last_pass_profile: None,
         })
     }
 
@@ -761,6 +1166,20 @@ impl CudaDitSession {
             .moe_split_bf16_offset
             .saturating_sub(plan.f32_gemm_cast_offset);
         let mm_chunk_rows = (cast_bytes / ((WIDE_HIDDEN_SIZE as u64) * 4)).max(1) as usize;
+        let wave_cap = backend.config.wave_cap.max(1);
+        let peer_dev = peer_rtx1.as_ref().map(|p| p.device_id);
+        let (
+            ev_split_done,
+            ev_packs_done,
+            ev_rtx0_moe_done,
+            ev_spark_h2d_done,
+            ev_p2p_to_peer_done,
+            ev_peer_done,
+            pinned_moe_tx,
+            pinned_moe_rx,
+            pinned_status,
+            profiler,
+        ) = Self::init_session_sync_resources(runtime.device_id, peer_dev, wave_cap)?;
         Ok(Self {
             rtx_rank: 0,
             runtime,
@@ -768,13 +1187,48 @@ impl CudaDitSession {
             cubin,
             weights,
             peer_rtx1,
-            wave_cap: backend.config.wave_cap.max(1),
+            wave_cap,
             mm_chunk_rows,
             rtx_count: backend.config.rtx_count,
             spark_attn_heads: backend.config.spark_attn_heads,
             default_precision: backend.config.attention_precision,
             moe_seq: 0,
+            ev_split_done,
+            ev_packs_done,
+            ev_rtx0_moe_done,
+            ev_spark_h2d_done,
+            ev_p2p_to_peer_done,
+            ev_peer_done,
+            pinned_moe_tx,
+            pinned_moe_rx,
+            pinned_status,
+            profiler,
+            last_pass_profile: None,
         })
+    }
+
+    fn prof_begin(
+        &mut self,
+        stage: StepProfileStage,
+        stream: *mut c_void,
+    ) -> Result<Option<usize>, DitError> {
+        match self.profiler.as_mut() {
+            Some(p) => Ok(Some(p.begin(stage, stream)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn prof_end(&mut self, token: Option<usize>, stream: *mut c_void) -> Result<(), DitError> {
+        if let (Some(p), Some(idx)) = (self.profiler.as_mut(), token) {
+            p.end(idx, stream)?;
+        }
+        Ok(())
+    }
+
+    fn prof_add_host_ms(&mut self, stage: StepProfileStage, ms: f64) {
+        if let Some(p) = self.profiler.as_mut() {
+            p.add_host_ms(stage, ms);
+        }
     }
 
     fn ws_ptr(&self, offset: u64) -> Result<u64, DitError> {
@@ -806,8 +1260,14 @@ impl CudaDitSession {
 
         let dev = self.runtime.device_id;
         let stream = self.runtime.stream();
+        let aux_stream = self.runtime.aux_stream();
         validate_non_null_stream("CudaDitSession::forward_velocity_gpu", stream)?;
+        validate_non_null_stream("CudaDitSession::forward_velocity_gpu(aux)", aux_stream)?;
         let ctx = self.runtime.raw_ctx();
+        let pass_t0 = std::time::Instant::now();
+        if let Some(p) = self.profiler.as_mut() {
+            p.reset_pass();
+        }
 
         // 1. Upload compact per-step sequence metadata (perm, inv_perm, rope_96, raw_t)
         let perm_i32: Vec<i32> = seq.ctx.perm.iter().map(|&x| x as i32).collect();
@@ -1034,6 +1494,7 @@ impl CudaDitSession {
             let attn_mod_bf16 = self.ws_ptr(plan.q_rope_bf16_offset)? as *mut u16;
 
             // SAFETY: all pointers reside inside single static weight arena & workspace arena.
+            let t_mhc_a = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
             unsafe {
                 check_rc(
                     "mhc_attn_rms_inv",
@@ -1046,6 +1507,10 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
+            }
+            self.prof_end(t_mhc_a, stream)?;
+            let t_gemm_mhc_a = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+            unsafe {
                 self.launch_grouped_bf16_x_f32(
                     streams_cur,
                     layer.mhc_attn_proj_w as *const f32,
@@ -1057,6 +1522,10 @@ impl CudaDitSession {
                     mod0_end,
                     mod1_end,
                 )?;
+            }
+            self.prof_end(t_gemm_mhc_a, stream)?;
+            let t_pre_a = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+            unsafe {
                 check_rc(
                     "mhc_attn_sinkhorn_pre",
                     magi2_mhc_sinkhorn_and_pre_bf16(
@@ -1089,6 +1558,10 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
+            }
+            self.prof_end(t_pre_a, stream)?;
+            let t_qkv_gemm = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+            unsafe {
                 check_rc(
                     "attn_linear_qkv",
                     magi2_grouped_gemm_bf16(
@@ -1105,7 +1578,11 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
+            }
+            self.prof_end(t_qkv_gemm, stream)?;
 
+            let t_rope = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+            unsafe {
                 // Split Q, K, V into preallocated full-sequence-sized staging views
                 check_rc(
                     "split_qkv",
@@ -1219,15 +1696,19 @@ impl CudaDitSession {
                         ),
                     )?;
                 }
+            }
+            self.prof_end(t_rope, stream)?;
 
-                // Dispatch Attention: either distributed Spark `M2AT` / SP2 callback or native SM120 FlashAttn!
-                let mut handled_by_fabric = false;
-                if self.spark_attn_heads > 0 {
-                    self.runtime.sync()?;
-                    let mut q_h = vec![0u16; rows * NUM_HEADS_Q * HEAD_DIM];
-                    let mut k_h = vec![0u16; rows * NUM_HEADS_KV * HEAD_DIM];
-                    let mut v_h = vec![0u16; rows * NUM_HEADS_KV * HEAD_DIM];
-                    let mut s_h = vec![0.0f32; NUM_HEADS_Q];
+            // Dispatch Attention: distributed Spark `M2AT`, zero-host-sync dual-RTX BF16/FP8 TC,
+            // or single-RTX BF16/FP8 TC!
+            let mut handled_by_fabric = false;
+            if self.spark_attn_heads > 0 {
+                let sp2_t0 = std::time::Instant::now();
+                let mut q_h = vec![0u16; rows * NUM_HEADS_Q * HEAD_DIM];
+                let mut k_h = vec![0u16; rows * NUM_HEADS_KV * HEAD_DIM];
+                let mut v_h = vec![0u16; rows * NUM_HEADS_KV * HEAD_DIM];
+                let mut s_h = vec![0.0f32; NUM_HEADS_Q];
+                unsafe {
                     check_rc(
                         "dl_q_m2at",
                         magi2_runtime_download_slice(
@@ -1268,20 +1749,22 @@ impl CudaDitSession {
                             stream,
                         ),
                     )?;
-                    self.runtime.sync()?;
-                    let mut out_h = vec![0u16; q_h.len()];
-                    if fabric.dispatch_distributed_attention(
-                        step_idx,
-                        layer.layer_idx as u16,
-                        &q_h,
-                        &k_h,
-                        &v_h,
-                        &s_h,
-                        rows,
-                        valid_rows,
-                        attention_precision,
-                        &mut out_h,
-                    )? {
+                }
+                self.runtime.sync()?;
+                let mut out_h = vec![0u16; q_h.len()];
+                if fabric.dispatch_distributed_attention(
+                    step_idx,
+                    layer.layer_idx as u16,
+                    &q_h,
+                    &k_h,
+                    &v_h,
+                    &s_h,
+                    rows,
+                    valid_rows,
+                    attention_precision,
+                    &mut out_h,
+                )? {
+                    unsafe {
                         check_rc(
                             "ul_attn_out",
                             magi2_runtime_upload_arena_slice(
@@ -1293,252 +1776,414 @@ impl CudaDitSession {
                                 stream,
                             ),
                         )?;
-                        handled_by_fabric = true;
                     }
+                    handled_by_fabric = true;
                 }
-                if !handled_by_fabric {
-                    let half_q_heads = (NUM_HEADS_Q / 2) as i32;
-                    let half_kv_heads = (NUM_HEADS_KV / 2) as i32;
-                    let half_q_bytes = align_up_u64(
-                        (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64) * 2,
-                        MAGI_MOE_WEIGHT_ALIGN,
-                    )
-                    .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
-                    let half_kv_bytes = align_up_u64(
-                        (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64) * 2,
-                        MAGI_MOE_WEIGHT_ALIGN,
-                    )
-                    .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
-                    let tx_needed = (half_q_bytes + 2 * half_kv_bytes) * 2;
-                    let rx_needed = half_q_bytes * 2;
-                    let use_dual_rtx_attn = self.peer_rtx1.is_some()
-                        && prec_code == MAGI2_QUANT_ATTN_PREC_BF16
-                        && plan.p2p_staging_bytes >= tx_needed
-                        && plan.p2p_staging_bytes >= rx_needed
-                        && self
-                            .peer_rtx1
-                            .as_ref()
-                            .map(|p| (rows as u64) <= p.ws_plan.max_rows)
-                            .unwrap_or(false);
+                self.prof_add_host_ms(
+                    StepProfileStage::Sp2All2All,
+                    sp2_t0.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            if !handled_by_fabric {
+                let half_q_heads = (NUM_HEADS_Q / 2) as i32;
+                let half_kv_heads = (NUM_HEADS_KV / 2) as i32;
+                let half_q_bytes = align_up_u64(
+                    (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64) * 2,
+                    MAGI_MOE_WEIGHT_ALIGN,
+                )
+                .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                let half_kv_bytes = align_up_u64(
+                    (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64) * 2,
+                    MAGI_MOE_WEIGHT_ALIGN,
+                )
+                .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                let tx_needed = (half_q_bytes + 2 * half_kv_bytes) * 2;
+                let rx_needed = half_q_bytes * 2;
+                let peer_attn_ptrs = self.peer_rtx1.as_ref().and_then(|peer| {
+                    if (rows as u64) <= peer.ws_plan.max_rows {
+                        Some((
+                            peer.device_id,
+                            peer.stream.raw(),
+                            peer.weights.layers[layer.layer_idx].attn_sinks,
+                            peer.ptr(peer.ws_plan.attn_q_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_k_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_v_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_out_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_lse_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_sinks_eff_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_q_scales_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_k_scales_offset).ok()?,
+                            peer.ptr(peer.ws_plan.attn_v_scales_offset).ok()?,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let use_dual_rtx_attn = peer_attn_ptrs.is_some()
+                    && self.ev_peer_done.is_some()
+                    && (prec_code == MAGI2_QUANT_ATTN_PREC_BF16
+                        || prec_code == MAGI2_QUANT_ATTN_PREC_FP8_E4M3)
+                    && plan.p2p_staging_bytes >= tx_needed
+                    && plan.p2p_staging_bytes >= rx_needed;
 
-                    if use_dual_rtx_attn {
-                        let peer = self.peer_rtx1.as_ref().unwrap();
-                        let peer_dev = peer.device_id;
-                        let peer_stream = peer.stream.raw();
-                        let peer_sinks = (peer.weights.layers[layer.layer_idx].attn_sinks
-                            + (half_q_heads as u64) * 4)
-                            as *const f32;
-                        let p2p_tx = self.ws_ptr(plan.p2p_staging_tx_offset)?;
-                        let p2p_rx = self.ws_ptr(plan.p2p_staging_rx_offset)?;
+                if use_dual_rtx_attn {
+                    let (
+                        peer_dev,
+                        peer_stream,
+                        peer_sinks_base,
+                        peer_q,
+                        peer_k,
+                        peer_v,
+                        peer_o,
+                        peer_lse,
+                        peer_sinks_eff,
+                        peer_q_sc,
+                        peer_k_sc,
+                        peer_v_sc,
+                    ) = peer_attn_ptrs.unwrap();
+                    let p2p_tx = self.ws_ptr(plan.p2p_staging_tx_offset)?;
+                    let p2p_rx = self.ws_ptr(plan.p2p_staging_rx_offset)?;
+                    let o0_rx = p2p_rx;
+                    let o1_rx = o0_rx + half_q_bytes;
+                    let raw_o_bytes =
+                        (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64) * 2;
 
+                    if prec_code == MAGI2_QUANT_ATTN_PREC_FP8_E4M3 {
+                        // Smooth-K FP8 E4M3 quantization ONCE on RTX 0 -> 2x smaller P2P Q/K/V ->
+                        // concurrent Blackwell FP8 TC (`m16n8k32.e4m3.e4m3`) on RTX 0 & RTX 1 with
+                        // ZERO host syncs (GPU-side CUDA event ordering only)!
+                        let t_fp8_prep = self.prof_begin(StepProfileStage::Attention, stream)?;
+                        unsafe {
+                            check_rc(
+                                "prepare_fp8_qkv",
+                                magi2_runtime_prepare_fp8_qkv(
+                                    ctx,
+                                    q_rope_bf16,
+                                    k_rope_bf16,
+                                    v_seq_bf16,
+                                    layer.attn_sinks as *const f32,
+                                    rows as i64,
+                                    valid_rows as i64,
+                                    NUM_HEADS_Q as i32,
+                                    NUM_HEADS_KV as i32,
+                                    HEAD_DIM as i32,
+                                    stream,
+                                ),
+                            )?;
+                        }
+                        self.prof_end(t_fp8_prep, stream)?;
+
+                        let full_q_fp8 = self.ws_ptr(plan.fp8_q_offset)? as *const u8;
+                        let full_k_fp8 = self.ws_ptr(plan.fp8_k_offset)? as *const u8;
+                        let full_v_fp8 = self.ws_ptr(plan.fp8_v_offset)? as *const u8;
+                        let full_q_sc = self.ws_ptr(plan.fp8_q_scales_offset)? as *const f32;
+                        let full_k_sc = self.ws_ptr(plan.fp8_k_scales_offset)? as *const f32;
+                        let full_v_sc = self.ws_ptr(plan.fp8_v_scales_offset)? as *const f32;
+                        let full_sinks_eff = self.ws_ptr(plan.sinks_eff_f32_offset)? as *const f32;
+
+                        let fp8_q_b = align_up_u64(
+                            (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64),
+                            MAGI_MOE_WEIGHT_ALIGN,
+                        )
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                        let fp8_kv_b = align_up_u64(
+                            (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64),
+                            MAGI_MOE_WEIGHT_ALIGN,
+                        )
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                        let sc_q_b = align_up_u64(
+                            (rows as u64) * (half_q_heads as u64) * 4,
+                            MAGI_MOE_WEIGHT_ALIGN,
+                        )
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                        let sc_kv_b = align_up_u64(
+                            (rows as u64) * (half_kv_heads as u64) * 4,
+                            MAGI_MOE_WEIGHT_ALIGN,
+                        )
+                        .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+
+                        let q1_fp8 = p2p_tx;
+                        let k1_fp8 = q1_fp8 + fp8_q_b;
+                        let v1_fp8 = k1_fp8 + fp8_kv_b;
+                        let q1_sc = v1_fp8 + fp8_kv_b;
+                        let k1_sc = q1_sc + sc_q_b;
+                        let v1_sc = k1_sc + sc_kv_b;
+                        let s1_eff = v1_sc + sc_kv_b;
+                        let q0_fp8 = s1_eff + sc_q_b;
+                        let k0_fp8 = q0_fp8 + fp8_q_b;
+                        let v0_fp8 = k0_fp8 + fp8_kv_b;
+                        let q0_sc = v0_fp8 + fp8_kv_b;
+                        let k0_sc = q0_sc + sc_q_b;
+                        let v0_sc = k0_sc + sc_kv_b;
+                        let s0_eff = v0_sc + sc_kv_b;
+
+                        let raw_q_fp8 = (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64);
+                        let raw_kv_fp8 = (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64);
+                        let raw_sc_q = (rows as u64) * (half_q_heads as u64) * 4;
+                        let raw_sc_kv = (rows as u64) * (half_kv_heads as u64) * 4;
+
+                        let t_sp2_tx = self.prof_begin(StepProfileStage::Sp2All2All, stream)?;
+                        unsafe {
+                            check_rc(
+                                "slice_q1_fp8",
+                                magi2_slice_heads_u8(
+                                    full_q_fp8, q1_fp8 as *mut u8, rows as i64,
+                                    NUM_HEADS_Q as i32, half_q_heads, half_q_heads, HEAD_DIM as i32, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "slice_k1_fp8",
+                                magi2_slice_heads_u8(
+                                    full_k_fp8, k1_fp8 as *mut u8, rows as i64,
+                                    NUM_HEADS_KV as i32, half_kv_heads, half_kv_heads, HEAD_DIM as i32, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "slice_v1_fp8",
+                                magi2_slice_heads_u8(
+                                    full_v_fp8, v1_fp8 as *mut u8, rows as i64,
+                                    NUM_HEADS_KV as i32, half_kv_heads, half_kv_heads, HEAD_DIM as i32, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "slice_q1_sc",
+                                magi2_slice_f32_cols(
+                                    full_q_sc, q1_sc as *mut f32, rows as i64,
+                                    NUM_HEADS_Q as i32, half_q_heads, half_q_heads, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "slice_k1_sc",
+                                magi2_slice_f32_cols(
+                                    full_k_sc, k1_sc as *mut f32, rows as i64,
+                                    NUM_HEADS_KV as i32, half_kv_heads, half_kv_heads, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "slice_v1_sc",
+                                magi2_slice_f32_cols(
+                                    full_v_sc, v1_sc as *mut f32, rows as i64,
+                                    NUM_HEADS_KV as i32, half_kv_heads, half_kv_heads, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "slice_s1_eff",
+                                magi2_slice_f32_cols(
+                                    full_sinks_eff, s1_eff as *mut f32, rows as i64,
+                                    NUM_HEADS_Q as i32, half_q_heads, half_q_heads, stream,
+                                ),
+                            )?;
+                            cuda_p2p_copy_async(peer_q as *mut c_void, peer_dev, q1_fp8 as *const c_void, dev, raw_q_fp8, stream)?;
+                            cuda_p2p_copy_async(peer_k as *mut c_void, peer_dev, k1_fp8 as *const c_void, dev, raw_kv_fp8, stream)?;
+                            cuda_p2p_copy_async(peer_v as *mut c_void, peer_dev, v1_fp8 as *const c_void, dev, raw_kv_fp8, stream)?;
+                            cuda_p2p_copy_async(peer_q_sc as *mut c_void, peer_dev, q1_sc as *const c_void, dev, raw_sc_q, stream)?;
+                            cuda_p2p_copy_async(peer_k_sc as *mut c_void, peer_dev, k1_sc as *const c_void, dev, raw_sc_kv, stream)?;
+                            cuda_p2p_copy_async(peer_v_sc as *mut c_void, peer_dev, v1_sc as *const c_void, dev, raw_sc_kv, stream)?;
+                            cuda_p2p_copy_async(peer_sinks_eff as *mut c_void, peer_dev, s1_eff as *const c_void, dev, raw_sc_q, stream)?;
+                        }
+                        self.ev_p2p_to_peer_done.record(stream)?;
+                        self.prof_end(t_sp2_tx, stream)?;
+
+                        // Launch RTX 1 Smooth-K FP8 TC FlashAttention async via GPU event (ZERO host sync!)
+                        self.ev_p2p_to_peer_done.wait_on_stream(peer_dev, peer_stream)?;
+                        unsafe {
+                            check_rc(
+                                "flash_attn_fp8_rtx1",
+                                magi2_flash_attn_fp8_e4m3_on_device(
+                                    peer_dev,
+                                    peer_q as *const u8,
+                                    peer_q_sc as *const f32,
+                                    peer_k as *const u8,
+                                    peer_k_sc as *const f32,
+                                    peer_v as *const u8,
+                                    peer_v_sc as *const f32,
+                                    peer_sinks_eff as *const f32,
+                                    peer_o as *mut u16,
+                                    peer_lse as *mut f32,
+                                    rows as i64,
+                                    valid_rows as i64,
+                                    valid_rows as i64,
+                                    half_q_heads,
+                                    half_kv_heads,
+                                    HEAD_DIM as i32,
+                                    128,
+                                    peer_stream,
+                                ),
+                            )?;
+                        }
+                        self.ev_peer_done.as_ref().unwrap().record(peer_stream)?;
+                        unsafe {
+                            check_rc("restore_dev0_after_fp8_attn1", magi2_runtime_set_device(dev))?;
+                        }
+
+                        // Concurrently on RTX 0: slice heads [0..32] & launch Smooth-K FP8 TC FlashAttention!
+                        let t_sp2_loc = self.prof_begin(StepProfileStage::Sp2All2All, stream)?;
+                        unsafe {
+                            check_rc("slice_q0_fp8", magi2_slice_heads_u8(full_q_fp8, q0_fp8 as *mut u8, rows as i64, NUM_HEADS_Q as i32, 0, half_q_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_k0_fp8", magi2_slice_heads_u8(full_k_fp8, k0_fp8 as *mut u8, rows as i64, NUM_HEADS_KV as i32, 0, half_kv_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_v0_fp8", magi2_slice_heads_u8(full_v_fp8, v0_fp8 as *mut u8, rows as i64, NUM_HEADS_KV as i32, 0, half_kv_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_q0_sc", magi2_slice_f32_cols(full_q_sc, q0_sc as *mut f32, rows as i64, NUM_HEADS_Q as i32, 0, half_q_heads, stream))?;
+                            check_rc("slice_k0_sc", magi2_slice_f32_cols(full_k_sc, k0_sc as *mut f32, rows as i64, NUM_HEADS_KV as i32, 0, half_kv_heads, stream))?;
+                            check_rc("slice_v0_sc", magi2_slice_f32_cols(full_v_sc, v0_sc as *mut f32, rows as i64, NUM_HEADS_KV as i32, 0, half_kv_heads, stream))?;
+                            check_rc("slice_s0_eff", magi2_slice_f32_cols(full_sinks_eff, s0_eff as *mut f32, rows as i64, NUM_HEADS_Q as i32, 0, half_q_heads, stream))?;
+                        }
+                        self.prof_end(t_sp2_loc, stream)?;
+
+                        let t_attn0 = self.prof_begin(StepProfileStage::Attention, stream)?;
+                        unsafe {
+                            check_rc(
+                                "flash_attn_fp8_rtx0",
+                                magi2_flash_attn_fp8_e4m3(
+                                    q0_fp8 as *const u8,
+                                    q0_sc as *const f32,
+                                    k0_fp8 as *const u8,
+                                    k0_sc as *const f32,
+                                    v0_fp8 as *const u8,
+                                    v0_sc as *const f32,
+                                    s0_eff as *const f32,
+                                    o0_rx as *mut u16,
+                                    lse_seq,
+                                    rows as i64,
+                                    valid_rows as i64,
+                                    valid_rows as i64,
+                                    half_q_heads,
+                                    half_kv_heads,
+                                    HEAD_DIM as i32,
+                                    128,
+                                    stream,
+                                ),
+                            )?;
+                        }
+                        self.prof_end(t_attn0, stream)?;
+
+                        // GPU-side event wait for RTX 1 -> P2P copy O1 back -> scatter O0 & O1 (ZERO host sync!)
+                        let t_sp2_rx = self.prof_begin(StepProfileStage::Sp2All2All, stream)?;
+                        unsafe {
+                            check_rc(
+                                "scatter_o0",
+                                magi2_scatter_heads_bf16(
+                                    o0_rx as *const u16, attn_out_seq, rows as i64,
+                                    NUM_HEADS_Q as i32, 0, half_q_heads, HEAD_DIM as i32, stream,
+                                ),
+                            )?;
+                        }
+                        self.ev_peer_done.as_ref().unwrap().wait_on_stream(dev, stream)?;
+                        unsafe {
+                            cuda_p2p_copy_async(o1_rx as *mut c_void, dev, peer_o as *const c_void, peer_dev, raw_o_bytes, stream)?;
+                            check_rc(
+                                "scatter_o1",
+                                magi2_scatter_heads_bf16(
+                                    o1_rx as *const u16, attn_out_seq, rows as i64,
+                                    NUM_HEADS_Q as i32, half_q_heads, half_q_heads, HEAD_DIM as i32, stream,
+                                ),
+                            )?;
+                        }
+                        self.prof_end(t_sp2_rx, stream)?;
+                    } else {
+                        // Zero-host-sync dual-RTX BF16 Tensor Core FlashAttention!
+                        let peer_sinks = (peer_sinks_base + (half_q_heads as u64) * 4) as *const f32;
                         let q1_tx = p2p_tx;
                         let k1_tx = q1_tx + half_q_bytes;
                         let v1_tx = k1_tx + half_kv_bytes;
                         let q0_tx = v1_tx + half_kv_bytes;
                         let k0_tx = q0_tx + half_q_bytes;
                         let v0_tx = k0_tx + half_kv_bytes;
-                        let o0_rx = p2p_rx;
-                        let o1_rx = o0_rx + half_q_bytes;
-
-                        let peer_q = peer.ptr(peer.ws_plan.attn_q_offset)?;
-                        let peer_k = peer.ptr(peer.ws_plan.attn_k_offset)?;
-                        let peer_v = peer.ptr(peer.ws_plan.attn_v_offset)?;
-                        let peer_o = peer.ptr(peer.ws_plan.attn_out_offset)?;
-                        let peer_lse = peer.ptr(peer.ws_plan.attn_lse_offset)?;
-
-                        // 1. Slice heads [32..64] (Q) & [4..8] (K,V) on GPU 0 and P2P-copy to GPU 1!
-                        check_rc(
-                            "slice_q1",
-                            magi2_slice_heads_bf16(
-                                q_rope_bf16,
-                                q1_tx as *mut u16,
-                                rows as i64,
-                                NUM_HEADS_Q as i32,
-                                half_q_heads,
-                                half_q_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        check_rc(
-                            "slice_k1",
-                            magi2_slice_heads_bf16(
-                                k_rope_bf16,
-                                k1_tx as *mut u16,
-                                rows as i64,
-                                NUM_HEADS_KV as i32,
-                                half_kv_heads,
-                                half_kv_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        check_rc(
-                            "slice_v1",
-                            magi2_slice_heads_bf16(
-                                v_seq_bf16,
-                                v1_tx as *mut u16,
-                                rows as i64,
-                                NUM_HEADS_KV as i32,
-                                half_kv_heads,
-                                half_kv_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        let raw_q_bytes =
-                            (rows as u64) * (half_q_heads as u64) * (HEAD_DIM as u64) * 2;
+                        let raw_q_bytes = raw_o_bytes;
                         let raw_kv_bytes =
                             (rows as u64) * (half_kv_heads as u64) * (HEAD_DIM as u64) * 2;
-                        cuda_p2p_copy_async(
-                            peer_q as *mut c_void,
-                            peer_dev,
-                            q1_tx as *const c_void,
-                            dev,
-                            raw_q_bytes,
-                            stream,
-                        )?;
-                        cuda_p2p_copy_async(
-                            peer_k as *mut c_void,
-                            peer_dev,
-                            k1_tx as *const c_void,
-                            dev,
-                            raw_kv_bytes,
-                            stream,
-                        )?;
-                        cuda_p2p_copy_async(
-                            peer_v as *mut c_void,
-                            peer_dev,
-                            v1_tx as *const c_void,
-                            dev,
-                            raw_kv_bytes,
-                            stream,
-                        )?;
-                        self.runtime.sync()?;
 
-                        // 2. Launch GPU 1 BF16 Tensor Core FlashAttention on heads [32..64] async!
-                        check_rc(
-                            "flash_attn_rtx1",
-                            magi2_flash_attn_bf16_on_device(
-                                peer_dev,
-                                peer_q as *const u16,
-                                peer_k as *const u16,
-                                peer_v as *const u16,
-                                std::ptr::null(),
-                                std::ptr::null(),
-                                peer_sinks,
-                                peer_o as *mut u16,
-                                peer_lse as *mut f32,
-                                rows as i64,
-                                valid_rows as i64,
-                                0,
-                                half_q_heads,
-                                half_kv_heads,
-                                HEAD_DIM as i32,
-                                peer_stream,
-                            ),
-                        )?;
-                        check_rc("restore_dev0_after_attn1", magi2_runtime_set_device(dev))?;
+                        // 1. Slice heads [32..64] (Q) & [4..8] (K,V) on GPU 0 and P2P-copy to GPU 1!
+                        let t_sp2_tx = self.prof_begin(StepProfileStage::Sp2All2All, stream)?;
+                        unsafe {
+                            check_rc("slice_q1", magi2_slice_heads_bf16(q_rope_bf16, q1_tx as *mut u16, rows as i64, NUM_HEADS_Q as i32, half_q_heads, half_q_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_k1", magi2_slice_heads_bf16(k_rope_bf16, k1_tx as *mut u16, rows as i64, NUM_HEADS_KV as i32, half_kv_heads, half_kv_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_v1", magi2_slice_heads_bf16(v_seq_bf16, v1_tx as *mut u16, rows as i64, NUM_HEADS_KV as i32, half_kv_heads, half_kv_heads, HEAD_DIM as i32, stream))?;
+                            cuda_p2p_copy_async(peer_q as *mut c_void, peer_dev, q1_tx as *const c_void, dev, raw_q_bytes, stream)?;
+                            cuda_p2p_copy_async(peer_k as *mut c_void, peer_dev, k1_tx as *const c_void, dev, raw_kv_bytes, stream)?;
+                            cuda_p2p_copy_async(peer_v as *mut c_void, peer_dev, v1_tx as *const c_void, dev, raw_kv_bytes, stream)?;
+                        }
+                        self.ev_p2p_to_peer_done.record(stream)?;
+                        self.prof_end(t_sp2_tx, stream)?;
+
+                        // 2. Launch GPU 1 BF16 TC FlashAttention via GPU-side CUDA event (ZERO host sync!)
+                        self.ev_p2p_to_peer_done.wait_on_stream(peer_dev, peer_stream)?;
+                        unsafe {
+                            check_rc(
+                                "flash_attn_rtx1",
+                                magi2_flash_attn_bf16_on_device(
+                                    peer_dev,
+                                    peer_q as *const u16,
+                                    peer_k as *const u16,
+                                    peer_v as *const u16,
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    peer_sinks,
+                                    peer_o as *mut u16,
+                                    peer_lse as *mut f32,
+                                    rows as i64,
+                                    valid_rows as i64,
+                                    0,
+                                    half_q_heads,
+                                    half_kv_heads,
+                                    HEAD_DIM as i32,
+                                    peer_stream,
+                                ),
+                            )?;
+                        }
+                        self.ev_peer_done.as_ref().unwrap().record(peer_stream)?;
+                        unsafe {
+                            check_rc("restore_dev0_after_attn1", magi2_runtime_set_device(dev))?;
+                        }
 
                         // 3. Concurrently on GPU 0: slice heads [0..32] & run BF16 TC FlashAttention!
-                        check_rc(
-                            "slice_q0",
-                            magi2_slice_heads_bf16(
-                                q_rope_bf16,
-                                q0_tx as *mut u16,
-                                rows as i64,
-                                NUM_HEADS_Q as i32,
-                                0,
-                                half_q_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        check_rc(
-                            "slice_k0",
-                            magi2_slice_heads_bf16(
-                                k_rope_bf16,
-                                k0_tx as *mut u16,
-                                rows as i64,
-                                NUM_HEADS_KV as i32,
-                                0,
-                                half_kv_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        check_rc(
-                            "slice_v0",
-                            magi2_slice_heads_bf16(
-                                v_seq_bf16,
-                                v0_tx as *mut u16,
-                                rows as i64,
-                                NUM_HEADS_KV as i32,
-                                0,
-                                half_kv_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        check_rc(
-                            "flash_attn_rtx0",
-                            magi2_flash_attn_bf16(
-                                q0_tx as *const u16,
-                                k0_tx as *const u16,
-                                v0_tx as *const u16,
-                                std::ptr::null(),
-                                std::ptr::null(),
-                                layer.attn_sinks as *const f32,
-                                o0_rx as *mut u16,
-                                lse_seq,
-                                rows as i64,
-                                valid_rows as i64,
-                                0,
-                                half_q_heads,
-                                half_kv_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                        check_rc(
-                            "scatter_o0",
-                            magi2_scatter_heads_bf16(
-                                o0_rx as *const u16,
-                                attn_out_seq,
-                                rows as i64,
-                                NUM_HEADS_Q as i32,
-                                0,
-                                half_q_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
+                        let t_sp2_loc = self.prof_begin(StepProfileStage::Sp2All2All, stream)?;
+                        unsafe {
+                            check_rc("slice_q0", magi2_slice_heads_bf16(q_rope_bf16, q0_tx as *mut u16, rows as i64, NUM_HEADS_Q as i32, 0, half_q_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_k0", magi2_slice_heads_bf16(k_rope_bf16, k0_tx as *mut u16, rows as i64, NUM_HEADS_KV as i32, 0, half_kv_heads, HEAD_DIM as i32, stream))?;
+                            check_rc("slice_v0", magi2_slice_heads_bf16(v_seq_bf16, v0_tx as *mut u16, rows as i64, NUM_HEADS_KV as i32, 0, half_kv_heads, HEAD_DIM as i32, stream))?;
+                        }
+                        self.prof_end(t_sp2_loc, stream)?;
 
-                        // 4. Wait for GPU 1 attention, P2P-copy O[32..64] back, and scatter!
-                        peer.stream.sync()?;
-                        check_rc("restore_dev0_after_peer_sync", magi2_runtime_set_device(dev))?;
-                        cuda_p2p_copy_async(
-                            o1_rx as *mut c_void,
-                            dev,
-                            peer_o as *const c_void,
-                            peer_dev,
-                            raw_q_bytes,
-                            stream,
-                        )?;
-                        check_rc(
-                            "scatter_o1",
-                            magi2_scatter_heads_bf16(
-                                o1_rx as *const u16,
-                                attn_out_seq,
-                                rows as i64,
-                                NUM_HEADS_Q as i32,
-                                half_q_heads,
-                                half_q_heads,
-                                HEAD_DIM as i32,
-                                stream,
-                            ),
-                        )?;
-                    } else {
+                        let t_attn0 = self.prof_begin(StepProfileStage::Attention, stream)?;
+                        unsafe {
+                            check_rc(
+                                "flash_attn_rtx0",
+                                magi2_flash_attn_bf16(
+                                    q0_tx as *const u16,
+                                    k0_tx as *const u16,
+                                    v0_tx as *const u16,
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    layer.attn_sinks as *const f32,
+                                    o0_rx as *mut u16,
+                                    lse_seq,
+                                    rows as i64,
+                                    valid_rows as i64,
+                                    0,
+                                    half_q_heads,
+                                    half_kv_heads,
+                                    HEAD_DIM as i32,
+                                    stream,
+                                ),
+                            )?;
+                        }
+                        self.prof_end(t_attn0, stream)?;
+
+                        // 4. GPU-side event wait for RTX 1 -> P2P copy O[32..64] back -> scatter (ZERO host sync!)
+                        let t_sp2_rx = self.prof_begin(StepProfileStage::Sp2All2All, stream)?;
+                        unsafe {
+                            check_rc("scatter_o0", magi2_scatter_heads_bf16(o0_rx as *const u16, attn_out_seq, rows as i64, NUM_HEADS_Q as i32, 0, half_q_heads, HEAD_DIM as i32, stream))?;
+                        }
+                        self.ev_peer_done.as_ref().unwrap().wait_on_stream(dev, stream)?;
+                        unsafe {
+                            cuda_p2p_copy_async(o1_rx as *mut c_void, dev, peer_o as *const c_void, peer_dev, raw_q_bytes, stream)?;
+                            check_rc("scatter_o1", magi2_scatter_heads_bf16(o1_rx as *const u16, attn_out_seq, rows as i64, NUM_HEADS_Q as i32, half_q_heads, half_q_heads, HEAD_DIM as i32, stream))?;
+                        }
+                        self.prof_end(t_sp2_rx, stream)?;
+                    }
+                } else {
+                    let t_attn = self.prof_begin(StepProfileStage::Attention, stream)?;
+                    unsafe {
                         check_rc(
                             "flash_attn_dispatch",
                             magi2_runtime_dispatch_attention(
@@ -1562,10 +2207,13 @@ impl CudaDitSession {
                             ),
                         )?;
                     }
+                    self.prof_end(t_attn, stream)?;
                 }
+            }
 
-                // Output gate `linear_g` (takes PreNorm'd `branch_norm`, matching upstream `magi2.py:136-137`!),
-                // permute seq->mod + gate apply, `linear_proj`, mHC post!
+            // Output gate `linear_g`, permute seq->mod + gate apply, `linear_proj`, mHC post!
+            let t_gate_gemm = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+            unsafe {
                 self.launch_grouped_bf16_x_f32(
                     branch_norm,
                     layer.attn_linear_g_w as *const f32,
@@ -1577,6 +2225,10 @@ impl CudaDitSession {
                     mod0_end,
                     mod1_end,
                 )?;
+            }
+            self.prof_end(t_gate_gemm, stream)?;
+            let t_gate_el = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+            unsafe {
                 check_rc(
                     "attn_gate_and_perm",
                     magi2_attn_sink_rescale_and_gate_bf16(
@@ -1594,6 +2246,10 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
+            }
+            self.prof_end(t_gate_el, stream)?;
+            let t_proj_gemm = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+            unsafe {
                 check_rc(
                     "attn_linear_proj",
                     magi2_grouped_gemm_bf16(
@@ -1610,6 +2266,10 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
+            }
+            self.prof_end(t_proj_gemm, stream)?;
+            let t_mhc_post_a = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+            unsafe {
                 check_rc(
                     "mhc_attn_post",
                     magi2_mhc_post_bf16(
@@ -1637,6 +2297,10 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
+            }
+            self.prof_end(t_mhc_post_a, stream)?;
+            let t_mhc_mlp_gemm = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+            unsafe {
                 self.launch_grouped_bf16_x_f32(
                     streams_cur,
                     layer.mhc_mlp_proj_w as *const f32,
@@ -1648,6 +2312,10 @@ impl CudaDitSession {
                     mod0_end,
                     mod1_end,
                 )?;
+            }
+            self.prof_end(t_mhc_mlp_gemm, stream)?;
+            let t_mhc_mlp_el = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+            unsafe {
                 check_rc(
                     "mhc_mlp_sinkhorn_pre",
                     magi2_mhc_sinkhorn_and_pre_bf16(
@@ -1680,8 +2348,9 @@ impl CudaDitSession {
                     ),
                 )?;
             }
+            self.prof_end(t_mhc_mlp_el, stream)?;
 
-            // --- 3d. Dense mm_layer MLP (row-chunked) OR 3-Way MoE (local NVFP4 cubin + remote 6xSpark M2AF) ---
+            // --- 3d. Dense mm_layer MLP (row-chunked) OR Overlapped 3-Way MoE ---
             match &layer.mlp_branch {
                 ResolvedMlpPointers::DenseMm { gate_up_w, down_w } => {
                     let gu_buf = self.ws_ptr(plan.mm_gate_up_bf16_offset)? as *mut u16;
@@ -1695,14 +2364,12 @@ impl CudaDitSession {
                         let mut cur = seg_start;
                         while cur < seg_end {
                             let chunk = (seg_end - cur).min(self.mm_chunk_rows as i64);
+                            let t_gu = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
                             // SAFETY: weight and workspace slices strictly bounded in 64-bit offsets.
                             unsafe {
                                 let x_sub = branch_norm.add((cur * (HIDDEN_SIZE as i64)) as usize);
-                                let y_sub = branch_out.add((cur * (HIDDEN_SIZE as i64)) as usize);
                                 let gu_w = (*gate_up_w as *const u16)
                                     .add(m_idx * 2 * INTERMEDIATE_SIZE * HIDDEN_SIZE);
-                                let dn_w = (*down_w as *const u16)
-                                    .add(m_idx * HIDDEN_SIZE * INTERMEDIATE_SIZE);
                                 check_rc(
                                     "mm_gate_up",
                                     magi2_gemm_bf16_tn(
@@ -1718,10 +2385,27 @@ impl CudaDitSession {
                                         stream,
                                     ),
                                 )?;
+                            }
+                            self.prof_end(t_gu, stream)?;
+                            let t_act = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+                            unsafe {
                                 check_rc(
                                     "mm_swiglu7",
-                                    magi2_swiglu7_bf16(gu_buf, act_buf, chunk, INTERMEDIATE_SIZE as i32, stream),
+                                    magi2_swiglu7_bf16(
+                                        gu_buf,
+                                        act_buf,
+                                        chunk,
+                                        INTERMEDIATE_SIZE as i32,
+                                        stream,
+                                    ),
                                 )?;
+                            }
+                            self.prof_end(t_act, stream)?;
+                            let t_dn = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+                            unsafe {
+                                let y_sub = branch_out.add((cur * (HIDDEN_SIZE as i64)) as usize);
+                                let dn_w = (*down_w as *const u16)
+                                    .add(m_idx * HIDDEN_SIZE * INTERMEDIATE_SIZE);
                                 check_rc(
                                     "mm_down",
                                     magi2_gemm_bf16_tn(
@@ -1738,6 +2422,7 @@ impl CudaDitSession {
                                     ),
                                 )?;
                             }
+                            self.prof_end(t_dn, stream)?;
                             cur += chunk;
                         }
                     }
@@ -1759,8 +2444,88 @@ impl CudaDitSession {
                     let specific_out = self.ws_ptr(plan.moe_specific_out_offset)? as *mut u16;
                     let pack_in = self.ws_ptr(plan.moe_local_in_offset)? as *mut u16;
                     let pack_out = self.ws_ptr(plan.moe_local_out_offset)? as *mut u16;
+                    let p2p_tx_ptr = self.ws_ptr(plan.p2p_staging_tx_offset)?;
 
-                    // Balanced waves (`B = self.wave_cap`) -> split_linear -> local SM120 NVFP4 cubin + remote 6xSpark M2AF -> merge_linear!
+                    // Precompute exact chunk schedules for `shared_expert` and `specific_expert`
+                    // so we can interleave them onto RTX 0 `stream` DURING the 6xSpark RoCE wait
+                    // (100% bitwise-identical outputs, hiding dense expert latency for free!).
+                    let mut shared_chunks: Vec<(usize, i64)> = Vec::new();
+                    for r0 in (0..rows).step_by(self.mm_chunk_rows) {
+                        shared_chunks.push((r0, (rows - r0).min(self.mm_chunk_rows) as i64));
+                    }
+                    let mut specific_chunks: Vec<(usize, i64, i64)> = Vec::new();
+                    let mod_starts = [0i64, mod0_end, mod1_end];
+                    let mod_ends = [mod0_end, mod1_end, rows as i64];
+                    for m_idx in 0..3usize {
+                        let mut cur = mod_starts[m_idx];
+                        while cur < mod_ends[m_idx] {
+                            let chunk = (mod_ends[m_idx] - cur).min(self.mm_chunk_rows as i64);
+                            specific_chunks.push((m_idx, cur, chunk));
+                            cur += chunk;
+                        }
+                    }
+                    let mut shared_cursor = 0usize;
+                    let mut specific_cursor = 0usize;
+
+                    let has_rtx0_moe = self.cubin.is_some() && !local_head_records.is_empty();
+                    let rtx0_mask = if has_rtx0_moe {
+                        self.weights.local_moe_head_mask
+                    } else {
+                        0u16
+                    };
+                    let peer_moe_info: Option<(
+                        i32,
+                        u16,
+                        u8,
+                        u64,
+                        u64,
+                        u64,
+                        u64,
+                        Vec<MagiMoeV1HeadRecord>,
+                    )> = if let Some(peer) = &self.peer_rtx1 {
+                        if peer.cubin.is_some() && peer.weights.local_moe_head_count > 0 {
+                            if let ResolvedMlpPointers::RoutedMoE {
+                                local_head_records: ref peer_recs,
+                                ..
+                            } = peer.weights.layers[layer.layer_idx].mlp_branch
+                            {
+                                if !peer_recs.is_empty() {
+                                    Some((
+                                        peer.device_id,
+                                        peer.weights.local_moe_head_mask,
+                                        peer.weights.local_moe_head_count,
+                                        peer.ptr(peer.ws_plan.moe_in_offset)?,
+                                        peer.ptr(peer.ws_plan.moe_out_offset)?,
+                                        peer.ptr(peer.ws_plan.moe_scratch_offset)?,
+                                        peer.ptr(peer.ws_plan.moe_status_offset)?,
+                                        peer_recs.clone(),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let peer_mask_all = peer_moe_info.as_ref().map(|x| x.1).unwrap_or(0u16);
+                    let remote_mask: u16 = 0xFFFFu16 & !(rtx0_mask | peer_mask_all);
+                    let remote_head_count = remote_mask.count_ones() as usize;
+
+                    // Balanced waves (`B = self.wave_cap`):
+                    //   1. `split_linear` on `stream` -> `ev_split_done`
+                    //   2. `aux_stream` packs ONLY remote Spark heads (`remote_mask`, e.g. 12 heads =
+                    //      25% less PCIe bandwidth) + true async pinned D2H into `pinned_moe_tx`
+                    //   3. CONCURRENTLY on `stream` (RTX 0) & `peer.stream` (RTX 1): enqueue local
+                    //      RTX 0 cubin + RTX 1 P2P+cubin + 1 chunk of shared/specific experts
+                    //   4. Sync ONLY `aux_stream` & immediately dispatch 6xSpark RoCE v2 M2AF wave
+                    //      WHILE both RTX GPUs execute local MoE + shared/specific experts!
+                    //   5. Event-sync status check -> pinned H2D on `aux_stream` -> GPU-event unpack
+                    //      + `merge_linear` (ZERO full-stream stalls!)
                     let waves = plan_waves(rows as u64, 1, self.wave_cap)
                         .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
                     for w in &waves.slices {
@@ -1769,10 +2534,13 @@ impl CudaDitSession {
                         if w_rows == 0 {
                             continue;
                         }
-                        // SAFETY: wave rows <= wave_cap, fitting preallocated `moe_split` / `moe_merged`.
+                        let remote_elems = w_rows * remote_head_count * MOE_HEAD_DIM;
+                        let remote_bytes = (remote_elems * 2) as u64;
+
+                        // Step 1: `moe_split_linear` on `stream` -> `ev_split_done`
+                        let t_split = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
                         unsafe {
                             let x_wave = branch_norm.add(w_start * HIDDEN_SIZE);
-                            let y_wave = branch_out.add(w_start * HIDDEN_SIZE);
                             check_rc(
                                 "moe_split_linear",
                                 magi2_gemm_bf16_tn(
@@ -1788,63 +2556,46 @@ impl CudaDitSession {
                                     stream,
                                 ),
                             )?;
+                        }
+                        self.ev_split_done.record(stream)?;
+                        self.prof_end(t_split, stream)?;
 
-                            // Pack RTX 0 local heads (`[0, 1]`) & RTX 1 peer heads (`[2, 3]` -> P2P to GPU 1),
-                            // download full split wave for 6xSpark RoCE fanout, then launch RTX 0 cubin +
-                            // RTX 1 cubin + 6xSpark RoCE ALL CONCURRENTLY across all 8 GPUs!
-                            let wave_elems = w_rows * NUM_MOE_HEADS * MOE_HEAD_DIM;
-                            let mut split_host = vec![0u16; wave_elems];
-                            let mut merged_host = vec![0u16; wave_elems];
-                            let has_rtx0_moe =
-                                self.cubin.is_some() && !local_head_records.is_empty();
-                            let peer_moe_info: Option<(i32, u16, u8, u64, u64, u64, u64, Vec<MagiMoeV1HeadRecord>)> =
-                                if let Some(peer) = &self.peer_rtx1 {
-                                    if peer.cubin.is_some() && peer.weights.local_moe_head_count > 0 {
-                                        if let ResolvedMlpPointers::RoutedMoE {
-                                            local_head_records: ref peer_recs,
-                                            ..
-                                        } = peer.weights.layers[layer.layer_idx].mlp_branch
-                                        {
-                                            if !peer_recs.is_empty() {
-                                                Some((
-                                                    peer.device_id,
-                                                    peer.weights.local_moe_head_mask,
-                                                    peer.weights.local_moe_head_count,
-                                                    peer.ptr(peer.ws_plan.moe_in_offset)?,
-                                                    peer.ptr(peer.ws_plan.moe_out_offset)?,
-                                                    peer.ptr(peer.ws_plan.moe_scratch_offset)?,
-                                                    peer.ptr(peer.ws_plan.moe_status_offset)?,
-                                                    peer_recs.clone(),
-                                                ))
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-                            let p2p_tx_ptr = self.ws_ptr(plan.p2p_staging_tx_offset)?;
-
-                            if has_rtx0_moe {
+                        // Step 2: FIRST kick off remote Spark head pack + pinned D2H on `aux_stream`!
+                        // `merged_buf` is unused until Spark replies arrive and holds >= 16 heads.
+                        if remote_head_count > 0 {
+                            self.ev_split_done.wait_on_stream(dev, aux_stream)?;
+                            let tx_ptr = self.pinned_moe_tx.as_mut_ptr();
+                            unsafe {
                                 check_rc(
-                                    "pack_local_moe_heads",
+                                    "pack_remote_spark_heads",
                                     magi2_pack_moe_heads_bf16(
                                         split_buf,
-                                        pack_in,
+                                        merged_buf,
                                         w_rows as i64,
                                         0,
-                                        self.weights.local_moe_head_mask,
+                                        remote_mask,
                                         NUM_MOE_HEADS as i32,
                                         MOE_HEAD_DIM as i32,
-                                        stream,
+                                        aux_stream,
+                                    ),
+                                )?;
+                                check_rc(
+                                    "dl_moe_remote_pinned",
+                                    magi2_runtime_download_slice(
+                                        dev,
+                                        tx_ptr.cast::<c_void>(),
+                                        merged_buf as u64,
+                                        remote_bytes,
+                                        aux_stream,
                                     ),
                                 )?;
                             }
+                        }
+
+                        // Step 3: CONCURRENTLY enqueue RTX 1 (`[2,3]`) + RTX 0 (`[0,1]`) local MoE
+                        // without waiting for Spark D2H or Spark RoCE!
+                        let t_rtx_moe = self.prof_begin(StepProfileStage::RtxMoe, stream)?;
+                        unsafe {
                             if let Some((peer_dev, peer_mask, peer_hcount, peer_in, _, _, _, _)) =
                                 &peer_moe_info
                             {
@@ -1873,173 +2624,288 @@ impl CudaDitSession {
                                     peer_io_bytes,
                                     stream,
                                 )?;
+                                self.ev_p2p_to_peer_done.record(stream)?;
                             }
-                            check_rc(
-                                "dl_moe_split",
-                                magi2_runtime_download_slice(
-                                    dev,
-                                    split_host.as_mut_ptr().cast::<c_void>(),
-                                    split_buf as u64,
-                                    (wave_elems * 2) as u64,
-                                    stream,
-                                ),
-                            )?;
-                            self.runtime.sync()?;
+                            if has_rtx0_moe {
+                                check_rc(
+                                    "pack_local_moe_heads",
+                                    magi2_pack_moe_heads_bf16(
+                                        split_buf,
+                                        pack_in,
+                                        w_rows as i64,
+                                        0,
+                                        rtx0_mask,
+                                        NUM_MOE_HEADS as i32,
+                                        MOE_HEAD_DIM as i32,
+                                        stream,
+                                    ),
+                                )?;
+                            }
+                        }
+                        self.ev_packs_done.record(stream)?;
 
-                            // Launch RTX 1 SM120a cubin async on GPU 1!
-                            let mut peer_status_raw =
-                                [0u8; std::mem::size_of::<MagiMoeV1DeviceStatus>()];
-                            let mut peer_seq_launched: Option<u64> = None;
-                            if let (
-                                Some(peer),
-                                Some((
-                                    peer_dev,
-                                    peer_mask,
-                                    peer_hcount,
-                                    peer_in,
-                                    peer_out,
-                                    peer_scratch,
-                                    peer_status,
-                                    peer_recs,
-                                )),
-                            ) = (self.peer_rtx1.as_mut(), &peer_moe_info)
-                            {
-                                let peer_cubin = peer.cubin.as_ref().unwrap();
-                                let mut pdesc = MagiMoeV1Descriptor::default();
-                                pdesc.layer_idx = layer.layer_idx as u16;
-                                pdesc.active_head_count = *peer_hcount;
-                                pdesc.span_count = 1;
-                                pdesc.head_mask = *peer_mask;
-                                pdesc.admitted_row_capacity = self.wave_cap;
-                                pdesc.scratch_ptr = *peer_scratch;
-                                pdesc.scratch_bytes = peer.ws_plan.moe_scratch_bytes;
-                                pdesc.status_ptr = *peer_status;
-                                pdesc.spans[0] = MagiMoeV1RowSpan {
-                                    input_ptr: *peer_in,
-                                    output_ptr: *peer_out,
-                                    live_rows: w_rows as u32,
-                                    row_start: w_start as u32,
-                                    origin_rank: peer.rtx_rank,
-                                    _pad: [0; 7],
-                                };
-                                for (idx, rec) in peer_recs.iter().enumerate() {
-                                    pdesc.heads[idx] = *rec;
-                                }
-                                let pseq = peer.moe_seq;
-                                peer.moe_seq += 1;
+                        // Launch RTX 1 SM120a cubin async via GPU event (ZERO host sync!)
+                        let mut peer_seq_launched: Option<u64> = None;
+                        if let (
+                            Some(peer),
+                            Some((
+                                peer_dev,
+                                peer_mask,
+                                peer_hcount,
+                                peer_in,
+                                peer_out,
+                                peer_scratch,
+                                peer_status,
+                                peer_recs,
+                            )),
+                        ) = (self.peer_rtx1.as_mut(), &peer_moe_info)
+                        {
+                            self.ev_p2p_to_peer_done
+                                .wait_on_stream(*peer_dev, peer.stream.raw())?;
+                            let peer_cubin = peer.cubin.as_ref().unwrap();
+                            let mut pdesc = MagiMoeV1Descriptor::default();
+                            pdesc.layer_idx = layer.layer_idx as u16;
+                            pdesc.active_head_count = *peer_hcount;
+                            pdesc.span_count = 1;
+                            pdesc.head_mask = *peer_mask;
+                            pdesc.admitted_row_capacity = self.wave_cap;
+                            pdesc.scratch_ptr = *peer_scratch;
+                            pdesc.scratch_bytes = peer.ws_plan.moe_scratch_bytes;
+                            pdesc.status_ptr = *peer_status;
+                            pdesc.spans[0] = MagiMoeV1RowSpan {
+                                input_ptr: *peer_in,
+                                output_ptr: *peer_out,
+                                live_rows: w_rows as u32,
+                                row_start: w_start as u32,
+                                origin_rank: peer.rtx_rank,
+                                _pad: [0; 7],
+                            };
+                            for (idx, rec) in peer_recs.iter().enumerate() {
+                                pdesc.heads[idx] = *rec;
+                            }
+                            let pseq = peer.moe_seq;
+                            peer.moe_seq += 1;
+                            let peer_status_host = unsafe { self.pinned_status.as_mut_ptr().add(16) };
+                            unsafe {
                                 peer_cubin.launch(peer.stream.raw(), &pdesc, *peer_mask, pseq)?;
                                 check_rc(
                                     "dl_peer_rtx1_moe_status",
                                     magi2_runtime_download_slice(
                                         *peer_dev,
-                                        peer_status_raw.as_mut_ptr().cast::<c_void>(),
+                                        peer_status_host.cast::<c_void>(),
                                         *peer_status,
-                                        peer_status_raw.len() as u64,
+                                        std::mem::size_of::<MagiMoeV1DeviceStatus>() as u64,
                                         peer.stream.raw(),
                                     ),
                                 )?;
-                                peer_seq_launched = Some(pseq);
-                                check_rc(
-                                    "restore_dev0_after_moe1",
-                                    magi2_runtime_set_device(dev),
-                                )?;
                             }
+                            self.ev_peer_done.as_ref().unwrap().record(peer.stream.raw())?;
+                            peer_seq_launched = Some(pseq);
+                            unsafe {
+                                check_rc("restore_dev0_after_moe1", magi2_runtime_set_device(dev))?;
+                            }
+                        }
 
-                            // Launch RTX 0 SM120a cubin async on GPU 0!
-                            let mut rtx0_status_raw =
-                                [0u8; std::mem::size_of::<MagiMoeV1DeviceStatus>()];
-                            let mut rtx0_seq_launched: Option<u64> = None;
-                            if has_rtx0_moe {
-                                let cubin = self.cubin.as_ref().unwrap();
-                                let desc = build_local_moe_descriptor(
-                                    &plan,
-                                    ws_base,
-                                    layer.layer_idx as u16,
-                                    self.weights.local_moe_head_mask,
-                                    self.wave_cap,
-                                    w_rows as u32,
-                                    w_start as u32,
-                                    self.rtx_rank,
-                                    local_head_records,
-                                )?;
-                                let seq_id = self.moe_seq;
-                                self.moe_seq += 1;
-                                cubin.launch(
-                                    stream,
-                                    &desc,
-                                    self.weights.local_moe_head_mask,
-                                    seq_id,
-                                )?;
+                        // Launch RTX 0 SM120a cubin async on `stream`!
+                        let mut rtx0_seq_launched: Option<u64> = None;
+                        if has_rtx0_moe {
+                            let cubin = self.cubin.as_ref().unwrap();
+                            let desc = build_local_moe_descriptor(
+                                &plan,
+                                ws_base,
+                                layer.layer_idx as u16,
+                                rtx0_mask,
+                                self.wave_cap,
+                                w_rows as u32,
+                                w_start as u32,
+                                self.rtx_rank,
+                                local_head_records,
+                            )?;
+                            let seq_id = self.moe_seq;
+                            self.moe_seq += 1;
+                            let rtx0_status_host = self.pinned_status.as_mut_ptr();
+                            unsafe {
+                                cubin.launch(stream, &desc, rtx0_mask, seq_id)?;
                                 check_rc(
                                     "dl_rtx0_moe_status",
                                     magi2_runtime_download_slice(
                                         dev,
-                                        rtx0_status_raw.as_mut_ptr().cast::<c_void>(),
+                                        rtx0_status_host.cast::<c_void>(),
                                         desc.status_ptr,
-                                        rtx0_status_raw.len() as u64,
+                                        std::mem::size_of::<MagiMoeV1DeviceStatus>() as u64,
                                         stream,
                                     ),
                                 )?;
-                                rtx0_seq_launched = Some(seq_id);
                             }
+                            self.ev_rtx0_moe_done.record(stream)?;
+                            rtx0_seq_launched = Some(seq_id);
+                        }
+                        self.prof_end(t_rtx_moe, stream)?;
 
-                            // Concurrently fan out Spark-owned heads (`[4..15]`) across all 6 Sparks via RoCE v2!
-                            fabric.dispatch_remote_moe_wave(
+                        // Overlap 1 chunk of `shared_expert` + 1 chunk of `specific_expert` onto
+                        // RTX 0 `stream` WHILE the 6 Sparks compute heads `[4..15]` over RoCE v2!
+                        if shared_cursor < shared_chunks.len() {
+                            let (r0, chunk) = shared_chunks[shared_cursor];
+                            shared_cursor += 1;
+                            let t_sh = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+                            unsafe {
+                                let x_sub = branch_norm.add(r0 * HIDDEN_SIZE);
+                                let sh_sub = shared_out.add(r0 * HIDDEN_SIZE);
+                                check_rc(
+                                    "shared_gate_up",
+                                    magi2_gemm_bf16_tn(
+                                        ctx, x_sub, *shared_gate_up_w as *const u16, gu_buf,
+                                        chunk, (2 * SHARED_EXPERT_INTERMEDIATE_SIZE) as i64,
+                                        HIDDEN_SIZE as i64, 1.0, 0.0, stream,
+                                    ),
+                                )?;
+                                check_rc(
+                                    "shared_swiglu7",
+                                    magi2_swiglu7_bf16(
+                                        gu_buf, act_buf, chunk,
+                                        SHARED_EXPERT_INTERMEDIATE_SIZE as i32, stream,
+                                    ),
+                                )?;
+                                check_rc(
+                                    "shared_down",
+                                    magi2_gemm_bf16_tn(
+                                        ctx, act_buf, *shared_down_w as *const u16, sh_sub,
+                                        chunk, HIDDEN_SIZE as i64,
+                                        SHARED_EXPERT_INTERMEDIATE_SIZE as i64, 1.0, 0.0, stream,
+                                    ),
+                                )?;
+                            }
+                            self.prof_end(t_sh, stream)?;
+                        }
+                        if specific_cursor < specific_chunks.len() {
+                            let (m_idx, cur, chunk) = specific_chunks[specific_cursor];
+                            specific_cursor += 1;
+                            let t_sp = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+                            unsafe {
+                                let x_sub = branch_norm.add((cur as usize) * HIDDEN_SIZE);
+                                let sp_sub = specific_out.add((cur as usize) * HIDDEN_SIZE);
+                                let gu_w = (*modality_gate_up_w as *const u16)
+                                    .add(m_idx * 2 * MODALITY_EXPERT_INTERMEDIATE_SIZE * HIDDEN_SIZE);
+                                let dn_w = (*modality_down_w as *const u16)
+                                    .add(m_idx * HIDDEN_SIZE * MODALITY_EXPERT_INTERMEDIATE_SIZE);
+                                check_rc(
+                                    "specific_gate_up",
+                                    magi2_gemm_bf16_tn(
+                                        ctx, x_sub, gu_w, gu_buf, chunk,
+                                        (2 * MODALITY_EXPERT_INTERMEDIATE_SIZE) as i64,
+                                        HIDDEN_SIZE as i64, 1.0, 0.0, stream,
+                                    ),
+                                )?;
+                                check_rc(
+                                    "specific_swiglu7",
+                                    magi2_swiglu7_bf16(
+                                        gu_buf, act_buf, chunk,
+                                        MODALITY_EXPERT_INTERMEDIATE_SIZE as i32, stream,
+                                    ),
+                                )?;
+                                check_rc(
+                                    "specific_down",
+                                    magi2_gemm_bf16_tn(
+                                        ctx, act_buf, dn_w, sp_sub, chunk,
+                                        HIDDEN_SIZE as i64,
+                                        MODALITY_EXPERT_INTERMEDIATE_SIZE as i64, 1.0, 0.0, stream,
+                                    ),
+                                )?;
+                            }
+                            self.prof_end(t_sp, stream)?;
+                        }
+
+                        // Step 4: Sync ONLY `aux_stream` (pinned 12-head D2H) and dispatch all 6 Sparks
+                        // over RoCE v2 CONCURRENTLY while RTX 0 & RTX 1 execute local heads + dense experts!
+                        let roce_t0 = std::time::Instant::now();
+                        if remote_head_count > 0 {
+                            self.runtime.sync_aux()?;
+                            let tx_slice = self.pinned_moe_tx.as_slice(remote_elems)?;
+                            let rx_slice = self.pinned_moe_rx.as_mut_slice(remote_elems)?;
+                            fabric.dispatch_remote_moe_wave_packed(
                                 step_idx,
                                 layer.layer_idx as u16,
                                 w_start as u32,
                                 w_rows as u32,
-                                &split_host,
-                                &mut merged_host,
+                                remote_mask,
+                                tx_slice,
+                                rx_slice,
                             )?;
+                        }
+                        self.prof_add_host_ms(
+                            StepProfileStage::SparkRoceDispatchWait,
+                            roce_t0.elapsed().as_secs_f64() * 1000.0,
+                        );
 
-                            // Verify RTX 1 & RTX 0 cubin completions and device status codes!
-                            if let (Some(peer), Some(pseq)) =
-                                (self.peer_rtx1.as_ref(), peer_seq_launched)
-                            {
-                                peer.stream.sync()?;
+                        // Step 5: Lightweight event syncs for RTX 1 & RTX 0 cubin status checks
+                        // (never stalls on queued shared/specific dense expert chunks!)
+                        if let Some(pseq) = peer_seq_launched {
+                            self.ev_peer_done.as_ref().unwrap().sync()?;
+                            unsafe {
                                 check_rc(
                                     "restore_dev0_after_moe1_sync",
                                     magi2_runtime_set_device(dev),
                                 )?;
-                                let sc =
-                                    u32::from_le_bytes(peer_status_raw[0..4].try_into().unwrap());
-                                let cseq =
-                                    u64::from_le_bytes(peer_status_raw[16..24].try_into().unwrap());
-                                if sc != MAGI_MOE_STATUS_OK || cseq != pseq {
-                                    return Err(DitError::InvalidArgument(format!(
-                                        "RTX1 MagiMoeV1 device fault layer {}: status_code={sc}, completed_seq={cseq}, expected_seq={pseq}",
-                                        layer.layer_idx
-                                    )));
-                                }
                             }
-                            if let Some(seq0) = rtx0_seq_launched {
-                                self.runtime.sync()?;
-                                let sc =
-                                    u32::from_le_bytes(rtx0_status_raw[0..4].try_into().unwrap());
-                                let cseq =
-                                    u64::from_le_bytes(rtx0_status_raw[16..24].try_into().unwrap());
-                                if sc != MAGI_MOE_STATUS_OK || cseq != seq0 {
-                                    return Err(DitError::InvalidArgument(format!(
-                                        "RTX0 MagiMoeV1 device fault layer {}: status_code={sc}, completed_seq={cseq}, expected_seq={seq0}",
-                                        layer.layer_idx
-                                    )));
-                                }
+                            let status_words = self.pinned_status.as_slice(32)?;
+                            let (sc, cseq) = decode_status_from_u16_words(&status_words[16..32]);
+                            if sc != MAGI_MOE_STATUS_OK || cseq != pseq {
+                                return Err(DitError::InvalidArgument(format!(
+                                    "RTX1 MagiMoeV1 device fault layer {}: status_code={sc}, completed_seq={cseq}, expected_seq={pseq}",
+                                    layer.layer_idx
+                                )));
                             }
+                        }
+                        if let Some(seq0) = rtx0_seq_launched {
+                            self.ev_rtx0_moe_done.sync()?;
+                            let status_words = self.pinned_status.as_slice(32)?;
+                            let (sc, cseq) = decode_status_from_u16_words(&status_words[0..16]);
+                            if sc != MAGI_MOE_STATUS_OK || cseq != seq0 {
+                                return Err(DitError::InvalidArgument(format!(
+                                    "RTX0 MagiMoeV1 device fault layer {}: status_code={sc}, completed_seq={cseq}, expected_seq={seq0}",
+                                    layer.layer_idx
+                                )));
+                            }
+                        }
 
-                            // Upload Spark heads `[4..15]` into `merged_buf`, then scatter RTX 1 `[2,3]`
-                            // and RTX 0 `[0,1]` into `merged_buf` before `moe_merge_linear`!
-                            check_rc(
-                                "ul_moe_merged",
-                                magi2_runtime_upload_arena_slice(
-                                    dev,
-                                    merged_buf as u64,
-                                    0,
-                                    merged_host.as_ptr().cast::<c_void>(),
-                                    (wave_elems * 2) as u64,
-                                    stream,
-                                ),
-                            )?;
+                        // Step 6: True async pinned H2D on `aux_stream` -> GPU-event unpack of all 16
+                        // heads into `merged_buf` -> `moe_merge_linear` (ZERO host sync at wave end!)
+                        if remote_head_count > 0 {
+                            self.ev_packs_done.wait_on_stream(dev, aux_stream)?;
+                            let rx_ptr = self.pinned_moe_rx.as_ptr();
+                            unsafe {
+                                check_rc(
+                                    "ul_moe_remote_pinned",
+                                    magi2_runtime_upload_arena_slice(
+                                        dev,
+                                        split_buf as u64,
+                                        0,
+                                        rx_ptr.cast::<c_void>(),
+                                        remote_bytes,
+                                        aux_stream,
+                                    ),
+                                )?;
+                            }
+                            self.ev_spark_h2d_done.record(aux_stream)?;
+                            self.ev_spark_h2d_done.wait_on_stream(dev, stream)?;
+                        }
+                        let t_unpack = self.prof_begin(StepProfileStage::RtxMoe, stream)?;
+                        unsafe {
+                            if remote_head_count > 0 {
+                                check_rc(
+                                    "unpack_remote_spark_heads",
+                                    magi2_unpack_moe_heads_bf16(
+                                        split_buf,
+                                        merged_buf,
+                                        w_rows as i64,
+                                        0,
+                                        remote_mask,
+                                        NUM_MOE_HEADS as i32,
+                                        MOE_HEAD_DIM as i32,
+                                        stream,
+                                    ),
+                                )?;
+                            }
                             if let Some((peer_dev, peer_mask, peer_hcount, _, peer_out, _, _, _)) =
                                 &peer_moe_info
                             {
@@ -2047,6 +2913,7 @@ impl CudaDitSession {
                                     * u64::from(*peer_hcount)
                                     * (MOE_HEAD_DIM as u64)
                                     * 2;
+                                self.ev_peer_done.as_ref().unwrap().wait_on_stream(dev, stream)?;
                                 cuda_p2p_copy_async(
                                     p2p_tx_ptr as *mut c_void,
                                     dev,
@@ -2077,14 +2944,19 @@ impl CudaDitSession {
                                         merged_buf,
                                         w_rows as i64,
                                         0,
-                                        self.weights.local_moe_head_mask,
+                                        rtx0_mask,
                                         NUM_MOE_HEADS as i32,
                                         MOE_HEAD_DIM as i32,
                                         stream,
                                     ),
                                 )?;
                             }
+                        }
+                        self.prof_end(t_unpack, stream)?;
 
+                        let t_merge = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+                        unsafe {
+                            let y_wave = branch_out.add(w_start * HIDDEN_SIZE);
                             check_rc(
                                 "moe_merge_linear",
                                 magi2_gemm_bf16_tn(
@@ -2101,120 +2973,85 @@ impl CudaDitSession {
                                 ),
                             )?;
                         }
+                        self.prof_end(t_merge, stream)?;
                     }
 
-                    // Shared expert (chunked over `mm_chunk_rows`)
-                    for r0 in (0..rows).step_by(self.mm_chunk_rows) {
-                        let chunk = (rows - r0).min(self.mm_chunk_rows) as i64;
-                        // SAFETY: bounded inside workspace.
+                    // Drain any remaining `shared_expert` chunks not already overlapped with waves!
+                    while shared_cursor < shared_chunks.len() {
+                        let (r0, chunk) = shared_chunks[shared_cursor];
+                        shared_cursor += 1;
+                        let t_sh = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
                         unsafe {
                             let x_sub = branch_norm.add(r0 * HIDDEN_SIZE);
                             let sh_sub = shared_out.add(r0 * HIDDEN_SIZE);
                             check_rc(
                                 "shared_gate_up",
                                 magi2_gemm_bf16_tn(
-                                    ctx,
-                                    x_sub,
-                                    *shared_gate_up_w as *const u16,
-                                    gu_buf,
-                                    chunk,
-                                    (2 * SHARED_EXPERT_INTERMEDIATE_SIZE) as i64,
-                                    HIDDEN_SIZE as i64,
-                                    1.0,
-                                    0.0,
-                                    stream,
+                                    ctx, x_sub, *shared_gate_up_w as *const u16, gu_buf,
+                                    chunk, (2 * SHARED_EXPERT_INTERMEDIATE_SIZE) as i64,
+                                    HIDDEN_SIZE as i64, 1.0, 0.0, stream,
                                 ),
                             )?;
                             check_rc(
                                 "shared_swiglu7",
                                 magi2_swiglu7_bf16(
-                                    gu_buf,
-                                    act_buf,
-                                    chunk,
-                                    SHARED_EXPERT_INTERMEDIATE_SIZE as i32,
-                                    stream,
+                                    gu_buf, act_buf, chunk,
+                                    SHARED_EXPERT_INTERMEDIATE_SIZE as i32, stream,
                                 ),
                             )?;
                             check_rc(
                                 "shared_down",
                                 magi2_gemm_bf16_tn(
-                                    ctx,
-                                    act_buf,
-                                    *shared_down_w as *const u16,
-                                    sh_sub,
-                                    chunk,
-                                    HIDDEN_SIZE as i64,
-                                    SHARED_EXPERT_INTERMEDIATE_SIZE as i64,
-                                    1.0,
-                                    0.0,
-                                    stream,
+                                    ctx, act_buf, *shared_down_w as *const u16, sh_sub,
+                                    chunk, HIDDEN_SIZE as i64,
+                                    SHARED_EXPERT_INTERMEDIATE_SIZE as i64, 1.0, 0.0, stream,
                                 ),
                             )?;
                         }
+                        self.prof_end(t_sh, stream)?;
                     }
 
-                    // Modality-specific expert (3-modality chunked)
-                    let starts = [0i64, mod0_end, mod1_end];
-                    let ends = [mod0_end, mod1_end, rows as i64];
-                    for m_idx in 0..3usize {
-                        let mut cur = starts[m_idx];
-                        while cur < ends[m_idx] {
-                            let chunk = (ends[m_idx] - cur).min(self.mm_chunk_rows as i64);
-                            // SAFETY: bounded inside workspace and weight arena.
-                            unsafe {
-                                let x_sub = branch_norm.add((cur as usize) * HIDDEN_SIZE);
-                                let sp_sub = specific_out.add((cur as usize) * HIDDEN_SIZE);
-                                let gu_w = (*modality_gate_up_w as *const u16)
-                                    .add(m_idx * 2 * MODALITY_EXPERT_INTERMEDIATE_SIZE * HIDDEN_SIZE);
-                                let dn_w = (*modality_down_w as *const u16)
-                                    .add(m_idx * HIDDEN_SIZE * MODALITY_EXPERT_INTERMEDIATE_SIZE);
-                                check_rc(
-                                    "specific_gate_up",
-                                    magi2_gemm_bf16_tn(
-                                        ctx,
-                                        x_sub,
-                                        gu_w,
-                                        gu_buf,
-                                        chunk,
-                                        (2 * MODALITY_EXPERT_INTERMEDIATE_SIZE) as i64,
-                                        HIDDEN_SIZE as i64,
-                                        1.0,
-                                        0.0,
-                                        stream,
-                                    ),
-                                )?;
-                                check_rc(
-                                    "specific_swiglu7",
-                                    magi2_swiglu7_bf16(
-                                        gu_buf,
-                                        act_buf,
-                                        chunk,
-                                        MODALITY_EXPERT_INTERMEDIATE_SIZE as i32,
-                                        stream,
-                                    ),
-                                )?;
-                                check_rc(
-                                    "specific_down",
-                                    magi2_gemm_bf16_tn(
-                                        ctx,
-                                        act_buf,
-                                        dn_w,
-                                        sp_sub,
-                                        chunk,
-                                        HIDDEN_SIZE as i64,
-                                        MODALITY_EXPERT_INTERMEDIATE_SIZE as i64,
-                                        1.0,
-                                        0.0,
-                                        stream,
-                                    ),
-                                )?;
-                            }
-                            cur += chunk;
+                    // Drain any remaining `specific_expert` chunks not already overlapped with waves!
+                    while specific_cursor < specific_chunks.len() {
+                        let (m_idx, cur, chunk) = specific_chunks[specific_cursor];
+                        specific_cursor += 1;
+                        let t_sp = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
+                        unsafe {
+                            let x_sub = branch_norm.add((cur as usize) * HIDDEN_SIZE);
+                            let sp_sub = specific_out.add((cur as usize) * HIDDEN_SIZE);
+                            let gu_w = (*modality_gate_up_w as *const u16)
+                                .add(m_idx * 2 * MODALITY_EXPERT_INTERMEDIATE_SIZE * HIDDEN_SIZE);
+                            let dn_w = (*modality_down_w as *const u16)
+                                .add(m_idx * HIDDEN_SIZE * MODALITY_EXPERT_INTERMEDIATE_SIZE);
+                            check_rc(
+                                "specific_gate_up",
+                                magi2_gemm_bf16_tn(
+                                    ctx, x_sub, gu_w, gu_buf, chunk,
+                                    (2 * MODALITY_EXPERT_INTERMEDIATE_SIZE) as i64,
+                                    HIDDEN_SIZE as i64, 1.0, 0.0, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "specific_swiglu7",
+                                magi2_swiglu7_bf16(
+                                    gu_buf, act_buf, chunk,
+                                    MODALITY_EXPERT_INTERMEDIATE_SIZE as i32, stream,
+                                ),
+                            )?;
+                            check_rc(
+                                "specific_down",
+                                magi2_gemm_bf16_tn(
+                                    ctx, act_buf, dn_w, sp_sub, chunk,
+                                    HIDDEN_SIZE as i64,
+                                    MODALITY_EXPERT_INTERMEDIATE_SIZE as i64, 1.0, 0.0, stream,
+                                ),
+                            )?;
                         }
+                        self.prof_end(t_sp, stream)?;
                     }
 
                     // Exact MAGI-2 parenthesization: `bf16(routed + bf16(shared + specific))`
-                    // SAFETY: valid workspace buffers of `rows * HIDDEN_SIZE` BF16 elements.
+                    let t_comb = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
                     unsafe {
                         check_rc(
                             "moe_combine_3way",
@@ -2228,11 +3065,12 @@ impl CudaDitSession {
                             ),
                         )?;
                     }
+                    self.prof_end(t_comb, stream)?;
                 }
             }
 
             // mHC MLP Post
-            // SAFETY: valid ping-pong stream buffers inside preallocated workspace.
+            let t_mhc_post_m = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
             unsafe {
                 check_rc(
                     "mhc_mlp_post",
@@ -2248,6 +3086,7 @@ impl CudaDitSession {
                     ),
                 )?;
             }
+            self.prof_end(t_mhc_post_m, stream)?;
             std::mem::swap(&mut streams_cur, &mut streams_nxt);
         }
 
@@ -2337,6 +3176,12 @@ impl CudaDitSession {
             &mut audio_vel,
         )?;
         self.runtime.sync()?;
+
+        let wall_ms = pass_t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_pass_profile = match self.profiler.as_mut() {
+            Some(p) => Some(p.collect_pass(wall_ms)?),
+            None => None,
+        };
 
         Ok((video_vel, audio_vel))
     }
@@ -2558,6 +3403,7 @@ impl CudaDitSession {
                 req.attention_precision,
                 fabric,
             )?;
+            let mut step_profile = self.last_pass_profile;
 
             if use_cfg {
                 let uncond = req.uncond_text_embeds_f32.as_deref().unwrap();
@@ -2572,6 +3418,11 @@ impl CudaDitSession {
                     req.attention_precision,
                     fabric,
                 )?;
+                if let (Some(ref mut acc), Some(ref u_prof)) =
+                    (&mut step_profile, self.last_pass_profile)
+                {
+                    acc.merge_from(u_prof);
+                }
                 vel_v = apply_cfg_velocity(&vel_v, &u_v, req.guidance_scale)?;
                 vel_a = apply_cfg_velocity(&vel_a, &u_a, req.guidance_scale)?;
             }
@@ -2637,6 +3488,19 @@ impl CudaDitSession {
                 a_rms,
                 self.peer_rtx1.is_some()
             );
+            if let Some(mut prof) = step_profile {
+                prof.wall_ms = step_s * 1000.0;
+                let cublas_stats = self.runtime.cublas_cache_stats();
+                eprintln!(
+                    "{}",
+                    prof.format_step_report(
+                        step + 1,
+                        steps,
+                        req.attention_precision,
+                        Some(cublas_stats),
+                    )
+                );
+            }
         }
 
         Ok(DenoiseResult {
@@ -3128,8 +3992,60 @@ mod tests {
         assert_eq!(p.moe_scratch_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
         assert_eq!(p.attn_q_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
         assert_eq!(p.attn_out_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.attn_sinks_eff_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.attn_q_scales_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.attn_k_scales_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
+        assert_eq!(p.attn_v_scales_offset % MAGI_MOE_WEIGHT_ALIGN, 0);
         assert_eq!(p.total_bytes % MAGI_MOE_WEIGHT_ALIGN, 0);
         assert_eq!(p.moe_scratch_bytes, magi2_core::required_scratch_bytes(8192, 2).unwrap());
         assert!(p.total_bytes < 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn step_profiler_totals_and_status_word_decoding_work_on_cpu() {
+        let mut prof = StepStageTotals::new_canonical(10_000.0);
+        prof.add_ms(StepProfileStage::Attention, 2_000.0);
+        prof.add_ms(StepProfileStage::DenseGemm, 3_000.0);
+        prof.add_ms(StepProfileStage::RtxMoe, 2_500.0);
+        prof.add_ms(StepProfileStage::SparkRoceDispatchWait, 4_000.0);
+        prof.add_ms(StepProfileStage::MhcRopeElementwise, 800.0);
+        prof.add_ms(StepProfileStage::Sp2All2All, 500.0);
+
+        assert!((prof.sum_stages_ms() - 12_800.0).abs() < 1e-6);
+        assert!((prof.overlap_saved_ms() - 2_800.0).abs() < 1e-6);
+        let report = prof.format_step_report(
+            1,
+            16,
+            AttentionPrecision::Bf16,
+            Some(CublasCacheStats {
+                hits: 2940,
+                misses: 60,
+                evictions: 0,
+                entries: 60,
+            }),
+        );
+        for stage in [
+            "attention",
+            "dense_gemm",
+            "rtx_moe",
+            "spark_roce_dispatch_wait",
+            "mhc_rope_elementwise",
+            "sp2_all2all",
+            "cublasLt_cache(hits=2940 misses=60 evictions=0 entries=60)",
+        ] {
+            assert!(report.contains(stage), "report missing {stage}:\n{report}");
+        }
+
+        // Verify pinned status word decoding matches MagiMoeV1DeviceStatus layout byte-for-byte
+        let mut raw_bytes = [0u8; std::mem::size_of::<MagiMoeV1DeviceStatus>()];
+        raw_bytes[0..4].copy_from_slice(&0x0000_0005u32.to_le_bytes());
+        raw_bytes[16..24].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+        let mut words = [0u16; 16];
+        for (i, chunk) in raw_bytes.chunks_exact(2).enumerate() {
+            words[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+        let (sc, seq) = decode_status_from_u16_words(&words);
+        assert_eq!(sc, 5);
+        assert_eq!(seq, 0x1234_5678_9ABC_DEF0u64);
     }
 }
