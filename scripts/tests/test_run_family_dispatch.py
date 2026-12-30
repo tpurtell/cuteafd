@@ -5542,6 +5542,29 @@ def test_plan_and_server_get_the_same_mark_budget(tmp_path: Path, family: str) -
         assert (line in result.stderr) == (name == "raised" and family != "deepseek_v41"), (name, result.stderr)
 
 
+@pytest.mark.parametrize("family", sorted(MARK_LAUNCHES))
+def test_the_server_gets_only_a_set_entry_count(tmp_path: Path, family: str) -> None:
+    """#1637: the plan sizes marks for the automatic number. The server is told only a set one, 0 included, so that it can
+    keep more snapshots in a large pool. DeepSeek V4.1 plans card memory per entry and always gets the number."""
+    for name, key, planned, passed in (("unset", "", "40", []), ("auto", "PREFIX_CACHE_ENTRIES=auto\n", "40", []),
+                                       ("set", "PREFIX_CACHE_ENTRIES=12\n", "12", ["12"]), ("off", "PREFIX_CACHE_ENTRIES=0\n", "0", ["0"])):
+        result = MARK_LAUNCHES[family](tmp_path / name, "CONCURRENCY=32\n" + key)
+        assert result.returncode == 0, (name, result.stderr)
+        serve, = _coordinator_launches(result.stderr)
+        told = [serve[i + 1] for i, word in enumerate(serve) if word == "--prefix-cache-entries"]
+        assert told == ([planned] if family == "deepseek_v41" else passed), name
+        asked = [plan[i + 1] for plan in _deployment_plans(result) for i, word in enumerate(plan) if word == "--prefix-cache-entries"]
+        assert set(asked) <= {planned}, (name, asked)
+
+
+def test_every_prefix_cache_takes_its_limit_from_the_layout() -> None:
+    """#1637: `PrefixArgs::table_entries`, not the number that sizes the marks. DeepSeek V4.1 reserves card memory per entry."""
+    direct = re.compile(r"PrefixConfig\s*\{\s*entries(?:,|:\s*\w+(?:\.\w+)*\.prefix_cache_entries\b)")
+    found = {path.parts[path.parts.index("families") + 1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/**/*.rs")
+             if direct.search(path.read_text().split("#[cfg(test)]\nmod ")[0])}
+    assert found == {"deepseek_v41"}
+
+
 @pytest.mark.parametrize("family", ["nemochonk", "deepseek_v41"])
 def test_a_mark_budget_that_is_no_number_is_refused_before_anything_stops(tmp_path: Path, family: str) -> None:
     result = MARK_LAUNCHES[family](tmp_path, "PREFIX_CACHE_MARK_MIB=auto\n")

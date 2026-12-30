@@ -503,7 +503,7 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
         (host, host_bytes)
     };
     let layout = family.layout();
-    let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
+    let config = PrefixConfig { entries: args.table_entries(&layout), mark_slots: family.slots(), keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens };
     let mut cache = PrefixCache::new(layout, config, host)?;
     if let Some(elastic) = engine.elastic_vmm() {

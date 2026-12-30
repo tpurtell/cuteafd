@@ -825,7 +825,7 @@ fn prefix_cache<'e, 'a>(
         );
     }
     let config = PrefixConfig {
-        entries,
+        entries: args.table_entries(&layout),
         mark_slots: family.slots(),
         keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens,

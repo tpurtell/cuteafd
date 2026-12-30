@@ -170,7 +170,7 @@ impl PrefixPlan {
             "NemoChonk prefix retention requires retained GDP marks"
         );
         let config = PrefixConfig {
-            entries,
+            entries: args.table_entries(&layout),
             mark_slots,
             keep_logits: true,
             min_tokens: args.prefix_cache_min_tokens,

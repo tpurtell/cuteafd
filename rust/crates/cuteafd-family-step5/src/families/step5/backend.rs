@@ -578,7 +578,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         let host = config.map(|config|
             HostCopyEngine::registered_owned(self.library, family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: family.slots(),
+        let config = PrefixConfig { entries: args.table_entries(&layout), mark_slots: family.slots(),
             keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
         let cache = PrefixCache::new(layout, config, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,

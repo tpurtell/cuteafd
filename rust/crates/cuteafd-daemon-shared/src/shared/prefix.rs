@@ -29,6 +29,9 @@ pub struct PrefixArgs {
     /// Device snapshots per bank; the host tier is limited only by --host-cache-bytes.
     #[arg(long, env = "CUTEAFD_PREFIX_CACHE_ENTRIES", default_value_t = cuteafd_core::concurrency::AUTO_ENTRIES)]
     pub prefix_cache_entries: usize,
+    /// Whether [`Self::resolve_entries`] chose the number, so that the table may keep more ([`Self::table_entries`]).
+    #[arg(skip)]
+    pub entries_auto: bool,
     /// Device mark budget in MiB. With host retention, explicit `local`/`spark` and `auto -> local`
     /// reserve two device staging marks; on DeepSeek V4.1 `auto -> spark`, admission reserves the
     /// full host-off mark count (at least two) so a live Spark KV attach fallback to `off` retains
@@ -288,6 +291,7 @@ impl PrefixArgs {
             prefix_draft: cuteafd_core::prefix::PrefixDraft::Off,
             scoring_host_bytes: 0,
             prefix_cache_entries: cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize,
+            entries_auto: false,
             prefix_cache_mark_mib: 2048,
             prefix_cache_min_tokens: 64,
             host_cache_bytes: HostBudget::Bytes(0),
@@ -338,10 +342,26 @@ impl PrefixArgs {
     pub fn resolve_entries(&mut self, concurrency: usize) {
         if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES {
             self.prefix_cache_entries = cuteafd_core::concurrency::prefix_entries(concurrency as u64) as usize;
+            self.entries_auto = true;
         }
         if !crate::shared::console::is_sidecar_scope() {
             cuteafd_bench::context::set_resolved("prefix-cache-entries", &self.prefix_cache_entries.to_string());
         }
+    }
+
+    /// Snapshots per bank for the cache over `layout`, once its pool is sized: the number as set, or for an automatic one
+    /// what the pool can hold if that is more and the family has no marks ([`cuteafd_core::concurrency::table_entries`]).
+    /// Marks, plans and pools stay sized for [`Self::prefix_cache_entries`]. DeepSeek V4.1 does not ask: its plan
+    /// reserves card memory per entry.
+    pub fn table_entries(&self, layout: &FamilyLayout) -> usize {
+        let entries = self.prefix_cache_entries;
+        if !self.entries_auto { return entries; }
+        let kept = cuteafd_core::concurrency::table_entries(entries as u64, layout.mark_bytes as u64,
+            layout.pages as u64 * layout.page_rows as u64) as usize;
+        if kept > entries {
+            tracing::info!(entries = kept, sized_for = entries, "automatic prefix cache entries per bank follow the KV pool");
+        }
+        kept
     }
 
     pub fn with_scoring(&self, rows: usize, lane_rows: usize, vocab: usize) -> Result<Self> {
@@ -921,6 +941,25 @@ mod tests {
         assert_eq!(parse_bytes("123"), Ok(123));
         assert!(parse_bytes("12 parsecs").is_err() && parse_bytes("-1").is_err());
         assert!(parse_bytes("NaN").is_err() && parse_bytes("inf").is_err());
+    }
+
+    #[test]
+    fn only_an_automatic_count_without_marks_follows_the_pool() {
+        let layout = |mark_bytes| FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 43_654,
+            page_bytes: 65536, mark_bytes, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        let resolved = |args: &[&str]| {
+            let mut prefix = Cli::parse_from(["serve"].iter().chain(args)).prefix;
+            prefix.resolve_entries(32);
+            prefix
+        };
+        let auto = resolved(&[]);
+        assert_eq!((auto.table_entries(&layout(0)), auto.table_entries(&layout(4096))), (170, 40));
+        assert_eq!(auto.prefix_cache_entries, 40, "marks and plans keep their number");
+        assert_eq!(auto.clone().table_entries(&layout(0)), 170, "a family's copy of the options is still automatic");
+        for set in [0, 12, 40, 300] {
+            assert_eq!(resolved(&["--prefix-cache-entries", &set.to_string()]).table_entries(&layout(0)), set);
+        }
     }
 
     #[test]

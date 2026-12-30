@@ -10,6 +10,16 @@ pub const fn prefix_entries(concurrency: u64) -> u64 {
     let entries = (5 * concurrency).div_ceil(4);
     if entries < 20 { 20 } else { entries }
 }
+/// Pool tokens per entry in [`table_entries`]: a rule of thumb for the length of a conversation, not a measurement.
+pub const POOL_TOKENS_PER_ENTRY: u64 = 16 << 10;
+
+/// The snapshots per bank that the prefix cache keeps when their number is automatic. `entries` ([`prefix_entries`])
+/// sizes the marks; a family with marks keeps that many. Without marks a snapshot is only its pages, so a large pool
+/// holds more of them, and full pages evict the least recently used one before this limit matters.
+pub const fn table_entries(entries: u64, mark_bytes: u64, pool_tokens: u64) -> u64 {
+    let held = pool_tokens / POOL_TOKENS_PER_ENTRY;
+    if entries == 0 || mark_bytes > 0 || held < entries { entries } else { held }
+}
 /// Zero selects derived storage; explicit diagnostic sizes must cover active requests.
 pub const fn request_slots(concurrency: u64, explicit: u64) -> u64 {
     if explicit > concurrency { explicit } else { concurrency }
@@ -41,6 +51,15 @@ pub fn validate(family: &str, concurrency: u64) -> Result<(), ConcurrencyError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_automatic_table_follows_the_pool_only_without_marks() {
+        // GLM 5.3 K4-MC on 2 RTX and 4 Sparks at 32 requests (#1637).
+        let entries = prefix_entries(32);
+        assert_eq!((entries, table_entries(entries, 0, 2_793_856)), (40, 170));
+        assert_eq!(table_entries(entries, 59_187_200, 2_793_856), 40, "marks set the limit, not the pool");
+        assert_eq!(table_entries(entries, 0, 40 * POOL_TOKENS_PER_ENTRY - 1), 40, "a small pool never lowers it");
+        assert_eq!(table_entries(0, 0, 2_793_856), 0, "no retention stays off");
+    }
     #[test]
     fn v41_lane_capacity_is_total_concurrency_split_by_lanes() {
         assert_eq!(crate::v41_lane_members(1), 64);
