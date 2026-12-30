@@ -1094,18 +1094,17 @@ impl Recipe for MuseRecipe<'_> {
                 contract.components.push(component);
             }
         }
-        if self.gpus == 2 || self.drafter.is_some() {
-            // Pool the draft metadata, exchange words and idle slot with all fixed small GPU requests.
-            // Large media towers and Spark owners must not multiply the pool's selection domain.
-            let small = contract.components.iter().filter(|component| match &component.kind {
-                ComponentKind::Allocation { template, .. } => template.location.domain == Domain::Device
-                    && template.bytes <= SM120_SHARED_REQUEST_BYTES,
-                ComponentKind::AllocationGranularity(_) => true,
-                _ => false,
-            }).cloned().collect::<Vec<_>>();
-            contract.components.extend(pooled_small_request_selections(&small, &contract.variables,
-                contract.phase_order, self.maximum_pages)?);
-        }
+        // Even a single RTX without a drafter retains muse.combine. Pool all
+        // small device requests together so it shares backing with draft metadata.
+        // Large media towers and Spark owners must not multiply the pool's selection domain.
+        let small = contract.components.iter().filter(|component| match &component.kind {
+            ComponentKind::Allocation { template, .. } => template.location.domain == Domain::Device
+                && template.bytes <= SM120_SHARED_REQUEST_BYTES,
+            ComponentKind::AllocationGranularity(_) => true,
+            _ => false,
+        }).cloned().collect::<Vec<_>>();
+        contract.components.extend(pooled_small_request_selections(&small, &contract.variables,
+            contract.phase_order, self.maximum_pages)?);
         Ok(contract)
     }
 }
@@ -1717,28 +1716,21 @@ mod contract_tests {
 
     #[test]
     fn drafter_arena_contract_replaces_only_weights_and_preserves_chronology() {
-        use cuteafd_loader_plan::{draft_physical::GlmDflashConfig, draft_physical::GlmDflashPhysicalLayout, draft_physical::gqa_arena_requests, draft_representation::GlmDraftCapacity};
+        use cuteafd_loader_plan::{draft_physical::GlmDflashConfig, plan::testing};
         let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_plan::plan::testing::muse_spark_config()).unwrap();
         let config = serde_json::from_str(include_str!(
             "../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
         let draft_cfg = GlmDflashConfig::from_value(&config).unwrap();
         let base = super::super::drafter_inventory(&cfg, &config, 16, 16, cfg.vocab_size, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
+        let snapshot = tempfile::tempdir().unwrap();
+        std::fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        testing::write_safetensors(&snapshot.path().join("model.safetensors"), &draft_cfg.tensor_shapes()
+            .iter().map(|(name, shape)| testing::t(name, "BF16", shape)).collect::<Vec<_>>());
         for ranks in [1, 2] {
-            let mut draft = base.clone();
-            if ranks == 2 {
-                let capacity = GlmDraftCapacity::new(16, 16, draft.block).unwrap();
-                for rank in 0..2 {
-                    let physical = GlmDflashPhysicalLayout::new(&draft_cfg.for_tp(2).unwrap(),
-                        draft.representation, capacity, 188, 2,
-                        cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
-                    // Synthetic rank owners exercise the immutable/nonweight filter;
-                    // the installed fixture covers read_tp's real peer exclusions.
-                    draft.tp2.push(physical);
-                    if rank == 0 { draft.arena_requests.clear(); }
-                    draft.arena_requests.push(gqa_arena_requests(&draft_cfg, draft.representation, rank, 2).unwrap());
-                }
-            }
+            let draft = if ranks == 1 { base.clone() } else {
+                base.clone().with_tp2(snapshot.path(), &[188, 188], cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap()
+            };
             let off = EncoderPlacement { kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Off,
                 weights: 0, scratch: 0, replicas: vec![], reason: String::new(), shortfall: 0 };
             let prefill = PrefillShape { rows: 64, waves: 1 };
@@ -1780,6 +1772,7 @@ mod contract_tests {
             } else {
                 assert_eq!(requests, &[103_448_576, 103_448_576, 512]);
             }
+            let mut rounded_owners = 0;
             for rank in 0..ranks {
                 let gpu = if ranks == 1 { 1 } else { (1 - rank) as u8 };
                 let arena = draft.arena(rank, gpu).unwrap();
@@ -1791,6 +1784,18 @@ mod contract_tests {
                 assert_eq!(tail.backings, [GranularityBacking { backing: root.id.clone(), requests: vec![root.bytes] }]);
                 if ranks == 2 {
                     let layout = &draft.tp2[rank];
+                    // NVIDIA FP8 KV, 16 slots and sequences. Only the lead owns
+                    // the three Muse head requests. Neither count includes weights.
+                    let prefix = format!("muse.drafter.rank{rank}.");
+                    let count = facts.allocations.iter().filter(|owner| owner.location == root.location
+                        && owner.id.starts_with(&prefix)).count();
+                    let tail_bytes = facts.allocation_granularity.iter().filter(|owner| owner.id.starts_with(&prefix))
+                        .map(|owner| owner.bytes().unwrap()).sum::<u64>();
+                    if rank == 0 {
+                        assert_eq!((count + requests.len(), tail_bytes + draft_tail.bytes().unwrap()), (45, 17_072_128));
+                    } else {
+                        assert_eq!((count, tail_bytes), (32, 12_845_056));
+                    }
                     let weights = layout.weight_owners().map(|owner| owner.id.as_str()).collect::<std::collections::BTreeSet<_>>();
                     for owner in layout.owners() {
                         let id = format!("muse.drafter.rank{rank}.{}", owner.id);
@@ -1798,6 +1803,7 @@ mod contract_tests {
                         let tail = facts.allocation_granularity.iter().find(|o| o.id == format!("{id}.tail"));
                         let rounded = !weights.contains(owner.id.as_str()) && owner.location == Location::coordinator(0)
                             && owner.bytes > SM120_SHARED_REQUEST_BYTES && owner.bytes % (2 << 20) != 0;
+                        rounded_owners += usize::from(rounded);
                         assert_eq!(tail.is_some(), rounded, "{id}");
                         if let Some(tail) = tail {
                             assert_eq!((tail.location, tail.lifetime), (root.location, owner.lifetime));
@@ -1806,6 +1812,7 @@ mod contract_tests {
                     }
                 }
             }
+            assert_eq!(facts.allocation_granularity.len(), ranks + 1 + rounded_owners);
             let nonweights = facts.allocations.iter().find(|owner| owner.id == "muse.drafter").unwrap();
             assert_eq!(nonweights.bytes, draft.head_scratch + draft.runtime + if ranks == 1 {
                 draft.owned - draft.weights.0 + draft.scratch

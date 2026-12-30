@@ -956,14 +956,10 @@ fn check_drafter_admission(full: bool) {
     let arena = expected.arena(0, 1).unwrap();
     let arena_bytes = arena.bytes() as u64;
     let tail = arena_bytes.div_ceil(2 << 20) * (2 << 20) - arena_bytes;
-    let (mut requests, scratch) = cuteafd_loader_plan::draft_physical::draft_device_requests(
-        &config, 16, 16, &[u64::from(sms)], expected.representation, 2, cuteafd_core::GqaPlaneKvLayout::Fp8)
-        .unwrap().unwrap();
-    requests[0].extend(&scratch[0]);
-    requests[0].extend([202_112 * 512, 202_048 * 512, 512]);
-    assert_eq!(requests[0].iter().sum::<u64>(), nonweights);
-    let tail = tail + requests[0].iter().filter(|&&b| b > 1 << 20)
-        .map(|&b| b.div_ceil(2 << 20) * (2 << 20) - b).sum::<u64>();
+    // RadixArk BF16, FP8 rings, 188 SMs, padded head. Ten ring tails,
+    // activation, QKV, scratch and three logits planes round independently.
+    assert_eq!(nonweights, 1_045_408_448);
+    let tail = tail + 17_825_792;
     assert_eq!(expected.runtime, (16 * 8 * 4) as u64, "draft ids");
     assert_eq!(expected.head_scratch, (16 * 8 * (202_112 + 202_048) * 4) as u64);
     if full {
@@ -1009,10 +1005,20 @@ fn check_drafter_admission(full: bool) {
     assert_eq!(draft_device.items.iter().filter(|item| item.group == "Drafter").map(|item| item.bytes).sum::<u64>(), nonweights);
     let fixed = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
         .filter(|item| item.group != "full-layer KV (paged K+V records)").map(|item| item.bytes).sum::<u64>();
-    let pool = draft_device.items.iter().filter(|item| item.group.starts_with("sub-MiB request pool"))
-        .map(|item| item.bytes).sum::<u64>();
-    assert!(pool > 0 && pool < 2 << 20);
-    let charged = nonweights + arena_bytes + tail + pool;
+    use cuteafd_loader_placement::placement::planner::{SUB_MIB_POOL_GROUP, SM120_SHARED_REQUEST_BYTES};
+    let pool = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
+        .filter(|item| item.group.starts_with(SUB_MIB_POOL_GROUP)).map(|item| item.bytes).sum::<u64>();
+    let combine = device.items.iter().find(|item| item.group == "Muse Spark combine tables").unwrap().bytes;
+    // #20091 measured one combine allocation. The planner also reserves the
+    // 64-row selector output and device sampler from Warmup onward.
+    assert_eq!(combine, 99_648);
+    let sampler = cuteafd_core::target_sampler_allocations(64, cfg.vocab_size).unwrap().into_iter()
+        .filter(|owner| !owner.pinned && owner.bytes as u64 <= SM120_SHARED_REQUEST_BYTES)
+        .map(|owner| owner.bytes as u64).sum::<u64>();
+    let small = combine + 64 * 12 + sampler;
+    assert_eq!(pool(device), (2 << 20) - small);
+    assert_eq!(pool(draft_device), (4 << 20) - small - 2_075_328);
+    let charged = nonweights + arena_bytes + tail + pool(draft_device) - pool(device);
     assert_eq!(fixed(draft_device) - fixed(device), charged);
     let page_rows = crate::families::muse_spark::cache::PAGE_ROWS;
     let record_bytes = crate::families::muse_spark::cache::DEFAULT_KV.record_bytes(cfg.kv_heads, cfg.head_dim);
