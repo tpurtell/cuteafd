@@ -250,7 +250,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             let drafting = seeds;
             // The anchors' rows are known since the last commit: fetch them across the draft phase.
             let lane_rows = draft.borrow().as_deref().map_or(members.len(), DraftRuntime::lane_rows);
-            super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, lane_rows, None);
+            let backend = V41Verify::new(|batch| requests.borrow().prefetch_decode(lane, lane_rows, batch));
+            super::prefetch_anchors(&backend, &active.borrow(), &members);
             let (drafted, draft_us) = if drafting.is_empty() { (Vec::new(), 0) } else { loop {
                 let proposed = {
                     let mut draft = draft.borrow_mut();
@@ -269,8 +270,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             } };
             let mut inputs = drafted;
             let round_meta = super::capture_round_meta(&active.borrow(), &members);
-            let shaped = shape_inputs(draft.borrow_mut().as_deref_mut(), &active.borrow(), &members, &mut inputs,
-                V41Verify::new(|batch| requests.borrow().prefetch_decode(lane, lane_rows, batch)))?;
+            let shaped = shape_inputs(draft.borrow_mut().as_deref_mut(), &active.borrow(), &members, &mut inputs, backend)?;
             let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
             let shared = active.borrow().iter().flatten().any(|r| r.lane() != lane);
             let (inputs, mut batch, capture) = {

@@ -759,7 +759,7 @@ mod tests {
         assert!(include_str!("../qwen/scheduler.rs").contains("Compiler::with_vocab("));
 
         let v41_src = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
-        let v41_shape = v41_src.split_once("\npub(super) fn shape_inputs<").unwrap().1
+        let v41_shape = v41_src.split_once("\nfn verify_members<").unwrap().1
             .split_once("\npub(super) fn record_v41_constrained_round").unwrap().0;
         assert!(v41_shape.contains("request.constraint.as_ref()"), "deepseek_v41 shape_inputs must pass constraint");
         assert!(v41_shape.contains("None => Ok(plan_verification("), "anchor-only rounds use the same scheduler");

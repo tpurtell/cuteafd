@@ -5049,9 +5049,9 @@ pub fn bounded_hint_members<'t>(members: &[(&'t [u32], &'t [u32])], cap: usize)
     }).collect()
 }
 
-fn prefetch_anchors<'a, 't, B: Backend<'a>>(engine: &B, members: impl Iterator<Item = (&'t [u32], &'t u32)>) {
+pub fn prefetch_anchors<'a, 't>(engine: &impl VerifyBackend<'a>, members: impl Iterator<Item = (&'t [u32], &'t u32)>) {
     let batch: Vec<_> = members.filter_map(|(history, anchor)| decode_hint(history, std::slice::from_ref(anchor))).collect();
-    if !batch.is_empty() { engine.prefetch_decode(&batch); }
+    if !batch.is_empty() { engine.on_draft_tokens(&batch); }
 }
 
 /// Facts needed between the neural pass and target execution. The history
@@ -5133,7 +5133,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     // Boundary 1: reserve.round already filtered the live cohort. Submit
     // every surviving anchor before drafting, when a member joined/resumed.
     if prefetch_new_anchors {
-        prefetch_anchors(engine, active.iter().filter(|a| !a.job.events.is_closed())
+        prefetch_anchors(&engine, active.iter().filter(|a| !a.job.events.is_closed())
             .map(|a| (a.history.as_slice(), &a.next)));
     }
     // Option C3 (`#1520` Step 4, Decision #455): pin the active resident-expert map snapshot
@@ -5211,9 +5211,10 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
     }).collect();
     let mut sequences = proposals;
+    let has_policy = shared.is_some();
     let members = active.iter().map(|a| VerifyMember {
         id: a.ticket.id(), anchor: a.next, history: &a.history,
-        head: engine.draft_head(&a.draft), greedy: a.job.sampling.is_greedy(),
+        head: if has_policy { engine.draft_head(&a.draft) } else { None }, greedy: a.job.sampling.is_greedy(),
         constraint: a.constraint.as_ref(), draft_cap: DraftLength::page_clamp(bms, a.placement.len()),
         live: !a.job.events.is_closed(),
     });
@@ -5375,7 +5376,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     lane.stats.accepted_drafts += outcomes.iter().map(|o| o.accepted as u64).sum::<u64>();
     // Boundary 3: each surviving request ended emission at its next correction
     // or bonus token. Read the next cohort while committing and drafting.
-    prefetch_anchors(engine, active.iter().zip(&finished)
+    prefetch_anchors(&engine, active.iter().zip(&finished)
         .filter(|(a, done)| !**done && !a.job.events.is_closed())
         .map(|(a, _)| (a.history.as_slice(), &a.next)));
     let (emit_us, commit_timer) = (console::us(emit_timer), Instant::now());

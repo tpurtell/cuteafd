@@ -2627,24 +2627,14 @@ fn start_admission_lookahead(requests: &mut Requests<'_>, lease: CacheLease, pro
     if let Err(error) = result { tracing::warn!(%error, "Engram look-ahead not started; rows load on demand"); }
 }
 
-/// Build the same anchor and shaped-verify hints as the shared scheduler.
-/// Replacing an unstarted anchor batch requires retaining every live anchor.
-fn decode_hints<'t>(active: &'t [Option<Active<'_>>], members: &[usize],
-    inputs: Option<&'t [Vec<u32>]>) -> Vec<(&'t [u32], &'t [u32])> {
-    members.iter().enumerate().filter_map(|(i, &slot)| {
-        let r = active[slot].as_ref()?;
-        if r.finished || r.job.events.is_closed() { return None; }
-        let rows = inputs.map_or_else(|| std::slice::from_ref(&r.anchor), |batch| batch[i].as_slice());
-        crate::shared::qwen::scheduler::decode_hint(&r.tokens, rows)
-    }).collect()
-}
-
-pub(super) fn prefetch_drafts(lane: usize, requests: &Requests<'_>, active: &[Option<Active<'_>>], members: &[usize],
-    lane_rows: usize, inputs: Option<&[Vec<u32>]>) {
-    // An anchor-only round already submitted these rows before drafting.
-    if inputs.is_some_and(|rows| rows.iter().all(|r| r.len() <= 1)) { return; }
-    let hints = decode_hints(active, members, inputs);
-    if !hints.is_empty() { requests.prefetch_decode(lane, lane_rows, &hints); }
+/// The first hint crosses the dSpark pass. Only a settled speculative
+/// batch may replace it in the shared planner.
+fn prefetch_anchors<'a>(backend: &impl VerifyBackend<'a>, active: &[Option<Active<'_>>], members: &[usize]) {
+    crate::shared::qwen::scheduler::prefetch_anchors(backend, members.iter().filter_map(|&slot| {
+        let request = active[slot].as_ref()?;
+        if request.finished || request.job.events.is_closed() { return None; }
+        Some((request.tokens.as_slice(), &request.anchor))
+    }));
 }
 
 fn validate_proposals(active: &[Option<Active<'_>>], members: &[usize], inputs: &[Vec<u32>]) -> Result<()> {
@@ -2689,6 +2679,19 @@ impl<F: Fn(&[(&[u32], &[u32])])> VerifyBackend<'_> for V41Verify<F> {
     fn on_draft_tokens(&self, members: &[(&[u32], &[u32])]) { (self.0)(members); }
 }
 
+fn verify_members<'r, 'a: 'r>(active: &'r [Option<Active<'a>>], members: &'r [usize])
+    -> impl ExactSizeIterator<Item = VerifyMember<'r, 'a>> + Clone {
+    members.iter().map(move |&slot| {
+        let request = active[slot].as_ref().unwrap();
+        VerifyMember {
+            id: request.id(), anchor: request.anchor, history: &request.tokens, head: None,
+            greedy: request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe),
+            constraint: request.constraint.as_ref(), draft_cap: usize::MAX,
+            live: !request.finished && !request.job.events.is_closed(),
+        }
+    })
+}
+
 pub(super) fn shape_inputs<'a, C: DraftChain<'a>>(
     draft: Option<&mut DraftRuntime<'_, 'a, C>>,
     active: &[Option<Active<'_>>], members: &[usize], inputs: &mut [Vec<u32>],
@@ -2704,15 +2707,7 @@ pub(super) fn shape_inputs<'a, C: DraftChain<'a>>(
         }
         if crate::shared::probe::no_speculation(&request.job.probe) { input.clear(); }
     }
-    let lane = members.iter().map(|&slot| {
-        let request = active[slot].as_ref().unwrap();
-        VerifyMember {
-            id: request.id(), anchor: request.anchor, history: &request.tokens, head: None,
-            greedy: request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe),
-            constraint: request.constraint.as_ref(), draft_cap: usize::MAX,
-            live: !request.finished && !request.job.events.is_closed(),
-        }
-    });
+    let lane = verify_members(active, members);
     match draft {
         Some(draft) => draft.shape(backend, lane, inputs),
         None => Ok(plan_verification(backend, None, members.len(), None, lane, inputs)?.0),
@@ -2812,7 +2807,8 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     let draft_start = Instant::now();
     // The anchors' rows are known since the last commit: fetch them across the draft phase.
     let lane_rows = draft.as_deref().map_or(members.len(), DraftRuntime::lane_rows);
-    prefetch_drafts(lane, requests, active, members, lane_rows, None);
+    let backend = V41Verify::new(|batch| requests.prefetch_decode(lane, lane_rows, batch));
+    prefetch_anchors(&backend, active, members);
     let mut inputs = if let Some(draft) = draft.as_deref_mut() {
         match draft.propose(lane, &seeds) {
             Ok(inputs) => inputs,
@@ -2821,8 +2817,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             Err(error) => draft.anchor_fallback(lane, &seeds, &error)?,
         }
     } else { seeds.iter().map(|r| vec![r.1]).collect() };
-    let shaped = shape_inputs(draft.as_deref_mut(), active, members, &mut inputs,
-        V41Verify::new(|batch| requests.prefetch_decode(lane, lane_rows, batch)))?;
+    let shaped = shape_inputs(draft.as_deref_mut(), active, members, &mut inputs, backend)?;
     let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
     let draft_us = draft_start.elapsed().as_micros() as u64;
     let prepare_start = Instant::now();
@@ -5379,7 +5374,7 @@ mod loop_abort_tests {
     /// - `min_tokens` / `ignore_eos` + stop-only masks
     /// - mixed constrained/unconstrained C4 batch under tight `DECODE_ROWS` budget
     /// - finishing-frontier cached mask reuse (`round.plan.mask[frontier]`)
-    /// - pre-truncation `console::Proposal` capture & Engram `prefetch_drafts` ordering after truncation.
+    /// - pre-truncation `console::Proposal` capture & post-truncation verification inputs.
     #[test]
     fn v41_constrained_spec_matches_decode_bitwise_greedy_sampled_mixed_c4_and_frontier_reuse() {
         let dir = byte_tokenizer();
@@ -5470,7 +5465,7 @@ mod loop_abort_tests {
                     break;
                 }
                 // Deterministic drafts covering accept-0, partial-accept, full-accept+bonus, and k=0 collapse!
-                let mut raw_drafts: Vec<Vec<u32>> = members
+                let mut inputs: Vec<Vec<u32>> = members
                     .iter()
                     .map(|&slot| {
                         if !drafts_on {
@@ -5491,7 +5486,7 @@ mod loop_abort_tests {
                     })
                     .collect();
 
-                let shaped = if let Some(policy) = policy.as_mut() {
+                if let Some(policy) = policy.as_mut() {
                     let plan_reqs: Vec<(u64, usize)> = members
                         .iter()
                         .map(|&s| {
@@ -5500,31 +5495,16 @@ mod loop_abort_tests {
                         })
                         .collect();
                     let _depths = policy.plan(&plan_reqs, 10); // tight DECODE_ROWS = 10 across C4!
-                    let mut props: Vec<_> = members
-                        .iter()
-                        .zip(raw_drafts.iter_mut())
-                        .map(|(&s, toks)| {
-                            let r = active[s].as_ref().unwrap();
-                            crate::shared::draft::history::Proposal {
-                                id: r.id(),
-                                tokens: toks,
-                                head: None,
-                                history: &r.tokens,
-                                greedy: r.job.sampling.is_greedy(),
-                                constraint: r.constraint.as_ref(),
-                            }
-                        })
-                        .collect();
-                    policy.shape(&mut props, 10)
-                } else {
-                    crate::shared::draft::history::ShapedRound::empty(members.len())
-                };
-
-                let inputs: Vec<Vec<u32>> = members
-                    .iter()
-                    .zip(&raw_drafts)
-                    .map(|(&s, d)| std::iter::once(active[s].as_ref().unwrap().anchor).chain(d.iter().copied()).collect())
-                    .collect();
+                }
+                let hinted = std::cell::RefCell::new(Vec::new());
+                let backend = V41Verify::new(|batch| {
+                    *hinted.borrow_mut() = batch.iter().map(|(_, rows)| rows.to_vec()).collect::<Vec<_>>();
+                });
+                let (shaped, spec) = plan_verification(backend, policy.as_mut(), 10, None,
+                    verify_members(&active, &members), &mut inputs).unwrap();
+                assert!(inputs.iter().map(Vec::len).sum::<usize>() <= 10);
+                if spec { assert_eq!(hinted.into_inner(), inputs); }
+                else { assert!(hinted.into_inner().is_empty()); }
 
                 // Verify pre-truncation console Proposal preserves raw draft counts even after trim.
                 if drafts_on && round_idx == 0 {
@@ -5642,7 +5622,6 @@ mod loop_abort_tests {
             assert_eq!(on[1].1, InferenceFinishReason::Length);
             assert!(!on[1].2, "slot 1 finished grammar must be dropped");
         }
-
     }
 
     #[test]
@@ -5657,26 +5636,28 @@ mod loop_abort_tests {
         let mut slots = [Some(a), Some(b)];
         let members = [1, 0];
         let mut inputs = [vec![68], vec![65, 66, 70]];
-        let anchors = decode_hints(&slots, &members, None);
-        assert_eq!(anchors, [(&[][..], &[68][..]), (&[7, 8, 9][..], &[65][..])]);
-        let issued = std::cell::Cell::new(false);
-        shape_inputs::<crate::families::deepseek_v41::v41_experts::dspark::DsparkChain<'_, '_>>(
-            None, &slots, &members, &mut inputs, V41Verify::new(|batch| {
-                assert!(!issued.replace(true));
-                assert_eq!(batch, [anchors[0], (anchors[1].0, &[65, 66][..])]);
-            })).unwrap();
-        assert!(issued.get());
+        let issued = std::cell::RefCell::new(Vec::new());
+        let backend = || V41Verify::new(|batch| {
+            issued.borrow_mut().push(batch.iter().map(|(prefix, rows)| (prefix.to_vec(), rows.to_vec())).collect::<Vec<_>>());
+        });
+        prefetch_anchors(&backend(), &slots, &members);
+        type Chain<'a> = crate::families::deepseek_v41::v41_experts::dspark::DsparkChain<'a, 'a>;
+        let shaped = shape_inputs::<Chain<'_>>(None, &slots, &members, &mut inputs, backend()).unwrap();
+        assert_eq!(shaped.pre_truncation[1], [66, 70]);
         assert_eq!(inputs[1], [65, 66]);
-        let shaped = decode_hints(&slots, &members, Some(&inputs));
-        assert_eq!(shaped, [anchors[0], (anchors[1].0, &[65, 66][..])]);
-
         drop(rx_b);
-        assert_eq!(decode_hints(&slots, &members, Some(&inputs)), [shaped[1]]);
+        shape_inputs::<Chain<'_>>(None, &slots, &members, &mut inputs, backend()).unwrap();
         let (mut c, _rx_c) = active(&dir, 8, shipped());
         c.emit(&[77, 78]).unwrap();
         slots[1] = Some(c);
         slots[0].as_mut().unwrap().finished = true;
-        assert_eq!(decode_hints(&slots, &members, None), [(&[77][..], &[78][..])]);
+        prefetch_anchors(&backend(), &slots, &members);
+        assert_eq!(issued.into_inner(), [
+            vec![(vec![], vec![68]), (vec![7, 8, 9], vec![65])],
+            vec![(vec![], vec![68]), (vec![7, 8, 9], vec![65, 66])],
+            vec![(vec![7, 8, 9], vec![65, 66])],
+            vec![(vec![77], vec![78])],
+        ]);
     }
 
     #[test]
