@@ -140,9 +140,9 @@ pub const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_sparse_gqa_m64",
 ];
 
-const LIVE_CORE_SCHEMA: &str = "qwen4moe.union-core-receipt.v3";
+pub(super) const LIVE_CORE_SCHEMA: &str = "qwen4moe.union-core-receipt.v3";
 
-fn live_names(layout: GqaRowServingLayout, capacity: usize) -> BTreeSet<String> {
+pub(super) fn live_names(layout: GqaRowServingLayout, capacity: usize) -> BTreeSet<String> {
     let suffix = layout.program_suffix();
     ["hc_pre".to_owned(), "hc_post_pre".into(), "hc_post".into(), "hc_normed".into(), "ple_fp8".into(), "index_expand".into(),
         format!("attn_post_c{suffix}"), format!("sparse_gqa{suffix}_m{capacity}"),

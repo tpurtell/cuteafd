@@ -591,11 +591,19 @@ impl<'a> Qwen4Engine<'a> {
                     };
                     let done = &w.streams[streams ^ 1];
                     let enter_ple = |ple_rows: Scalar| if ple { self.ple(w, done, self.half_layer(0, next), ple_rows, tables.spec) } else { Ok(()) };
-                    if graphs && (ple || head) {
+                    // Under bucketed decode (`live_bucket.is_some()`), the final post (`next == layers`,
+                    // `ple == false`) omits `head`/`select_greedy` (which run eagerly right after
+                    // `heads_layers`), leaving only 1-2 launches (`heads_add` + `hc_post`) that CUDA's
+                    // minimum-node guard rejects as `permanently_eager`. Bypass `replay_layer` for that
+                    // final post (matching `decode_graphed`'s `index == layers.len() && key.live` bypass)
+                    // and launch exact-row `post(rows, t)` eagerly; both `combine.sum` and `hc_post` are
+                    // row-independent and bitwise identical across live counts.
+                    if graphs && (ple || (head && live_bucket.is_none())) {
                         return run(w, Part::Finish, next, &|| {
                             post(seg_rows, seg_count)?;
                             enter_ple(seg_rows)?;
-                            if next < layers || live_bucket.is_some() { return Ok(()); }
+                            if next < layers { return Ok(()); }
+                            debug_assert!(live_bucket.is_none());
                             self.head(w, done, t, rows, t)?;
                             self.select_greedy(w, t)
                         });
@@ -2772,10 +2780,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Regression for #52642 [IMPORTANT 1] & #1630: `configure_graph_cache` for Qwen4 MoE `heads`
-    /// must resolve through admitted `moe_graph_reserves` (140 MiB/rank bucketed, 372/362 MiB
-    /// measured exact-row, or admitted trial cap), never FlashNext's `qwen_heads_resolve_reserve`
-    /// (164 MiB), and must enforce identical trial-ticket / census-owner checks to whole-layer MoE.
+    /// Regression for #52642 [IMPORTANT 1], #1630 & #1679: `configure_graph_cache` for Qwen4 MoE
+    /// `heads` must resolve through admitted `moe_graph_reserves` (156 MiB/rank baseline bucketed,
+    /// scaling cleanly at 32K/1M, 372/362 MiB measured exact-row, or admitted trial cap), never
+    /// FlashNext's `qwen_heads_resolve_reserve` (164 MiB), and must enforce identical trial-ticket
+    /// / census-owner checks to whole-layer MoE.
     #[test]
     fn qwen4_moe_head_split_graph_cache_uses_admitted_moe_reserves_and_trial_caps() -> Result<()> {
         use crate::families::qwen4::graph_census::{CensusOwner, LiveTrialTicket};
@@ -2834,16 +2843,33 @@ pub(super) mod tests {
             let err = engine.configure_graph_cache().unwrap_err();
             assert!(err.to_string().contains("admitted graph working-set reserves"), "{err:#}");
 
-            // 2. Bucketed (On): exact admitted live reserve (140 MiB/rank, NOT FlashNext 164 MiB).
+            // 2. Bucketed (On): exact admitted live reserve (156 MiB/rank at baseline with 24 MiB
+            //    headroom, scaling to 212/216 MiB at 32K and 280/284 MiB at 1M, NOT FlashNext 164 MiB).
             let baseline = Qwen4MoeHeadsGraphInputs::MEASURED_BASELINE;
             let live_reserves = [0, 1]
                 .map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, true, baseline).unwrap())
                 .to_vec();
-            assert_eq!(live_reserves[0].bytes, 140 << 20);
+            assert_eq!(live_reserves[0].bytes, 156 << 20);
+            assert_eq!(live_reserves[0].growth_headroom, Some(24 << 20));
             engine.moe_graph_reserves = Some(live_reserves);
             engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
             assert!(engine.bucketed);
-            assert_eq!(engine.configure_graph_cache()?, vec![140 << 20, 140 << 20]);
+            assert_eq!(engine.configure_graph_cache()?, vec![156 << 20, 156 << 20]);
+            drop(engine);
+
+            let mut engine = fresh_engine()?;
+            let live_32k_inputs = Qwen4MoeHeadsGraphInputs {
+                sequences: 16,
+                max_context_tokens: 32_768,
+                ..baseline
+            };
+            let live_32k = [0, 1]
+                .map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, true, live_32k_inputs).unwrap())
+                .to_vec();
+            engine.moe_graph_reserves = Some(live_32k);
+            engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
+            assert!(engine.bucketed);
+            assert_eq!(engine.configure_graph_cache()?, vec![212 << 20, 216 << 20]);
             drop(engine);
 
             // 3. Exact (Off): exact admitted exact-row reserve (372/362 MiB at measured baseline,
@@ -2918,11 +2944,13 @@ pub(super) mod tests {
         })
     }
 
-    /// Regression for OCR #5516 [IMPORTANT 1a]: real graphed bucketed decode step on Qwen4 MoE
-    /// `heads` (`configure_buckets(On)`, `graphs = true`, padded `tables.header`) launching
-    /// `qwen4moe2_*_live` with `live_rows_ptr`, exercising `heads_add -> sum_live` bounded to
-    /// `*live_rows_ptr`, capturing & replaying `Part::Finish`, and running eager `qwen4moe_head`
-    /// + `select_greedy` outside the graph.
+    /// Regression for OCR #5516 [IMPORTANT 1a] & #1679 Step 3: real graphed bucketed decode step on
+    /// Qwen4 MoE `heads` (`configure_buckets(On)`, `graphs = true`, padded `tables.header`)
+    /// launching `qwen4moe2_*_live` with `live_rows_ptr`, exercising `heads_add -> sum_live`
+    /// bounded to `*live_rows_ptr`, capturing & replaying `Part::Finish` at PLE layer 1, cleanly
+    /// bypassing `replay_layer` for the 2-node final `Part::Finish` (`segment == layers`) to run
+    /// exact-row `heads_add` + `qwen4moe_hc_post` eagerly with zero `permanently_eager` misses,
+    /// and running eager `qwen4moe_head` + `select_greedy` outside the graph.
     #[test]
     fn qwen4_moe_head_split_graphed_live_decode_launches_live_twins_sum_live_and_eager_head() -> Result<()> {
         use crate::shared::decode_graph::DecodeGraphBuckets;
@@ -3016,7 +3044,7 @@ pub(super) mod tests {
             );
             engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
             assert!(engine.bucketed);
-            assert_eq!(engine.configure_graph_cache()?, vec![140 << 20, 140 << 20]);
+            assert_eq!(engine.configure_graph_cache()?, vec![156 << 20, 156 << 20]);
             fixture.configure_capture_nodes(&library, 8)?;
             engine.warm_decode_graphs(DECODE_ROWS, false)?;
             Ok(())
@@ -3102,13 +3130,34 @@ pub(super) mod tests {
                 );
             }
         }
-        // Eager `qwen4moe_head` runs ONCE on GPU 0 outside capture at exact live_rows = 5 (never `qwen4moe_head_live`).
+        // Eager `qwen4moe_hc_post` (final `Part::Finish` at `segment == LAYERS` bypassing
+        // `replay_layer` when `live_bucket.is_some()`, #1679 Step 3) and `qwen4moe_head` each run
+        // ONCE on GPU 0 outside capture at exact live_rows = 5 (never `qwen4moe_head_live`).
+        let post1: Vec<_> = launches1.iter()
+            .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_hc_post"))
+            .collect();
+        assert_eq!(post1.len(), 1, "expected exactly 1 eager qwen4moe_hc_post launch for final Part::Finish on step 1");
+        assert_eq!((post1[0].device, post1[0].scalars[0]), (0, 5));
+        let post_live1: Vec<_> = launches1.iter()
+            .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_hc_post_live"))
+            .collect();
+        assert_eq!(post_live1.len(), 1, "qwen4moe_hc_post_live must capture only PLE Part::Finish (layer 1), not final segment={LAYERS}");
         assert!(!names1.contains(&"qwen4moe_head_live"), "head must run eagerly outside graph capture");
         let head1: Vec<_> = launches1.iter()
             .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_head"))
             .collect();
         assert_eq!(head1.len(), 1, "expected exactly 1 eager qwen4moe_head launch on step 1");
         assert_eq!((head1[0].device, head1[0].scalars[0]), (0, 5));
+        // GPU 0 bank must hold ONLY 4 Attention + 4 Ffn + 1 PLE Finish = 9 keys (NO final
+        // `Part::Finish` key at `segment == LAYERS`), and GPU 1 holds 4 Attention + 4 Ffn = 8 keys.
+        {
+            let banks = engine.graphs.borrow();
+            assert_eq!(banks[0].len(), LAYERS * 2 + 1, "GPU 0 live bank must omit final Part::Finish at segment={LAYERS}");
+            assert_eq!(banks[1].len(), LAYERS * 2, "GPU 1 live bank must hold Attention + Ffn only");
+            let skipped_finish = GraphKey::for_segment(LAYERS, None, 5, Some(8), false, false, [0; 3]);
+            let skipped_finish = GraphKey { part: Part::Finish, ..skipped_finish };
+            assert!(!banks[0].contains(&skipped_finish), "final live Part::Finish key must bypass replay_layer");
+        }
 
         // Verify `heads_add` actually executed `sum_live` bounded to live = 5 rows (5 * hidden * 2 B),
         // NOT padded bucket_rows = 8 (8 * hidden * 2 B)!
@@ -3148,6 +3197,15 @@ pub(super) mod tests {
         let launches2 = fixture.program_launches(&library)?;
         for launch in &launches2 { check_pointers(&fixture, &library, &entries[launch.index as usize], launch)?; }
         recorded.add(&launches2)?;
+        let post2: Vec<_> = launches2.iter()
+            .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_hc_post"))
+            .collect();
+        assert_eq!(post2.len(), 1, "expected 1 eager qwen4moe_hc_post launch for final Part::Finish on replayed step 2");
+        assert_eq!((post2[0].device, post2[0].scalars[0]), (0, 6));
+        assert!(
+            launches2.iter().all(|l| entries[l.index as usize]["name"].as_str() != Some("qwen4moe_hc_post_live")),
+            "PLE Part::Finish (layer 1) must replay from cached graph on step 2 without relaunching qwen4moe_hc_post_live"
+        );
         let head2: Vec<_> = launches2.iter()
             .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_head"))
             .collect();
@@ -3160,8 +3218,21 @@ pub(super) mod tests {
                 "step 2 GPU {rank} index_metadata header at header_ptrs[{rank}] must update live 5 -> 6 with bucket=8"
             );
         }
-        // Note: on replayed steps, `heads_add` executes inside the captured graph so `last_sums`
-        // only records eager host sums (verify updated live_rows header = 6 + non-zero graph launches + exact eager head = 6).
+        // Step 2 replays layers 0..LAYERS + PLE Part::Finish from cached graphs, while the bypassed
+        // final Part::Finish runs eager `heads_add` (`combine.sum`) bounded to exact live = 6 rows.
+        let step2_delta_sums: Vec<_> = recorded.last_sums.iter()
+            .filter(|s| delta_ptrs.contains(&s.output.0))
+            .collect();
+        assert_eq!(step2_delta_sums.len(), 1, "step 2 must run exactly 1 eager heads_add for bypassed final Part::Finish: {step2_delta_sums:?}");
+        assert_eq!(step2_delta_sums[0].output, (delta_ptrs[0], 6 * cfg.hidden * 2));
+        // Bypassing final Part::Finish emits zero missing_variants for `live=true ... head=true`.
+        assert!(
+            crate::shared::decode_graph::missing_variants().iter().all(|v| {
+                !(v.family == "qwen4_moe" && v.shape.contains("live=true") && v.shape.contains("head=true"))
+            }),
+            "final live Part::Finish bypass must record zero eager missing_variants: {:?}",
+            crate::shared::decode_graph::missing_variants()
+        );
 
         order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
         host_kernels::trace_sums(None);
@@ -3387,8 +3458,8 @@ pub(super) mod tests {
     fn qwen4_moe_heads_exact_key_count_matches_real_graph_key_heads() {
         use cuteafd_engine::reserve::{Demand, KvReserve, Ledger, Lease, ReserveConfig, Room};
         use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::{
-            qwen4_moe_heads_exact_key_count, qwen4_moe_heads_short_stride_rungs,
-            Qwen4MoeHeadsGraphInputs,
+            qwen4_moe_heads_exact_key_count, qwen4_moe_heads_live_key_count,
+            qwen4_moe_heads_short_stride_rungs, Qwen4MoeHeadsGraphInputs,
         };
         use std::collections::BTreeSet;
 
@@ -3654,6 +3725,56 @@ pub(super) mod tests {
                             planned,
                             "real GraphKey::heads mismatch at rank={rank} C={sequences} drafts={drafts} ctx={max_context} chunk={chunk}"
                         );
+
+                        // Also prove `qwen4_moe_heads_live_key_count` equals the exact bucketed
+                        // `BTreeSet<GraphKey>` produced by real `GraphKey::heads` + real
+                        // `decode_graph_bucket` (with final `Part::Finish` at `segment == TOTAL_LAYERS`
+                        // omitted because `live_bucket.is_some()` bypasses `replay_layer`, #1679).
+                        let mut live_row_specs: BTreeSet<(usize, bool)> = (1..=sequences)
+                            .map(|r| (cuteafd_loader_qwen4::families::qwen4::decode_graph_bucket(r, DECODE_ROWS).unwrap(), false))
+                            .collect();
+                        if drafts {
+                            for anchors in 1..=sequences {
+                                for rows in (anchors + 1)..=DECODE_ROWS {
+                                    let bucket = cuteafd_loader_qwen4::families::qwen4::decode_graph_bucket(rows, DECODE_ROWS).unwrap();
+                                    live_row_specs.insert((bucket, true));
+                                }
+                            }
+                        }
+                        let mut live_keys: BTreeSet<GraphKey> = BTreeSet::new();
+                        for &(bucket, spec) in &live_row_specs {
+                            for &(long, page_stride, pool_stride) in &stride_geometries {
+                                let tables = StepTables {
+                                    decode: true,
+                                    spec,
+                                    long,
+                                    page_width: page_stride,
+                                    page_stride,
+                                    pool_stride,
+                                    header: Some(cuteafd_ffi::DecodeStepHeader {
+                                        live_rows: bucket as u32,
+                                        bucket_rows: bucket as u32,
+                                        flags: if spec { cuteafd_ffi::DECODE_STEP_FLAG_SPEC } else { 0 },
+                                        stripe2_live_rows: 0,
+                                    }),
+                                    ..Default::default()
+                                };
+                                for layer in 0..TOTAL_LAYERS {
+                                    let attn = Some(attention(layer));
+                                    live_keys.insert(GraphKey::heads(Part::Attention, layer, bucket, attn, &tables));
+                                    live_keys.insert(GraphKey::heads(Part::Ffn, layer, bucket, attn, &tables));
+                                    if rank == 0 && layer + 1 == 1 {
+                                        live_keys.insert(GraphKey::heads(Part::Finish, 1, bucket, Some(attention(1)), &tables));
+                                    }
+                                }
+                            }
+                        }
+                        let planned_live = qwen4_moe_heads_live_key_count(rank, inputs).unwrap();
+                        assert_eq!(
+                            live_keys.len() as u64,
+                            planned_live,
+                            "real live GraphKey::heads mismatch at rank={rank} C={sequences} drafts={drafts} ctx={max_context} chunk={chunk}"
+                        );
                     }
                 }
             }
@@ -3827,6 +3948,106 @@ pub(super) mod tests {
                 assert!(!engine.bucketed);
                 let runtime = engine.configure_graph_cache()?;
                 assert_eq!(runtime, admitted, "planner vs runtime mismatch at C={sequences} ctx={ctx} mtp={mtp}");
+            }
+
+            // Explicit `DECODE_GRAPH_BUCKETS=on` (`live_core = true`, #1679): verify planner <->
+            // runtime reserve agreement across 4K, 32K, 64K, and 1M contexts, C=8/16/32/64,
+            // plain/MTP, and custom `KV_DECODE_RESERVE_CHUNK`, with `growth_headroom = 24 MiB`.
+            for (sequences, ctx, chunk, mtp, exp_mib) in [
+                (8u32, 4_096u64, default_chunk, false, [156u64, 156]),
+                (16, 4_096, default_chunk, true, [156, 156]),
+                (16, 32_768, default_chunk, false, [156, 156]),
+                (16, 32_768, 1_024, true, [172, 174]),
+                (16, 32_768, default_chunk, true, [212, 216]),
+                (16, 65_536, 32_768, true, [240, 242]),
+                (16, 1_048_576, default_chunk, true, [280, 284]),
+                (32, 32_768, default_chunk, true, [240, 242]),
+                (64, 1_048_576, default_chunk, true, [358, 364]),
+            ] {
+                let mut s = Shape {
+                    embedding_home: cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0),
+                    attention: AttentionPlacement::Heads,
+                    rtx: 2,
+                    sparks: 0,
+                    onboard: Some(40),
+                    mtp,
+                    mtp_on_sparks: false,
+                    graphs: true,
+                    live_core: false,
+                    prefill_rows: 4096,
+                    prefill_waves: 1,
+                    decode_rows: DECODE_ROWS,
+                    separate_prefill_slot: true,
+                    context_pin: Some(ctx),
+                    sequences,
+                    retained_marks: 4,
+                    mark_ring_bytes: 0,
+                    pool_pin: None,
+                    resident_weight_limit: None,
+                    host_cache_bytes: Some(0),
+                    mount_mode: MountMode::DirectMount,
+                    kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                    decode_reserve_chunk: chunk,
+                };
+                model.resolve_live_core(&mut s, BucketsMode::On, true, true, false, &expert, &core)?;
+                assert!(s.live_core, "explicit on must enable live_core");
+                let plan = QwenMoe::new(&model, &s, make_budgets(), &expert, &core, vec![0, 0], BlasHead::TensorLt)?;
+                let solved = plan.admit()?;
+                let exec = plan.execution(&solved)?;
+                let admitted: Vec<u64> = exec.graph_reserves.iter().map(|r| r.bytes).collect();
+                assert_eq!(admitted, vec![exp_mib[0] << 20, exp_mib[1] << 20], "live C={sequences} ctx={ctx} chunk={chunk} mtp={mtp}");
+                assert!(exec.graph_reserves.iter().all(|r| r.growth_headroom == Some(24 << 20)));
+
+                let halves = |rank: usize| {
+                    (0..LAYERS)
+                        .map(|layer| Qwen4Layer::stand_in(devices[rank], cfg.attention[layer], true))
+                        .collect::<Result<Vec<_>>>()
+                };
+                let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
+                let weights = Qwen4Weights {
+                    layers: halves(0)?,
+                    peer_layers: halves(1)?,
+                    mixer: [one(0)?, one(0)?, one(0)?],
+                    head: Qwen4Head::Bf16(one(0)?),
+                    mtp: None,
+                };
+                let source = crate::shared::token_io::EmbedSource {
+                    path: embed_path.clone(),
+                    offset: 0,
+                    vocab: cfg.vocab_size,
+                    hidden: cfg.hidden,
+                    snapshot: None,
+                    tensor_name: "embedding".into(),
+                };
+                let (embedding, ()) = devices[0].run(|| {
+                    TokenEmbedding::load(&library, source, crate::shared::token_io::EmbedPlacement::Gpu, || Ok(()))
+                })?;
+                let ranks = [
+                    (devices[0], &programs[0], Rc::clone(&streams[0])),
+                    (devices[1], &programs[1], Rc::clone(&streams[1])),
+                ];
+                let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+                    &library,
+                    cfg.clone(),
+                    weights,
+                    None,
+                    &[],
+                    &ranks,
+                    ctx as usize,
+                    PREFILL,
+                    None,
+                    128,
+                    SLOTS,
+                    DECODE_ROWS,
+                    cuteafd_core::GqaRowServingLayout::Fp8,
+                    embedding,
+                )?;
+                engine.use_graphs = true;
+                engine.moe_graph_reserves = Some(exec.graph_reserves);
+                engine.configure_buckets(DecodeGraphBuckets::On, s.live_core, None)?;
+                assert!(engine.bucketed);
+                let runtime = engine.configure_graph_cache()?;
+                assert_eq!(runtime, admitted, "live planner vs runtime mismatch at C={sequences} ctx={ctx} mtp={mtp}");
             }
             Ok(())
         })

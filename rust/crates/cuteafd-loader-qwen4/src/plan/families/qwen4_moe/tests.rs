@@ -1415,6 +1415,46 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
             && g_small[1] < g_default[1] && g_default[1] < g_large[1],
         "expected heads exact graph reserve to grow with KV_DECODE_RESERVE_CHUNK at 64K: small={g_small:?} default={g_default:?} large={g_large:?}"
     );
+    // Explicit `DECODE_GRAPH_BUCKETS=on` on `heads` scales across 4K -> 32K -> 1M (while
+    // `auto` remains byte-identical to `off` at exact-row reserves).
+    let heads_graph_for_mode = |mode: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode, ctx: u64, chunk: u64| -> anyhow::Result<[u64; 2]> {
+        let mut opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+        let layout = opts.layout.as_mut().unwrap();
+        layout.decode_graph_buckets = mode;
+        layout.native_mtp_layers = 1;
+        layout.context_tokens = ctx;
+        layout.kv_decode_reserve_chunk = chunk;
+        opts.draft_ownership = None;
+        let rep = input.plan(&opts)?;
+        assert!(rep.fits && rep.native_serving_admitted, "mode={mode:?} ctx={ctx} chunk={chunk}: {:?}", rep.hints);
+        let mem = rep.memory_layout.as_ref().expect("heads memory layout");
+        let graph_for = |gpu: u32| -> u64 {
+            mem.devices
+                .iter()
+                .find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx && d.index == gpu)
+                .expect("rtx device")
+                .items
+                .iter()
+                .filter(|item| item.group.contains("graph"))
+                .map(|item| item.bytes)
+                .sum()
+        };
+        Ok([graph_for(0), graph_for(1)])
+    };
+    use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+    assert_eq!(
+        heads_graph_for_mode(BucketsMode::Auto, 32_768, 16_384)?,
+        heads_graph_for_mode(BucketsMode::Off, 32_768, 16_384)?,
+        "heads auto must stay byte-identical to off until Step 4 live GPU A/B promotion"
+    );
+    assert_eq!(heads_graph_for_mode(BucketsMode::Auto, 32_768, 16_384)?, [670 << 20, 656 << 20]);
+    assert_eq!(heads_graph_for_mode(BucketsMode::On, 4_096, 16_384)?, [156 << 20, 156 << 20]);
+    assert_eq!(heads_graph_for_mode(BucketsMode::On, 32_768, 16_384)?, [212 << 20, 216 << 20]);
+    assert_eq!(heads_graph_for_mode(BucketsMode::On, 1_048_576, 16_384)?, [280 << 20, 284 << 20]);
+    let live_small = heads_graph_for_mode(BucketsMode::On, 32_768, 1_024)?;
+    let live_default = heads_graph_for_mode(BucketsMode::On, 32_768, 16_384)?;
+    assert_eq!(live_small, [172 << 20, 174 << 20]);
+    assert!(live_small[0] < live_default[0] && live_small[1] < live_default[1]);
 
     for onboard in [0usize, 20] {
         let mut opts = make_opts(heads_manifest.clone(), ExpertPlacement::Sparks { ranks: 4 }, Some(AttentionPlacement::Heads));
