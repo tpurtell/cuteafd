@@ -775,7 +775,7 @@ struct MultiCardSlotTransfer {
     layer_id: usize,
     promote_expert: usize,
     evict_expert: usize,
-    codes: ExpertCodePair,
+    pool: policy::SwapPoolKey,
     dst_bundle: SlotBundle,
     started_ns: u64,
     aborting: bool,
@@ -824,7 +824,7 @@ impl MultiCardSlotTransfer {
                     layer_id: self.layer_id,
                     promote_expert: self.promote_expert,
                     evict_expert: self.evict_expert,
-                    codes: self.codes,
+                    pool: self.pool,
                     dst_bundle: self.dst_bundle,
                     started_ns: self.started_ns,
                 };
@@ -837,7 +837,7 @@ impl MultiCardSlotTransfer {
                     layer_id: self.layer_id,
                     promote_expert: self.promote_expert,
                     evict_expert: self.evict_expert,
-                    codes: self.codes,
+                    pool: self.pool,
                     dst_bundle: self.dst_bundle,
                     repack_fence_id,
                 };
@@ -1573,7 +1573,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                     target,
                                     self.routed_tp,
                                     transfer.promote_expert,
-                                    transfer.codes,
+                                    transfer.pool.codes,
                                     transfer.dst_bundle,
                                     &share_lens,
                                 ) {
@@ -1850,7 +1850,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         break;
                     };
                     let Some(dst_bundle) =
-                        self.master.reserve_dest_bundle(dec.layer_id, dec.pool())?
+                        self.master.reserve_dest_bundle(dec.layer_id, dec.pool)?
                     else {
                         self.telemetry.k_stage_stalls += 1;
                         continue;
@@ -1948,7 +1948,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                     target,
                                     self.routed_tp,
                                     dec.promote_expert,
-                                    dec.codes,
+                                    dec.pool.codes,
                                     dst_bundle,
                                     &share_lens,
                                 )
@@ -2065,7 +2065,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             layer_id: dec.layer_id,
                             promote_expert: dec.promote_expert,
                             evict_expert: dec.evict_expert,
-                            codes: dec.codes,
+                            pool: dec.pool,
                             dst_bundle,
                             started_ns: now_ns,
                             aborting: true,
@@ -2098,7 +2098,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         layer_id: dec.layer_id,
                         promote_expert: dec.promote_expert,
                         evict_expert: dec.evict_expert,
-                        codes: dec.codes,
+                        pool: dec.pool,
                         dst_bundle,
                         started_ns: now_ns,
                         aborting: false,

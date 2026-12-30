@@ -326,6 +326,10 @@ impl<'a> OnlineStepDriver<'a> {
             if !layout.partial_residency {
                 continue;
             }
+            ensure!(
+                !staging.is_ragged(),
+                "{family_label} layer {layer_id} compact swapping requires ragged map publication and repack support"
+            );
             for (card, &device_id) in devices.iter().enumerate() {
                 let target = get_target(card, layer_id)?.with_context(|| {
                     format!(
