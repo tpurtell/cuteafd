@@ -7301,9 +7301,10 @@ fn an_unset_mark_budget_takes_its_share_of_the_pool_and_nothing_else() {
         assert_eq!((raised, report.audio_encoder.map(|tower| tower.kind)), (None, on().map(|tower| tower.kind)), "sound: {other:?}");
         assert_eq!(planned([on(), other.clone()], [on(), on()]).1, None, "pictures: {other:?}");
     }
-    // A set count, a host tier, marks in the pool and no retention keep their plan and never ask for a second.
+    // A set count, a host tier, a KV tier, marks in the pool and no retention keep their plan and never ask for a second.
     for (name, edit) in [("slots", (&|l: &mut layout::LayoutOptions| l.prefix_slots = Some(7)) as &dyn Fn(&mut layout::LayoutOptions)),
         ("host", &|l| l.host_cache_bytes = None), ("pool marks", &|l| l.glmf_pool_marks = true),
+        ("KV tier", &|l| l.kv_tier = cuteafd_core::prefix::KvTierPlanMode::HostDdr5),
         ("no entries", &|l| l.mimo_prefix_entries = 0)] {
         let options = options(&[96 << 30], edit);
         let mut plans = 0;

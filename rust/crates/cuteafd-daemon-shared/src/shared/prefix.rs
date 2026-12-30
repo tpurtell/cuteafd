@@ -856,6 +856,21 @@ mod tests {
         }
     }
 
+    /// A KV tier keeps the marks of its card snapshots on the card, so a planned budget (#1633) holds as many as without
+    /// one, here NemoChonk's 66 marks of 3726 MiB. Only a host tier without it stages two.
+    #[test]
+    fn a_planned_mark_budget_holds_its_marks_with_and_without_a_kv_tier() {
+        const MARK: usize = 59_187_200;
+        for (mib, slots) in [("2048", 36), ("3726", 66)] {
+            for (tier, host, expected) in [("off", "0", slots), ("off", "32GiB", 2), ("spark", "32GiB", slots),
+                ("spark-ddr5", "32GiB", slots), ("host-ddr5", "32GiB", slots)] {
+                let prefix = Cli::parse_from(["serve", "--prefix-cache-mark-mib", mib, "--kv-tier", tier,
+                    "--host-cache-bytes", host]).prefix;
+                assert_eq!(prefix.mark_rule(32).slots(MARK), expected, "{mib} MiB, KV tier {tier}, host {host}");
+            }
+        }
+    }
+
     #[test]
     fn media_quota_is_carved_before_auto_prefix_sizing() {
         let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "auto"]).prefix;
