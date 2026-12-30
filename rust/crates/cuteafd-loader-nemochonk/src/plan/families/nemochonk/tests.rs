@@ -13420,8 +13420,21 @@ fn ragged_packages_page_only_their_full_width_layers() {
     let even_specs = startup_fill_specs(&cfg, &even, &none, 1, 0).unwrap();
     assert_eq!(specs.iter().map(|spec| spec.layer_id).collect::<Vec<_>>(), full);
     assert_eq!(specs, even_specs[15..]);
-    let error = fitq2_startup_layer_specs(&view, &[(compact[0], format!("layers.{}", compact[0]), 1, false)], 1, 0).unwrap_err();
-    assert!(error.to_string().contains("cannot be cached expert by expert"), "{error:#}");
+    // Shared TP1 staging prices compact slots. Family admission still limits paging to the measured full-width path.
+    let inputs = compact.iter().map(|&id| (id, format!("layers.{id}"), 1, false)).collect::<Vec<_>>();
+    assert!(fitq2_startup_layer_specs(&view, &inputs, 2, 0).is_err());
+    let prices = fitq2_startup_layer_specs(&view, &inputs, 1, 0).unwrap();
+    assert_eq!(prices.len(), compact.len());
+    for (price, dense) in prices.iter().zip(&even_specs) {
+        assert_eq!(price.layer_id, dense.layer_id);
+        assert_eq!(price.rotation_bytes, dense.rotation_bytes);
+        assert_eq!(price.per_layer_fixed_bytes - dense.per_layer_fixed_bytes,
+            (12 * dense.experts.len() as u64).next_multiple_of(256));
+        let bytes = |spec: &cuteafd_core::expert_cache::StartupLayerSpec| {
+            spec.experts.iter().flat_map(|e| &e.projections).map(|p| p.slot_bytes).sum::<u64>()
+        };
+        assert!(bytes(price) < bytes(dense), "compact layer {}", price.layer_id);
+    }
 
     let bank = tempfile::tempdir().unwrap();
     let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
@@ -13465,6 +13478,12 @@ fn ragged_packages_page_only_their_full_width_layers() {
     assert_eq!(note(&off), "");
     let pool = off.memory_layout.as_ref().unwrap().pool_tokens;
     for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let warning = |sparks| crate::families::nemochonk::fitq2::expert_swap_unqualified_warning(
+            &cfg, boundary, 1, sparks, false, true,
+        );
+        assert!(warning(2).is_none());
+        assert!(warning(4).is_some_and(|w| w.cell.ends_with("/compact-layers")));
+
         // The compact layers stay on the Sparks.
         let label = format!("{boundary}");
         let paged = plan(&view, boundary, OnboardSetting::Auto, None);

@@ -1018,7 +1018,27 @@ pub struct RoutedProjectionSource {
     pub out_signs_destinations: Vec<(String, usize)>,
 }
 
+/// TP1 cache slots reserve whole groups of four H128 blocks. Only the true width
+/// goes in the map. The last class never needs more than the layer maximum.
+pub fn compact_slot_blocks(blocks: usize, max_blocks: usize) -> Result<usize> {
+    ensure!((1..=RAGGED_MAX_BLOCKS).contains(&max_blocks) && (1..=max_blocks).contains(&blocks),
+        "invalid compact slot width {blocks} of {max_blocks} blocks");
+    Ok(blocks.next_multiple_of(4).min(max_blocks))
+}
+
 impl RoutedProjectionSource {
+    /// Unread tiles and FC1 scale rows between a projection and the next compact cache slot.
+    pub fn compact_slot_slack(&self, max_blocks: usize) -> Result<(usize, usize)> {
+        let axis = usize::from(self.kind.is_down());
+        let width = self.local_shape[axis];
+        ensure!(width % 128 == 0, "{}: unaligned compact slot width", self.record_name);
+        let blocks = width / 128;
+        let gap = compact_slot_blocks(blocks, max_blocks)? - blocks;
+        let tiles = (gap * 8).checked_mul(self.local_shape[1 - axis] / 16)
+            .and_then(|n| n.checked_mul(self.tile_bytes)).context("compact slot gap overflow")?;
+        Ok((tiles, if self.kind.is_down() { 0 } else { gap * 128 * 4 }))
+    }
+
     /// Source payload of this rank, excluding any rows/columns synthesized at load.
     /// Signs use the same split as the tiles, even when the rotation table has a fixed stride.
     pub fn routed_payload_bytes(&self) -> Result<(usize, usize)> {
@@ -1134,6 +1154,8 @@ pub struct RoutedLayerStaging {
     /// slot layers (`0` for all complete v10 layers). Zero, except `fills_input_sign_row_0`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cold_rotation_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub compact_slot_slack_bytes: u64,
     pub srow_header_bytes: u64,
     pub empty_tier_guard_bytes: u64,
     pub descriptor_bytes: u64,
@@ -1272,6 +1294,7 @@ impl RoutedLayerStaging {
             .total()?
             .checked_add(self.replicated_rotation_bytes)
             .and_then(|v| v.checked_add(self.cold_rotation_bytes))
+            .and_then(|v| v.checked_add(self.compact_slot_slack_bytes))
             .and_then(|v| v.checked_add(self.srow_header_bytes))
             .and_then(|v| v.checked_add(self.empty_tier_guard_bytes))
             .and_then(|v| v.checked_add(self.descriptor_bytes))
@@ -1770,8 +1793,8 @@ fn plan_routed_layer_staging_inner(
     }
     if use_ragged {
         ensure!(
-            !is_partial,
-            "{layer_prefix}: partial-residency EXPERT_SWAP_BOUNDARY does not support ragged FITQ 2.0 layers"
+            !is_partial || world == 1,
+            "{layer_prefix}: compact FITQ 2.0 cache slots require TP1"
         );
         ensure!(
             spark || tile_order == ExpertTileOrder::InputMajor,
@@ -1889,6 +1912,7 @@ fn plan_routed_layer_staging_inner(
     let tiers_markers = fitq2_slot_tiers(&local_codes)?;
 
     let gated = expected_gated.unwrap();
+    ensure!(!(is_partial && use_ragged && gated), "{layer_prefix}: compact FITQ cache slots require ungated experts");
     let hidden = expected_hidden.unwrap();
     let global_intermediate = match ragged_layer {
         Some(summary) => {
@@ -1985,7 +2009,11 @@ fn plan_routed_layer_staging_inner(
             locals[*expert][slot] = local;
             block_offsets[*expert][slot] = tier_blocks[tier][slot];
             tier_blocks[tier][slot] = tier_blocks[tier][slot]
-                .checked_add(local_blocks)
+                .checked_add(if use_ragged && is_partial {
+                    compact_slot_blocks(local_blocks, local_max_blocks)?
+                } else {
+                    local_blocks
+                })
                 .context("FITQ 2.0 ragged tier block total overflow")?;
             descriptor_map[slot * experts + *expert] = ((tier << descriptor_bits) | local) as i32;
             counts[tier][slot] += 1;
@@ -2509,6 +2537,14 @@ fn plan_routed_layer_staging_inner(
     } else {
         (extra_rotation_bytes, 0)
     };
+    let mut compact_slot_slack_bytes = 0;
+    if is_partial && use_ragged {
+        for p in &projections {
+            let (tiles, scales) = p.compact_slot_slack(local_max_blocks)?;
+            add(&mut compact_slot_slack_bytes, tiles as u64)?;
+            add(&mut compact_slot_slack_bytes, scales as u64)?;
+        }
+    }
     let resident_experts = partial_set.map(|set| set.into_iter().collect());
     let layer_wide = is_partial.then(|| LayerWideFacts {
         snapshot: view.snapshot().to_owned(),
@@ -2549,6 +2585,7 @@ fn plan_routed_layer_staging_inner(
         matrix_bytes,
         replicated_rotation_bytes,
         cold_rotation_bytes,
+        compact_slot_slack_bytes,
         srow_header_bytes,
         empty_tier_guard_bytes,
         descriptor_bytes,
@@ -3032,6 +3069,8 @@ pub struct ResidentAccounting {
     pub routed_replicated_rotation_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub routed_cold_rotation_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub routed_compact_slot_slack_bytes: u64,
     pub routed_srow_header_bytes: u64,
     pub routed_empty_tier_guard_bytes: u64,
     pub routed_descriptor_bytes: u64,
@@ -3059,6 +3098,7 @@ impl ResidentAccounting {
         add(&mut expected, self.routed_matrix_bytes.total()?)?;
         add(&mut expected, self.routed_replicated_rotation_bytes)?;
         add(&mut expected, self.routed_cold_rotation_bytes)?;
+        add(&mut expected, self.routed_compact_slot_slack_bytes)?;
         add(&mut expected, self.routed_srow_header_bytes)?;
         add(&mut expected, self.routed_empty_tier_guard_bytes)?;
         add(&mut expected, self.routed_descriptor_bytes)?;
@@ -3082,6 +3122,7 @@ impl ResidentAccounting {
         self.routed_matrix_bytes.accumulate(&next.routed_matrix_bytes)?;
         add(&mut self.routed_replicated_rotation_bytes, next.routed_replicated_rotation_bytes)?;
         add(&mut self.routed_cold_rotation_bytes, next.routed_cold_rotation_bytes)?;
+        add(&mut self.routed_compact_slot_slack_bytes, next.routed_compact_slot_slack_bytes)?;
         add(&mut self.routed_srow_header_bytes, next.routed_srow_header_bytes)?;
         add(&mut self.routed_empty_tier_guard_bytes, next.routed_empty_tier_guard_bytes)?;
         add(&mut self.routed_descriptor_bytes, next.routed_descriptor_bytes)?;
@@ -3145,6 +3186,7 @@ pub fn resident_accounting(
             &mut acc.routed_cold_rotation_bytes,
             layer.cold_rotation_bytes,
         )?;
+        add(&mut acc.routed_compact_slot_slack_bytes, layer.compact_slot_slack_bytes)?;
         add(&mut acc.routed_srow_header_bytes, layer.srow_header_bytes)?;
         add(
             &mut acc.routed_empty_tier_guard_bytes,
@@ -3166,6 +3208,7 @@ pub fn resident_accounting(
     add(&mut total, acc.routed_matrix_bytes.total()?)?;
     add(&mut total, acc.routed_replicated_rotation_bytes)?;
     add(&mut total, acc.routed_cold_rotation_bytes)?;
+    add(&mut total, acc.routed_compact_slot_slack_bytes)?;
     add(&mut total, acc.routed_srow_header_bytes)?;
     add(&mut total, acc.routed_empty_tier_guard_bytes)?;
     add(&mut total, acc.routed_descriptor_bytes)?;

@@ -705,6 +705,17 @@ impl Fitq2Stager {
             }
         }
         if let Some(selected) = &plan.resident_experts {
+            if plan.is_ragged() {
+                for p in &plan.projections {
+                    let (tiles, scales) = p.compact_slot_slack(plan.local_intermediate / 128)?;
+                    if tiles > 0 {
+                        sink.zero_view(&p.tiles_buffer, p.tiles_offset + p.tiles_bytes, tiles)?;
+                    }
+                    if scales > 0 {
+                        sink.zero_view(&p.srow_buffer, p.srow_offset + p.row_scales_bytes, scales)?;
+                    }
+                }
+            }
             // Zero cold experts' rows in expert-indexed rotation tables so direct staging
             // matches SparkNest push (`arena.zero_padding()`) byte for byte (#1520 Step 2).
             let kinds_len = if plan.gated { 3 } else { 2 };
@@ -2427,7 +2438,7 @@ mod tests {
 
     /// Layers of a ragged package that keep full-width storage are cached expert by expert (#1646): a partial layer holds
     /// each expert as the whole layer does, and an expert pulled from two Sparks has the same blocks, only its zero
-    /// blocks sit behind each Spark's half. A wrong expert or a wrong width is refused, and so is a compact layer.
+    /// blocks sit behind each Spark's half. A wrong expert or a wrong width is refused, and compact layers remain unavailable for pulling.
     #[test]
     fn ragged_full_width_layers_cache_and_pull_single_experts_and_refuse_wrong_ones() -> Result<()> {
         use crate::shared::experts::cache::fitq2_repack::exports_experts;
@@ -2611,14 +2622,89 @@ mod tests {
             }
         }
 
-        // Compact layers have no slot of a fixed size: no partial layer on the card, no export on the Sparks.
+        // The shared loader can stage compact slots. The Spark export protocol still excludes them.
         let (compact, _) = build_ragged_dir(&[1, 3, 4, 2], None)?;
         let view = CheckpointView::select(compact.path(), CoreView::Original)?;
-        let error = plan_partial_routed_layer_staging(&view, "layers.3", 1, 0, false, false, order, &[0, 2]).unwrap_err();
-        assert!(error.to_string().contains("does not support ragged"), "{error:#}");
         for rank in 0..2 {
             let plan = plan_routed_layer_staging(&view, "layers.3", 2, rank, true, false, order)?;
             assert!(plan.is_ragged() && !exports_experts(&residency_for_fitq2_layer(LAYER, &plan)?, order));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ragged_partial_cache_slot_gaps_match_device_mount_and_push() -> Result<()> {
+        use crate::shared::experts::exl3::fitq2::{residency_for_fitq2_layer, verify_fitq2_layer_identity};
+        use cuteafd_loader_placement::{
+            formats::fitq2::{compact_slot_blocks, plan_partial_routed_layer_staging, resident_accounting},
+            placement::expert_cache::fitq2_startup_layer_specs,
+            V41Exl3Layer,
+        };
+        const LAYER: V41Exl3Layer = V41Exl3Layer::Backbone(3);
+        let order = ExpertTileOrder::InputMajor;
+        // Experts 1 and 3 share a tier. Reserve four blocks for each while reading three and two.
+        let (compact, _) = build_ragged_dir(&[1, 3, 4, 2], None)?;
+        let view = CheckpointView::select(compact.path(), CoreView::Original)?;
+        let plan = |world, order| plan_partial_routed_layer_staging(&view, "layers.3", world, 0, false, false, order, &[1, 3]);
+        assert!(plan(2, order).is_err());
+        assert!(plan(1, ExpertTileOrder::N64Major).is_err());
+        let partial = plan(1, order)?;
+        verify_fitq2_layer_identity(LAYER, &partial, Some(&view))?;
+        assert_eq!(partial.ragged_map.as_deref(), Some(&[
+            0, 0, 0, 0, 0, 3, 0, (4 << 12) | 2, 0, 3, 0, (4 << 12) | 2,
+        ][..]));
+        let accounting = resident_accounting(&[], &[], &[&partial])?;
+        assert_eq!(accounting.other_bytes, 0);
+        let tile = partial.projections[0].tile_bytes as u64;
+        assert_eq!(accounting.routed_compact_slot_slack_bytes, 3 * (2 * 8 * (256 / 16) * tile + 128 * 4));
+        let specs = fitq2_startup_layer_specs(&view, &[(3, "layers.3".into(), 1, false)], 1, 0)?;
+        for e in [1, 3] {
+            let bytes: u64 = specs[0].experts[e].projections.iter().map(|p| p.slot_bytes).sum();
+            assert_eq!(bytes, 2 * 4 * 8 * (256 / 16) * tile + (4 * 128 + 256) * 4);
+        }
+        assert_eq!(compact_slot_blocks(5, 56)?, 8);
+        assert_eq!(compact_slot_blocks(5, 6)?, 6);
+        assert!(compact_slot_blocks(7, 6).is_err());
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 28)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let arena = DeviceWeightArena::new(device, partial.arena_layout("compact")?, TEST_ARENA)?;
+        let mounted = stage_routed_layer_to_device_arena(device, compact.path(), &arena, &partial)?;
+        for p in &partial.projections {
+            let (tiles, scales) = p.compact_slot_slack(4)?;
+            for (view, at, gap) in [
+                (&p.tiles_buffer, p.tiles_offset + p.tiles_bytes, tiles),
+                (&p.srow_buffer, p.srow_offset + p.row_scales_bytes, scales),
+            ] {
+                let buf = mounted.buffer(view)?;
+                let mut bytes = vec![0xcd; buf.bytes];
+                library.copy_d2h_quiescent(&mut bytes, buf)?;
+                assert!(bytes[at..at + gap].iter().all(|&b| b == 0));
+            }
+        }
+        crate::shared::memory::push_fitq2::check_landing_at(
+            compact.path(), compact.path(), std::slice::from_ref(&partial), &library,
+        )?;
+        residency_for_fitq2_layer(LAYER, &partial)?;
+        for index in [4, 7] {
+            let mut wrong = partial.clone();
+            wrong.ragged_map.as_mut().unwrap()[index] ^= 1 << 12;
+            assert!(residency_for_fitq2_layer(LAYER, &wrong).is_err());
+        }
+        let mut short = partial.clone();
+        let name = &partial.projections[0].tiles_buffer;
+        let bytes = &mut short.arena_regions.iter_mut().find(|(n, _)| n == name).unwrap().1;
+        *bytes -= 256;
+        short.arena_bytes -= 256;
+        short.compact_slot_slack_bytes -= 256;
+        let err = residency_for_fitq2_layer(LAYER, &short).unwrap_err();
+        assert!(err.to_string().contains("exceeds tier capacity"), "{err:#}");
+        for projection in 0..2 {
+            let mut wrong = partial.clone();
+            wrong.projections[projection].srow_offset += 4;
+            assert!(verify_fitq2_layer_identity(LAYER, &wrong, Some(&view)).is_err());
         }
         Ok(())
     }

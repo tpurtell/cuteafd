@@ -373,16 +373,23 @@ impl<'a> RoutedPush<'a> {
         );
         let mut covered = Coverage::default();
         for layer in self.layers {
-            // Only the suffix of a filled projection is manufactured locally.
-            // Exclude it from the wire footprint without trusting the builder's
+            // Filled projection tails and unread compact slot gaps are local.
+            // Exclude them from the wire footprint without trusting the builder's
             // offsets for the rest of each tier.
             let mut tails = std::collections::HashMap::<&str, Vec<(usize, usize)>>::new();
-            for p in layer.projections.iter().filter(|p| p.has_trailing_zero_fill()) {
+            let compact = layer.is_partial_residency() && layer.is_ragged();
+            for p in layer.projections.iter().filter(|p| compact || p.has_trailing_zero_fill()) {
                 let (tiles, rows) = p.routed_payload_bytes()?;
-                for (name, offset, read, write) in [
-                    (&p.tiles_buffer, p.tiles_offset, tiles, p.tiles_bytes),
-                    (&p.srow_buffer, p.srow_offset, rows, p.row_scales_bytes),
+                let (tile_gap, row_gap) = if compact {
+                    p.compact_slot_slack(layer.local_intermediate / 128)?
+                } else {
+                    (0, 0)
+                };
+                for (name, offset, read, payload, gap) in [
+                    (&p.tiles_buffer, p.tiles_offset, tiles, p.tiles_bytes, tile_gap),
+                    (&p.srow_buffer, p.srow_offset, rows, p.row_scales_bytes, row_gap),
                 ] {
+                    let write = payload.checked_add(gap).context("FITQ slot extent overflow")?;
                     if read < write {
                         self.offset(layer, name, offset, write)?;
                         tails.entry(name).or_default().push((offset + read, offset + write));
