@@ -30,6 +30,7 @@ pub use router::{
     ROUTER_MAX_ROWS, ROUTER_MAX_TOPK, ROUTER_NORM_EPS,
 };
 pub mod coordinator_programs;
+pub mod expert_balance;
 pub mod expert_cache;
 pub mod expert_geometry;
 pub mod expert_packages;
