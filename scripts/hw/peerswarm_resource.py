@@ -24,18 +24,19 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 LEGACY_SPARK_HOSTS = ('ostrich', 'dodo', 'emu', 'kiwi')
-FABRIC_SPARK_HOSTS = (*LEGACY_SPARK_HOSTS, 'rhea', 'moa')
+SINGLE_SLOT_SPARK_HOSTS = (*LEGACY_SPARK_HOSTS, 'rhea', 'moa')
 LAN_SEEDS = ('kakapo', 'cassowary')
+FABRIC_SPARK_HOSTS = (*SINGLE_SLOT_SPARK_HOSTS, *LAN_SEEDS)
 DEDICATED_SPARK_HOSTS = ('rhea', 'moa', *LAN_SEEDS)
-ALL_SPARK_HOSTS = (*FABRIC_SPARK_HOSTS, *LAN_SEEDS)
+ALL_SPARK_HOSTS = FABRIC_SPARK_HOSTS
 SEED_GPUS = tuple(f'{seed}-gpu' for seed in LAN_SEEDS)  # one slot each; the seed locks count builds
 GPU_LOCKS = ('gpu0', 'gpu1')
 POOL_LIMITS = {'sparks': 8, 'gpu': 2}
 POOL_ORDER = ('sparks', 'gpu')
 ORDER = (
     'sparks',
-    *LEGACY_SPARK_HOSTS,
     *GPU_LOCKS,
+    *LEGACY_SPARK_HOSTS,
     'rhea',
     'moa',
     *LAN_SEEDS,
@@ -252,12 +253,16 @@ def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None
         raw = source['PEERSWARM_SPARK_HOSTS'].strip()
         return [h.strip() for h in raw.split(',') if h.strip()] if raw else []
     hosts: list[str] = []
-    for tok in held_locks(source):
+    held = held_locks(source)
+    held_set = set(held)
+    for tok in held:
         if tok == 'sparks':
             for h in LEGACY_SPARK_HOSTS:
                 if h not in hosts:
                     hosts.append(h)
-        elif tok in FABRIC_SPARK_HOSTS and tok not in hosts:
+        elif tok in SINGLE_SLOT_SPARK_HOSTS and tok not in hosts:
+            hosts.append(tok)
+        elif tok in LAN_SEEDS and f'{tok}-gpu' in held_set and tok not in hosts:
             hosts.append(tok)
     return hosts
 
@@ -322,7 +327,11 @@ def locks_cover_layout(
             raise ValueError(f'gpu_count out of range: {gpu_count!r} (must be 1..{POOL_LIMITS["gpu"]})')
 
     held_set = {str(h).strip().removesuffix('.lock') for h in held if str(h).strip()}
-    held_sparks = (set(LEGACY_SPARK_HOSTS) if 'sparks' in held_set else set()) | (held_set & set(FABRIC_SPARK_HOSTS))
+    held_sparks = (
+        (set(LEGACY_SPARK_HOSTS) if 'sparks' in held_set else set())
+        | (held_set & set(SINGLE_SLOT_SPARK_HOSTS))
+        | {s for s in LAN_SEEDS if s in held_set and f'{s}-gpu' in held_set}
+    )
     held_gpus = {tok for tok in held_set if _GPU_LOCK_RE.fullmatch(tok)}
     missing: list[str] = []
 
@@ -599,12 +608,16 @@ def extract_grant_env(
         for h in _extract_pool_members(pool_grants.get('sparks')):
             if h not in spark_hosts:
                 spark_hosts.append(h)
-        for tok in [*granted_locks, *new_locks]:
+        combined_locks = [*granted_locks, *new_locks]
+        combined_set = set(combined_locks)
+        for tok in combined_locks:
             if tok == 'sparks':
                 for h in LEGACY_SPARK_HOSTS:
                     if h not in spark_hosts:
                         spark_hosts.append(h)
-            elif tok in FABRIC_SPARK_HOSTS and tok not in spark_hosts:
+            elif tok in SINGLE_SLOT_SPARK_HOSTS and tok not in spark_hosts:
+                spark_hosts.append(tok)
+            elif tok in LAN_SEEDS and f'{tok}-gpu' in combined_set and tok not in spark_hosts:
                 spark_hosts.append(tok)
 
     # 3. PEERSWARM_GPU_LOCKS & PEERSWARM_GPU_DEVICES

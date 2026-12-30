@@ -105,9 +105,10 @@ export_locks_env = "PEERSWARM_GPU_LOCKS"
 
 [resources.pools.sparks]
 allocatable = true
-members = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich"]
+members = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich", "kakapo", "cassowary"]
 export_env = "PEERSWARM_SPARK_HOSTS"
 exclusive_members = true
+member_companions = { kakapo = ["kakapo-gpu"], cassowary = ["cassowary-gpu"] }
 legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
 """.lstrip(),
         encoding='utf-8',
@@ -125,6 +126,8 @@ def _make_spark_config(path: Path) -> Path:
             'SPARK_3_HOST=kiwi', 'SPARK_3_LANE_A=10.55.0.4',
             'SPARK_4_HOST=rhea', 'SPARK_4_LANE_A=10.55.0.5',
             'SPARK_5_HOST=moa', 'SPARK_5_LANE_A=10.55.0.6',
+            'SPARK_6_HOST=kakapo', 'SPARK_6_LANE_A=10.55.0.7',
+            'SPARK_7_HOST=cassowary', 'SPARK_7_LANE_A=10.55.0.8',
         ]) + '\n',
         encoding='utf-8',
     )
@@ -149,8 +152,14 @@ def test_locks_cover_layout_and_require_held_locks_counted_pools():
     assert ps.locks_cover_layout(['gpu0', 'moa', 'rhea'], gpu_count=1, spark_count=2) == []
     assert ps.locks_cover_layout(['gpu0', 'moa'], gpu_count=1, spark_count=2) == ['sparks:2']
     assert ps.locks_cover_layout(['moa', 'rhea'], gpu_count=1, spark_count=2) == ['gpu:1']
-    # LAN seeds never satisfy serving Spark pool count.
+    # A 1/3 build slot on kakapo (without kakapo-gpu companion) never satisfies serving Spark count,
+    # while an exclusive grant holding kakapo + kakapo-gpu (from sparks:N) DOES satisfy it.
     assert ps.locks_cover_layout(['gpu0', 'kakapo', 'moa'], gpu_count=1, spark_count=2) == ['sparks:2']
+    assert ps.locks_cover_layout(['gpu0', 'kakapo', 'kakapo-gpu', 'moa'], gpu_count=1, spark_count=2) == []
+    assert ps.locks_cover_layout(
+        ['ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'kakapo', 'kakapo-gpu', 'cassowary', 'cassowary-gpu'],
+        spark_count=8,
+    ) == []
     # Legacy bare `sparks` covers up to 4 fabric sparks, never 5.
     assert ps.locks_cover_layout(['gpu0', 'sparks'], spark_count=4) == []
     assert ps.locks_cover_layout(['gpu0', 'sparks'], spark_count=5) == ['sparks:5']
@@ -335,9 +344,16 @@ def test_live_peerswarm_counted_pool_hold_and_exec(tmp_path, monkeypatch):
         assert cuda_vis_b == 'UNSET'
         assert set(sparks_a).isdisjoint(set(sparks_b.split(',')))
 
-        # Third request needing gpu:1 while both gpu0 and gpu1 are held? Only gpu0 is held now
-        # (sibling B exited), so requesting sparks:5 must time out with exit 75 (only 4 free!).
-        argv_c = ps.exec_argv(['sparks:5'], ['true'], wait=1, owner='pytest-pool-c')
+        # Only gpu0, moa, rhea are held now (sibling B exited), so 6 Sparks remain free
+        # (kiwi, emu, dodo, ostrich, kakapo, cassowary): sparks:6 succeeds (acquiring
+        # kakapo-gpu + cassowary-gpu companions!), while sparks:7 times out with exit 75.
+        argv_s6 = ps.exec_argv(['sparks:6'], ['bash', '-c', probe_cmd], wait=5, owner='pytest-pool-s6')
+        res_s6 = subprocess.run(argv_s6, env=base_env, capture_output=True, text=True, check=True)
+        locks_s6, sparks_s6, _, _, _ = res_s6.stdout.strip().split('|')
+        assert set(sparks_s6.split(',')) == {'kiwi', 'emu', 'dodo', 'ostrich', 'kakapo', 'cassowary'}
+        assert {'kakapo', 'kakapo-gpu', 'cassowary', 'cassowary-gpu'} <= set(locks_s6.split(','))
+
+        argv_c = ps.exec_argv(['sparks:7'], ['true'], wait=1, owner='pytest-pool-c')
         res_c = subprocess.run(argv_c, env=base_env, capture_output=True, text=True)
         assert res_c.returncode == 75
 
@@ -357,24 +373,30 @@ def test_golden_run_parse_specs_and_fail_closed_validation(tmp_path, monkeypatch
     ws_root = _write_pool_workspace(tmp_path)
     monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
 
-    # Valid counted Spark specs.
+    # Valid counted Spark specs (full 8-Spark serving pool).
     assert gr.parse_spark_spec('2') == {'mode': 'pool', 'count': 2, 'hosts': None, 'lock_spec': 'sparks:2'}
     assert gr.parse_spark_spec('4') == {'mode': 'pool', 'count': 4, 'hosts': None, 'lock_spec': 'sparks:4'}
     assert gr.parse_spark_spec('6') == {'mode': 'pool', 'count': 6, 'hosts': None, 'lock_spec': 'sparks:6'}
+    assert gr.parse_spark_spec('7') == {'mode': 'pool', 'count': 7, 'hosts': None, 'lock_spec': 'sparks:7'}
+    assert gr.parse_spark_spec('8') == {'mode': 'pool', 'count': 8, 'hosts': None, 'lock_spec': 'sparks:8'}
     assert gr.parse_spark_spec('sparks:2') == {'mode': 'pool', 'count': 2, 'hosts': None, 'lock_spec': 'sparks:2'}
     assert gr.parse_spark_spec('sparks:4') == {'mode': 'pool', 'count': 4, 'hosts': None, 'lock_spec': 'sparks:4'}
+    assert gr.parse_spark_spec('sparks:8') == {'mode': 'pool', 'count': 8, 'hosts': None, 'lock_spec': 'sparks:8'}
 
-    # Valid explicit pinned Spark host lists.
+    # Valid explicit pinned Spark host lists (including kakapo & cassowary).
     assert gr.parse_spark_spec('ostrich,emu') == {
         'mode': 'pinned', 'count': 2, 'hosts': ['ostrich', 'emu'], 'lock_spec': None,
     }
     assert gr.parse_spark_spec('moa') == {'mode': 'pinned', 'count': 1, 'hosts': ['moa'], 'lock_spec': None}
+    assert gr.parse_spark_spec('kakapo,cassowary') == {
+        'mode': 'pinned', 'count': 2, 'hosts': ['kakapo', 'cassowary'], 'lock_spec': None,
+    }
 
     # Invalid Spark specs MUST fail closed.
     for bad in (
-        '', '0', '-1', '-4', '02', '+2', '7', '8', '9',
-        'sparks:0', 'sparks:-1', 'sparks:02', 'sparks:7', 'sparks:9', 'sparks:abc',
-        'gpu:1', 'gpu:2', 'kakapo', 'cassowary', 'raptor', 'ostrich,ostrich', 'bogus',
+        '', '0', '-1', '-4', '02', '+2', '9',
+        'sparks:0', 'sparks:-1', 'sparks:02', 'sparks:9', 'sparks:abc',
+        'gpu:1', 'gpu:2', 'raptor', 'ostrich,ostrich', 'bogus',
     ):
         with pytest.raises(ValueError):
             gr.parse_spark_spec(bad)
@@ -398,7 +420,8 @@ def test_golden_run_parse_specs_and_fail_closed_validation(tmp_path, monkeypatch
     # and concrete host locks for pinned hosts when peerswarm.toml defines them.
     assert gr.locks_for([0], spark_count=2) == ['gpu0', 'sparks:2']
     assert gr.locks_for(gpu_count=1, spark_count=4) == ['sparks:4', 'gpu:1']
-    assert gr.locks_for([0], ['ostrich', 'emu']) == ['ostrich', 'emu', 'gpu0']
+    assert gr.locks_for([0], ['ostrich', 'emu']) == ['gpu0', 'ostrich', 'emu']
+    assert gr.locks_for([0], ['kakapo', 'cassowary']) == ['gpu0', 'kakapo', 'cassowary', 'kakapo-gpu', 'cassowary-gpu']
 
     # sm121_locks supports sparks:1 alongside explicit hosts, rejecting sparks:2 / gpu:1.
     assert gr.sm121_locks('sparks:1') == ['sparks:1']
@@ -587,7 +610,7 @@ def test_golden_run_explicit_pinned_sparks_still_works(tmp_path, monkeypatch):
         '--', 'echo', '{peers}',
     ])
     assert rc == 0
-    assert events['hold_calls'] == [['ostrich', 'emu', 'gpu0']]
+    assert events['hold_calls'] == [['gpu0', 'ostrich', 'emu']]
     # Pinned hosts are checked both pre-enqueue (False) and at-grant (True).
     assert events['check_sparks_calls'] == [(False, ['ostrich', 'emu']), (True, ['ostrich', 'emu'])]
     assert events['start_workers_calls'] == [(['ostrich', 'emu'], '10.55.0.1:19451,10.55.0.3:19451', [0])]
@@ -638,8 +661,8 @@ def test_golden_run_enclosing_counted_lease_binds_and_rejects_shortfall(tmp_path
         'expected 2 granted Spark',
     ),
     (
-        {'ticket_seq': 803, 'granted_locks': ['gpu0', 'kakapo', 'moa'], 'env': {'PEERSWARM_GPU_DEVICES': '0', 'PEERSWARM_SPARK_HOSTS': 'kakapo,moa'}},
-        'kakapo is refused',
+        {'ticket_seq': 803, 'granted_locks': ['gpu0', 'raptor', 'moa'], 'env': {'PEERSWARM_GPU_DEVICES': '0', 'PEERSWARM_SPARK_HOSTS': 'raptor,moa'}},
+        'raptor is refused',
     ),
     (
         {'ticket_seq': 804, 'granted_locks': ['gpu0', 'gpu1', 'moa', 'rhea'], 'env': {'PEERSWARM_GPU_DEVICES': '0,1', 'PEERSWARM_SPARK_HOSTS': 'moa,rhea'}},
@@ -883,7 +906,7 @@ def test_golden_run_partial_config_rejected_for_counted_pool_but_accepted_for_pi
     ])
     assert rc_pool == 2
     err = capsys.readouterr().err
-    for missing_host in ('emu', 'kiwi', 'rhea', 'moa'):
+    for missing_host in ('emu', 'kiwi', 'rhea', 'moa', 'kakapo', 'cassowary'):
         assert missing_host in err
     assert '--sparks ostrich,dodo' in err
     assert events['hold_calls'] == []
@@ -933,10 +956,10 @@ def test_golden_run_enclosing_counted_lease_preserves_concrete_locks_on_pre3b_to
     assert events['hold_calls'] == []
     root = tmp_path / 'caches/builds/enclosing-concrete/golden'
     plan = json.loads((root / 'plan.json').read_text())
-    assert plan['locks'] == ['ostrich', 'dodo', 'gpu0']
+    assert plan['locks'] == ['gpu0', 'ostrich', 'dodo']
     assert 'sparks' not in plan['locks']
     summary = (root / 'summary.md').read_text()
-    assert 'locks ostrich,dodo,gpu0' in summary
+    assert 'locks gpu0,ostrich,dodo' in summary
 
     # Same check for `--sm121-host sparks:1` under enclosing `emu` lease.
     slot_dir = tmp_path / 'caches/builds/wip-inst/slots/slot1'
@@ -1383,6 +1406,8 @@ def test_golden_run_pinned_sparks_ignores_broken_unrelated_host_lane(tmp_path, m
             'SPARK_3_HOST=kiwi', 'SPARK_3_LANE_A=10.55.0.4',
             'SPARK_4_HOST=rhea', 'SPARK_4_LANE_A=10.55.0.5',
             'SPARK_5_HOST=moa', 'SPARK_5_LANE_A=not-a-valid-ip',
+            'SPARK_6_HOST=kakapo', 'SPARK_6_LANE_A=10.55.0.7',
+            'SPARK_7_HOST=cassowary', 'SPARK_7_LANE_A=10.55.0.8',
         ]) + '\n',
         encoding='utf-8',
     )

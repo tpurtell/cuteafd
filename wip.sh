@@ -49,13 +49,15 @@ Synchronizes the current checkout into persistent development containers and
 incrementally builds a named WIP slot. The coordinator container builds and
 runs coordinator slots. A seed host builds Spark slots, which are copied to
 every configured Spark's persistent WIP container. --seed HOST names the seed
-and is a placement request; it need not be a configured Spark (a LAN-only build
-seed, kakapo or cassowary, is never one), and the config's SPARK_*_HOST list
+and is a placement request; it need not be a configured Spark (the dual-use
+3-slot build seeds kakapo and cassowary can serve in SPARK_*_HOST and also build
+under the lan_seeds pool), and the config's SPARK_*_HOST list
 stays the serving Sparks that receive the slot. Automatic builds request
-sparks:1 from the six RoCE hosts. The granted host builds the slot even when
+sparks:1 from the eight RoCE hosts. The granted host builds the slot even when
 outside the serving list. Set WIP_SEED_HOST or WIP_BUILD_SEED to kakapo or
-cassowary to use the LAN pool with rhea/moa fallback. A fabric name in either
-variable selects the RoCE pool without preferring that host. --seed pins a host.
+cassowary to use the 3-slot lan_seeds build pool with rhea/moa fallback. A
+dedicated fabric name in either variable selects the RoCE pool without
+preferring that host. --seed pins a host.
 No seed SSH occurs before its actual lease grant; an unreachable
 granted seed fails rather than silently running on another host. Builds on one LAN-only seed share its CPU slots for
 both Cargo and CPU-only AOT exports (no GPU export lock). On a LAN-only seed
@@ -438,9 +440,6 @@ mapfile -t wip_hosts < <(release_spark_values HOST)
 ((${#wip_hosts[@]} || !wip_spark_leg)) || release_die "configuration has no active Spark hosts"
 [[ "${#wip_hosts[@]}" == "$SPARK_COUNT" ]] ||
   release_die "SPARK_COUNT=$SPARK_COUNT does not match ${#wip_hosts[@]} configured Spark hosts"
-for host in "${wip_hosts[@]}"; do
-  if release_is_lan_seed "$host"; then release_die "$host is a LAN build seed, not a serving Spark"; fi
-done
 # The seed builds the Spark slot; the configured Sparks (wip_hosts) serve it.
 # A seed outside them is a build host only: it gets the build
 # container, never a serving one, and is never a distribution target. Every
@@ -1276,9 +1275,12 @@ ticket = grant.get("ticket_seq")
 if not isinstance(ticket, int) or isinstance(ticket, bool) or ticket <= 0:
     raise SystemExit("invalid Spark grant ticket")
 if pool == "fabric":
-    fabric = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
-    if (host not in fabric or resources != [host] or grant.get("granted_locks", resources) != resources
-            or grant.get("pool_grants", {}).get("sparks", resources) != resources):
+    fabric = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary"}
+    expected_resources = [host, f"{host}-gpu"] if host in lan_seeds.split() else [host]
+    if (host not in fabric
+            or (resources != [host] and resources != expected_resources)
+            or grant.get("granted_locks", resources) != resources
+            or grant.get("pool_grants", {}).get("sparks", [host]) != [host]):
         raise SystemExit("invalid counted Spark grant")
     print(host)
 elif pool == "lan":

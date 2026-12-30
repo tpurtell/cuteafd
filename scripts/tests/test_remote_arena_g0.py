@@ -325,3 +325,18 @@ def test_spark_image_command_passes_gpus_all_and_infiniband(tmp_path: Path):
     assert "test -f /caches/wip-roots/agy-m2a-hw-460/expert/workspace/.cuteafd-wip/libcuteafd_kernels.so" in ostrich_cmd
     assert "docker rm -f cuteafd-g0-sess42-r0" in plan.spark_cleanup_commands["ostrich"][-1]
 
+
+def test_kakapo_and_cassowary_fabric_ips_and_companion_locks(tmp_path: Path):
+    """#1681: kakapo (10.55.0.7) and cassowary (10.55.0.8) resolve as RoCE fabric Sparks with GPU companions."""
+    mod = load_module()
+    assert mod.SPARK_FABRIC_IPS["kakapo"] == "10.55.0.7"
+    assert mod.SPARK_FABRIC_IPS["cassowary"] == "10.55.0.8"
+    assert mod.required_hardware_locks(("moa", "kakapo", "cassowary"), 0) == [
+        "gpu0", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu",
+    ]
+    targets = mod.resolve_hosts_and_targets("kakapo,cassowary", None, 19600, "sess1681")
+    assert [(t.host, t.fabric_ip) for t in targets] == [
+        ("kakapo", "10.55.0.7"),
+        ("cassowary", "10.55.0.8"),
+    ]
+

@@ -25,7 +25,7 @@ spec.loader.exec_module(kache_max_size)
 # --release --locked with rustc 1.98.1. Stock 1.0.0 has the same version.
 IMMUTABLE_SHA = "d8103e9e85643d81b64cd70243e7426c13bf571e0ec7061410f94ac5e4046477"
 NEST = Path("/mnt/sparknest/build-cache/kache")
-ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
+ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary"}
 
 
 def spark_kache_binary(root: Path, requested: str) -> Path | None:

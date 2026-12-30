@@ -76,12 +76,10 @@ _hw_spec.loader.exec_module(hwlock)
 PROFILER_REPORTS = {'nsys': '.nsys-rep', 'ncu': '.ncu-rep'}
 VERIFY_SHAPE = re.compile(r'\d+(x\d+)?(,\d+(x\d+)?)*(@\d+)?')
 NSYS_SESSION = 'cuteafd-profile'  # RELEASE_NSYS_SESSION in scripts/lib/release-common.sh
-HOSTS = ('ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa')
-# LAN-only build seeds: compile, export and seal Spark slots, never serve. They have
-# no RoCE (10 GbE only): their staging lanes are their LAN address and wip.sh moves
-# their sealed slots through sparknest. Keep in sync with release_lan_seed_hosts
-# (scripts/lib/release-common.sh). kakapo passed its gate 2026-10-13 (cold build
-# sealed, distributed through sparknest, served at C1 with 0 errors).
+HOSTS = ('ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'kakapo', 'cassowary')
+# Dual-use GB10 build seeds (capacity=3 counting build slots + serving Sparks
+# ranks 6-7 on 200G RoCE). Keep in sync with release_lan_seed_hosts
+# (scripts/lib/release-common.sh).
 SEED_HOSTS = ('kakapo', 'cassowary')
 SEEDS = ('auto', 'rhea', 'moa', *SEED_HOSTS)
 # 'auto': current wip.sh requests one fabric Spark. A named seed

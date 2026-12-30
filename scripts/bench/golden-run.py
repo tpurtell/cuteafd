@@ -36,13 +36,13 @@ PYTHONDONTWRITEBYTECODE=1), with CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAM_MANIFEST
 SM121 (--sm121-host HOST|sparks:1, with --native-test or --command): the same raw modes on one
 Spark's GB10 GPU instead of raptor, from each arm's sealed Spark leg (the spark-expert
 slot `./wip.sh --role both|expert` seals) in HOST's own WIP root, where wip.sh seals a
-seed's leg and copies it to the serving Sparks. HOST is a build seed, kakapo or cassowary
-(approved for single-Spark kernel work; off the fabric), a pinned pool Spark when its lock
-is free, or `sparks:1` to acquire any free serving Spark from PeerSwarm's counted pool.
-Locks: a LAN build seed takes its build slot and one-slot GPU lock (`kakapo,kakapo-gpu` or
-`cassowary,cassowary-gpu`; `--exclusive` with `--spark-timing`); a pinned serving Spark
-takes its individual host lock (`ostrich`, `dodo`, `emu`, `kiwi`, `rhea`, `moa`) when
-defined in `peerswarm.toml` (falling back to the legacy `sparks` lock for
+seed's leg and copies it to the serving Sparks. HOST is any of the 8 GB10 Sparks
+(`ostrich..moa`, or dual-use build seeds `kakapo`/`cassowary`), or `sparks:1` to acquire any
+free serving Spark from PeerSwarm's counted pool.
+Locks: a dual-use GB10 build seed takes its build slot and one-slot GPU lock (`kakapo,kakapo-gpu` or
+`cassowary,cassowary-gpu`; `--exclusive` when serving or with `--spark-timing`); a pinned serving Spark
+takes its individual host lock (`ostrich`, `dodo`, `emu`, `kiwi`, `rhea`, `moa`, or `kakapo,kakapo-gpu` /
+`cassowary,cassowary-gpu`) when defined in `peerswarm.toml` (falling back to the legacy `sparks` lock for
 `ostrich`/`dodo`/`emu`/`kiwi` on older configs); counted pool requests take `sparks:N`
 (e.g. `--sm121-host sparks:1`, `--sparks N`, `--sparks sparks:N`) or `gpu:N` (`--gpus gpu:N`)
 with concrete granted hosts/GPUs bound dynamically at grant. The container runs the slot's
@@ -224,12 +224,13 @@ def namespace_root():
 HUB = '/mnt/sparknest/hf-home/hub'
 # Real experts. Hosts refused outright, with the reason (lift a refusal here once cleared).
 REFUSED_HOSTS = {
-    'kakapo': 'build seed for the fidelity goldens, not a serving rank',
-    'cassowary': 'LAN-only build seed, not a serving rank',
     'raptor': 'the coordinator, not a Spark rank',
 }
-# Which hardware lock covers a Spark (scripts/hw/hwlock.py order; as `cuteafd bench smoke`).
-HOST_LOCKS = {'ostrich': 'sparks', 'dodo': 'sparks', 'emu': 'sparks', 'kiwi': 'sparks', 'rhea': 'rhea', 'moa': 'moa'}
+# Which hardware lock covers a Spark (scripts/hw/peerswarm_resource.py order; as `cuteafd bench smoke`).
+HOST_LOCKS = {
+    'ostrich': 'sparks', 'dodo': 'sparks', 'emu': 'sparks', 'kiwi': 'sparks',
+    'rhea': 'rhea', 'moa': 'moa', 'kakapo': 'kakapo', 'cassowary': 'cassowary',
+}
 WORKER_READY = 'native worker bootstrap ready'
 WORKER_LABEL = 'cuteafd.golden-run'
 DEFAULT_EXPERT_PORT = 19451  # beside serving's 19441, so a stray serving worker is detected, not reused
@@ -541,7 +542,7 @@ def parse_spark_spec(value, *, flag='--sparks', allow_bare_count=True):
     """Parse a Spark specification: counted (`N` or `sparks:N`) or pinned host CSV (`ostrich,emu`).
 
     Fails closed on zero, negative, leading-zero, non-integer, out-of-range counts (> serving pool
-    size 6), wrong pool names, refused hosts, unknown hosts, or duplicates.
+    size 8), wrong pool names, refused hosts, unknown hosts, or duplicates.
     """
     stripped = str(value).strip()
     if not stripped:
@@ -702,7 +703,10 @@ def locks_for(gpus=(), hosts=(), *, spark_count=None, gpu_count=None):
         names.add(f'sparks:{spark_count}')
     elif hosts:
         defined = hwlock.defined_resources()
-        names.update(_pinned_spark_lock(h, defined) for h in hosts)
+        for h in hosts:
+            names.add(_pinned_spark_lock(h, defined))
+            if h in hwlock.LAN_SEEDS:
+                names.add(f'{h}-gpu')
     return hwlock.canonical(sorted(names))
 
 
@@ -977,11 +981,11 @@ def worker_command(state, arm, rank, record):
 
 # --------------------------------------------------------------------------- one Spark GPU (SM121)
 
-# --sm121-host: the build seeds (off the fabric, approved for single-Spark kernel
-# work) and the pool Sparks. A seed takes one of its counting build slots and its
-# one-slot GPU lock (SEED-gpu), so no second GPU run starts beside it. A pool
-# Spark takes its serving lock, so no card runs beside it.
-SM121_HOSTS = ('kakapo', 'cassowary', *HOST_LOCKS)
+# --sm121-host: any of the 8 GB10 Sparks (dual-use build seeds kakapo/cassowary
+# and dedicated serving Sparks ostrich..moa). A dual-use seed takes its counting
+# build slot and one-slot GPU lock (SEED-gpu), so no second GPU run starts beside
+# it. A dedicated serving Spark takes its serving lock, so no card runs beside it.
+SM121_HOSTS = tuple(dict.fromkeys(('kakapo', 'cassowary', *HOST_LOCKS)))
 DEFAULT_SM121_MEMORY = '16g'
 SM121_SCRATCH = 'golden-sm121'  # under the Spark's REMOTE_BUILDS/TASK/; removed after the turn
 
@@ -1562,7 +1566,11 @@ def bind_granted_resources(state, arms, grant=None, *, env=None, from_hold=False
                     state['locks'] = hwlock.canonical(bound)
                 else:
                     bound_hosts = list(state['sparks']['hosts']) if state.get('sparks') else []
-                    bound = [*(f'gpu{g}' for g in state['gpus']), *bound_hosts]
+                    bound = [
+                        *(f'gpu{g}' for g in state['gpus']),
+                        *bound_hosts,
+                        *(f'{h}-gpu' for h in bound_hosts if h in hwlock.LAN_SEEDS and f'{h}-gpu' in held),
+                    ]
                     state['locks'] = hwlock.canonical(bound)
     return state
 
@@ -3647,7 +3655,7 @@ def main(argv=None):
                         help='CUDA budget in addition to the Docker cap, once per concurrent --sm121-host worker')
     parser.add_argument('--sm121-host', metavar='HOST|sparks:1', help='run --native-test/--command on one Spark\'s GB10 GPU '
                         '(SM121) from the arm\'s sealed Spark leg instead of raptor: sparks:1 (any free serving Spark), '
-                        'kakapo/cassowary (LAN build seed), or a pinned serving Spark')
+                        'or a pinned GB10 Spark (kakapo, cassowary, ostrich..moa)')
     raw = parser.add_mutually_exclusive_group()
     raw.add_argument('--native-test', metavar='EXE', help='run this test executable (built in the coordinator dev '
                      'image from the slot commit; with pinned --sm121-host HOST an aarch64 one on that host, '
@@ -3751,7 +3759,11 @@ def main(argv=None):
         names.remove(timing['base'])
         names.insert(0, timing['base'])
     order = list(schedule(names, args.repeats, not args.no_interleave))
-    exclusive = bool(timing and args.sm121_host in hwlock.LAN_SEEDS)
+    pinned_seed_sparks = bool(
+        state.get('sparks') and state['sparks'].get('hosts')
+        and any(h in hwlock.LAN_SEEDS for h in state['sparks']['hosts'])
+    )
+    exclusive = bool((timing and args.sm121_host in hwlock.LAN_SEEDS) or pinned_seed_sparks)
     if args.preflight_only or args.dry_run:
         if args.dry_run:
             print(f"# locks (fair queue, in order): {','.join(state['locks'])}; "

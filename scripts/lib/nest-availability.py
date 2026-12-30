@@ -7,8 +7,8 @@ A checkpoint spread across the Sparks keeps some files on one host only. While
 that host is down, reading such a file through /mnt/sparknest blocks, so the
 launcher's CPU planner (which reads every safetensors header) hangs until its
 caller's timeout instead of naming the host (#682). A file held only off the
-fabric (the eyrie or aviary archive, the scratch store, the 10 GbE hosts
-kakapo, cassowary and maxq) is read at archive speed (about 240 MB/s from
+fabric (the eyrie or aviary archive, the scratch store, or 10 GbE off-fabric hosts like
+maxq) is read at archive speed (about 240 MB/s from
 eyrie), so the push load misses the coordinator's readiness deadline and the
 launch looks like a hang (#694). Every file needs a copy on a reachable fabric
 host: one `nest status` names as on the fabric (`offgrid` false), which are the

@@ -2601,7 +2601,7 @@ else
   for i in "${spark_worker_ranks[@]}"; do
     remote="${spark_prefix}-${hosts[$i]}-${EXPERT_PORT}"
     release_ssh "${hosts[$i]}" "! docker inspect '$remote' >/dev/null 2>&1" || release_die "$remote already exists; use --restart"
-    if ((RELEASE_MANAGED_LEASE)) && ! release_is_lan_seed "${hosts[$i]}"; then
+    if ((RELEASE_MANAGED_LEASE)) && ! release_host_shared_seed_lease "${hosts[$i]}"; then
       existing_workers="$(release_remote_foreign_serving_workers "${hosts[$i]}" "${INSTANCE:-default}" "$EXPERT_PORT")"
       [[ -z "$existing_workers" ]] ||
         release_die "${hosts[$i]} already has serving worker container(s): $(tr '\n' ' ' <<<"$existing_workers"); use --restart"
@@ -5319,7 +5319,7 @@ audio_encoder_hash=""
       host="$(get "SPARK_${rank}_HOST")"
       if ((RELEASE_MANAGED_LEASE)); then
         if release_host_allowed_by_lease "$host"; then
-          if release_is_lan_seed "$host"; then
+          if release_host_shared_seed_lease "$host"; then
             release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$port" "cuteafd-phase0-tcp-expertd-$host-$port"
           else
             release_stop_remote_leased_workers "$host" "${instance:-default}"
@@ -5865,7 +5865,7 @@ if [[ "$restart" == 1 ]]; then
   if ((RELEASE_MANAGED_LEASE)); then
     if ((restart_all)); then
       for host in ${RELEASE_LEASE_SPARKS[@]+"${RELEASE_LEASE_SPARKS[@]}"}; do
-        if release_is_lan_seed "$host"; then
+        if release_host_shared_seed_lease "$host"; then
           ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" <<'REMOTE'
 set -euo pipefail
 host="$1"; my_ticket="$2"
@@ -5891,7 +5891,7 @@ REMOTE
       for rank in "${spark_worker_ranks[@]}"; do
         host="$(get "SPARK_${rank}_HOST")"
         if release_host_allowed_by_lease "$host"; then
-          if release_is_lan_seed "$host"; then
+          if release_host_shared_seed_lease "$host"; then
             release_rm_remote_container_and_auth "$host" "cuteafd-spark-expert-$host-$port" || true
           else
             release_stop_remote_leased_workers "$host" "${instance:-default}"
@@ -5951,7 +5951,7 @@ else
     host="$(get "SPARK_${rank}_HOST")"
     [[ -z "$(ssh "$host" "docker ps -aq --filter 'name=^cuteafd-spark-expert-$host-$port$'" 2>/dev/null || true)" ]] ||
       release_die "cuteafd-spark-expert-$host-$port already exists; use --restart"
-    if ((RELEASE_MANAGED_LEASE)) && ! release_is_lan_seed "$host"; then
+    if ((RELEASE_MANAGED_LEASE)) && ! release_host_shared_seed_lease "$host"; then
       existing_workers="$(release_remote_foreign_serving_workers "$host" "${instance:-default}" "$port")"
       [[ -z "$existing_workers" ]] ||
         release_die "$host already has serving worker container(s): $(tr '\n' ' ' <<<"$existing_workers"); use --restart"

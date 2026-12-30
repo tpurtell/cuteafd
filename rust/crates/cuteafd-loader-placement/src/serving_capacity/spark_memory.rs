@@ -4,9 +4,10 @@ use std::sync::OnceLock;
 
 pub const INVENTORY: &str = include_str!("../../../cuteafd-loader/src/serving_capacity/spark_memory.json");
 pub const SERVING_HOSTS: [&str; 6] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
+const FABRIC_HOSTS: [&str; 8] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary"];
 
 /// Normalizes a Spark endpoint or host string (`HOST`, `HOST:PORT`, `[IPV6]:PORT`, or
-/// canonical `10.55.{0,1}.{1..6}` fabric IP) into a physical host identity so both
+/// canonical `10.55.{0,1}.{1..8}` fabric IP) into a physical host identity so both
 /// census lookup and `--vision-peers` -> `--peers` matching agree across lanes and ports.
 pub fn normalize_host_identity(endpoint: &str) -> Result<String> {
     let trimmed = endpoint.trim();
@@ -24,11 +25,11 @@ pub fn normalize_host_identity(endpoint: &str) -> Result<String> {
     let host = host.trim();
     anyhow::ensure!(!host.is_empty(), "missing physical Spark host identity");
     let lower = host.to_ascii_lowercase();
-    let canonical = (0..6)
+    let canonical = (0..FABRIC_HOSTS.len())
         .find(|rank| {
             lower == format!("10.55.0.{}", rank + 1) || lower == format!("10.55.1.{}", rank + 1)
         })
-        .map_or(lower, |rank| SERVING_HOSTS[rank].to_owned());
+        .map_or(lower, |rank| FABRIC_HOSTS[rank].to_owned());
     Ok(canonical)
 }
 
@@ -499,6 +500,10 @@ mod tests {
         assert_eq!(normalize_host_identity("10.55.1.1:19541").unwrap(), "ostrich");
         assert_eq!(normalize_host_identity("[10.55.1.2]:19541").unwrap(), "dodo");
         assert_eq!(normalize_host_identity("10.55.1.5:19441").unwrap(), "rhea");
+        assert_eq!(normalize_host_identity("10.55.0.7:19441").unwrap(), "kakapo");
+        assert_eq!(normalize_host_identity("10.55.1.7:19541").unwrap(), "kakapo");
+        assert_eq!(normalize_host_identity("10.55.0.8:19441").unwrap(), "cassowary");
+        assert_eq!(normalize_host_identity("[10.55.1.8]:19541").unwrap(), "cassowary");
         assert_eq!(normalize_host_identity("[::1]:19441").unwrap(), "::1");
         assert!(normalize_host_identity("").is_err());
         assert!(normalize_host_identity("   ").is_err());

@@ -608,20 +608,19 @@ release_gpu_device_args() {
   cuteafd_cdi_gpu_args "$1" || return 1
   printf '%s\n' "${CUTEAFD_CDI_ARGS[@]}"
 }
-# LAN-only build seeds: GB10 hosts that compile, export and seal Spark slots but
-# never serve. They sit off the RoCE fabric (10 GbE), so bulk transfers to them go
-# over their LAN address and their sealed slots reach the Sparks through sparknest.
-# Keep in sync with scripts/build/build-resource.py LAN_SEEDS, scripts/hw/hwlock.py
-# ORDER and scripts/bench/wip-cards.py SEED_HOSTS (a script test checks).
+# Dual-use GB10 build seeds (`capacity = 3` counting build slots + companion
+# `HOST-gpu` lock): kakapo and cassowary are on the 200G RoCE fabric as full
+# serving Sparks (ranks 6–7) and remain preferred 3-slot build seeds for
+# `wip.sh --seed kakapo|cassowary` (`--pool lan_seeds`).
+# Keep in sync with scripts/hw/peerswarm_resource.py LAN_SEEDS and
+# scripts/bench/wip-cards.py SEED_HOSTS (a script test checks).
 release_lan_seed_hosts=(kakapo cassowary)
 release_is_lan_seed() {
   [[ " ${release_lan_seed_hosts[*]} " == *" $1 "* ]]
 }
 # release_host_has_rdma HOST: HOST is on the RoCE fabric: at least one RDMA port
-# is ACTIVE. A LAN-only build seed never counts, even with its adapters present
-# (cassowary's are down) or a private seed-to-seed link up.
+# is ACTIVE.
 release_host_has_rdma() {
-  ! release_is_lan_seed "$1" || return 1
   release_ssh "$1" 'grep -qsx "4: ACTIVE" /sys/class/infiniband/*/ports/*/state'
 }
 # release_bulk_ssh HOST ADDR ARGS...: one bulk ssh leg (ADDR may be empty).
@@ -1356,6 +1355,7 @@ release_spark_host_rows() {
     case "$host" in
       ostrich) index=1 ;; dodo) index=2 ;; emu) index=3 ;;
       kiwi) index=4 ;; rhea) index=5 ;; moa) index=6 ;;
+      kakapo) index=7 ;; cassowary) index=8 ;;
       *)
         lane_a= lane_b=
         for index in {0..7}; do
@@ -2480,6 +2480,22 @@ release_host_allowed_by_lease() {
   release_host_in_leased_sparks "$1" || release_host_in_leased_seed_locks "$1"
 }
 
+release_lock_in_lease() {
+  local target="$1" item
+  for item in ${RELEASE_LEASE_LOCKS[@]+"${RELEASE_LEASE_LOCKS[@]}"}; do
+    [[ "$item" != "$target" ]] || return 0
+  done
+  return 1
+}
+
+# True when HOST is a dual-use 3-slot build seed (kakapo/cassowary) held WITHOUT
+# its exclusive companion GPU lock (`HOST-gpu`). Exclusive serving leases from
+# `sparks:N` (or `HOST,HOST-gpu`) hold both `HOST` and `HOST-gpu` and therefore
+# get full leased-worker ownership checks/cleanup just like ostrich..moa.
+release_host_shared_seed_lease() {
+  release_is_lan_seed "$1" && ! release_lock_in_lease "${1}-gpu"
+}
+
 release_gpu_in_leased_gpus() {
   local target="$1" item
   for item in ${RELEASE_LEASE_GPUS[@]+"${RELEASE_LEASE_GPUS[@]}"}; do
@@ -2543,14 +2559,21 @@ release_resolve_managed_lease() {
           ;;
         kakapo|cassowary)
           # Dual-use build seeds (capacity=3) are NOT implicitly owned serving
-          # Sparks unless PeerSwarm grants them in PEERSWARM_SPARK_HOSTS or the
-          # config explicitly names them in SPARK_HOSTS.
+          # Sparks unless PeerSwarm grants them in PEERSWARM_SPARK_HOSTS, their
+          # companion GPU lock (`HOST-gpu`) is also held, or the config
+          # explicitly names them in SPARK_HOSTS.
           _release_append_unique RELEASE_LEASE_SEED_LOCKS "$tok"
           ;;
         gpu[0-9]*)
           _release_append_unique derived_gpus "${tok#gpu}"
           ;;
       esac
+    done
+    local seed_host
+    for seed_host in ${RELEASE_LEASE_SEED_LOCKS[@]+"${RELEASE_LEASE_SEED_LOCKS[@]}"}; do
+      if release_lock_in_lease "${seed_host}-gpu"; then
+        _release_append_unique derived_sparks "$seed_host"
+      fi
     done
   fi
 

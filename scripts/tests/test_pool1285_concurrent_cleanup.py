@@ -970,7 +970,7 @@ def test_wip_cards_serving_turn_concrete_grants_and_partial_rejection(monkeypatc
     # Concrete grant matching requested hosts succeeds with zero nested hold.
     env_concrete = {"PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo", "PEERSWARM_SPARK_HOSTS": "ostrich,dodo", "PEERSWARM_GPU_DEVICES": "0"}
     with cards.serving_turn([job_2spark], env_concrete, 30, budget):
-        assert env_concrete["PEERSWARM_LOCKS_HELD"] == "ostrich,dodo,gpu0"
+        assert env_concrete["PEERSWARM_LOCKS_HELD"] == "gpu0,ostrich,dodo"
     assert not seen_holds
 
     # Legacy `sparks,gpu0` still works for 3-Spark job.
@@ -1066,6 +1066,45 @@ def test_custom_rank6_spark_host_preserves_lane_under_managed_lease(tmp_path):
     assert set(live.keys()) == {"raptor", "kakapo"}
 
 
+def test_kakapo_and_cassowary_pool_lease_resolve_built_in_fabric_lanes_and_exclusive_checks(tmp_path):
+    """#1681: A managed lease granting kakapo/cassowary + their -gpu companions via sparks:N
+    resolves 10.55.0.7 / 10.55.0.8 automatically even on a 6-Spark config, and enforces full
+    foreign-worker collision detection just like ostrich..moa."""
+    repo, cfg, base_env, list_containers, _dlog, _ssh_log, _ident_dir = _build_cluster_sandbox(tmp_path)
+    # Stock 6-Spark config (no SPARK_6_HOST/SPARK_7_HOST) + managed lease granting kakapo,cassowary.
+    env = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "188",
+        "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,cassowary,kakapo-gpu,cassowary-gpu",
+        "PEERSWARM_SPARK_HOSTS": "kakapo,cassowary",
+        "PEERSWARM_GPU_DEVICES": "0",
+    })
+    res = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(cfg)],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    live = list_containers()
+    assert "cuteafd-coordinator-ps-t188" in live.get("raptor", set())
+    assert any(c.startswith("cuteafd-spark-expert-kakapo-") for c in live.get("kakapo", set()))
+    assert any(c.startswith("cuteafd-spark-expert-cassowary-") for c in live.get("cassowary", set()))
+    assert set(live.keys()) == {"raptor", "kakapo", "cassowary"}
+
+    # With kakapo-gpu held (exclusive serving lease), a pre-existing foreign serving worker on
+    # kakapo MUST fail closed without --restart (while leaving WIP containers untouched).
+    env_second = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "189",
+        "PEERSWARM_LOCKS_HELD": "gpu1,kakapo,kakapo-gpu",
+        "PEERSWARM_SPARK_HOSTS": "kakapo",
+        "PEERSWARM_GPU_DEVICES": "1",
+    })
+    res_collide = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(cfg)],
+        cwd=repo, env=env_second, capture_output=True, text=True, timeout=60,
+    )
+    assert res_collide.returncode != 0
+    assert "already has serving worker container(s)" in res_collide.stderr
+
+
 def test_extract_grant_env_preserves_pre3b_parent_locks():
     ps = _load_mod("ps_1285_merge", ROOT / "scripts/hw/peerswarm_resource.py")
     parent_env = {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}
@@ -1098,7 +1137,7 @@ def test_bms_kv_qual_concrete_grants_and_managed_addr(tmp_path, monkeypatch):
     assert topo.expert_port == 41000
     assert bms.infer_required_locks(topo, spec) == ["sparks", "gpu0"]
     # Concrete locks accepted by both compute_required_locks and check_enclosing_lease!
-    assert bms.compute_required_locks(topo, spec, "ostrich,dodo,gpu0") == ["ostrich", "dodo", "gpu0"]
+    assert bms.compute_required_locks(topo, spec, "ostrich,dodo,gpu0") == ["gpu0", "ostrich", "dodo"]
     bms.check_enclosing_lease(["sparks", "gpu0"], {"PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo"}, topology=topo, spec=spec)
     bms.check_enclosing_lease(["sparks", "gpu0"], {"PEERSWARM_LOCKS_HELD": "sparks,gpu0"}, topology=topo, spec=spec)
     # Insufficient partial concrete grant MUST fail closed!

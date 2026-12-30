@@ -68,12 +68,11 @@ def spark(tmp_path, monkeypatch, capsys):
 
 def test_spark_scope_and_overrides(spark, monkeypatch):
     render, _, nest = spark
-    for host in ('ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa'):
+    for host in ('ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'kakapo', 'cassowary'):
         assert render(host)['CUTEAFD_KACHE_REMOTE']
-    for host in ('kakapo', 'cassowary', 'custom'):
-        assert not render(host)['CUTEAFD_KACHE_REMOTE']
+    assert not render('custom')['CUTEAFD_KACHE_REMOTE']
     monkeypatch.setenv('CUTEAFD_KACHE_REMOTE', str(nest))
-    assert render('kakapo')['CUTEAFD_KACHE_REMOTE']
+    assert render('custom')['CUTEAFD_KACHE_REMOTE']
     assert not render(wip=False)['CUTEAFD_KACHE_REMOTE']
     assert not render(arch='x86_64')['CUTEAFD_KACHE_REMOTE']
     for invalid in ['', str(nest.parent)]:

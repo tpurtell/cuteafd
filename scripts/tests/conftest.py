@@ -150,6 +150,19 @@ def isolated_lock_dir(tmp_path_factory, no_live_cache):
     patch.setenv("CUTEAFD_RTX_POWER_LOCK_TEST_STATE_DIR", str(lock_dir / "rtx-power-lock"))
     patch.setenv("PEERSWARM_STATE_DIR", str(lock_dir))
     patch.delenv("PEERSWARM_HOST_ROLE", raising=False)
+    if ps_bin and "allocatable = true" in (ws_root / "peerswarm.toml").read_text(encoding="utf-8"):
+        import subprocess
+        init_env = dict(os.environ)
+        init_env["PEERSWARM_ROOT"] = str(ws_root)
+        init_env["PEERSWARM_STATE_DIR"] = str(lock_dir)
+        init_env.pop("PEERSWARM_HOST_ROLE", None)
+        subprocess.run(
+            [ps_bin, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+            env=init_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     # A run launched under a held lease (cpu-gate holds `cpu-gate`) must not hand that
     # grant, or tickets from the real scheduler, to the code under test.
     for name in LEASE_VARIABLES:

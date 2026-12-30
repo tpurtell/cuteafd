@@ -45,6 +45,8 @@ SPARK_FABRIC_IPS: dict[str, str] = {
     "kiwi": "10.55.0.4",
     "rhea": "10.55.0.5",
     "moa": "10.55.0.6",
+    "kakapo": "10.55.0.7",
+    "cassowary": "10.55.0.8",
 }
 HOST_LOCK_MAP: dict[str, str] = {
     "ostrich": "sparks",
@@ -53,6 +55,8 @@ HOST_LOCK_MAP: dict[str, str] = {
     "kiwi": "sparks",
     "rhea": "rhea",
     "moa": "moa",
+    "kakapo": "kakapo",
+    "cassowary": "cassowary",
 }
 CANONICAL_LOCK_ORDER: tuple[str, ...] = (
     "sparks",
@@ -62,6 +66,8 @@ CANONICAL_LOCK_ORDER: tuple[str, ...] = (
     "moa",
     "kakapo",
     "cassowary",
+    "kakapo-gpu",
+    "cassowary-gpu",
 )
 VALID_INTAKES: tuple[str, ...] = ("host", "gpu", "pinned-h2d")
 VALID_FORMATS: tuple[str, ...] = ("i8", "fp8", "nvfp4", "bf16")
@@ -118,9 +124,11 @@ def required_hardware_locks(hosts: Sequence[str], cuda_device: int) -> list[str]
     for host in hosts:
         if host not in HOST_LOCK_MAP:
             raise ValueError(
-                f"unknown Spark host `{host}`; expected one of {', '.join(DEFAULT_SPARK_HOSTS)}"
+                f"unknown Spark host `{host}`; expected one of {', '.join(SPARK_FABRIC_IPS)}"
             )
         locks.add(HOST_LOCK_MAP[host])
+        if host in ("kakapo", "cassowary"):
+            locks.add(f"{host}-gpu")
     if cuda_device == 0:
         locks.add("gpu0")
     elif cuda_device == 1:

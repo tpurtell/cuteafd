@@ -1200,6 +1200,16 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         self.assertIn("/opt/lib/arm64/libcuteafd_kernels.so:/opt/cuteafd/lib/libcuteafd_kernels.so:ro", remote_cmd)
         self.assertIn("test -f /opt/lib/arm64/libcuteafd_kernels.so", remote_cmd)
 
+    def test_kakapo_and_cassowary_fabric_ips_and_companion_locks(self) -> None:
+        self.assertEqual(runner.SPARK_FABRIC_IPS["kakapo"], "10.55.0.7")
+        self.assertEqual(runner.SPARK_FABRIC_IPS["cassowary"], "10.55.0.8")
+        self.assertEqual(
+            runner.required_hardware_locks(("ostrich", "kakapo", "cassowary"), 1),
+            ["sparks", "gpu1", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu"],
+        )
+        targets = runner.resolve_targets("kakapo,cassowary", None, 19900, "s1681")
+        self.assertEqual([(t.host, t.fabric_ip) for t in targets], [("kakapo", "10.55.0.7"), ("cassowary", "10.55.0.8")])
+
 
 if __name__ == "__main__":
     unittest.main()
