@@ -1336,16 +1336,21 @@ def test_verify_takes_exact_matrices_with_block_scales(tmp_path):
     check(lambda meta, tensors: tensors[gate].pop("block_float"), disagree)
     check(lambda meta, tensors: None, "required_features", features=("exact_block_float", "future"))
     check(lambda meta, tensors: None, "required_features", features=("exact_block_float",) * 2)
-    check(lambda meta, tensors: None, "meta.ragged_expert_intermediate disagree",
-          features=("exact_block_float", "ragged_expert_intermediate"))
+    for features in (("ragged_expert_intermediate",), ("exact_block_float", "ragged_expert_intermediate")):    # refused by name
+        check(lambda meta, tensors: None, "ragged_expert_intermediate", features=features)
+    header = dict(block=128, align_blocks=2, layers={"5": dict(full_blocks=56, blocks=[32, 56])})
+    check(lambda meta, tensors: meta.update(ragged_expert_intermediate=header), "unknown keys .*ragged_expert_intermediate")
     for key, value, wanted in (("more", 1, "exactly format"), ("format", "fp4", "is no block_float format"),
-                               ("format", ["fp8"], "is no block_float format"), ("block", [128], "block_float.block"),
+                               ("format", ["fp8"], "is no block_float format"), ("format", {}, "is no block_float format"), ("block", [128], "block_float.block"),
                                ("block", [128, 0], "block_float.block"), ("block", [64, 128], "for 10 blocks"),
                                ("scale", "nobody", "no exact scale record"), ("scale", [scale], "no exact scale record"),
                                ("scale", gate, "no exact scale record"), ("scale", plain, "no exact scale record"),
                                ("scale", "lm_head.weight", "no exact scale record")):
         check(lambda meta, tensors: tensors[gate]["block_float"].update({key: value}), wanted)
     check(lambda meta, tensors: tensors[gate]["block_float"].pop("block"), "exactly format")
+    for broken in ([], {}, None, 8):     # no text, and the first two cannot be looked up
+        check(lambda meta, tensors: tensors[gate].update(dtype=broken), "is no block_float format")
+        check(lambda meta, tensors: tensors[scale].update(dtype=broken), "no exact scale record")
     for key, value in (("role", "norm"), ("layer", 1)):
         check(lambda meta, tensors: tensors[scale].update({key: value}), "another role or layer")
     check(lambda meta, tensors: tensors[plain].update(block_float=dict(form)), "belongs to .* already")
@@ -1371,19 +1376,6 @@ def test_verify_knows_packed_fp4_and_exponent_scales():
     tensors = dict(weight=record("F8_E5M2", [1280, 5120], block_float=dict(form, format="fp8", block=[32, 32])),
                    scale=record("F8_E8M0", [40, 160]))
     assert problems(tensors) == []
-
-
-def test_verify_checks_the_header_of_experts_with_their_own_widths():
-    def problems(**change):
-        check, header = fitq2_verify.Check(), dict(block=128, align_blocks=2, layers={"5": dict(full_blocks=56, blocks=[32, 56])})
-        fitq2_verify._ragged(check, dict(ragged_expert_intermediate={**header, **change}), True)
-        return check.errors
-
-    assert problems() == []
-    for change in (dict(block=64), dict(align_blocks=0), dict(layers={}), dict(layers={"5": dict(full_blocks=56, blocks=[])}),
-                   dict(layers={"5": dict(full_blocks=56, blocks=[58])}), dict(layers={"5": dict(full_blocks=56, blocks=[31])}),
-                   dict(layers={"5": dict(full_blocks=4096, blocks=[32])})):
-        assert len(problems(**change)) == 1, change
 
 
 @pytest.mark.parametrize("code", ["fq6", "fq4p5", "fq5", "fq5p5", "plain8"])

@@ -42,7 +42,14 @@ before the packages were ready. Its answers and its quality don't stand for the 
   The head has 8 bits. The vision matrices have 6 bits and are decoded to BF16 when they are loaded.
 - `f_proj` and `g_proj` of the 63 KDA layers are BF16 in both packages. A package may also have them as the original does, in FP8 with
   block scales (`block_float` in the manifest, feature `exact_block_float`; #1666). They then take 4.23 GB on the cards and not 8.46 GB, and run
-  with the FP8 programs of the original. No published package has that form yet, and no hardware has run it.
+  with the FP8 programs of the original. The branch `exact-block-float` of both packages has that form: revisions `f78b2e2ac20f` (2 bits) and
+  `d2cce50ec4e5` (4 bits). **Measured so far with the 2-bit package only,** INT8, 30 and 31 December 2026, on build `92db23302f` unless another is named:
+  - Self-test: all compared cases equal on 1 RTX + 2 Sparks (129; without the drafter #43129 on build `732f52f859`, with it #43156) and on
+    2 RTX with the drafter (127, #43156).
+  - Against the provisional reference on 2 RTX without the drafter (#43230, compared with the package in BF16 of #43157): in prefill the same KL in
+    every row; in decode KL 0.0412 for both, same top token 93.62 and 93.61%, and 98.13 and 98.17% where the reference is sure.
+  - Speed on 1 RTX + 2 Sparks with the drafter (#43243): 5.1% more tokens per second with 8 requests and 5.0% with 16. That is the package
+    together with two more expert layers on the card (33 and 31), not the FP8 programs alone.
 - A package needs `cuteafd.json` with its source beside FITQ's own files, and `base_model: inclusionAI/Ling-3.3-flash` with
   `base_model_relation: quantized` in its `README.md`. The quality test refuses it otherwise.
 
