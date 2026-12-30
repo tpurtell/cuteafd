@@ -2308,7 +2308,7 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         native_fixture=native_fixture,
         # Leave the launcher's original setup/teardown allowance and extend
         # only by the additional child-planner wall allowance.
-        launch_timeout=LAUNCH_HANG_SECONDS + max(0, plan_timeout - 30),
+        launch_timeout=_planner_launch_timeout(plan_timeout),
         extra_args=("--wip", "real-planner-test"), extra_env={
             "STUB_REAL_PLANNER": str(binary), "STUB_REAL_SNAPSHOT": str(snapshot),
             "STUB_REAL_PROGRAMS": str(programs), "STUB_REAL_HF_HOME": str(hf_home),
@@ -2337,6 +2337,11 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         return (value.get("estimated_placement") or {}).get("onboard_layers", value["report"].get("onboard_layers"))
     assert onboard(launched) == onboard(planned), (example.name, onboard(launched), onboard(planned))
     assert launched["memory_layout"]["pool_tokens"] == planned["memory_layout"]["pool_tokens"], (example.name, launched["memory_layout"]["pool_tokens"], planned["memory_layout"]["pool_tokens"])
+
+
+def _planner_launch_timeout(plan_timeout: int) -> int:
+    # Preserve the launcher's overhead allowance as the child hang guard grows.
+    return LAUNCH_HANG_SECONDS + max(0, plan_timeout - 30)
 
 
 def _resolver_plan_timeout(workers: int) -> int:
@@ -2496,8 +2501,26 @@ def capture_v41_real_planner_launch(snapshot: Path, example: Path, binary: Path,
     assert serve[serve.index("--prefill-reserve-rows") + 1] == "8192"
 
 
+@pytest.mark.parametrize(("card", "workers", "seconds"), [("min", 1, 30), ("max", 6, 180)])
+def test_kimi_real_planner_timeout(tmp_path, monkeypatch, card, workers, seconds):
+    example = ROOT / "examples/configs" / f"kimi-k31-exl3-k2-mc-{card}.config"
+    (tmp_path / "config.json").write_text(json.dumps(_KIMI_CARDS[f"kimi-k31-mc-{card}"][0]))
+
+    def launch(*args, extra_env, launch_timeout, **kwargs):
+        assert extra_env["STUB_REAL_PLANNER_TIMEOUT"] == str(seconds)
+        assert launch_timeout == LAUNCH_HANG_SECONDS + seconds - 30
+        return subprocess.CompletedProcess(args, 1, stderr="planner failed")
+
+    monkeypatch.setattr(sys.modules[__name__], "_family_launch_result", launch)
+    with pytest.raises(AssertionError, match="planner failed"):
+        capture_kimi_real_planner_launch(tmp_path, example, tmp_path / "cuteafd",
+                                         tmp_path / "PROGRAMS.json", tmp_path, tmp_path,
+                                         workers=workers)
+
+
 def capture_kimi_real_planner_launch(snapshot: Path, example: Path, binary: Path,
-                                     programs: Path, hf_home: Path, temporary: Path) -> None:
+                                     programs: Path, hf_home: Path, temporary: Path,
+                                     *, workers: int) -> None:
     """Kimi's actual launcher auto pool/attention must reach the real CPU planner."""
     raw = example.read_text()
     config = dict(line.split("=", 1) for line in raw.splitlines()
@@ -2511,9 +2534,12 @@ def capture_kimi_real_planner_launch(snapshot: Path, example: Path, binary: Path
         hub.mkdir(parents=True)
         (hub / drafter).symlink_to((hf_home / "hub" / drafter).resolve(), target_is_directory=True)
     output = temporary / "real-deployment.json"
+    plan_timeout = _resolver_plan_timeout(workers)
     result = _family_launch_result(temporary, json.loads((snapshot / "config.json").read_text()),
         "test/kimi-real-plan", keys, physical_gpus=tuple(range(gpus)), root_launcher=True,
+        launch_timeout=_planner_launch_timeout(plan_timeout),
         extra_args=("--wip", "real-planner-test"), extra_env={
+            "STUB_REAL_PLANNER_TIMEOUT": str(plan_timeout),
             "STUB_REAL_PLANNER": str(binary), "STUB_REAL_SNAPSHOT": str(snapshot),
             "STUB_REAL_PROGRAMS": str(programs), "STUB_REAL_HF_HOME": str(hf_home),
             "STUB_REAL_PLAN_OUTPUT": str(output), "CUTEAFD_CDI_CHECK": "off"})

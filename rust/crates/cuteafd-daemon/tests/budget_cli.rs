@@ -1265,7 +1265,8 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
     let tested = std::sync::atomic::AtomicUsize::new(0);
     let exempt = std::sync::Mutex::new(Vec::new());
     let families = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    run_bounded_parallel(budget_cli_workers(), &examples, |example| {
+    let workers = budget_cli_workers().min(total);
+    run_bounded_parallel(workers, &examples, |example| {
         let raw = std::fs::read_to_string(example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
@@ -1332,9 +1333,10 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
 from test_run_family_dispatch import capture_kimi_real_planner_launch
-capture_kimi_real_planner_launch(*map(Path, sys.argv[2:]))
+capture_kimi_real_planner_launch(*map(Path, sys.argv[2:-1]), workers=int(sys.argv[-1]))
 "#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
-                .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
+                .arg(&programs).arg(&hf_home).arg(temporary.path()).arg(workers.to_string())
+                .output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
         if ["qwen38-exl3-min.config", "qwen38-nvfp4-min.config"].contains(&name) {
