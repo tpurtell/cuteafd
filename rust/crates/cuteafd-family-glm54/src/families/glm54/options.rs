@@ -8,13 +8,13 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
-use cuteafd_loader_glm54::{families::glm54::{draft, launch, routed}, plan::{GLM54, ID}};
+use cuteafd_loader_glm54::{families::glm54::{draft, launch, routed}, plan::ID};
 use cuteafd_loader_placement::{
     placement::{attention, executor_modes, Onboard, OnboardSetting},
     plan::{fitq_decode, fitq_prefill},
     serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
 };
-use cuteafd_loader_plan::{draft_representation, plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows, Family}};
+use cuteafd_loader_plan::{draft_representation, plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows}};
 use std::{net::SocketAddr, path::PathBuf};
 
 fn parse_expert_swap_boundary(
@@ -101,6 +101,10 @@ pub struct EngineArgs {
     /// What the console and `/v1/stats` read the counters from.
     #[arg(skip)]
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
+    /// Native NextN proposal limit for private checkpoint qualification.
+    #[cfg(feature = "dev-glm54-mtp")]
+    #[arg(long, hide = true, conflicts_with = "draft")]
+    native_mtp_depth: Option<usize>,
     /// Snapshot of the DFlash2 drafter.
     #[arg(long)]
     pub draft: Option<PathBuf>,
@@ -191,13 +195,25 @@ impl EngineArgs {
         Ok(())
     }
 
+    pub(super) fn native_depth(&self) -> Option<usize> {
+        #[cfg(feature = "dev-glm54-mtp")]
+        { self.native_mtp_depth }
+        #[cfg(not(feature = "dev-glm54-mtp"))]
+        { None }
+    }
+
     pub fn resolved_decode_rows(&self) -> Result<usize> {
-        let draft_length = match &self.draft {
-            Some(_) => self.draft_length.draft_length.map(u32::try_from).transpose()?,
+        let draft_length = match self.native_depth() {
+            Some(depth) => Some(self.draft_length.effective(depth).try_into()?),
+            None if self.draft.is_some() => self.draft_length.draft_length.map(u32::try_from).transpose()?,
             None => Some(0),
         };
-        Ok(resolve_decode_rows(ID, DecodeRowsRequest { requested: self.decode_rows.as_option(), concurrency: self.max_sequences as u64,
-            decode_lanes: 1, rtx_gpus: self.devices().len(), draft_length })?.try_into()?)
+        let rows = resolve_decode_rows(ID, DecodeRowsRequest { requested: self.decode_rows.as_option(), concurrency: self.max_sequences as u64,
+            decode_lanes: 1, rtx_gpus: self.devices().len(), draft_length })?.try_into()?;
+        if let Some(depth) = self.native_depth() {
+            ensure!((1..rows).contains(&depth), "--native-mtp-depth must leave one anchor in {rows} decode rows");
+        }
+        Ok(rows)
     }
 
     /// The expert layers asked for on the cards out of `experts`, and the Sparks that hold the rest.
@@ -297,6 +313,35 @@ mod tests {
 
         let drafter_off = parse_and_check(&["--max-sequences", "16", "--draft-context-slots", "8"])?;
         assert!(drafter_off.draft.is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use super::super::fixture_tests::options;
+
+    #[test]
+    fn native_mtp_requires_a_private_build_and_explicit_depth() -> Result<()> {
+        let parse = |args: &[&str]| options(["--native-lib", "none", "--snapshot", "/model", "--decode-rows", "32"]
+            .into_iter().chain(args.iter().copied()).map(String::from));
+        assert_eq!(parse(&[])?.native_depth(), None);
+        let dflash = parse(&["--draft", "/drafter"])?;
+        assert_eq!(dflash.native_depth(), None);
+        assert!(dflash.draft.is_some());
+        let native = parse(&["--native-mtp-depth", "4", "--draft-length", "2"]);
+        if cfg!(feature = "dev-glm54-mtp") {
+            let args = native?;
+            assert_eq!(args.native_depth(), Some(4));
+            assert_eq!(args.resolved_decode_rows()?, 32);
+            assert_eq!(args.draft_length.effective(4), 2);
+            assert!(parse(&["--native-mtp-depth", "0"]).is_err());
+            assert!(parse(&["--native-mtp-depth", "32"]).is_err());
+            assert!(parse(&["--native-mtp-depth", "4", "--draft", "/drafter"]).is_err());
+        } else {
+            assert!(native.unwrap_err().to_string().contains("--native-mtp-depth"));
+        }
         Ok(())
     }
 }

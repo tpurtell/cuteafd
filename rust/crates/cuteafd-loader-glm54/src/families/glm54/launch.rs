@@ -88,6 +88,9 @@ pub struct Launch {
     pub dense: DenseCore,
     pub steps: StepPrograms,
     pub bank: RoutedBank,
+    // Keep the result from this exact PROGRAMS.json. Ordinary and DFlash2
+    // launches do not depend on the native fusion kernel.
+    mtp_fusion: std::result::Result<String, String>,
 }
 
 /// The experts on the cards, by how many layers of [`Launch::order`] they hold.
@@ -123,7 +126,10 @@ impl Launch {
             Some(planned) => planned,
             None => resolve(Twins::Listed)?,
         };
-        Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
+        let h = catalog.cfg.hidden;
+        let mtp_fusion = cuteafd_ffi::draft_projection::validate_package_geometry(&programs, 2 * h, h, shape.decode_rows)
+            .map_err(|e| format!("native MTP eh_proj draft_bf16_k{}_n{h}: {e}", 2 * h));
+        Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank, mtp_fusion })
     }
 
     /// What prefill and decode run in: the dense core and the experts.
@@ -136,6 +142,14 @@ impl Launch {
     pub fn program_set(&self) -> ProgramSet {
         ProgramSet { families: vec!["glm54".into()],
             names: self.steps.names.iter().chain(&self.dense.programs).cloned().collect(), scratch: Vec::new() }
+    }
+
+    /// Include the native embedding/hidden fusion projection before the code-residency sample.
+    pub fn program_set_with_mtp(&self) -> Result<ProgramSet> {
+        let mut set = self.program_set();
+        let fusion = self.mtp_fusion.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !set.names.contains(fusion) { set.names.push(fusion.clone()); }
+        Ok(set)
     }
 
     pub fn on_card(&self, gpu: usize) -> StepShape { StepShape { gpu, ..self.shape } }

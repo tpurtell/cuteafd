@@ -45,6 +45,7 @@ pub struct Rows {
 #[derive(Default)]
 pub struct Job {
     pub decode: bool,
+    pub native_verify: bool,
     /// Not a request's, so its routes are not counted.
     pub warm_up: bool,
     pub tokens: Vec<u32>,
@@ -339,7 +340,7 @@ impl<'a> Host<'a> {
     pub fn on_card(&self, physical: usize) -> bool { self.onboard.contains(&physical) }
 
     /// Logits of `rows` rows after the final norm, on the engine's stream.
-    fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
+    pub(super) fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
         match (engine.lead().weights.head()?, &self.head) {
             // The drafts of many requests are more rows than the head's scratch holds.
             (Loaded::Encoded(weights), Some((head, most))) => (0..rows).step_by(*most).try_for_each(|first| {
@@ -437,13 +438,14 @@ impl StepHost for Call<'_, '_> {
                     )?;
                 }
                 self.host.requests += 1;
-                let (send, build) = call.routed().spark_wave_masked(
+                let (mut send, build) = call.routed().spark_wave_with_verify(
                     self.host.requests,
                     cfg.hidden,
                     cfg.topk,
-                    cold_masks_slice,
                     job.origins.clone(),
+                    job.native_verify,
                 );
+                send.cold_masks = Some(cold_masks_slice);
                 let (planes, waves) = self.host.spark_exchange()?;
                 // SAFETY: route_ids, route_weights, wire, and cold_masks hold this call's rows in `stream` order.
                 job.sent = Some(unsafe { planes.send(waves, send, stream, build)? });
@@ -453,7 +455,7 @@ impl StepHost for Call<'_, '_> {
         ensure!(job.sent.is_none(), "GLM-5.4's step already waits for experts");
         ensure!(job.decode == (call.wave == 0), "GLM-5.4 expert call decode={} disagrees with wave {}", job.decode, call.wave);
         self.host.requests += 1;
-        let (send, build) = call.routed().spark_wave(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone());
+        let (send, build) = call.routed().spark_wave_with_verify(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone(), job.native_verify);
         let (planes, waves) = self.host.spark_exchange()?;
         // SAFETY: the three buffers hold this call's rows in `stream` order; prefill slots stay
         // unmodified on GPU 0's stream until `land` queues `Waves::land`, and `Backend::terminate`

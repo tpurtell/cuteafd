@@ -88,9 +88,13 @@ impl Case {
     }
 
     fn gather_with(self, cards: Cards, pool_tokens: Option<u64>, replies: SparkReplyFormats) -> anyhow::Result<Glm54Inputs> {
+        self.gather_drafter(cards, pool_tokens, replies, None)
+    }
+
+    fn gather_drafter(self, cards: Cards, pool_tokens: Option<u64>, replies: SparkReplyFormats, mtp: Option<usize>) -> anyhow::Result<Glm54Inputs> {
         let package = package(self.code);
         let launch = self.launch().unwrap();
-        gather(&FactsRequest {
+        let mut request = FactsRequest {
             checkpoint: &package.checkpoint,
             launch: &launch,
             cards,
@@ -114,7 +118,11 @@ impl Case {
             expert_usage: true,
             resident_weight_limit: None,
             kv_tier: Default::default(),
-        })
+        };
+        let Some(depth) = mtp else { return gather(&request) };
+        assert!(gather_mtp(&request, depth).is_err());
+        request.draft = None;
+        gather_mtp(&request, depth)
     }
 }
 
@@ -1618,5 +1626,61 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
             "0 Sparks on {mode:?} must fail closed: {err:#}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn native_mtp_admits_one_weight_arena_per_rank() -> anyhow::Result<()> {
+    for (code, gpus, kv) in [("fq4", 1, MlaKvLayout::Fp8), ("fq3", 2, MlaKvLayout::Fp8), ("fq4", 1, MlaKvLayout::I4m)] {
+        let case = Case { code, gpus, kv, ..CASE };
+        let native = |depth| case.gather_drafter(Cards::Planned(vec![CARD; gpus]), None, SparkReplyFormats::default(), Some(depth));
+        assert!(native(0).is_err() && native(64).is_err());
+        let inputs = native(3)?;
+        let cache = inputs.cache(1)?;
+        assert_eq!(inputs.native_draft().unwrap().depth, 3);
+        assert!(inputs.pool_facts.memory.iter().all(|m| m.bytes_per_unit == (cache.page_stride()
+            + cache.index_page_stride() + cache.page_bytes + cache.index_page_bytes) as u64));
+        let admitted = admit(&inputs)?;
+        let all = owners(&admitted.solved);
+        assert_eq!(all["glm54.mtp.0.pending"], ((inputs.mark_slots + inputs.shape.sequences) * inputs.cfg.hidden * 2) as u64);
+        assert!(!all.contains_key("glm54.mtp.1.pending"));
+        assert_eq!(all.get("glm54.mtp.0.open").copied(), kv.is_bms().then_some(((inputs.mark_slots + inputs.shape.sequences) * 64 * 512 * 2) as u64));
+        assert_eq!(all.keys().filter(|id| id.starts_with("glm54/mtp/")).count(), gpus);
+        for rank in inputs.mtp().unwrap() {
+            assert_eq!(all[rank.arena.id()], rank.arena.bytes() as u64);
+            let workspace = inputs.native_draft().unwrap().workspace;
+            assert_eq!(workspace.rows, inputs.shape.decode_rows);
+            let gpu = rank.experts.rank;
+            assert!(!all.contains_key(format!("glm54.mtp.{gpu}.scratch").as_str()));
+            let execution = format!("glm54.mtp.{gpu}.execution.");
+            let scratch = all.iter().filter(|(name, _)| name.starts_with(&execution)).map(|(_, &bytes)| bytes);
+            assert_eq!(scratch.sum::<u64>(), workspace.requests[0] as u64);
+            assert_eq!(all[format!("glm54.mtp.{gpu}.output").as_str()], workspace.requests[1] as u64);
+            let layout = inputs.cache((admitted.solved.pool_tokens / inputs.page_rows()) as usize)?;
+            for (name, bytes) in [("kv", layout.bank(0).len()), ("index", layout.index_bank(0).len())] {
+                assert_eq!(all[format!("glm54.mtp.{}.{name}", rank.experts.rank).as_str()], rounded(bytes));
+            }
+            assert_eq!(rank.arena.payload_bytes(), rank.arena.views().values().map(|v| v.bytes()).sum::<usize>());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_mtp_requires_the_fusion_program_only_on_opt_in() -> anyhow::Result<()> {
+    let pkg = package("fq4");
+    let view = pkg.checkpoint.view.as_ref().unwrap();
+    let dir = tempfile::tempdir()?;
+    let programs = testing::install(dir.path(), &pkg.catalog.cfg, pkg.catalog.routed_programs(view)?, exported_scratch);
+    let mut package: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
+    let name = "draft_bf16_k12288_n6144";
+    package["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name);
+    std::fs::write(&programs, serde_json::to_vec(&package)?)?;
+    let request = LaunchRequest { purpose: Purpose::Serve, programs: &programs, sms: &[188], sparks: 4, decode_rows: 64,
+        prefill_rows: 2752, waves: 1, context: 8192, sequences: 4,
+        prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO };
+    let launch = Launch::open(view, Arc::new(pkg.catalog.clone()), &request)?;
+    assert!(!launch.program_set().names.iter().any(|p| p == name));
+    assert!(launch.program_set_with_mtp().err().unwrap().to_string().contains(name));
     Ok(())
 }

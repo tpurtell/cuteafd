@@ -19,6 +19,7 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "cuteafd-daemon-sh
 # hardware checks via CUTEAFD_WIP_CARGO_FEATURES; release builds refuse dev-*.
 dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks", "cuteafd-daemon-shared/dev-fault-hooks"]
 dev-glm54-video = ["cuteafd-family-glm54/dev-glm54-video"]
+dev-glm54-mtp = ["cuteafd-family-glm54/dev-glm54-mtp"]
 # Private opt-in RHT-128 (`i4mr`) candidate engine constructors for hardware
 # qualification (#493); disabled unless explicitly requested via --features.
 bms-rht128-candidate = [

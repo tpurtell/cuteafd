@@ -2523,8 +2523,8 @@ def test_ling33_census_counts_request_replays_by_bucket(tmp_path, monkeypatch):
 
 def test_glm54_table_keys_and_placement_requirements():
     # Debug identity of graphs::Key. A non-reader has no stride evidence.
-    assert MODULE.glm54_identity("Key { first: 0, rows: 1, columns: 0 }") == (0, 1, 0)
-    assert MODULE.glm54_identity("Key { first: 17, rows: 8, columns: 129 }") == (17, 8, 129)
+    assert MODULE.glm54_identity("Key { first: 0, rows: 1, columns: 0 }") == ("Key", 0, 1, 0)
+    assert MODULE.glm54_identity("Key { first: 17, rows: 8, columns: 129 }") == ("Key", 17, 8, 129)
     with pytest.raises(ValueError, match="graph key"):
         MODULE.glm54_identity("Key { first: 17, rows: 8 }")
     with pytest.raises(ValueError, match="one trace per rank"):
@@ -2649,3 +2649,30 @@ def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkey
     assert json.loads(path.read_text()) == document
     with pytest.raises(ValueError, match="wrong GLM-5.4 draft home"):
         MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)
+
+
+def test_glm54_native_passes_share_the_bank_but_keep_separate_inventory(tmp_path):
+    def graph(phase, columns, hits, cycle="decode"):
+        return dict(site="glm54.decode", device=0, spans_devices=False, capture_bytes=10,
+                    shape=f"{phase} {{ first: 1, rows: 4, columns: {columns} }}",
+                    cycles={"decode": 0, "verify": 0, cycle: hits}, hits=hits, count=hits, captures=0)
+
+    counts = dict(hits=1, misses=0, captures=0, evictions=0, donor_rekeys=0, eager_runs=0)
+    cache = dict(device=0, charged=128, level=128, reserve=256, hard_stopped=False,
+                 pending_capture=0, update_sites={"glm54.decode": {"decode": counts}})
+    doc = dict(schema_version=2, cache=cache, graphs=[graph("Key", 64, 4)])
+    target = MODULE.generate_glm54([doc], 1, 2, 9)
+    doc["graphs"] += [graph("MtpFirst", 64, 3), graph("MtpFirst", 0, 0),
+                      graph("MtpFirst", 128, 2, "other"), graph("MtpReuse", 0, 6),
+                      graph("MtpUpdate", 0, 2, "prefill")]
+    native = MODULE.generate_glm54([doc], 1, 2, 9)
+    assert native["native_mtp"] and native["entries"] == target["entries"]
+    assert [(e["phase"], e["columns"], e["replay_hits"]) for e in native["native_entries"]] == [
+        ("MtpReuse", 0, 6), ("MtpFirst", 64, 3), ("MtpUpdate", 0, 2)]
+    assert native["arenas"][0]["selected_capture_bytes"] == 50
+    path = tmp_path / "prewarm.json"
+    MODULE.merge_glm54_layout(path, target)
+    MODULE.merge_glm54_layout(path, native)
+    assert json.loads(path.read_text())["layouts"] == [target, native]
+    with pytest.raises(ValueError, match="graph key"):
+        MODULE.glm54_identity("MtpReuse { first: 1, rows: 4, columns: 64 }")

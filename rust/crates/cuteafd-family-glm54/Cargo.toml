@@ -7,6 +7,7 @@ repository.workspace = true
 
 [features]
 dev-glm54-video = []
+dev-glm54-mtp = []
 
 [dependencies]
 anyhow.workspace = true

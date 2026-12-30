@@ -48,7 +48,12 @@ pub(super) fn leave<F: PrefixFamily<Placement = Placement>>(from: From, family: 
         Ok((gpu, buffer, bytes))
     }).collect::<Result<Vec<_>>>()?;
     engine.poison(value)?;
-    for (gpu, part) in (0..marks).flat_map(|slot| prefix.mark_segments(MarkSlot(slot as u32)).into_iter().enumerate()) {
+    if let Some(mtp) = &prefix.mtp {
+        for bank in mtp.banks.iter().flatten().chain([&mtp.pending]).chain(mtp.open.iter().map(|open| open.allocation())) {
+            poison(bank.device, bank.buffer, value)?;
+        }
+    }
+    for (gpu, part) in (0..marks).flat_map(|slot| prefix.mark_segments(MarkSlot(slot as u32)).into_iter().take(engine.gpus.len()).enumerate()) {
         poison(engine.gpus[gpu].stream.device, on_card(engine, gpu, part), value)?;
     }
     for (gpu, buffer, bytes) in kept {
@@ -218,6 +223,62 @@ fn a_snapshot_comes_back_from_main_memory_byte_for_byte() -> Result<()> {
             }
             Ok(())
         }).with_context(|| format!("{kv} KV on {gpus} cards"))?;
+    }
+    Ok(())
+}
+
+/// Use the existing byte-copy fixture to exercise both host promotion paths, including
+/// a full last page on rank one and a partial page with non-contiguous index scales.
+#[test]
+fn native_mtp_full_and_partial_prefixes_restore_the_pending_hidden_and_both_banks() -> Result<()> {
+    use super::engine::mtp::MtpCache;
+    use crate::shared::memory::{device::Allocation, TEST};
+    for (gpus, options) in [(1, &[][..]), (2, &[][..]), (1, &["--mla-kv-cache", "i4m"][..])] {
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, options)?;
+        super::fixture_tests::with_programs(&deployment, true, &[], |fixture, library, programs, engine, _| {
+            let planned = &deployment.planned;
+            let args = PrefixArgs { host_cache_bytes: HostBudget::Bytes(512 << 20), host_cache_min_tokens: 1, ..planned.prefix(&deployment.args.prefix) };
+            let (slots, marks, pitch) = (4, planned.inputs.mark_slots, engine.cfg.hidden * 2);
+            let pending = Rc::new(Allocation::new(engine.lead().stream.device, (slots + marks)*pitch, TEST)?);
+            let banks: Vec<_> = engine.gpus.iter().map(|gpu| {
+                let layout = &gpu.cache.layout;
+                let allocate = |bytes| Allocation::new(gpu.stream.device, bytes, TEST).map(Rc::new);
+                Ok([allocate(layout.bank(0).len())?, allocate(layout.index_bank(0).len())?])
+            }).collect::<Result<_>>()?;
+            let open = if let Some(target) = &engine.lead().bms {
+                let staging = cuteafd_core::BmsStaging::new(slots + marks, 1, cuteafd_core::KV_BMS_MLA_CHANNELS, 64)
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                let draft = super::bms::Draft::bind(target, &engine.lead().stream, programs, &engine.cfg, &engine.lead().cache.layout,
+                    engine.prefill_rows, staging, banks[0][0].clone())?;
+                fixture.record_program_launches(library)?;
+                draft.seal(&crate::shared::bms_seal::commit_seals(1, &[0, 1], 64, 63, 64)?)?;
+                engine.drain()?;
+                let launches = fixture.program_launches(library)?;
+                ensure!(launches.len() == 1 && launches[0].ptrs.contains(&(banks[0][0].buffer.ptr as usize))
+                    && launches[0].ptrs.contains(&(draft.open.allocation().buffer.ptr as usize)), "native seal points outside the draft bank");
+                Some(draft.open.clone())
+            } else { None };
+            let state = MtpCache { pending, slots, pitch, banks, open };
+            for (from, at) in [(From::All, 128), (From::Window, 128), (From::All, 151), (From::All, 129)] {
+                let window = Rc::new(RefCell::new(engine.window_pool(slots)?));
+                let prefix = Prefix::new(&engine.cfg, engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
+                    window.clone(), marks)?.with_mtp(Some(state.clone()))?;
+                use crate::shared::prefix::KvTierModeArg;
+                let spec = prefix.kv_tier_spec();
+                ensure!(spec.supports_host_ddr5() && !spec.supports_spark_rdma());
+                for kv_tier in [KvTierModeArg::Spark, KvTierModeArg::SparkDdr5] {
+                    let spark = PrefixArgs { kv_tier, ..planned.prefix(&deployment.args.prefix) };
+                    let err = prefix.cache_with_spark(&spark, 1024, 1, None).err().context("accepted native Spark KV")?;
+                    ensure!(err.to_string().contains("native MTP banks"), "{err}");
+                }
+                let frontier = if engine.cfg.kv_cache.is_bms() { cuteafd_core::bms_write_frontier(at - 1) } else { at - 1 };
+                ensure!(prefix.record_format().draft.is_some() && !prefix.host_pages_by_tokens() && prefix.write_frontier(at) == frontier);
+                let mut cache = prefix.cache(&args, planned.sizes()?.context, slots)?;
+                let other = changed(&prefix, &prefix, &mut cache, &window, &engine, from, at)?;
+                ensure!(other.is_empty(), "native MTP {gpus} cards, {from:?} of {at} rows: other bytes in {other:?}");
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

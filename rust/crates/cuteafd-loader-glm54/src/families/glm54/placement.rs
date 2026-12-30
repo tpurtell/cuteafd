@@ -199,6 +199,25 @@ pub struct PartialCacheContract {
     pub online: Option<cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing>,
 }
 
+#[derive(Debug, Clone)]
+pub struct NativeDraft {
+    pub depth: usize,
+    /// One final-normed BF16 row per live request and per prefix mark, on the lead GPU only.
+    pub pending_bytes: usize,
+    /// One BF16 open page for each live request and each mark, after F-1 committed rows.
+    pub open: Option<cuteafd_core::BmsStaging>,
+    pub ranks: std::sync::Arc<[super::mtp::MtpStaging]>,
+    pub workspace: cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
+    scratch: Vec<(String, u64)>,
+}
+
+impl NativeDraft {
+    pub fn expert_allocations(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.scratch.iter().map(|(name, bytes)| (name.as_str(), *bytes))
+            .chain([("output", self.workspace.requests[1] as u64)])
+    }
+}
+
 /// Everything the solver needs of one launch.
 #[derive(Debug, Clone)]
 pub struct Glm54Inputs {
@@ -222,6 +241,7 @@ pub struct Glm54Inputs {
     pub mark_bytes: u64,
     pub weight_load: Vec<Allocation>,
     pub draft: Option<Draft>,
+    pub(super) mtp: Option<NativeDraft>,
     pub vision: Option<StillEncoder>,
     /// The physical layers with experts, in the order they go to the cards.
     pub routed: Vec<usize>,
@@ -370,6 +390,35 @@ pub fn spark_links_with_masks(
 }
 
 impl Glm54Inputs {
+    /// Opt in before solving so the native drafter and target share placement and page sizing.
+    pub(super) fn plan_mtp(&mut self, launch: &super::Launch, depth: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.draft.is_none(), "native MTP and DFlash2 cannot share a launch");
+        anyhow::ensure!(self.cfg == launch.catalog.cfg && self.gpus() == launch.bank.cards, "MTP launch mismatch");
+        let ranks = (0..self.gpus()).map(|rank| super::mtp::MtpStaging::open(&launch.view, rank,
+            self.gpus(), launch.bank.tile_order)).collect::<anyhow::Result<Vec<_>>>()?;
+        for (rank, card) in ranks.iter().zip(&self.dense.cards) {
+            if self.gpus() == 2 && rank.dense.iter().any(|p| p.stem.ends_with(".self_attn.o_proj")) {
+                anyhow::ensure!(card.partial_bytes() == 4, "native MTP TP2 O projection requires FP32 exchange");
+            }
+        }
+        let mut bank = launch.bank.clone();
+        bank.rows = self.shape.decode_rows;
+        let workspace = cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
+            rows: bank.rows, policy: super::routed::PROGRAMS, requests: bank.card_workspace()? };
+        let slots = self.shape.sequences.checked_add(self.mark_slots).context("native MTP slots overflow")?;
+        let pending_bytes = slots.checked_mul(self.cfg.hidden * 2).context("native MTP pending rows overflow")?;
+        let open = if self.cfg.kv_cache.is_bms() {
+            anyhow::ensure!(self.gpus() == 1, "GLM-5.4 BMS requires a single GPU");
+            Some(cuteafd_core::BmsStaging::new(slots, 1, cuteafd_core::KV_BMS_MLA_CHANNELS, self.shape.decode_rows)
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?)
+        } else { None };
+        self.mtp = Some(NativeDraft { depth, pending_bytes, open, ranks: ranks.into(), workspace, scratch: bank.card_scratch_receipts()? });
+        Ok(())
+    }
+
+    pub fn mtp(&self) -> Option<&[super::mtp::MtpStaging]> { self.mtp.as_ref().map(|mtp| &*mtp.ranks) }
+    pub fn native_draft(&self) -> Option<&NativeDraft> { self.mtp.as_ref() }
+
     fn gpus(&self) -> usize { self.shape.gpus }
 
     fn mode(&self) -> LayerMode {
@@ -592,6 +641,31 @@ impl Glm54Inputs {
         for (_, wave) in &steps.uploads { out.extend(pinned(pinned_tables(wave), "uploaded step tables", maximum)); }
         out.extend(weight_arena_components(&card.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::Weights)?);
         out.extend(self.pool_owners(gpu, maximum)?);
+        if let Some(native) = &self.mtp {
+            if gpu == 0 {
+                out.extend(buffer("glm54.mtp.0.pending", location, native.pending_bytes as u64, Lifetime::TARGET,
+                    MemoryKind::DrafterKv.category(), "native MTP pending hidden rows", maximum));
+                if let Some(open) = native.open {
+                    let bytes = open.bytes().map_err(|error| refusal(anyhow::anyhow!("{error:?}")))?;
+                    out.extend(buffer("glm54.mtp.0.open", location, bytes, Lifetime::TARGET,
+                        Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER, maximum));
+                }
+            }
+            // Each execution backing is one driver request. fixed_request_tails prices it individually.
+            for (name, bytes) in native.expert_allocations() {
+                out.extend(buffer(format!("glm54.mtp.{gpu}.{name}"), location, bytes, Lifetime::TARGET,
+                    Category::Workspace, "native MTP expert execution", maximum));
+            }
+            // One draft bank of each kind, indexed by the same page ids, including the padding page.
+            let one = self.cache(1).map_err(refusal)?;
+            for (name, page) in [("kv", one.page_bytes), ("index", one.index_page_bytes)] {
+                let first = (1 + super::cache::PADDING_PAGES) as u64 * page as u64;
+                let owner = Allocation::buffer(format!("glm54.mtp.{gpu}.{name}"), location, first, Lifetime::TARGET,
+                    MemoryKind::DrafterKv.category(), "native MTP history");
+                out.push(Component::allocation(owner, ByteCurve::linear_rounded(first, page as u64, maximum,
+                    SM120_ALLOCATION_GRANULARITY_BYTES), false, maximum));
+            }
+        }
 
         out.extend(allowance(location, self.graph_reserve[gpu].bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth },
             graph_reserve::source(&format!("glm54.graphs.{gpu}")), true, maximum));
@@ -784,6 +858,16 @@ impl Recipe for Glm54Inputs {
         let mut components = Vec::new();
         for gpu in 0..self.gpus() { components.extend(self.card(gpu, maximum)?); }
         if let Some(draft) = &self.draft { components.extend(draft.components(self.gpus(), maximum)?); }
+        if let Some(ranks) = self.mtp() {
+            if self.draft.is_some() || ranks.len() != self.gpus() { return Err(invalid("MTP launch mismatch")); }
+            for (gpu, rank) in ranks.iter().enumerate() {
+                components.extend(weight_arena_components(&rank.arena, Location::coordinator(gpu as u8),
+                    Lifetime::RESIDENT, maximum, MemoryKind::DrafterWeights)?);
+            }
+            let peak = ranks.iter().map(|rank| rank.host_bytes).max().unwrap_or(0);
+            components.extend(allowance(Location::HOST, peak, Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad },
+                "GLM-5.4 native MTP staging".into(), false, maximum));
+        }
         if let Some(geometry) = &self.expert_usage {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }

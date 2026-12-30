@@ -229,3 +229,32 @@ fn packed_restores_gather_prefixes_before_partial_pages_on_both_owners() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn native_mtp_writes_parity_history_across_an_unreserved_window_boundary() -> Result<()> {
+    let cfg = GlmLoopConfig::from_hf(&testing::config())?;
+    let rope = RopePositions::default();
+    let spans = [Span { slot: 0, pages: &[6, 9], start: 63, rows: 2, rope: &rope }];
+    for ranks in [1, 2] {
+        let geometry = WindowPages::new(&cfg, ranks);
+        let mut window = WindowPool::new(geometry, 1, LAYOUT.first_window_page(), 12)?;
+        window.restore(0, 64)?;
+        assert!(StepTables::decode(&LAYOUT, &window, &spans, 2, 0).is_err());
+        for rank in 0..ranks {
+            let draft = StepTables::mtp(&LAYOUT, geometry, &spans, 4, rank)?;
+            let update = StepTables::mtp_update(&LAYOUT, geometry, &spans, 4, rank)?;
+            assert!(update.page_table.is_empty() && update.window_table.is_empty());
+            assert_eq!(update.history_slots, draft.history_slots);
+            assert_eq!(update.rope_positions, draft.rope_positions);
+            assert_eq!(update.positions, draft.positions[..draft.live]);
+            assert_eq!((update.live, update.rows), (draft.live, draft.rows));
+            for (row, (page, offset)) in [(6, 63), (9, 0)].into_iter().enumerate() {
+                let slot = if page % ranks == rank { (page / ranks * PAGE_ROWS + offset) as i64 } else { LAYOUT.padding_slot() };
+                assert_eq!(draft.history_slots[row], slot);
+            }
+            assert!(draft.window_slots.iter().all(|&s| s == LAYOUT.padding_slot()));
+            assert_eq!(window.len(0)?, 64);
+        }
+    }
+    Ok(())
+}

@@ -717,6 +717,39 @@ pub(crate) fn load_fitq2_layers<'a>(
     bind_fitq2_layers(arena, plans)
 }
 
+/// Adopt routed views of a combined draft arena after the sink verified full coverage.
+/// The caller accounts for the backing once, including the dense and exact views.
+pub(crate) fn bind_appended_draft<'a>(device: Device<'a>, view: &CheckpointView, plan: &RoutedLayerStaging,
+    mut staged: crate::shared::fitq2_staging::StagedRoutedLayer<'a>) -> Result<Exl3Weights<'a>> {
+    let layer = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+    ensure!(staged.layer_prefix == plan.layer_prefix && !plan.spark, "wrong appended draft layer");
+    // Appended NextN tensors carry an absolute layer number on disk and stage zero at execution.
+    let mut layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), plan)?;
+    let manifest = view.fitq2().context("missing FITQ manifest")?;
+    for projection in &plan.projections {
+        ensure!(manifest.records.get(&projection.record_name).is_some_and(|r| r.layer == layer as i64),
+            "wrong appended draft record {}", projection.record_name);
+    }
+    layout.layer = V41Exl3Layer::Dspark(0);
+    let mut views = Vec::new();
+    let mut buffers = Vec::new();
+    let mut backing = None;
+    for spec in &layout.buffers {
+        let allocation = staged.buffers.remove(&spec.name).with_context(|| format!("missing draft view {}", spec.name))?;
+        let arena = allocation.weight_backing().context("draft expert outside weight arena")?;
+        ensure!(allocation.device.id == device.id && std::ptr::eq(allocation.device.library, device.library)
+            && allocation.buffer.bytes == spec.bytes && arena.kind == cuteafd_core::memory_layout::MemoryKind::DrafterWeights
+            && *backing.get_or_insert(arena.buffer.ptr) == arena.buffer.ptr, "invalid draft expert view {}", spec.name);
+        buffers.push(WeightBuffer { buffer: allocation.buffer });
+        views.push(allocation);
+    }
+    ensure!(staged.buffers.is_empty(), "unbound draft expert views");
+    Ok(Exl3Weights { buffers, layout, _arena: ArenaOwner::Fitq2 { views, tile_order: plan.tile_order, spark: false },
+        budget: ExpertLoadBudget { resident_bytes: plan.arena_bytes.try_into()?, device_staging_bytes: 0,
+            pinned_host_bytes: 0, read_scratch_bytes: 0 },
+        fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default() })
+}
+
 /// Bind a complete rank only after mounted upload or push initialization has succeeded.
 pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
     arena: DeviceWeightArena<'a>,

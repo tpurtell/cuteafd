@@ -64,7 +64,17 @@ pub fn graph_working_set(plan: &LayerPlan, gpus: usize, gpu: usize, decode_rows:
     WorkingSet { w1: scaled(first), step_growth: scaled(step), capture_growth: 4 * MIB }
 }
 
-pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
+pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> { gather_with(request, None) }
+
+/// Private native launch. Account for the extra paged banks before sizing either cache.
+pub fn gather_mtp(request: &FactsRequest<'_>, depth: usize) -> Result<Glm54Inputs> {
+    ensure!(request.draft.is_none(), "native MTP and DFlash2 cannot share a launch");
+    ensure!(!request.kv_tier.uses_spark(), "native MTP banks cannot be exported through Spark KV tiering");
+    ensure!(depth > 0 && depth < request.launch.shape.decode_rows, "invalid native MTP depth {depth}");
+    gather_with(request, Some(depth))
+}
+
+fn gather_with(request: &FactsRequest<'_>, mtp: Option<usize>) -> Result<Glm54Inputs> {
     let launch = request.launch;
     let (cfg, shape, gpus) = (&launch.catalog.cfg, launch.shape, launch.shape.gpus);
     let capacities = request.cards.capacities();
@@ -77,7 +87,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let context = shape.context as u64;
     let context = Context::resolve(context, request.explicit_context.then_some(context));
     let cache = super::CacheLayout::new(cfg, gpus, 1, shape.sequences, shape.most_rows())?;
-    let page = (cache.page_stride() + cache.index_page_stride()) as u64;
+    let (extra_page, pending) = if mtp.is_some() { (cache.page_bytes + cache.index_page_bytes, cfg.hidden * 2) } else { (0, 0) };
+    let open = if mtp.is_some() && cfg.kv_cache.is_bms() {
+        cuteafd_core::BmsMarkSegment { layers: 1, channels: cuteafd_core::KV_BMS_MLA_CHANNELS }.bytes()
+    } else { 0 };
+    let draft_mark = (pending + open) as u64;
+    let page = (cache.page_stride() + cache.index_page_stride() + extra_page) as u64;
     let page_rows = (super::window::PAGE_ROWS * gpus) as u64;
     let mut pool_facts = PoolFacts::new(context, request.pool_tokens.filter(|&tokens| tokens > 0), page_rows);
     pool_facts.target = request.target_pool_tokens;
@@ -106,7 +121,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let geometry = cuteafd_core::prefix::HostCacheGeometry {
         unit_rows: super::window::PAGE_ROWS as u64,
         page_bytes: page,
-        mark_bytes: mark * gpus as u64,
+        mark_bytes: mark * gpus as u64 + draft_mark,
         draft_bytes: 0,
         draft_page_bytes: 0,
     };
@@ -147,7 +162,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let mark_slots = match request.prefix_entries {
         0 => 0,
         entries => request.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.sequences as u64,
-            entries, mark, request.prefix_mark_budget, host_stages_marks)),
+            entries, mark + draft_mark, request.prefix_mark_budget, host_stages_marks)),
     };
     if request.kv_tier.is_enabled() {
         ensure!(
@@ -158,7 +173,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     }
 
     let (budgets, code) = budgets_and_code("glm54", "GLM-5.4", &request.cards,
-        &request.sparks, request.host, &vec![launch.program_set(); gpus]);
+        &request.sparks, request.host, &vec![if mtp.is_some() { launch.program_set_with_mtp()? } else { launch.program_set() }; gpus]);
 
     let graph_reserve = (0..gpus).map(|gpu| Ok(if !request.decode_graphs { graph_reserve::disabled(gpu) } else {
         graph_reserve::current_working_set(gpu, graph_working_set(&launch.plan, gpus, gpu, shape.decode_rows))?
@@ -172,7 +187,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         .context("the drafter of GLM-5.4")?;
     let routed = launch.order();
     let built_in = format!("{}{}.", super::catalog::LAYERS, cfg.layers);
-    Ok(Glm54Inputs {
+    let mut inputs = Glm54Inputs {
         cfg: cfg.clone(),
         plan: launch.plan.clone(),
         shape,
@@ -189,6 +204,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         weight_load: MountLoad { fitq2_lanes: launch.card_staging_bytes()?, ..MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
             !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)? }.allocations("glm54.mount"),
         draft,
+        mtp: None,
         vision,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry { layers: cfg.layers, experts: cfg.experts,
             topk: cfg.topk, routed_layers: (0..cfg.layers).filter(|&layer| cfg.is_moe(layer)).collect() }),
@@ -210,7 +226,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         static_expert_cache: None,
         partial_expert_cache: None,
         dmabuf_kv: request.kv_tier.uses_spark(),
-    })
+    };
+    if let Some(depth) = mtp { inputs.plan_mtp(launch, depth)?; }
+    Ok(inputs)
 }
 
 /// Converges `inputs.kv_tier_host`, `inputs.host_prefix.quota_bytes`, `admitted.solved`, and

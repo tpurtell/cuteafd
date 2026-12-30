@@ -497,6 +497,15 @@ memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. A package that lies in SparkNest is pushed to the cards
 and the Sparks instead of read from the mount; the drafter follows in a push of its own.
 
+For private GLM-5.4 checkpoint checks, build with `dev-glm54-mtp` and pass
+`--native-mtp-depth N` directly to `serve-glm54` or `glm54-golden`. Use
+`1 <= N < DECODE_ROWS` and omit `--draft`. The shared draft policy controls
+proposal depth. With `--decode-graphs true`, the native predictor shares
+the target graph cache and prewarms its local sections for initial proposals,
+index reuse and cache updates. The golden check compares committed predictor
+state across restores. Spark KV tiering requires exportable draft banks and is
+unavailable for native MTP. Neither command selects native MTP by default.
+
 With `SIDECAR_LFM3` enabled, the static sidecar runs DFlash2 at full speed by default.
 `SIDECAR_LFM3_SPECULATOR=off` frees drafter memory for the primary model and can
 help when many requests run together. See [LFM3 speculation](models/lfm3.md#speculation).

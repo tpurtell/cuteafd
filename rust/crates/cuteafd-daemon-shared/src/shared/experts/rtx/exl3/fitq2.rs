@@ -503,6 +503,36 @@ impl<'a> Exl3Tp2Weights<'a> {
             target_tag(), None)
     }
 
+    /// A single NextN layer immediately following the physical backbone, already staged
+    /// in the same weight arena as its input, attention, shared expert and head norm.
+    pub fn appended_draft(device: Device<'a>, view: &CheckpointView, package: &Path, plan: &RoutedLayerStaging,
+        staged: crate::shared::fitq2_staging::StagedRoutedLayer<'a>, workspace: RtxWorkspace) -> Result<Self> {
+        let geometry = expert_geometry();
+        let RtxWorkspace { rows, policy, requests } = workspace;
+        check_activation_blocks(view, policy)?;
+        let shard = match (plan.world, plan.rank) {
+            (1, 0) => RtxShard::Whole,
+            (2, rank @ 0..=1) => RtxShard::Tp2 { rank: rank as u8 },
+            _ => anyhow::bail!("invalid appended draft rank"),
+        };
+        let layer = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+        ensure!(layer == geometry.layers as usize && plan.hidden == geometry.hidden as usize
+            && plan.global_intermediate == geometry.intermediate as usize && plan.gated == geometry.activation.is_gated(),
+            "appended draft geometry mismatch");
+        staging::verify_fitq2_ep_expert_block(plan, 0, 1, geometry.experts as usize)?;
+        ensure!(requests == fitq2_rtx_workspace_requests(geometry, package, plan.world, rows, policy, plan.tile_order)?,
+            "appended draft workspace changed after admission");
+        let weight = staging::bind_appended_draft(device, view, plan, staged)?;
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
+        for capacity in policy.capacities(row_policy, rows)? {
+            Exl3Execution::validate_planned_residencies(&package.join(policy.export(capacity)), &[&weight.layout], geometry)?;
+        }
+        Ok(Self { device, rank: plan.rank as u8, shard, layers: vec![layer], geometry, row_policy,
+            selection: selection(policy), packages: LanePackage::only(geometry, package, 1), prefill: Exl3Prefill::from(policy.prefill),
+            max_rows: rows, workspace_bytes: requests[0].checked_add(requests[1]).context("draft workspace overflow")?,
+            weights: Rc::new(device.own(|| Ok(Rc::new(vec![weight])))?) })
+    }
+
     /// A separately retired, full-width draft stage. Keep the target loader's
     /// manifest checks and canonical decode reduction, with a draft ledger owner.
     #[allow(clippy::too_many_arguments)]

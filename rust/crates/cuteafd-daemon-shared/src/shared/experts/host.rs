@@ -51,9 +51,15 @@ impl Fp8Call {
     /// After the family checks the job's phase against `wave`. Only scalars go to the transport
     /// worker. The plane registry handles packed origins for both staged and in-place sends.
     pub fn spark_wave(&self, id: u64, hidden: usize, topk: usize, origins: Option<Arc<ReplyOrigins>>) -> (WaveSend, BuildRequest) {
+        self.spark_wave_with_verify(id, hidden, topk, origins, false)
+    }
+
+    /// A native verifier uses the decode wave and names its rows in the protocol.
+    pub fn spark_wave_with_verify(&self, id: u64, hidden: usize, topk: usize, origins: Option<Arc<ReplyOrigins>>,
+        native_verify: bool) -> (WaveSend, BuildRequest) {
         let (rows, layer) = (self.rows, self.layer);
         let decode = self.wave == 0;
-        let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
+        let kind = if decode && native_verify { ExpertV2SourceKind::MtpVerify } else if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
         let send = WaveSend {
             decode,
             slot: if decode { 0 } else { self.wave - 1 },

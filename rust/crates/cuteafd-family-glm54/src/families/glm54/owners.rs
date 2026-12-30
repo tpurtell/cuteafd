@@ -49,6 +49,23 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
     NAMES.experts(devices, layers, list)
 }
 
+/// The target already uses the aggregate scratch address on each card. Keep the draft's
+/// physical roots, including each shared workspace backing only once across capacities.
+pub fn mtp_experts(devices: &[i32], list: impl FnOnce(&mut Inventory<'_>) -> Result<()>) -> Result<Vec<Owner>> {
+    use cuteafd_core::memory_layout::Category;
+    use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Device, Domain, Lifetime, Location};
+
+    let devices = CoordinatorDevices::new(devices)?;
+    let mut inventory = Inventory::new(devices, "glm54.mtp", Lifetime::TARGET, Category::Workspace, "native MTP expert execution");
+    list(&mut inventory)?;
+    inventory.receipts.into_iter().filter(|r| r.allocation.view.is_none()).map(|r| {
+        let Location { device: Device::Coordinator(rank), domain: Domain::Device } = r.allocation.location else {
+            anyhow::bail!("native MTP expert owner {} is not on a card", r.allocation.id);
+        };
+        Ok(Owner { id: r.allocation.id, card: Some(devices.physical_device(rank)?), address: r.address, bytes: r.allocation.bytes })
+    }).collect()
+}
+
 /// Compares `owners` (engine, host, experts, prefix marks) and `draft_receipts` (actual drafter + remote bridge receipts)
 /// on `devices` with `plan`. Only explicitly bounded separately-verified external owners use stand-ins.
 pub fn check(owners: Vec<Owner>, draft_receipts: Vec<Receipt>, plan: &ResolvedPlan, devices: &[i32]) -> Result<()> {
@@ -60,6 +77,27 @@ mod tests {
     use super::*;
     use cuteafd_core::memory_layout::Category;
     use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase, View};
+
+    #[test]
+    fn native_mtp_keeps_real_scratch_addresses_beside_onboard_experts() -> Result<()> {
+        let buffer = |address: usize, bytes| cuteafd_ffi::CuteafdDeviceBuffer { ptr: address as *mut _, bytes, device_id: 7, flags: 0 };
+        let target = experts(&[7], 20, |inventory| inventory.device("rank.0.execution.0.storage.0", buffer(0x1000, 256)))?;
+        let shared = buffer(0x2000, 512);
+        let private = buffer(0x3000, 256);
+        let draft = mtp_experts(&[7], |inventory| {
+            for capacity in [0, 1] {
+                inventory.backed_device(&format!("0.execution.{capacity}.shared.wire"), shared, shared)?;
+            }
+            inventory.device("0.execution.1.storage.0", private)
+        })?;
+        assert_eq!(draft, [
+            Owner::device("glm54.mtp.0.execution.0.shared.wire.backing", shared),
+            Owner::device("glm54.mtp.0.execution.1.storage.0", private),
+        ]);
+        assert_eq!(target[0].id, "glm54.experts.0.scratch.20");
+        assert!(draft.iter().all(|owner| owner.address != target[0].address));
+        Ok(())
+    }
 
     #[test]
     fn external_owner_boundary_never_fabricates_draft_bridge_or_unknown_owners() {

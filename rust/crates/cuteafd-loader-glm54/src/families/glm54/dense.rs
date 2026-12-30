@@ -74,7 +74,7 @@ pub const KV_B: [&str; 2] = ["w_uk", "w_uv"];
 
 /// The rows and columns of an unencoded tensor that card `gpu` holds, or `None` if it holds nothing of it. Two cards
 /// split a tensor as they split its encoded form, and `kv_b` by its outputs, like `q_b`.
-fn exact_share(name: &str, tensor: &Tensor, gpu: usize, gpus: usize) -> Result<Option<Vec<usize>>> {
+pub(super) fn exact_share(name: &str, tensor: &Tensor, gpu: usize, gpus: usize) -> Result<Option<Vec<usize>>> {
     let mut shape = tensor.shape.clone();
     let split = match tensor.role {
         Role::Embedding | Role::FinalNorm | Role::Head => return Ok((gpu == 0).then_some(shape)),

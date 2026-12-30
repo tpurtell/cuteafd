@@ -65,9 +65,8 @@ impl StepTables {
     }
 
     /// The rows as GPU `rank` sees them. On two GPUs each stores the rows of every other page, under half the page's id.
-    fn push_rows(&mut self, layout: &Layout, window: &WindowPool, span: &Span<'_>, rank: usize) -> Result<()> {
-        let ranks = window.geometry().ranks;
-        let end = span.start + span.rows;
+    fn push_rows(&mut self, layout: &Layout, ranks: usize, window: Option<&WindowPool>, span: &Span<'_>, rank: usize) -> Result<()> {
+        let end = span.start.checked_add(span.rows).context("GLM-5.4 position overflow")?;
         ensure!(span.rows > 0 && end <= layout.context, "GLM-5.4 rows {}..{end} are past the context of {}", span.start, layout.context);
         for position in span.start..end {
             let page = *span.pages.get(position / PAGE_ROWS)
@@ -79,7 +78,8 @@ impl StepTables {
             self.positions.push(position as i64);
             self.rope_positions.extend(span.rope.at(position)?);
             self.history_slots.push(if owner == rank { (page / ranks * PAGE_ROWS + position % PAGE_ROWS) as i64 } else { layout.padding_slot() });
-            self.window_slots.push(window.slot(span.slot, rank, position)?.unwrap_or(layout.padding_slot()));
+            let slot = window.map(|pool| pool.slot(span.slot, rank, position)).transpose()?.flatten();
+            self.window_slots.push(slot.unwrap_or(layout.padding_slot()));
             self.cache_lengths.push(if ranks == 1 { row + 1 } else { shard_rows(position + 1, PAGE_ROWS, rank) as i32 });
             // On two GPUs the merge of both selections writes them.
             self.topk_lengths.push((row + 1).min(layout.topk as i32));
@@ -91,23 +91,47 @@ impl StepTables {
 
     /// A decode or verify step on GPU `rank`, filled up to `bucket` rows. The caller has reserved the window rows.
     pub fn decode(layout: &Layout, window: &WindowPool, spans: &[Span<'_>], bucket: usize, rank: usize) -> Result<Self> {
-        let ranks = window.geometry().ranks;
+        Self::step(layout, window.geometry(), Some(window), spans, bucket, rank)
+    }
+
+    /// The native predictor reads only history. Its provisional rows can cross a page boundary
+    /// before verify reserves target windows, or follow a prefill whose old windows have retired.
+    pub(super) fn mtp(layout: &Layout, geometry: WindowPages, spans: &[Span<'_>], bucket: usize, rank: usize) -> Result<Self> {
+        Self::step(layout, geometry, None, spans, bucket, rank)
+    }
+
+    /// Updating the predictor's KV and index banks is a scatter. Avoid expanding
+    /// and uploading the entire history once per row of a long prompt.
+    pub(super) fn mtp_update(layout: &Layout, geometry: WindowPages, spans: &[Span<'_>], bucket: usize, rank: usize) -> Result<Self> {
+        ensure!(rank < geometry.ranks, "invalid native MTP rank");
+        let mut out = Self::default();
+        for span in spans { out.push_rows(layout, geometry.ranks, None, span, rank)?; }
+        ensure!((1..=bucket).contains(&out.live) && bucket <= layout.decode_rows, "invalid native MTP update bucket");
+        out.rows = bucket;
+        out.sequences = Self::extents(layout, &geometry, bucket, 0).sequences;
+        out.rope_positions.resize(3 * bucket, 0);
+        out.history_slots.resize(bucket, layout.padding_slot());
+        Ok(out)
+    }
+
+    fn step(layout: &Layout, geometry: WindowPages, window: Option<&WindowPool>, spans: &[Span<'_>], bucket: usize, rank: usize) -> Result<Self> {
+        let ranks = geometry.ranks;
         ensure!(rank < ranks, "GLM-5.4 runs on {ranks} GPUs, not on GPU {rank}");
         let mut out = Self::default();
-        for span in spans { out.push_rows(layout, window, span, rank)?; }
+        for span in spans { out.push_rows(layout, ranks, window, span, rank)?; }
         ensure!((1..=bucket).contains(&out.live) && bucket <= layout.decode_rows,
             "GLM-5.4 decode step of {} rows in a bucket of {bucket}", out.live);
         let needed = spans.iter().map(|span| (span.start + span.rows).div_ceil(PAGE_ROWS)).max().unwrap_or(1);
         let stride = Self::stride(layout, ranks, needed);
         // The same for every step of a deployment, so it is no part of a graph's key.
-        let columns = window.geometry().table_width(layout.decode_rows);
+        let columns = geometry.table_width(layout.decode_rows);
         out.page_table = vec![layout.padding_page(); bucket * stride];
         out.window_table = vec![-1; bucket * columns];
         let mut row = 0;
         for span in spans {
             let pages = span.pages[..(span.start + span.rows).div_ceil(PAGE_ROWS)].iter().skip(rank).step_by(ranks);
             let mut columns_of = vec![-1; columns];
-            window.fill_table(span.slot, rank, &mut columns_of)?;
+            if let Some(pool) = window { pool.fill_table(span.slot, rank, &mut columns_of)?; }
             for _ in 0..span.rows {
                 for (to, &page) in out.page_table[row * stride..].iter_mut().zip(pages.clone()) { *to = i32::try_from(page as usize / ranks)?; }
                 out.window_table[row * columns..][..columns].copy_from_slice(&columns_of);
@@ -121,7 +145,7 @@ impl StepTables {
         out.window_slots.resize(bucket, layout.padding_slot());
         out.cache_lengths.resize(bucket, 0);
         out.topk_lengths.resize(bucket, 0);
-        let extents = Self::extents(layout, &window.geometry(), bucket, stride);
+        let extents = Self::extents(layout, &geometry, bucket, stride);
         Self { rows: extents.rows, live, sequences: extents.sequences, ..out }.checked()
     }
 
@@ -145,7 +169,7 @@ impl StepTables {
         ensure!(!spans.is_empty(), "GLM-5.4 prefill unit without rows");
         for span in spans {
             let first = out.rows;
-            out.push_rows(layout, window, span, 0)?;
+            out.push_rows(layout, 1, Some(window), span, 0)?;
             let pages = &span.pages[..(span.start + span.rows).div_ceil(PAGE_ROWS)];
             let history = Table { offset: out.page_table.len(), width: pages.len(), stride: 0 };
             for &page in pages { out.page_table.push(i32::try_from(page)?); }
