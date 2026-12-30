@@ -13404,6 +13404,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
         (dir, cfg)
     };
     let (dir, cfg) = write(&|sub, e, full| match sub {
+        Some(sub) if sub < 40 && e == 0 => 1, // rank 1 keeps FC2 scales even with no tiles
         Some(sub) if sub < 40 => 13 + (sub * 7 + e * 11) % (full - 20),
         _ => full - usize::from(e % 7 == 0),
     });
@@ -13501,6 +13502,36 @@ fn ragged_packages_page_only_their_full_width_layers() {
     // Every paged layer learns from the admitted split whether it may run INT8 prefill programs; whole layers always may.
     let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
     let inv = header_inventory_for(&cfg, &input, catalog.core_mode, false, 1, 2).unwrap();
+    // Reconstruct local H128 counts from the manifest, independently of staging.
+    for layer in &inv.routed {
+        if !layer.is_ragged {
+            assert!(layer.compact_spark.is_empty());
+            continue;
+        }
+        let prefix = format!("layers.{}", layer.sublayer);
+        let summary = view.fitq2().unwrap().ragged_layer(&prefix).unwrap();
+        for rank in 0..2 {
+            let slots = &layer.compact_spark[rank];
+            let mut expected = std::collections::BTreeMap::new();
+            for e in 0..cfg.moe.num_experts {
+                let blocks = summary.expert_blocks(e).unwrap();
+                let local = blocks / 2 + usize::from(blocks % 2 == 1 && rank == e % 2);
+                *expected.entry(local).or_insert(0usize) += 1;
+            }
+            use cuteafd_core::expert_cache::PlanarProjectionKind::{Down, Up};
+            for projection in [Up, Down] {
+                let mut got = std::collections::BTreeMap::new();
+                for (&(key, blocks), &n) in &slots.counts {
+                    if key.projection == projection {
+                        *got.entry(blocks).or_insert(0usize) += n;
+                    }
+                }
+                assert_eq!(got, expected, "{prefix} rank {rank} {projection:?}");
+            }
+            assert_eq!(slots.bytes(cfg.moe.expert_latent_dim).unwrap(), layer.spark[rank].bytes());
+        }
+    }
+    assert_ne!(inv.routed[0].spark[0], inv.routed[0].spark[1]);
     for (boundary, whole, prefill_on_card) in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On].into_iter()
         .flat_map(|boundary| [0, 15].map(|whole| (boundary, whole)))
         .flat_map(|(boundary, whole)| [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All].map(|on| (boundary, whole, on)))
@@ -13513,7 +13544,17 @@ fn ragged_packages_page_only_their_full_width_layers() {
             |rows, _| workspace::rtx_exl3_workspace_parts_for_backend(&cfg, cfg.moe.expert_hidden_dim as u64, rows as u64,
                 &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into())).unwrap();
         let cache = admitted.partial_expert_cache.as_ref().unwrap_or_else(|| panic!("{label}: no expert cache"));
-        assert!(admitted.spark_pool.is_none(), "{label}: the Spark pool prices only full-width layers");
+        assert!(admitted.spark_pool.is_none(), "{label}: compact Spark slots must not be movable");
+        if whole == 0 && boundary == ExpertSwapBoundary::Static && prefill_on_card == ExpertPrefillOnCard::None {
+            let mut wrong = inv.clone();
+            wrong.routed[0].compact_spark.swap(0, 1);
+            let err = recipe::spark_pool::reconcile_complete(&cfg, &wrong, 0, &admitted.solved.facts, None).unwrap_err();
+            assert!(err.to_string().contains("compact slot charges"), "{err:#}");
+            let mut facts = admitted.solved.facts.clone();
+            facts.driver_page_tables.iter_mut().find(|t| t.backing == "nemochonk.spark1.experts.0").unwrap().mapped_bytes -= 1;
+            let err = recipe::spark_pool::reconcile_complete(&cfg, &inv, 0, &facts, None).unwrap_err();
+            assert!(err.to_string().contains("driver tables"), "{err:#}");
+        }
         let on_card = prefill_on_card == ExpertPrefillOnCard::All;
         assert_eq!(cache.split.prefill.is_some(), on_card, "{label}");
         let layers = |partial| cache.rtx_layers.iter().filter(|(_, layer)| layer.is_partial_residency() == partial)
