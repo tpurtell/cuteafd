@@ -336,7 +336,6 @@ impl Planned {
             shape.gpus,
             self.inputs.sparks,
             self.inputs.draft.is_some(),
-            self.launch.bank.fitq().map(|bank| bank.routed.class),
         ) {
             warning.emit();
         }

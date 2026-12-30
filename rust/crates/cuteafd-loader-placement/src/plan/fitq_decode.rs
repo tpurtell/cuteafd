@@ -383,6 +383,15 @@ impl RoutedPrograms {
         Ok(ROUTED_CAPACITIES.into_iter().chain(prefill.into_iter().filter(|&capacity| capacity > ROUTED_DECODE_ROWS)).collect())
     }
 
+    /// [`Self::capacities`] of one expert package on a card. With `decode_only` it leaves out the FITQ WS A8 prefill
+    /// programs, for a package none of whose layers runs them
+    /// ([`crate::formats::fitq2::RoutedLayerStaging::runs_ws_a8_prefill`]); what is left are the first capacities.
+    pub fn package_capacities(self, ladder: cuteafd_core::Exl3RowPolicy, rows: usize, decode_only: bool) -> Result<Vec<u32>> {
+        let mut capacities = self.capacities(ladder, rows)?;
+        if decode_only { capacities.retain(|&capacity| self.slot_kernel(capacity) != SlotKernel::A8Prefill); }
+        Ok(capacities)
+    }
+
     /// The programs' name in a memory table.
     pub fn label(self) -> String {
         match self.decode {
@@ -595,6 +604,19 @@ mod tests {
     const INT8: Request = Request { core: Mode::Int8, routed: Mode::Int8 };
     const CORE: Request = Request { core: Mode::Int8, routed: Mode::Exact };
     const ROUTED: Request = Request { core: Mode::Exact, routed: Mode::Int8 };
+
+    #[test]
+    fn a_decode_only_package_leaves_out_exactly_the_int8_prefill_programs() {
+        let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::LING33_UNCLAMPED);
+        let programs = |prefill, decode| RoutedPrograms { prefill, decode, c6_decode: false };
+        for (rows, all) in [(64, &[1, 16, 64][..]), (128, &[1, 16, 64, 256]), (2752, &[1, 16, 64, 256, 1024, 2048, 2752])] {
+            let int8 = programs(Policy::Int8, Policy::Int8);
+            assert_eq!(int8.package_capacities(ladder, rows, false).unwrap(), all);
+            assert_eq!(int8.package_capacities(ladder, rows, true).unwrap(), [1, 16, 64]);
+            // 16-bit prefill programs may run on a partial layer, so they stay.
+            assert_eq!(programs(Policy::Exact, Policy::Int8).package_capacities(ladder, rows, true).unwrap(), all);
+        }
+    }
 
     #[test]
     fn mul1_decode_slots_are_opt_in_and_require_the_native_contract() {

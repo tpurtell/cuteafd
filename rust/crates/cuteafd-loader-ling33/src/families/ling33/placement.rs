@@ -534,6 +534,8 @@ pub struct PartialCacheContract {
     pub workspace_rows: usize,
     pub card_workspace: [u64; 2],
     pub card_scratch: Vec<u64>,
+    /// [`super::routed::RoutedBank::further_code_bytes`] of the packages the cache binds.
+    pub further_code: u64,
     pub split: cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing,
     pub online: Option<cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing>,
 }
@@ -1167,7 +1169,9 @@ impl Ling33Inputs {
             true,
             maximum,
         ));
-        let streams = 3 + u64::from(self.gpus() == 2) + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;
+        // The online expert cache repacks on a stream of its own (`experts/cache`).
+        let streams = 3 + u64::from(self.gpus() == 2) + cuteafd_loader_placement::push_load::COPY_STREAMS as u64
+            + u64::from(gpu == 0 && self.partial_expert_cache.as_ref().is_some_and(|pc| pc.online.is_some()));
         out.extend(physical_allowance(
             location,
             cuda_stream_slab_bytes(streams)?,
@@ -1597,6 +1601,16 @@ impl Recipe for Ling33Inputs {
                         &pc.card_scratch,
                         maximum,
                     )?,
+                    &activation,
+                ));
+                components.extend(when(
+                    physical_allowance(
+                        Location::coordinator(0),
+                        pc.further_code,
+                        "ling33/further-expert-package-code/gpu0".into(),
+                        true,
+                        maximum,
+                    ),
                     &activation,
                 ));
                 components.extend(when(

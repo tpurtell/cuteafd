@@ -492,6 +492,12 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
                     assert!(planned.admitted.placement.onboard_layers > 0);
                     assert_eq!(cache.workspace_rows, planned.launch.shape.most_rows());
                 }
+                // #1659: a class with partial layers only binds its decode programs, and is charged for no others.
+                let (bank, cfg) = (planned.launch.bank.fitq().unwrap(), &planned.launch.catalog.cfg);
+                for package in bank.cache_packages(cfg, &cache.rtx_layers) {
+                    let mut held = cache.rtx_layers.iter().filter(|(layer, _)| package.layers.contains(layer)).peekable();
+                    assert_eq!(package.decode_only, held.peek().is_some() && held.all(|(_, plan)| plan.is_partial_residency()));
+                }
                 assert!(!cache.partial_layer_ids.is_empty());
                 if mode == "on" {
                     let online = cache.online.as_ref().expect("on mode must populate online");
@@ -611,8 +617,8 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
 }
 
 /// `#1571`: verifies real `Planned::publish(&args)` startup `[UNQUALIFIED_WORK]` tracing emission
-/// across qualified (`1×RTX + 2×Sparks`; `on+dSpark` with the 2-bit package since `#1651`) and still-unqualified
-/// (`on+dSpark` with the 4-bit package, `1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`) cells, keeping startup in exact parity with `cuteafd plan --layout`.
+/// across qualified (`1×RTX + 2×Sparks`; `on+dSpark` since `#1651` with the 2-bit package, since `#1659` with the 4-bit
+/// one) and still-unqualified (`1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`) cells, keeping startup in exact parity with `cuteafd plan --layout`.
 #[test]
 fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Result<()> {
     startup::tests::registered();
@@ -700,15 +706,10 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
         );
     }
 
-    // 1xRTX+2xSpark `on + dSpark`: the 2-bit package has run, the 4-bit one has not.
-    assert_eq!(run_publish_with(true, 2, "on", true)?, []);
-    let events = run_publish(2, "on", true)?;
-    assert_eq!(events.len(), 1, "{events:?}");
-    for (field, value) in [("marker", UNQUALIFIED_WORK_MARKER), ("area", "expert_swap_boundary"), ("family", "ling33"),
-        ("cell", "boundary=on/1xRTX+2xSpark+dspark")] {
-        assert_eq!(events[0].get(field).map(String::as_str), Some(value));
+    // 1xRTX+2xSpark `on + dSpark`: both packages have run.
+    for two_bit in [true, false] {
+        assert_eq!(run_publish_with(two_bit, 2, "on", true)?, [], "two_bit={two_bit}");
     }
-    assert!(events[0].get("detail").is_some_and(|detail| detail.contains("#1651") && detail.contains("#1659")), "{events:?}");
 
     // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
     for sparks in [3usize, 4] {
@@ -1778,6 +1779,7 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
 
         // Case A: Unclamped mixes whole layer 4 + partial layer 14; Clamp10 is all-partial layer 64.
         let mixed_layers = vec![(4usize, layer4), (14, layer14.clone()), (64, layer64.clone())];
+        let cache_layers = mixed_layers.clone();
         let mixed_check = RtxRoutedPreflight::check_packages(
             &view,
             &packages,
@@ -1854,6 +1856,46 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
             "prefill_req={prefill_req:?} split_prefill={split_prefill}: all-partial Clamp10 (layer 64) must prime decode, and WS A8 prefill only when split"
         );
         drop(mixed_lane);
+
+        // Case A2 (#1659): the same layers as the expert cache binds them. Clamp10 comes without the programs it never
+        // runs and without their workspace, in the plan and in the lane.
+        let cache_packages = bank.cache_packages(&catalog.cfg, &cache_layers);
+        assert_eq!(cache_packages.iter().map(|package| package.decode_only).collect::<Vec<_>>(), [false, skips_ws_a8]);
+        let check = |packages: &[cuteafd_core::ExpertPackage]| RtxRoutedPreflight::check_packages(
+            &view, packages, [0, 1], 0, WS_ROWS, bank.programs, bank.tile_order, &cache_layers, usize::MAX);
+        let cache_check = check(&cache_packages)?;
+        let classes = bank.card_classes(&catalog.cfg,
+            cache_layers.iter().map(|(layer, plan)| (*layer, plan.runs_ws_a8_prefill())));
+        assert_eq!(cache_check.workspace.requests, bank.card_workspace_for_rows(&classes, WS_ROWS)?);
+        let every_program = bank.card_workspace_for(&ActivationClass::ALL)?;
+        assert_eq!(cache_check.workspace.requests[1], every_program[1]);
+        assert_eq!(cache_check.workspace.requests[0] < every_program[0], skips_ws_a8);
+        let mut wrong = cache_packages.clone();
+        wrong[0].decode_only = true;
+        assert!(format!("{:#}", check(&wrong).unwrap_err()).contains("runs INT8 prefill on the card"));
+        let mut cache_lane = experts::mount_card_partial(device, &view, &bank,
+            experts::CardExperts { layers: cache_layers.clone(), check: cache_check }, WS_ROWS)?;
+        assert_eq!(cache_lane.prime_steps(WS_ROWS).len(), capacities.len());
+        cache_lane.group_rows(WS_ROWS)?;
+        for module in modules.iter().flatten() {
+            Fixture::take_exl3_launches(module)?;
+        }
+        // SAFETY: live device buffers covering `WS_ROWS` on idle startup stream.
+        device.run(|| unsafe {
+            prime_programs(&mut cache_lane, ExpertInput::Fp8K32(wire.buffer.ptr), routes, WS_ROWS, stream.raw)
+        })?;
+        stream.drain()?;
+        assert_eq!(launched(0)?, capacities);
+        assert_eq!(launched(1)?, if skips_ws_a8 { decode_caps.clone() } else { capacities.clone() });
+        if skips_ws_a8 {
+            // SAFETY: as above; the step is refused before it reads an operand.
+            let refused = device.run(|| unsafe {
+                cache_lane.enqueue_phase(UsagePhase::Prefill, 64, WS_ROWS, ExpertInput::Fp8K32(wire.buffer.ptr), routes,
+                    stream.raw, &mut || {})
+            });
+            assert!(refused.is_err(), "a decode-only package has no program for {WS_ROWS} rows");
+        }
+        drop(cache_lane);
 
         // Case B: BOTH packages all-partial (`[14 partial, 64 partial]`, cold expert 0).
         if expect_ws_a8 {

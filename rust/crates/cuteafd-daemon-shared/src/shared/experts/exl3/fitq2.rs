@@ -53,7 +53,7 @@ pub(crate) fn spark_packages(
             .is_some_and(|s| s.uses_ragged_storage())
     });
     let entry = |layers, ragged| cuteafd_core::ExpertPackage {
-        geometry, package: directory.to_owned(), layers, ragged,
+        geometry, package: directory.to_owned(), layers, ragged, decode_only: false,
     };
     if compact.is_empty() { vec![entry(uniform, false)] }
     else if uniform.is_empty() { vec![entry(compact, true)] }

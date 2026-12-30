@@ -163,8 +163,8 @@ pub fn check_card_partial(
         usize::try_from(cache.card_workspace[0])?,
         usize::try_from(cache.card_workspace[1])?,
     ];
-    let packages = bank.card_packages(cfg);
     let layers = cache.rtx_layers.clone();
+    let packages = bank.cache_packages(cfg, &layers);
     let check = RtxRoutedPreflight::check_packages(
         view,
         &packages,

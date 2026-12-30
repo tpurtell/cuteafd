@@ -255,7 +255,6 @@ fn fill(
             inputs.shape.gpus,
             inputs.sparks,
             inputs.draft.is_some(),
-            launch.bank.fitq().map(|bank| bank.routed.class),
         ) {
             report.unqualified_work_warnings.push(warning);
         }

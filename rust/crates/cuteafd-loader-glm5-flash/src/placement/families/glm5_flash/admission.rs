@@ -12,7 +12,9 @@ use cuteafd_loader_placement::placement::planner as p;
 /// (`cuteafd-ffi/src/shared/expert_usage.rs`) overlap during the weight load;
 /// a split adds the peer lane (`glm5_flash/mod.rs` peer stream). The Spark
 /// intake and prefix-cache lanes are created after the delivery lanes retire,
-/// so they refill the same slots and never raise the peak.
+/// so they refill the same slots and never raise the peak. The online expert
+/// cache of one card (`shared/experts/cache`) adds a repack lane; nine streams
+/// take the slabs of eight.
 pub fn startup_peak_live_streams(gpus: usize) -> u64 {
     8 + u64::from(gpus > 1)
 }
@@ -1337,6 +1339,9 @@ mod tests {
     #[test]
     fn driver_stream_slabs_are_named_resident_allowances_per_gpu() {
         assert_eq!((startup_peak_live_streams(1), startup_peak_live_streams(2)), (8, 9));
+        // The repack lane of an online expert cache (one card only) needs no further slab.
+        assert_eq!(p::cuda_stream_slab_bytes(startup_peak_live_streams(1) + 1).unwrap(),
+            p::cuda_stream_slab_bytes(startup_peak_live_streams(1)).unwrap());
         assert_eq!(p::cuda_stream_slab_bytes(8).unwrap(), 4 << 20);
         assert_eq!(p::cuda_stream_slab_bytes(9).unwrap(), 4 << 20);
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4)).unwrap();

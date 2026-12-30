@@ -800,6 +800,7 @@ fn plan_fitq2_routed_startup(
             package: pkg.to_path_buf(),
             layers: vec![0],
             ragged: false,
+            decode_only: false,
         }]
     });
     plan_fitq2_routed_startup_packages(
@@ -850,6 +851,7 @@ pub(super) fn plan_fitq2_routed_startup_packages(
             package: pkg.to_path_buf(),
             layers: vec![geom.layers as usize],
             ragged: mtp_ragged,
+            decode_only: false,
         };
         let tile_order =
             fitq2::fitq2_package_tile_order_for_entries(&[mtp_entry], resolved.decode_rows, programs)?;
@@ -1500,6 +1502,7 @@ pub(super) fn with_runtime<T>(
                         package: pkg.to_path_buf(),
                         layers: vec![cfg.n_layers],
                         ragged: true,
+                        decode_only: false,
                     };
                     preloaded_mtp_exl3 = Some(preload_fitq2_packages_modules(
                         devices[head],

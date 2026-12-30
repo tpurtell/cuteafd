@@ -751,6 +751,11 @@ fn write_routed_layout_manifests(
                 serde_json::to_vec(&manifest).unwrap(),
             )
             .unwrap();
+            // The plan reads the size of a card's program library; a test that runs programs installs its own.
+            let library = export_dir.join("libcuteafd_exl3.so");
+            if !spark && !library.exists() {
+                std::fs::File::create(&library).unwrap().set_len(if prefill { 3 << 20 } else { 400 << 10 }).unwrap();
+            }
         }
     }
 }
@@ -3216,6 +3221,42 @@ mod tests {
                 assert!(on_allocs.iter().any(|a| a.id == format!("ling33.spark.{rank}.expert_export.{held_on}") && a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT));
                 assert!(on_allocs.iter().any(|a| a.id == format!("ling33.spark.{rank}.expert_export_reg.{held_on}") && a.group == OWNER_REMOTE_ARENA_REGISTRATION));
             }
+
+            // 3b) #1659: a class held only partially binds its decode programs. The plan counts their workspace, and as
+            //     a named owner the code of the package beyond the first; `off` has no such owner.
+            let bank = launch.bank.fitq().unwrap();
+            let further_code = |solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan| -> u64 {
+                solved.facts.allowances.iter().filter(|a| a.source.starts_with("ling33/further-expert-package-code")).map(|a| a.bytes).sum()
+            };
+            assert_eq!(further_code(&off.solved), 0);
+            for (admitted, cache) in [(&st, st_cache), (&on, on_cache)] {
+                let classes = bank.card_classes(&catalog.cfg,
+                    cache.rtx_layers.iter().map(|(layer, plan)| (*layer, plan.runs_ws_a8_prefill())));
+                assert_eq!(cache.card_workspace,
+                    bank.card_workspace_for_rows(&classes, cache.workspace_rows).unwrap().map(|bytes| bytes as u64));
+                assert_eq!(classes.len(), 2);
+                assert!(classes[1].decode_only);
+                assert_eq!(further_code(&admitted.solved), 2 << 20);
+            }
+            // The online cache repacks on one more stream than `static` runs. Seven and eight streams take the same slabs.
+            let streams = |solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan| -> u64 {
+                let slabs = "ling33/driver-stream-slabs/gpu0 (";
+                let source = solved.facts.allowances.iter().find_map(|a| a.source.strip_prefix(slabs)).unwrap();
+                source.strip_suffix(" streams)").unwrap().parse().unwrap()
+            };
+            assert_eq!(streams(&st.solved), streams(&off.solved));
+            assert_eq!(streams(&on.solved), streams(&st.solved) + 1);
+            let class = |class, decode_only| crate::families::ling33::routed::CardClass { class, decode_only };
+            let [plain, clamped] = ActivationClass::ALL;
+            let every = [class(plain, false), class(clamped, false)];
+            let decoding = [class(plain, false), class(clamped, true)];
+            let rows = launch.shape.most_rows();
+            assert_eq!(bank.further_code_bytes(&every[..1], rows).unwrap(), 0);
+            assert_eq!(bank.further_code_bytes(&every, rows).unwrap(), 14 << 20);
+            assert_eq!(bank.further_code_bytes(&decoding, rows).unwrap(), 2 << 20);
+            let [all, some] = [&every, &decoding].map(|classes| bank.card_workspace_for_rows(classes, rows).unwrap());
+            assert!(some[0] < all[0] && some[1] == all[1]);
+
             let mut bad_ws = on_inputs;
             bad_ws.partial_expert_cache.as_mut().unwrap().workspace_rows = 0;
             assert!(bad_ws.admit(bad_ws.request(Onboard::Layers(held_on), replies)).is_err());
@@ -3300,6 +3341,20 @@ mod tests {
 
             if sparks == 4 {
                 spark_charges_4 = launch.spark_charges().unwrap();
+
+                // A card with room for every expert still completes no layer, so no fill binds more programs than the
+                // dry pass counted when it set the cache's budget (#1659).
+                let mut roomy = base_inputs.clone();
+                let budget = roomy.budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
+                (budget.physical_bytes, budget.logical_bytes) = (400 << 30, 400 << 30);
+                for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                    let (_, full) = admit_with_boundary(&launch, roomy.clone(), Onboard::Layers(0), replies,
+                        &ExpertSwapOptions { boundary, ..Default::default() }).unwrap();
+                    let cache = full.partial_expert_cache.as_ref().unwrap();
+                    assert_eq!(cache.rtx_layers.len(), 68);
+                    assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.resident_count() == 511 && !plan.runs_ws_a8_prefill()));
+                    assert_eq!(cache.online.is_some(), boundary == ExpertSwapBoundary::On);
+                }
             }
 
             // 5) Spark-tight `on` falls back cleanly to `Off` preserving `SparkCapacityShortfall`,

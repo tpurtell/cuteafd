@@ -690,6 +690,7 @@ impl SparkAdmission {
             package: package.to_path_buf(),
             layers: Vec::new(),
             ragged: false,
+            decode_only: false,
         }];
         Self::fitq2_packages_workspace(model, &entry, &[], split.tp, split.ep, rank, programs.into(), order, &[])
     }
@@ -711,6 +712,7 @@ impl SparkAdmission {
             package: package.to_path_buf(),
             layers: Vec::new(),
             ragged: false,
+            decode_only: false,
         }];
         Self::fitq2_packages_workspace(
             model, &entry, &[], routed_tp, ep_groups, rank, programs, tile_order, residencies,

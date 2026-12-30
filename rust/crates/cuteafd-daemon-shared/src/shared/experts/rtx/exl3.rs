@@ -32,14 +32,28 @@ pub(super) struct LanePackage {
     pub package: PathBuf,
     /// Ascending indices into the lane's layers.
     pub members: Vec<usize>,
-    /// Whether these layers bind the ragged (`-ragged`) sibling exports inside `package` (`#1537`).
+    /// Which of the package's exports these layers bind.
+    pub exports: PackageExports,
+}
+
+/// Which exports of an expert package a rank binds: the ragged (`-ragged`) siblings (`#1537`), and only the programs
+/// decode runs (#1659).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageExports {
     pub ragged: bool,
+    pub decode_only: bool,
+}
+
+impl From<&cuteafd_core::ExpertPackage> for PackageExports {
+    fn from(entry: &cuteafd_core::ExpertPackage) -> Self {
+        Self { ragged: entry.ragged, decode_only: entry.decode_only }
+    }
 }
 
 impl LanePackage {
     /// The one package of a lane whose `layers` layers all run the same programs.
     pub(super) fn only(geometry: ExpertGeometry, package: &Path, layers: usize) -> Vec<Self> {
-        vec![Self { geometry, package: package.to_owned(), members: (0..layers).collect(), ragged: false }]
+        vec![Self { geometry, package: package.to_owned(), members: (0..layers).collect(), exports: PackageExports::default() }]
     }
 
     /// Of the deployment's `entries`, those with one of the lane's `layers`, each with its layers. An entry without a
@@ -50,7 +64,7 @@ impl LanePackage {
                 geometry: entry.geometry,
                 package: entry.package.clone(),
                 members,
-                ragged: entry.ragged,
+                exports: entry.into(),
             })
             .collect()
     }
@@ -185,10 +199,10 @@ impl<'a> Exl3Tp2Weights<'a> {
     /// The same resident weights admitted at another row capacity: lanes built
     /// from it select packages, workspace and output at `max_rows`.
     pub fn with_max_rows(&self, max_rows: usize) -> Result<Self> {
-        let packages: Vec<(&Path, bool)> = self
+        let packages: Vec<(&Path, PackageExports)> = self
             .packages
             .iter()
-            .map(|package| (package.package.as_path(), package.ragged))
+            .map(|package| (package.package.as_path(), package.exports))
             .collect();
         let [scratch, output] = Exl3Tp2::allocation_sizes_for_package_specs(&packages, self.geometry.hidden as usize,
             max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry), self.prefill,
@@ -213,7 +227,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         let reduction_plans = self.packages.iter().map(|package| Ok(match self.selection {
             RtxSelectionPolicy::FirstCapacity | RtxSelectionPolicy::FixedCapacity => None,
             RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode | RtxSelectionPolicy::C6Decode => Some(Exl3ReductionPlan::new(
-                &selected_directories_for(&package.package, self.max_rows, self.row_policy, self.selection, self.prefill, package.ragged)?)?),
+                &selected_directories_for(&package.package, self.max_rows, self.row_policy, self.selection, self.prefill, package.exports)?)?),
         })).collect::<Result<_>>()?;
         let mut lane = Exl3Tp2 {
             completion: RankCompletion::new(Event::new(self.device)?),
@@ -306,6 +320,11 @@ fn launch_index(capacities: impl Iterator<Item = usize> + Clone, plan: Option<&E
         || plan.context("missing canonical EXL3 plan")?.execution_index(rows, required, capacities))
 }
 
+/// The first package of a lane that binds every capacity of the lane; the others may be decode-only.
+fn widest_package<T>(packages: &[Vec<T>]) -> usize {
+    (0..packages.len()).rev().max_by_key(|&package| packages[package].len()).expect("an EXL3 rank has an expert package")
+}
+
 /// One step for each of a lane's `capacities`, as wide as its program holds. Those above the decode rows are prefill
 /// steps: a lane of 65 to 128 rows binds m256 beside its INT8 decode programs, and no decode step of its runs that.
 fn prime_steps(capacities: impl Iterator<Item = usize>, rows: usize) -> Vec<(UsagePhase, usize)> {
@@ -344,7 +363,7 @@ fn selected_directories(
     selection: RtxSelectionPolicy,
     prefill: Exl3Prefill,
 ) -> Result<Vec<PathBuf>> {
-    selected_directories_for(package, max_rows, row_policy, selection, prefill, false)
+    selected_directories_for(package, max_rows, row_policy, selection, prefill, PackageExports::default())
 }
 
 pub(super) fn selected_directories_for(
@@ -353,12 +372,20 @@ pub(super) fn selected_directories_for(
     row_policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy,
     prefill: Exl3Prefill,
-    ragged: bool,
+    exports: PackageExports,
 ) -> Result<Vec<PathBuf>> {
-    Ok(selected_capacities(max_rows, row_policy, selection)?
+    Ok(package_capacities(max_rows, row_policy, selection, prefill, exports)?
         .into_iter()
-        .map(|capacity| package.join(programs(selection, prefill).export_for(capacity, ragged)))
+        .map(|capacity| package.join(programs(selection, prefill).export_for(capacity, exports.ragged)))
         .collect())
+}
+
+/// [`selected_capacities`] of one package, without the prefill programs a decode-only package never runs.
+fn package_capacities(max_rows: usize, row_policy: Exl3RowPolicy, selection: RtxSelectionPolicy, prefill: Exl3Prefill,
+    exports: PackageExports) -> Result<Vec<u32>> {
+    if !exports.decode_only { return selected_capacities(max_rows, row_policy, selection); }
+    ensure!(selection != RtxSelectionPolicy::FirstCapacity, "EXL3 rank without decode programs binds a decode-only package");
+    programs(selection, prefill).package_capacities(row_policy, max_rows, true)
 }
 
 fn validate_whole_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
@@ -529,15 +556,15 @@ impl<'a> Exl3Tp2<'a> {
         prefill: Exl3Prefill,
         align: Exl3WorkspaceAlign,
     ) -> Result<[usize; 2]> {
-        let specs: Vec<(&Path, bool)> = packages.iter().map(|&p| (p, false)).collect();
+        let specs: Vec<_> = packages.iter().map(|&p| (p, PackageExports::default())).collect();
         Self::allocation_sizes_for_package_specs(&specs, hidden, max_rows, row_policy, selection, format, prefill, align)
     }
 
-    /// [`Self::allocation_sizes_for_packages`] where each package entry also specifies whether it
-    /// binds the ragged (`-ragged`) sibling exports inside its directory (`#1537`).
+    /// [`Self::allocation_sizes_for_packages`] where each package entry also specifies which
+    /// exports inside its directory it binds.
     #[allow(clippy::too_many_arguments)]
     pub fn allocation_sizes_for_package_specs(
-        packages: &[(&Path, bool)],
+        packages: &[(&Path, PackageExports)],
         hidden: usize,
         max_rows: usize,
         row_policy: Exl3RowPolicy,
@@ -546,8 +573,8 @@ impl<'a> Exl3Tp2<'a> {
         prefill: Exl3Prefill,
         align: Exl3WorkspaceAlign,
     ) -> Result<[usize; 2]> {
-        let paths = packages.iter().map(|&(package, ragged)| {
-            Self::checked_directories(package, hidden, max_rows, row_policy, selection, prefill, ragged)
+        let paths = packages.iter().map(|&(package, exports)| {
+            Self::checked_directories(package, hidden, max_rows, row_policy, selection, prefill, exports)
         }).collect::<Result<Vec<_>>>()?;
         Ok([Exl3Workspace::plan_packages(&paths, format, Exl3Epilogue::Sum, align)?,
             usize::try_from(cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
@@ -556,9 +583,9 @@ impl<'a> Exl3Tp2<'a> {
 
     /// The exports of one package that a lane of up to `max_rows` rows binds, each checked against its record.
     fn checked_directories(package: &Path, hidden: usize, max_rows: usize, row_policy: Exl3RowPolicy,
-        selection: RtxSelectionPolicy, prefill: Exl3Prefill, ragged: bool) -> Result<Vec<PathBuf>> {
-        let paths = selected_directories_for(package, max_rows, row_policy, selection, prefill, ragged)?;
-        for (path, capacity) in paths.iter().zip(selected_capacities(max_rows, row_policy, selection)?) {
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill, exports: PackageExports) -> Result<Vec<PathBuf>> {
+        let paths = selected_directories_for(package, max_rows, row_policy, selection, prefill, exports)?;
+        for (path, capacity) in paths.iter().zip(package_capacities(max_rows, row_policy, selection, prefill, exports)?) {
             let metadata = path.join("v41_exl3.json");
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&metadata)
                 .with_context(|| format!("read EXL3 TP2 workspace metadata {}", metadata.display()))?)
@@ -566,7 +593,7 @@ impl<'a> Exl3Tp2<'a> {
             ensure!(manifest["hidden"].as_u64() == Some(hidden as u64)
                 && manifest["capacity"].as_u64() == Some(u64::from(capacity)),
                 "EXL3 TP2 manifest geometry/capacity mismatch");
-            programs(selection, prefill).check_export_for(capacity, &manifest, ragged)
+            programs(selection, prefill).check_export_for(capacity, &manifest, exports.ragged)
                 .with_context(|| format!("EXL3 TP2 workspace metadata {}", metadata.display()))?;
         }
         if matches!(selection, RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode | RtxSelectionPolicy::C6Decode) {
@@ -854,8 +881,8 @@ impl<'a> Exl3Tp2<'a> {
 
     pub(super) fn preload_selected_modules_for(device: Device<'a>, package: &Path, rows: usize,
         policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat, prefill: Exl3Prefill,
-        ragged: bool) -> Result<Vec<Exl3Modules<'a>>> {
-        device.run(|| selected_directories_for(package, rows, policy, selection, prefill, ragged)?.iter().map(|path| {
+        exports: PackageExports) -> Result<Vec<Exl3Modules<'a>>> {
+        device.run(|| selected_directories_for(package, rows, policy, selection, prefill, exports)?.iter().map(|path| {
             // SAFETY: sealed modules remain retained until their execution owners retire.
             unsafe { Exl3Modules::load(device.library, path, format) }
         }).collect())
@@ -864,7 +891,7 @@ impl<'a> Exl3Tp2<'a> {
     pub(super) fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
         policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat, prefill: Exl3Prefill)
         -> Result<Vec<Exl3Modules<'a>>> {
-        Self::preload_selected_modules_for(device, package, rows, policy, selection, format, prefill, false)
+        Self::preload_selected_modules_for(device, package, rows, policy, selection, format, prefill, PackageExports::default())
     }
 
     /// Narrow a preloaded module list (which may span uniform and ragged sibling exports) to the
@@ -882,7 +909,7 @@ impl<'a> Exl3Tp2<'a> {
         let held = LanePackage::held(entries, layers);
         let mut expected = Vec::new();
         for pkg in &held {
-            expected.extend(selected_directories_for(&pkg.package, rows, policy, selection, prefill, pkg.ragged)?);
+            expected.extend(selected_directories_for(&pkg.package, rows, policy, selection, prefill, pkg.exports)?);
         }
         let mut selected = Vec::with_capacity(expected.len());
         for path in &expected {
@@ -1094,7 +1121,7 @@ impl<'a> Exl3Tp2<'a> {
             self.row_policy,
             self.selection,
             self.prefill,
-            package.ragged,
+            package.exports,
         )).collect::<Result<Vec<_>>>()?;
         let exports = paths.iter().map(Vec::len).sum::<usize>();
         if let Some(preloaded) = &modules {
@@ -1122,10 +1149,10 @@ impl<'a> Exl3Tp2<'a> {
                 }).collect::<Result<Vec<_>>>()?,
             };
             ensure!(modules.len() == exports, "EXL3 TP2 preload capacity count differs");
-            let capacities = selected_capacities(self.max_rows, self.row_policy, self.selection)?;
             let mut modules = modules.into_iter();
-            let bound = self.packages.iter().map(|package| modules.by_ref().take(capacities.len()).zip(&capacities)
-                .map(|(modules, &capacity)| {
+            let bound = self.packages.iter().map(|package| package_capacities(self.max_rows, self.row_policy,
+                self.selection, self.prefill, package.exports)?.into_iter().zip(modules.by_ref())
+                .map(|(capacity, modules)| {
                     // SAFETY: trusted pinned packages; capacities and packages serialize on the rank stream.
                     let execution = unsafe {
                         Exl3Execution::with_package(
@@ -1152,11 +1179,14 @@ impl<'a> Exl3Tp2<'a> {
                     Ok(execution)
                 })
                 .collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
-            // The lane tells its callers one grouping per row count, whichever layer they mean.
-            for (package, executions) in self.packages.iter().zip(&bound).skip(1) {
-                ensure!(executions.iter().map(Exl3Execution::group_rows).eq(bound[0].iter().map(Exl3Execution::group_rows)),
+            // The lane tells its callers one grouping per row count, whichever layer they mean. A decode-only package
+            // binds the first capacities of the others.
+            let all = widest_package(&bound);
+            for (package, executions) in self.packages.iter().zip(&bound) {
+                ensure!(executions.iter().zip(&bound[all]).all(|(one, other)|
+                        (one.capacity(), one.group_rows()) == (other.capacity(), other.group_rows())),
                     "expert package {} groups its routes differently from {}", package.package.display(),
-                    self.packages[0].package.display());
+                    self.packages[all].package.display());
             }
             Ok(bound)
         })?);
@@ -1320,8 +1350,8 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         first.into_iter().map(|member| self.layers[member]).collect()
     }
     fn prime_steps(&self, rows: usize) -> Vec<(UsagePhase, usize)> {
-        // Every package binds the same capacities.
-        let bound = self.executions.as_ref().and_then(|packages| packages.first()).expect("initialized EXL3 rank");
+        let packages = self.executions.as_ref().expect("initialized EXL3 rank").get();
+        let bound = &packages[widest_package(packages)];
         prime_steps(bound.iter().map(Exl3Execution::capacity), rows)
     }
     fn prime_steps_for_layer(&self, layer: usize, rows: usize) -> Vec<(UsagePhase, usize)> {
@@ -1367,7 +1397,7 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
             .as_ref()
             .context("uninitialized EXL3 rank")?;
         // Every package groups alike, as the lane checked when it bound them.
-        let executions = executions.first().context("EXL3 rank without an expert package")?;
+        let executions = &executions[widest_package(executions)];
         let capacities: Vec<usize> = executions.iter().map(|e| e.capacity()).collect();
         let index = select_group_rows_index(
             &capacities,

@@ -23,7 +23,7 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::formats::{
     exl3_storage::Exl3Codebook,
-    fitq2::slots::{SlotClass, SlotKernel},
+    fitq2::slots::SlotKernel,
 };
 use cuteafd_loader_placement::formats::fitq2::{
     plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms,
@@ -110,6 +110,22 @@ pub fn classes_for_layers(cfg: &Ling33Config, layers: &[usize]) -> Vec<Activatio
         .into_iter()
         .filter(|&class| layers.iter().any(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class)))
         .collect()
+}
+
+/// What CUDA takes from the card at once for program code.
+const CODE_BLOCK_BYTES: u64 = 2 << 20;
+
+/// `classes` with all of their programs.
+fn all_programs(classes: &[ActivationClass]) -> Vec<CardClass> {
+    classes.iter().map(|&class| CardClass { class, decode_only: false }).collect()
+}
+
+/// A class of programs a card binds, and which of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardClass {
+    pub class: ActivationClass,
+    /// Without the FITQ WS A8 prefill programs (#1659): no layer of the class on the card runs them.
+    pub decode_only: bool,
 }
 
 /// `(ep_groups, routed_tp)` for `sparks` Spark ranks (`1..=8`), via the universal `tp = gcd(N, U)` rule.
@@ -302,8 +318,52 @@ impl RoutedBank {
                     .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
                     .collect(),
                 ragged: false,
+                decode_only: false,
             })
             .collect()
+    }
+
+    /// The classes a card binds for `layers`, each given with whether the card may run WS A8 prefill on it
+    /// ([`RoutedLayerStaging::runs_ws_a8_prefill`]). The plan counts the workspace of these programs and the start binds
+    /// them. An expert cache whose layers of one class are all partial needs that class for decode only, since the
+    /// Sparks prefill them.
+    pub fn card_classes(&self, cfg: &Ling33Config, layers: impl Iterator<Item = (usize, bool)>) -> Vec<CardClass> {
+        let prefills: std::collections::BTreeMap<usize, bool> = layers.collect();
+        ActivationClass::ALL.into_iter().filter_map(|class| {
+            let mut held = prefills.iter().filter(|(&layer, _)| ActivationClass::for_layer(cfg, layer) == Some(class)).peekable();
+            held.peek()?;
+            // Programs of 16-bit prefill may run on a partial layer, so with them a package is always complete.
+            Some(CardClass { class, decode_only: self.programs.prefill.routed() && !held.any(|(_, &prefills)| prefills) })
+        }).collect()
+    }
+
+    /// [`Self::card_packages`] of a card with an expert cache that holds the staged `layers`.
+    pub fn cache_packages(&self, cfg: &Ling33Config, layers: &[(usize, RoutedLayerStaging)]) -> Vec<ExpertPackage> {
+        let classes = self.card_classes(cfg, layers.iter().map(|(layer, plan)| (*layer, plan.runs_ws_a8_prefill())));
+        let mut packages = self.card_packages(cfg);
+        for (package, class) in packages.iter_mut().zip(ActivationClass::ALL) {
+            package.decode_only = classes.iter().any(|bound| bound.class == class && bound.decode_only);
+        }
+        packages
+    }
+
+    /// The card memory for the code of the expert packages beyond the largest one, which `ling33/driver-after-sample` was
+    /// measured with. CUDA loads a package's programs when they are created and takes 2 MiB blocks for them, so this is
+    /// the size of their libraries, rounded up for each package: 14 MiB for a complete package at 4 bits, where 12 were
+    /// measured, and 2 MiB for one that only decodes, which took no block of its own (#1659).
+    pub fn further_code_bytes(&self, classes: &[CardClass], rows: usize) -> Result<u64> {
+        let sizes = classes.iter().map(|bound| {
+            let capacities =
+                self.programs.package_capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows, bound.decode_only)?;
+            let libraries = capacities.iter().try_fold(0u64, |sum, &capacity| {
+                let library = self.card_dir(bound.class).join(self.programs.export(capacity)).join("libcuteafd_exl3.so");
+                let size = std::fs::metadata(&library)
+                    .with_context(|| format!("missing expert program library {}", library.display()))?.len();
+                anyhow::Ok(sum + size)
+            })?;
+            Ok(libraries.next_multiple_of(CODE_BLOCK_BYTES))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(sizes.iter().sum::<u64>() - sizes.iter().max().copied().unwrap_or(0))
     }
 
     /// The deployment's full list of Spark [`ExpertPackage`] entries for `rank` (`[Unclamped(4..64), Clamp10(64..72)]`).
@@ -319,6 +379,7 @@ impl RoutedBank {
                     .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
                     .collect(),
                 ragged: false,
+                decode_only: false,
             })
             .collect()
     }
@@ -364,14 +425,14 @@ impl RoutedBank {
     /// What one card's expert programs allocate when binding `classes`: `[scratch, output]`.
     /// Empty `classes` returns `[0, 0]`.
     pub fn card_workspace_for(&self, classes: &[ActivationClass]) -> Result<[usize; 2]> {
-        self.card_workspace_for_rows(classes, self.rows)
+        self.card_workspace_for_rows(&all_programs(classes), self.rows)
     }
 
     /// What one card's expert programs allocate when binding `classes` for batches of up to `rows`
     /// rows: `[scratch, output]`. Empty `classes` returns `[0, 0]`.
     pub fn card_workspace_for_rows(
         &self,
-        classes: &[ActivationClass],
+        classes: &[CardClass],
         rows: usize,
     ) -> Result<[usize; 2]> {
         if classes.is_empty() {
@@ -392,14 +453,14 @@ impl RoutedBank {
     /// (widest class) plus private allocations of every bound class via
     /// [`Exl3WorkspaceLayout::from_packages_with_align`].
     pub fn card_scratch_for(&self, classes: &[ActivationClass]) -> Result<Vec<u64>> {
-        self.card_scratch_for_rows(classes, self.rows)
+        self.card_scratch_for_rows(&all_programs(classes), self.rows)
     }
 
     /// Individual scratch allocations on one card when binding `classes` for batches of up to
     /// `rows` rows.
     pub fn card_scratch_for_rows(
         &self,
-        classes: &[ActivationClass],
+        classes: &[CardClass],
         rows: usize,
     ) -> Result<Vec<u64>> {
         if classes.is_empty() {
@@ -410,13 +471,14 @@ impl RoutedBank {
             "Ling-3.3-flash card expert rows {rows} outside 1..={}",
             self.rows
         );
-        let capacities = self
-            .programs
-            .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
         let packages: Vec<Vec<serde_json::Value>> = classes
             .iter()
-            .map(|&class| load_installed_manifests(&self.card_dir(class), &capacities, self.programs))
+            .map(|bound| {
+                let capacities =
+                    self.programs.package_capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows, bound.decode_only)?;
+                load_installed_manifests(&self.card_dir(bound.class), &capacities, self.programs)
+            })
             .collect::<Result<_>>()?;
         let refs: Vec<&[serde_json::Value]> = packages.iter().map(Vec::as_slice).collect();
         Ok(Exl3WorkspaceLayout::from_packages_with_align(&refs, true, Exl3Epilogue::Sum, align)?.requests())
@@ -613,30 +675,23 @@ pub fn startup_fill_specs(
 /// Ling-3.3-flash in a combination that has not run.
 ///
 /// `1×RTX + 2×Sparks` ran `static` with and without `dSpark` and `on` without it in `#1571`. `on + dSpark` ran in `#1651`
-/// with the 2-bit package, whose expert programs are of `class` `M`: every kept row of a verify step had the bits of
-/// serial decode on the expert map of that step. The 4-bit package (`X`) waits for `#1659`.
+/// with the 2-bit package and in `#1659` with the 4-bit one: every kept row of a verify step had the bits of serial
+/// decode on the expert map of that step.
 pub fn expert_swap_unqualified_warning(
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     gpus: usize,
     sparks: usize,
     dspark: bool,
-    class: Option<SlotClass>,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
-    if !boundary.is_enabled() {
+    if !boundary.is_enabled() || (gpus == 1 && sparks == 2) {
         return None;
     }
-    let detail = match gpus == 1 && sparks == 2 {
-        true if boundary.is_online() && dspark && class != Some(SlotClass::M) =>
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on + dSpark is qualified on 1xRTX+2xSpark with the 2-bit package only (#1651); the 4-bit package waits for #1659",
-        true => return None,
-        false => "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark only (#1571, #1651); this topology is unmeasured",
-    };
     let suffix = if dspark { "+dspark" } else { "" };
     Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         crate::plan::ID,
         format!("boundary={boundary}/{gpus}xRTX+{sparks}xSpark{suffix}"),
-        detail,
+        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark only (#1571, #1651, #1659); this topology is unmeasured",
     ))
 }
 

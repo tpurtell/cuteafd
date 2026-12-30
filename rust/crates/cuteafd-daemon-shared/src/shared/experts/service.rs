@@ -951,12 +951,14 @@ impl Fitq2SparkSource {
                     package: unclamped_dir,
                     layers: unclamped_layers,
                     ragged: false,
+                    decode_only: false,
                 },
                 ExpertPackage {
                     geometry: ExpertGeometry::LING33_CLAMP10,
                     package: clamp10_dir,
                     layers: clamp10_layers,
                     ragged: false,
+                    decode_only: false,
                 },
             ];
             ExpertPackage::check(&entries)?;
