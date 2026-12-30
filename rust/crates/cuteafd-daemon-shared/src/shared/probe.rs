@@ -164,6 +164,7 @@ pub fn graph_capture_stats(stats: &mut serde_json::Value) {
         decoding,
     );
     stats["exchange"] = crate::shared::spark_waves::exchange_stats::GLOBAL.snapshot();
+    stats["expert_cache"] = crate::shared::experts::cache::route_observer::CACHE_STATS.snapshot();
 }
 
 fn record_graph_captures(stats: &mut serde_json::Value, total: u64, sites: Vec<(String, u64)>,

@@ -1919,6 +1919,17 @@ drafting, GLM-5.4, NemoChonk-Nano, and other Spark counts on GLM-5.3-Flash / Hy4
 Ling-3.3-flash / Qwen4 MoE / NemoChonk-Flash also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears
 them). Other families, non-FITQ2 checkpoints, and unknown values fail closed.
 
+`/v1/stats` reports the route hits of every masked decode wave under `expert_cache` for `static` and `on` (`hit_rate`,
+`hot_routes`, `cold_routes`, `waves`, and the swap counts of `on`), and `static` logs its hit rate every 10 seconds.
+
+`CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off
+by default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
+publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at
+the step boundary, and for a quarter of the masked waves the experts on each side and when the card's and the Sparks'
+part of the layer finished. While it is on, the first word of `FILE.mode` steers a running server: `run`, `hold` (no
+new swaps), `freeze` (no work at the boundary) or `pull` (transfers without publication); `run` and `pull` take a rate
+in swaps per second as a second word.
+
 ## Memory and pools
 
 One memory policy covers every family

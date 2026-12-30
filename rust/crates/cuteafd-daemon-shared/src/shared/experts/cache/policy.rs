@@ -15,7 +15,7 @@
 
 use anyhow::{ensure, Result};
 use cuteafd_core::expert_cache::{DEFAULT_PULL_STAGING_SLOTS, V1_MAX_LOCAL_SLOTS_PER_LAYER};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Planar code pair of one routed expert (`gate`/`up` share `fc1_marker`; `down` has `fc2_marker`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,6 +43,8 @@ pub struct OnlinePolicyConfig {
     pub retry_cooldown_ns: u64,
     /// Minimum positive score required for a cold expert to trigger a promotion. Default: `1e-6`.
     pub min_cold_score: f64,
+    /// How long a committed swap is watched before its worth is counted. Default: `4.0 s`.
+    pub swap_eval_ns: u64,
     /// Maximum concurrent pulls + repacks in flight across all layers. Default: `4`.
     pub max_in_flight: usize,
     /// Maximum new swap promotions launched per step-boundary tick. Default: `4`.
@@ -62,6 +64,7 @@ impl Default for OnlinePolicyConfig {
             min_hold_ns: 2_000_000_000,
             retry_cooldown_ns: 5_000_000_000,
             min_cold_score: 1e-6,
+            swap_eval_ns: 4_000_000_000,
             max_in_flight: DEFAULT_PULL_STAGING_SLOTS,
             max_swaps_per_step: DEFAULT_PULL_STAGING_SLOTS,
             max_local_slots_per_layer: V1_MAX_LOCAL_SLOTS_PER_LAYER,
@@ -125,9 +128,23 @@ pub struct SwapDecision {
     pub ratio: f64,
 }
 
+/// What one swap was worth over [`OnlinePolicyConfig::swap_eval_ns`]: the waves its promoted expert
+/// appeared in (hits gained) against those of the evicted one (hits lost).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapValue {
+    pub layer_id: usize,
+    pub promote_expert: usize,
+    pub evict_expert: usize,
+    pub committed_ns: u64,
+    pub hits_gained: u64,
+    pub hits_lost: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExpertTrack {
     codes: ExpertCodePair,
+    /// Waves the expert appeared in since the start.
+    appearances: u64,
     ema_short: f64,
     ema_long: f64,
     resident: bool,
@@ -150,6 +167,8 @@ pub struct AdaptivePerLayerPolicy {
     config: OnlinePolicyConfig,
     effective_hysteresis: f64,
     layers: BTreeMap<usize, LayerTrack>,
+    /// Committed swaps still watched, oldest first; the hits are the experts' counts at the commit.
+    watched: VecDeque<SwapValue>,
 }
 
 impl AdaptivePerLayerPolicy {
@@ -179,6 +198,7 @@ impl AdaptivePerLayerPolicy {
             let experts = (0..spec.total_experts)
                 .map(|eid| ExpertTrack {
                     codes: spec.expert_codes[eid],
+                    appearances: 0,
                     ema_short: 0.0,
                     ema_long: 0.0,
                     resident: resident_flags[eid],
@@ -211,6 +231,7 @@ impl AdaptivePerLayerPolicy {
             effective_hysteresis: config.base_hysteresis,
             config,
             layers,
+            watched: VecDeque::new(),
         })
     }
 
@@ -255,6 +276,7 @@ impl AdaptivePerLayerPolicy {
         for &(eid, count) in distinct_counts {
             if let Some(track) = layer.experts.get_mut(eid) {
                 let inc = count as f64;
+                track.appearances += count;
                 track.ema_short += inc;
                 track.ema_long += inc;
             }
@@ -424,7 +446,34 @@ impl AdaptivePerLayerPolicy {
                 v.in_flight = false;
                 v.retiring = evicted_needs_retire;
             }
+            let count = |eid: usize| layer.experts.get(eid).map_or(0, |e| e.appearances);
+            self.watched.push_back(SwapValue {
+                layer_id,
+                promote_expert,
+                evict_expert,
+                committed_ns: now_ns,
+                hits_gained: count(promote_expert),
+                hits_lost: count(evict_expert),
+            });
         }
+    }
+
+    /// The swaps whose watch time ended, with what each was worth.
+    pub fn mature_swaps(&mut self, now_ns: u64) -> Vec<SwapValue> {
+        let mut matured = Vec::new();
+        while let Some(&swap) = self.watched.front() {
+            if now_ns < swap.committed_ns.saturating_add(self.config.swap_eval_ns) {
+                break;
+            }
+            self.watched.pop_front();
+            let count = |eid: usize| self.layers.get(&swap.layer_id).and_then(|l| l.experts.get(eid)).map_or(0, |e| e.appearances);
+            matured.push(SwapValue {
+                hits_gained: count(swap.promote_expert) - swap.hits_gained,
+                hits_lost: count(swap.evict_expert) - swap.hits_lost,
+                ..swap
+            });
+        }
+        matured
     }
 
     /// Abort an in-flight promotion (cancelled, `Failed(Link)`, `Failed(Starved)`, etc.).
@@ -470,5 +519,46 @@ impl AdaptivePerLayerPolicy {
 
     pub fn is_retiring(&self, layer_id: usize, expert_id: usize) -> Option<bool> {
         Some(self.layers.get(&layer_id)?.experts.get(expert_id)?.retiring)
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+
+    fn policy(config: OnlinePolicyConfig, experts: usize, resident: usize) -> AdaptivePerLayerPolicy {
+        let codes = ExpertCodePair { fc1_marker: 4, fc2_marker: 4 };
+        let spec = LayerPolicySpec { layer_id: 0, total_experts: experts, expert_codes: vec![codes; experts],
+            initial_resident: (0..resident).collect(), swappable_codes: [codes].into() };
+        AdaptivePerLayerPolicy::new(config, &[spec], 0).unwrap()
+    }
+
+    #[test]
+    fn a_swap_is_worth_the_waves_of_its_experts_after_the_commit() {
+        let mut p = policy(OnlinePolicyConfig::default(), 4, 2);
+        p.observe_layer(0, S, 9, &[(1, 5), (2, 9)]);
+        p.commit_swap(0, 2, 1, S, false);
+        p.observe_layer(0, 2 * S, 3, &[(1, 1), (2, 3), (3, 2)]);
+        assert!(p.mature_swaps(5 * S - 1).is_empty());
+        let value = SwapValue { layer_id: 0, promote_expert: 2, evict_expert: 1, committed_ns: S, hits_gained: 3, hits_lost: 1 };
+        assert_eq!(p.mature_swaps(5 * S), [value]);
+        assert!(p.mature_swaps(9 * S).is_empty(), "each swap is counted once");
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark of one selection; run explicitly in release with --nocapture"]
+    fn selection_microseconds() {
+        for pairs in [1u32, 4, 9, 16] {
+            let codes: Vec<_> = (0..512u32).map(|e| ExpertCodePair { fc1_marker: e % pairs, fc2_marker: 0 }).collect();
+            let specs: Vec<_> = (0..36).map(|layer_id| LayerPolicySpec { layer_id, total_experts: 512, expert_codes: codes.clone(),
+                initial_resident: (0..212).collect(), swappable_codes: codes.iter().copied().collect() }).collect();
+            let mut p = AdaptivePerLayerPolicy::new(OnlinePolicyConfig::default(), &specs, 0).unwrap();
+            for layer in 0..36 { p.observe_layer(layer, S, 1, &(0..512).map(|e| (e, 1 + (e as u64 * 7) % 13)).collect::<Vec<_>>()); }
+            let start = std::time::Instant::now();
+            for _ in 0..200 { std::hint::black_box(p.select_swaps(S, 4, &BTreeSet::new())); }
+            println!("bench: {pairs} code pairs: {:.0} us per selection", start.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
     }
 }

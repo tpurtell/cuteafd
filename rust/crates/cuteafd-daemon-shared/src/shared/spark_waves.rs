@@ -1455,6 +1455,8 @@ impl<T: Transport> Backend for Native<T> {
     fn counter(&self, counter: Counter) -> u32 { self.words.load(counter) }
 
     fn post(&mut self, job: Job) -> Result<Self::Wave> {
+        let swap_trace = crate::shared::experts::cache::trace::get();
+        let staged_ns = swap_trace.map_or(0, |_| super::experts::pull::now_ns());
         let expected_reply = match &job.source {
             Source::Staged { combined_reply, .. } => Some(*combined_reply),
             Source::Built(_) => None,
@@ -1542,16 +1544,22 @@ impl<T: Transport> Backend for Native<T> {
         let wave = self.transport.dispatch(&request, slices.as_deref())?;
         // Record masked decode route telemetry AFTER RDMA dispatch (zero critical-path latency,
         // borrowing `request.route_masks` directly with zero per-wave allocation!).
-        if let (Some(observer), Some(masks)) = (&self.route_observer, request.route_masks.as_deref()) {
+        if let Some(masks) = request.route_masks.as_deref() {
             let rows = request.header.row_count as usize;
             if rows > 0 && request.routes.len() % rows == 0 {
                 let topk = request.routes.len() / rows;
-                observer.record_masked_wave(
-                    request.header.layer_id as usize,
-                    topk,
-                    &request.routes,
-                    masks,
-                );
+                crate::shared::experts::cache::route_observer::CACHE_STATS.record(topk, masks, self.route_observer.is_none());
+                if let Some(observer) = &self.route_observer {
+                    observer.record_masked_wave(
+                        request.header.layer_id as usize,
+                        topk,
+                        &request.routes,
+                        masks,
+                    );
+                }
+                if let Some(trace) = swap_trace {
+                    trace.posted(job.sequence, request.header.layer_id as u32, topk, &request.routes, masks, staged_ns);
+                }
             }
         }
         if self.timing {
@@ -1620,6 +1628,7 @@ impl<T: Transport> Backend for Native<T> {
     }
 
     fn publish(&mut self, sequence: u32) {
+        if let Some(trace) = crate::shared::experts::cache::trace::get() { trace.landed(sequence); }
         // Ranks in device memory: the NIC's writes completed before their
         // completions were polled (GPUDirect writes ordered for consumers,
         // checked at the landing probe); pinned ranks: published per rank above.
@@ -1823,6 +1832,8 @@ pub struct Waves<'a> {
     masked_routes: bool,
     /// Per wave out in place: its sequence and its plane's mark ([`RequestPlane`]).
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
+    /// Card times of masked waves, only under the expert swap trace.
+    clock: Option<crate::shared::experts::cache::trace::WaveClock<'a>>,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -1922,6 +1933,8 @@ impl<'a> Waves<'a> {
         // A link that fell back to a pinned intake stages every request on the host.
         tracing::info!(rows_from = if in_place { "device memory" } else { "host staging" },
             min_bytes = IN_PLACE_MIN_BYTES, "Spark in-place request source");
+        let clock = crate::shared::experts::cache::trace::get().filter(|_| intake.masked_routes)
+            .map(|trace| crate::shared::experts::cache::trace::WaveClock::new(library, trace)).transpose()?;
         let (jobs, inbox) = mpsc::channel();
         let worker = std::thread::Builder::new().name("spark-exchange".into()).spawn(move || {
             // Short sleeps between a wave's post and its expected completion
@@ -1940,7 +1953,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, sent_from: Vec::new() })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, sent_from: Vec::new(), clock })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1979,6 +1992,7 @@ impl<'a> Waves<'a> {
         let slot = self.next_slot;
         ensure!(!self.unread[slot], WaveError::Unconsumed(slot));
         let sequence = self.sequence.wrapping_add(1);
+        let masked = stage.as_ref().filter(|stage| stage.3.is_some()).map(|stage| stage.0);
         if let Some((stream, layout, sources, mask_source)) = stage {
             if mask_source.is_some() || layout.has_masks() {
                 ensure!(
@@ -2030,6 +2044,7 @@ impl<'a> Waves<'a> {
         } else {
             self.layouts[slot] = None;
         }
+        if let (Some(clock), Some(stream)) = (&mut self.clock, masked) { clock.staged(sequence, stream)?; }
         cuteafd_transport::wait_policy::note_active();
         let consumed = vec![(slot, self.uses[slot])];
         let slice = self.geometry.slice(slot, self.row_bytes);
@@ -2183,8 +2198,10 @@ impl<'a> Waves<'a> {
             }
         }
         self.outstanding.pop_front();
+        if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }
         // SAFETY: as `submit`'s waits.
         unsafe { self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), ticket.sequence)? };
+        if let Some(clock) = &mut self.clock { clock.waited(ticket.sequence, stream)?; }
         if rest != 0 && !self.wide(ticket.payload_bytes, rest) {
             // SAFETY: as `pull`'s contract; behind the `landed` wait.
             unsafe { self.pull(ticket.sequence, slot, ticket.payload_bytes, rest, false, stream)? };
@@ -2697,7 +2714,7 @@ pub mod test_support {
                 released: false,
                 in_place: sends_device,
                 masked_routes,
-                sent_from: Vec::new(),
+                sent_from: Vec::new(), clock: None,
             };
             Ok(Self {
                 waves,

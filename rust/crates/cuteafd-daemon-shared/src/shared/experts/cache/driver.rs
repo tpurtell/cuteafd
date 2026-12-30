@@ -82,6 +82,7 @@ pub struct OnlineStepDriver<'a> {
     round_pins: Vec<MapPinId>,
     delta_scratch: RouteDeltaBatch,
     last_log_ns: u64,
+    trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
 }
 
 impl<'a> OnlineStepDriver<'a> {
@@ -300,6 +301,7 @@ impl<'a> OnlineStepDriver<'a> {
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
             last_log_ns: start_ns,
+            trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
     }
 
@@ -391,7 +393,20 @@ impl<'a> OnlineStepDriver<'a> {
 
     fn tick_inner(&mut self, allow_commit: bool) -> Result<TickSummary> {
         let now = now_ns();
+        if let Some((trace, mode)) = &mut self.trace {
+            if let Some(controls) = mode.poll(now) {
+                self.coordinator.set_controls(controls);
+                let map: BTreeMap<_, _> = self.coordinator.master().layers()
+                    .map(|(&layer, state)| (layer, state.resident_experts())).collect();
+                trace.write(serde_json::json!({"type": "map", "ns": now, "layers": map}));
+            }
+            if self.coordinator.is_frozen() {
+                return Ok(TickSummary::default());
+            }
+        }
+        let read = now_ns();
         self.observer.drain_deltas(&mut self.delta_scratch);
+        let drained = now_ns();
         let deltas = &self.delta_scratch;
         let library = self.library;
         let step_events = &self.step_events;
@@ -416,6 +431,17 @@ impl<'a> OnlineStepDriver<'a> {
             self.coordinator
                 .pump_transfers(now, Some(deltas), poll_fence)?
         };
+        if summary.swaps_requested + summary.swaps_committed > 0 {
+            let t = self.coordinator.telemetry();
+            super::route_observer::CACHE_STATS.swaps(t.swaps_requested, t.swaps_committed);
+        }
+        if let Some((trace, _)) = &self.trace {
+            let (parts, us) = (self.coordinator.spent(), |ns: u64| ns as f64 * 1e-3);
+            trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(drained - read),
+                "fences": us(parts.fences), "observe": us(parts.observe), "commit": us(parts.commit), "repack": us(parts.repack),
+                "advance": us(parts.advance), "select": us(parts.select), "publish": allow_commit,
+                "committed": summary.swaps_committed, "requested": summary.swaps_requested}));
+        }
         let should_log = summary.slots_quarantined > 0
             || (summary.transport_down && self.last_log_ns == 0)
             || now.saturating_sub(self.last_log_ns) >= ONLINE_TELEMETRY_LOG_INTERVAL_NS;
@@ -428,6 +454,9 @@ impl<'a> OnlineStepDriver<'a> {
                 swaps_requested = t.swaps_requested,
                 swaps_committed = t.swaps_committed,
                 swaps_deferred_by_pin = t.swaps_deferred_by_pin,
+                swaps_matured = t.swaps_matured,
+                swap_hits_gained = t.swap_hits_gained,
+                swap_hits_lost = t.swap_hits_lost,
                 ready_commits_pending = t.ready_commits_pending,
                 pull_failed_link = t.pull_failed_link,
                 pull_failed_starved = t.pull_failed_starved,
@@ -488,6 +517,7 @@ impl<'a> OnlineStepDriver<'a> {
                 oldest_slot
             }
         };
+        let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_lane_step(0, synced)?;
         if !changed.is_empty() {
@@ -532,6 +562,9 @@ impl<'a> OnlineStepDriver<'a> {
                 }
             }
             self.lane_synced_epoch = epoch;
+        }
+        if let (Some((trace, _)), Some(started)) = (&self.trace, started) {
+            trace.write(serde_json::json!({"type": "step", "ns": started, "us": (now_ns() - started) as f64 * 1e-3, "changed_layers": changed.len()}));
         }
         Ok((epoch, ring_slot))
     }
