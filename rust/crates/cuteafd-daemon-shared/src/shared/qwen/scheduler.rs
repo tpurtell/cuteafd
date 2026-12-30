@@ -27,6 +27,31 @@ pub struct Prompt {
     pub keys: MediaKeys,
 }
 
+impl Prompt {
+    /// Keep radix IDs and native IDs paired through both filtered and unfiltered
+    /// restore. Teacher-forced scoring can reserve the entire sequence while
+    /// restoring only its prefill prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_prefix<M: Clone + Default, F: PrefixFamily<M>, E: cuteafd_hostcache::copy::CopyEngine>(
+        &self, cache: &mut PrefixCache<E, M>, family: &F, end: usize, capacity: usize, cold: bool,
+        compatible: Option<&dyn Fn(&M, usize) -> bool>, build: impl FnMut(Vec<u32>) -> F::Placement,
+    ) -> Result<cuteafd_engine::prefix::Admitted<F::Placement>, cuteafd_engine::prefix::PrefixError> {
+        use cuteafd_engine::media::MediaError;
+        let native = self.tokens.get(..end).ok_or(MediaError::Spans)?;
+        let keyed = self.keys.tokens().get(..end).ok_or(MediaError::Spans)?;
+        if cold {
+            return cache.admit_cold(family, end, capacity, build);
+        }
+        cache.admit_native_compatible(family, keyed, native, self.keys.spans(), capacity, true, compatible, build)
+    }
+}
+
+/// A backend may consume the original image payload during expansion. Count
+/// prepared image spans without treating an audio-only request as vision.
+fn image_count(media: &RequestMedia) -> usize {
+    media.spans().iter().filter(|span| !span.key.is_audio()).count()
+}
+
 pub trait Encoder: EncoderClient {
     fn available(&self) -> bool;
     fn gpu_turn(&self) -> Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>;
@@ -2778,6 +2803,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     probe.encoding(encoded, ms);
                 }
                 let (Prompt { job, tokens, keys }, request_media) = ready.into_parts();
+                let images = image_count(&request_media);
                 let mut placement = pending.placement;
                 let saved_media = meta.as_ref().map_or(&[][..], |m| m.media.as_slice());
                 let approximate_from = meta.as_ref().and_then(|m| m.approximate_from);
@@ -2852,7 +2878,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     resume,
                     job.max_tokens,
                     pending.constraint.is_some(),
-                    job.media.len(),
+                    images,
                     pending.admit_started,
                     job.usage.clone(),
                 );
@@ -3460,7 +3486,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             accepted_events.retire(&job.events);
                             continue;
                         }
-                        if !job.media.is_empty() && !media.encoder().available()
+                        if (!job.media.is_empty() || !job.images.is_empty()) && !media.encoder().available()
                             && !job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                             let _ = job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
                             accepted_events.retire(&job.events);
@@ -3555,7 +3581,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 },
             };
             accepted_events.track(&ready.job().job.events);
-            if !ready.job().job.media.is_empty() && !media.encoder().available()
+            if image_count(ready.media()) != 0 && !media.encoder().available()
                 && !ready.job().job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                 let _ = ready.job().job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
                 accepted_events.retire(&ready.job().job.events);
@@ -3930,12 +3956,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     free_slots.push(slot);
                     return Err(error);
                 }
-                let build = |units| engine.placement(units, slot);
-                if cold { cache.admit_cold(family, ready.job().tokens.len(), extent, build) }
-                    else if engine.needs_snapshot_filter(request_neural) {
-                        cache.admit_native_compatible(family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
-                            ready.job().keys.spans(), extent, true, Some(&compatible), build)
-                    } else { cache.admit_media(family, ready.job().keys.tokens(), ready.job().keys.spans(), extent, true, build) }
+                ready.job().admit_prefix(cache, family, ready.job().tokens.len(), extent, cold, filter_fn,
+                    |units| engine.placement(units, slot))
             };
             let admitted = match admission {
                 Ok(admitted) => admitted,
@@ -3967,6 +3989,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 probe.encoding(encoded, ms);
             }
             let (Prompt { job, tokens, keys }, request_media) = ready.into_parts();
+            let images = image_count(&request_media);
             admissions += 1;
             let mut placement = admitted.placement;
             // Native ids and this request's grids rebuild positions on EVERY restore.
@@ -4026,7 +4049,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                 continue;
             }
-            let ticket = console::admit(tokens.len(), resume, job.max_tokens, constraint.is_some(), job.media.len(),
+            let ticket = console::admit(tokens.len(), resume, job.max_tokens, constraint.is_some(), images,
                 admit_started, job.usage.clone());
             if let (Some(usage), Some(session)) = (&job.usage, admitted.source.as_ref().and_then(|s| s.session.as_ref())) {
                 usage.session(session.clone(), "prefix");
@@ -5438,6 +5461,7 @@ mod failed_release_tests {
         marks: RefCell<std::collections::BTreeMap<MarkSlot, u64>>,
         live: Cell<Option<(i32, u64)>>,
         restores: Cell<usize>,
+        restored_context: RefCell<Option<(Vec<u32>, Vec<cuteafd_core::MediaSpan>)>>,
     }
     impl PrefixFamily for Queued {
         type Placement = Placed;
@@ -5457,6 +5481,17 @@ mod failed_release_tests {
             assert_eq!(slot, placement.slot);
             self.marks.borrow_mut().insert(mark, value);
             Ok(())
+        }
+        fn restore_with(&self, mark: Option<&cuteafd_engine::prefix::Mark>, _: Option<&()>,
+            placement: &mut Placed, plan: &cuteafd_engine::prefix::RestorePlan,
+            context: &cuteafd_engine::prefix::RestoreContext<'_>) -> Result<(), BoxError> {
+            self.restored_context.replace(Some((context.native_tokens.to_vec(), context.media.to_vec())));
+            let slot = match mark {
+                Some(cuteafd_engine::prefix::Mark::Slot(slot)) => Some(*slot),
+                Some(_) => return Err("test requires arena marks".into()),
+                None => None,
+            };
+            self.restore(slot, placement, plan.resume())
         }
         fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placed, _: usize) -> Result<(), BoxError> {
             if let Some(mark) = mark {
@@ -5485,6 +5520,49 @@ mod failed_release_tests {
         let placement = cache.admit_cold(family, 64, 64, |pages| Placed { pages, slot: 7 })
             .unwrap().placement;
         (cache, placement)
+    }
+
+    #[test]
+    fn admission_looks_up_media_keys_but_restores_native_prefill_ids() -> Result<()> {
+        let family = Queued::default();
+        family.mark_bytes.set(8);
+        let mut cache = PrefixCache::<StubCopyEngine>::new(family.layout(), PrefixConfig {
+            entries: 1, mark_slots: 1, keep_logits: false, min_tokens: 0,
+        }, None)?;
+        let (job, _rx) = testing::native_request("image", 1);
+        let tokens: Vec<u32> = (0..80).collect();
+        let span = cuteafd_core::MediaSpan { start: 60, len: 3, key: cuteafd_core::ImageKey([9; 32]).into() };
+        let keys = MediaKeys::new(&tokens, 128, &[span])?;
+        let prompt = Prompt { job, tokens, keys };
+        assert_ne!(prompt.keys.tokens()[60], prompt.tokens[60]);
+        let build = |pages| Placed { pages, slot: 0 };
+        let original = prompt.admit_prefix(&mut cache, &family, 64, 64, true, None, build)?.placement;
+        family.live.set(Some((0, 42)));
+        assert!(cache.capture_media(&family, SnapshotKind::Prompt, &prompt.keys.tokens()[..64],
+            prompt.keys.spans(), &original, After::default())?);
+        cache.release(&family, &original.pages)?;
+        let compatible = |_: &(), end: usize| end == 64;
+        for filter in [None, Some(&compatible as &dyn Fn(&(), usize) -> bool)] {
+            let hit = prompt.admit_prefix(&mut cache, &family, 72, 80, false, filter, build)?;
+            assert_eq!(hit.resume, 64);
+            let (native, spans) = family.restored_context.take().unwrap();
+            assert_eq!(native, prompt.tokens[..72]);
+            assert_eq!(spans, [span]);
+            cache.release(&family, &hit.placement.pages)?;
+        }
+        assert!(prompt.admit_prefix(&mut cache, &family, 61, 80, false, None, build).is_err());
+        // A failed mark restore must discard the partial binding and retry
+        // cold on the same slot, preserving the image layout for encoding.
+        family.marks.borrow_mut().clear();
+        let mut binds = 0;
+        let cold = prompt.admit_prefix(&mut cache, &family, 72, 80, false, None, |pages| {
+            binds += 1;
+            build(pages)
+        })?;
+        assert_eq!((binds, cold.resume, cold.placement.slot), (2, 0, 0));
+        assert_eq!(family.restored_context.take().unwrap().1, [span]);
+        cache.release(&family, &cold.placement.pages)?;
+        Ok(())
     }
 
     #[test]
@@ -10533,7 +10611,7 @@ mod probed_decode_tests {
         assert_eq!(backend2.abort_calls.get(), 1, "failed admission must call abort_admit exactly once");
         assert_eq!(backend2.free_rings.borrow().len(), 2, "abort_admit must return the prepared ring slot");
 
-        // Phase C: restore failure inside `cache.admit_media` falls back to `admit_cold` with the SAME prepared ring
+        // Phase C: restore failure inside `Prompt::admit_prefix` falls back to `admit_cold` with the SAME prepared ring
         // (`placement` called twice for one `prepare_admit`, zero ring leak, empty ring after fallback!).
         let (tx3, rx3) = mpsc::channel(8);
         let events3 = Rc::new(RefCell::new(Vec::new()));

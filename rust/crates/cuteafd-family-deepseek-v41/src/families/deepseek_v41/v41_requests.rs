@@ -556,7 +556,8 @@ impl<'a> Requests<'a> {
             .expect("validated restored request").history = history;
         Ok(())
     }
-    /// Roll back a drained prefix admission without revoking its identity or images. The
+    /// Roll back a drained prefix admission without revoking its identity.
+    /// A cold retry binds its layout again, including after a failed mark restore. The
     /// prefix engine owns the detached units and releases them after this call succeeds.
     pub fn discard_prefix(&mut self, lease: CacheLease) -> Result<()> {
         let slot = lease_slot(&self.slots, lease)?;
@@ -565,6 +566,10 @@ impl<'a> Requests<'a> {
         self.units.detach(slot);
         let request = self.slots[slot].as_mut().expect("validated prefix request");
         request.history = self.pipeline.new_history()?;
+        if !request.images.is_empty() {
+            self.image_requests -= 1;
+            request.images = RequestImages::default();
+        }
         request.approximate_from = None;
         request.prefill = None;
         request.lookahead = None;

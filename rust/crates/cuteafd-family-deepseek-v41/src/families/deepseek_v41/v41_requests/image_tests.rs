@@ -1,6 +1,6 @@
 use super::*;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use cuteafd_loader_io::{V41Image, V41ImageSpan, V41_IMAGE_TOKEN_ID};
+use cuteafd_loader_io::{V41Image, V41_IMAGE_TOKEN_ID};
 
 #[test]
 #[ignore = "requires CUDA, official checkpoint and mapped Engram tables"]
@@ -37,13 +37,15 @@ fn native_request_image_masks_features_and_history() -> Result<()> {
     let mut expected_features = Vec::new();
     for slot in 0..16 {
         let start = slot % 3 + 1;
-        let image = V41ImageSpan {
+        let image = V41Image::from_rgb(1, 1, &[slot as u8; 3])?;
+        assert_eq!(image.grid().tokens(), 184);
+        let span = cuteafd_core::MediaSpan {
             start,
-            image: V41Image::from_rgb(1, 1, &[slot as u8; 3])?,
+            len: image.grid().tokens(),
+            key: cuteafd_core::ImageKey(*image.identity()).into(),
         };
-        assert_eq!(image.image.grid().tokens(), 184);
         let lease = requests.admit(slot, 100 + slot as u64)?;
-        requests.attach_images(lease, RequestImages::new(&[image])?)?;
+        requests.attach_images(lease, RequestImages::from_media(&[span])?)?;
         let mut tokens = vec![42; 190];
         tokens[start..start + 184].fill(V41_IMAGE_TOKEN_ID);
         let mut mask = vec![false; 190];
