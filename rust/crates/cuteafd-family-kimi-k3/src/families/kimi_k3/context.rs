@@ -1081,6 +1081,49 @@ mod tests {
                     cache.release(&family, &left.units)?;
                     cache.release(&family, &right.units)?;
                 }
+
+                // Complete opposite parity pages together. Immediately read
+                // both via packed decode, without a digest, host copy or
+                // synchronization between acceptance and the peer gathers.
+                let mut follow = Vec::new();
+                for verify in [false, true] {
+                    engine.reset_cold_state()?;
+                    let mut left = cache.admit(&family, &tokens, 132, false, build)?.placement;
+                    let mut right = cache.admit(&family, &tokens, 132, false, |units|
+                        super::super::prefix::Placement { slot: 1, ..build(units) })?.placement;
+                    for (p, start) in [(&mut left, 63), (&mut right, 127)] {
+                        engine.prefill_packed(&mut [(&mut *p, &tokens[..start])], cache.pool(), &mut |_, _| Ok(Ok(())))?
+                            .pop().context("missing parity prefill")??;
+                        if !verify {
+                            for i in start..=start + 1 {
+                                let logits = backend.verify_device(&mut [(&mut *p, &tokens[i..=i])],
+                                    false, cache.pool())?.context("missing plain decode")?;
+                                if i > start {
+                                    follow.extend(logits.to_host(engine.library())?.into_iter().map(f32::to_bits));
+                                }
+                            }
+                        }
+                    }
+                    if verify {
+                        let a = &tokens[63..64];
+                        let b = &tokens[127..128];
+                        backend.verify_device(&mut [(&mut left, a), (&mut right, b)], true, cache.pool())?;
+                        left.len += 1;
+                        right.len += 1;
+                        backend.accept(&mut [
+                            Verified { placement: &mut left, seq: &mut DraftState::default(), start: 63, history: (),
+                                rows: a, first_row: 0, kept: Some((1, 0)), finished: false, neural: false },
+                            Verified { placement: &mut right, seq: &mut DraftState::default(), start: 127, history: (),
+                                rows: b, first_row: 1, kept: Some((1, 0)), finished: false, neural: false },
+                        ], true)?;
+                        let logits = backend.verify_device(&mut [(&mut left, &tokens[64..65]),
+                            (&mut right, &tokens[128..129])], false, cache.pool())?.context("missing post-seal logits")?;
+                        assert!(logits.to_host(engine.library())?.into_iter().map(f32::to_bits)
+                            .eq(follow.iter().copied()), "Kimi peer read stale accepted pages");
+                    }
+                    cache.release(&family, &left.units)?;
+                    cache.release(&family, &right.units)?;
+                }
             }
             Ok(())
         })

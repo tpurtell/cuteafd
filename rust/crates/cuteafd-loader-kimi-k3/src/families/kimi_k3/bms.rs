@@ -56,7 +56,7 @@ impl KimiBmsOwners {
                 for phase in ["before", "after"] {
                     for part in ["logical", "physical"] {
                         // A packed decode has one independent writable page
-                        // per row. The paired writer indexes bank zero by member.
+                        // per row. The paired writer indexes bank zero by first row.
                         let extent = if bank == 0 && phase == "after" { commit.max(decode_rows * 4) }
                             else { commit };
                         operands.push((format!("commit.{phase}.{part}.{bank}"), extent));

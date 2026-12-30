@@ -821,7 +821,9 @@ impl<'a> Engine<'a> {
             slot: placement.slot, start: placement.len, rows: tokens.len(), pages: &placement.units,
         }).collect::<Vec<_>>();
         let paired_batch = paired && sequences.len() > 1;
-        if paired_batch {
+        // Preflight singleton and packed decode alike. A multi-unit prefill
+        // may exceed the row descriptor capacity and validates per unit.
+        if paired && self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Decode {
             super::device::validate_sequence_pages_with_limit(&metadata, geometry.decode_rows, geometry.slots,
                 geometry.max_context, geometry.decode_rows, pool)?;
         }

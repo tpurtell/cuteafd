@@ -1,6 +1,6 @@
 //! Private ContextSplit prefill, batched decode and verify on the two admitted rank streams.
 use super::*;
-use super::super::{bms::{ContextUnit as Plan, ContextWriter, ParityBinding, RankUnit, WriterInputs, WriterProjection},
+use super::super::{bms::{plan_commit, proposal, ContextUnit as Plan, ContextWriter, ParityBinding, RankUnit, WriterInputs, WriterProjection},
     mla::CacheBank};
 use crate::shared::{memory::{BmsOwner, device::Event}, prefill_pipeline::Unit};
 use cuteafd_ffi::{KimiMlaBatch as Batch, programs::Scalar};
@@ -236,17 +236,11 @@ impl<'a> Pair<'a> {
             self.ranks[r].read(&local[r], batches[r])?;
             local[r].mla_output(layer, batches[r])
         }) }?;
-        if speculative {
-            // Later MLA layers reuse gathered scratch. Retain only proposed
-            // records, in layer order, on the parity owner's producer stream.
-            let logical = plan.rows().start / PAGE;
-            let owner = logical % 2;
-            let rank = &self.ranks[owner];
-            let dst = rank.proposed(layer, first_row.unwrap_or(0), rows)?;
-            let offset = logical * rank.plan.layout.page_bytes(64, PAGE)
-                + plan.rows().start % PAGE * rank.plan.layout.record_bytes();
-            let src = view(inputs[owner].gathered, offset, dst.bytes)?;
-            let stream = streams[owner];
+        if let Some(save) = proposal(self.ranks[0].plan.layout, speculative, plan.rows(), first_row.unwrap_or(0))? {
+            let rank = &self.ranks[save.owner];
+            let dst = rank.proposed(layer, &save.replay)?;
+            let src = view(inputs[save.owner].gathered, save.gathered_offset, dst.bytes)?;
+            let stream = streams[save.owner];
             // SAFETY: the pair and lane retain non-overlapping device storage
             // through drain. A pending verify excludes any subsequent step.
             stream.device.run(|| unsafe { stream.device.library.copy_d2d_async(dst, src, dst.bytes, stream.raw) })?;
@@ -259,34 +253,23 @@ impl<'a> Pair<'a> {
     /// which the next writer overwrites before any reader can observe them.
     pub(in crate::families::kimi_k3) fn commit(&self, local: &[LocalLane<'a>],
         accepted: &[super::super::state::Accepted<'_>]) -> Result<()> {
-        let mut seals = [Vec::new(), Vec::new()];
+        let plans = plan_commit(self.ranks.each_ref().map(|rank| &rank.plan), accepted)?;
         let mut copies = [Vec::new(), Vec::new()];
-        // Plan all retained spans before changing either compact bank. Never
-        // renumber first_row after cancellation or a discarded selection.
-        for sequence in accepted {
-            let Some(keep) = sequence.kept else { continue; };
-            let start = sequence.start;
-            let logical = start / PAGE;
-            let placement = sequence.placement;
-            let page = *placement.units.get(logical).context("Kimi BMS commit page")?;
-            let owner = logical % 2;
-            let rank = &self.ranks[owner];
-            ensure!(rank.cache.owns_page(page) && (1..=sequence.rows.len()).contains(&keep)
-                && sequence.rows.len() <= cuteafd_core::max_verify_drafts(start) + 1
-                && placement.len == start + keep, "Kimi BMS commit outside provisional page");
-            seals[owner].extend(crate::shared::bms_seal::commit_seals(i32::try_from(placement.slot)?,
-                &placement.units, PAGE, start, placement.len)?);
+        // Resolve every buffer before changing either compact bank.
+        for (owner, (rank, plan)) in self.ranks.iter().zip(&plans).enumerate() {
             rank.cache.check_reader(0, local[owner].stream())?;
-            let offset = start % PAGE * rank.plan.layout.record_bytes();
-            for &layer in &rank.plan.layers {
-                let src = rank.proposed(layer, sequence.first_row, keep)?;
-                let full = rank.cache.page(layer, page as usize, PAGE)?;
-                let dst = view(full, offset, src.bytes)?;
-                let end = offset + src.bytes;
-                copies[owner].push((src, dst, view(full, end, full.bytes - end)?));
+            for copy in &plan.copies {
+                ensure!(rank.cache.owns_page(copy.page), "Kimi BMS commit page owner changed");
+                for &layer in &rank.plan.layers {
+                    let src = rank.proposed(layer, &copy.replay)?;
+                    let full = rank.cache.page(layer, copy.page as usize, PAGE)?;
+                    let dst = view(full, copy.offset, src.bytes)?;
+                    let end = copy.offset + src.bytes;
+                    copies[owner].push((src, dst, view(full, end, full.bytes - end)?));
+                }
             }
         }
-        for (owner, rank) in self.ranks.iter().enumerate() {
+        for (owner, (rank, plan)) in self.ranks.iter().zip(&plans).enumerate() {
             let stream = local[owner].stream();
             stream.device.run(|| {
                 for &(src, dst, tail) in &copies[owner] {
@@ -299,7 +282,7 @@ impl<'a> Pair<'a> {
                 }
                 Ok(())
             })?;
-            rank.writer.seal_commit(&seals[owner])?;
+            rank.writer.seal_commit(&plan.seals)?;
         }
         Ok(())
     }
@@ -308,11 +291,11 @@ impl<'a> Pair<'a> {
 const PAGE: usize = cuteafd_core::KV_BMS_SEAL_ROWS;
 
 impl Rank<'_> {
-    fn proposed(&self, layer: usize, first: usize, rows: usize) -> Result<CuteafdDeviceBuffer> {
+    fn proposed(&self, layer: usize, replay: &std::ops::Range<usize>) -> Result<CuteafdDeviceBuffer> {
         let ordinal = self.plan.layer_ordinal(layer).context("Kimi BMS provisional layer")?;
-        ensure!(first < PAGE && (1..=PAGE - first).contains(&rows), "Kimi BMS provisional batch rows");
+        ensure!(!replay.is_empty() && replay.end <= PAGE, "Kimi BMS provisional batch rows");
         let record = self.plan.layout.record_bytes();
-        view(self.provisional.buffer, (ordinal * PAGE + first) * record, rows * record)
+        view(self.provisional.buffer, (ordinal * PAGE + replay.start) * record, replay.len() * record)
     }
 
     fn prepare(&self, lane: &LocalLane<'_>, layer: usize, b: Batch, plan: &Plan, first_row: Option<usize>) -> Result<WriterInputs> {

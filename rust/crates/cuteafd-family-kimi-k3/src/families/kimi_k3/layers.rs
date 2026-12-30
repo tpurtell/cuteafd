@@ -5,6 +5,7 @@ use crate::shared::{
     memory::device::{Event, Stream},
     peer_split::{attention::LayerProtocol, hop::{HopLink, HopTicket}, PeerExchange},
 };
+use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention;
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::{placement::FfnMode, placement::Hop, placement::HopPoint, placement::LayerExecutionPlan, placement::LayerMode};
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -311,15 +312,11 @@ impl<'a> Execution<'a> {
             pair.commit(locals, accepted)?;
         }
         for local in locals { local.commit_kda(tables)?; }
-        for (layer, kind) in locals[0].config().attention.iter().enumerate() {
-            if self.bms.is_none() && *kind != cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda { continue; }
-            let mut ready = self.state_ready[layer].borrow_mut();
-            for rank in 0..locals.len() {
-                ready[rank].record(locals[rank].stream())?;
-                self.state_pending[layer][rank].set(true);
-            }
-        }
-        Ok(())
+        verified_events(&locals[0].config().attention, locals.len(), self.bms.is_some(), |layer, rank| {
+            self.state_ready[layer].borrow_mut()[rank].record(locals[rank].stream())?;
+            self.state_pending[layer][rank].set(true);
+            Ok(())
+        })
     }
 
     /// Validate every borrowed link before entering the shared executor. No
@@ -429,6 +426,15 @@ impl Execution<'_> {
     }
 }
 
+fn verified_events(attention: &[KimiAttention], ranks: usize, paired: bool,
+    mut record: impl FnMut(usize, usize) -> Result<()>) -> Result<()> {
+    for (layer, kind) in attention.iter().enumerate() {
+        if !paired && *kind != KimiAttention::Kda { continue; }
+        for rank in 0..ranks { record(layer, rank)?; }
+    }
+    Ok(())
+}
+
 fn join_producers(producers: [*mut c_void; 2], mut record: impl FnMut(usize, *mut c_void) -> Result<()>,
     mut wait: impl FnMut(usize) -> Result<()>) -> Result<()> {
     for (rank, producer) in producers.into_iter().enumerate() { record(rank, producer)?; wait(rank)?; }
@@ -536,6 +542,22 @@ fn validate_streams(streams: &[[(i32, *mut c_void); 2]], devices: [i32; 2]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_bms_pages_publish_both_peer_events_alongside_replay() -> Result<()> {
+        use KimiAttention::{Kda, Mla};
+        let events = |paired| -> Result<_> {
+            let mut seen = Vec::new();
+            verified_events(&[Mla, Kda, Mla], 2, paired, |layer, rank| {
+                seen.push((layer, rank));
+                Ok(())
+            })?;
+            Ok(seen)
+        };
+        assert_eq!(events(false)?, [(1, 0), (1, 1)]);
+        assert_eq!(events(true)?, [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]);
+        Ok(())
+    }
 
     #[test]
     fn core_exchange_prepares_both_ranks_before_submission() -> Result<()> {
