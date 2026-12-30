@@ -1,4 +1,4 @@
-"""Prepare the first unscored legacy input for Flash from first-party source text."""
+"""Prepare the first unscored legacy input for Flash or Nano from first-party source text."""
 from pathlib import Path
 import argparse
 import hashlib
@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python/reference"))
 from checkpoint_tokenizer import load_tokenizer
-from families.nemochonk.sources import CHECKPOINT, identity
+from families.nemochonk.sources import identity
 from fidelity_generation import token_ids
 from fidelity_windows import SET_SCHEMA, bucket, canonical, set_hash, validate_public_text, validate_set
 
@@ -25,8 +25,8 @@ def legacy(snapshot):
     windows = [{"id": name, "block": "E", "bucket": bucket(start), "tokens": ids[:start + 512],
                 "roles": ["ctx"] * (start + 512), "score_from": start, "provenance": source}
                for name, start in (("legacy", 1), ("legacy_prefix_context", 128))]
-    panel = {"schema": SET_SCHEMA, "family": "nemochonk", "model": CHECKPOINT,
-             "checkpoint": CHECKPOINT, "version": "first-legacy-context",
+    panel = {"schema": SET_SCHEMA, "family": "nemochonk", "model": pin["checkpoint"],
+             "checkpoint": pin["checkpoint"], "version": "first-legacy-context",
              "tokenizer_sha256": pin["tokenizer_sha256"], "quick_windows": ["legacy"],
              "generation_arm": {**pin, "text_source": "first_party_context"},
              "reference_snapshot": pin, "windows": windows, "legacy_context_only": True,
