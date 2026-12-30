@@ -1370,7 +1370,7 @@ local experts and the original core. The [Flash qualification recipes](models/ne
 use the original core and two Sparks with one RTX (min) or two RTX (max).
 `CONCURRENCY` accepts 1–64 and `DECODE_ROWS` accepts 64 or 128.
 `GQA_KV_CACHE` defaults to `fp8` and `DRAFT_KV_CACHE` to `bf16`. Both
-accept `fp8` and `bf16`. Keep `PREFIX_PARTIAL=off`. `SPECULATOR=auto`
+accept `fp8`, `bf16` and `i8`. Keep `PREFIX_PARTIAL=off`. `SPECULATOR=auto`
 uses native MTP when present, with `SPECULATOR_DEPTH` from 1 to 3.
 
 ### Amazon Ergo

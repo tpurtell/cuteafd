@@ -4497,6 +4497,10 @@ fi
 if [[ $family == nemochonk ]]; then
   release_kv_cache nemochonk_kv GQA_KV_CACHE
   release_kv_cache nemochonk_draft_kv DRAFT_KV_CACHE
+  if [[ "$nemochonk_kv" == i8 || ( "$nemochonk_draft_kv" == i8 && "$speculator" != off ) ]]; then
+    RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check \
+      "GQA_KV_CACHE=$nemochonk_kv" "DRAFT_KV_CACHE=$nemochonk_draft_kv" "DECODE_ROWS=${decode_rows:-auto}"
+  fi
   family_args+=(--gqa-kv-cache "$nemochonk_kv" --draft-kv-cache "$nemochonk_draft_kv")
 fi
 if [[ -n "$exact_routed_name" ]]; then

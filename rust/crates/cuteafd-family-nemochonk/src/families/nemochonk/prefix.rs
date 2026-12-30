@@ -1027,8 +1027,10 @@ mod tests {
         for (cfg, gpus, dsa_kv) in [
             (&splits[0], 1usize, GqaRowServingLayout::Fp8),
             (&splits[0], 2usize, GqaRowServingLayout::Fp8),
+            (&splits[0], 2usize, GqaRowServingLayout::I8),
             (&splits[0], 2usize, GqaRowServingLayout::I4m),
             (moved, 2usize, GqaRowServingLayout::Fp8),
+            (moved, 2usize, GqaRowServingLayout::I8),
             (moved, 2usize, GqaRowServingLayout::I4m),
         ] {
             let kv = NemoChonkKvFormats {
@@ -1041,7 +1043,7 @@ mod tests {
             let mut readers = Vec::with_capacity(gpus);
             let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
             // `pages = 3` intentionally exercises non-4KiB-multiple FP8 KV (`3 * 33_792 = 101_376`,
-            // `101_376 % 4096 = 3072`) and planar indexer (`3 * 8_448 = 25_344`, `25_344 % 4096 = 768`).
+            // `101_376 % 4096 = 3072`), i8 KV (`3 * 34_816 % 4096 = 2048`) and planar indexer (`3 * 8_448 = 25_344`, `25_344 % 4096 = 768`).
             let pages = 3usize;
             for rank in 0..gpus {
                 let device = Device { library: &library, id: rank as i32 };

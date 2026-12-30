@@ -1615,6 +1615,12 @@ if "--resolve-settings-only" in args:
         # every other record is refused unless the fixture says this build serves its K2 lane.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
+        if "gdp" in checkpoint and "hybrid_layer_pattern" in checkpoint and "GQA_KV_CACHE" in named:
+            if os.environ.get("STUB_NO_RECORD_PROGRAMS"):
+                print(f"Error: missing NemoChonk i8 export for {named}", file=sys.stderr)
+                sys.exit(2)
+            print(json.dumps(dict(speculator="off")))
+            sys.exit(0)
         if "EXL3_PREFILL" in named:
             check_exl3_prefill(named["EXL3_PREFILL"])
             check_exl3_decode(named.get("EXL3_DECODE", "auto"))
@@ -7596,6 +7602,20 @@ def test_nemochonk_kv_plan_and_serve_match(tmp_path, extra, target, draft):
     for line in (plan, serve):
         assert _kv_flag(line, "--gqa-kv-cache") == target
         assert _kv_flag(line, "--draft-kv-cache") == draft
+
+
+@pytest.mark.parametrize("key,speculator", [("GQA_KV_CACHE", "off"), ("DRAFT_KV_CACHE", "auto")])
+def test_nemochonk_restart_checks_i8_before_stopping(tmp_path, key, speculator):
+    result = _family_launch_result(
+        tmp_path, _nemochonk_config(), NEMOCHONK_MODEL,
+        NEMOCHONK_KEYS + f"{key}=i8\nSPECULATOR={speculator}\nDECODE_ROWS=128\n",
+        restart=True, extra_env={"STUB_NO_RECORD_PROGRAMS": "1"},
+    )
+    assert result.returncode != 0 and "missing NemoChonk i8 export" in result.stderr, result.stderr
+    assert "'DECODE_ROWS': '128'" in result.stderr
+    probe = next(line for line in result.stderr.splitlines() if "cuteafd-kv-check.config" in line)
+    assert _kv_flag(probe, "--speculator") == speculator
+    _nothing_stopped(result)
 
 
 @pytest.mark.parametrize("key,value", [

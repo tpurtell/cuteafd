@@ -914,12 +914,12 @@ pub fn inventory_program_names(
         );
 
         // 4. NoPE Sparse (/ optional Dense) MQA & KV cache write
-        let sel_modes: &[NemoChonkSelectionMode] = if include_dense_mqa {
-            &[NemoChonkSelectionMode::Sparse, NemoChonkSelectionMode::Dense]
-        } else {
-            &[NemoChonkSelectionMode::Sparse]
-        };
         for &kv_fmt in kv_formats {
+            let sel_modes: &[NemoChonkSelectionMode] = if include_dense_mqa && kv_fmt.integer().is_none() {
+                &[NemoChonkSelectionMode::Sparse, NemoChonkSelectionMode::Dense]
+            } else {
+                &[NemoChonkSelectionMode::Sparse]
+            };
             for slot_dtype in NemoChonkSlotDtype::ALL {
                 insert(
                     NemoChonkMqaDescriptor::kv_write_program_name(
@@ -1755,6 +1755,16 @@ impl NemoChonkMqaDescriptor {
         max_rows: usize,
         live_rows: bool,
     ) -> Result<String> {
+        if self.kv_format.integer().is_some()
+            && (selection != NemoChonkSelectionMode::Sparse
+                || !matches!(self.num_q_heads, 8 | 16 | 32)
+                || self.topk != INDEX_TOPK
+                || !matches!((mode, max_rows),
+                    (NemoChonkMqaMode::Decode, DECODE_ROWS | WIDE_DECODE_ROWS)
+                        | (NemoChonkMqaMode::Prefill, PREFILL_ROWS)))
+        {
+            return Err(NemoChonkError::Invalid("K1 sparse_mqa contract"));
+        }
         if self.kv_format.bms().is_some()
             && (selection != NemoChonkSelectionMode::Sparse
                 || !matches!((mode, max_rows),
@@ -4806,16 +4816,7 @@ impl<'a> NemoChonkSparseMqa<'a> {
         let g = &spec.geometry;
         let store_lse = g["store_lse"].as_bool().unwrap_or(false);
         if desc.kv_format.integer().is_some()
-            && (selection != NemoChonkSelectionMode::Sparse
-                || !matches!(desc.num_q_heads, 8 | 16 | 32)
-                || desc.topk != INDEX_TOPK
-                || g["has_cache_seqlens"] != true
-                || g["store_lse"] != false
-                || !matches!(
-                    (mode, max_rows),
-                    (NemoChonkMqaMode::Decode, DECODE_ROWS | WIDE_DECODE_ROWS)
-                        | (NemoChonkMqaMode::Prefill, PREFILL_ROWS)
-                ))
+            && (g["has_cache_seqlens"] != true || g["store_lse"] != false)
         {
             return Err(NemoChonkError::Invalid("K1 sparse_mqa contract"));
         }
@@ -6257,9 +6258,6 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
 
-    // Generic exporter inventory includes dense readers. K1 has a separate sparse-only worklist.
-    const FLOAT_KV: [NemoChonkKvFormat; 2] = [NemoChonkKvFormat::Bf16, NemoChonkKvFormat::Fp8];
-
     fn make_spec(
         name: String,
         ptrs: Vec<&str>,
@@ -6678,7 +6676,7 @@ mod tests {
             NemoChonkKvFormat::Fp8.page_bytes(0),
             Err(NemoChonkError::Invalid(_))
         ));
-        for fmt in FLOAT_KV {
+        for fmt in [NemoChonkKvFormat::Bf16, NemoChonkKvFormat::Fp8] {
             assert!(matches!(
                 fmt.page_bytes(usize::MAX),
                 Err(NemoChonkError::Overflow(_))
@@ -6754,7 +6752,7 @@ mod tests {
     fn program_inventory_matches_python_exporter_counts_and_name_limits() {
         let nano_orig = NemoChonkGeometry::NANO
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "original",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6764,7 +6762,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_orig.len(), 104);
+        assert_eq!(nano_orig.len(), 113);
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128"));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128_live"));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n4"));
@@ -6786,7 +6784,7 @@ mod tests {
 
         let nano_all = NemoChonkGeometry::NANO
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "all",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6796,13 +6794,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_all.len(), 146);
+        assert_eq!(nano_all.len(), 155);
         assert!(nano_all.iter().any(|n| n == "nemochonk_mxfp8_k3072_n4096_live"));
         assert!(nano_all.iter().any(|n| n == "nemochonk_wide_residual_read_norm_s3_h3072_mxfp8_live"));
 
         let flash_orig = NemoChonkGeometry::FLASH
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "original",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6814,14 +6812,14 @@ mod tests {
             .unwrap();
         // Flash has 4 more programs than Nano (108 vs 104) because dsa_q_dim=8192 != shared_inter=7168,
         // whereas Nano deduplicates dsa_q_dim=4096 == shared_inter=4096 (2 exact + 2 live).
-        assert_eq!(flash_orig.len(), 108);
+        assert_eq!(flash_orig.len(), 117);
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8_live"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n512_f32"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n512_f32_live"));
         let flash_all = NemoChonkGeometry::FLASH
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "all",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6835,7 +6833,7 @@ mod tests {
 
         let nano2_orig = NemoChonkGeometry::NANO_TP2
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "original",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6845,10 +6843,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_orig.len(), 122);
+        assert_eq!(nano2_orig.len(), 136);
         let nano2_all = NemoChonkGeometry::NANO_TP2
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "all",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6858,11 +6856,11 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_all.len(), 168);
+        assert_eq!(nano2_all.len(), 182);
 
         let flash2_orig = NemoChonkGeometry::FLASH_TP2
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "original",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6872,13 +6870,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(flash2_orig.len(), 134);
+        assert_eq!(flash2_orig.len(), 148);
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_pair_k5632_n128_n8"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_flash_gdp_core_h40_m128_live"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_router_logit_live"));
         assert!(NemoChonkGeometry::FLASH
             .program_names(
-                &FLOAT_KV,
+                &NemoChonkKvFormat::ALL,
                 "fp8-compact",
                 &[DECODE_ROWS, WIDE_DECODE_ROWS],
                 PREFILL_ROWS,
@@ -6891,7 +6889,7 @@ mod tests {
 
         let union_all = inventory_program_names(
             &NemoChonkGeometry::ALL,
-            &FLOAT_KV,
+            &NemoChonkKvFormat::ALL,
             "all",
             &[DECODE_ROWS, WIDE_DECODE_ROWS],
             PREFILL_ROWS,
@@ -6901,7 +6899,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(union_all.len(), 328);
+        assert_eq!(union_all.len(), 347);
         for name in &union_all {
             validate_program_name(name).unwrap();
         }
@@ -7666,12 +7664,14 @@ mod tests {
             "NemoChonk AOT exporter script missing at {}",
             script.display()
         );
+        // Standalone --list enumerates the floating formats. The serving union adds K1.
+        let cli_formats = [NemoChonkKvFormat::Bf16, NemoChonkKvFormat::Fp8];
         let cases: &[(&[&str], Vec<String>)] = &[
             (
                 &["--geometry", "nano", "--core-view", "original", "--list"],
                 NemoChonkGeometry::NANO
                     .program_names(
-                        &FLOAT_KV,
+                        &cli_formats,
                         "original",
                         &[DECODE_ROWS, WIDE_DECODE_ROWS],
                         PREFILL_ROWS,
@@ -7686,7 +7686,7 @@ mod tests {
                 &["--geometry", "nano", "--core-view", "all", "--list"],
                 NemoChonkGeometry::NANO
                     .program_names(
-                        &FLOAT_KV,
+                        &cli_formats,
                         "all",
                         &[DECODE_ROWS, WIDE_DECODE_ROWS],
                         PREFILL_ROWS,
@@ -7701,7 +7701,7 @@ mod tests {
                 &["--geometry", "nano2", "--core-view", "all", "--list"],
                 NemoChonkGeometry::NANO_TP2
                     .program_names(
-                        &FLOAT_KV,
+                        &cli_formats,
                         "all",
                         &[DECODE_ROWS, WIDE_DECODE_ROWS],
                         PREFILL_ROWS,
@@ -7716,7 +7716,7 @@ mod tests {
                 &["--geometry", "flash", "--core-view", "original", "--list"],
                 NemoChonkGeometry::FLASH
                     .program_names(
-                        &FLOAT_KV,
+                        &cli_formats,
                         "original",
                         &[DECODE_ROWS, WIDE_DECODE_ROWS],
                         PREFILL_ROWS,
@@ -7731,7 +7731,7 @@ mod tests {
                 &["--geometry", "flash2", "--core-view", "original", "--list"],
                 NemoChonkGeometry::FLASH_TP2
                     .program_names(
-                        &FLOAT_KV,
+                        &cli_formats,
                         "original",
                         &[DECODE_ROWS, WIDE_DECODE_ROWS],
                         PREFILL_ROWS,
@@ -7753,7 +7753,7 @@ mod tests {
                 ],
                 inventory_program_names(
                     &NemoChonkGeometry::ALL,
-                    &FLOAT_KV,
+                    &cli_formats,
                     "all",
                     &[DECODE_ROWS, WIDE_DECODE_ROWS],
                     PREFILL_ROWS,
@@ -7833,6 +7833,39 @@ mod tests {
             n.starts_with("nemochonk_kv_cache_write_") || n.starts_with("nemochonk_sparse_mqa_")
         })
         .collect()
+    }
+
+    #[test]
+    fn serving_inventory_matches_exporter_and_never_names_dense_k1() {
+        use NemoChonkMqaMode::{Decode, Prefill};
+        use NemoChonkSelectionMode::{Dense, Sparse};
+        for fmt in PLAIN_K1 {
+            let desc = NemoChonkMqaDescriptor::new(16, fmt, PAGE_SIZE, INDEX_TOPK).unwrap();
+            for (mode, selection, rows) in [(Decode, Dense, 64), (Prefill, Dense, PREFILL_ROWS),
+                (Decode, Sparse, 96), (Prefill, Sparse, 64)] {
+                assert!(desc.attention_program_name(mode, selection, rows, false).is_err());
+            }
+        }
+        let inventory = |dense| inventory_program_names(
+            &NemoChonkGeometry::ALL, &NemoChonkKvFormat::ALL, "original",
+            &[DECODE_ROWS, WIDE_DECODE_ROWS], PREFILL_ROWS, false, true, false, dense,
+        ).unwrap();
+        let dense = inventory(true);
+        assert!(dense.iter().any(|n| n.contains("dense_mqa_fp8_")));
+        assert!(!dense.iter().any(|n| n.contains("dense_mqa_i8_")));
+        // Resolve names without importing the GPU compiler factories.
+        let output = std::process::Command::new("python3")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot"))
+            .args(["-B", "-c", r#"
+import functools
+import export_b12x_nemochonk_aot as exporter
+exporter.factory_for_descriptor = lambda d: functools.partial(dict, **d.params)
+for family, suffix, *_ in exporter.serving_programs(("nano", "nano2", "flash", "flash2")):
+    print(f"{family}_{suffix}")
+"#])
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(inventory(false), String::from_utf8(output.stdout).unwrap().lines().collect::<Vec<_>>());
     }
 
     #[test]

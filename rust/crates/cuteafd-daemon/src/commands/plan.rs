@@ -409,6 +409,32 @@ fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<
     bms_plan::validate_manifest(&candidate,Some(&manifest),&bms_plan::pinned_revision()?)
 }
 
+/// Before a restart, require the exact i8 symbols for the selected heads, rows and active caches.
+/// TP2 assigns whole attention layers to a rank, so both ranks use the checkpoint's full head count.
+fn check_nemochonk_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+    use cuteafd_loader_nemochonk::families::nemochonk::NemoChonkConfig;
+    let target = args.kv.nemochonk.dsa == GqaRowServingLayout::I8;
+    let draft = args.speculator == "mtp" && args.native_mtp_layers > 0
+        && args.kv.nemochonk.draft == GqaPlaneKvLayout::I8;
+    if !target && !draft {
+        return Ok(());
+    }
+    let cfg = NemoChonkConfig::from_params(config)?;
+    let rows = args.decode_rows.as_option().unwrap_or(cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS);
+    let required = crate::families::nemochonk::programs::i8_program_names(cfg.n_heads, rows as usize, target)?;
+    let path = args.workspace_manifest.as_deref()
+        .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let manifest: serde_json::Value = cuteafd_loader_io::read_json_file(path)
+        .with_context(|| format!("NemoChonk i8 KV requires the coordinator manifest {}", path.display()))?;
+    let programs = manifest["programs"].as_array().context("invalid NemoChonk program manifest")?;
+    for name in required {
+        anyhow::ensure!(programs.iter().any(|p| p["name"] == name),
+            "NemoChonk i8 KV requires missing coordinator export {name} in {}", path.display());
+    }
+    Ok(())
+}
+
 /// [`check_record_programs`] for a GLM Flash launch.
 fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::Path,
     manifest: Option<&std::path::Path>) -> Result<()> {
@@ -1965,6 +1991,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     args.fitq_prefill.check_selected(&snapshot, family, codebook, view.as_ref().and_then(|v| v.declared_view()))?;
     args.fitq_decode.check_checkpoint(&snapshot, family, codebook)?;
     if args.resolve_settings_only {
+        if family == "nemochonk" { check_nemochonk_record(&args, &family_config)?; }
         if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if matches!(family, "glm5" | "mistral_large4") {
@@ -3565,6 +3592,51 @@ mod tests {
             resolve_family_config(&mut request, "nemochonk", &cfg).unwrap();
             assert_eq!(request.host_cache_bytes, want);
         }
+    }
+
+    #[test]
+    fn nemochonk_i8_restart_requires_only_active_exports() {
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            nano_params_json, write_consolidated_snapshot,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        write_consolidated_snapshot(dir.path(), &nano_params_json());
+        let config = dir.path().join("test.config");
+        let manifest = dir.path().join("PROGRAMS.json");
+        let check = |speculator: &str, launch: &str| {
+            std::fs::write(&config, launch).unwrap();
+            let mut req = args(dir.path(), 0, false);
+            req.config = Some(config.clone());
+            req.workspace_manifest = Some(manifest.clone());
+            req.layout = false;
+            req.resolve_settings_only = true;
+            req.speculator = speculator.into();
+            run_plan(req).map_err(|e| format!("{e:#}"))
+        };
+        let draft = "DRAFT_KV_CACHE=i8\n";
+        let target = "GQA_KV_CACHE=i8\n";
+        check("off", draft).unwrap();
+        check("auto", "").unwrap();
+        assert!(check("auto", draft).unwrap_err().contains("PROGRAMS.json"));
+        let install = |names: &[&str]| {
+            let entries = names.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>();
+            std::fs::write(&manifest, serde_json::json!({"programs": entries}).to_string()).unwrap();
+        };
+        let write = "nemochonk_kv_cache_write_i8_p64_i64";
+        let decode = "nemochonk_sparse_mqa_i8_decode_h16_m64";
+        let prefill = "nemochonk_sparse_mqa_i8_prefill_h16_m4096";
+        install(&[]);
+        assert!(check("off", target).unwrap_err().contains(write));
+        install(&[write, decode]);
+        check("mtp", draft).unwrap();
+        assert!(check("off", target).unwrap_err().contains(prefill));
+        install(&[write, decode, prefill]);
+        check("auto", "GQA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\n").unwrap();
+        let wide = "GQA_KV_CACHE=i8\nDECODE_ROWS=128\n";
+        let wide_decode = "nemochonk_sparse_mqa_i8_decode_h16_m128";
+        assert!(check("off", wide).unwrap_err().contains(wide_decode));
+        install(&[write, wide_decode, prefill]);
+        check("off", wide).unwrap();
     }
 
     #[test]

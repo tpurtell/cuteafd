@@ -1009,6 +1009,8 @@ pub(super) fn with_runtime<T>(
             missing.len(),
             missing.join(", ")
         );
+        devices[rank].run(|| programs::check_dsa_kv(&progs[rank], cfg, &resolved, rank))
+            .with_context(|| format!("NemoChonk target KV on rank {rank}"))?;
     }
 
     if drafting {

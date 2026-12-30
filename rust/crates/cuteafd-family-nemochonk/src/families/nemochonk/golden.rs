@@ -3027,7 +3027,7 @@ mod tests {
                 && resolved.concurrency >= 2 && resolved.context >= 2200,
             "expected text-only model with two cache slots and a 2200-token window"
         );
-        // Only these ignored tests override public resolution for integer KV.
+        // Only four-bit test layouts override public KV resolution.
         if matches!(mode, KvMode::Flash { .. } | KvMode::I8Draft { flash: true, .. }) {
             ensure!(cfg.n_heads == 32 && args.peers.len() == 2 && resolved.ranks() == 1,
                 "Flash requires TP1 and two Spark workers");
@@ -3053,12 +3053,12 @@ mod tests {
                     ensure!(super::super::programs::NANO_I8_DRAFT_TARGETS.contains(&layout),
                         "expected FP8 or K1 Nano target");
                 }
-                resolved.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
+                ensure!(resolved.kv.draft == cuteafd_core::GqaPlaneKvLayout::I8, "use --draft-kv-cache i8");
                 hosted
             }
         };
-        if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8) {
-            ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
+        if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8 | GqaRowServingLayout::I8) {
+            ensure!(resolved.kv.dsa == layout, "use --gqa-kv-cache {}", layout.label());
         } else {
             resolved.kv.dsa = layout;
         }
