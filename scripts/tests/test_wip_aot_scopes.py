@@ -1774,6 +1774,29 @@ def _ling33_fitq2_snapshot(
     return root
 
 
+def test_only_ling33_may_have_exact_matrices_with_block_scales(tmp_path: Path) -> None:
+    """#1666: `exact_block_float` changes no scope of Ling-3.3. Any other feature, and the flag in another family, is refused."""
+    wip = _load_module("wip_aot_scopes_block_float", SCRIPT)
+    ling = _ling33_fitq2_snapshot(tmp_path / "ling33", ("fq4",))
+    qwen = _write_fitq2_snapshot(tmp_path / "qwen4", family="qwen4_moe", routed_codes=("fq4",))
+    nemo = _write_fitq2_snapshot(tmp_path / "nemochonk", family="nemochonk", routed_codes=("fq4",))
+
+    def scopes(snapshot, features):
+        path = snapshot / "fitq_manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["meta"]["required_features"] = features
+        path.write_text(json.dumps(manifest))
+        return wip.config_scopes({"MODEL_ID": str(snapshot), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
+
+    family, plain = scopes(ling, [])
+    assert family == "ling33"
+    assert scopes(ling, ["exact_block_float"]) == (family, plain)
+    for snapshot, features in ((ling, ["ragged_expert_intermediate"]), (ling, ["exact_block_float", "future"]),
+                               (ling, "exact_block_float"), (qwen, ["exact_block_float"]), (nemo, ["exact_block_float"])):
+        with pytest.raises(ValueError, match="unsupported FITQ required_features"):
+            scopes(snapshot, features)
+
+
 def test_ling33_published_qualification_scopes_without_local_weights(monkeypatch) -> None:
     release = _load_module("release_ling33_fitq", ROOT / "scripts/build/release-scope.py")
     wip = release.scopes_module(ROOT)
