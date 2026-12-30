@@ -5,7 +5,7 @@
 //! - Pre-attention shortcut (Nano `shortcut_moe=true`): `shortcut = residual` (saved BEFORE
 //!   attention residual add; never aliased post-attention!).
 //! - Attention: `attn_out = DSA_Sparse_MQA(rmsnorm(residual, attention_norm))` (NoPE, topk=2048,
-//!   132 B planar FP8 indexer cache, `bf16` or `fp8` draft KV cache).
+//!   132 B planar FP8 indexer cache, `bf16`, `fp8` or `i8` draft KV cache).
 //! - Post-attention: `residual += attn_out; ffn_in = rmsnorm(residual, ffn_norm)`.
 //! - LatentMoE (`shared::latent_moe::run_latent_moe_layer` over `mtp_layers.0.experts.*`):
 //!   `routed_in = rmsnorm(shortcut, shortcut_moe_pre_norm)` when `shortcut_moe=true` else `ffn_in`,

@@ -75,7 +75,7 @@ family_kv_caches() {
     ling33) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     # The rings of the DFlash2 drafter are windowed planes (no i4).
     lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16 fp8' ;;
+    nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8' 'DRAFT_KV_CACHE bf16 fp8 i8' ;;
   esac
 }
 # MLA records with no RoPE key (NoPE): MLA_KV_CACHE names no RoPE component.

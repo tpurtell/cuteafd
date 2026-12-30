@@ -1803,6 +1803,26 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         ok.hints
     );
 
+    for (dsa, draft) in [
+        (GqaRowServingLayout::I8, GqaPlaneKvLayout::Bf16),
+        (GqaRowServingLayout::Fp8, GqaPlaneKvLayout::I8),
+        (GqaRowServingLayout::I8, GqaPlaneKvLayout::I8),
+    ] {
+        let mut opts = serveable_opts();
+        let layout = opts.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 3;
+        layout.nemochonk_kv = NemoChonkKvFormats { dsa, draft };
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(report.native_serving_admitted && report.wip_launchable(), "{:?}", report.hints);
+        assert_named_owners_zero_other(&report, "Flash K1");
+        for area in ["fidelity", "prefix_cache", "lossless_speculation"] {
+            let cell = &report.unqualified_work_warnings.iter().find(|w| w.area == area).unwrap().cell;
+            for key in [format!("kv={}", dsa.label()), format!("draft-kv={}", draft.label())] {
+                assert!(cell.split('/').any(|field| field == key), "missing {key} in {cell}");
+            }
+        }
+    }
+
     let nano_dir = tempfile::tempdir().unwrap();
     write_consolidated_snapshot(nano_dir.path(), &nano_params_json());
     let nano = BudgetedPlanInput::open_with_families(nano_dir.path(), crate::FAMILIES).unwrap();
@@ -1837,12 +1857,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             }),
         ),
         (
-            "integer DSA KV i8",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I8;
-            }),
-        ),
-        (
             "integer DSA KV i8:i4",
             Box::new(|o| {
                 o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I8I4;
@@ -1852,12 +1866,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             "integer DSA KV i4",
             Box::new(|o| {
                 o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I4;
-            }),
-        ),
-        (
-            "integer MTP draft KV i8",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().nemochonk_kv.draft = GqaPlaneKvLayout::I8;
             }),
         ),
     ];

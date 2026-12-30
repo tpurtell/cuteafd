@@ -1899,11 +1899,14 @@ pub(super) mod tests {
 
     #[test]
     fn k1_programs_pair_each_writer_with_the_native_sparse_reader() -> Result<()> {
-        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        let args = Cli::try_parse_from([
+            "nemochonk", "--host-cache-bytes", "0", "--mtp", "3",
+            "--gqa-kv-cache", "i8", "--draft-kv-cache", "i8",
+        ])?.args;
         for (cfg, heads, sparks) in [(nano_config(), 16, 0), (options::tests::flash_config(), 32, 2)] {
             let mut resolved = options::resolve(&args, &cfg, true, sparks)?;
-            // Exercise internal binding below the public capability check.
-            resolved.kv.draft = GqaPlaneKvLayout::I8;
+            assert_eq!(resolved.kv.dsa, GqaRowServingLayout::I8);
+            assert_eq!(resolved.kv.draft, GqaPlaneKvLayout::I8);
             let pages = cache::MtpPages::new(&cfg, resolved.kv.draft)?.unwrap();
             assert_eq!(pages.kv_page_bytes(), 544 * 64);
             for (layout, tag, bytes) in [

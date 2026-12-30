@@ -1,6 +1,6 @@
 //! NemoChonk state and cache owners, rankwise, in exact padded layouts (RFC §4.2B).
 //!
-//! K1 integer rows below are sizing-only. Serving supports FP8 and BF16.
+//! Serving supports FP8, BF16 and uniform K1 i8. Four-bit layouts are offline only.
 //!
 //! | Owner (per coordinator rank) | Sized by | Bytes |
 //! |---|---|---|

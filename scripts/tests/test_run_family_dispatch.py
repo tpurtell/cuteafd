@@ -7583,6 +7583,9 @@ def test_nemochonk_tp2_2x_rtx_nano_and_flash_plus_sparks_dispatch(tmp_path):
 @pytest.mark.parametrize("extra,target,draft", [
     ("", "fp8", "bf16"),
     ("GQA_KV_CACHE=bf16:bf16\nDRAFT_KV_CACHE=fp8\n", "bf16", "fp8"),
+    ("GQA_KV_CACHE=i8\n", "i8", "bf16"),
+    ("DRAFT_KV_CACHE=i8\n", "fp8", "i8"),
+    ("GQA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=i8\n", "i8", "i8"),
 ])
 def test_nemochonk_kv_plan_and_serve_match(tmp_path, extra, target, draft):
     result = _nemochonk_launch(tmp_path, extra)
@@ -7596,15 +7599,14 @@ def test_nemochonk_kv_plan_and_serve_match(tmp_path, extra, target, draft):
 
 
 @pytest.mark.parametrize("key,value", [
-    ("GQA_KV_CACHE", "i8"),
     ("GQA_KV_CACHE", "i8:i4"),
     ("GQA_KV_CACHE", "i4"),
     ("GQA_KV_CACHE", "i8:i4m"),
     ("GQA_KV_CACHE", "i4mr"),
-    ("DRAFT_KV_CACHE", "i8"),
+    ("DRAFT_KV_CACHE", "i4"),
     ("DRAFT_KV_CACHE", "i4m"),
 ])
-def test_nemochonk_refuses_integer_kv_before_launch(tmp_path, key, value):
+def test_nemochonk_refuses_four_bit_kv_before_launch(tmp_path, key, value):
     result = _nemochonk_launch(tmp_path, f"{key}={value}\n")
     assert result.returncode == 2, result.stderr
     assert f"{key}={value} is not a nemochonk KV cache format" in result.stderr

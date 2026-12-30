@@ -1364,7 +1364,7 @@ impl Family for NemoChonk {
         if let Err(refusal) = &outcome.capability {
             hints.push(Hint {
                 what: format!("NemoChonk serving capability refusal: {refusal}"),
-                how: "Adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, local host cache, BF16 Spark replies, 1..=3 prefill waves).".into(),
+                how: "Adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16/i8 KV, DECODE_ROWS=64|128, local host cache, BF16 Spark replies, 1..=3 prefill waves).".into(),
             });
         }
         let within_capacity = outcome

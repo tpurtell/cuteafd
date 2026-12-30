@@ -1504,7 +1504,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             resolve_draft_kv_config(args, family, cfg)?;
             args.kv.ergo_draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Fp8 };
         }
-        // NemoChonk native MTP DSA K/V: bf16 (default) or fp8.
+        // NemoChonk native MTP DSA K/V: bf16 (default), fp8 or i8.
         "nemochonk" => {
             let precision = draft_choice
                 .map(str::parse::<KvPrecision>)
@@ -3568,7 +3568,7 @@ mod tests {
     }
 
     #[test]
-    fn nemochonk_kv_cache_resolution_refuses_integer_target_and_draft() {
+    fn nemochonk_kv_cache_resolution_admits_uniform_i8_target_and_draft() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowServingLayout as ServingRow};
         let default = resolved_kv("nemochonk", &[]).unwrap().nemochonk;
         assert_eq!(default.dsa, ServingRow::Fp8);
@@ -3577,23 +3577,24 @@ mod tests {
         for (raw, expected) in [
             ("bf16", ServingRow::Bf16),
             ("fp8", ServingRow::Fp8),
+            ("i8", ServingRow::I8),
         ] {
             let kv = resolved_kv("nemochonk", &[("GQA_KV_CACHE", raw)]).unwrap().nemochonk;
             assert_eq!(kv.dsa, expected, "GQA_KV_CACHE={raw}");
         }
-        for (raw, expected) in [("bf16", Plane::Bf16), ("fp8", Plane::Fp8)] {
+        for (raw, expected) in [("bf16", Plane::Bf16), ("fp8", Plane::Fp8), ("i8", Plane::I8)] {
             let kv = resolved_kv("nemochonk", &[("DRAFT_KV_CACHE", raw)]).unwrap().nemochonk;
             assert_eq!(kv.draft, expected, "DRAFT_KV_CACHE={raw}");
         }
 
-        // K1, BMS layouts and unsupported splits must fail closed at option resolution.
-        for bad_gqa in ["i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
+        // Four-bit and BMS layouts and unsupported splits must fail closed at option resolution.
+        for bad_gqa in ["i8:i4", "i4", "i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
             assert!(
                 resolved_kv("nemochonk", &[("GQA_KV_CACHE", bad_gqa)]).is_err(),
                 "GQA_KV_CACHE={bad_gqa} must fail closed"
             );
         }
-        for bad_draft in ["i8", "i4", "i4m", "i4mr", "i8:i4", "int8"] {
+        for bad_draft in ["i4", "i4m", "i4mr", "i8:i4", "int8"] {
             assert!(
                 resolved_kv("nemochonk", &[("DRAFT_KV_CACHE", bad_draft)]).is_err(),
                 "DRAFT_KV_CACHE={bad_draft} must fail closed"
