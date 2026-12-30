@@ -3605,6 +3605,9 @@ mod tests {
             }
             drop(experts);
             if programs.prefill == int8 {
+                // No other test of this crate sends masked waves, so the process-wide counters are this test's alone.
+                let decode_hits = || crate::shared::experts::cache::route_observer::CACHE_STATS.snapshot();
+                let before = decode_hits();
                 for (split, online) in [(false, false), (true, false), (true, true)] {
                     let label = format!("split={split} online={online}");
                     let mut cache = cache.clone();
@@ -3789,6 +3792,7 @@ mod tests {
                     step(&mut experts)?;
                     wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, after failures"))?;
                 }
+                assert_eq!(decode_hits(), before, "split prefill waves count in decode's hit rate");
             }
 
             workspace.policy.c6_decode = true;
