@@ -1265,10 +1265,15 @@ __global__ void __launch_bounds__(256, 1) k_flash_attn_fp8_e4m3_tc_d128(
 
             pvmax_top = quad_allreduce_max(pvmax_top);
             pvmax_bot = quad_allreduce_max(pvmax_bot);
-            const float p_scale_top = pvmax_top * (1.0f / 448.0f);
-            const float p_scale_bot = pvmax_bot * (1.0f / 448.0f);
-            const float inv_ps_top = (pvmax_top > 0.0f) ? (448.0f / pvmax_top) : 0.0f;
-            const float inv_ps_bot = (pvmax_bot > 0.0f) ? (448.0f / pvmax_bot) : 0.0f;
+            // Guard against subnormal/tiny pvmax (< 448 / FLT_MAX ~= 1.32e-36) where
+            // `448.0f / pvmax` overflows to +inf and `0.0f * +inf` poisons FP8 `pa` with NaN.
+            constexpr float kMinPvMax = 1e-35f;
+            const bool has_pv_top = (pvmax_top >= kMinPvMax);
+            const bool has_pv_bot = (pvmax_bot >= kMinPvMax);
+            const float p_scale_top = has_pv_top ? (pvmax_top * (1.0f / 448.0f)) : 0.0f;
+            const float p_scale_bot = has_pv_bot ? (pvmax_bot * (1.0f / 448.0f)) : 0.0f;
+            const float inv_ps_top = has_pv_top ? (448.0f / pvmax_top) : 0.0f;
+            const float inv_ps_bot = has_pv_bot ? (448.0f / pvmax_bot) : 0.0f;
 
             uint16_t qt[8], qb[8];
             #pragma unroll
