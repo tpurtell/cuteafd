@@ -3207,6 +3207,146 @@ mod tests {
         }
     }
 
+    /// Expert paging mounts and runs partial layers with the resolved programs: INT8 decode by default, 16 bits when
+    /// asked. INT8 prefill never launches on a partial layer, and C6 decode has no NemoChonk program.
+    #[test]
+    fn partial_fitq2_layers_run_the_resolved_decode_programs_and_never_int8_prefill() -> Result<()> {
+        // The expert geometry belongs to the process, so the test runs in its own.
+        const CHILD: &str = "CUTEAFD_NEMOCHONK_PARTIAL_PROGRAMS_CHILD";
+        const RAN: &str = "partial layers ran INT8 and 16-bit decode";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "families::nemochonk::experts::tests::partial_fitq2_layers_run_the_resolved_decode_programs_and_never_int8_prefill", "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN),
+                "child failed: {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
+        use crate::shared::memory::device::Stream;
+        use cuteafd_core::expert_cache::{ExpertSwapBoundary, StartupFillPlan};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::Fitq2Catalog,
+            placement::families::nemochonk as recipe,
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::{plan_partial_routed_layer_staging, rank_arena_layout},
+            placement::expert_cache::Fitq2SplitWorkSizing,
+            plan::checkpoint::{CheckpointView, CoreView},
+        };
+        use sha2::{Digest, Sha256};
+
+        const ROWS: usize = 64;
+        let fixture = Fixture::build_for_tests()?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts::default(),
+            &sha,
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let geometry = recipe::geometry(&cfg);
+        cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 4 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let order = ExpertTileOrder::InputMajor;
+        let sublayer = cfg.blocks[cfg.moe_blocks()[0]].mixer_sublayer;
+        let residents: Vec<usize> = (0..4).collect();
+        let staging = plan_partial_routed_layer_staging(
+            &view, &format!("layers.{sublayer}"), 1, 0, false, false, order, &residents,
+        )?;
+        assert!(staging.is_partial_residency() && !staging.gated);
+        let cache = Fitq2PartialCacheAdmission {
+            plan: StartupFillPlan {
+                boundary: ExpertSwapBoundary::Static,
+                pinned_layer_count: 0,
+                cached_remote_layer_count: 1,
+                cached_expert_count: residents.len(),
+                fill_order: vec![sublayer],
+                layers: Vec::new(),
+                planar_pools: Default::default(),
+                ledger: Default::default(),
+            },
+            arena_layout: rank_arena_layout(0, "fitq2", &[&staging])?,
+            rtx_layers: vec![(sublayer, staging)],
+            partial_layer_ids: vec![sublayer],
+            workspace_rows: ROWS,
+            card_workspace: [0; 2],
+            card_scratch: Vec::new(),
+            split: Fitq2SplitWorkSizing::compute(
+                ROWS, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, 1,
+            )?,
+            online: None,
+            reference_off_onboard_layers: 0,
+            reference_off_arena_bytes: 0,
+        };
+        let int8 = fitq_prefill::Policy::Int8;
+        for (programs, export) in [
+            (RoutedPrograms { prefill: int8, decode: int8, c6_decode: false }, "m64-a8-decode"),
+            (RoutedPrograms::from(fitq_prefill::Policy::Exact), "m80"),
+        ] {
+            let package = tempfile::tempdir_in(fixture.directory())?;
+            let root = package.path().join("rtx-tp1");
+            write_slot_programs(&root, geometry, 1, catalog.routed.class, order, programs, false, ROWS)?;
+            let directories: Vec<_> = programs
+                .capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), ROWS)?
+                .into_iter()
+                .map(|capacity| root.join(programs.export(capacity)))
+                .collect();
+            assert!(directories.iter().any(|d| d.ends_with(export)), "{export}: {directories:?}");
+            let modules = install_cpu_slot_modules(&directories, geometry, 1, catalog.routed.class, 4)?;
+            let mut workspace = RoutedExperts::plan_trunk_fitq2_workspace(
+                &root, geometry, 1, ROWS, programs, order,
+            )?;
+            let mut experts = RoutedExperts::load_trunk_fitq2_partial(
+                device, &cfg, &catalog, &view, geometry, &root, &cache, workspace, 1 << 30, None,
+            )?;
+            let latent = Allocation::new(device, ROWS * cfg.moe.expert_latent_dim * 2, Tag::workspace("test"))?;
+            let out = Allocation::new(device, ROWS * cfg.moe.expert_latent_dim * 2, Tag::workspace("test"))?;
+            let ids = Allocation::new(device, ROWS * cfg.moe.num_experts_per_tok * 4, Tag::workspace("test"))?;
+            let weights = Allocation::new(device, ROWS * cfg.moe.num_experts_per_tok * 4, Tag::workspace("test"))?;
+            let stream = Stream::new(device)?;
+            // SAFETY: live device buffers for `ROWS` rows on an idle stream.
+            device.run(|| unsafe {
+                experts.enqueue_routed(UsagePhase::Decode, sublayer, ROWS, latent.buffer, ids.buffer,
+                    weights.buffer, out.buffer, stream.raw)
+            })?;
+            stream.drain()?;
+            let launched = modules.iter().zip(&directories)
+                .filter(|(module, _)| Fixture::take_exl3_launches(module).is_ok_and(|l| !l.is_empty()))
+                .map(|(_, directory)| directory.clone())
+                .collect::<Vec<_>>();
+            assert!(launched.len() == 1 && launched[0].ends_with(export), "{export}: launched {launched:?}");
+            drop(experts);
+
+            workspace.policy.c6_decode = true;
+            let refused = RoutedExperts::load_trunk_fitq2_partial(
+                device, &cfg, &catalog, &view, geometry, &root, &cache, workspace, 1 << 30, None,
+            )
+            .err()
+            .expect("C6 decode on partial layers");
+            assert!(refused.to_string().contains("no C6 decode program"), "{refused:#}");
+        }
+        println!("{RAN}");
+        Ok(())
+    }
+
     #[test]
     fn fitq2_native_ungated_routed_streaming_host_and_device_arena_parity_and_double_staging_guard()
     -> Result<()> {
