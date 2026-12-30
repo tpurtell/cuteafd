@@ -299,7 +299,8 @@ pub fn run(run: &Run, routes: &[Step]) -> Outcome {
         let next = routes.get(index + 1).map_or(now, |next| next.at_ns);
         let started = residency.take(now, next);
         outcome.swaps.extend(&started);
-        moving.extend(started);
+        // A transfer can't start before it is handed out, whatever credit the port has.
+        moving.extend(started.into_iter().map(|swap| Swap { start_ns: swap.start_ns.max(now), ..swap }));
         let changed = match run.share {
             Sharing::All => 0,
             Sharing::Loop => share.step(now, step.requests, residency.window(), &layers).len(),

@@ -130,6 +130,8 @@ impl Share {
         }
         let layer = &mut self.layers[wave.layer];
         layer.timed_ns = self.running_ns;
+        // Waves from before the last swap or change of share count too: in the simulation it was no better to drop
+        // those of an old share, and up to 10 % slower to start afresh with every swap, as swaps come all the time.
         layer.waves.push(sample);
     }
 

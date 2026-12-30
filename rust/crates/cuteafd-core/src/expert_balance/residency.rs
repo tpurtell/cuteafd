@@ -109,7 +109,8 @@ impl Residency {
             let by_use = |a: usize, b: usize| window.uses[a].total_cmp(&window.uses[b]);
             let by_pool = |a: usize, b: usize| layer.experts[a].pool.cmp(&layer.experts[b].pool);
             residents.sort_by(|&a, &b| by_pool(a, b).then(by_use(a, b)));
-            newcomers.retain(|&expert| window.uses[expert] > 0.0);
+            // Without a copy on the Sparks there is nothing to transfer from.
+            newcomers.retain(|&expert| window.uses[expert] > 0.0 && contains(layers[index].on_sparks, expert));
             newcomers.sort_by(|&a, &b| by_pool(a, b).then(by_use(b, a)));
             // Variance of a count over the window, at least that of a single use.
             let variance = |uses: f64| (uses * (1.0 - (uses / window.waves).min(1.0))).max(1.0);

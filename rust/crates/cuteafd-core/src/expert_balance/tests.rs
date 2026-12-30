@@ -318,6 +318,8 @@ fn residency_swaps_within_a_pool_and_keeps_experts_the_sparks_do_not_hold() {
     let mut swaps = plan(&mut residency, 4 * SECOND_NS, &on_sparks);
     swaps.sort_unstable();
     assert_eq!(swaps, [(40, 3), (42, 4)], "0 to 2 have no copy on the Sparks");
+    let on_sparks = set((3..5).chain(6..40).chain(41..64));
+    assert_eq!(plan(&mut residency, 6 * SECOND_NS, &on_sparks), [(42, 3)], "40 is nowhere, so it has no source");
 }
 
 #[test]
