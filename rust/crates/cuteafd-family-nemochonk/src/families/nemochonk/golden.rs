@@ -96,6 +96,12 @@ pub struct GoldenArgs {
     /// on the same map and compares all logit bits; swaps commit between rounds. Uses `--spec-steps`.
     #[arg(long)]
     pub map_lossless: bool,
+    /// Prove that a prefill split between card and Sparks (`EXPERT_PREFILL_ON_CARD=all`, `EXPERT_SWAP_BOUNDARY=on`) depends
+    /// on nothing but the expert map: one map per call, and equal bits for every repetition on one map, also with
+    /// transfers of other experts pending and copies into free slots started right before the call. It does not show that
+    /// such a copy still ran on the card beside the prefill. Prints the map before and after every prefill.
+    #[arg(long)]
+    pub map_prefill: bool,
     /// Prove byte-identical prefix-cache restore (incl. unaligned, `T > 2048`, markless, and forced 0..=3 accepts).
     #[arg(long)]
     pub cache_exact: bool,
@@ -286,6 +292,7 @@ struct GoldenReport {
     prompts: Vec<PromptResult>,
     spec_lossless: Option<SpecLosslessReport>,
     map_lossless: Option<MapLosslessReport>,
+    map_prefill: Option<MapPrefillReport>,
     cache_exact: Option<CacheExactReport>,
     packed_check: Option<PackedCheckReport>,
 }
@@ -978,6 +985,9 @@ fn run_map_lossless(
         let mut lanes = Vec::with_capacity(width);
         for (i, entry) in group.iter().enumerate() {
             let cap = entry.input_ids.len() + steps + mtp_depth + PAGE_ROWS;
+            // Every prefill ends with a tick that may commit swaps, and a split prefill computes on the map
+            // (EXPERT_PREFILL_ON_CARD=all, #1645): the three copies need the same one.
+            harness.adapter.begin_expert_round()?;
             let mut open = |slot| -> Result<(Placement, Vec<f32>)> {
                 let mut p = harness.open_cold(slot, cap)?;
                 let logits = harness.prefill_last_host(&mut p, &entry.input_ids)?;
@@ -986,6 +996,7 @@ fn run_map_lossless(
             let (verify, first) = open(i)?;
             let (serial, same) = open(width + i)?;
             let (control, also) = open(2 * width + i)?;
+            harness.adapter.end_expert_round();
             ensure!(
                 logits_bitwise_equal(&first, &same).is_none() && logits_bitwise_equal(&first, &also).is_none(),
                 "map-lossless {}: prefill isn't repeatable, nothing after it can be compared",
@@ -1168,6 +1179,188 @@ fn run_map_lossless(
         sum(|b| b.control_rows_different),
         sum(|b| b.control_rows)
     );
+    Ok(report)
+}
+
+/// Repetitions on one held map in `--map-prefill`.
+const MAP_PREFILL_REPEATS: usize = 20;
+
+/// One prefill of `--map-prefill`. `map` digests the tables on the card that it used.
+#[derive(Debug, Clone, Serialize)]
+struct MapPrefill {
+    phase: &'static str,
+    prompt: String,
+    epochs: [u64; 2],
+    committed: [u64; 2],
+    in_flight: [usize; 2],
+    ready: [usize; 2],
+    /// Copies into slots started right before the prefill. They may have ended before its work began on the card.
+    writes: u64,
+    map: String,
+    logits: String,
+    /// All trunk state after the prefill.
+    state: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct MapPrefillReport {
+    prefills: Vec<MapPrefill>,
+    /// Pairs of the same prompt: on one map, those with other bits among them, on two maps, those with other bits.
+    same_map: usize,
+    same_map_different: usize,
+    other_map: usize,
+    other_map_different: usize,
+    /// Prefills on a held map that began, and that ended, with experts being pulled or written into their slots.
+    held_in_flight: [usize; 2],
+    /// Prefills on a held map with copies into slots started right before them.
+    held_after_writes: usize,
+}
+
+/// `--map-prefill`: free running as in `--map-lossless` before the map was held, then held with every transfer done,
+/// then held with transfers pending and copies into free slots started right before the prefill.
+fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -> Result<MapPrefillReport> {
+    fn digest(maps: &BTreeMap<usize, String>) -> String {
+        let mut hash = Sha256::new();
+        maps.iter().for_each(|(layer, map)| hash.update(format!("{layer}:{map};")));
+        hex_digest(hash)[..16].to_owned()
+    }
+    fn map(harness: &Harness<'_, '_, '_>, card: bool) -> Result<crate::shared::experts::cache::ExpertMapState> {
+        harness.adapter.execution().borrow_mut().expert_map_state(card)?.context("--map-prefill: no online expert swaps")
+    }
+    // Decode is what asks for experts, so some of it between the prefills keeps swaps coming.
+    fn stir(harness: &mut Harness<'_, '_, '_>, prompt: &PromptEntry, rows: usize) -> Result<()> {
+        let mut p = harness.open_cold(1, prompt.input_ids.len() + rows + PAGE_ROWS)?;
+        let mut token = argmax_f32(&harness.prefill_last_host(&mut p, &prompt.input_ids)?)?.0;
+        for _ in 0..rows {
+            token = argmax_f32(&harness.decode_host(&mut [(&mut p, &[token])], false, false)?[0])?.0;
+        }
+        harness.close(p)
+    }
+    fn prefill(harness: &mut Harness<'_, '_, '_>, phase: &'static str, prompt: &PromptEntry) -> Result<MapPrefill> {
+        let mut p = harness.open_cold(0, prompt.input_ids.len() + PAGE_ROWS)?;
+        // Copies of the experts that have arrived into their slots are started here, and nothing waits for them. Whether
+        // one still runs when the prefill reaches the card is not measured.
+        let writes = map(harness, false)?.writes;
+        harness.adapter.pump_expert_transfers()?;
+        let before = map(harness, false)?;
+        let row = harness.prefill_last_host(&mut p, &prompt.input_ids)?;
+        let after = map(harness, true)?;
+        ensure!(
+            after.steps == before.steps + 1 && after.card == before.host,
+            "map-prefill {}: {} steps instead of one, or other tables than the map it began with",
+            prompt.id,
+            after.steps - before.steps
+        );
+        let mut logits = Sha256::new();
+        row.iter().for_each(|value| logits.update(value.to_le_bytes()));
+        let mut state = Sha256::new();
+        for (name, value) in harness.trunk_state_digest(&p)? {
+            state.update(format!("{name}={value};"));
+        }
+        harness.close(p)?;
+        let seen = MapPrefill {
+            phase,
+            prompt: prompt.id.clone(),
+            epochs: [before.epoch, after.epoch],
+            committed: [before.committed, after.committed],
+            in_flight: [before.in_flight, after.in_flight],
+            ready: [before.ready, after.ready],
+            writes: before.writes - writes,
+            map: digest(&after.card),
+            logits: hex_digest(logits)[..16].to_owned(),
+            state: hex_digest(state)[..16].to_owned(),
+        };
+        println!("nemochonk-golden map-prefill {}", serde_json::to_string(&seen)?);
+        Ok(seen)
+    }
+    fn settle(harness: &mut Harness<'_, '_, '_>) -> Result<()> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            harness.adapter.pump_expert_transfers()?;
+            if map(harness, false)?.in_flight == 0 {
+                return Ok(());
+            }
+            ensure!(std::time::Instant::now() < end, "map-prefill: experts still in flight after 30 s");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    let mut report = MapPrefillReport::default();
+    for (i, prompt) in prompts.iter().enumerate() {
+        stir(harness, &prompts[(i + 1) % prompts.len()], 24)?;
+        for _ in 0..3 {
+            report.prefills.push(prefill(harness, "free", prompt)?);
+        }
+    }
+    for (i, prompt) in prompts.iter().enumerate() {
+        stir(harness, &prompts[(i + 1) % prompts.len()], 24)?;
+        harness.adapter.begin_expert_round()?;
+        settle(harness)?;
+        for _ in 0..MAP_PREFILL_REPEATS {
+            report.prefills.push(prefill(harness, "held, settled", prompt)?);
+        }
+        harness.adapter.end_expert_round();
+        harness.adapter.tick_experts()?;
+    }
+    // Every round has its own map: some prefills while experts arrive, then one more after the last arrival.
+    for round in 0..10 * MAP_PREFILL_REPEATS {
+        if report.held_in_flight[0] >= 2 * MAP_PREFILL_REPEATS && report.held_after_writes >= MAP_PREFILL_REPEATS {
+            break;
+        }
+        stir(harness, &prompts[(round + 1) % prompts.len()], 6)?;
+        harness.adapter.begin_expert_round()?;
+        for repeat in 0..4 {
+            if repeat == 3 {
+                settle(harness)?;
+            }
+            let seen = prefill(harness, "held, in flight", &prompts[round % prompts.len()])?;
+            for (count, in_flight) in report.held_in_flight.iter_mut().zip(seen.in_flight) {
+                *count += usize::from(in_flight > 0);
+            }
+            report.held_after_writes += usize::from(seen.writes > 0);
+            report.prefills.push(seen);
+        }
+        harness.adapter.end_expert_round();
+        harness.adapter.tick_experts()?;
+    }
+
+    for (i, a) in report.prefills.iter().enumerate() {
+        for b in report.prefills[i + 1..].iter().filter(|b| b.prompt == a.prompt) {
+            let different = usize::from((&a.logits, &a.state) != (&b.logits, &b.state));
+            let (pairs, others) = if a.map == b.map {
+                (&mut report.same_map, &mut report.same_map_different)
+            } else {
+                (&mut report.other_map, &mut report.other_map_different)
+            };
+            *pairs += 1;
+            *others += different;
+        }
+        ensure!(
+            a.phase == "free" || a.epochs[0] == a.epochs[1],
+            "map-prefill {}: the held map moved from {} to {}",
+            a.prompt,
+            a.epochs[0],
+            a.epochs[1]
+        );
+    }
+    let summary = format!(
+        "{} prefills; pairs on one map: {}, other bits in {}; pairs on two maps: {}, other bits in {}; held map with experts in flight at the start of {} and the end of {} prefills, copies into slots started right before {} (not proof that they overlapped)",
+        report.prefills.len(),
+        report.same_map,
+        report.same_map_different,
+        report.other_map,
+        report.other_map_different,
+        report.held_in_flight[0],
+        report.held_in_flight[1],
+        report.held_after_writes
+    );
+    ensure!(report.same_map_different == 0, "MAP-PREFILL MISMATCH on one and the same map: {summary}");
+    ensure!(
+        report.other_map_different > 0 && report.held_in_flight[0] >= MAP_PREFILL_REPEATS
+            && report.held_after_writes >= MAP_PREFILL_REPEATS,
+        "--map-prefill proves nothing: {summary}"
+    );
+    println!("nemochonk-golden map-prefill [PASS]: {summary}");
     Ok(report)
 }
 
@@ -2869,9 +3062,10 @@ fn run(args: &GoldenArgs) -> Result<()> {
             || args.prompts_json.is_some()
             || args.spec_lossless
             || args.map_lossless
+            || args.map_prefill
             || args.cache_exact
             || args.packed_check,
-        "nemochonk-golden requires at least one of --check-headers, --check-memory, --prompts-json, --spec-lossless, --map-lossless, --cache-exact, --packed-check"
+        "nemochonk-golden requires at least one of --check-headers, --check-memory, --prompts-json, --spec-lossless, --map-lossless, --map-prefill, --cache-exact, --packed-check"
     );
     cuteafd_bench::context::set_family("nemochonk");
     let mut serve_args = args.serve.clone();
@@ -2928,6 +3122,15 @@ fn run(args: &GoldenArgs) -> Result<()> {
             3 * MAP_LOSSLESS_BATCH
         );
     }
+    if args.map_prefill {
+        ensure!(
+            resolved.expert_swap_boundary.is_online()
+                && resolved.expert_prefill_on_card == cuteafd_core::expert_cache::ExpertPrefillOnCard::All
+                && resolved.concurrency >= 2
+                && !prompts.is_empty(),
+            "--map-prefill requires EXPERT_SWAP_BOUNDARY=on, EXPERT_PREFILL_ON_CARD=all, --max-sequences >= 2 and --prompts-json"
+        );
+    }
     if args.spec_lossless || args.map_lossless {
         ensure!(!prompts.is_empty(), "--spec-lossless and --map-lossless require --prompts-json");
         let _ = prepare_spec_lossless_suite(&prompts, resolved.mtp, args.spec_steps, cfg.dsa.topk)?;
@@ -2975,7 +3178,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
 
         let prompt_results = if !prompts.is_empty()
             && (args.dump_dir.is_some()
-                || (!args.spec_lossless && !args.map_lossless && !args.cache_exact && !args.packed_check))
+                || (!args.spec_lossless && !args.map_lossless && !args.map_prefill && !args.cache_exact && !args.packed_check))
         {
             run_prompts(
                 &mut harness,
@@ -2995,6 +3198,9 @@ fn run(args: &GoldenArgs) -> Result<()> {
         } else {
             None
         };
+
+        let map_prefill_report =
+            if args.map_prefill { Some(run_map_prefill(&mut harness, &prompts)?) } else { None };
 
         let map_report = if args.map_lossless {
             Some(run_map_lossless(&mut harness, &prompts, args.spec_steps)?)
@@ -3044,6 +3250,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
             prompts: prompt_results,
             spec_lossless: spec_report,
             map_lossless: map_report,
+            map_prefill: map_prefill_report,
             cache_exact: cache_report,
             packed_check: packed_report,
         })

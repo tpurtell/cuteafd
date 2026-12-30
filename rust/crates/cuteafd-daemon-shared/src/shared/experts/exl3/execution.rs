@@ -2231,7 +2231,7 @@ impl Table {
 
 struct LayerBinding {
     layer: cuteafd_loader_placement::V41Exl3Layer,
-    partial_residency: bool,
+    runs_ws_a8_prefill: bool,
     core: Table,
     /// The weighted top-k sum; absent for partial-reply families.
     sum: Option<Table>,
@@ -3092,7 +3092,7 @@ impl<'a> Exl3Execution<'a> {
             );
             layers.push(LayerBinding {
                 layer: weight.layout.layer,
-                partial_residency: weight.layout.partial_residency,
+                runs_ws_a8_prefill: weight.runs_ws_a8_prefill(),
                 core,
                 sum,
                 expert_map: weight.buffer("global_to_combined")?,
@@ -3338,7 +3338,7 @@ impl<'a> Exl3Execution<'a> {
         );
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
         ensure!(
-            !(binding.core_output_slot.is_some() && binding.partial_residency),
+            binding.core_output_slot.is_none() || binding.runs_ws_a8_prefill,
             "FITQ WS A8 prefill cannot launch on partial-residency layer {:?} \
              (prefill runs on Sparks; partial layers execute decode capacities only)",
             binding.layer

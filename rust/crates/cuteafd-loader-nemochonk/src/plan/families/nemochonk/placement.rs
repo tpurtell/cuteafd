@@ -1305,6 +1305,7 @@ pub(super) fn solve_fitq2(
 
     let swap = recipe::ExpertSwapOptions {
         boundary: opts.expert_swap_boundary,
+        prefill_on_card: opts.expert_prefill_on_card,
         ..Default::default()
     };
     let RoutedBackend::Exl3 {
@@ -1553,8 +1554,9 @@ pub(super) fn solve_fitq2(
                 o.sizing.pull_area_raw_bytes, o.sizing.k_stage
             )
         });
+        let prefill_note = if cache.split.prefill.is_some() { ", prefill_on_card=all" } else { "" };
         notes.push(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}{prefill_note}",
             cache.plan.boundary,
             onboarded,
             cache.partial_layer_ids.len(),

@@ -1701,8 +1701,11 @@ int cuteafd_cuda_set_device(int device) {
     current_device = device;
     return 0;
 }
-/* Host-ordered fixture: every queued operation has completed when it returns. */
-int cuteafd_cuda_device_synchronize(void) { return 0; }
+/* Every queued expert operation has completed when it returns. Deferred uploads wait for their own stream. */
+int cuteafd_cuda_device_synchronize(void) {
+    if (queued_experts) advance_queue(queued_count);
+    return 0;
+}
 
 static int fail_h2d_after = -1;
 void fixture_fail_h2d_after(int successful) { fail_h2d_after = successful; }

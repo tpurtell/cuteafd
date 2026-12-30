@@ -15,8 +15,8 @@ use crate::shared::{
     dense_trellis::retain_partial,
     experts::{
         cache::{
-            Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner,
-            SwapEpoch, WaveRouteObserver,
+            ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillShare,
+            RepackDestOwner, SwapEpoch, WaveRouteObserver,
         },
         exl3::{
             self,
@@ -50,7 +50,7 @@ use crate::shared::{
     prefill_pipeline::ReplyOrigins,
     prefix::view,
     spark_intake::SparkLink,
-    spark_waves::{single_reply_eligible, RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
+    spark_waves::{single_reply_eligible, RequestPlane, Waves, WaveTicket, IN_PLACE_MIN_BYTES},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, ExpertPackage, SparkIngress};
@@ -68,7 +68,7 @@ use cuteafd_loader_placement::{
         fitq2::{ExpertTileOrder, RtxWorkspace},
         fp8_experts::{ExpertFormat, Fp8ExpertTensors},
     },
-    placement::expert_cache::Fitq2PartialCacheAdmission,
+    placement::expert_cache::{Fitq2PartialCacheAdmission, PrefillSplitSizing},
     plan::{
         checkpoint::CheckpointView,
         fitq_decode::{self, RoutedPrograms},
@@ -412,6 +412,28 @@ pub struct SparkWave {
     pub rows: usize,
     pub slot: Option<usize>,
     ticket: WaveTicket,
+    /// BF16 sum of the experts the card computes for a split prefill wave (#1645), added when the wave lands.
+    hot: Option<Buffer>,
+}
+
+/// Runs `run` as one step of the online expert map of `experts(owner)`. The step ends also when `run` fails, so the map
+/// can move again once `stream` has passed it.
+///
+/// # Safety
+/// As [`RoutedExperts::begin_online_expert_step`] and [`RoutedExperts::end_online_expert_step`]; `run` submits on `stream`.
+pub unsafe fn in_online_expert_step<'a, T>(
+    owner: &mut T,
+    experts: impl Fn(&mut T) -> &mut RoutedExperts<'a>,
+    device: Device<'a>,
+    stream: *mut c_void,
+    run: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<()> {
+    // SAFETY: forwarded caller contract.
+    let step = device.run(|| unsafe { experts(owner).begin_online_expert_step(stream) })?;
+    let result = run(owner);
+    // SAFETY: as above, on the same stream.
+    let ended = device.run(|| unsafe { experts(owner).end_online_expert_step(step, stream) });
+    result.and(ended)
 }
 
 /// Wire transport decision for one Spark send slice.
@@ -484,11 +506,28 @@ pub(crate) unsafe fn build_request_planes(
         .collect()
 }
 
+/// The exchange under [`SparkExperts`]: the live link, or a recorder of its requests in tests.
+enum Wire<'a> {
+    Link(SparkLink<'a>),
+    #[cfg(test)]
+    Mock(crate::shared::spark_waves::test_support::MockExchange<'a>),
+}
+
+impl<'a> Wire<'a> {
+    fn exchange(&mut self) -> Result<&mut Waves<'a>> {
+        match self {
+            Self::Link(link) => link.exchange(),
+            #[cfg(test)]
+            Self::Mock(mock) => Ok(&mut mock.waves),
+        }
+    }
+}
+
 /// Spark-hosted home for non-onboarded trunk routed sublayers
 /// (`SparkIngress::Fp8K32` for MXFP4, `SparkIngress::Bf16` for EXL3/FITQ).
 pub struct SparkExperts<'a> {
     /// Declared FIRST so transport QP registrations drop before `_wire_alloc` frees.
-    link: SparkLink<'a>,
+    link: Wire<'a>,
     library: &'a NativeLibrary,
     request_planes: Vec<RequestPlane>,
     slot_in_flight: Vec<bool>,
@@ -579,6 +618,25 @@ impl<'a> SparkExperts<'a> {
         request_planes: Vec<RequestPlane>,
         wire_alloc: Option<Allocation<'a>>,
     ) -> Result<Self> {
+        Self::over(
+            Wire::Link(link), library, cfg, ingress, placement_version, decode_rows, unit_rows, link_rows,
+            request_planes, wire_alloc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn over(
+        link: Wire<'a>,
+        library: &'a NativeLibrary,
+        cfg: &NemoChonkConfig,
+        ingress: SparkIngress,
+        placement_version: u64,
+        decode_rows: usize,
+        unit_rows: usize,
+        link_rows: usize,
+        request_planes: Vec<RequestPlane>,
+        wire_alloc: Option<Allocation<'a>>,
+    ) -> Result<Self> {
         ensure!(placement_version > 0, "NemoChonk Spark requests need a positive placement version");
         require_single_wave(link_rows, decode_rows, unit_rows)?;
         ensure!(
@@ -604,7 +662,11 @@ impl<'a> SparkExperts<'a> {
     }
 
     pub fn link(&mut self) -> &mut SparkLink<'a> {
-        &mut self.link
+        match &mut self.link {
+            Wire::Link(link) => link,
+            #[cfg(test)]
+            Wire::Mock(_) => unreachable!("the recorded exchange has no link"),
+        }
     }
 
     pub fn geometry(&self) -> LatentMoeGeometry {
@@ -652,8 +714,8 @@ impl<'a> SparkExperts<'a> {
         }
     }
 
-    /// Masked decode/verify variant of [`Self::send_slice`] (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`,
-    /// `#1520` §5.4 / `#1574`). Prefill is forbidden on this path (stays 100% unmasked on Sparks).
+    /// Masked variant of [`Self::send_slice`] (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4 / `#1574`):
+    /// the Sparks compute only the routes of `cold_masks`.
     ///
     /// # Safety
     /// As [`Self::send_slice`], plus `cold_masks` is a live `rows * 4`-byte device buffer on
@@ -666,16 +728,14 @@ impl<'a> SparkExperts<'a> {
         layer: usize,
         rows: usize,
         kind: ExpertV2SourceKind,
+        slot: Option<usize>,
         latent_in: Buffer,
         routes: (Buffer, Buffer),
         cold_masks: Buffer,
         wire_scratch: Buffer,
+        origins: Option<ReplyOrigins>,
         stream: *mut c_void,
     ) -> Result<SparkWave> {
-        ensure!(
-            kind != ExpertV2SourceKind::Prefill,
-            "NemoChonk masked Spark waves are decode/verify-only (prefill must stay unmasked)"
-        );
         // SAFETY: forwarded from caller's buffer/stream contract with live `cold_masks`.
         unsafe {
             self.send_slice_inner(
@@ -684,12 +744,12 @@ impl<'a> SparkExperts<'a> {
                 layer,
                 rows,
                 kind,
-                None,
+                slot,
                 latent_in,
                 routes,
                 Some(cold_masks),
                 wire_scratch,
-                None,
+                origins,
                 stream,
             )
         }
@@ -732,12 +792,9 @@ impl<'a> SparkExperts<'a> {
             .map(|masks| view(masks, 0, rows.checked_mul(4).context("NemoChonk mask bytes overflow")?))
             .transpose()?;
 
-        let plane_len = if masks_slice.is_some() {
-            None
-        } else {
-            slot.and_then(|idx| self.request_planes.get(idx))
-                .map(|plane| plane.slice().bytes)
-        };
+        let plane_len = slot
+            .and_then(|idx| self.request_planes.get(idx))
+            .map(|plane| plane.slice().bytes);
         let dispatch = select_wire_dispatch(
             kind,
             slot,
@@ -815,24 +872,24 @@ impl<'a> SparkExperts<'a> {
         let exchange = self.link.exchange()?;
         let link_in_place = exchange.in_place_requests();
         let (ticket, active_slot) = match (dispatch, masks_slice) {
-            (WireDispatch::InPlaceSlot { slot, expected_zero_copy }, None) => {
+            (WireDispatch::InPlaceSlot { slot, expected_zero_copy }, masks) => {
                 let plane = &self.request_planes[slot];
                 let plane_offset = plane.offset();
                 let region_bytes = plane.region().bytes;
+                let (routes, source) = ([ids_slice, weights_slice], LatentSparkSource::InPlace(plane));
                 // SAFETY: `plane` is a 64 KiB-aligned retained `RequestPlane` owned by
                 // `self._wire_alloc` (quiesced before drop), `!slot_in_flight[slot]` holds, and
-                // `quant.launch` populated `plane` earlier on `stream` alongside `ids_slice`/`weights_slice`.
+                // `quant.launch` populated `plane` earlier on `stream` alongside `ids_slice`/`weights_slice`
+                // and the optional `masks`.
                 let ticket = unsafe {
-                    send_latent_wave(
-                        exchange,
-                        rows,
-                        combined_reply,
-                        layout,
-                        [ids_slice, weights_slice],
-                        LatentSparkSource::InPlace(plane),
-                        stream,
-                        build,
-                    )?
+                    match masks {
+                        Some(masks) => send_latent_wave_masked(
+                            exchange, rows, combined_reply, layout, routes, masks, source, stream, build,
+                        )?,
+                        None => send_latent_wave(
+                            exchange, rows, combined_reply, layout, routes, source, stream, build,
+                        )?,
+                    }
                 };
                 self.slot_in_flight[slot] = true;
                 if !self.in_place_logged && expected_zero_copy {
@@ -849,7 +906,7 @@ impl<'a> SparkExperts<'a> {
                 }
                 (ticket, Some(slot))
             }
-            (_, Some(masks)) => {
+            (WireDispatch::StagedScratch, Some(masks)) => {
                 // SAFETY: `staged_source`, `ids_slice`, `weights_slice`, and `masks` are
                 // bounds-checked device views populated earlier on `stream`.
                 let ticket = unsafe {
@@ -891,32 +948,18 @@ impl<'a> SparkExperts<'a> {
             rows,
             slot: active_slot,
             ticket,
+            hot: None,
         })
     }
 
-    /// Land `wave` on `stream` (device wait) and FP32-reduce all Spark rank partials
-    /// into the first `wave.rows` rows of `latent_out` (single BF16 round).
+    /// Land `wave` on `stream` (device wait) and FP32-reduce all Spark rank partials, plus an optional BF16
+    /// latent-space `residual` (the card's hot-expert sum, `#1574`), into the first `wave.rows` rows of `latent_out`
+    /// with a single final BF16 rounding.
     /// Releases the prefill slot's pre-write reuse fence only after `land` queues the device wait.
     ///
     /// # Safety
     /// `latent_out` is a disjoint BF16 latent buffer on `stream`'s device retained through completion.
-    pub unsafe fn land_slice(
-        &mut self,
-        wave: SparkWave,
-        latent_out: Buffer,
-        stream: *mut c_void,
-    ) -> Result<()> {
-        // SAFETY: forwarded from caller's `latent_out`/stream contract with no latent residual.
-        unsafe { self.land_slice_with_residual(wave, None, latent_out, stream) }
-    }
-
-    /// Like [`Self::land_slice`], optionally folding a BF16 latent-space `residual` (e.g.
-    /// RTX partial-cache hot-expert sum, `#1574`) into the FP32 Spark rank reduction with
-    /// a single final BF16 rounding into `latent_out`.
-    ///
-    /// # Safety
-    /// As [`Self::land_slice`], plus any `Some(residual)` buffer is live on `stream`'s device
-    /// covering at least `wave.rows * latent * 2` bytes and populated earlier on `stream`.
+    /// Any `Some(residual)` buffer is live on `stream`'s device covering at least `wave.rows * latent * 2` bytes and populated earlier on `stream`.
     pub unsafe fn land_slice_with_residual(
         &mut self,
         wave: SparkWave,
@@ -1346,8 +1389,8 @@ impl<'a> MtpExpertsBackend<'a> {
 }
 
 /// `#1574` partial/online expert cache runtime state on single GPU 0 (ungated `ClampedRelu2`
-/// latent-space FITQ 2.0 slots; decode overlapped with masked Spark waves while prefill stays
-/// 100% unmasked on Sparks).
+/// latent-space FITQ 2.0 slots; decode overlaps with masked Spark waves, and prefill does too for the experts of
+/// [`PrefillSplit`]).
 pub struct PartialExpertCache<'a> {
     /// Per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`).
     bitsets: Allocation<'a>,
@@ -1362,8 +1405,50 @@ pub struct PartialExpertCache<'a> {
     /// Independent BF16 `[decode_rows, expert_latent_dim]` buffer holding RTX hot-expert
     /// latent output across mixer/shared execution until `SparkLand` reduces Spark cold partials.
     hot_latent: Allocation<'a>,
+    /// Set when the card may compute experts of partial layers in prefill (`EXPERT_PREFILL_ON_CARD`, #1645).
+    prefill: Option<PrefillSplit<'a>>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
+}
+
+/// What a prefill wave needs to split between card and Sparks (#1645).
+struct PrefillSplit<'a> {
+    share: PrefillShare,
+    sizing: PrefillSplitSizing,
+    /// Written and read in stream order within one dispatch, so all unit slots share them.
+    rtx_ids: Allocation<'a>,
+    cold_masks: Allocation<'a>,
+    /// One BF16 `[rows, latent]` card result per unit slot; it lives until the slot's Spark wave lands.
+    hot: Allocation<'a>,
+}
+
+impl<'a> PrefillSplit<'a> {
+    fn new(device: Device<'a>, share: PrefillShare, sizing: PrefillSplitSizing) -> Result<Self> {
+        let plane = |bytes: u64| -> Result<Allocation<'a>> {
+            Ok(Allocation::new(
+                device,
+                usize::try_from(bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?)
+        };
+        Ok(Self {
+            share,
+            sizing,
+            rtx_ids: plane(sizing.rtx_ids_bytes)?,
+            cold_masks: plane(sizing.cold_masks_bytes)?,
+            hot: plane(sizing.hot_slot_bytes.checked_mul(sizing.slots as u64).context("prefill hot plane overflow")?)?,
+        })
+    }
+
+    fn hot_slot(&self, slot: usize, bytes: usize) -> Result<Buffer> {
+        let stride = usize::try_from(self.sizing.hot_slot_bytes)?;
+        ensure!(
+            slot < self.sizing.slots && bytes <= stride,
+            "NemoChonk split prefill slot {slot} ({bytes} B) outside {} slots of {stride} B",
+            self.sizing.slots
+        );
+        view(self.hot.buffer, slot * stride, bytes)
+    }
 }
 
 impl<'a> PartialExpertCache<'a> {
@@ -1412,6 +1497,10 @@ impl<'a> PartialExpertCache<'a> {
             if cache.partial_layer_ids.binary_search(&sublayer).is_err() {
                 continue;
             }
+            ensure!(
+                !staging.is_partial_residency() || staging.runs_ws_a8_prefill() == cache.split.prefill.is_some(),
+                "NemoChonk partial sublayer {sublayer} and the admitted split disagree about prefill on the card"
+            );
             let offset = partial_idx
                 .checked_mul(cache.split.bitset_stride_bytes)
                 .context("NemoChonk partial bitset offset overflow")?;
@@ -1465,7 +1554,7 @@ impl<'a> PartialExpertCache<'a> {
             Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
         )?;
 
-        let online = if let Some(online_cfg) = &cache.online {
+        let mut online = if let Some(online_cfg) = &cache.online {
             OnlineStepDriver::start(
                 "NemoChonk",
                 library_arc,
@@ -1482,6 +1571,25 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
+        // After the driver has settled the resident map it starts from.
+        let prefill = match cache.split.prefill {
+            Some(sizing) => {
+                let swapped: std::collections::BTreeSet<usize> = online
+                    .as_ref()
+                    .map_or_else(Default::default, |driver| driver.observer().layer_ids().iter().copied().collect());
+                let share = PrefillShare::all(
+                    &mut host_bitsets,
+                    sizing.bitset_table_offset,
+                    expected_words,
+                    layers.iter().map(|(&layer, &(offset, _))| (layer, offset, swapped.contains(&layer))),
+                )?;
+                if let Some(driver) = online.as_mut() {
+                    driver.enable_prefill_share()?;
+                }
+                Some(PrefillSplit::new(device, share, sizing)?)
+            }
+            None => None,
+        };
         device.run(|| device.library.copy_h2d(bitsets.buffer, &host_bitsets))?;
 
         tracing::info!(
@@ -1489,6 +1597,7 @@ impl<'a> PartialExpertCache<'a> {
             partial_layers = layers.len(),
             cached_experts = cache.plan.cached_expert_count,
             arena_bytes = cache.arena_layout.bytes(),
+            prefill_on_card = if prefill.is_some() { "all" } else { "none" },
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
@@ -1505,8 +1614,24 @@ impl<'a> PartialExpertCache<'a> {
             rtx_ids,
             cold_masks,
             hot_latent,
+            prefill,
             online,
         })
+    }
+
+    /// Whether prefill waves may use card slots, so that they need the map's step boundary like decode.
+    pub fn splits_prefill(&self) -> bool {
+        self.prefill.is_some()
+    }
+
+    /// Experts of `sublayer` the card shall compute in prefill while it holds them, from the next step boundary on.
+    /// Experts that no Spark holds must always be in it.
+    pub fn set_prefill_on_card(&mut self, sublayer: usize, wanted: &[u64]) -> Result<()> {
+        self.prefill
+            .as_mut()
+            .context("NemoChonk prefill on the card was not admitted (EXPERT_PREFILL_ON_CARD=none)")?
+            .share
+            .set_wanted(sublayer, wanted)
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
@@ -1969,8 +2094,7 @@ impl<'a> RoutedExperts<'a> {
             workspace.rows,
             cache.workspace_rows
         );
-        // INT8 and 16-bit slot programs both skip a cold expert's rows (`-1` routes). FITQ WS A8
-        // prefill never launches on a partial layer: `Exl3Execution::launch_rows_into` refuses it.
+        // INT8 and 16-bit slot programs skip a cold expert's rows (`-1` routes), in decode and in prefill.
         let policy = workspace.policy;
         ensure!(
             !policy.c6_decode,
@@ -2150,6 +2274,18 @@ impl<'a> RoutedExperts<'a> {
             .is_some_and(PartialExpertCache::has_online)
     }
 
+    /// The online expert map for diagnosis; `None` without online swaps. With `card` the engine stream must be drained.
+    pub fn expert_map_state(&self, card: bool) -> Result<Option<ExpertMapState>> {
+        let Some(partial) = &self.partial else { return Ok(None) };
+        let Some(online) = &partial.online else { return Ok(None) };
+        online.map_state(&partial.bitsets, partial.prefill.as_ref().map(|p| &p.share), card).map(Some)
+    }
+
+    /// Whether a prefill wave of any layer may use card slots of partial layers (#1645).
+    pub fn splits_prefill(&self) -> bool {
+        self.partial.as_ref().is_some_and(PartialExpertCache::splits_prefill)
+    }
+
     pub fn online_expert_cache_telemetry(&self) -> Option<OnlineCacheTelemetry> {
         self.partial
             .as_ref()
@@ -2173,10 +2309,11 @@ impl<'a> RoutedExperts<'a> {
         let Some(online) = &mut partial.online else {
             return Ok(None);
         };
+        let share = partial.prefill.as_mut().map(|prefill| &mut prefill.share);
         // SAFETY: `partial.bitsets` is owned by `partial` on GPU 0 and covers all swappable
-        // layers' `bitset_device_offset..+bitset_bytes`; stream pairing/drain invariants are
-        // forwarded from caller.
-        unsafe { online.begin_step(bitsets_base, stream).map(Some) }
+        // layers' `bitset_device_offset..+bitset_bytes` and the prefill table; stream pairing/drain
+        // invariants are forwarded from caller.
+        unsafe { online.begin_step_with_prefill(bitsets_base, share, stream).map(Some) }
     }
 
     /// After decode step submission: record a non-blocking GPU completion event on `stream`.
@@ -2396,10 +2533,12 @@ impl<'a> RoutedExperts<'a> {
                 sublayer,
                 rows,
                 kind,
+                None,
                 latent_in,
                 routes,
                 cold_masks,
                 wire_scratch,
+                None,
                 stream,
             )
         }
@@ -2524,7 +2663,9 @@ impl<'a> RoutedExperts<'a> {
         }
     }
 
-    /// Send one single-wave Spark prefill request (`rows <= unit_rows`) without waiting.
+    /// Send one single-wave Spark prefill request (`rows <= unit_rows`) without waiting. On a partial layer whose
+    /// prefill share is not empty, the wave carries the other experts only and the card computes its share right
+    /// behind it, into the slot's own plane (#1645).
     ///
     /// # Safety
     /// All operand buffers are live on `stream`'s device and retained until wave landing.
@@ -2551,6 +2692,77 @@ impl<'a> RoutedExperts<'a> {
             "NemoChonk Spark prefill rows {rows} outside 1..={}",
             spark.unit_rows
         );
+        if let Some(partial) = &self.partial {
+            if let Some((prefill, bitset)) = partial
+                .prefill
+                .as_ref()
+                .and_then(|prefill| Some((prefill, prefill.share.device_offset(sublayer)?)))
+            {
+                ensure!(
+                    rows <= prefill.sizing.rows,
+                    "NemoChonk split prefill rows {rows} outside 1..={}",
+                    prefill.sizing.rows
+                );
+                let row_bytes = |width: usize, size: usize| {
+                    rows.checked_mul(width).and_then(|n| n.checked_mul(size)).context("NemoChonk split prefill overflow")
+                };
+                let rtx_ids = view(prefill.rtx_ids.buffer, 0, row_bytes(partial.topk, 4)?)?;
+                let cold_masks = view(prefill.cold_masks.buffer, 0, row_bytes(1, 4)?)?;
+                let hot = prefill.hot_slot(slot, row_bytes(partial.latent_dim, 2)?)?;
+                let trunk = self
+                    .trunk
+                    .as_mut()
+                    .with_context(|| format!("NemoChonk partial sublayer {sublayer} lacks RTX trunk lane"))?;
+                // SAFETY: the split planes are owned by `partial` and hold `rows` rows. Everything that reads or writes
+                // `rtx_ids` and `cold_masks` runs on `stream` before the next dispatch rewrites them. `hot` belongs to
+                // `slot`, which the caller does not reuse before `land_spark`. The caller retains the other operands.
+                let mut wave = unsafe {
+                    spark.library.split_routes_by_bitset(
+                        routes.0.ptr,
+                        partial.bitset_ptr(bitset),
+                        rtx_ids.ptr,
+                        cold_masks.ptr,
+                        rows,
+                        partial.topk,
+                        partial.num_experts,
+                        stream,
+                    )?;
+                    spark.send_slice_masked(
+                        quant,
+                        sm_count,
+                        sublayer,
+                        rows,
+                        ExpertV2SourceKind::Prefill,
+                        Some(slot),
+                        latent_in,
+                        routes,
+                        cold_masks,
+                        wire_scratch,
+                        origins,
+                        stream,
+                    )?
+                };
+                // SAFETY: as above; `hot` is disjoint from every input.
+                let computed = unsafe {
+                    trunk.enqueue_routed(
+                        UsagePhase::Prefill,
+                        sublayer,
+                        rows,
+                        latent_in,
+                        rtx_ids,
+                        routes.1,
+                        hot,
+                        stream,
+                    )
+                };
+                if let Err(err) = computed {
+                    spark.abort_wave(wave);
+                    return Err(err);
+                }
+                wave.hot = Some(hot);
+                return Ok(wave);
+            }
+        }
         // SAFETY: `rows` is checked in `1..=spark.unit_rows`; caller guarantees all operand
         // buffers are live on `stream`'s device and retained until `land_spark`.
         unsafe {
@@ -2570,7 +2782,8 @@ impl<'a> RoutedExperts<'a> {
         }
     }
 
-    /// Land `wave` on `stream` and reduce all Spark rank partials into `latent_out`.
+    /// Land `wave` on `stream` and reduce all Spark rank partials, and the card's part of a split prefill wave, into
+    /// `latent_out` with one BF16 round.
     ///
     /// # Safety
     /// `latent_out` is a disjoint BF16 latent buffer on `stream`'s device retained through completion.
@@ -2584,9 +2797,11 @@ impl<'a> RoutedExperts<'a> {
             .spark
             .as_mut()
             .context("NemoChonk land_spark without Spark link")?;
+        let hot = wave.hot;
         // SAFETY: caller guarantees `latent_out` is a disjoint BF16 latent buffer on `stream`'s
-        // device retained through completion, and `wave` was issued by this Spark link.
-        unsafe { spark.land_slice(wave, latent_out, stream) }
+        // device retained through completion, and `wave` was issued by this Spark link. `hot` was
+        // populated on `stream` by the dispatch of this wave.
+        unsafe { spark.land_slice_with_residual(wave, hot, latent_out, stream) }
     }
 
     /// Abort an unlanded Spark wave cleanly.
@@ -3208,15 +3423,16 @@ mod tests {
     }
 
     /// Expert paging mounts and runs partial layers with the resolved programs: INT8 decode by default, 16 bits when
-    /// asked. INT8 prefill never launches on a partial layer, and C6 decode has no NemoChonk program.
+    /// asked, and INT8 prefill. C6 decode has no NemoChonk program. A prefill wave splits exactly by the experts the
+    /// card shall compute, which may change at a step boundary (#1645).
     #[test]
-    fn partial_fitq2_layers_run_the_resolved_decode_programs_and_never_int8_prefill() -> Result<()> {
+    fn partial_fitq2_layers_run_the_resolved_programs_and_split_prefill_on_request() -> Result<()> {
         // The expert geometry belongs to the process, so the test runs in its own.
         const CHILD: &str = "CUTEAFD_NEMOCHONK_PARTIAL_PROGRAMS_CHILD";
-        const RAN: &str = "partial layers ran INT8 and 16-bit decode";
+        const RAN: &str = "partial layers ran INT8 and 16-bit decode and split prefill";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "families::nemochonk::experts::tests::partial_fitq2_layers_run_the_resolved_decode_programs_and_never_int8_prefill", "--nocapture"])
+                .args(["--exact", "families::nemochonk::experts::tests::partial_fitq2_layers_run_the_resolved_programs_and_split_prefill_on_request", "--nocapture"])
                 .env(CHILD, "1")
                 .output()?;
             ensure!(
@@ -3230,10 +3446,11 @@ mod tests {
         }
         use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
         use crate::shared::memory::device::Stream;
+        use crate::shared::spark_waves::test_support::{bind_reply_reduce, reply_reduce_manifest_entry, MockExchange};
         use cuteafd_core::expert_cache::{ExpertSwapBoundary, StartupFillPlan};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_nemochonk::{
-            families::nemochonk::fitq2::Fitq2Catalog,
+            families::nemochonk::fitq2::{startup_fill_specs, Fitq2Catalog},
             placement::families::nemochonk as recipe,
             plan::families::nemochonk::tests::{
                 nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
@@ -3241,14 +3458,18 @@ mod tests {
         };
         use cuteafd_loader_placement::{
             formats::fitq2::{plan_partial_routed_layer_staging, rank_arena_layout},
-            placement::expert_cache::Fitq2SplitWorkSizing,
+            placement::expert_cache::{
+                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            },
             plan::checkpoint::{CheckpointView, CoreView},
         };
+        use serde_json::json;
         use sha2::{Digest, Sha256};
+        use std::collections::BTreeSet;
 
         const DECODE_ROWS: usize = 64;
-        // Enough rows for `m256-a8`, the first INT8 prefill program.
-        const ROWS: usize = 256;
+        // Enough rows for an INT8 prefill program and for a request that the NIC reads from the card.
+        const ROWS: usize = 1024;
         let fixture = Fixture::build_for_tests()?;
         let dir = tempfile::tempdir_in(fixture.directory())?;
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
@@ -3262,11 +3483,32 @@ mod tests {
         let catalog = Fitq2Catalog::open(&cfg, &view, 1)?;
         let geometry = recipe::geometry(&cfg);
         cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
-        let library = fixture.load()?;
+        let library = Arc::new(fixture.load()?);
         fixture.configure_memory(&library, 0, 4 << 30)?;
         fixture.configure_device_flags(&library, 0)?;
         fixture.immediate_copies(&library)?;
         let device = Device { library: &library, id: 0 };
+        let (topk, total) = (cfg.moe.num_experts_per_tok, cfg.moe.num_experts);
+        let quant_name = cuteafd_ffi::nemochonk::NemoChonkRouterDescriptor::expert_input_quant_name_for_width(
+            cfg.moe.expert_latent_dim, false,
+        )?;
+        let latent_dim = cfg.moe.expert_latent_dim;
+        let entries = [
+            json!({
+                "name": quant_name,
+                "pointers": NemoChonkExpertInputQuant::expected_pointers(false).iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "capacity_rows": 4096,
+                "geometry": {"hidden": latent_dim, "row_bytes": latent_dim + latent_dim / 32, "expected_m": 80, "amax_floor": 0.0},
+                "scratch": [],
+            }),
+            reply_reduce_manifest_entry(ROWS),
+        ];
+        fixture.register_programs(&library, &entries)?;
+        fixture.accept_program_launches(&library)?;
+        let bound = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        let quant = NemoChonkExpertInputQuant::bind(&bound, latent_dim, false)?;
+        let reduce = bind_reply_reduce(&bound)?;
         let order = ExpertTileOrder::InputMajor;
         let sublayer = cfg.blocks[cfg.moe_blocks()[0]].mixer_sublayer;
         let residents: Vec<usize> = (0..4).collect();
@@ -3292,16 +3534,17 @@ mod tests {
             card_workspace: [0; 2],
             card_scratch: Vec::new(),
             split: Fitq2SplitWorkSizing::compute(
-                ROWS, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, 1,
+                DECODE_ROWS, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, 1,
             )?,
             online: None,
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,
         };
         let int8 = fitq_prefill::Policy::Int8;
+        // INT8 last: its online case ends with a card that runs its work late, for the rest of the process.
         for (programs, export) in [
-            (RoutedPrograms { prefill: int8, decode: int8, c6_decode: false }, "m64-a8-decode"),
             (RoutedPrograms::from(fitq_prefill::Policy::Exact), "m80"),
+            (RoutedPrograms { prefill: int8, decode: int8, c6_decode: false }, "m64-a8-decode"),
         ] {
             let package = tempfile::tempdir_in(fixture.directory())?;
             let root = package.path().join("rtx-tp1");
@@ -3312,6 +3555,7 @@ mod tests {
                 .map(|capacity| root.join(programs.export(capacity)))
                 .collect();
             assert!(directories.iter().any(|d| d.ends_with(export)), "{export}: {directories:?}");
+            let prefill_export = directories.last().unwrap().file_name().unwrap().to_owned();
             let modules = install_cpu_slot_modules(&directories, geometry, 1, catalog.routed.class, 4)?;
             let mut workspace = RoutedExperts::plan_trunk_fitq2_workspace(
                 &root, geometry, 1, ROWS, programs, order,
@@ -3323,6 +3567,9 @@ mod tests {
             let out = Allocation::new(device, ROWS * cfg.moe.expert_latent_dim * 2, Tag::workspace("test"))?;
             let ids = Allocation::new(device, ROWS * cfg.moe.num_experts_per_tok * 4, Tag::workspace("test"))?;
             let weights = Allocation::new(device, ROWS * cfg.moe.num_experts_per_tok * 4, Tag::workspace("test"))?;
+            let routes = (0..(ROWS * topk) as u32).map(|n| n % total as u32).collect::<Vec<_>>();
+            library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
+            library.copy_h2d(weights.buffer, &0.125f32.to_le_bytes().repeat(routes.len()))?;
             let stream = Stream::new(device)?;
             // SAFETY: live device buffers for `ROWS` rows on an idle stream.
             device.run(|| unsafe {
@@ -3343,7 +3590,9 @@ mod tests {
             let launched = launches()?;
             assert!(launched.len() == 1 && launched[0].ends_with(export), "{export}: launched {launched:?}");
             if programs.prefill == int8 {
-                assert!(directories.iter().any(|d| d.ends_with("m256-a8")), "{directories:?}");
+                assert!(prefill_export.to_string_lossy().ends_with("-a8"), "{prefill_export:?}");
+                assert!(directories.iter().any(|d| d.ends_with(&prefill_export)), "{directories:?}");
+                // This start did not admit split prefill.
                 // SAFETY: as above.
                 let refused = device.run(|| unsafe {
                     experts.enqueue_routed(UsagePhase::Prefill, sublayer, ROWS, latent.buffer, ids.buffer,
@@ -3356,6 +3605,271 @@ mod tests {
                 assert!(refused.contains("FITQ WS A8 prefill cannot launch on partial-residency layer"), "{refused}");
             }
             drop(experts);
+            if programs.prefill == int8 {
+                // No other test of this crate sends masked waves, so the process-wide counters are this test's alone.
+                let decode_hits = || crate::shared::experts::cache::route_observer::CACHE_STATS.snapshot();
+                let before = decode_hits();
+                // `direct`: the NIC reads the rows from the card; without it they are copied to the host first.
+                for (split, online, direct) in [(false, false, true), (true, false, true), (true, false, false), (true, true, true)] {
+                    let label = format!("split={split} online={online} direct={direct}");
+                    let mut cache = cache.clone();
+                    if split {
+                        cache.split = cache.split.with_prefill(ROWS, 2, cfg.moe.expert_latent_dim, topk, 1)?;
+                        cache.rtx_layers[0].1.layer_wide.as_mut().unwrap().split_prefill = true;
+                    }
+                    if online {
+                        let specs = startup_fill_specs(&cfg, &view, &Default::default(), 1, 0)?;
+                        cache.online = Some(Fitq2OnlineCacheAdmission {
+                            sizing: OnlinePullPlanSizing::compute(
+                                &view, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, total, false, 2, 1,
+                            )?
+                            .with_prefill_bitsets(total, 1)?,
+                            expert_codes: extract_online_expert_codes(&specs, &[sublayer]),
+                        });
+                    }
+                    let trunk = RoutedExperts::load_trunk_fitq2_partial(
+                        device, &cfg, &catalog, &view, geometry, &root, &cache, workspace, 1 << 30, None,
+                    )?;
+                    let partial = PartialExpertCache::new(
+                        &library, device, &cfg, DECODE_ROWS, &cache, &[],
+                        |sublayer| trunk.exl3_fitq2_swap_target(sublayer),
+                        vec![Box::new(trunk.exl3_immutable_weights()?)],
+                    )?;
+                    assert_eq!(partial.has_online(), online, "{label}");
+                    let row_bytes = cfg.moe.expert_latent_dim * 2;
+                    let slot_bytes = (ROWS * row_bytes).next_multiple_of(64 << 10);
+                    let wire = Allocation::aligned_64k(device, 2 * slot_bytes, Tag::workspace("test"))?;
+                    let wire_region = wire.buffer;
+                    // SAFETY: `SparkExperts` drops the exchange before `wire`.
+                    let planes = unsafe { build_request_planes(wire.buffer, wire.backing_buffer(), slot_bytes, 2)? };
+                    let mock = MockExchange::new_with_masks(
+                        &library, 0, 2, ROWS, row_bytes, topk, row_bytes, true, direct, Some(reduce.clone()),
+                    )?;
+                    let spark = SparkExperts::over(
+                        Wire::Mock(mock), &library, &cfg, SparkIngress::Bf16, 1, DECODE_ROWS, ROWS, ROWS, planes, Some(wire),
+                    )?;
+                    let mut experts =
+                        RoutedExperts { partial: Some(partial), trunk: Some(trunk), spark: Some(spark), mtp: None };
+                    assert_eq!(experts.splits_prefill(), split, "{label}");
+
+                    // Sends both unit slots, with different rows, routes and gate weights, before it lands either, and
+                    // checks for each who computes what, from where and to where.
+                    let wave_of = |experts: &mut RoutedExperts<'_>, routes: [&[u32]; 2], card: &BTreeSet<usize>, label: &str| -> Result<()> {
+                        assert_ne!(routes[0], routes[1], "{label}");
+                        let gates = |slot: usize| (0..ROWS * topk).map(|n| (1 + slot + 2 * (n % 8)) as f32 / 16.0).collect::<Vec<_>>();
+                        let mut waves = Vec::new();
+                        for (slot, routes) in routes.into_iter().enumerate() {
+                            let label = format!("{label}, slot {slot}");
+                            library.copy_h2d(latent.buffer, &vec![slot as u8 + 1; ROWS * row_bytes])?;
+                            library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
+                            library.copy_h2d(weights.buffer, &gates(slot).iter().flat_map(|gate| gate.to_le_bytes()).collect::<Vec<_>>())?;
+                            if let Some(split) = &experts.partial.as_ref().unwrap().prefill {
+                                library.copy_h2d(split.hot.buffer, &vec![0xEE; split.hot.buffer.bytes])?;
+                            }
+                            // SAFETY: live device buffers for `ROWS` rows on a stream without waits.
+                            waves.push(device.run(|| unsafe {
+                                experts.send_spark_prefill(&quant, 1, sublayer, slot, ROWS, latent.buffer,
+                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw)
+                            })?);
+                            let launched = modules.iter().zip(&directories)
+                                .map(|(module, directory)| (directory, Fixture::take_exl3_launches(module).unwrap()))
+                                .filter(|(_, launches)| !launches.is_empty())
+                                .collect::<Vec<_>>();
+                            if card.is_empty() {
+                                assert!(launched.is_empty() && waves[slot].hot.is_none(), "{label}: {launched:?}");
+                                continue;
+                            }
+                            assert!(launched.len() == 1 && launched[0].0.ends_with(&prefill_export), "{label}: {launched:?}");
+                            let split = experts.partial.as_ref().unwrap().prefill.as_ref().unwrap();
+                            // The programs read the card's routes, never the full ones.
+                            let reads = |ptr: *mut c_void| launched[0].1.iter().any(|l| l.ptrs.contains(&(ptr as usize)));
+                            assert!(reads(split.rtx_ids.buffer.ptr) && !reads(ids.buffer.ptr), "{label}: {launched:?}");
+                            assert!(reads(latent.buffer.ptr) && reads(weights.buffer.ptr), "{label}: {launched:?}");
+                            // The card's sum goes to this slot's result, and no other slot's.
+                            for other in 0..2 {
+                                let mut sum = vec![0u8; ROWS * row_bytes];
+                                library.copy_d2h_quiescent(&mut sum, split.hot_slot(other, ROWS * row_bytes)?)?;
+                                assert!(sum.iter().all(|&byte| (byte != 0xEE) == (other == slot)), "{label}: result {other}");
+                            }
+                            let mut card_ids = vec![0u8; routes.len() * 4];
+                            library.copy_d2h_quiescent(&mut card_ids, row_view(split.rtx_ids.buffer, 0, routes.len(), 4)?)?;
+                            for (id, sent) in card_ids.chunks_exact(4).zip(routes) {
+                                let id = i32::from_le_bytes(id.try_into().unwrap());
+                                assert_eq!(id, if card.contains(&(*sent as usize)) { *sent as i32 } else { -1 }, "{label}");
+                            }
+                        }
+                        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+                        mock.wait_landed(&waves[1].ticket)?;
+                        let sent = mock.take_captured();
+                        assert_eq!(sent.len(), 2, "{label}");
+                        for (slot, (sent, routes)) in sent.iter().zip(routes).enumerate() {
+                            let label = format!("{label}, slot {slot}");
+                            assert_eq!((sent.header.layer_id as usize, sent.header.row_count as usize), (sublayer, ROWS), "{label}");
+                            assert!(sent.rows.iter().all(|row| row.source_kind == ExpertV2SourceKind::Prefill), "{label}");
+                            // The NIC reads the rows from the slot's own part of the card's request planes, or they go out
+                            // with the request. Both waves are still out, so each part must hold its own rows.
+                            let rows = match sent.device_payload {
+                                Some(payload) => {
+                                    assert_eq!(
+                                        (payload.plane(), payload.plane_bytes(), payload.offset(), payload.bytes()),
+                                        (wire_region.ptr as u64, wire_region.bytes, slot * slot_bytes, ROWS * row_bytes),
+                                        "{label}"
+                                    );
+                                    let mut rows = vec![0u8; payload.bytes()];
+                                    library.copy_d2h_quiescent(&mut rows, super::view(wire_region, payload.offset(), payload.bytes())?)?;
+                                    rows
+                                }
+                                None => sent.hidden_payload.clone(),
+                            };
+                            assert_eq!(sent.device_payload.is_some(), direct, "{label}");
+                            assert!(rows == vec![slot as u8 + 1; ROWS * row_bytes], "{label}: other rows");
+                            assert_eq!(sent.routes.iter().map(|sent| sent.expert_id).collect::<Vec<_>>(), routes, "{label}");
+                            assert_eq!(sent.routes.iter().map(|sent| sent.gate_weight).collect::<Vec<_>>(), gates(slot), "{label}");
+                            assert!(sent.routes.iter().enumerate().all(|(n, sent)| sent.row_index as usize == n / topk), "{label}");
+                            let masks = (!card.is_empty()).then(|| routes.chunks(topk).map(|row| {
+                                row.iter().enumerate().filter(|(_, id)| !card.contains(&(**id as usize)))
+                                    .fold(0u32, |mask, (k, _)| mask | 1 << k)
+                            }).collect::<Vec<_>>());
+                            assert_eq!(sent.route_masks, masks, "{label}");
+                        }
+                        assert_ne!(sent[0].header.request_id, sent[1].header.request_id, "{label}");
+                        if routes.iter().any(|routes| routes.iter().any(|&id| card.contains(&(id as usize)))) {
+                            assert_ne!(sent[0].route_masks, sent[1].route_masks, "{label}: the routes do not tell the slots apart");
+                        }
+                        // Where the Sparks' sums land: one range per wave.
+                        let landing = sent.iter().map(|sent| sent.landing.as_ref().unwrap()[0]).collect::<Vec<_>>();
+                        assert!(landing.iter().all(|l| l.bytes == ROWS * row_bytes), "{label}: {landing:?}");
+                        assert!(landing[0].offset.abs_diff(landing[1].offset) >= ROWS * row_bytes, "{label}: {landing:?}");
+                        if !card.is_empty() {
+                            let hot = waves.iter().map(|w| w.hot.unwrap()).collect::<Vec<_>>();
+                            assert!(hot.iter().all(|h| h.bytes == ROWS * row_bytes), "{label}");
+                            assert!(hot[1].ptr as usize >= hot[0].ptr as usize + hot[0].bytes, "{label}: slots overlap");
+                        }
+                        let intake = mock.intake().ptr as usize;
+                        for (wave, landing) in waves.into_iter().zip(landing) {
+                            let hot = wave.hot.map_or(0, |hot| hot.ptr as usize);
+                            fixture.record_program_launches(&library)?;
+                            // SAFETY: as above.
+                            device.run(|| unsafe { experts.land_spark(wave, out.buffer, stream.raw) })?;
+                            // `expert_reply_reduce` adds the slot's own card result to the sum that landed for this wave.
+                            let reduced = fixture.program_launches(&library)?;
+                            assert_eq!(
+                                reduced.iter().map(|l| (l.index, l.ptrs[0], l.ptrs[8], l.ptrs[9])).collect::<Vec<_>>(),
+                                [(1, intake + landing.offset, hot, out.buffer.ptr as usize)], "{label}"
+                            );
+                        }
+                        stream.drain()
+                    };
+                    let reversed = routes.iter().rev().copied().collect::<Vec<_>>();
+                    let wave = |experts: &mut RoutedExperts<'_>, card: &BTreeSet<usize>, label: &str| wave_of(experts, [&routes, &reversed], card, label);
+                    // SAFETY: the stream drains before anything the step touches is dropped.
+                    let step = |experts: &mut RoutedExperts<'_>| device.run(|| unsafe {
+                        let step = experts.begin_online_expert_step(stream.raw)?;
+                        assert_eq!(step.is_some(), online);
+                        experts.end_online_expert_step(step, stream.raw)
+                    });
+                    let bits = |set: &BTreeSet<usize>| {
+                        let mut words = vec![0u64; total.div_ceil(64)];
+                        set.iter().for_each(|&e| words[e / 64] |= 1 << (e % 64));
+                        words
+                    };
+
+                    step(&mut experts)?;
+                    if !split {
+                        wave(&mut experts, &BTreeSet::new(), &label)?;
+                        assert!(experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::new())).is_err());
+                        continue;
+                    }
+                    // The online driver keeps slots free for swaps, so it starts with fewer residents.
+                    let held: BTreeSet<usize> = match &experts.partial.as_ref().unwrap().online {
+                        Some(driver) => driver.resident_experts(sublayer).unwrap().into_iter().collect(),
+                        None => residents.iter().copied().collect(),
+                    };
+                    assert!(held.contains(&1) && held.len() > 1, "{label}: {held:?}");
+                    wave(&mut experts, &held, &label)?;
+                    // The host does not read the routes, so a wave without a hit takes the same path: the Sparks compute
+                    // every route, and the card's program gets only routes of -1, whose sum is zero.
+                    let cold = (0..total as u32).filter(|id| !held.contains(&(*id as usize))).collect::<Vec<_>>();
+                    assert!(cold.len() >= topk, "{label}");
+                    let missed = [0, 1].map(|skip| (0..ROWS * topk).map(|n| cold[(n + skip) % cold.len()]).collect::<Vec<_>>());
+                    wave_of(&mut experts, [&missed[0], &missed[1]], &held, &format!("{label}, no hit"))?;
+                    let set = experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1, total - 1])));
+                    if !online {
+                        assert!(set.unwrap_err().to_string().contains("fixed at startup"), "{label}");
+                        continue;
+                    }
+                    // A new set waits for the step boundary, and names only experts the card holds.
+                    set?;
+                    let map = experts.expert_map_state(true)?.unwrap();
+                    assert_ne!(map.host, map.card, "{label}: the card still has the old set");
+                    // A buffer that ends inside the prefill table, or inside the resident one, is refused before any read.
+                    {
+                        let partial = experts.partial.as_ref().unwrap();
+                        let (driver, share) = (partial.online.as_ref().unwrap(), &partial.prefill.as_ref().unwrap().share);
+                        let table = total.div_ceil(64) * 8;
+                        for (bytes, share, fits) in
+                            [(2 * table, Some(share), true), (2 * table - 1, Some(share), false), (table, None, true), (table - 1, None, false)]
+                        {
+                            let bitsets = Allocation::new(device, bytes, Tag::workspace("test"))?;
+                            for card in [false, true] {
+                                let state = driver.map_state(&bitsets, share, card);
+                                assert_eq!(state.is_ok(), fits, "{label}: {bytes} B, card={card}");
+                            }
+                        }
+                    }
+                    wave(&mut experts, &held, &format!("{label}, before the boundary"))?;
+                    step(&mut experts)?;
+                    wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, one expert"))?;
+                    let after = experts.expert_map_state(true)?.unwrap();
+                    assert_eq!((&after.host, &after.card, after.steps), (&map.host, &map.host, map.steps + 1), "{label}");
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::new()))?;
+                    step(&mut experts)?;
+                    wave(&mut experts, &BTreeSet::new(), &format!("{label}, no expert"))?;
+
+                    // A prefill call that fails with a split wave under way ends its step: more failures than there are
+                    // step events, and the map is free again.
+                    let in_use = |experts: &mut RoutedExperts<'_>| -> Result<bool> {
+                        experts.tick_online_expert_cache()?;
+                        Ok(experts.partial.as_ref().unwrap().online.as_ref().unwrap().is_map_in_use())
+                    };
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&held))?;
+                    for round in 0..=cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING {
+                        let mut sent = None;
+                        // SAFETY: as above.
+                        let failed = unsafe {
+                            in_online_expert_step(&mut experts, |experts| experts, device, stream.raw, |experts| {
+                                let online = experts.partial.as_ref().unwrap().online.as_ref().unwrap();
+                                assert!(online.is_map_in_use(), "round {round}");
+                                sent = Some(device.run(|| experts.send_spark_prefill(&quant, 1, sublayer, 0, ROWS, latent.buffer,
+                                    (ids.buffer, weights.buffer), out.buffer, None, stream.raw))?);
+                                bail!("halfway")
+                            })
+                        };
+                        assert_eq!(failed.unwrap_err().to_string(), "halfway", "round {round}");
+                        let wave = sent.unwrap();
+                        assert!(wave.hot.is_some());
+                        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+                        mock.wait_landed(&wave.ticket)?;
+                        mock.take_captured();
+                        // SAFETY: as above.
+                        device.run(|| unsafe { experts.land_spark(wave, out.buffer, stream.raw) })?;
+                        stream.drain()?;
+                        assert!(!in_use(&mut experts)?, "round {round}: the failed step still holds the map");
+                    }
+                    launches()?;
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1])))?;
+                    step(&mut experts)?;
+                    wave(&mut experts, &BTreeSet::from([1]), &format!("{label}, after failures"))?;
+
+                    // The tables of the last step are still on their way to the card: reading the card waits for them.
+                    fixture.queued_experts(&library)?;
+                    experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&held))?;
+                    step(&mut experts)?;
+                    let state = experts.expert_map_state(true)?.unwrap();
+                    assert_eq!(state.host, state.card, "{label}: read before the copies ended");
+                }
+                assert_eq!(decode_hits(), before, "split prefill waves count in decode's hit rate");
+            }
 
             workspace.policy.c6_decode = true;
             let refused = RoutedExperts::load_trunk_fitq2_partial(

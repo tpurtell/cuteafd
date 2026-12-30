@@ -4,7 +4,7 @@ use crate::shared::{
     prefix::{PrefixArgs, Toggle},
 };
 use cuteafd_core::{
-    expert_cache::{ExpertSwapBoundary, ExpertSwapBoundaryError},
+    expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary, ExpertSwapBoundaryError},
     GqaKvFormat, KvFormatError, KvPrecision,
 };
 use cuteafd_loader_nemochonk::{
@@ -55,11 +55,16 @@ pub struct Args {
     pub fitq_decode: fitq_decode::Request,
     /// Partial-layer expert cache swap boundary (`#1520` / `#1574`): `off` (default, v10 whole-layer
     /// placement), `static` (balanced static partial startup fill over ungated `ClampedRelu2`
-    /// FITQ 2.0 slots overlapped with masked Spark decode waves; prefill stays unmasked on Sparks),
+    /// FITQ 2.0 slots overlapped with masked Spark decode waves),
     /// or `on` (step-boundary lossless online expert swapping over `#1518` pull with Option C3
     /// pinned-map MTP speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: ExpertSwapBoundary,
+    /// `EXPERT_PREFILL_ON_CARD`, a test switch: who computes an expert of a partially cached layer in prefill when card and Sparks
+    /// hold it: `none` (the Sparks, default) or `all` (the card). Needs `EXPERT_SWAP_BOUNDARY=static` or `on`.
+    #[arg(long, env = "EXPERT_PREFILL_ON_CARD", default_value = "none",
+        value_parser = |text: &str| text.parse::<ExpertPrefillOnCard>())]
+    pub expert_prefill_on_card: ExpertPrefillOnCard,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
     pub expert_static_budget_bytes: Option<u64>,
@@ -237,6 +242,7 @@ pub struct Resolved {
     pub routed_prefill: fitq_prefill::Policy,
     pub fitq_decode: fitq_decode::Decode,
     pub expert_swap_boundary: ExpertSwapBoundary,
+    pub expert_prefill_on_card: ExpertPrefillOnCard,
     pub decode_rows: usize,
     pub concurrency: usize,
     pub kv: NemoChonkKvFormats,
@@ -279,6 +285,7 @@ impl Resolved {
             .value("mtp", self.mtp)
             .value("vision", vision_mode_label(self.vision))
             .value("expert-swap-boundary", self.expert_swap_boundary.to_string())
+            .value("expert-prefill-on-card", self.expert_prefill_on_card.to_string())
             .publish();
         let prefill = if self.core_mode.is_fitq2_native() { self.fitq_prefill } else { fitq_prefill::Request::Exact };
         cuteafd_bench::context::set_resolved_with_default(
@@ -642,9 +649,10 @@ fn resolve_inner(
         }
     } else if args.expert_static_budget_bytes.is_some()
         || args.expert_static_ranking_json.is_some()
+        || args.expert_prefill_on_card != ExpertPrefillOnCard::None
     {
         return Err(OptionError::ExpertSwapBoundary(
-            "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
+            "--expert-static-budget-bytes, --expert-static-ranking-json and EXPERT_PREFILL_ON_CARD=all require EXPERT_SWAP_BOUNDARY=static or on"
                 .into(),
         ));
     }
@@ -666,6 +674,7 @@ fn resolve_inner(
         routed_prefill,
         fitq_decode,
         expert_swap_boundary: args.expert_swap_boundary,
+        expert_prefill_on_card: args.expert_prefill_on_card,
         decode_rows: requested as usize,
         concurrency: usize::from(args.max_sequences),
         kv,
@@ -1364,6 +1373,21 @@ pub(super) mod tests {
             &slots_backend,
         );
         assert!(matches!(budget_off, Err(OptionError::ExpertSwapBoundary(_))));
+
+        // 3b. Prefill on the card is off by default and needs partial layers.
+        for (named, boundary, resolved) in [
+            (None, "static", Some(ExpertPrefillOnCard::None)),
+            (Some("none"), "off", Some(ExpertPrefillOnCard::None)),
+            (Some("all"), "static", Some(ExpertPrefillOnCard::All)),
+            (Some("ALL"), "on", Some(ExpertPrefillOnCard::All)),
+            (Some("all"), "off", None),
+        ] {
+            let mut argv = vec!["--host-cache-bytes", "0", "--expert-swap-boundary", boundary];
+            argv.extend(named.into_iter().flat_map(|value| ["--expert-prefill-on-card", value]));
+            let got = resolve_for_checkpoint_view(&parse(&argv), &cfg, &view, true, 2, &slots_backend);
+            assert_eq!(got.ok().map(|r| r.expert_prefill_on_card), resolved, "{argv:?}");
+        }
+        assert!(try_parse(&["--expert-prefill-on-card", "some"]).is_err());
 
         // 4. Both `static` and `on` keep default MTP=3 and explicit `--mtp 0..=3` on 1xRTX + 2 Sparks
         //    (`#1520` Step 4 Option C3, Decision #455).

@@ -1329,13 +1329,12 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
             return self.prime_steps(rows);
         };
         let bound = &self.executions.as_ref().expect("initialized EXL3 rank")[package];
-        let partial = self.weights[self.packages[package].members[member]].layout.partial_residency;
-        if !partial {
+        if self.weights[self.packages[package].members[member]].runs_ws_a8_prefill() {
             return prime_steps(bound.iter().map(Exl3Execution::capacity), rows);
         }
         // An all-partial package has no complete layer to prime FITQ WS A8 prefill against, and
-        // `Exl3Execution::launch_rows_into` refuses WS A8 on partial-residency layers (prefill
-        // runs on Sparks). Keep priming every non-WS-A8 capacity (decode, plus exact A16 if
+        // without split prefill `Exl3Execution::launch_rows_into` refuses WS A8 on partial-residency
+        // layers (prefill runs on Sparks). Keep priming every non-WS-A8 capacity (decode, plus exact A16 if
         // selected) while skipping any step that would dispatch a FITQ WS A8 execution.
         let routed = programs(self.selection, self.prefill);
         prime_steps(

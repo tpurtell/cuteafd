@@ -1194,8 +1194,17 @@ pub const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 6] = ["glm5_flash", "glm54", "hy
 fn check_expert_swap_boundary_family(
     family: &str,
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
     is_native_fitq2: bool,
 ) -> Option<(String, &'static str)> {
+    if prefill_on_card != cuteafd_core::expert_cache::ExpertPrefillOnCard::None
+        && !(family == "nemochonk" && boundary.is_enabled())
+    {
+        return Some((
+            format!("{family}: EXPERT_PREFILL_ON_CARD={prefill_on_card} needs NemoChonk with EXPERT_SWAP_BOUNDARY=static or on"),
+            "Leave EXPERT_PREFILL_ON_CARD at none.",
+        ));
+    }
     if !boundary.is_enabled() {
         return None;
     }
@@ -1264,7 +1273,7 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         .as_ref()
         .is_some_and(|v| v.fitq2().is_some());
     if let Some((reason, how)) =
-        check_expert_swap_boundary_family(family, options.expert_swap_boundary, is_native_fitq2)
+        check_expert_swap_boundary_family(family, options.expert_swap_boundary, options.expert_prefill_on_card, is_native_fitq2)
     {
         report.refuse_placement(reason.clone(), how);
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
@@ -1708,9 +1717,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }
         resolved.apply_spark_budget();
         report.spark_budget_bytes = resolved.maximum_spark_capacity();
-        if let Some(boundary) = resolved.layout.as_ref().map(|l| l.expert_swap_boundary) {
+        if let Some((boundary, prefill_on_card)) =
+            resolved.layout.as_ref().map(|l| (l.expert_swap_boundary, l.expert_prefill_on_card))
+        {
             if let Some((reason, how)) =
-                check_expert_swap_boundary_family(family.id(), boundary, true)
+                check_expert_swap_boundary_family(family.id(), boundary, prefill_on_card, true)
             {
                 report.refuse_placement(reason, how);
                 return Ok(report);

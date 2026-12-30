@@ -8,18 +8,19 @@
 use super::{
     ExpertCodePair, Fitq2LayerDeviceTarget, GpuRepackExecutor, MapPinId, MasterLayerInit,
     MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig, OnlineSwapCoordinator,
-    PullTransportClient, RepackDestOwner, RouteDeltaBatch, SwapEpoch, TickSummary,
+    PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch, SwapEpoch, TickSummary,
     WaveRouteObserver,
 };
 use crate::shared::experts::{exl3::fitq2::residency_for_fitq2_layer, pull::now_ns, pull_attach};
-use crate::shared::memory::{HostAllocation, Tag};
+use crate::shared::memory::{device::Allocation, HostAllocation, Tag};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{CuteafdHostBuffer, NativeLibrary};
+use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
     V41Exl3Layer,
 };
-use std::collections::{BTreeMap, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -66,6 +67,36 @@ impl Drop for StepEventRing<'_> {
     }
 }
 
+/// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, resident
+/// set and prefill set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpertMapState {
+    pub epoch: u64,
+    /// Steps ended so far.
+    pub steps: u64,
+    /// Experts being pulled or written into their slots.
+    pub in_flight: usize,
+    /// Experts complete in their slots, waiting for a commit.
+    pub ready: usize,
+    pub committed: u64,
+    /// Experts whose copy into their slot has been started so far.
+    pub writes: u64,
+    /// What the next step publishes.
+    pub host: BTreeMap<usize, String>,
+    /// What the card holds; empty if not asked for.
+    pub card: BTreeMap<usize, String>,
+}
+
+/// The `bytes` of one table at `offset` of `bitsets`.
+fn table_at(bitsets: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
+    ensure!(
+        offset.checked_add(bytes).is_some_and(|end| end <= bitsets.bytes),
+        "expert bitset of {bytes} B at {offset} outside its buffer of {} B",
+        bitsets.bytes
+    );
+    Ok(CuteafdDeviceBuffer { ptr: bitsets.ptr.wrapping_byte_add(offset), bytes, ..bitsets })
+}
+
 /// Reusable online step-boundary expert swap driver for one single-GPU coordinator lane.
 pub struct OnlineStepDriver<'a> {
     family_label: &'static str,
@@ -76,6 +107,8 @@ pub struct OnlineStepDriver<'a> {
     lane_meta_stage: HostAllocation<'a>,
     lane_meta_stage_alias: *mut c_void,
     lane_meta_stage_frame_bytes: usize,
+    /// Per swappable layer: offset of its prefill bitset in a stage frame (#1645); empty without a prefill share.
+    prefill_stage: BTreeMap<usize, usize>,
     /// Per genuinely partial-residency layer: `(descriptor_stage_offset, bitset_stage_offset, descriptor_device_ptr)`.
     layer_stage_map: BTreeMap<usize, (usize, usize, *mut c_void)>,
     step_events: StepEventRing<'a>,
@@ -299,6 +332,7 @@ impl<'a> OnlineStepDriver<'a> {
             lane_meta_stage,
             lane_meta_stage_alias,
             lane_meta_stage_frame_bytes: frame_bytes,
+            prefill_stage: BTreeMap::new(),
             layer_stage_map,
             step_events,
             next_step_fence_id: 1,
@@ -309,6 +343,41 @@ impl<'a> OnlineStepDriver<'a> {
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
+    }
+
+    /// Before the first step and before [`Self::observer`] is handed out: also publish the experts the card computes
+    /// in prefill ([`Self::begin_step_with_prefill`]) and count split prefill waves.
+    pub fn enable_prefill_share(&mut self) -> Result<()> {
+        ensure!(
+            self.prefill_stage.is_empty() && self.next_step_fence_id == 1 && self.active_step_events.is_empty(),
+            "prefill share enabled after the first online step"
+        );
+        let overflow = "online prefill bitset staging overflow";
+        let mut cursor = self.lane_meta_stage_frame_bytes.checked_next_multiple_of(8).context(overflow)?;
+        for (&layer, state) in self.coordinator.master().layers() {
+            self.prefill_stage.insert(layer, cursor);
+            cursor = cursor.checked_add(state.bitset_bytes()).context(overflow)?;
+        }
+        let ring_bytes = cursor
+            .checked_mul(cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING)
+            .context("online lane_meta_stage ring bytes overflow")?;
+        ensure!(
+            ring_bytes <= self.lane_meta_stage.buffer.bytes,
+            "{} online lane_meta_stage ring with prefill bitsets {ring_bytes} exceeds admitted {}",
+            self.family_label,
+            self.lane_meta_stage.buffer.bytes
+        );
+        self.lane_meta_stage_frame_bytes = cursor;
+        self.observer.enable_prefill()
+    }
+
+    /// The experts of `layer` in the current map; `None` for a layer that is not swapped.
+    pub fn resident_experts(&self, layer: usize) -> Option<Vec<usize>> {
+        self.coordinator.master().layer(layer).map(|state| state.resident_experts())
+    }
+
+    fn prefill_totals(&self) -> (u64, u64, u64) {
+        self.observer.prefill().map_or((0, 0, 0), WaveRouteObserver::totals)
     }
 
     pub fn observer(&self) -> Arc<WaveRouteObserver> {
@@ -359,6 +428,67 @@ impl<'a> OnlineStepDriver<'a> {
     /// Explicit-token round unpin API (fails closed on unknown or double-released tokens).
     pub fn unpin_map(&mut self, pin: MapPinId) -> Result<SwapEpoch> {
         self.coordinator.end_spec_round(pin)
+    }
+
+    /// The map for diagnosis, read without moving it. Tables on the card change only in `begin_step`, so after a step
+    /// they are the ones it used. `bitsets` owns the buffer of `begin_step`; one that does not hold every table is
+    /// refused. With `card` this waits for all work on that card, then reads the tables there; without, it reads host
+    /// memory only and waits for nothing.
+    pub fn map_state(
+        &self,
+        bitsets: &Allocation<'_>,
+        share: Option<&PrefillShare>,
+        card: bool,
+    ) -> Result<ExpertMapState> {
+        if card {
+            bitsets.device.run(|| self.library.cuda_device_synchronize())?;
+        }
+        let t = self.coordinator.telemetry();
+        let mut state = ExpertMapState {
+            epoch: t.current_epoch,
+            steps: self.next_step_fence_id - 1,
+            in_flight: t.active_staging_slots,
+            ready: t.ready_commits_pending,
+            committed: t.swaps_committed,
+            writes: t.repacks_started,
+            ..Default::default()
+        };
+        for (&layer, resident) in self.coordinator.master().layers() {
+            let &(_, _, descriptor) = self.layer_stage_map.get(&layer).context("layer without device tables")?;
+            let mut slots = vec![0u8; resident.descriptor_map_bytes()];
+            resident.write_descriptor_map_le(&mut slots)?;
+            let mut bits = vec![0u8; resident.bitset_bytes()];
+            resident.write_bitset_le(&mut bits)?;
+            let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
+            let at = |offset, table: &[u8]| table_at(bitsets.buffer, offset, table.len()).with_context(|| format!("layer {layer}"));
+            // The upload at startup checked that the descriptor table holds this many bytes.
+            let descriptor = CuteafdDeviceBuffer { ptr: descriptor, bytes: slots.len(), ..bitsets.buffer };
+            let mut tables = vec![(descriptor, slots), (at(resident.bitset_device_offset, &bits)?, bits)];
+            if let Some((offset, table)) = prefill {
+                tables.push((at(offset, &table)?, table));
+            }
+            let (mut host, mut held) = (Sha256::new(), Sha256::new());
+            for (source, table) in tables {
+                host.update(&table);
+                if !card {
+                    continue;
+                }
+                let mut read = vec![0u8; table.len()];
+                bitsets.device.run(|| self.library.copy_d2h_quiescent(&mut read, source))?;
+                held.update(&read);
+            }
+            let hex = |hash: Sha256| hash.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
+            state.host.insert(layer, hex(host));
+            if card {
+                state.card.insert(layer, hex(held));
+            }
+        }
+        Ok(state)
+    }
+
+    /// Whether a step or a pin still uses a map, as of the last tick: its slots cannot be refilled yet.
+    pub fn is_map_in_use(&self) -> bool {
+        self.coordinator.epochs().min_active_epoch().is_some()
     }
 
     pub fn is_map_pinned(&self) -> bool {
@@ -455,6 +585,7 @@ impl<'a> OnlineStepDriver<'a> {
         if should_log {
             self.last_log_ns = now;
             let t = self.coordinator.telemetry();
+            let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
             tracing::info!(
                 family = self.family_label,
                 epoch = t.current_epoch,
@@ -473,6 +604,9 @@ impl<'a> OnlineStepDriver<'a> {
                 slots_quarantined = t.slots_quarantined,
                 k_stage_stalls = t.k_stage_stalls,
                 hit_rate = t.hit_rate(),
+                prefill_card_routes,
+                prefill_spark_routes,
+                prefill_waves,
                 step_boundary_stalls = t.step_boundary_stalls,
                 transport_down = t.transport_down,
                 "EXPERT_SWAP_BOUNDARY=on telemetry"
@@ -501,6 +635,22 @@ impl<'a> OnlineStepDriver<'a> {
         bitsets_base: *mut c_void,
         stream: *mut c_void,
     ) -> Result<(SwapEpoch, usize)> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_with_prefill(bitsets_base, None, stream) }
+    }
+
+    /// [`Self::begin_step`] that also publishes the prefill bitsets of `share`: of every layer whose resident map
+    /// changed, and of every layer with a new wanted set. A driver with an enabled share takes it in every step.
+    ///
+    /// # Safety
+    /// As [`Self::begin_step`]; `bitsets_base` also covers the table of `share`.
+    pub unsafe fn begin_step_with_prefill(
+        &mut self,
+        bitsets_base: *mut c_void,
+        mut share: Option<&mut PrefillShare>,
+        stream: *mut c_void,
+    ) -> Result<(SwapEpoch, usize)> {
+        ensure!(share.is_some() != self.prefill_stage.is_empty(), "online step with a mismatched prefill share");
         if self.free_step_event_slots.is_empty() {
             let active_ids: Vec<u64> = self.active_step_events.keys().copied().collect();
             for fid in active_ids {
@@ -529,9 +679,10 @@ impl<'a> OnlineStepDriver<'a> {
         let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_lane_step(0, synced)?;
-        if !changed.is_empty() {
+        let shares: BTreeSet<usize> = share.as_ref().map_or_else(BTreeSet::new, |share| share.due(&changed));
+        if !changed.is_empty() || !shares.is_empty() {
             let mut regions: Vec<(*mut c_void, *const c_void, u64)> =
-                Vec::with_capacity(changed.len() * 2);
+                Vec::with_capacity(changed.len() * 2 + shares.len());
             let frame_base = ring_slot * self.lane_meta_stage_frame_bytes;
             let alias_base = self.lane_meta_stage_alias.wrapping_byte_add(frame_base);
             let stage_bytes = &mut self.lane_meta_stage.bytes_mut()
@@ -560,6 +711,26 @@ impl<'a> OnlineStepDriver<'a> {
                     alias_base.wrapping_byte_add(bit_off) as *const c_void,
                     bit_len as u64,
                 ));
+            }
+            if let Some(share) = share.as_deref_mut() {
+                for &layer_id in &shares {
+                    let state = self
+                        .coordinator
+                        .master()
+                        .layer(layer_id)
+                        .with_context(|| format!("prefill share of layer {layer_id}, which has no online map"))?;
+                    let offset = *self
+                        .prefill_stage
+                        .get(&layer_id)
+                        .with_context(|| format!("missing prefill stage offset for layer {layer_id}"))?;
+                    let len = state.bitset_bytes();
+                    let device = share.publish(layer_id, &state.resident_bitset, &mut stage_bytes[offset..offset + len])?;
+                    regions.push((
+                        bitsets_base.wrapping_byte_add(device),
+                        alias_base.wrapping_byte_add(offset) as *const c_void,
+                        len as u64,
+                    ));
+                }
             }
             for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
                 // SAFETY: forwarded from caller's `begin_step` safety contract: mapped pinned
@@ -609,6 +780,7 @@ impl<'a> OnlineStepDriver<'a> {
 impl Drop for OnlineStepDriver<'_> {
     fn drop(&mut self) {
         let t = self.coordinator.telemetry();
+        let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
         tracing::info!(
             family = self.family_label,
             epoch = t.current_epoch,
@@ -619,10 +791,25 @@ impl Drop for OnlineStepDriver<'_> {
             pull_failed_link = t.pull_failed_link,
             slots_quarantined = t.slots_quarantined,
             hit_rate = t.hit_rate(),
+            prefill_card_routes,
+            prefill_spark_routes,
+            prefill_waves,
             step_boundary_stalls = t.step_boundary_stalls,
             transport_down = t.transport_down,
             "EXPERT_SWAP_BOUNDARY=on driver drop summary"
         );
         // `self.step_events` (`StepEventRing`) destroys all CUDA ordering events automatically on drop.
+    }
+}
+
+#[test]
+fn a_bitset_table_lies_inside_its_buffer() {
+    let bitsets = CuteafdDeviceBuffer { ptr: 4096 as *mut c_void, bytes: 32, ..Default::default() };
+    for (offset, bytes) in [(0, 16), (16, 16), (0, 32)] {
+        let table = table_at(bitsets, offset, bytes).unwrap();
+        assert_eq!((table.ptr as usize, table.bytes), (4096 + offset, bytes));
+    }
+    for (offset, bytes) in [(16, 17), (24, 16), (33, 0), (usize::MAX - 7, 16)] {
+        assert!(table_at(bitsets, offset, bytes).is_err(), "{bytes} B at {offset}");
     }
 }

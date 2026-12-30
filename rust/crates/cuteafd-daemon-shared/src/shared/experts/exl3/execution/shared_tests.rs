@@ -742,6 +742,17 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
     assert!(partial_plan.is_partial_residency());
     let whole_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &whole_plan)?;
     let partial_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(14), &partial_plan)?;
+    // The same partial layer in a start that admitted split prefill (#1645).
+    let mut split_plan = partial_plan.clone();
+    split_plan.layer_wide.as_mut().context("partial plan without layer-wide facts")?.split_prefill = true;
+    assert_eq!([&whole_plan, &partial_plan, &split_plan].map(|plan| plan.runs_ws_a8_prefill()), [true, false, true]);
+    let split_weights = Rc::new(mount_fitq2_layers(
+        device,
+        &view,
+        vec![(split_plan, residency_for_fitq2_layer(V41Exl3Layer::Backbone(14), &partial_plan)?)],
+        0,
+        usize::MAX,
+    )?);
     let weights = Rc::new(mount_fitq2_layers(
         device,
         &view,
@@ -814,7 +825,7 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
     let arena = device.run(|| {
         Exl3Workspace::new(&library, &dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)
     })?;
-    let bind = |dir: &Path| -> Result<Exl3Execution<'_>> {
+    let bind_split = |dir: &Path, split: bool| -> Result<Exl3Execution<'_>> {
         device.run(|| {
             // SAFETY: CPU fixture slot modules implement the trusted EXL3 ABI.
             let modules = unsafe { Exl3Modules::load(&library, dir, Exl3InputFormat::Fp8K32)? };
@@ -823,8 +834,8 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
             unsafe {
                 Exl3Execution::with_package(
                     &library,
-                    weights.clone(),
-                    vec![0, 1],
+                    if split { split_weights.clone() } else { weights.clone() },
+                    if split { vec![0] } else { vec![0, 1] },
                     GEOMETRY,
                     modules,
                     Exl3Epilogue::Sum,
@@ -833,9 +844,11 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
             }
         })
     };
+    let bind = |dir: &Path| bind_split(dir, false);
     let mut decode_a16 = bind(&dirs[0])?;
     let mut decode_a8 = bind(&dirs[1])?;
     let mut prefill_ws_a8 = bind(&dirs[2])?;
+    let mut split_prefill_ws_a8 = bind_split(&dirs[2], true)?;
     assert!(!decode_a16.fitq_ws_a8(), "A16 decode must not carry FITQ WS A8 contract");
     assert!(!decode_a8.fitq_ws_a8(), "A8 decode must not carry FITQ WS A8 contract");
     assert!(prefill_ws_a8.fitq_ws_a8(), "m256-a8 must bind FITQ WS A8 (`core_output_slot`)");
@@ -888,6 +901,19 @@ fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_disp
         whole_a8_launches.iter().any(|l| l.kind == 'c')
             && whole_a8_launches.iter().any(|l| l.kind == 's'),
         "complete layer 4 must dispatch FITQ WS A8 core and sum: {whole_a8_launches:?}"
+    );
+    Fixture::take_exl3_launches(&library)?;
+
+    // 2b) So does the partial layer where split prefill was admitted.
+    // SAFETY: live aligned device buffers covering `WS_ROWS` on idle startup stream.
+    device.run(|| unsafe {
+        split_prefill_ws_a8.launch_rows_into(0, inputs, WS_ROWS, stream.raw, output.buffer, None)
+    })?;
+    stream.drain()?;
+    let split_a8_launches = Fixture::take_exl3_launches(&a8_prefill_mod)?;
+    assert!(
+        split_a8_launches.iter().any(|l| l.kind == 'c') && split_a8_launches.iter().any(|l| l.kind == 's'),
+        "partial layer 14 with split prefill must dispatch FITQ WS A8 core and sum: {split_a8_launches:?}"
     );
     Fixture::take_exl3_launches(&library)?;
 

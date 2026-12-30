@@ -16,11 +16,12 @@ pub mod driver;
 pub mod epoch;
 pub mod fitq2_repack;
 mod partial;
+mod prefill_share;
 pub mod policy;
 pub mod route_observer;
 pub mod trace;
 
-pub use driver::OnlineStepDriver;
+pub use driver::{ExpertMapState, OnlineStepDriver};
 pub use epoch::{
     LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable, PromotionId,
     ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,
@@ -33,6 +34,7 @@ pub use fitq2_repack::{
 };
 pub(crate) use fitq2_repack::spark_export_layer_for_exl3;
 pub use partial::PartialExpertCache;
+pub use prefill_share::PrefillShare;
 pub use policy::{
     AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, SwapDecision, SwapValue,
 };

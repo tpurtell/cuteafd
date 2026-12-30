@@ -417,7 +417,8 @@ pub struct PartialCacheContract {
     /// Unified single-card weight arena covering whole-pinned `0..pinned_layers` plus partial-cached
     /// remote layers (`None` during `P == 0` zero-partial dry-run).
     pub arena_layout: Option<WeightArenaLayout>,
-    /// Exact row capacity bound on GPU 0 RTX expert workspace (`decode_rows` when `P == 0`, `most_rows` when `P > 0`).
+    /// Exact row capacity bound on GPU 0 RTX expert workspace: `decode_rows` when only decode runs experts on the
+    /// card, `most_rows` when whole layers are pinned (`P > 0`) or prefill of partial layers splits (#1645).
     pub workspace_rows: usize,
     pub rtx_workspace: workspace::RtxExpertWorkspace,
     pub split: cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing,
@@ -441,6 +442,8 @@ pub enum PartialCacheFallback {
 #[derive(Debug, Clone, Default)]
 pub struct ExpertSwapOptions {
     pub boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Whether the card computes its experts of partial layers in prefill too (#1645).
+    pub prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
     /// Optional diagnostic byte cap on the partial expert cache arena.
     pub budget_bytes: Option<u64>,
     /// Optional diagnostic per-layer expert preference permutation (keyed by consolidated sublayer ID).
@@ -934,6 +937,13 @@ pub fn contract(
         }
         let max_step_rows = usize::try_from(rows.max(s.decode_rows))
             .map_err(|_| Refusal::Overflow("nemochonk partial workspace rows"))?;
+        if pc.split.prefill.is_some_and(|prefill| prefill.rows > pc.workspace_rows) {
+            return Err(invalid(format!(
+                "NemoChonk splits prefill waves of {} rows over an RTX expert workspace of {} rows",
+                pc.split.prefill.map_or(0, |prefill| prefill.rows),
+                pc.workspace_rows
+            )));
+        }
         if pc.workspace_rows == 0 || pc.workspace_rows > max_step_rows {
             return Err(invalid(format!(
                 "NemoChonk partial expert cache workspace_rows {} outside 1..={max_step_rows}",
@@ -2700,6 +2710,7 @@ pub fn admit_with_boundary(
     };
     let decode_rows = usize::try_from(settings.decode_rows)?;
     let most_rows = usize::try_from(settings.prefill.rows.max(settings.decode_rows))?;
+    let splits_prefill = swap.prefill_on_card == cuteafd_core::expert_cache::ExpertPrefillOnCard::All;
     let all_trunk_staged = crate::families::nemochonk::fitq2::plan_trunk_routed_staging(
         cfg, catalog, view, 1, 0, false, tile_order,
     )?;
@@ -2719,7 +2730,7 @@ pub fn admit_with_boundary(
      -> anyhow::Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
         let mut last_fallback: Option<PartialCacheFallback> = None;
         for pinned_p in initial_pinned_p..=max_pinned_p {
-            let workspace_rows = if pinned_p == 0 {
+            let workspace_rows = if pinned_p == 0 && !splits_prefill {
                 decode_rows
             } else {
                 most_rows
@@ -2728,13 +2739,22 @@ pub fn admit_with_boundary(
             let remote_count = inv.routed.len() - pinned_p;
             // CRITICAL: NemoChonk routed experts run in latent space (`expert_latent_dim`),
             // and are UNGATED (`ClampedRelu2`: 2 projections `w1`/`w2`, NO `gate`, `gated = false`).
-            let split = Fitq2SplitWorkSizing::compute(
+            let mut split = Fitq2SplitWorkSizing::compute(
                 decode_rows,
                 cfg.moe.expert_latent_dim,
                 cfg.moe.num_experts_per_tok,
                 cfg.moe.num_experts,
                 remote_count,
             )?;
+            if splits_prefill {
+                split = split.with_prefill(
+                    usize::try_from(settings.prefill.rows)?,
+                    usize::try_from(settings.prefill.waves)?,
+                    cfg.moe.expert_latent_dim,
+                    cfg.moe.num_experts_per_tok,
+                    remote_count,
+                )?;
+            }
             let online_sizing = if include_online {
                 let spark_split = cuteafd_core::tp_units::fitq_spark_split(
                     inv.sparks,
@@ -2748,7 +2768,7 @@ pub fn admit_with_boundary(
                         cfg.moe.expert_hidden_dim
                     )
                 })?;
-                Some(OnlinePullPlanSizing::compute_with_tp(
+                let sizing = OnlinePullPlanSizing::compute_with_tp(
                     view,
                     cfg.moe.expert_latent_dim,
                     cfg.moe.expert_hidden_dim,
@@ -2757,7 +2777,12 @@ pub fn admit_with_boundary(
                     inv.sparks,
                     spark_split.tp,
                     remote_count,
-                )?)
+                )?;
+                Some(if splits_prefill {
+                    sizing.with_prefill_bitsets(cfg.moe.num_experts, remote_count)?
+                } else {
+                    sizing
+                })
             } else {
                 None
             };
@@ -2935,6 +2960,10 @@ pub fn admit_with_boundary(
 
         let mut all_rtx_layers = whole_staged.clone();
         all_rtx_layers.extend(partial_staged);
+        // The one place where NemoChonk's start says whether its partial layers may run INT8 prefill programs.
+        for facts in all_rtx_layers.iter_mut().filter_map(|(_, staging)| staging.layer_wide.as_mut()) {
+            facts.split_prefill = split.prefill.is_some();
+        }
         all_rtx_layers.sort_by_key(|(id, _)| *id);
         let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
 

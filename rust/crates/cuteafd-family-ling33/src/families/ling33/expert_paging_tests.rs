@@ -1626,6 +1626,7 @@ fn ling33_pinned_plus_partial_a8_prefill_bind_succeeds_for_uniform_and_fails_clo
 /// - Under `EXL3_PREFILL=exact` (A16 prefill):
 ///   - All-partial `Clamp10` has no FITQ WS A8 capacities, so `prime_programs` primes every decode
 ///     and A16 prefill capacity cleanly.
+/// - With split prefill admitted for the partial layers (#1645) they prime FITQ WS A8 as well: every capacity.
 #[test]
 fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() -> Result<()> {
     use crate::shared::{
@@ -1682,9 +1683,10 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
 
     // Use cold expert 0 on partial layers to prove priming never depends on resident row 0.
     let cold0_selected = [5usize, 17, 42];
-    for (prefill_req, expect_ws_a8) in [
-        (fitq_prefill::Request::Auto, true),
-        (fitq_prefill::Request::Exact, false),
+    for (prefill_req, expect_ws_a8, split_prefill) in [
+        (fitq_prefill::Request::Auto, true, false),
+        (fitq_prefill::Request::Exact, false, false),
+        (fitq_prefill::Request::Auto, true, true),
     ] {
         let build = tempfile::tempdir_in(fixture.directory())?;
         let programs = testing::write_routed_packages(build.path(), routed, &[1], &[2], true);
@@ -1760,7 +1762,7 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
             true,
             bank.tile_order,
         )?;
-        let layer14 = plan_partial_routed_layer_staging(
+        let mut layer14 = plan_partial_routed_layer_staging(
             &view,
             "model.layers.14.mlp",
             1,
@@ -1770,7 +1772,7 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
             bank.tile_order,
             &cold0_selected,
         )?;
-        let layer64 = plan_partial_routed_layer_staging(
+        let mut layer64 = plan_partial_routed_layer_staging(
             &view,
             "model.layers.64.mlp",
             1,
@@ -1780,6 +1782,10 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
             bank.tile_order,
             &cold0_selected,
         )?;
+        for layer in [&mut layer14, &mut layer64] {
+            layer.layer_wide.as_mut().unwrap().split_prefill = split_prefill;
+        }
+        let skips_ws_a8 = expect_ws_a8 && !split_prefill;
         let packages = bank.card_packages(&catalog.cfg);
 
         // Case A: Unclamped mixes whole layer 4 + partial layer 14; Clamp10 is all-partial layer 64.
@@ -1808,8 +1814,8 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
         assert!(l4_steps.iter().any(|&(phase, _)| phase == UsagePhase::Prefill));
         assert_eq!(
             l64_steps.iter().any(|&(phase, _)| phase == UsagePhase::Prefill),
-            !expect_ws_a8,
-            "prefill_req={prefill_req:?}: Clamp10 partial layer 64 prime_steps={l64_steps:?}"
+            !skips_ws_a8,
+            "prefill_req={prefill_req:?} split_prefill={split_prefill}: Clamp10 partial layer 64 prime_steps={l64_steps:?}"
         );
         for module in modules.iter().flatten() {
             Fixture::take_exl3_launches(module)?;
@@ -1856,8 +1862,8 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
         );
         assert_eq!(
             launched(1)?,
-            if expect_ws_a8 { decode_caps.clone() } else { capacities.clone() },
-            "prefill_req={prefill_req:?}: all-partial Clamp10 (layer 64) must prime decode and skip WS A8 prefill"
+            if skips_ws_a8 { decode_caps.clone() } else { capacities.clone() },
+            "prefill_req={prefill_req:?} split_prefill={split_prefill}: all-partial Clamp10 (layer 64) must prime decode, and WS A8 prefill only when split"
         );
         drop(mixed_lane);
 
@@ -1897,8 +1903,9 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
                 )
             })?;
             stream.drain()?;
-            assert_eq!(launched(0)?, decode_caps, "all-partial Unclamped must prime decode only");
-            assert_eq!(launched(1)?, decode_caps, "all-partial Clamp10 must prime decode only");
+            let primed = if skips_ws_a8 { &decode_caps } else { &capacities };
+            assert_eq!(launched(0)?, *primed, "all-partial Unclamped, split_prefill={split_prefill}");
+            assert_eq!(launched(1)?, *primed, "all-partial Clamp10, split_prefill={split_prefill}");
             drop(partial_lane);
         }
         drop(modules);

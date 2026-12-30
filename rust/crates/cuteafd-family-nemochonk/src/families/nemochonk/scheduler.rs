@@ -91,6 +91,14 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Runs the units of one prefill call as one step of the online expert map, when prefill may use card slots of
+    /// partial layers: their slots and tables stay as they are until every unit has passed on the GPU.
+    fn with_prefill_expert_step(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()>
+    where
+        Self: Sized,
+    {
+        run(self)
+    }
     /// Swap counters of `EXPERT_SWAP_BOUNDARY=on`; `None` without online swaps.
     fn online_expert_telemetry(&self) -> Option<OnlineCacheTelemetry> {
         None
@@ -760,23 +768,26 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         }
         let slot_media = self.slot_media.borrow();
         let logits = self.submit(|execution| {
-            let mut hooks = Hooks {
-                execution,
-                input: HooksInput::Single {
-                    placement: p,
-                    tokens,
-                },
-                slot_media: &slot_media,
-                unit_rows: self.shape.unit_rows,
-                logit_rows,
-                head_rows: self.shape.decode_rows,
-                sink,
-                logits: None,
-                library: self.library,
-            };
-            prefill_pipeline::run_prefill_units(&mut hooks, &units, waves)?;
-            let logits = hooks.logits.take();
-            drop(hooks);
+            let mut logits = None;
+            execution.with_prefill_expert_step(|execution| {
+                let mut hooks = Hooks {
+                    execution,
+                    input: HooksInput::Single {
+                        placement: p,
+                        tokens,
+                    },
+                    slot_media: &slot_media,
+                    unit_rows: self.shape.unit_rows,
+                    logit_rows,
+                    head_rows: self.shape.decode_rows,
+                    sink,
+                    logits: None,
+                    library: self.library,
+                };
+                prefill_pipeline::run_prefill_units(&mut hooks, &units, waves)?;
+                logits = hooks.logits.take();
+                Ok(())
+            })?;
             execution.complete()?;
             Ok(logits)
         })?;
@@ -1207,23 +1218,24 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         }
         let outcomes = self.submit(|execution| {
             let page_offsets = execution.prepare_packed_tables(&placements_with_ends)?;
-            let mut hooks = Hooks {
-                execution,
-                input: HooksInput::Packed {
-                    placements: &placements,
-                    page_offsets: &page_offsets,
-                    tokens: &tokens,
-                },
-                slot_media: &slot_media,
-                unit_rows: self.shape.unit_rows,
-                logit_rows: 0,
-                head_rows: self.shape.decode_rows,
-                sink: PrefillSink::Packed,
-                logits: None,
-                library: self.library,
-            };
-            prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
-            drop(hooks);
+            execution.with_prefill_expert_step(|execution| {
+                let mut hooks = Hooks {
+                    execution,
+                    input: HooksInput::Packed {
+                        placements: &placements,
+                        page_offsets: &page_offsets,
+                        tokens: &tokens,
+                    },
+                    slot_media: &slot_media,
+                    unit_rows: self.shape.unit_rows,
+                    logit_rows: 0,
+                    head_rows: self.shape.decode_rows,
+                    sink: PrefillSink::Packed,
+                    logits: None,
+                    library: self.library,
+                };
+                prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)
+            })?;
             if execution.drafter() > 0 {
                 // Run MTP catch-up per unit in ascending unit order: each unit has distinct
                 // member slots and any sequence straddling unit k -> k+1 advances cleanly in order.

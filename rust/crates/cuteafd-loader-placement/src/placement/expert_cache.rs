@@ -524,6 +524,19 @@ pub fn spark_expert_export_bytes() -> Result<(u64, u64)> {
     Ok((arena, reg))
 }
 
+/// Device buffers that split prefill waves between card and Sparks (#1645). Units overlap, so each unit slot
+/// keeps its card result until the Spark wave lands; ids and masks are consumed in stream order and shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillSplitSizing {
+    pub rows: usize,
+    pub slots: usize,
+    /// Byte offset of the second bitset table (the experts the card computes in prefill) in the bitset buffer.
+    pub bitset_table_offset: usize,
+    pub rtx_ids_bytes: u64,
+    pub cold_masks_bytes: u64,
+    pub hot_slot_bytes: u64,
+}
+
 /// Exact device buffer sizes for `#1520` static/online partial-layer route splitting on GPU 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fitq2SplitWorkSizing {
@@ -532,9 +545,49 @@ pub struct Fitq2SplitWorkSizing {
     pub split_rtx_ids_bytes: u64,
     pub split_cold_masks_bytes: u64,
     pub split_hot_shared_bytes: u64,
+    /// Set iff the card may compute experts of partial layers in prefill.
+    pub prefill: Option<PrefillSplitSizing>,
+}
+
+impl PrefillSplitSizing {
+    /// The card results of all unit slots.
+    pub fn hot_bytes(&self) -> Result<u64> {
+        self.hot_slot_bytes.checked_mul(self.slots as u64).context("prefill split overflow")
+    }
 }
 
 impl Fitq2SplitWorkSizing {
+    /// Adds the second bitset table and the buffers of `slots` overlapping prefill units of up to `rows` rows.
+    pub fn with_prefill(
+        mut self,
+        rows: usize,
+        slots: usize,
+        hidden: usize,
+        topk: usize,
+        remote_count: usize,
+    ) -> Result<Self> {
+        ensure!(rows > 0 && slots > 0 && self.prefill.is_none(), "prefill split needs rows and unit slots, once");
+        let table = remote_count
+            .checked_mul(self.bitset_stride_bytes)
+            .context("prefill bitset table overflow")?;
+        let bytes = |a: usize, b: usize| -> Result<u64> {
+            Ok(rows.checked_mul(a).and_then(|n| n.checked_mul(b)).context("prefill split overflow")? as u64)
+        };
+        let tables = (table as u64).checked_mul(2).context("prefill bitset table overflow")?;
+        self.bitset_bytes = self.bitset_bytes.max(tables);
+        let prefill = PrefillSplitSizing {
+            rows,
+            slots,
+            bitset_table_offset: table,
+            rtx_ids_bytes: bytes(topk, 4)?.max(256),
+            cold_masks_bytes: bytes(4, 1)?.max(256),
+            hot_slot_bytes: bytes(hidden, 2)?.checked_next_multiple_of(256).context("prefill split overflow")?,
+        };
+        prefill.hot_bytes()?;
+        self.prefill = Some(prefill);
+        Ok(self)
+    }
+
     pub fn compute(
         decode_rows: usize,
         hidden: usize,
@@ -573,6 +626,7 @@ impl Fitq2SplitWorkSizing {
             split_rtx_ids_bytes,
             split_cold_masks_bytes,
             split_hot_shared_bytes,
+            prefill: None,
         })
     }
 }
@@ -598,6 +652,16 @@ pub struct OnlinePullPlanSizing {
 }
 
 impl OnlinePullPlanSizing {
+    /// Adds the prefill bitsets (#1645) to every frame of the step staging ring.
+    pub fn with_prefill_bitsets(mut self, experts: usize, remote_count: usize) -> Result<Self> {
+        let bytes = cuteafd_core::expert_cache::resident_bitset_words(experts)
+            .checked_mul(8 * cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING)
+            .and_then(|n| n.checked_mul(remote_count))
+            .and_then(|n| self.lane_meta_stage_bytes.checked_add(n as u64));
+        self.lane_meta_stage_bytes = bytes.context("online prefill bitset staging overflow")?;
+        Ok(self)
+    }
+
     /// Charge each Spark's export arena followed by its registration.
     pub fn spark_export_components(
         &self,
@@ -1018,7 +1082,8 @@ pub struct Fitq2PartialCacheAdmission {
     pub partial_layer_ids: Vec<usize>,
     /// Unified single-card weight arena layout covering all `rtx_layers`.
     pub arena_layout: crate::serving_capacity::WeightArenaLayout,
-    /// Exact RTX expert workspace row capacity (`decode_rows` when `P == 0`, `most_rows` when `P > 0`).
+    /// Exact RTX expert workspace row capacity (`decode_rows` when `P == 0`, `most_rows` when `P > 0` or when
+    /// `split.prefill` is set).
     pub workspace_rows: usize,
     /// Exact card expert workspace `[scratch, output]` and per-request scratch list for `workspace_rows`.
     pub card_workspace: [u64; 2],
@@ -1034,8 +1099,8 @@ pub struct Fitq2PartialCacheAdmission {
 
 /// Emit exact named GPU `gpu` + pinned-host [`Component`]s for unified `#1520` Step 2b/Step 3
 /// partial/online expert caching (`other_bytes == 0`):
-/// - GPU `gpu`: `bitsets` (`OWNER_LANE_META`), `split_rtx_ids`, `split_cold_masks`, `split_hot_shared`
-///   (`OWNER_SPLIT_WORK`), and when `online.is_some()`: `pull_area` (`OWNER_PULL_AREA`).
+/// - GPU `gpu`: `bitsets` (`OWNER_LANE_META`), `split_rtx_ids`, `split_cold_masks`, `split_hot_shared` and, when
+///   prefill splits, `prefill_rtx_ids`, `prefill_cold_masks`, `prefill_hot` (`OWNER_SPLIT_WORK`), and when `online.is_some()`: `pull_area` (`OWNER_PULL_AREA`).
 /// - Pinned host (when `online.is_some()`): `lane_meta_stage` (`OWNER_LANE_META_STAGE`) and
 ///   `pull_words` (`OWNER_PULL_WORDS`).
 pub fn fitq2_partial_cache_components(
@@ -1087,6 +1152,15 @@ pub fn fitq2_partial_cache_components(
         Category::Workspace,
         OWNER_SPLIT_WORK,
     );
+    if let Some(prefill) = &split.prefill {
+        for (suffix, bytes) in [
+            ("prefill_rtx_ids", prefill.rtx_ids_bytes),
+            ("prefill_cold_masks", prefill.cold_masks_bytes),
+            ("prefill_hot", prefill.hot_bytes().map_err(|_| Refusal::Overflow("prefill card results"))?),
+        ] {
+            push(suffix, location, bytes, Category::Workspace, OWNER_SPLIT_WORK);
+        }
+    }
     if let Some(online) = online {
         push(
             "pull_area",
@@ -1123,6 +1197,28 @@ mod tests {
         plan_deterministic_startup_fill, ExpertSwapBoundary, StartupFillBudget,
         PRIORITY_TIER_HIGH, PRIORITY_TIER_STANDARD, V1_MAX_LOCAL_SLOTS_PER_LAYER,
     };
+
+    #[test]
+    fn prefill_split_sizes_are_exact_and_oversized_ones_are_refused() -> Result<()> {
+        let split = Fitq2SplitWorkSizing::compute(64, 1024, 8, 64, 1)?;
+        assert_eq!(split.bitset_stride_bytes, 8);
+        let sized = split.with_prefill(100, 3, 1000, 8, 40)?;
+        let prefill = sized.prefill.unwrap();
+        assert_eq!((sized.bitset_bytes, prefill.bitset_table_offset), (640, 320));
+        assert_eq!((prefill.rtx_ids_bytes, prefill.cold_masks_bytes, prefill.hot_slot_bytes), (3_200, 400, 200_192));
+        assert_eq!(prefill.hot_bytes()?, 600_576);
+        assert!(split.with_prefill(1, 1, 1 << 62, 8, 40).is_ok());
+        for (label, rows, hidden, remote_count) in [
+            ("one table", 100, 1000, usize::MAX / 8 + 1),
+            ("both tables", 100, 1000, usize::MAX / 8),
+            ("one card result", usize::MAX / 1000, 1000, 40),
+            ("one card result rounded to 256 bytes", 1, usize::MAX / 2, 40),
+            ("all card results, where one fits", 1, 1 << 62, 40),
+        ] {
+            assert!(split.with_prefill(rows, 3, hidden, 8, remote_count).is_err(), "{label}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn fitq2_header_specs_drive_deterministic_startup_fill_and_reconciled_components() -> Result<()> {

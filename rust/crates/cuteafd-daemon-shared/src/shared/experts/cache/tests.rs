@@ -71,6 +71,67 @@ fn wave_route_observer_deduplicates_distinct_experts_and_counts_hot_cold() -> Re
     obs.drain_deltas(&mut batch);
     assert_eq!(batch.observed_waves, 0);
     assert!(batch.layers.is_empty());
+
+    // Split prefill waves have counters of their own (#1645).
+    assert!(obs.for_phase(true).is_none());
+    let obs = Arc::new(obs);
+    let coordinator = Arc::clone(&obs); // as the driver hands it out before prefill is enabled
+    obs.enable_prefill()?;
+    assert!(obs.enable_prefill().is_err());
+    obs.for_phase(true).unwrap().record_masked_wave(3, 4, &routes, &masks);
+    assert_eq!((obs.totals(), obs.prefill().unwrap().totals()), ((0, 0, 0), (3, 5, 1)));
+    assert_eq!(coordinator.buffered(3, 2), 0, "a prefill wave is no use of a swapped expert in decode");
+    obs.for_phase(false).unwrap().record_masked_wave(5, 4, &routes, &masks);
+    assert_eq!(coordinator.buffered(5, 2), 1, "the coordinator counts on the observer the waves are recorded in");
+    obs.drain_deltas(&mut batch);
+    assert_eq!((batch.observed_waves, batch.layers[0].0), (1, 5));
+    assert_eq!(obs.prefill().unwrap().totals(), (3, 5, 1), "the decode drain leaves prefill alone");
+    Ok(())
+}
+
+/// The second bitset is `resident & wanted`; a new wanted set or resident map reaches it when the driver publishes,
+/// and a layer without a card share sends its prefill wave whole (#1645).
+#[test]
+fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
+    let table = |bytes: &[u8]| bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+    let resident = [0b1011u64, 1 << 63, 0, 0, u64::MAX, u64::MAX];
+    let mut host = resident.iter().flat_map(|w| w.to_le_bytes()).chain([0; 48]).collect::<Vec<u8>>();
+    let layers = [(3usize, 0usize, true), (4, 16, true), (9, 32, false)];
+    let mut share = PrefillShare::all(&mut host, 48, 2, layers)?;
+    assert_eq!(table(&host[48..]), resident);
+    assert_eq!([3, 4, 9, 5].map(|layer| share.device_offset(layer)), [Some(48), None, Some(80), None]);
+
+    // The set changes at the next publication, not before.
+    share.set_wanted(3, &[0b0110, 0])?;
+    assert_eq!(share.device_offset(3), Some(48));
+    assert_eq!(share.due(&[]), BTreeSet::from([3]));
+    assert_eq!(share.due(&[4, 3]), BTreeSet::from([3, 4]), "a changed map brings its layer along");
+    let mut staged = [0u8; 16];
+    assert_eq!(share.publish(3, &resident[..2], &mut staged)?, 48);
+    assert_eq!(table(&staged), [0b0010, 0]);
+    assert!(share.due(&[]).is_empty());
+    // An expert that leaves the card leaves the set, and one that arrives joins it if it is wanted.
+    share.publish(3, &[0b1001, 0], &mut staged)?;
+    assert_eq!((table(&staged), share.device_offset(3)), (vec![0, 0], None));
+    share.publish(3, &[0b1100, 0], &mut staged)?;
+    assert_eq!((table(&staged), share.device_offset(3)), (vec![0b0100, 0], Some(48)));
+    share.publish(4, &[1, 0], &mut staged)?;
+    assert_eq!((table(&staged), share.device_offset(4)), (vec![1, 0], Some(64)));
+
+    share.set_wanted(3, &[0b0110, 0])?;
+    assert!(share.due(&[]).is_empty(), "the same set changes nothing");
+    for (layer, words) in [(3, 1), (9, 2), (5, 2)] {
+        assert!(share.set_wanted(layer, &vec![0; words]).is_err(), "layer {layer}, {words} words");
+    }
+    assert!(PrefillShare::all(&mut host, 40, 2, layers).is_err(), "tables overlap");
+    assert!(PrefillShare::all(&mut host[..88], 48, 2, layers).is_err(), "table outside the buffer");
+    // Extents that do not fit in a `usize` are refused like any other: the words, a layer's end, the end in the buffer.
+    for (table_offset, words, bitset_offset) in
+        [(48, usize::MAX / 8 + 1, 0), (48, 2, usize::MAX - 7), (usize::MAX - 7, 2, 0)]
+    {
+        let refused = PrefillShare::all(&mut host, table_offset, words, [(3, bitset_offset, true)]);
+        assert!(refused.is_err(), "table {table_offset}, {words} words, offset {bitset_offset}");
+    }
     Ok(())
 }
 
