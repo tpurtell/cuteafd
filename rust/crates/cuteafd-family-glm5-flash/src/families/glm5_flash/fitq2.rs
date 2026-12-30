@@ -18,7 +18,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, HEAD, Split, layer_leaf, routed_programs, spark_executions, spark_workspace, split_experts,
+    DenseRank, HEAD, Split, layer_leaf, needs_rtx_prefill, partial_programs, routed_programs, spark_executions, spark_workspace, split_experts,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -244,9 +244,10 @@ fn solve_split<'a>(
         (Vec::new(), None)
     } else {
         let package = rtx_package.context("missing RTX package")?;
-        let requests = rtx_requests(view, &input, package, policy)?;
+        let requests = if needs_rtx_prefill(&input) { rtx_requests(view, &input, package, policy)? } else { Vec::new() };
         let decode_rtx = if input.expert_swap_boundary.is_enabled() {
             let decode_rows = usize::try_from(input.decode_rows)?;
+            let policy = partial_programs(&input, policy);
             let d_requests = rtx_requests_for_rows(view, &input, package, policy, decode_rows)?;
             Some(Rtx {
                 devices,

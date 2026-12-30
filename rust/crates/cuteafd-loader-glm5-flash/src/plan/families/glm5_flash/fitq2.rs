@@ -194,7 +194,7 @@ pub fn expert_contract(view: &CheckpointView, cards: usize) -> Result<cuteafd_lo
     })
 }
 
-/// What the installed packages of the experts run, for both homes of a launch. A home that takes no part has `None`.
+/// Prefill capabilities of each home. A home that only decodes has `None`.
 #[derive(Clone)]
 pub struct Routing {
     pub block: cuteafd_loader_io::formats::fitq2::A8Block,
@@ -230,8 +230,8 @@ pub struct InstalledExperts {
 }
 
 impl InstalledExperts {
-    /// `needs_rtx`: the cards may hold expert layers ([`needs_rtx`]).
-    pub fn find(view: &CheckpointView, installed: &Path, cards: usize, sparks: usize, needs_rtx: bool) -> Result<Self> {
+    /// Check card prefill exports only when the cards may hold whole expert layers.
+    pub fn find(view: &CheckpointView, installed: &Path, cards: usize, sparks: usize, needs_rtx_prefill: bool) -> Result<Self> {
         use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
         let programs = routed_programs(view)?.context("missing FITQ routed programs")?;
         let rtx = rtx_package(programs, installed, cards)?;
@@ -245,18 +245,24 @@ impl InstalledExperts {
         let routing = Routing {
             block: view.fitq2().context("missing FITQ manifest")?.a8,
             programs,
-            rtx_a8: needs_rtx.then(|| package_ships_a8(&rtx)).transpose()?,
+            rtx_a8: needs_rtx_prefill.then(|| package_ships_a8(&rtx)).transpose()?,
             spark_a8,
         };
         Ok(Self { rtx, sparks: packages, routing })
     }
 }
 
-/// Whether the cards may hold expert layers, so that their package has to be installed.
-pub fn needs_rtx(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>) -> bool {
+/// Only whole expert layers prefill on RTX. A partial cache still needs its decode package,
+/// priced separately at decode_rows, even when every prefill runs on Sparks.
+pub fn needs_rtx_prefill(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>) -> bool {
     input.spark_ranks == 0
         || input.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0)
-        || input.expert_swap_boundary.is_enabled()
+}
+
+/// The zero-pinned cache only decodes. A wide INT8 decode bank also binds m256 for
+/// scratch, so request its baseline export independently of Spark prefill precision.
+pub fn partial_programs(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>, policy: RoutedPrograms) -> RoutedPrograms {
+    if needs_rtx_prefill(input) { policy } else { RoutedPrograms { prefill: Policy::Exact, ..policy } }
 }
 
 /// Where a launch with Sparks may put its expert layers.
@@ -419,9 +425,9 @@ pub fn admit(
     validate_geometry(input.cfg)?;
     let cards = input.gpus.len();
     ensure!(cards == 1 || options.head_split, "GLM Flash FITQ on two cards splits its layers between them");
-    let needs_rtx = needs_rtx(&input);
+    let needs_rtx_prefill = needs_rtx_prefill(&input);
     let InstalledExperts { rtx: package, sparks, routing } =
-        InstalledExperts::find(view, installed_programs(options), cards, input.spark_ranks, needs_rtx)?;
+        InstalledExperts::find(view, installed_programs(options), cards, input.spark_ranks, needs_rtx_prefill)?;
     let sparks: Option<Vec<_>> = sparks.as_ref().map(|dirs| dirs.iter().map(PathBuf::as_path).collect());
     let Placed { split, programs: policy, routing } = place_experts(view, &input, routing, sparks.as_deref(),
         options.fitq_prefill, options.fitq_decode.opt_in())?;
@@ -440,9 +446,9 @@ pub fn admit(
             else { admit_rtx(view, input, sms, rtx, process).map(|(admitted, _)| admitted) };
         return match why { Some(why) => admitted.context(why), None => admitted };
     }
-    let rtx = rtx(view, &input, &package, policy, needs_rtx)?;
+    let rtx = rtx(view, &input, &package, policy, needs_rtx_prefill)?;
     let decode_rtx = if input.expert_swap_boundary.is_enabled() {
-        Some(rtx_for_rows(view, &input, &package, policy, input.decode_rows, true)?)
+        Some(rtx_for_rows(view, &input, &package, partial_programs(&input, policy), input.decode_rows, true)?)
     } else {
         None
     };
@@ -463,10 +469,10 @@ fn rtx(
     input: &crate::placement::families::glm5_flash::GlmfInputs<'_>,
     package: &Path,
     policy: RoutedPrograms,
-    needs_rtx: bool,
+    required: bool,
 ) -> Result<crate::placement::families::glm5_flash::admission::fitq2::Rtx<'static>> {
     let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
-    rtx_for_rows(view, input, package, policy, rows, needs_rtx)
+    rtx_for_rows(view, input, package, policy, rows, required)
 }
 
 fn rtx_for_rows(
@@ -475,7 +481,7 @@ fn rtx_for_rows(
     package: &Path,
     policy: RoutedPrograms,
     rows: u64,
-    needs_rtx: bool,
+    required: bool,
 ) -> Result<crate::placement::families::glm5_flash::admission::fitq2::Rtx<'static>> {
     use crate::placement::families::glm5_flash::admission::fitq2::Rtx;
     use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout, exl3_rtx_output_bytes};
@@ -484,7 +490,7 @@ fn rtx_for_rows(
     let cards = input.gpus.len();
     let devices = [0, 1].as_slice().get(..cards).context("GLM Flash FITQ runs on one or two cards")?;
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
-    if !needs_rtx {
+    if !required {
         return Ok(Rtx { devices, policy, requests: Vec::new() });
     }
     let layout = rank_layout(programs, cards, false)?;

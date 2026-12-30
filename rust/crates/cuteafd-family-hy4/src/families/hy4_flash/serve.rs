@@ -19,7 +19,7 @@ use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::ad
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::{fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}}, records::KvFormats};
-use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy, Request, ROUTED_DECODE_ROWS}};
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy, Request}};
 use super::fitq2::experts::CardExperts;
 use std::{
     collections::BTreeMap,
@@ -706,8 +706,7 @@ fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, s
     let core = if core.is_int8() { "INT8 (all rows)" } else { "A16" };
     let experts = |active: bool, policy: Policy| {
         if !active { "unused".to_owned() }
-        else if policy.is_int8() { format!("INT8 above {ROUTED_DECODE_ROWS} rows, A16 otherwise") }
-        else { "A16".to_owned() }
+        else { format!("{} prefill programs, {} decode programs", policy, decode.routed) }
     };
     let rtx_experts = experts(rtx, card);
     let spark_experts = experts(sparks, spark);
@@ -2102,10 +2101,11 @@ mod tests {
         let decode = "int8";
         let launch = open(Request::Auto, BucketsMode::Auto)?;
         let line = report(Some(&launch), Request::Auto, true, true, "int8", decode, Level::INFO);
-        assert!(line.contains("INT8 (all rows)") && line.contains("rtx_experts=INT8 above 128 rows")
-            && line.contains("spark_experts=INT8 above 128 rows"), "{line}");
+        assert!(line.contains("INT8 (all rows)") && line.contains("rtx_experts=int8 prefill programs, int8 decode programs")
+            && line.contains("spark_experts=int8 prefill programs, int8 decode programs"), "{line}");
         let bucketed = open(Request::Auto, BucketsMode::On)?;
-        report(Some(&bucketed), Request::Auto, true, false, "int8", "exact", Level::INFO);
+        let line = report(Some(&bucketed), Request::Auto, true, false, "int8", "exact", Level::INFO);
+        assert!(line.contains("rtx_experts=int8 prefill programs, exact decode programs"), "{line}");
 
         // A partial bank refuses auto. Reporting what auto would do must still let exact start.
         let card = launch.bank.card_dir();

@@ -908,7 +908,9 @@ impl Opened {
             tracing::info!(
                 boundary = %cache.plan.boundary,
                 requested = %args.fitq_prefill,
-                resolved = ?partial_policy,
+                prefill = %if local_layers.is_empty() { "unused".to_owned() } else { partial_policy.prefill.to_string() },
+                decode = %partial_policy.decode,
+                c6_decode = partial_policy.c6_decode,
                 package = %package.display(),
                 pinned_layers = local_layers.len(),
                 partial_layers = cache.partial_layer_ids.len(),

@@ -8,7 +8,7 @@ use crate::shared::{
 use cuteafd_loader_glm5_flash::{
     families::glm5_flash::{GlmNextAttention, GlmNextConfig, core::CoreInventory},
     placement::families::glm5_flash::embedding_home,
-    plan::families::glm5_flash::fitq2::{EMBEDDING, InstalledExperts, Placed, Routing, needs_rtx, place_experts},
+    plan::families::glm5_flash::fitq2::{EMBEDDING, InstalledExperts, Placed, Routing, needs_rtx_prefill, place_experts},
 };
 use cuteafd_loader_placement::{placement::{LayerMode, Placement}, plan::fitq_decode};
 use std::collections::HashMap;
@@ -158,8 +158,9 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     ensure!(&selected == cfg, "FITQ launch configuration differs from checkpoint");
     validate_geometry(&input)?;
     let world = input.spark_ranks;
-    let needs_rtx = needs_rtx(&input) || input.expert_swap_boundary.is_enabled();
-    let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, devices.len(), world, needs_rtx)?;
+    let prefill_rtx = needs_rtx_prefill(&input);
+    let needs_rtx = prefill_rtx || input.expert_swap_boundary.is_enabled();
+    let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, devices.len(), world, prefill_rtx)?;
     let spark_packages = sparks.as_ref().map(|dirs| dirs.iter().map(|dir| dir.as_path()).collect::<Vec<_>>());
     let decode = args.fitq_decode.opt_in();
     let Placed { split, programs: policy, routing } =

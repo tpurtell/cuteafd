@@ -2731,6 +2731,23 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
     let (off_admitted, _) = runtime::prepare_tp2(&off_args, view, off_input, 188, off_process)?;
     assert!(off_admitted.static_expert_cache.is_none());
 
+    // A decode-only card has no INT8 prefill exports. Auto still uses INT8 on the Sparks.
+    for entry in std::fs::read_dir(&kit.package)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with("-a8") {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    let mut auto = args.clone();
+    auto.rtx_expert_layers = Some(OnboardSetting::Layers(0));
+    auto.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Auto;
+    let (input, process) = make_input(ExpertSwapBoundary::Static, None)?;
+    let (admitted, pending) = runtime::prepare_tp2(&auto, view, input, 188, process)?;
+    let spark = pending.workers.as_ref().unwrap().selection_for_test().fitq_programs().unwrap();
+    assert_eq!(spark.prefill, Policy::Int8);
+    assert_eq!(pending.reported_prefill(&auto, false)?.0, "int8");
+    assert_eq!(admitted.fitq2_workspace.unwrap().rows, args.program_decode_rows());
+
     // Static mount (blind default 0..N) AND static push (custom reversed ranking).
     for (push_required, ranking) in [(false, None), (true, Some(custom_ranking.clone()))] {
         let (static_input, mut process) = make_input(ExpertSwapBoundary::Static, ranking.clone())?;
@@ -2785,6 +2802,13 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
         assert_eq!(prepared_ws, ws);
         assert_eq!(ranks.len(), 1);
     }
+
+    // A missing RTX decode export must still fail before binding partial layers.
+    std::fs::remove_dir_all(kit.program(16))?;
+    auto.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+    let (input, process) = make_input(ExpertSwapBoundary::Static, None)?;
+    let error = runtime::prepare_tp2(&auto, view, input, 188, process).err().context("accepted missing RTX decode")?;
+    assert!(format!("{error:#}").contains("m16-a8-decode"), "{error:#}");
     Ok(())
 }
 

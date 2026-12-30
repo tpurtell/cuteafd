@@ -466,7 +466,7 @@ impl PushedPackage {
     }
 }
 
-/// The programs of `EXL3_PREFILL=exact` with INT8 decode, GLM Flash's default beside Sparks.
+/// The programs of `EXL3_PREFILL=exact` with INT8 decode.
 #[cfg(test)]
 fn int8_decode() -> RoutedPrograms {
     RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() }
