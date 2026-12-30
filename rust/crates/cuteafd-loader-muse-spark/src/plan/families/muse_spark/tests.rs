@@ -1239,6 +1239,21 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales(inpu
             let waves = report.prefill_waves.unwrap() as usize;
             let lane = crate::families::muse_spark::lane::LanePlanes::with_format(&cfg, gpus, shape, waves, format).unwrap();
             assert_eq!(group("Muse lane planes"), lane.bytes().unwrap() as u64);
+            let tail = |bytes: u64| if bytes > 1 << 20 { bytes.next_multiple_of(2 << 20) - bytes } else { 0 };
+            let check = |id: &str, expected: u64| {
+                let charges = placed.items[rank].iter().filter(|item| item.format.starts_with(&format!("{id}.tail ")))
+                    .map(|item| item.bytes).collect::<Vec<_>>();
+                assert_eq!(charges, if expected > 0 { vec![expected] } else { vec![] }, "{id} rank {rank}");
+            };
+            for (name, label) in [("rings", "sliding rings"), ("marks", "Muse exact sliding marks"),
+                ("lane_planes", "Muse lane planes"), ("attention_scratch", "Muse attention split scratch"),
+                ("step_tables", "Muse step metadata")] {
+                check(&format!("muse.{name}.{rank}"), tail(group(label)));
+            }
+            let trimmed = report.decode_rows as u64 * cfg.vocab_size as u64 * 4;
+            check("muse.head_logits", if rank + 1 == gpus {
+                tail(group("Muse head logits") - trimmed) + tail(trimmed)
+            } else { 0 });
         }
         assert_eq!(record * PAGE_ROWS % 16, 0);
     }
