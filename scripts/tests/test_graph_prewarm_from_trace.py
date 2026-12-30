@@ -2651,6 +2651,49 @@ def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkey
         MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)
 
 
+def test_glm54_wide_discovery_completes_each_draft_home_without_replacing_targets(tmp_path):
+    import gzip
+    from collections import Counter
+
+    # Mounted serving traces retain all draft graphs and one target table
+    # reader per rank. Discovery includes cold captures. Only merge into a
+    # private candidate until the integrated serving and ring checks pass.
+    fixture = SCRIPT.parents[1] / "tests/fixtures/glm54-wide-draft-prewarm.json.gz"
+    evidence = json.loads(gzip.decompress(fixture.read_bytes()))
+    installed = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm54/src/families/glm54/prewarm.json"
+    candidate = tmp_path / "prewarm.json"
+    candidate.write_bytes(installed.read_bytes())
+    expected = json.loads(installed.read_bytes())
+
+    def peaks(draft):
+        return Counter({(e["sequences"], e["bound"]): e["replay_hits"] for e in draft["entries"]})
+
+    # Job, TP, onboard layers, C5–16 keys and request replays.
+    runs = [(42971, 1, 0, 33, 259), (42976, 2, 11, 27, 263),
+            (43008, 1, 0, 26, 396), (43077, 2, 11, 32, 570)]
+    wide = {(n, b) for n in range(5, 17) for b in MODULE.GLM54_DRAFT_BOUNDS}
+    observed = {1: set(), 2: set()}
+    for sample, (job, tp, onboard, keys, hits) in zip(evidence, runs, strict=True):
+        assert (sample["job"], sample["onboard_layers"]) == (job, onboard)
+        row = MODULE.generate_glm54(sample["traces"], tp, 4, onboard)
+        draft, = row["drafts"]
+        assert draft["profile"]["home"] == tp - 1
+        counts = peaks(draft)
+        assert min(counts.values()) > 0
+        assert len(wide & counts.keys()) == keys
+        assert sum(counts[key] for key in wide) == hits
+        observed[tp].update(wide & counts.keys())
+
+        layout, = [p for p in expected["layouts"] if
+                   (p["ranks"], p["spark_ranks"], p["onboard_layers"]) == (tp, 4, onboard)]
+        prior, = layout["drafts"]
+        assert prior["profile"] == draft["profile"]
+        prior["entries"] = MODULE.glm54_draft_entries(peaks(prior) | counts)
+        MODULE.merge_glm54_layout(candidate, row, draft_only=True)
+        assert json.loads(candidate.read_bytes()) == expected
+    assert observed[1] == observed[2] == wide
+
+
 def test_glm54_native_passes_share_the_bank_but_keep_separate_inventory(tmp_path):
     def graph(phase, columns, hits, cycle="decode"):
         return dict(site="glm54.decode", device=0, spans_devices=False, capture_bytes=10,
