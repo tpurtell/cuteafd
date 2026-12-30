@@ -200,21 +200,21 @@ use magi2_core::config::{
 
 #[cfg(feature = "cuda-ops")]
 use crate::cuda_ops::{
-    magi2_attn_sink_rescale_and_gate_bf16, magi2_grouped_rms_norm_bf16, magi2_grouped_rms_norm_f32,
-    magi2_mhc_post_bf16, magi2_mhc_rms_inv_bf16, magi2_mhc_sinkhorn_and_pre_bf16,
-    magi2_partial_rope_96_128_bf16, magi2_preadapter_time_overwrite_bf16, magi2_swiglu7_bf16,
+    magi2_attn_sink_rescale_and_gate_bf16, magi2_grouped_bf16_x_f32_n64, magi2_mhc_post_bf16,
+    magi2_mhc_post_moe3_bf16, magi2_mhc_rms_inv_and_proj_bf16_x_f32,
+    magi2_mhc_sinkhorn_pre_and_rms_norm_bf16, magi2_preadapter_time_overwrite_bf16,
+    magi2_qkv_qk_norm_perm_rope_bf16, magi2_swiglu7_bf16,
 };
 #[cfg(feature = "cuda-ops")]
 use crate::cuda_runtime::{
     cuda_p2p_copy_async, magi2_f32_to_bf16, magi2_flash_attn_bf16,
     magi2_flash_attn_bf16_on_device, magi2_flash_attn_fp8_e4m3,
     magi2_flash_attn_fp8_e4m3_on_device, magi2_gemm_bf16_tn, magi2_gemm_bf16_x_f32_tn,
-    magi2_gemm_f32_tn, magi2_grouped_gemm_bf16, magi2_moe_combine_3way_bf16,
-    magi2_pack_moe_heads_bf16, magi2_permute_rows_bf16, magi2_permute_rows_f32,
-    magi2_runtime_alloc_arena, magi2_runtime_dispatch_attention, magi2_runtime_download_slice,
-    magi2_runtime_free_arena, magi2_runtime_prepare_fp8_qkv, magi2_runtime_set_device,
-    magi2_runtime_upload_arena_slice, magi2_scatter_heads_bf16, magi2_slice_f32_cols,
-    magi2_slice_heads_bf16, magi2_slice_heads_u8, magi2_split_qkv_bf16,
+    magi2_gemm_f32_tn, magi2_grouped_gemm_bf16, magi2_pack_moe_heads_bf16,
+    magi2_permute_rows_bf16, magi2_runtime_alloc_arena, magi2_runtime_dispatch_attention,
+    magi2_runtime_download_slice, magi2_runtime_free_arena, magi2_runtime_prepare_fp8_qkv,
+    magi2_runtime_set_device, magi2_runtime_upload_arena_slice, magi2_scatter_heads_bf16,
+    magi2_slice_f32_cols, magi2_slice_heads_bf16, magi2_slice_heads_u8,
     magi2_unpack_moe_heads_bf16, magi2_unscaled_rmsnorm_bf16_to_f32, validate_non_null_stream,
     CudaEventHandle, CudaMagi2Backend, CudaMoeCubin, CudaPinnedU16Buffer, CudaRuntimeHandle,
     CudaStreamHandle, CudaWeightArena,
@@ -1468,8 +1468,7 @@ impl CudaDitSession {
 
         let layers_snapshot = self.weights.layers.clone();
         for layer in &layers_snapshot {
-            // --- 3a. mHC Attention Pre ---
-            let branch_inp = self.ws_ptr(plan.branch_inp_offset)? as *mut u16;
+            // --- 3a. mHC Attention Pre (Fused rms_inv+proj + Fused Sinkhorn+PreMix+PreNorm) ---
             let branch_norm = self.ws_ptr(plan.branch_norm_offset)? as *mut u16;
             let branch_out = self.ws_ptr(plan.branch_out_offset)? as *mut u16;
             let rms_inv = self.ws_ptr(plan.mhc_rms_inv_f32_offset)? as *mut f32;
@@ -1477,14 +1476,6 @@ impl CudaDitSession {
             let h_post = self.ws_ptr(plan.mhc_h_post_bf16_offset)? as *mut u16;
             let h_res = self.ws_ptr(plan.mhc_h_res_bf16_offset)? as *mut u16;
             let qkv_ptr = self.ws_ptr(plan.qkv_bf16_offset)? as *mut u16;
-            let q_mod_bf16 = self.ws_ptr(plan.attn_out_bf16_offset)? as *mut u16;
-            let k_mod_bf16 = self.ws_ptr(plan.k_rope_bf16_offset)? as *mut u16;
-            // Reuse `q_rope_bf16` (`s_tot * q_dim * 2`, >= `rows * kv_dim * 2`) as temporary V_mod
-            // BEFORE `partial_rope_q` writes `q_rope_bf16` (strictly disjoint lifetimes, zero overflow!).
-            let v_mod_bf16 = self.ws_ptr(plan.q_rope_bf16_offset)? as *mut u16;
-            let q_norm_mod = self.ws_ptr(plan.q_norm_f32_offset)? as *mut f32;
-            let k_norm_mod = self.ws_ptr(plan.k_norm_f32_offset)? as *mut f32;
-            let qk_seq_tile_f32 = self.ws_ptr(plan.f32_gemm_cast_offset)? as *mut f32;
             let v_seq_bf16 = self.ws_ptr(plan.v_seq_bf16_offset)? as *mut u16;
             let q_rope_bf16 = self.ws_ptr(plan.q_rope_bf16_offset)? as *mut u16;
             let k_rope_bf16 = self.ws_ptr(plan.k_rope_bf16_offset)? as *mut u16;
@@ -1497,58 +1488,32 @@ impl CudaDitSession {
             let t_mhc_a = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
             unsafe {
                 check_rc(
-                    "mhc_attn_rms_inv",
-                    magi2_mhc_rms_inv_bf16(
+                    "mhc_attn_rms_inv_and_proj",
+                    magi2_mhc_rms_inv_and_proj_bf16_x_f32(
                         streams_cur,
+                        layer.mhc_attn_proj_w as *const f32,
                         rms_inv,
+                        logits,
                         rows as i64,
                         WIDE_HIDDEN_SIZE as i32,
+                        layer.attn_modalities,
+                        mod0_end,
+                        mod1_end,
                         RMS_NORM_EPS,
                         stream,
                     ),
                 )?;
-            }
-            self.prof_end(t_mhc_a, stream)?;
-            let t_gemm_mhc_a = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
-            unsafe {
-                self.launch_grouped_bf16_x_f32(
-                    streams_cur,
-                    layer.mhc_attn_proj_w as *const f32,
-                    logits,
-                    rows as i64,
-                    24,
-                    WIDE_HIDDEN_SIZE as i64,
-                    layer.attn_modalities,
-                    mod0_end,
-                    mod1_end,
-                )?;
-            }
-            self.prof_end(t_gemm_mhc_a, stream)?;
-            let t_pre_a = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
-            unsafe {
                 check_rc(
-                    "mhc_attn_sinkhorn_pre",
-                    magi2_mhc_sinkhorn_and_pre_bf16(
+                    "mhc_attn_sinkhorn_pre_and_norm",
+                    magi2_mhc_sinkhorn_pre_and_rms_norm_bf16(
                         streams_cur,
                         logits,
                         rms_inv,
                         layer.mhc_attn_bias as *const f32,
-                        branch_inp,
-                        h_post,
-                        h_res,
-                        rows as i64,
-                        hdim,
-                        stream,
-                    ),
-                )?;
-
-                // --- 3b. Attention: PreNorm -> QKV -> QK-Norm -> Permute -> Partial RoPE -> FlashAttn -> Gate -> Proj ---
-                check_rc(
-                    "attn_pre_norm",
-                    magi2_grouped_rms_norm_bf16(
-                        branch_inp,
                         layer.attn_pre_norm_w as *const f32,
                         branch_norm,
+                        h_post,
+                        h_res,
                         rows as i64,
                         hdim,
                         layer.attn_modalities,
@@ -1559,7 +1524,7 @@ impl CudaDitSession {
                     ),
                 )?;
             }
-            self.prof_end(t_pre_a, stream)?;
+            self.prof_end(t_mhc_a, stream)?;
             let t_qkv_gemm = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
             unsafe {
                 check_rc(
@@ -1581,48 +1546,24 @@ impl CudaDitSession {
             }
             self.prof_end(t_qkv_gemm, stream)?;
 
+            // Single-pass fused Split-QKV + Q/K Per-Head FP32 RMSNorm + inv_perm Gather +
+            // Partial 96/128 4-Axis RoPE -> BF16 Q/K + V Gather (1 kernel vs 36 launches!)
             let t_rope = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
             unsafe {
-                // Split Q, K, V into preallocated full-sequence-sized staging views
                 check_rc(
-                    "split_qkv",
-                    magi2_split_qkv_bf16(
+                    "qkv_qk_norm_perm_rope",
+                    magi2_qkv_qk_norm_perm_rope_bf16(
                         qkv_ptr,
-                        q_mod_bf16,
-                        k_mod_bf16,
-                        v_mod_bf16,
-                        rows as i64,
-                        q_dim,
-                        kv_dim,
-                        stream,
-                    ),
-                )?;
-
-                check_rc(
-                    "q_rms_norm",
-                    magi2_grouped_rms_norm_f32(
-                        q_mod_bf16,
                         layer.attn_q_norm_w as *const f32,
-                        q_norm_mod,
+                        layer.attn_k_norm_w as *const f32,
+                        rope_ptr,
+                        inv_perm_ptr,
+                        q_rope_bf16,
+                        k_rope_bf16,
+                        v_seq_bf16,
                         rows as i64,
                         NUM_HEADS_Q as i32,
-                        HEAD_DIM as i32,
-                        layer.attn_modalities,
-                        mod0_end,
-                        mod1_end,
-                        RMS_NORM_EPS,
-                        stream,
-                    ),
-                )?;
-                check_rc(
-                    "k_rms_norm",
-                    magi2_grouped_rms_norm_f32(
-                        k_mod_bf16,
-                        layer.attn_k_norm_w as *const f32,
-                        k_norm_mod,
-                        rows as i64,
                         NUM_HEADS_KV as i32,
-                        HEAD_DIM as i32,
                         layer.attn_modalities,
                         mod0_end,
                         mod1_end,
@@ -1630,72 +1571,6 @@ impl CudaDitSession {
                         stream,
                     ),
                 )?;
-
-                // Permute V_mod (`q_rope_bf16`) -> `v_seq_bf16` FIRST before writing `q_rope_bf16`!
-                check_rc(
-                    "permute_v_to_seq",
-                    magi2_permute_rows_bf16(
-                        v_mod_bf16,
-                        v_seq_bf16,
-                        inv_perm_ptr,
-                        rows as i64,
-                        kv_dim,
-                        stream,
-                    ),
-                )?;
-
-                // Row-tiled gather permute (`inv_perm`) + Partial 96/128 4-axis Fourier RoPE for Q & K
-                // using bounded `f32_gemm_cast` tile (`mm_chunk_rows * 24576 * 4 B`), eliminating any
-                // overflow at full 720p 25fps 10s sequence lengths (113K..227K rows)!
-                for r0 in (0..rows).step_by(pre_tile) {
-                    let m = (rows - r0).min(pre_tile);
-                    let inv_sub = inv_perm_ptr.add(r0);
-                    let rope_sub = rope_ptr.add(r0 * 96);
-                    check_rc(
-                        "permute_q_to_seq",
-                        magi2_permute_rows_f32(
-                            q_norm_mod,
-                            qk_seq_tile_f32,
-                            inv_sub,
-                            m as i64,
-                            q_dim,
-                            stream,
-                        ),
-                    )?;
-                    check_rc(
-                        "partial_rope_q",
-                        magi2_partial_rope_96_128_bf16(
-                            qk_seq_tile_f32,
-                            rope_sub,
-                            q_rope_bf16.add(r0 * (q_dim as usize)),
-                            m as i64,
-                            NUM_HEADS_Q as i32,
-                            stream,
-                        ),
-                    )?;
-                    check_rc(
-                        "permute_k_to_seq",
-                        magi2_permute_rows_f32(
-                            k_norm_mod,
-                            qk_seq_tile_f32,
-                            inv_sub,
-                            m as i64,
-                            kv_dim,
-                            stream,
-                        ),
-                    )?;
-                    check_rc(
-                        "partial_rope_k",
-                        magi2_partial_rope_96_128_bf16(
-                            qk_seq_tile_f32,
-                            rope_sub,
-                            k_rope_bf16.add(r0 * (kv_dim as usize)),
-                            m as i64,
-                            NUM_HEADS_KV as i32,
-                            stream,
-                        ),
-                    )?;
-                }
             }
             self.prof_end(t_rope, stream)?;
 
@@ -2285,59 +2160,35 @@ impl CudaDitSession {
                 )?;
                 std::mem::swap(&mut streams_cur, &mut streams_nxt);
 
-                // --- 3c. mHC MLP Pre ---
+                // --- 3c. mHC MLP Pre (Fused rms_inv+proj + Fused Sinkhorn+PreMix+3-mod PreNorm) ---
                 check_rc(
-                    "mhc_mlp_rms_inv",
-                    magi2_mhc_rms_inv_bf16(
+                    "mhc_mlp_rms_inv_and_proj",
+                    magi2_mhc_rms_inv_and_proj_bf16_x_f32(
                         streams_cur,
+                        layer.mhc_mlp_proj_w as *const f32,
                         rms_inv,
+                        logits,
                         rows as i64,
                         WIDE_HIDDEN_SIZE as i32,
+                        layer.attn_modalities,
+                        mod0_end,
+                        mod1_end,
                         RMS_NORM_EPS,
-                        stream,
-                    ),
-                )?;
-            }
-            self.prof_end(t_mhc_post_a, stream)?;
-            let t_mhc_mlp_gemm = self.prof_begin(StepProfileStage::DenseGemm, stream)?;
-            unsafe {
-                self.launch_grouped_bf16_x_f32(
-                    streams_cur,
-                    layer.mhc_mlp_proj_w as *const f32,
-                    logits,
-                    rows as i64,
-                    24,
-                    WIDE_HIDDEN_SIZE as i64,
-                    layer.attn_modalities,
-                    mod0_end,
-                    mod1_end,
-                )?;
-            }
-            self.prof_end(t_mhc_mlp_gemm, stream)?;
-            let t_mhc_mlp_el = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
-            unsafe {
-                check_rc(
-                    "mhc_mlp_sinkhorn_pre",
-                    magi2_mhc_sinkhorn_and_pre_bf16(
-                        streams_cur,
-                        logits,
-                        rms_inv,
-                        layer.mhc_mlp_bias as *const f32,
-                        branch_inp,
-                        h_post,
-                        h_res,
-                        rows as i64,
-                        hdim,
                         stream,
                     ),
                 )?;
                 // Note: MLP pre_norm ALWAYS uses 3 modalities across all 40 layers!
                 check_rc(
-                    "mlp_pre_norm",
-                    magi2_grouped_rms_norm_bf16(
-                        branch_inp,
+                    "mhc_mlp_sinkhorn_pre_and_norm",
+                    magi2_mhc_sinkhorn_pre_and_rms_norm_bf16(
+                        streams_cur,
+                        logits,
+                        rms_inv,
+                        layer.mhc_mlp_bias as *const f32,
                         layer.mlp_pre_norm_w as *const f32,
                         branch_norm,
+                        h_post,
+                        h_res,
                         rows as i64,
                         hdim,
                         NUM_MODALITIES as i32,
@@ -2348,7 +2199,7 @@ impl CudaDitSession {
                     ),
                 )?;
             }
-            self.prof_end(t_mhc_mlp_el, stream)?;
+            self.prof_end(t_mhc_post_a, stream)?;
 
             // --- 3d. Dense mm_layer MLP (row-chunked) OR Overlapped 3-Way MoE ---
             match &layer.mlp_branch {
@@ -3050,43 +2901,50 @@ impl CudaDitSession {
                         self.prof_end(t_sp, stream)?;
                     }
 
-                    // Exact MAGI-2 parenthesization: `bf16(routed + bf16(shared + specific))`
-                    let t_comb = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+                    // Fused exact MAGI-2 3-way parenthesization `bf16(routed + bf16(shared + specific))`
+                    // + mHC MLP Post (eliminates [rows, 6144] branch_out write+read on all 36 MoE layers!)
+                    let t_mhc_post_m = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
                     unsafe {
                         check_rc(
-                            "moe_combine_3way",
-                            magi2_moe_combine_3way_bf16(
+                            "mhc_mlp_post_moe3",
+                            magi2_mhc_post_moe3_bf16(
+                                streams_cur,
                                 branch_out,
                                 shared_out,
                                 specific_out,
-                                branch_out,
-                                (rows * HIDDEN_SIZE) as i64,
+                                h_post,
+                                h_res,
+                                streams_nxt,
+                                rows as i64,
+                                hdim,
                                 stream,
                             ),
                         )?;
                     }
-                    self.prof_end(t_comb, stream)?;
+                    self.prof_end(t_mhc_post_m, stream)?;
                 }
             }
 
-            // mHC MLP Post
-            let t_mhc_post_m = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
-            unsafe {
-                check_rc(
-                    "mhc_mlp_post",
-                    magi2_mhc_post_bf16(
-                        streams_cur,
-                        branch_out,
-                        h_post,
-                        h_res,
-                        streams_nxt,
-                        rows as i64,
-                        hdim,
-                        stream,
-                    ),
-                )?;
+            if matches!(&layer.mlp_branch, ResolvedMlpPointers::DenseMm { .. }) {
+                // mHC MLP Post for the 4 dense mm_layers
+                let t_mhc_post_m = self.prof_begin(StepProfileStage::MhcRopeElementwise, stream)?;
+                unsafe {
+                    check_rc(
+                        "mhc_mlp_post",
+                        magi2_mhc_post_bf16(
+                            streams_cur,
+                            branch_out,
+                            h_post,
+                            h_res,
+                            streams_nxt,
+                            rows as i64,
+                            hdim,
+                            stream,
+                        ),
+                    )?;
+                }
+                self.prof_end(t_mhc_post_m, stream)?;
             }
-            self.prof_end(t_mhc_post_m, stream)?;
             std::mem::swap(&mut streams_cur, &mut streams_nxt);
         }
 
@@ -3201,6 +3059,14 @@ impl CudaDitSession {
     ) -> Result<(), DitError> {
         let ctx = self.runtime.raw_ctx();
         let stream = self.runtime.stream();
+        if n == 64 && k <= i64::from(i32::MAX) {
+            return check_rc(
+                "grouped_bf16_x_f32_n64",
+                magi2_grouped_bf16_x_f32_n64(
+                    a_bf16, b_f32, c_f32, rows, k as i32, modalities, mod0_end, mod1_end, stream,
+                ),
+            );
+        }
         if modalities == 1 {
             return check_rc(
                 "gemm_bf16_x_f32",

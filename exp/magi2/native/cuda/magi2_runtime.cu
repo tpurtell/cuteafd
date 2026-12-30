@@ -505,13 +505,39 @@ __global__ void k_pack_moe_heads_bf16(
         static_cast<int64_t>(total_heads) * static_cast<int64_t>(head_dim);
     const int64_t pack_row_stride =
         static_cast<int64_t>(owned_heads) * static_cast<int64_t>(head_dim);
+    const uint16_t* full_row_ptr = full_bf16 + src_row * full_row_stride;
+    uint16_t* pack_row_ptr = packed_bf16 + row * pack_row_stride;
+    const bool vec16 =
+        ((head_dim & 7) == 0) &&
+        (((reinterpret_cast<uintptr_t>(full_row_ptr) | reinterpret_cast<uintptr_t>(pack_row_ptr)) & 15u) == 0u);
+    if (vec16) {
+        __shared__ int32_t sh_gh[16];
+        if (threadIdx.x == 0) {
+            int32_t lh = 0;
+            for (int32_t gh = 0; gh < total_heads; ++gh) {
+                if (((head_mask >> gh) & 1u) != 0u) {
+                    sh_gh[lh++] = gh;
+                }
+            }
+        }
+        __syncthreads();
+        const int32_t vec_hd = head_dim >> 3;
+        const int32_t total_vec = owned_heads * vec_hd;
+        const uint4* full_v = reinterpret_cast<const uint4*>(full_row_ptr);
+        uint4* pack_v = reinterpret_cast<uint4*>(pack_row_ptr);
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < total_vec; i += kElemThreads) {
+            const int32_t lh = i / vec_hd;
+            const int32_t dv = i - lh * vec_hd;
+            const int32_t gh = sh_gh[lh];
+            pack_v[i] = full_v[gh * vec_hd + dv];
+        }
+        return;
+    }
     int32_t local_h = 0;
     for (int32_t gh = 0; gh < total_heads; ++gh) {
         if (((head_mask >> gh) & 1u) == 0u) continue;
-        const uint16_t* src =
-            full_bf16 + src_row * full_row_stride + static_cast<int64_t>(gh) * head_dim;
-        uint16_t* dst =
-            packed_bf16 + row * pack_row_stride + static_cast<int64_t>(local_h) * head_dim;
+        const uint16_t* src = full_row_ptr + static_cast<int64_t>(gh) * head_dim;
+        uint16_t* dst = pack_row_ptr + static_cast<int64_t>(local_h) * head_dim;
         for (int32_t d = static_cast<int32_t>(threadIdx.x); d < head_dim; d += kElemThreads) {
             dst[d] = src[d];
         }
@@ -535,13 +561,39 @@ __global__ void k_unpack_moe_heads_bf16(
         static_cast<int64_t>(total_heads) * static_cast<int64_t>(head_dim);
     const int64_t pack_row_stride =
         static_cast<int64_t>(owned_heads) * static_cast<int64_t>(head_dim);
+    const uint16_t* pack_row_ptr = packed_bf16 + row * pack_row_stride;
+    uint16_t* full_row_ptr = full_bf16 + dst_row * full_row_stride;
+    const bool vec16 =
+        ((head_dim & 7) == 0) &&
+        (((reinterpret_cast<uintptr_t>(full_row_ptr) | reinterpret_cast<uintptr_t>(pack_row_ptr)) & 15u) == 0u);
+    if (vec16) {
+        __shared__ int32_t sh_gh[16];
+        if (threadIdx.x == 0) {
+            int32_t lh = 0;
+            for (int32_t gh = 0; gh < total_heads; ++gh) {
+                if (((head_mask >> gh) & 1u) != 0u) {
+                    sh_gh[lh++] = gh;
+                }
+            }
+        }
+        __syncthreads();
+        const int32_t vec_hd = head_dim >> 3;
+        const int32_t total_vec = owned_heads * vec_hd;
+        const uint4* pack_v = reinterpret_cast<const uint4*>(pack_row_ptr);
+        uint4* full_v = reinterpret_cast<uint4*>(full_row_ptr);
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < total_vec; i += kElemThreads) {
+            const int32_t lh = i / vec_hd;
+            const int32_t dv = i - lh * vec_hd;
+            const int32_t gh = sh_gh[lh];
+            full_v[gh * vec_hd + dv] = pack_v[i];
+        }
+        return;
+    }
     int32_t local_h = 0;
     for (int32_t gh = 0; gh < total_heads; ++gh) {
         if (((head_mask >> gh) & 1u) == 0u) continue;
-        const uint16_t* src =
-            packed_bf16 + row * pack_row_stride + static_cast<int64_t>(local_h) * head_dim;
-        uint16_t* dst =
-            full_bf16 + dst_row * full_row_stride + static_cast<int64_t>(gh) * head_dim;
+        const uint16_t* src = pack_row_ptr + static_cast<int64_t>(local_h) * head_dim;
+        uint16_t* dst = full_row_ptr + static_cast<int64_t>(gh) * head_dim;
         for (int32_t d = static_cast<int32_t>(threadIdx.x); d < head_dim; d += kElemThreads) {
             dst[d] = src[d];
         }
@@ -590,11 +642,21 @@ __global__ void k_slice_heads_bf16(
     if (row >= rows) return;
     const int64_t src_stride = static_cast<int64_t>(total_heads) * static_cast<int64_t>(head_dim);
     const int64_t dst_stride = static_cast<int64_t>(slice_heads) * static_cast<int64_t>(head_dim);
-    const int64_t src_off =
-        row * src_stride + static_cast<int64_t>(head_start) * static_cast<int64_t>(head_dim);
-    const int64_t dst_off = row * dst_stride;
+    const uint16_t* src_p =
+        src_bf16 + row * src_stride + static_cast<int64_t>(head_start) * static_cast<int64_t>(head_dim);
+    uint16_t* dst_p = dst_bf16 + row * dst_stride;
+    if (((dst_stride & 7LL) == 0LL) &&
+        (((reinterpret_cast<uintptr_t>(src_p) | reinterpret_cast<uintptr_t>(dst_p)) & 15u) == 0u)) {
+        const uint4* src_v = reinterpret_cast<const uint4*>(src_p);
+        uint4* dst_v = reinterpret_cast<uint4*>(dst_p);
+        const int64_t vec_len = dst_stride >> 3;
+        for (int64_t i = static_cast<int64_t>(threadIdx.x); i < vec_len; i += kElemThreads) {
+            dst_v[i] = src_v[i];
+        }
+        return;
+    }
     for (int64_t i = static_cast<int64_t>(threadIdx.x); i < dst_stride; i += kElemThreads) {
-        dst_bf16[dst_off + i] = src_bf16[src_off + i];
+        dst_p[i] = src_p[i];
     }
 }
 
@@ -610,11 +672,21 @@ __global__ void k_scatter_heads_bf16(
     if (row >= rows) return;
     const int64_t dst_stride = static_cast<int64_t>(total_heads) * static_cast<int64_t>(head_dim);
     const int64_t src_stride = static_cast<int64_t>(slice_heads) * static_cast<int64_t>(head_dim);
-    const int64_t dst_off =
-        row * dst_stride + static_cast<int64_t>(head_start) * static_cast<int64_t>(head_dim);
-    const int64_t src_off = row * src_stride;
+    uint16_t* dst_p =
+        dst_bf16 + row * dst_stride + static_cast<int64_t>(head_start) * static_cast<int64_t>(head_dim);
+    const uint16_t* src_p = src_bf16 + row * src_stride;
+    if (((src_stride & 7LL) == 0LL) &&
+        (((reinterpret_cast<uintptr_t>(src_p) | reinterpret_cast<uintptr_t>(dst_p)) & 15u) == 0u)) {
+        const uint4* src_v = reinterpret_cast<const uint4*>(src_p);
+        uint4* dst_v = reinterpret_cast<uint4*>(dst_p);
+        const int64_t vec_len = src_stride >> 3;
+        for (int64_t i = static_cast<int64_t>(threadIdx.x); i < vec_len; i += kElemThreads) {
+            dst_v[i] = src_v[i];
+        }
+        return;
+    }
     for (int64_t i = static_cast<int64_t>(threadIdx.x); i < src_stride; i += kElemThreads) {
-        dst_bf16[dst_off + i] = src_bf16[src_off + i];
+        dst_p[i] = src_p[i];
     }
 }
 
@@ -2616,14 +2688,25 @@ int magi2_gemm_bf16_x_f32_tn(
     if (m <= 0 || n <= 0 || k <= 0) return 0;
     if (ctx == nullptr || a_bf16 == nullptr || b_f32 == nullptr || c_f32 == nullptr) return -1;
 
-    // Tile across rows inside preallocated `f32_gemm_cast_offset` buffer (zero dynamic allocs!)
+    void* cu_stream = (stream != nullptr) ? stream : static_cast<void*>(ctx->stream);
+    // Direct BF16-read x FP32-weight fast paths for MAGI-2 skinny projections (N=24 mHC, N=64 linear_g)
+    // avoiding the 5x HBM overhead of materializing an intermediate FP32 cast buffer!
+    if (n == 24LL && k <= static_cast<int64_t>(INT32_MAX)) {
+        return magi2_mhc_rms_inv_and_proj_bf16_x_f32(
+            a_bf16, b_f32, nullptr, c_f32, m, static_cast<int32_t>(k), 1, m, m, 0.0f, cu_stream);
+    }
+    if (n == 64LL && k <= static_cast<int64_t>(INT32_MAX)) {
+        return magi2_grouped_bf16_x_f32_n64(
+            a_bf16, b_f32, c_f32, m, static_cast<int32_t>(k), 1, m, m, cu_stream);
+    }
+
+    // General fallback: tile across rows inside preallocated `f32_gemm_cast_offset` buffer (zero dynamic allocs!)
     const uint64_t cast_bytes = ctx->plan.moe_split_bf16_offset - ctx->plan.f32_gemm_cast_offset;
     const int64_t max_rows_per_tile = static_cast<int64_t>(cast_bytes / (static_cast<uint64_t>(k) * 4ull));
     if (max_rows_per_tile <= 0) return -30;
 
     float* cast_buf = reinterpret_cast<float*>(
         reinterpret_cast<uint8_t*>(ctx->workspace_ptr) + ctx->plan.f32_gemm_cast_offset);
-    void* cu_stream = (stream != nullptr) ? stream : static_cast<void*>(ctx->stream);
 
     for (int64_t row_start = 0; row_start < m; row_start += max_rows_per_tile) {
         const int64_t tile_m = ((m - row_start) < max_rows_per_tile) ? (m - row_start) : max_rows_per_tile;

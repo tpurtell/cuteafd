@@ -124,6 +124,89 @@ int magi2_mhc_post_bf16(
     int32_t hidden_dim,
     void* stream);
 
+/* Fused single-pass mHC algebraic rms_inv + direct BF16 x FP32 N=24 projection (1 or 3 modalities).
+ * Eliminates the intermediate [rows, wide_dim] FP32 cast buffer & separate rms_inv read pass.
+ * `rms_inv_out` may be NULL if only the [rows, 24] FP32 projection is needed. */
+int magi2_mhc_rms_inv_and_proj_bf16_x_f32(
+    const uint16_t* streams_bf16,
+    const float* weight_f32,
+    float* rms_inv_out,
+    float* logits_out_f32,
+    int64_t rows,
+    int32_t wide_dim,
+    int32_t num_modalities,
+    int64_t mod0_end,
+    int64_t mod1_end,
+    float eps,
+    void* stream);
+
+/* Direct BF16 x FP32 N=64 projection (1 or 3 modalities, e.g. attention.linear_g).
+ * Eliminates intermediate [rows, in_dim] FP32 cast buffer while preserving exact FP32 FMA math. */
+int magi2_grouped_bf16_x_f32_n64(
+    const uint16_t* x_bf16,
+    const float* weight_f32,
+    float* out_f32,
+    int64_t rows,
+    int32_t in_dim,
+    int32_t num_modalities,
+    int64_t mod0_end,
+    int64_t mod1_end,
+    void* stream);
+
+/* Fused mHC Sinkhorn-20 + 4-stream pre-mix + GroupedRMSNorm (eliminates [rows, hidden_dim]
+ * intermediate branch_inp write+read while preserving the exact BF16 boundary). */
+int magi2_mhc_sinkhorn_pre_and_rms_norm_bf16(
+    const uint16_t* streams_bf16,
+    const float* raw_logits_f32,
+    const float* rms_inv_f32,
+    const float* bias_f32,
+    const float* norm_weight_f32,
+    uint16_t* norm_out_bf16,
+    uint16_t* h_post_bf16,
+    uint16_t* h_res_bf16,
+    int64_t rows,
+    int32_t hidden_dim,
+    int32_t num_modalities,
+    int64_t mod0_end,
+    int64_t mod1_end,
+    float eps,
+    void* stream);
+
+/* Fused exact 3-way MoE combine bf16(routed + bf16(shared + specific)) + mHC post
+ * (eliminates intermediate [rows, hidden_dim] branch_out write+read across all 36 MoE layers). */
+int magi2_mhc_post_moe3_bf16(
+    const uint16_t* streams_bf16,
+    const uint16_t* routed_bf16,
+    const uint16_t* shared_bf16,
+    const uint16_t* specific_bf16,
+    const uint16_t* h_post_bf16,
+    const uint16_t* h_res_bf16,
+    uint16_t* next_streams_bf16,
+    int64_t rows,
+    int32_t hidden_dim,
+    void* stream);
+
+/* Single-pass fused QKV split + per-head FP32 Q/K GroupedRMSNorm + sequence gather (`inv_perm`) +
+ * partial 96/128 4-axis RoPE -> BF16 Q/K + V gather (head_dim=128).
+ * Replaces 36 kernel launches & 13.3 GB/layer intermediate traffic with 1 kernel & 2.37 GB/layer. */
+int magi2_qkv_qk_norm_perm_rope_bf16(
+    const uint16_t* qkv_mod_bf16,
+    const float* q_norm_weight_f32,
+    const float* k_norm_weight_f32,
+    const float* rope_96_seq_f32,
+    const int32_t* inv_perm_seq_to_mod,
+    uint16_t* q_rope_seq_bf16,
+    uint16_t* k_rope_seq_bf16,
+    uint16_t* v_seq_bf16,
+    int64_t rows,
+    int32_t num_heads_q,
+    int32_t num_heads_kv,
+    int32_t num_modalities,
+    int64_t mod0_end,
+    int64_t mod1_end,
+    float eps,
+    void* stream);
+
 int magi2_grouped_rms_norm_bf16(
     const uint16_t* x_bf16,
     const float* weight_f32,

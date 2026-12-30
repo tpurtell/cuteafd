@@ -42,6 +42,82 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn magi2_mhc_rms_inv_and_proj_bf16_x_f32(
+        streams_bf16: *const u16,
+        weight_f32: *const f32,
+        rms_inv_out: *mut f32,
+        logits_out_f32: *mut f32,
+        rows: i64,
+        wide_dim: i32,
+        num_modalities: i32,
+        mod0_end: i64,
+        mod1_end: i64,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_grouped_bf16_x_f32_n64(
+        x_bf16: *const u16,
+        weight_f32: *const f32,
+        out_f32: *mut f32,
+        rows: i64,
+        in_dim: i32,
+        num_modalities: i32,
+        mod0_end: i64,
+        mod1_end: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_mhc_sinkhorn_pre_and_rms_norm_bf16(
+        streams_bf16: *const u16,
+        raw_logits_f32: *const f32,
+        rms_inv_f32: *const f32,
+        bias_f32: *const f32,
+        norm_weight_f32: *const f32,
+        norm_out_bf16: *mut u16,
+        h_post_bf16: *mut u16,
+        h_res_bf16: *mut u16,
+        rows: i64,
+        hidden_dim: i32,
+        num_modalities: i32,
+        mod0_end: i64,
+        mod1_end: i64,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_mhc_post_moe3_bf16(
+        streams_bf16: *const u16,
+        routed_bf16: *const u16,
+        shared_bf16: *const u16,
+        specific_bf16: *const u16,
+        h_post_bf16: *const u16,
+        h_res_bf16: *const u16,
+        next_streams_bf16: *mut u16,
+        rows: i64,
+        hidden_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_qkv_qk_norm_perm_rope_bf16(
+        qkv_mod_bf16: *const u16,
+        q_norm_weight_f32: *const f32,
+        k_norm_weight_f32: *const f32,
+        rope_96_seq_f32: *const f32,
+        inv_perm_seq_to_mod: *const i32,
+        q_rope_seq_bf16: *mut u16,
+        k_rope_seq_bf16: *mut u16,
+        v_seq_bf16: *mut u16,
+        rows: i64,
+        num_heads_q: i32,
+        num_heads_kv: i32,
+        num_modalities: i32,
+        mod0_end: i64,
+        mod1_end: i64,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn magi2_grouped_rms_norm_bf16(
         x_bf16: *const u16,
         weight_f32: *const f32,
