@@ -34,15 +34,20 @@ impl<T, C> Queued<T, C> {
     pub fn request(&self) -> Option<&T> { self.request.as_ref() }
 }
 
+/// The one-token generation marker always finishes inline, like decoder replay.
+pub(in crate::families::deepseek_v41::v41_native_serve) enum AfterMark { Admit, Continue }
+
 /// What a round's chunk does with a prompt, implemented by the serve loop
 /// (and by fakes in tests).
 pub(in crate::families::deepseek_v41::v41_native_serve) trait Host<T, C> {
     type Output;
     /// The prompt's next chunk; `Some` once it is prefilled.
-    fn run(&mut self, request: &mut T, cursor: &mut C) -> Result<Option<Self::Output>>;
+    fn run(&mut self, request: &mut T, cursor: &mut C, tail: bool) -> Result<Option<Self::Output>>;
     /// The prefilled prompt joins the running requests. An error is fatal to
     /// the serve loop (a release that failed), as before the queue.
     fn admit(&mut self, slot: usize, request: T, output: Self::Output) -> Result<()>;
+    /// A packed pass and a singleton can both finish at an intermediate prompt mark.
+    fn finish_prefill(&mut self, request: &mut T, output: &Self::Output) -> Result<AfterMark>;
     /// Answer the client and release the request's owners (lease, draft).
     fn fail(&mut self, request: T, error: anyhow::Error) -> Result<()>;
     /// Stop, reset and restart every expert link (both decode lanes and the
@@ -94,7 +99,21 @@ pub(in crate::families::deepseek_v41::v41_native_serve) fn chunk<T, C, H: Host<T
         Err(error) => Err(error),
         Ok(_) if host.closed(request) => Err(super::super::ClientGone.into()),
         Ok(Some(output)) => Ok(Some(output)),
-        Ok(None) => host.run(request, &mut entry.cursor),
+        Ok(None) => host.run(request, &mut entry.cursor, false),
+    };
+    let outcome = match outcome {
+        Ok(Some(output)) => match host.finish_prefill(request, &output) {
+            Err(error) => Err(error),
+            Ok(AfterMark::Admit) => Ok(Some(output)),
+            Ok(AfterMark::Continue) => {
+                // A positive chunk size always covers the last row. Never put
+                // this continuation back into the queue or the packed pass.
+                entry.cursor = host.rest();
+                host.run(request, &mut entry.cursor, true)
+                    .and_then(|scores| scores.context("one-token prompt tail did not finish")).map(Some)
+            }
+        },
+        other => other,
     };
     // Watchdog progress: a chunk (a call, or a whole prompt) completed.
     super::stall::tick();
@@ -184,7 +203,11 @@ mod tests {
         resets: usize, dirty: bool, fault: Option<usize>, phases: crate::shared::phase_stats::PhaseStats }
     impl Host<Prompt, Cursor> for FakeHost {
         type Output = usize;
-        fn run(&mut self, request: &mut Prompt, cursor: &mut Cursor) -> Result<Option<usize>> {
+        fn run(&mut self, request: &mut Prompt, cursor: &mut Cursor, tail: bool) -> Result<Option<usize>> {
+            if tail {
+                self.log.borrow_mut().push((request.id, request.tokens - 1..request.tokens));
+                return Ok(Some(request.id));
+            }
             assert!(!self.dirty, "prompt {}'s call dispatched on links a failed pass left unreset", request.id);
             if self.fault == Some(request.id) {
                 self.dirty = true;
@@ -193,6 +216,10 @@ mod tests {
             let mut driver = Driver { tokens: request.tokens, rows: self.rows, waves: self.waves, id: request.id,
                 log: self.log.clone(), sleep: self.sleep };
             advance(&mut driver, cursor, self.whole)
+        }
+        fn finish_prefill(&mut self, request: &mut Prompt, output: &usize) -> Result<AfterMark> {
+            if *output == request.id { return Ok(AfterMark::Admit); }
+            Ok(AfterMark::Continue)
         }
         fn admit(&mut self, slot: usize, request: Prompt, output: usize) -> Result<()> {
             assert_eq!(request.id, output);
@@ -412,6 +439,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packed_prompt_mark_runs_the_tail_before_admitting_its_scores() {
+        for share in [0.0, 0.2] {
+            let mut host = host(share, 2752, 3);
+            let mut queue = queue(&mut host, share, &[600, 20_000], &Rc::default());
+            // Marker logits deliberately differ from the generation logits (id 0).
+            queue.iter_mut().next().unwrap().request.as_mut().unwrap().packed = Some(Ok(99));
+            round(&mut queue, &mut host);
+            assert_eq!(host.admitted.first(), Some(&(10, 0)));
+            assert_eq!(host.log.borrow()[0], (0, 599..600), "the tail precedes the queued cold prompt");
+        }
+    }
+
     /// A packed pass that succeeded for a member whose client left: answered
     /// as client-gone in its own chunk, no reset; its peer is admitted.
     #[test]
@@ -511,9 +551,10 @@ mod tests {
         struct StallingHost(FakeHost);
         impl Host<Prompt, Cursor> for StallingHost {
             type Output = usize;
-            fn run(&mut self, _: &mut Prompt, _: &mut Cursor) -> Result<Option<usize>> {
+            fn run(&mut self, _: &mut Prompt, _: &mut Cursor, _: bool) -> Result<Option<usize>> {
                 Err(crate::shared::gpu_turn::media_stalled_for_test().into())
             }
+            fn finish_prefill(&mut self, req: &mut Prompt, out: &usize) -> Result<AfterMark> { self.0.finish_prefill(req, out) }
             fn admit(&mut self, slot: usize, req: Prompt, out: usize) -> Result<()> { self.0.admit(slot, req, out) }
             fn fail(&mut self, req: Prompt, err: anyhow::Error) -> Result<()> { self.0.fail(req, err) }
             fn reset_links(&mut self) -> Result<()> { self.0.reset_links() }

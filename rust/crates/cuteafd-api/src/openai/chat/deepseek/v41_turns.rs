@@ -255,6 +255,12 @@ impl V41Turns {
         if drop_completed { Self::DropCompleted } else { Self::KeepReasoning }
     }
 
+    /// A completed plain turn re-renders the opening think token as a closing one.
+    pub(crate) fn drops_reasoning(self, conversation: &Conversation) -> bool {
+        self != Self::KeepReasoning && conversation.thinking_mode
+            && (conversation.tool_choice == ToolChoice::None || conversation.tools.is_empty())
+    }
+
     /// Whether this release isolates control tokens with `1214`'s `_Prompt`
     /// span boundaries instead of marker-only shielding.
     pub fn isolates_control_tokens(self) -> bool {
@@ -477,7 +483,7 @@ pub fn render_isolated(
     {
         messages.insert(0, InputMessage::System { content: String::new() });
     }
-    let drop_boundary = if conversation.thinking_mode && !has_tools {
+    let drop_boundary = if V41Turns::DropCompletedIsolated.drops_reasoning(conversation) {
         last_turn_start(&messages)
     } else {
         None
@@ -810,10 +816,9 @@ pub fn render(conversation: &Conversation, turns: V41Turns) -> Result<RenderedPr
         .flatten();
     let conversation = normalized.as_ref().unwrap_or(conversation);
     // `encoding.py` keeps every turn's reasoning when tools are rendered.
-    let tools_rendered = conversation.tool_choice != ToolChoice::None && !conversation.tools.is_empty();
     let boundary = match turns {
         V41Turns::KeepReasoning => None,
-        V41Turns::DropCompleted if conversation.thinking_mode && !tools_rendered => {
+        V41Turns::DropCompleted if turns.drops_reasoning(conversation) => {
             last_turn_start(&conversation.messages)
         }
         V41Turns::DropCompleted => None,
@@ -1065,6 +1070,71 @@ mod tests {
         assert_eq!(ids.iter().filter(|&&id| id == tok_ids[USER_SP_TOKEN]).count(), 2);
         assert_eq!(ids.iter().filter(|&&id| id == tok_ids[EOS_TOKEN]).count(), 1);
         assert_eq!(synthetic.decode_ids(&ids, false).unwrap().text, got.prompt());
+    }
+
+    #[test]
+    fn thinking_prompt_mark_is_an_exact_ancestor_of_the_next_turn() {
+        use cuteafd_core::prefix::{Retention, ReuseRule, SnapshotKind};
+        let fixture = cases_file("deepseek-v4.1-flash-1214.json");
+        let snapshot = cached_1214_snapshot(fixture["snapshot_revision"].as_str().unwrap()).unwrap();
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&snapshot).unwrap();
+        let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
+            .with_v41_turns(V41Turns::DropCompletedIsolated);
+        let encode = |body: Value| {
+            let request = built(&profile, &body);
+            let ids = tokenizer.encode_prompt(request.prompt(), request.literal_spans()).unwrap();
+            let mark = request.prefix_cache_source.prompt_mark(ids.len());
+            (ids, mark)
+        };
+        let user = json!({"role":"user", "content":"A long first question. ".repeat(600)});
+        let first = json!({"messages":[user]});
+        let (ids, mark) = encode(first.clone());
+        assert_eq!(mark + 1, ids.len());
+        assert_eq!(ids[mark], 128_821);
+        let mut turn = ids.clone();
+        turn.extend(tokenizer.encode_ids("reason</think>answer").unwrap());
+        let mut cache = Retention::with_rule(4, ReuseRule::V41);
+        cache.bank_mut(SnapshotKind::Prompt).insert(&ids[..mark], "prompt");
+        cache.bank_mut(SnapshotKind::Turn).insert(&turn, "turn");
+        assert_eq!(cache.lookup_reusable(&ids[..mark]), Some((mark, mark, &"prompt")));
+        for reasoning in [None, Some("reason")] {
+            let mut assistant = json!({"role":"assistant","content":"answer"});
+            if let Some(text) = reasoning { assistant["reasoning_content"] = json!(text); }
+            let second = json!({"messages":[user, assistant, {"role":"user","content":"Next?"}]});
+            let (next, end) = encode(second.clone());
+            assert_eq!(next[mark], 128_822);
+            assert_eq!(cache.lookup_reusable(&next[..end]), Some((mark, mark, &"prompt")));
+            assert!(ReuseRule::V41.skipped(mark, turn.len()) < mark);
+            let mut third = second;
+            third["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant", "content":"second answer", "reasoning_content":"thinking"}),
+                json!({"role":"user", "content":"One more?"}),
+            ]);
+            let (third, third_end) = encode(third);
+            let mut second_cache = Retention::with_rule(4, ReuseRule::V41);
+            second_cache.bank_mut(SnapshotKind::Prompt).insert(&next[..end], "second");
+            assert_eq!(second_cache.lookup_reusable(&third[..third_end]), Some((end, end, &"second")));
+        }
+        let mut off = first.clone();
+        off["thinking"] = json!({"type":"disabled"});
+        let mut tools = first.clone();
+        tools["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+        let mut no_thinking = first.clone();
+        no_thinking["enable_thinking"] = json!(false);
+        let mut required = tools.clone();
+        required["tool_choice"] = json!("required");
+        let mut unused = tools.clone();
+        unused["tool_choice"] = json!("none");
+        let (tokens, end) = encode(unused);
+        assert_eq!(end + 1, tokens.len());
+        for body in [off, tools, no_thinking, required] {
+            let (tokens, end) = encode(body);
+            assert_eq!(end, tokens.len());
+        }
+        for (turns, trim) in [(V41Turns::KeepReasoning, 0), (V41Turns::DropCompleted, 1)] {
+            let profile = ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41).with_v41_turns(turns);
+            assert_eq!(built(&profile, &first).prefix_cache_source.prompt_mark(ids.len()), ids.len() - trim);
+        }
     }
 
     /// Real 1214 `tokenizer.json`: 100% token-for-token parity across all 26

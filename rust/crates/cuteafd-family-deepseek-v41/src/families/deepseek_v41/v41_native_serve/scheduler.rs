@@ -652,10 +652,15 @@ fn pending_prefix_hit(prompt: &[u32], earlier: &[u32]) -> bool {
 
 /// Defer text only behind another text prompt that will publish a snapshot.
 /// The shared prompt retains span identities after encode jobs are dropped.
-fn prefix_deferred<'a>(prepared: &Prompt, mut earlier: impl Iterator<Item = &'a Prompt>) -> bool {
+fn prefix_deferred<'a>(prepared: &Prompt, mut earlier: impl Iterator<Item = &'a Prompt>, minimum: Option<usize>) -> bool {
+    if minimum.is_none() { return false; }
+    let target = &prepared.tokens[..prompt_mark(prepared, minimum)];
     prepared.keys.spans().is_empty() && !crate::shared::probe::cold(&prepared.job.probe)
-        && earlier.any(|earlier| earlier.keys.spans().is_empty() && !crate::shared::probe::cold(&earlier.job.probe)
-            && pending_prefix_hit(&prepared.tokens, &earlier.tokens))
+        && earlier.any(|earlier| {
+            let end = prompt_mark(earlier, minimum);
+            earlier.keys.spans().is_empty() && retain_prompt(earlier, 0, end, minimum)
+                && pending_prefix_hit(target, &earlier.tokens[..end])
+        })
 }
 
 /// Every `prefix_waiters` entry is blocked on an in-flight donor. Waking the
@@ -665,16 +670,37 @@ fn prefix_deferred<'a>(prepared: &Prompt, mut earlier: impl Iterator<Item = &'a 
 /// pushes it back and re-enters the round — tens of thousands of times until
 /// the donor's decode debt drains.
 fn prefix_waiters_blocked(waiters: &std::collections::VecDeque<admission::Prepared>,
-    donors: &[&Prompt]) -> bool {
-    !waiters.is_empty() && waiters.iter().all(|waiter| prefix_deferred(&waiter.request, donors.iter().copied()))
+    donors: &[&Prompt], minimum: Option<usize>) -> bool {
+    !waiters.is_empty() && waiters.iter().all(|waiter| prefix_deferred(&waiter.request, donors.iter().copied(), minimum))
 }
 
 /// The `Wake`'s host-side pending flag: an image backlog with a free encoder
 /// slot, or a `prefix_waiter` that is admissible now. A waiter blocked on a
 /// donor still in `prefills` is NOT pending: it must not stop lane 0 at round 0.
 fn host_pending(media_full: bool, media_backlog: bool,
-    waiters: &std::collections::VecDeque<admission::Prepared>, donors: &[&Prompt]) -> bool {
-    (!media_full && media_backlog) || (!waiters.is_empty() && !prefix_waiters_blocked(waiters, donors))
+    waiters: &std::collections::VecDeque<admission::Prepared>, donors: &[&Prompt], minimum: Option<usize>) -> bool {
+    (!media_full && media_backlog) || (!waiters.is_empty() && !prefix_waiters_blocked(waiters, donors, minimum))
+}
+
+fn prompt_minimum(prefixes: &PrefixCache<'_>) -> Option<usize> {
+    let cache = prefixes.engine();
+    cache.enabled().then(|| cache.min_tokens().max(1))
+}
+
+/// Admission, CED replay, packing and capture must agree on the committed
+/// frontier. Keep the full prompt for reservations, usage and generation.
+fn prompt_mark(prompt: &Prompt, minimum: Option<usize>) -> usize {
+    let len = prompt.tokens.len();
+    if minimum.is_none_or(|min| len <= min) || crate::shared::probe::cold(&prompt.job.probe)
+        || prompt.job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some() || !p.spec.cold_steps.is_empty()) {
+        return len;
+    }
+    prompt.job.prefix_cache_source.prompt_mark(len)
+}
+
+fn retain_prompt(prompt: &Prompt, cached: usize, end: usize, minimum: Option<usize>) -> bool {
+    cached < end && minimum.is_some_and(|min| end >= min)
+        && !crate::shared::probe::cold(&prompt.job.probe)
 }
 
 /// Only cold, whole-unit text prompts pack in this phase. Prefix continuations,
@@ -701,7 +727,8 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
             && !prepared.job.events.is_closed()
             && requests.cache().committed_end(lease).ok() == Some(0)).then_some(i)
     }).collect();
-    let chunks: Vec<_> = eligible.iter().map(|&i| (0, admitted[i].0.tokens.len())).collect();
+    let minimum = prompt_minimum(prefixes);
+    let chunks: Vec<_> = eligible.iter().map(|&i| (0, prompt_mark(admitted[i].0, minimum))).collect();
     for range in prefill_packing::groups(eligible.len(), |range|
         packing_group_fits(&chunks[range], &limits, prefill.prompt_suffixes.len())) {
         if range.len() == 1 { continue; }
@@ -709,7 +736,10 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
         let indices = &eligible[range.clone()];
         stall::tick();
         let segments = prefill_packing::plan(&chunks[range], &limits)?;
-        let members: Vec<_> = indices.iter().map(|&i| (admitted[i].1, admitted[i].0.tokens.as_slice())).collect();
+        let members: Vec<_> = indices.iter().map(|&i| {
+            let (prompt, lease, _) = admitted[i];
+            (lease, &prompt.tokens[..prompt_mark(prompt, minimum)])
+        }).collect();
         let result = (|| -> Result<Vec<RetainedScores>> {
             prefill_hold(&mut || prefixes.prefill_hold());
             for (_, transport) in &mut prefill.slots { P::begin_request(transport)?; }
@@ -749,7 +779,7 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
             // Leave later groups untouched until recover_packed resets the links.
             break;
         }
-        report_packed(admitted, indices, &out);
+        report_packed(admitted, indices, &out, minimum);
     }
     Ok(out)
 }
@@ -791,8 +821,8 @@ fn record_packed_group(lib: &NativeLibrary, indices: &[usize], result: Result<Ve
 /// Reports a packed pass of the prompts `indices` to the probe of each it left scores for: one
 /// prefill step, with the rows of them all.
 fn report_packed(admitted: &[PackMember<'_>], indices: &[usize],
-    out: &std::collections::BTreeMap<usize, Result<RetainedScores>>) {
-    let step_rows = indices.iter().map(|&i| admitted[i].0.tokens.len()).sum();
+    out: &std::collections::BTreeMap<usize, Result<RetainedScores>>, minimum: Option<usize>) {
+    let step_rows = indices.iter().map(|&i| prompt_mark(admitted[i].0, minimum)).sum();
     for i in indices.iter().filter(|&i| matches!(out.get(i), Some(Ok(_)))) {
         crate::shared::probe::prefill_step(&admitted[*i].0.job.probe, step_rows);
     }
@@ -881,7 +911,7 @@ pub(super) struct Waiting<'a> {
     ticket: console::Ticket,
     constraint: Option<crate::shared::constraints::State<'a>>,
     decoder: cuteafd_loader_io::StreamingTokenDecoder,
-    /// Scores of a packed group this prompt joined (it then needs no call).
+    /// Scores at the packed frontier. A generation marker may still follow.
     packed: Option<Result<RetainedScores>>,
     /// Its KV reservation's bounds; it joins the running requests with them.
     reserve: Lease,
@@ -922,10 +952,11 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> Round<'_, 'w, 'a, P> {
 impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_target::V41Prefill<P::Suffix>>
     for Round<'_, 'w, 'a, P> {
     type Output = RetainedScores;
-    fn run(&mut self, waiting: &mut Waiting<'a>, cursor: &mut super::prefill_target::V41Prefill<P::Suffix>)
+    fn run(&mut self, waiting: &mut Waiting<'a>, cursor: &mut super::prefill_target::V41Prefill<P::Suffix>, tail: bool)
         -> Result<Option<RetainedScores>> {
         let Waiting { prepared, lease, cached, hit_scores, .. } = waiting;
-        let (job, prompt, lease) = (&prepared.job, prepared.tokens.as_slice(), *lease);
+        let end = if tail { prepared.tokens.len() } else { prompt_mark(prepared, prompt_minimum(self.prefixes)) };
+        let (job, prompt, lease) = (&prepared.job, &prepared.tokens[..end], *lease);
         // `queue::chunk` already answered a stored packed result and a client
         // that left; this prompt's next call runs now.
         let first_call = cursor.at_start();
@@ -960,23 +991,34 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
         queue::advance(&mut step, cursor, false)
     }
 
+    fn finish_prefill(&mut self, waiting: &mut Waiting<'a>, scores: &RetainedScores) -> Result<queue::AfterMark> {
+        let minimum = prompt_minimum(self.prefixes);
+        let end = prompt_mark(&waiting.prepared, minimum);
+        let Prompt { job, tokens: prompt, keys: image_keys } = &waiting.prepared;
+        let (cached, id, lease) = (waiting.cached, waiting.id, waiting.lease);
+        if retain_prompt(&waiting.prepared, cached, end, minimum) {
+            self.prefixes.capture_session(job.usage.as_ref().map(|u| u.session_id().to_owned()));
+            let draft_request = draft_id(&self.draft, id);
+            if let Err(error) = self.prefixes.retain(self.requests, self.draft.as_deref_mut(), SnapshotKind::Prompt,
+                &image_keys.tokens()[..end], image_keys.spans(), scores, lease, draft_request) {
+                if error.is::<lanes::UnprovenDrain>() { return Err(error); }
+                tracing::warn!(%error, "prompt prefix was not retained");
+            }
+        }
+        if end == prompt.len() { return Ok(queue::AfterMark::Admit); }
+        // Retry and cold paths both run the final control token from the same
+        // committed state. Only its scores may be sampled or reported.
+        Ok(queue::AfterMark::Continue)
+    }
+
     fn admit(&mut self, slot: usize, waiting: Waiting<'a>, scores: RetainedScores) -> Result<()> {
         let Waiting { prepared, id, lease, cached, ticket, mut constraint, decoder, reserve, .. } = waiting;
-        let Prompt { job, tokens: prompt, keys: image_keys } = &prepared;
+        let Prompt { job, tokens: prompt, .. } = &prepared;
         let events = job.events.clone();
         let result = (|| -> Result<(u32, Option<RetainedScores>)> {
             self.requests.record_state(lease, &job.probe, "prompt")?;
             if crate::shared::probe::wants_first(&job.probe) {
                 crate::shared::probe::host_row(&job.probe, prompt.len(), &scores.logits()?);
-            }
-            if cached != prompt.len() && !crate::shared::probe::cold(&job.probe) {
-                self.prefixes.capture_session(job.usage.as_ref().map(|u| u.session_id().to_owned()));
-                let draft_request = draft_id(&self.draft, id);
-                if let Err(error) = self.prefixes.retain(self.requests, self.draft.as_deref_mut(), SnapshotKind::Prompt,
-                    image_keys.tokens(), image_keys.spans(), &scores, lease, draft_request) {
-                    if error.is::<lanes::UnprovenDrain>() { return Err(error); }
-                    tracing::warn!(%error, "prompt prefix was not retained");
-                }
             }
             tracing::debug!(request_id=id, prompt_tokens=prompt.len(), cached_tokens=cached, "native prefix admission");
             let grammar_mask = constraint.as_mut().map(|state| state.mask()).transpose()?.flatten();
@@ -1136,6 +1178,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let mut compiler = crate::shared::constraints::Compiler::new(lib, args.snapshot.join("tokenizer.json"), VOCAB);
     let mut id = 0u64;
     let mut closed = false;
+    let minimum = prompt_minimum(&prefixes);
     let mut prefix_waiters = std::collections::VecDeque::<admission::Prepared>::new();
     // A prepared request whose lifetime budget does not fit beside the running
     // ones waits here, holding no lease, until a request retires.
@@ -1314,10 +1357,9 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             // An earlier member (this wave or still prefilling) will publish its
             // prompt snapshot once prefilled. Defer before leasing, while unrelated
             // queued prompts still pack.
-            if prefixes.engine().enabled()
-                && prefix_deferred(&prepared.request, admitted.iter().map(|(earlier, ..)| earlier)
+            if prefix_deferred(&prepared.request, admitted.iter().map(|(earlier, ..)| earlier)
                     .chain(prefills.iter().filter_map(|queued| queued.request())
-                        .map(|waiting| &waiting.prepared))) {
+                        .map(|waiting| &waiting.prepared)), minimum) {
                 next_wave.push_back(prepared);
                 continue;
             }
@@ -1388,7 +1430,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 // Teacher forcing pre-fills only through the first scored row. The
                 // remainder needs capacity, but must not extend the CED restore target.
                 let scoring = super::scoring_frontier(&job.probe, prompt.len());
-                let prefill_end = scoring.unwrap_or(prompt.len());
+                let prefill_end = scoring.unwrap_or_else(|| prompt_mark(&prepared.request, minimum));
                 let restored = prefixes.admit(requests, draft.as_deref_mut(), lease, draft_id, &prepared.request,
                     prefill_end, rows, cold)?;
                 job.prefix_cache_source.set(restored.cached, restored.source.as_ref().is_some_and(|source| source.host));
@@ -1457,7 +1499,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             held_slots.insert(slot);
             // Its rows depend only on its tokens and restored frontier, both known
             // now: fetch them while it waits behind earlier members, packed or not.
-            let prefill_end = super::scoring_frontier(&prepared.job.probe, prepared.tokens.len()).unwrap_or(prepared.tokens.len());
+            let prefill_end = super::scoring_frontier(&prepared.job.probe, prepared.tokens.len())
+                .unwrap_or_else(|| prompt_mark(&prepared, minimum));
             start_admission_lookahead(requests, lease, &prepared.tokens[..prefill_end], args);
             admitted.push_back((prepared, id, lease, slot, hit, restore));
         }
@@ -1609,7 +1652,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 host_pending: {
                     let donors: Vec<&Prompt> = prefills.iter().filter_map(|queued| queued.request())
                         .map(|waiting| &waiting.prepared).collect();
-                    host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)
+                    host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors, minimum)
                 },
                 retry: kv_waiter.pending().map(|prepared| (&prepared.request.job, requests.release_epoch())),
                 prefill_due: cycle.map(|started| started + Duration::from_secs_f64(prefills.decode_seconds())),
@@ -3746,7 +3789,7 @@ mod sampling_tests {
         // A prompt deferred behind a pending snapshot wakes the lanes (#976 review A2),
         // but only once it is admissible: a waiter blocked on a donor still in
         // `prefills` must not stop lane 0 at round 0.
-        assert!(serve.contains("host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)"));
+        assert!(serve.contains("host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors, minimum)"));
         assert!(!serve.contains("|| !prefix_waiters.is_empty(),"),
             "a blocked prefix waiter must not set host_pending: lane 0 stops at round 0 with \
              StopReason::Admission and spins");
@@ -3873,6 +3916,38 @@ mod sampling_tests {
         admission::Prepared { request, media, jobs }
     }
 
+    #[test]
+    fn thinking_prompt_mark_honors_capture_limits_probes_retries_and_pending_donors() {
+        use cuteafd_api::openai::{PrefixCacheSource, probe::{Probe, ProbeColdStep, ProbeSpec}};
+        let mut ids = (0..64).collect::<Vec<u32>>();
+        ids.push(128_821);
+        let mut donor = prepared(&ids).request;
+        donor.job.prefix_cache_source = PrefixCacheSource::before_last_token();
+        assert_eq!(prompt_mark(&donor, None), 65);
+        assert_eq!(prompt_mark(&donor, Some(66)), 65);
+        assert_eq!(prompt_mark(&donor, Some(65)), 65);
+        let end = prompt_mark(&donor, Some(64));
+        assert_eq!(end, 64);
+        assert!(retain_prompt(&donor, 0, end, Some(64)));
+        assert!(!retain_prompt(&donor, end, end, Some(64)), "exact retry must not recapture the mark");
+        ids[64] = 128_822;
+        ids.push(7);
+        let waiters = std::collections::VecDeque::from([prepared(&ids)]);
+        assert!(prefix_waiters_blocked(&waiters, &[&donor], Some(64)));
+        assert!(!host_pending(false, false, &waiters, &[&donor], Some(64)));
+        assert!(!prefix_waiters_blocked(&waiters, &[&donor], Some(65)));
+        assert!(!prefix_waiters_blocked(&waiters, &[&donor], None));
+        for spec in [
+            ProbeSpec { cold: true, ..Default::default() },
+            ProbeSpec { prompt_ids: Some(donor.tokens.clone()), ..Default::default() },
+            ProbeSpec { score_from: Some(4), ..Default::default() },
+            ProbeSpec { cold_steps: vec![ProbeColdStep { end: 65, decode: false }], ..Default::default() },
+        ] {
+            donor.job.probe = Some(Probe::new(spec));
+            assert_eq!(prompt_mark(&donor, Some(64)), 65);
+        }
+    }
+
     /// Every prompt a packed pass finished reports one step with the rows of them all; one the
     /// pass failed, or did not hold, reports none.
     #[test]
@@ -3881,6 +3956,7 @@ mod sampling_tests {
         let probes = [(); 4].map(|()| Probe::new(ProbeSpec::default()));
         let prompts = [300, 5_000, 200, 70].iter().zip(&probes).map(|(&rows, probe)| {
             let mut prompt = prepared(&vec![1; rows]).request;
+            if rows == 300 { prompt.job.prefix_cache_source = cuteafd_api::openai::PrefixCacheSource::before_last_token(); }
             prompt.job.probe = Some(probe.clone());
             prompt
         }).collect::<Vec<_>>();
@@ -3888,10 +3964,10 @@ mod sampling_tests {
             .map(|(slot, prompt)| (prompt, CacheLease::unbound_for_test(slot), false)).collect::<Vec<_>>();
         let scores = || RetainedScores::new(1, vec![0; 4]).unwrap();
         let out = [(0, Ok(scores())), (2, Ok(scores())), (3, Err(anyhow::anyhow!("no scores")))].into_iter().collect();
-        report_packed(&admitted, &[0, 2, 3], &out);
-        assert_eq!(probes.map(|probe| probe.record().prefill_steps), [vec![570], vec![], vec![570], vec![]]);
+        report_packed(&admitted, &[0, 2, 3], &out, Some(64));
+        assert_eq!(probes.map(|probe| probe.record().prefill_steps), [vec![569], vec![], vec![569], vec![]]);
         let packer = include_str!("scheduler.rs").split_once("\nfn report_packed(").unwrap().0;
-        assert!(packer.contains("report_packed(admitted, indices, &out);"));
+        assert!(packer.contains("report_packed(admitted, indices, &out, minimum);"));
     }
 
     /// A `prefix_waiter` blocked on a donor still in `prefills` is not
@@ -3904,8 +3980,8 @@ mod sampling_tests {
         let waiters = std::collections::VecDeque::from([prepared(&[1, 2, 3, 4])]);
         let donor = prepared(&[1, 2]);
         let donors = [&donor.request];
-        assert!(prefix_waiters_blocked(&waiters, &donors), "the donor is still prefilling");
-        assert!(!host_pending(false, false, &waiters, &donors),
+        assert!(prefix_waiters_blocked(&waiters, &donors, Some(1)), "the donor is still prefilling");
+        assert!(!host_pending(false, false, &waiters, &donors, Some(1)),
             "a blocked waiter is not host_pending: no round-0 Admission spin");
         let wake = admission::Wake { host_pending: false, ..Default::default() };
         assert!(!wake.ready(1, 16, false, 0), "no work done: lane 0 must decode");
@@ -3918,10 +3994,10 @@ mod sampling_tests {
     fn a_blocked_prefix_waiter_wakes_once_its_donor_publishes() {
         let waiters = std::collections::VecDeque::from([prepared(&[1, 2, 3, 4])]);
         let donor = prepared(&[1, 2]);
-        assert!(prefix_waiters_blocked(&waiters, &[&donor.request]));
+        assert!(prefix_waiters_blocked(&waiters, &[&donor.request], Some(1)));
         // The donor left `prefills`: the waiter is admissible and wakes the lanes.
-        assert!(!prefix_waiters_blocked(&waiters, &[]));
-        assert!(host_pending(false, false, &waiters, &[]));
+        assert!(!prefix_waiters_blocked(&waiters, &[], Some(1)));
+        assert!(host_pending(false, false, &waiters, &[], Some(1)));
         assert!(admission::Wake { host_pending: true, ..Default::default() }.ready(1, 16, false, 0));
     }
 
@@ -3931,24 +4007,24 @@ mod sampling_tests {
     fn an_unrelated_donor_does_not_block_a_waiter_and_media_backlog_still_wakes() {
         let waiters = std::collections::VecDeque::from([prepared(&[9, 9, 9])]);
         let donor = prepared(&[1, 2]);
-        assert!(!prefix_waiters_blocked(&waiters, &[&donor.request]), "no shared prefix: admissible");
-        assert!(host_pending(false, false, &waiters, &[&donor.request]));
+        assert!(!prefix_waiters_blocked(&waiters, &[&donor.request], Some(1)), "no shared prefix: admissible");
+        assert!(host_pending(false, false, &waiters, &[&donor.request], Some(1)));
         let empty = std::collections::VecDeque::new();
-        assert!(host_pending(false, true, &empty, &[]), "an image backlog still wakes the lanes");
-        assert!(!host_pending(true, true, &empty, &[]), "a full encoder does not");
-        assert!(!host_pending(false, false, &empty, &[]));
+        assert!(host_pending(false, true, &empty, &[], Some(1)), "an image backlog still wakes the lanes");
+        assert!(!host_pending(true, true, &empty, &[], Some(1)), "a full encoder does not");
+        assert!(!host_pending(false, false, &empty, &[], Some(1)));
     }
 
     #[test]
     fn a_queued_image_donor_does_not_block_a_waiter() {
         let waiters = std::collections::VecDeque::from([prepared(&[1, 2, 3, 4])]);
         let mut donor = prepared(&[1, 2]).request;
-        assert!(prefix_waiters_blocked(&waiters, &[&donor]));
+        assert!(prefix_waiters_blocked(&waiters, &[&donor], Some(1)));
         let span = cuteafd_core::MediaSpan { start: 1, len: 1, key: cuteafd_core::ImageKey([1; 32]).into() };
         donor.keys = ImageKeys::new(&donor.tokens, VOCAB as u32, &[span]).unwrap();
-        assert!(!prefix_waiters_blocked(&waiters, &[&donor]), "an image donor publishes no text snapshot");
-        assert!(host_pending(false, false, &waiters, &[&donor]));
-        assert!(!prefix_deferred(&waiters[0].request, [&donor].into_iter()));
+        assert!(!prefix_waiters_blocked(&waiters, &[&donor], Some(1)), "an image donor publishes no text snapshot");
+        assert!(host_pending(false, false, &waiters, &[&donor], Some(1)));
+        assert!(!prefix_deferred(&waiters[0].request, [&donor].into_iter(), Some(1)));
     }
 
     #[test]

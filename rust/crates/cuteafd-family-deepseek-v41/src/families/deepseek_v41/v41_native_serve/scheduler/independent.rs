@@ -652,7 +652,7 @@ mod tests {
         // A prompt deferred behind a pending snapshot wakes the lanes (#976 review A2),
         // but only once it is admissible: a waiter blocked on a donor still in
         // `prefills` must not stop lane 0 at round 0.
-        assert!(serve.contains("host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)"));
+        assert!(serve.contains("host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors, minimum)"));
         assert!(!serve.contains("|| !prefix_waiters.is_empty(),"),
             "a blocked prefix waiter must not set host_pending: lane 0 stops at round 0 with \
              StopReason::Admission and spins");
