@@ -252,6 +252,20 @@ def test_asr_sidecar_admit_spark_placement_and_reserved_coexistence(tmp_path: Pa
     # Shared BLAS on S0 saves SM121 cuBLAS init (158,674,944 B)!
     assert picked["blas_bytes"] - pin0_data["blas_bytes"] == 158_674_944
 
+    assert pin0_data["deduction_bytes"] == 3_257_283_968  # GEMM only on the media rank.
+
+    # A TTS reservation on S1 owns both library initializations.
+    cohost = _selector(
+        tmp_path / "shared-tts", "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--gpu", "spark:1", "--reserved-spark-rank", "1:3519170352:1",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert cohost.returncode == 0, cohost.stderr
+    asr = json.loads(cohost.stdout)
+    assert asr["blas_bytes"] == 67_508_224
+    assert asr["deduction_bytes"] == 3_055_822_208
+
     # 4. 6 GiB RTX headroom fits ASR (~2.45 GiB) alone, but reserving 3.5 GiB for LFM3 leaves
     #    only 6 - 3.5 - 2.45 = 0.05 GiB < 512 MiB floor -> refused cleanly!
     tight = _selector(

@@ -1,6 +1,6 @@
 //! Planner-owned launch decisions. Live artifact proof and measured placement
 //! remain launcher/runtime responsibilities, not offline identity claims.
-use super::{encoder::EncoderPlacement, sidecar::SparkSidecarRole, PlanReport};
+use super::{encoder::EncoderPlacement, sidecar::{SparkBlas, SparkSidecarRole}, PlanReport};
 use cuteafd_loader_placement::placement::Placement;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -233,19 +233,19 @@ impl<'a> DeploymentSpec<'a> {
                 super::sidecar::SidecarKind::Tts,
                 native_ledger_bytes,
                 true,
-                false,
+                SparkBlas::Cold,
             )?;
             let shared_blas_existing_worker = super::sidecar::price_spark_sidecar(
                 super::sidecar::SidecarKind::Tts,
                 native_ledger_bytes,
                 true,
-                true,
+                SparkBlas::GemmAndLt,
             )?;
             let sidecar_only_new_worker = super::sidecar::price_spark_sidecar(
                 super::sidecar::SidecarKind::Tts,
                 native_ledger_bytes,
                 false,
-                false,
+                SparkBlas::Cold,
             )?;
             self.tts_sizing = Some(TtsSizing {
                 native_ledger_bytes,
@@ -736,19 +736,19 @@ mod tests {
             super::super::sidecar::SidecarKind::Tts,
             2_845_968_640,
             true,
-            false,
+            SparkBlas::Cold,
         )?;
         let shared = super::super::sidecar::price_spark_sidecar(
             super::super::sidecar::SidecarKind::Tts,
             2_845_968_640,
             true,
-            true,
+            SparkBlas::GemmAndLt,
         )?;
         let sidecar_only = super::super::sidecar::price_spark_sidecar(
             super::super::sidecar::SidecarKind::Tts,
             2_845_968_640,
             false,
-            false,
+            SparkBlas::Cold,
         )?;
         assert_eq!(
             value["tts_sizing"]["spark"]["solo_existing_worker"]["total_bytes"],

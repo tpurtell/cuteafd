@@ -289,6 +289,42 @@ impl SidecarArgs {
         self.tts_peer.is_some()
     }
 
+    /// Direct CLI launches may omit the launcher's deductions. On one worker,
+    /// match any supplied costs against the two placement orders, preferring
+    /// the planner's TTS-first order when neither role identifies the owner.
+    pub fn paired_audio_prices(&self) -> anyhow::Result<Option<[cuteafd_loader_plan::plan::sidecar::SparkSidecarPrice; 2]>> {
+        use cuteafd_loader_plan::plan::sidecar::{
+            price_spark_sidecar, qwen3_asr_native_ledger_bytes, SidecarKind, SparkBlas, TTS_NATIVE_LEDGER_BYTES,
+        };
+        if !self.asr_remote_enabled() || !self.tts_remote_enabled()
+            || self.asr_spark_rank != self.tts_spark_rank
+            || (self.asr_deduction_bytes.is_some() && self.tts_deduction_bytes.is_some()
+                && self.asr_blas_bytes.is_some() && self.tts_blas_bytes.is_some())
+        {
+            return Ok(None);
+        }
+        let asr_native = match self.asr_native_ledger_bytes {
+            Some(bytes) => bytes,
+            None => qwen3_asr_native_ledger_bytes(self.asr_pool_tokens)?,
+        };
+        let tts_native = self.tts_native_ledger_bytes.unwrap_or(TTS_NATIVE_LEDGER_BYTES);
+        for first in [SparkBlas::Cold, SparkBlas::Gemm] {
+            let shared = SparkBlas::GemmAndLt;
+            for (asr, tts) in [(shared, first), (first, shared)] {
+                let asr = price_spark_sidecar(SidecarKind::Asr, asr_native, true, asr)?;
+                let tts = price_spark_sidecar(SidecarKind::Tts, tts_native, true, tts)?;
+                if self.asr_deduction_bytes.is_none_or(|v| v == asr.total_bytes)
+                    && self.tts_deduction_bytes.is_none_or(|v| v == tts.total_bytes)
+                    && self.asr_blas_bytes.is_none_or(|v| v == asr.total_blas_bytes())
+                    && self.tts_blas_bytes.is_none_or(|v| v == tts.total_blas_bytes())
+                {
+                    return Ok(Some([asr, tts]));
+                }
+            }
+        }
+        anyhow::bail!("inconsistent shared Spark ASR/TTS deductions or BLAS charges")
+    }
+
     pub fn elastic_vmm_enabled(&self) -> bool {
         self.elastic_vmm == "on"
     }
@@ -1279,6 +1315,25 @@ fn profile_with_health(mut profile: ModelProfile) -> ModelProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_audio_fallback_preserves_one_lt_plan() -> anyhow::Result<()> {
+        let mut args = SidecarArgs {
+            asr_peer: Some("127.0.0.1:9103".into()), tts_peer: Some("127.0.0.1:9103".into()),
+            asr_spark_rank: Some(0), tts_spark_rank: Some(0), ..Default::default()
+        };
+        let [asr, tts] = args.paired_audio_prices()?.unwrap();
+        assert_eq!((asr.total_bytes, tts.total_bytes), (3_055_822_208, 3_519_170_352));
+        args.asr_deduction_bytes = Some(3_415_958_912);
+        let [asr, tts] = args.paired_audio_prices()?.unwrap();
+        assert_eq!(asr.total_bytes + tts.total_bytes, 6_574_992_560);
+        args.asr_deduction_bytes = Some(3_257_283_968);
+        let [asr, tts] = args.paired_audio_prices()?.unwrap();
+        assert_eq!(asr.total_bytes + tts.total_bytes, 6_574_992_560 - 158_674_944);
+        args.tts_spark_rank = Some(1);
+        assert!(args.paired_audio_prices()?.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn every_serving_profile_publishes_draft_totals_and_startup_layout() {
         use axum::{body::Body, http::Request};

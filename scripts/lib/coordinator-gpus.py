@@ -93,12 +93,13 @@ def price_spark_asr_bytes(
     *,
     has_existing_worker: bool,
     has_blas: bool,
+    has_lt: bool,
 ) -> dict[str, int]:
     page_tables = sm121_page_table_bytes(native_ledger_bytes)
     blas_thread = SM121_CUBLAS_THREAD_BYTES
     blas_init = 0 if has_blas else SM121_CUBLAS_INIT_BYTES
     runtime_overhead = (
-        SM121_CUBLASLT_INIT_BYTES
+        (0 if has_lt else SM121_CUBLASLT_INIT_BYTES)
         + SM121_CUFFT_INIT_BYTES
         + ASR_SPARK_RUNTIME_HOST_BYTES
     )
@@ -227,12 +228,19 @@ def price_spark_tts_from_sizing(
     *,
     has_existing_worker: bool,
     has_blas: bool,
+    has_lt: bool,
 ) -> dict[str, int]:
     spark = tts_sizing["spark"]
     if not has_existing_worker:
         return spark["sidecar_only_new_worker"]
-    if has_blas:
+    if has_lt:
         return spark["shared_blas_existing_worker"]
+    if has_blas:
+        # Primary media only reserved GEMM. Keep the first audio Lt plan.
+        price = spark["shared_blas_existing_worker"].copy()
+        for key in ("runtime_overhead_bytes", "post_context_bytes", "total_bytes"):
+            price[key] += SM121_CUBLASLT_INIT_BYTES
+        return price
     return spark["solo_existing_worker"]
 
 
@@ -802,7 +810,11 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             sidecar_count = len(role.get("sidecars") or []) + res_cnt
             is_idle = (not has_experts) and (not has_engram)
             has_worker = has_experts or has_engram or has_media or has_drafter or (sidecar_count > 0)
-            has_blas = has_media or (len(role.get("sidecars") or []) > 0) or res_blas
+            # run-family.sh sets the reservation bit only for ASR and TTS.
+            has_lt = res_blas or any(
+                sidecar.get("kind") in ("asr", "tts") for sidecar in role.get("sidecars") or []
+            )
+            has_blas = has_media or has_lt
             dev = spark_devices.get(rank)
             if dev is not None:
                 budget = int(dev.get("worker_budget_bytes") or dev.get("capacity_bytes") or DEFAULT_IDLE_SPARK_FREE_BYTES)
@@ -825,6 +837,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
                 "has_media": has_media,
                 "has_drafter": has_drafter,
                 "has_blas": has_blas,
+                "has_lt": has_lt,
                 "sidecar_count": sidecar_count,
                 "free_bytes": free_bytes,
             })
@@ -861,12 +874,14 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
                     tts_sizing,
                     has_existing_worker=cand["has_worker"],
                     has_blas=cand["has_blas"],
+                    has_lt=cand["has_lt"],
                 )
             else:
                 price = price_spark_asr_bytes(
                     sidecar_bytes,
                     has_existing_worker=cand["has_worker"],
                     has_blas=cand["has_blas"],
+                    has_lt=cand["has_lt"],
                 )
             if cand["free_bytes"] >= price["total_bytes"]:
                 chosen_spark = cand

@@ -2,7 +2,7 @@
 //!
 //! Contracts (locked Tier 2 Design RFC `rfc-1290-track2-spark-sidecar-r2-final.md`):
 //! - Exact SM121 physical pricing with ZERO arbitrary margins:
-//!   `native_ledger + Sm121Arena(native_ledger) + blas_thread (64.38 MiB) + blas_init (151.32 MiB if rank lacks BLAS) + exact RPC/queue cap`
+//!   `native_ledger + Sm121Arena(native_ledger) + blas_thread (64.38 MiB) + blas_init (151.32 MiB if rank lacks BLAS) + runtime (including first Lt plan) + exact RPC/queue cap`
 //!   plus `SPARK_WORKER_PROCESS_RESIDENT_BYTES` when spawning a new `--sidecar-only` worker.
 //! - Deterministic two-step greedy placement (no backtracking):
 //!   1. Explicit `spark:<rank>` / `rtx:<idx>` pins first.
@@ -323,14 +323,21 @@ impl SparkSidecarPrice {
     }
 }
 
-/// Compute the exact SM121 physical memory cost of placing `kind` (with `native_ledger_bytes`)
-/// onto a Spark rank given whether that rank already has a running `expertd-native` process
-/// and whether that process already initialized cuBLAS.
+/// Library initialization already charged to this worker process. Primary media
+/// can reserve GEMM alone. Both audio sidecars also reserve the first Lt plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparkBlas {
+    Cold,
+    Gemm,
+    GemmAndLt,
+}
+
+/// Compute the incremental SM121 physical cost on this Spark worker.
 pub fn price_spark_sidecar(
     kind: SidecarKind,
     native_ledger_bytes: u64,
     rank_has_existing_worker: bool,
-    rank_has_blas: bool,
+    blas: SparkBlas,
 ) -> Result<SparkSidecarPrice> {
     ensure!(
         native_ledger_bytes > 0,
@@ -343,23 +350,15 @@ pub fn price_spark_sidecar(
     } else {
         0
     };
-    let blas_init_bytes = if kind.uses_sm121_blas() && !rank_has_blas {
+    let blas_init_bytes = if kind.uses_sm121_blas() && blas == SparkBlas::Cold {
         SM121_CUBLAS_INIT_BYTES
     } else {
         0
     };
+    let lt_init = if blas == SparkBlas::GemmAndLt { 0 } else { SM121_CUBLASLT_INIT_BYTES };
     let runtime_overhead_bytes = match kind {
-        SidecarKind::Asr => SM121_CUBLASLT_INIT_BYTES
-            .saturating_add(SM121_CUFFT_INIT_BYTES)
-            .saturating_add(ASR_SPARK_RUNTIME_HOST_BYTES),
-        SidecarKind::Tts => {
-            let blas_lt = if rank_has_blas {
-                0
-            } else {
-                SM121_CUBLASLT_INIT_BYTES
-            };
-            blas_lt.saturating_add(TTS_SPARK_RUNTIME_HOST_BYTES)
-        }
+        SidecarKind::Asr => lt_init + SM121_CUFFT_INIT_BYTES + ASR_SPARK_RUNTIME_HOST_BYTES,
+        SidecarKind::Tts => lt_init + TTS_SPARK_RUNTIME_HOST_BYTES,
         SidecarKind::Lfm3 => 0,
     };
     let rpc_buffer_bytes = kind.rpc_buffer_bytes();
@@ -679,7 +678,7 @@ struct MutableSparkState {
     budget: SidecarSparkBudget,
     sidecar_count: usize,
     has_worker_now: bool,
-    has_blas_now: bool,
+    blas: SparkBlas,
     remaining_free: u64,
 }
 
@@ -741,7 +740,7 @@ pub fn solve_sidecar_placement(
             budget: b.clone(),
             sidecar_count: 0,
             has_worker_now: b.has_existing_worker,
-            has_blas_now: b.has_blas,
+            blas: if b.has_blas { SparkBlas::Gemm } else { SparkBlas::Cold },
             remaining_free: b.remaining_free_bytes,
         });
     }
@@ -800,7 +799,7 @@ pub fn solve_sidecar_placement(
         state.sidecar_count += 1;
         state.has_worker_now = true;
         if req.kind.uses_sm121_blas() {
-            state.has_blas_now = true;
+            state.blas = SparkBlas::GemmAndLt;
         }
         spark_roles.push(SparkSidecarRole {
             kind: req.kind,
@@ -1021,7 +1020,7 @@ pub fn solve_sidecar_placement(
                     req.kind,
                     req.native_ledger_bytes,
                     state.has_worker_now,
-                    state.has_blas_now,
+                    state.blas,
                 )?;
                 if state.remaining_free < price.total_bytes {
                     let shortfall = price.total_bytes - state.remaining_free;
@@ -1087,7 +1086,7 @@ pub fn solve_sidecar_placement(
                             req.kind,
                             req.native_ledger_bytes,
                             s.has_worker_now,
-                            s.has_blas_now,
+                            s.blas,
                         )?;
                         if s.remaining_free >= price.total_bytes {
                             found = Some((idx, price));
@@ -1132,7 +1131,7 @@ pub fn solve_sidecar_placement(
                             req.kind,
                             req.native_ledger_bytes,
                             s.has_worker_now,
-                            s.has_blas_now,
+                            s.blas,
                         )?;
                         let shortfall = price.total_bytes.saturating_sub(s.remaining_free);
                         diag.push(format!(
@@ -1228,7 +1227,7 @@ mod tests {
         // Tied weights (1,564,852,480 B) + BF16 KV (939,524,096 B) + workspace (99,793,664 B) = 2,604,170,240 B exact.
         assert_eq!(asr_native, 2_604_170_240);
 
-        let solo_existing = price_spark_sidecar(SidecarKind::Asr, asr_native, true, false)?;
+        let solo_existing = price_spark_sidecar(SidecarKind::Asr, asr_native, true, SparkBlas::Cold)?;
         assert_eq!(solo_existing.process_resident_bytes, 0);
         assert_eq!(solo_existing.blas_thread_bytes, SM121_CUBLAS_THREAD_BYTES);
         assert_eq!(solo_existing.blas_init_bytes, SM121_CUBLAS_INIT_BYTES);
@@ -1244,15 +1243,16 @@ mod tests {
         // Solo on existing expert worker = 3,415,958,912 B (3.181 GiB) exact.
         assert_eq!(solo_existing.total_bytes, 3_415_958_912);
 
-        let shared_blas = price_spark_sidecar(SidecarKind::Asr, asr_native, true, true)?;
+        let shared_blas = price_spark_sidecar(SidecarKind::Asr, asr_native, true, SparkBlas::GemmAndLt)?;
         assert_eq!(shared_blas.blas_init_bytes, 0);
-        assert_eq!(shared_blas.total_bytes, 3_257_283_968);
+        assert_eq!(shared_blas.total_bytes, 3_055_822_208);
+        assert_eq!(shared_blas.runtime_overhead_bytes, SM121_CUFFT_INIT_BYTES + ASR_SPARK_RUNTIME_HOST_BYTES);
         assert_eq!(
             solo_existing.total_bytes - shared_blas.total_bytes,
-            SM121_CUBLAS_INIT_BYTES
+            SM121_CUBLAS_INIT_BYTES + SM121_CUBLASLT_INIT_BYTES
         );
 
-        let sidecar_only = price_spark_sidecar(SidecarKind::Asr, asr_native, false, false)?;
+        let sidecar_only = price_spark_sidecar(SidecarKind::Asr, asr_native, false, SparkBlas::Cold)?;
         assert_eq!(
             sidecar_only.process_resident_bytes,
             SPARK_WORKER_PROCESS_RESIDENT_BYTES
@@ -1272,14 +1272,14 @@ mod tests {
         assert_eq!(qwen3_tts_native_ledger_bytes()?, TTS_NATIVE_LEDGER_BYTES);
         assert_eq!(TTS_NATIVE_LEDGER_BYTES, 2_845_968_640);
 
-        let tts_solo = price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, true, false)?;
+        let tts_solo = price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, true, SparkBlas::Cold)?;
         assert_eq!(tts_solo.rpc_buffer_bytes, 8_454_144);
         assert_eq!(tts_solo.blas_init_bytes, SM121_CUBLAS_INIT_BYTES);
         assert_eq!(
             tts_solo.runtime_overhead_bytes,
             SM121_CUBLASLT_INIT_BYTES + TTS_SPARK_RUNTIME_HOST_BYTES
         );
-        let tts_shared = price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, true, true)?;
+        let tts_shared = price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, true, SparkBlas::GemmAndLt)?;
         assert_eq!(tts_shared.blas_init_bytes, 0);
         assert_eq!(tts_shared.runtime_overhead_bytes, TTS_SPARK_RUNTIME_HOST_BYTES);
         assert_eq!(
@@ -1287,14 +1287,14 @@ mod tests {
             SM121_CUBLAS_INIT_BYTES + SM121_CUBLASLT_INIT_BYTES
         );
         let tts_sidecar_only =
-            price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, false, false)?;
+            price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, false, SparkBlas::Cold)?;
         assert_eq!(
             tts_sidecar_only.process_resident_bytes,
             SPARK_WORKER_PROCESS_RESIDENT_BYTES
         );
         assert_eq!(tts_sidecar_only.post_context_bytes(), tts_solo.total_bytes);
 
-        let lfm3_price = price_spark_sidecar(SidecarKind::Lfm3, LFM3_NATIVE_LEDGER_BYTES, true, false)?;
+        let lfm3_price = price_spark_sidecar(SidecarKind::Lfm3, LFM3_NATIVE_LEDGER_BYTES, true, SparkBlas::Cold)?;
         assert_eq!(lfm3_price.blas_thread_bytes, 0);
         assert_eq!(lfm3_price.blas_init_bytes, 0);
         assert_eq!(lfm3_price.rpc_buffer_bytes, 8_388_608);
@@ -1415,6 +1415,29 @@ mod tests {
         assert!(plan.per_rank_deduction_bytes[1] > 0);
         assert!(plan.per_rank_deduction_bytes[2] > 0);
         assert_eq!(plan.sidecar_plan_hash.len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_shares_one_lt_plan_in_either_order() -> Result<()> {
+        let pin = SidecarGpuOverride::Spark(Some(0));
+        let asr = SidecarRequest::asr("asr", "/snap/asr", pin, 8_192, 512)?;
+        for media in [false, true] {
+            let mut spark = expert_spark(0, "ostrich", 7, media);
+            let expected = 6_574_992_560 - if media { SM121_CUBLAS_INIT_BYTES } else { 0 };
+            spark.remaining_free_bytes = expected;
+            let hw = SidecarPlacementHardware { sparks: vec![spark], rtx: vec![], sidecar_port: 9203 };
+            for tts_pin in [pin, SidecarGpuOverride::Auto] {
+                let tts = SidecarRequest::tts("tts", "/snap/tts", tts_pin);
+                let plan = solve_sidecar_placement(SidecarDevicePolicy::Spark, &[asr.clone(), tts], &hw)?;
+                let roles = &plan.spark_roles;
+                assert_eq!(roles.len(), 2);
+                assert_eq!(roles[0].kind == SidecarKind::Tts, tts_pin == pin);
+                assert_eq!(roles[0].total_admitted_bytes + roles[1].total_admitted_bytes, expected);
+                assert_eq!(roles[1].blas_init_bytes, 0);
+                assert!(roles.iter().all(|r| r.blas_thread_bytes == SM121_CUBLAS_THREAD_BYTES));
+            }
+        }
         Ok(())
     }
 

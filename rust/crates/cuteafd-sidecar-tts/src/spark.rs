@@ -45,7 +45,7 @@ use cuteafd_api::{
 use cuteafd_daemon_shared::{
     cuteafd_loader_placement::serving_capacity::spark_memory,
     cuteafd_loader_plan::plan::sidecar::{
-        price_spark_sidecar, SidecarKind, SM121_CUBLAS_INIT_BYTES, SM121_CUBLAS_THREAD_BYTES,
+        price_spark_sidecar, SidecarKind, SparkBlas, SM121_CUBLAS_INIT_BYTES, SM121_CUBLAS_THREAD_BYTES,
         TTS_NATIVE_LEDGER_BYTES, TTS_RPC_BUFFER_BYTES,
     },
     cuteafd_transport::sidecar_rpc::{
@@ -775,6 +775,7 @@ impl RemoteSparkTtsSpec {
                 format!("shared expert Spark spark{spark_rank}")
             }
         });
+        let paired = args.paired_audio_prices()?.map(|prices| prices[1]);
         Ok(Self {
             peer,
             secret,
@@ -784,9 +785,9 @@ impl RemoteSparkTtsSpec {
             revision: args.tts_revision.clone(),
             aliases,
             default_voice: args.tts_default_voice.clone(),
-            deduction_bytes: args.tts_deduction_bytes,
+            deduction_bytes: args.tts_deduction_bytes.or_else(|| paired.map(|p| p.total_bytes)),
             native_ledger_bytes: args.tts_native_ledger_bytes,
-            blas_bytes: args.tts_blas_bytes,
+            blas_bytes: args.tts_blas_bytes.or_else(|| paired.map(|p| p.total_blas_bytes())),
             sidecar_only,
             dedicated: args.tts_dedicated,
             placement_reason,
@@ -1751,16 +1752,13 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
     let blas_bytes = spec
         .blas_bytes
         .unwrap_or(SM121_CUBLAS_THREAD_BYTES + SM121_CUBLAS_INIT_BYTES);
-    let post_context_total = spec.deduction_bytes.unwrap_or_else(|| {
-        price_spark_sidecar(
-            SidecarKind::Tts,
-            native_ledger_bytes,
-            true,
-            blas_bytes <= SM121_CUBLAS_THREAD_BYTES,
-        )
-        .map(|p| p.total_bytes)
-        .unwrap_or(native_ledger_bytes.saturating_add(blas_bytes))
-    });
+    let post_context_total = match spec.deduction_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let blas = if blas_bytes > SM121_CUBLAS_THREAD_BYTES { SparkBlas::Cold } else { SparkBlas::Gemm };
+            price_spark_sidecar(SidecarKind::Tts, native_ledger_bytes, true, blas)?.total_bytes
+        }
+    };
 
     let owner = SidecarPreweightOwner {
         rank: spec.spark_rank,
@@ -2063,7 +2061,7 @@ mod tests {
 
     impl SidecarRpcHandler for LoopbackTtsHandler {
         fn probe(&self) -> Result<SidecarProbeResponse> {
-            let price = price_spark_sidecar(SidecarKind::Tts, self.native_ledger_bytes, true, false)?;
+            let price = price_spark_sidecar(SidecarKind::Tts, self.native_ledger_bytes, true, SparkBlas::Cold)?;
             let pre_media = 120u64 << 30;
             Ok(SidecarProbeResponse {
                 plan_hash: self.plan_hash_hex.clone(),
@@ -2501,7 +2499,7 @@ mod tests {
                 SidecarKind::Tts,
                 TTS_NATIVE_LEDGER_BYTES,
                 true,
-                false,
+                SparkBlas::Cold,
             )?
             .post_context_bytes();
             println!(
