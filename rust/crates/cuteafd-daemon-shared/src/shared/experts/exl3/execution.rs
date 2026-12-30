@@ -1053,11 +1053,10 @@ impl Manifest {
                 layout.resident_bitset.as_deref(),
             )?;
             if self.ragged {
-                ensure!(
-                    !layout.partial_residency,
-                    "FITQ 2.0 ragged slot layer {:?} does not support partial_residency",
-                    layout.layer
-                );
+                ensure!(!layout.partial_residency || self.a8_decode && !self.is_gated() && layout.world == 1
+                    && slots.is_some_and(|export| export.tile_order ==
+                        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor),
+                    "partial compact FITQ requires ungated InputMajor TP1 INT8 decode");
                 validate_ragged_map(layout, self.is_gated(), self.hidden, words)?;
             }
         }
@@ -1941,7 +1940,7 @@ pub(crate) fn validate_slot_layer(
 /// Host validation of a ragged slot layer's `ragged_map` (`int32[3 * E]`, `KERNEL-DESIGN.md` §2
 /// & SparkInfer `fitq2_slots.py::ragged_map_words` / `_validate_ragged_tier_storage`) and its
 /// resident per-slot storage extents (`tierN_{w13,w2,w13_srow,w2_srow}`).
-/// `descriptor` must already have passed [`validate_slot_layer`] with `partial_residency == false`.
+/// `descriptor` must already have passed [`validate_slot_layer`] before the online cache removes its staging slots.
 pub(crate) fn validate_ragged_map(
     layout: &cuteafd_loader_placement::V41Exl3Residency,
     gated: bool,
@@ -1987,6 +1986,8 @@ pub(crate) fn validate_ragged_map(
         map.bytes,
         map.initial_words.len()
     );
+    ensure!(descriptor.len() == expected_words, "FITQ ragged descriptor extent mismatch");
+    ensure!(!layout.partial_residency || layout.world == 1 && !gated, "compact cache requires ungated TP1");
     let words = &map.initial_words;
     if !gated {
         if let Some(expert) = words[..experts].iter().position(|&word| word != 0) {
@@ -2038,6 +2039,10 @@ pub(crate) fn validate_ragged_map(
         }
         let mut members: Vec<Vec<(usize, usize)>> = vec![Vec::new(); k];
         for (expert, &desc) in descriptor[row * experts..(row + 1) * experts].iter().enumerate() {
+            if layout.partial_residency && desc == -1 {
+                ensure!(words[row * experts + expert] == 0, "cold expert {expert} has a ragged map entry");
+                continue;
+            }
             ensure!(
                 desc >= 0,
                 "FITQ 2.0 ragged slot layer {:?}: negative descriptor for expert {expert} row {row}",
@@ -2054,7 +2059,22 @@ pub(crate) fn validate_ragged_map(
         }
         for (slot, slot_members) in members.iter_mut().enumerate() {
             slot_members.sort_unstable();
+            ensure!(slot_members.len() == layout.projection_counts[slot][row],
+                "incomplete initial ragged slot coverage at tier {slot} row {row}");
             let base = if row == 1 && gated { slot_gate_totals[slot] } else { 0 };
+            let tier_limit = if layout.partial_residency && !slot_members.is_empty() {
+                let suffix = if row == 2 { "w2" } else { "w13" };
+                let name = format!("tier{slot}_{suffix}");
+                let bytes = layout.buffers.iter().find(|buf| buf.name == name)
+                    .with_context(|| format!("missing {name} for compact slots"))?.bytes;
+                let code = layout.tiers[slot];
+                ensure!(fitq_routed_code(code), "unsupported compact tier code {code}");
+                let block_bytes = (hidden / 16).checked_mul(8).and_then(|n| n.checked_mul(tile_bytes(code)))
+                    .context("compact slot block size overflow")?;
+                Some(bytes / block_bytes)
+            } else {
+                None
+            };
             let mut offset = 0usize;
             for &(_, expert) in slot_members.iter() {
                 let expected_offset = base + offset;
@@ -2069,7 +2089,18 @@ pub(crate) fn validate_ragged_map(
                     "FITQ 2.0 ragged slot layer {:?}: expert {expert} row {row} ragged_map offset {actual_offset} != expected {expected_offset}",
                     layout.layer
                 );
-                offset += n_blocks[expert];
+                let capacity = if layout.partial_residency {
+                    cuteafd_loader_placement::formats::fitq2::compact_slot_blocks(n_blocks[expert], max_blocks)?
+                } else {
+                    n_blocks[expert]
+                };
+                offset = offset.checked_add(capacity).context("ragged slot end overflow")?;
+                if let Some(limit) = tier_limit {
+                    ensure!(offset <= limit,
+                        "tier {slot} row {row} expert {expert} compact slot end {offset} exceeds tier capacity {limit}");
+                    ensure!(offset <= RAGGED_MAX_OFFSET,
+                        "tier {slot} row {row} expert {expert} compact slot end {offset} exceeds {RAGGED_MAX_OFFSET}");
+                }
             }
             match row {
                 0 => slot_gate_totals[slot] = offset,

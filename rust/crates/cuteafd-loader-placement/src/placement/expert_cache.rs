@@ -140,7 +140,7 @@ fn static_cache_components_inner(
 /// checked-`u64` [`StartupLayerSpec`]s for `layers` on `(world, rank)`.
 ///
 /// Each element of `layers` is `(layer_id, layer_prefix, priority_tier, pinned_whole)`. Layers of a ragged package that
-/// keep full-width storage have full-width slots; compact ones have no slot size per code and are refused.
+/// keep full-width storage have full-width slots; compact TP1 layers charge each projection by width class.
 pub fn fitq2_startup_layer_specs(
     view: &CheckpointView,
     layers: &[(usize, String, u8, bool)],
@@ -158,10 +158,8 @@ pub fn fitq2_startup_layer_specs(
 
     for &(layer_id, ref layer_prefix, priority_tier, pinned_whole) in layers {
         let ragged = manifest.ragged_layer(layer_prefix);
-        ensure!(
-            ragged.is_none_or(|summary| !summary.uses_ragged_storage()),
-            "{layer_prefix}: a compact ragged FITQ 2.0 layer cannot be cached expert by expert"
-        );
+        let compact = ragged.is_some_and(|summary| summary.uses_ragged_storage());
+        ensure!(!compact || world == 1, "{layer_prefix}: compact FITQ 2.0 cache slots require TP1");
         let prefix_with_sep = format!("{layer_prefix}.experts.");
         struct Raw<'a> {
             gate: Option<(&'a str, &'a Record)>,
@@ -268,10 +266,12 @@ pub fn fitq2_startup_layer_specs(
                 raw.up,
                 family_gated,
             )?;
-            // The record of a pruned expert is narrower than its slot, which zero rows fill up.
+            let record_width = *global_intermediate;
+            // Compare the layer geometry across experts before choosing each slot's capacity.
             let slot_intermediate = ragged.map(|summary| summary.full_intermediate());
             let global_intermediate = slot_intermediate.as_ref().unwrap_or(global_intermediate);
             let gated = fc1.is_gated();
+            ensure!(!compact || !gated, "{layer_prefix}: compact FITQ cache slots require ungated experts");
             let fc1_marker = marker_of(fc1.primary_record());
             if let Some(prev) = expected_gated {
                 ensure!(
@@ -289,17 +289,26 @@ pub fn fitq2_startup_layer_specs(
             } else {
                 expected_dims = Some((*hidden, *global_intermediate));
             }
-            let local_intermediate = crate::formats::fitq2::routed_shard(
-                *global_intermediate,
-                world,
-                rank,
-            )
-            .with_context(|| {
-                format!(
-                    "{layer_prefix}: invalid FITQ 2.0 routed_shard(I={global_intermediate}, world={world}, rank={rank})"
-                )
-            })?
-            .width;
+            let local_intermediate = if compact {
+                let blocks = record_width / 128;
+                ensure!(
+                    record_width % 128 == 0
+                        && blocks > 0
+                        && record_width <= *global_intermediate
+                        && ragged.and_then(|r| r.expert_blocks(expert_id)) == Some(blocks),
+                    "{layer_prefix}: invalid compact width for expert {expert_id}"
+                );
+                crate::formats::fitq2::compact_slot_blocks(blocks, *global_intermediate / 128)?
+                    * 128
+            } else {
+                crate::formats::fitq2::routed_shard(*global_intermediate, world, rank)
+                    .with_context(|| {
+                        format!(
+                            "{layer_prefix}: invalid FITQ 2.0 routed_shard(I={global_intermediate}, world={world}, rank={rank})"
+                        )
+                    })?
+                    .width
+            };
             check_slice(local_intermediate, *hidden)?;
             check_slice(*hidden, local_intermediate)?;
 
@@ -414,7 +423,8 @@ pub fn fitq2_startup_layer_specs(
         let dummy_aligned = align256(dummy_bytes)?;
         let unit_aligned = align256(unit_bytes)?;
         let descriptor_bytes = descriptor_map_aligned
-            .checked_add(g2c_aligned)
+            .checked_add(if compact { descriptor_map_aligned } else { 0 })
+            .and_then(|v| v.checked_add(g2c_aligned))
             .and_then(|v| v.checked_add(dummy_aligned))
             .and_then(|v| v.checked_add(unit_aligned))
             .context("FITQ 2.0 descriptor bytes overflow")?;

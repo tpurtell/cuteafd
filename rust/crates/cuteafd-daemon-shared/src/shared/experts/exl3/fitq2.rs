@@ -153,11 +153,11 @@ pub fn verify_fitq2_layer_identity(
             "{}: FITQ ragged storage disagrees with the checkpoint", plan.layer_prefix);
         if let Some(summary) = summary {
             ensure!(summary.full_intermediate() == plan.global_intermediate
-                && !(plan.is_ragged() && plan.is_partial_residency()),
-                "{}: wrong full intermediate width or partial ragged residency", plan.layer_prefix);
+                && (!plan.is_ragged() || !plan.is_partial_residency() || plan.world == 1),
+                "{}: wrong full intermediate width or compact cache TP", plan.layer_prefix);
             let experts = global.into_iter().collect::<Vec<_>>();
             for p in &plan.projections {
-                // A partial plan names its experts by their global number.
+                // The coordinator keeps global expert IDs when it stages a subset.
                 let expert = if plan.is_partial_residency() { p.expert } else { experts[p.expert] };
                 let blocks = summary.expert_blocks(expert).context("missing ragged expert count")?;
                 let shard = cuteafd_loader_io::formats::fitq2::RaggedExpertShard::for_expert(
@@ -177,6 +177,23 @@ pub fn verify_fitq2_layer_identity(
                     let word = *map.get(p.kind.slot() * plan.experts + p.expert)
                         .context("missing FITQ ragged map word")?;
                     let word = usize::try_from(word).context("negative FITQ ragged map word")?;
+                    if plan.is_partial_residency() {
+                        let tier = plan.tiers.get(p.tier_index).context("missing compact FITQ tier")?;
+                        let bits = if plan.experts <= 512 { 9 } else { 10 };
+                        let descriptor = plan.descriptor_map.get(p.kind.slot() * plan.experts + p.expert)
+                            .context("missing compact FITQ descriptor")?;
+                        ensure!(p.tier_slot < 1 << bits && *descriptor >= 0
+                            && *descriptor as usize == (p.tier_index << bits) | p.tier_slot,
+                            "{}: wrong compact slot descriptor", p.record_name);
+                        let row = if p.kind.is_down() {
+                            p.tier_slot.checked_mul(plan.hidden)
+                        } else {
+                            (word >> 12).checked_mul(128)
+                        };
+                        let srow = row.and_then(|v| v.checked_mul(4))
+                            .and_then(|v| v.checked_add(tier.srow_header_bytes));
+                        ensure!(srow == Some(p.srow_offset), "{}: wrong compact scale offset", p.record_name);
+                    }
                     let bytes_per_block = (plan.hidden / 16).checked_mul(8)
                         .and_then(|v| v.checked_mul(p.tile_bytes)).context("FITQ block size overflow")?;
                     ensure!(
@@ -415,7 +432,7 @@ pub fn residency_for_fitq2_layer(
     );
     if let Some(ragged_map) = &plan.ragged_map {
         ensure!(
-            !plan.is_partial_residency() && ragged_map.len() == expected_descriptor_words,
+            ragged_map.len() == expected_descriptor_words,
             "{}: invalid FITQ 2.0 ragged_map (len={}, partial={})",
             plan.layer_prefix,
             ragged_map.len(),
@@ -472,6 +489,9 @@ pub fn residency_for_fitq2_layer(
         loads: Vec::new(),
     };
     if plan.is_ragged() {
+        super::execution::validate_slot_layer(
+            &residency, plan.gated, &plan.descriptor_map, plan.is_partial_residency(), residency.resident_bitset.as_deref(),
+        )?;
         super::execution::validate_ragged_map(&residency, plan.gated, plan.hidden, &plan.descriptor_map)?;
     }
     Ok(residency)

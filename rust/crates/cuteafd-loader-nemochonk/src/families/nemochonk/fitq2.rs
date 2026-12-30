@@ -1832,8 +1832,8 @@ pub fn expert_swap_unqualified_warning(
 
 /// Deterministic startup fill specs for NemoChonk FITQ 2.0 (`#1520` Step 2 / `#1574`):
 /// every trunk routed MoE sublayer (`layers.{sublayer}`, ungated `ClampedRelu2` 2-projection
-/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order. Compact layers of a ragged
-/// package are left out: they are never cached expert by expert (#1646).
+/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order. Keep compact layers whole under
+/// #1646 until the compact paging transport and execution paths are qualified (#1647).
 /// Header-only (zero weight reads).
 pub fn startup_fill_specs(
     cfg: &NemoChonkConfig,
