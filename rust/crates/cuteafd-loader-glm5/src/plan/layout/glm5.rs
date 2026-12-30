@@ -662,7 +662,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical)).transpose()?;
     let (draft, additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
         context, attention, gpus, maximum_pages, decode_rows, physical.storage, manifest)?;
-    use cuteafd_loader_plan::{plan::encoder::EncoderRequest, plan::encoder::EncoderHardware, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget, plan::encoder::EncoderKind};
+    use cuteafd_loader_plan::{plan::encoder::EncoderRequest, plan::encoder::EncoderHardware, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget};
     let towers = towers(report, checkpoint);
     let (weights, encoder_scratch) = match towers.vision {
         Ok(bytes) => bytes,
@@ -678,18 +678,8 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
             host: format!("spark{}", device.index), idle: false,
             expert_bytes: device.items.iter().filter(|item| item.category == Category::Experts).map(|item| item.bytes).sum(),
             free_bytes: spark_encoder_headroom(device, options.spark_allocation_budget_bytes) }).collect() };
-    let mut encoders = cuteafd_loader_plan::plan::encoder::candidates(&EncoderRequest { mode: report.vision,
+    let encoders = cuteafd_loader_plan::plan::encoder::candidates_or_off(&EncoderRequest { mode: report.vision,
         weights, scratch: encoder_scratch, copies: options.vision_replicas }, &hardware);
-    if report.vision == cuteafd_loader_plan::plan::MediaMode::Auto && weights > 0 {
-        // Keep the RTX alternative even when the tower alone exceeds capacity:
-        // the shared contract supplies the phase-specific refusal diagnostic.
-        if !encoders.iter().any(|encoder| matches!(encoder.kind, EncoderKind::Rtx { .. })) {
-            encoders.extend(cuteafd_loader_plan::plan::encoder::candidates(&EncoderRequest {
-                mode: cuteafd_loader_plan::plan::MediaMode::Rtx(None), weights, scratch: encoder_scratch,
-                copies: options.vision_replicas }, &hardware));
-        }
-        encoders.push(cuteafd_loader_plan::plan::encoder::encoder_placement(cuteafd_loader_plan::plan::MediaMode::Off, &hardware, 0, 0, 1));
-    }
     anyhow::ensure!(!encoders.is_empty(), "requested bundled encoder has no executable device");
     let spark_decode_rows = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)
         .map_or(decode_rows, |backend| u64::from(backend.decode_handoff_rows(decode_rows as u32)));
@@ -716,13 +706,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     prepared.recipe.encoders = encoders.clone();
     prepared.recipe.media_cache_bytes = options.media_cache_bytes.unwrap_or((8u64 << 30).min(host.0 / 20));
     let admitted = prepared.admit(request)?;
-    let mut encoder = encoders[admitted.solved.decisions.encoder.context("missing admitted encoder")?].clone();
-    if report.vision == cuteafd_loader_plan::plan::MediaMode::Auto && weights > 0 && encoder.kind == EncoderKind::Off {
-        encoder.reason = format!("Auto disabled image input to preserve the KV pool floor: {}; free memory or choose a smaller layout",
-            admitted.solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str()).collect::<Vec<_>>().join("; "));
-        encoder.shortfall = admitted.solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes).filter(|bytes| *bytes > 0).min().unwrap_or(0);
-        tracing::warn!(reason = %encoder.reason, shortfall_bytes = encoder.shortfall, "bundled vision disabled by shared admission");
-    }
+    let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &admitted.solved).context("missing admitted encoder")?;
     Ok((admitted, prefix_quota, encoder))
 }
 

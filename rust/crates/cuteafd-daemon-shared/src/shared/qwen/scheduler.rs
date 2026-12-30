@@ -27,6 +27,31 @@ pub struct Prompt {
     pub keys: MediaKeys,
 }
 
+impl Prompt {
+    /// Keep radix IDs and native IDs paired through both filtered and unfiltered
+    /// restore. Teacher-forced scoring can reserve the entire sequence while
+    /// restoring only its prefill prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_prefix<M: Clone + Default, F: PrefixFamily<M>, E: cuteafd_hostcache::copy::CopyEngine>(
+        &self, cache: &mut PrefixCache<E, M>, family: &F, end: usize, capacity: usize, cold: bool,
+        compatible: Option<&dyn Fn(&M, usize) -> bool>, build: impl FnMut(Vec<u32>) -> F::Placement,
+    ) -> Result<cuteafd_engine::prefix::Admitted<F::Placement>, cuteafd_engine::prefix::PrefixError> {
+        use cuteafd_engine::media::MediaError;
+        let native = self.tokens.get(..end).ok_or(MediaError::Spans)?;
+        let keyed = self.keys.tokens().get(..end).ok_or(MediaError::Spans)?;
+        if cold {
+            return cache.admit_cold(family, end, capacity, build);
+        }
+        cache.admit_native_compatible(family, keyed, native, self.keys.spans(), capacity, true, compatible, build)
+    }
+}
+
+/// A backend may consume the original image payload during expansion. Count
+/// prepared image spans without treating an audio-only request as vision.
+fn image_count(media: &RequestMedia) -> usize {
+    media.spans().iter().filter(|span| !span.key.is_audio()).count()
+}
+
 pub trait Encoder: EncoderClient {
     fn available(&self) -> bool;
     fn gpu_turn(&self) -> Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>;
@@ -417,6 +442,13 @@ impl Output {
     }
 }
 
+struct PendingPromptCapture {
+    rows: Vec<u32>,
+    spans: Vec<cuteafd_engine::media::MediaSpan>,
+    after: After,
+    session: Option<String>,
+}
+
 struct Active<'a, P: Placement, D> {
     job: NativeRequest,
     /// Prompt and generated tokens, for copy-window drafts.
@@ -434,6 +466,10 @@ struct Active<'a, P: Placement, D> {
     /// normally (EOS or max_tokens with the client still there): what follows
     /// its `Turn` snapshot.
     turn: Option<Vec<f32>>,
+    /// Prompt snapshot deferred on a continuing decode request while a KV-tier eviction was in
+    /// progress: retried while the placement can still reach its frontier (`capture_reach`), or
+    /// explicitly counted and logged once the frontier moves past `capture_reach` or on retire.
+    pending_prompt_capture: Option<PendingPromptCapture>,
     capacity: usize,
     lease: Lease,
     next: u32,
@@ -625,6 +661,10 @@ struct Prefill<'a, P, D> {
     resume: usize,
     /// Chunk ends and intermediate snapshot points (`cuteafd_engine::prefix::plan_points`).
     plan: PointPlan,
+    /// Intermediate checkpoint frontiers whose capture was deferred because a KV-tier eviction
+    /// was still in progress; retried before the next chunk while within `capture_reach`, or
+    /// counted and logged when expired/retired.
+    pending_points: Vec<usize>,
     /// Chunks prefilled so far.
     chunks: usize,
     failure: PrefillFailure,
@@ -693,6 +733,24 @@ struct Follower<T> {
     ready: T,
 }
 
+/// Follow-up prompt parked non-head-of-line while a matching retiring snapshot finishes publishing
+/// out of `deferred_captures`, so unrelated queued prompts keep admitting immediately without
+/// blocking behind it (`#53410` `[NIT] #7`).
+struct DeferredCaptureWaiter<T> {
+    capture_id: u64,
+    ready: T,
+}
+
+fn wake_deferred_capture_waiter<P, T>(
+    waiters: &mut Vec<DeferredCaptureWaiter<T>>,
+    deferred: &std::collections::VecDeque<DeferredKvTierCapture<P>>,
+) -> Option<T> {
+    let index = waiters
+        .iter()
+        .position(|w| !deferred.iter().any(|c| c.id == w.capture_id))?;
+    Some(waiters.remove(index).ready)
+}
+
 fn wake_follower<P, D, T>(followers: &mut Vec<Follower<T>>, queue: &PrefillQueue<Prefill<'_, P, D>>)
     -> Option<T> {
     let index = followers.iter().position(|f| !queue.iter().any(|p| p.id == f.producer
@@ -700,15 +758,20 @@ fn wake_follower<P, D, T>(followers: &mut Vec<Follower<T>>, queue: &PrefillQueue
     Some(followers.remove(index).ready)
 }
 
-/// Count followers against the concurrency limit before polling more input.
-/// Only Empty can defer. Every wake (including a skipped capture or cancellation)
-/// goes straight to normal admission, even if another matching producer exists.
-fn poll_admission<P, D, T>(kv: AdmissionPoll<T>, followers: &mut Vec<Follower<T>>,
-    queue: &PrefillQueue<Prefill<'_, P, D>>, remaining: usize) -> AdmissionPoll<T> {
+/// Count followers and deferred-capture waiters against the concurrency limit before polling more
+/// input. Only Empty can defer. Every wake (including a skipped capture or cancellation) goes
+/// straight to normal admission, even if another matching producer exists.
+fn poll_admission<P, D, T>(
+    kv: AdmissionPoll<T>,
+    followers: &mut Vec<Follower<T>>,
+    queue: &PrefillQueue<Prefill<'_, P, D>>,
+    deferred_waiters: usize,
+    remaining: usize,
+) -> AdmissionPoll<T> {
     if !matches!(kv, AdmissionPoll::Empty) { return kv; }
     if let Some(ready) = wake_follower(followers, queue) {
         AdmissionPoll::Ready(ready)
-    } else if followers.len() >= remaining {
+    } else if followers.len().saturating_add(deferred_waiters) >= remaining {
         AdmissionPoll::Blocked
     } else {
         AdmissionPoll::Empty
@@ -762,21 +825,73 @@ impl<P: Placement, D> Prefill<'_, P, D> {
     }
 
     fn retire<M: Clone + Default, F: PrefixFamily<M, Placement = P>, E: cuteafd_hostcache::copy::CopyEngine>(
-        &mut self, family: &F, cache: &mut PrefixCache<E, M>, slots: &mut Vec<i32>, name: &str,
+        &mut self, family: &F, cache: &mut PrefixCache<E, M>,
+        mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'_, E, M>>,
+        eviction_stepped_this_tick: &mut bool,
+        next_deferred_capture_id: &mut u64,
+        slots: &mut Vec<i32>, name: &str,
         error: &anyhow::Error, cancel: impl FnOnce() -> Result<()>,
-    ) {
+    ) -> Option<DeferredKvTierCapture<P>>
+    where
+        P: Clone,
+    {
+        for point in self.pending_points.drain(..) {
+            cache.note_capture_skip();
+            if let Some(tier) = kv_tier.as_deref_mut() {
+                tier.record_prompt_capture_skipped_blocked();
+            }
+            tracing::warn!(
+                point,
+                failure = ?self.failure,
+                "deferred prefill checkpoint snapshot dropped on prefill retirement while kv_tier eviction remained in progress"
+            );
+        }
         if self.failure == PrefillFailure::Evicted {
             tracing::warn!("elastic sidecar prefill evicted: {error:#}");
             let _ = self.job.events.send(Err(NativeFailure::ElasticUnavailable(format!("{error:#}"))));
             slots.push(self.placement.slot());
             cache.pool_mut_release_evicted(self.placement.units());
-            return;
+            return None;
         }
         if self.failure == PrefillFailure::Cancelled {
             self.ticket.cancel();
             if self.placement.len() == self.done && self.done > self.resume && !probe::cold(&self.job.probe) {
+                let capture_blocked = kv_tier.as_deref_mut().is_some_and(|tier| {
+                    !try_ensure_capture_room(
+                        tier,
+                        cache,
+                        family,
+                        SnapshotKind::Prompt,
+                        eviction_stepped_this_tick,
+                    )
+                });
+                if capture_blocked {
+                    let id = *next_deferred_capture_id;
+                    *next_deferred_capture_id = next_deferred_capture_id.saturating_add(1);
+                    return Some(DeferredKvTierCapture {
+                        id,
+                        kind: SnapshotKind::Prompt,
+                        park: true,
+                        rows: self.keys.tokens()[..self.done].to_vec(),
+                        spans: self.keys.spans().to_vec(),
+                        after: After::default(),
+                        session: self.ticket.session(),
+                        placement: self.placement.clone(),
+                        generated: 0,
+                    });
+                }
                 cache.capture_session(self.ticket.session());
-                if let Err(error) = cache.park_media(family, &self.keys.tokens()[..self.done], self.keys.spans(), &self.placement) {
+                if let Err(error) = capture_with_kv_tier_drop_tracking(
+                    cache,
+                    family,
+                    kv_tier,
+                    SnapshotKind::Prompt,
+                    true,
+                    &self.keys.tokens()[..self.done],
+                    self.keys.spans(),
+                    &self.placement,
+                    After::default(),
+                ) {
                     tracing::warn!("parking a cancelled prefill: {error:#}");
                 }
             }
@@ -791,6 +906,7 @@ impl<P: Placement, D> Prefill<'_, P, D> {
         } else {
             release(family, cache, slots, &self.placement, name, cancel);
         }
+        None
     }
 }
 
@@ -1726,11 +1842,36 @@ fn open_draft_point(plan: &PointPlan, chunk: usize, end: usize, enabled: bool) -
 // (cold probe, full cache), the live predictor must consume the held token exactly once.
 fn finish_point<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
+    eviction_stepped_this_tick: &mut bool,
     p: &mut Prefill<'_, B::Placement, B::Draft>, neural: bool) -> Result<()> {
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
+        let capture_blocked = kv_tier.as_deref_mut().is_some_and(|tier| {
+            !try_ensure_capture_room(
+                tier,
+                cache,
+                family,
+                SnapshotKind::Prompt,
+                eviction_stepped_this_tick,
+            )
+        });
+        if capture_blocked {
+            tracing::debug!(point, "deferring snapshot point while kv_tier eviction is in progress");
+            p.pending_points.push(point);
+            continue;
+        }
         cache.capture_session(p.ticket.session());
-        if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
-            p.keys.spans(), &p.placement, After::default()) {
+        if let Err(error) = capture_with_kv_tier_drop_tracking(
+            cache,
+            family,
+            kv_tier.as_deref_mut(),
+            SnapshotKind::Prompt,
+            false,
+            &p.keys.tokens()[..point],
+            p.keys.spans(),
+            &p.placement,
+            After::default(),
+        ) {
             tracing::warn!("snapshot point {point} not retained: {error:#}");
         }
     }
@@ -1743,8 +1884,20 @@ fn finish_point<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     Ok(())
 }
 
+#[cfg(test)]
 fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, selector: &mut TokenSelector<'a>,
+    group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
+    let mut stepped = false;
+    prefill_group_with_kv_tier(engine, family, cache, None, &mut stepped, selector, group, neural)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_group_with_kv_tier<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
+    eviction_stepped_this_tick: &mut bool,
+    selector: &mut TokenSelector<'a>,
     group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
     use crate::shared::prefill_packing::{member_outcomes, row_shares};
     let _step_guard = match engine.enter_step_gate() {
@@ -1827,7 +1980,7 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
             if let Some(units) = units.filter(|_| end == p.tokens.len()) {
                 probe::prefill_units(&p.job.probe, units);
             }
-            finish_point(engine, family, cache, p, neural)?;
+            finish_point(engine, family, cache, kv_tier.as_deref_mut(), eviction_stepped_this_tick, p, neural)?;
             Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
         }).collect()
 }
@@ -2170,6 +2323,294 @@ async fn await_with_pending_handshake<F: std::future::Future>(fut: F) -> F::Outp
     .await
 }
 
+/// Retiring request capture (`Turn`, finished `Prompt`, or cancelled-prefill `park_media`)
+/// parked while a bounded KV-tier eviction finishes vacating its target bank or GPU `MarkArena`
+/// across scheduler ticks without blocking active decodes or dropping an unvaulted snapshot
+/// (`#53219` `[IMPORTANT] #1 & #2`, `[NIT] #6`).
+struct DeferredKvTierCapture<P> {
+    id: u64,
+    kind: SnapshotKind,
+    park: bool,
+    rows: Vec<u32>,
+    spans: Vec<cuteafd_engine::media::MediaSpan>,
+    after: After,
+    session: Option<String>,
+    placement: P,
+    generated: usize,
+}
+
+/// Checks whether `kind` has capture room without exceeding the scheduler's per-tick
+/// single-eviction-step budget (`#53410` `[NIT] #6`). Returns `true` when capture may proceed now,
+/// or `false` when it must defer to a subsequent tick.
+fn try_ensure_capture_room<
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+    E: cuteafd_hostcache::copy::CopyEngine,
+>(
+    tier: &mut crate::shared::kv_paging::KvTierRuntime<'_, E, M>,
+    cache: &mut PrefixCache<E, M>,
+    family: &F,
+    kind: SnapshotKind,
+    eviction_stepped_this_tick: &mut bool,
+) -> bool {
+    if !tier.needs_capture_room(cache, kind) {
+        return true;
+    }
+    if tier.bank_victim_is_unvaultable(cache, kind) {
+        return true;
+    }
+    if *eviction_stepped_this_tick {
+        return false;
+    }
+    match tier.ensure_capture_room(cache, family, kind) {
+        Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => {
+            *eviction_stepped_this_tick = true;
+            false
+        }
+        Ok(crate::shared::kv_paging::EvictStepResult::NoEvictableVictim) => true,
+        Ok(_) => {
+            *eviction_stepped_this_tick = true;
+            true
+        }
+        Err(err) => {
+            *eviction_stepped_this_tick = true;
+            tracing::warn!(error = %err, ?kind, "kv_tier ensure_capture_room failed");
+            true
+        }
+    }
+}
+
+/// Retries any deferred intermediate prefill checkpoints (`Prefill::pending_points`) before the
+/// next prefill chunk runs while `commit_point` can still reach each frontier (`capture_reach`);
+/// explicitly counts and logs any checkpoint whose frontier was passed (`#53410` `[IMPORTANT] #4`).
+fn flush_pending_prefill_points<'a, 'g, M: Clone + Default, P: Placement, D, F: PrefixFamily<M, Placement = P>>(
+    kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, M>>,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+    prefills: &mut PrefillQueue<Prefill<'g, P, D>>,
+    eviction_stepped_this_tick: &mut bool,
+    sidecar_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+) -> Result<()> {
+    let Some(tier) = kv_tier else {
+        return Ok(());
+    };
+    let reach = family.capture_reach();
+    for p in prefills.iter_mut() {
+        if p.pending_points.is_empty() {
+            continue;
+        }
+        let committed = family.commit_point(&p.placement);
+        let points = std::mem::take(&mut p.pending_points);
+        let mut remaining = Vec::new();
+        for point in points {
+            if committed > point.saturating_add(reach) {
+                cache.note_capture_skip();
+                tier.record_prompt_capture_skipped_blocked();
+                tracing::warn!(
+                    point,
+                    committed,
+                    reach,
+                    "deferred prefill checkpoint snapshot dropped after prefill moved past capture_reach"
+                );
+                continue;
+            }
+            if !try_ensure_capture_room(
+                tier,
+                cache,
+                family,
+                SnapshotKind::Prompt,
+                eviction_stepped_this_tick,
+            ) {
+                remaining.push(point);
+                continue;
+            }
+            let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn)?;
+            cache.capture_session(p.ticket.session());
+            if let Err(error) = capture_with_kv_tier_drop_tracking(
+                cache,
+                family,
+                Some(tier),
+                SnapshotKind::Prompt,
+                false,
+                &p.keys.tokens()[..point],
+                p.keys.spans(),
+                &p.placement,
+                After::default(),
+            ) {
+                tracing::warn!("deferred snapshot point {point} not retained: {error:#}");
+            }
+        }
+        p.pending_points = remaining;
+    }
+    Ok(())
+}
+
+/// Retries deferred prompt snapshots on continuing decode requests (`Active::pending_prompt_capture`)
+/// while their placement can still reach the prompt frontier (`capture_reach`), and explicitly
+/// counts and logs any capture that expires past `capture_reach` (`#53410` `[IMPORTANT] #4`).
+fn flush_pending_prompt_captures<'a, 'g, M: Clone + Default, P: Placement, D, F: PrefixFamily<M, Placement = P>>(
+    kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, M>>,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+    active: &mut [Active<'g, P, D>],
+    stalled: &mut [Active<'g, P, D>],
+    eviction_stepped_this_tick: &mut bool,
+    sidecar_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+) -> Result<()> {
+    let Some(tier) = kv_tier else {
+        return Ok(());
+    };
+    let reach = family.capture_reach();
+    for request in active.iter_mut().chain(stalled.iter_mut()) {
+        let Some(cap) = request.pending_prompt_capture.take() else {
+            continue;
+        };
+        let committed = family.commit_point(&request.placement);
+        if committed > cap.rows.len().saturating_add(reach) {
+            cache.note_capture_skip();
+            tier.record_prompt_capture_skipped_blocked();
+            tracing::warn!(
+                frontier = cap.rows.len(),
+                committed,
+                reach,
+                "deferred prompt snapshot on continuing request dropped after decode moved past capture_reach"
+            );
+            continue;
+        }
+        if !try_ensure_capture_room(
+            tier,
+            cache,
+            family,
+            SnapshotKind::Prompt,
+            eviction_stepped_this_tick,
+        ) {
+            request.pending_prompt_capture = Some(cap);
+            continue;
+        }
+        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn)?;
+        cache.capture_session(cap.session);
+        if let Err(error) = capture_with_kv_tier_drop_tracking(
+            cache,
+            family,
+            Some(tier),
+            SnapshotKind::Prompt,
+            false,
+            &cap.rows,
+            &cap.spans,
+            &request.placement,
+            cap.after,
+        ) {
+            tracing::warn!("deferred prompt snapshot not retained: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+/// Accounts for and logs any pending prompt capture still attached to a retiring/ended `Active`
+/// request so no blocked prompt snapshot is ever silently lost (`#53410` `[IMPORTANT] #4`).
+fn drop_pending_prompt_capture_on_retire<
+    M: Clone + Default,
+    P: Placement,
+    D,
+    E: cuteafd_hostcache::copy::CopyEngine,
+>(
+    cache: &mut PrefixCache<E, M>,
+    kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'_, E, M>>,
+    request: &mut Active<'_, P, D>,
+    reason: &'static str,
+) {
+    if let Some(cap) = request.pending_prompt_capture.take() {
+        cache.note_capture_skip();
+        if let Some(tier) = kv_tier {
+            tier.record_prompt_capture_skipped_blocked();
+        }
+        tracing::warn!(
+            frontier = cap.rows.len(),
+            reason,
+            "deferred prompt snapshot dropped on request retirement while kv_tier eviction remained in progress"
+        );
+    }
+}
+
+/// Drops the oldest parked capture in `deferred_captures` under genuine KV page pressure so
+/// live stalled requests recover their pages immediately instead of deadlock-breaking
+/// (`#53410` `[BLOCKER] #1`).
+fn drop_oldest_deferred_capture_for_pressure<'a, B: Backend<'a>>(
+    kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
+    engine: &B,
+    geometry: &Geometry,
+    family: &B::Prefix,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    deferred_captures: &mut std::collections::VecDeque<DeferredKvTierCapture<B::Placement>>,
+    free_slots: &mut Vec<i32>,
+) -> bool {
+    let Some(cap) = deferred_captures.pop_front() else {
+        return false;
+    };
+    match cap.kind {
+        SnapshotKind::Turn => {
+            cache.note_unmarked_turn(UnmarkedTurn::KvPressure, cap.generated);
+        }
+        SnapshotKind::Prompt => {
+            cache.note_capture_skip();
+        }
+    }
+    if let Some(tier) = kv_tier {
+        tier.record_deferred_capture_dropped_pressure();
+    }
+    tracing::warn!(
+        capture_id = cap.id,
+        kind = ?cap.kind,
+        pages = cap.placement.units().len(),
+        "dropping oldest deferred kv_tier capture under KV page pressure to unblock stalled live request"
+    );
+    release(family, cache, free_slots, &cap.placement, geometry.family, || {
+        engine.cancel(&cap.placement)
+    });
+    true
+}
+
+/// Runs `PrefixCache::capture_media` or `park_media` and records any unvaulted card snapshot
+/// evictions performed directly by `PrefixCache` (for example after `NoEvictableVictim` or a
+/// genuine rollback) into `kv_tier`'s `card_clean_drops` counter.
+///
+/// Zero extra work when `kv_tier` is `None` (`KV_TIER=off`): reads the O(1) `eviction_count()`
+/// counter ONLY when a KV tier is active (`#53410` `[IMPORTANT] #5`).
+#[allow(clippy::too_many_arguments)]
+fn capture_with_kv_tier_drop_tracking<
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+    E: cuteafd_hostcache::copy::CopyEngine,
+>(
+    cache: &mut PrefixCache<E, M>,
+    family: &F,
+    mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'_, E, M>>,
+    kind: SnapshotKind,
+    park: bool,
+    rows: &[u32],
+    spans: &[cuteafd_engine::media::MediaSpan],
+    placement: &F::Placement,
+    after: After,
+) -> std::result::Result<bool, cuteafd_engine::prefix::PrefixError> {
+    let before = kv_tier
+        .as_ref()
+        .map(|_| (cache.eviction_count(), cache.has_exact_snapshot(kind, rows)));
+    let res = if park {
+        cache.park_media(family, rows, spans, placement)
+    } else {
+        cache.capture_media(family, kind, rows, spans, placement, after)
+    };
+    if let (Some(tier), Some((evictions_before, replaces_exact))) = (kv_tier.as_deref_mut(), before)
+    {
+        let extra = cache
+            .eviction_count()
+            .saturating_sub(evictions_before)
+            .saturating_sub(u64::from(replaces_exact));
+        tier.record_unvaulted_card_drops(cache, extra);
+    }
+    res
+}
+
 /// Returning conversation currently restoring its vaulted KV units non-blocking via
 /// `KvTierRuntime` while active GPU requests keep stepping uninterrupted.
 struct PendingVaultRestore<'a, 'g, B: Backend<'a>> {
@@ -2187,8 +2628,12 @@ struct PendingVaultRestore<'a, 'g, B: Backend<'a>> {
 }
 
 /// Non-blocking per-tick progression of `#1521` KV tiering: handles client cancellation of
-/// restoring requests, drives `KvTierRuntime::poll_and_step`, promotes `Ready` restores into
-/// `prefills` with exact restored KV pages + retained logits, and fails closed on restore errors.
+/// restoring requests, drives `KvTierRuntime::poll_and_step_with_eviction_budget`, completes any
+/// parked retiring captures (`deferred_captures`) once bounded eviction vacates their bank/mark
+/// slot, promotes `Ready` restores into `prefills`, and fails closed on restore errors.
+///
+/// Enforces the scheduler-wide 1-eviction-step-per-tick budget via `allow_evict` and
+/// `eviction_stepped_this_tick` (`#53410` `[NIT] #6`).
 #[allow(clippy::too_many_arguments)]
 fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
     kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
@@ -2201,9 +2646,12 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
     media: &mut MediaAdmission<Prompt, B::Encoder>,
     prefills: &mut PrefillQueue<Prefill<'g, B::Placement, B::Draft>>,
     in_flight_restores: &mut std::collections::BTreeMap<u64, PendingVaultRestore<'a, 'g, B>>,
+    deferred_captures: &mut std::collections::VecDeque<DeferredKvTierCapture<B::Placement>>,
     free_slots: &mut Vec<i32>,
     accepted_events: &mut AcceptedEvents,
     admissions: &mut u64,
+    allow_evict: bool,
+    eviction_stepped_this_tick: &mut bool,
     sidecar_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
 ) -> Result<()> {
     let Some(tier) = kv_tier else {
@@ -2246,14 +2694,73 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
     }
 
     // 2. Advance cleanup, incremental evictions, unreleased-slot retries, and active restores.
-    let report = match tier.poll_and_step(cache, family) {
+    let report = match tier.poll_and_step_with_eviction_budget(
+        cache,
+        family,
+        allow_evict && !*eviction_stepped_this_tick,
+    ) {
         Ok(report) => report,
         Err(err) => {
             tracing::warn!(error = %err, "kv_tier poll_and_step returned error");
             return Ok(());
         }
     };
+    if report.eviction_stepped {
+        *eviction_stepped_this_tick = true;
+    }
     free_slots.extend(report.released_state_slots);
+
+    // 2b. Complete parked retiring captures (`Turn`, finished `Prompt`, or cancelled-prefill
+    //     `park_media`) once their target bank and GPU `MarkArena` have room, strictly honoring
+    //     the scheduler-wide 1-eviction-step-per-tick budget (`#53219` #1/#2, `#53410` #6).
+    while let Some(front) = deferred_captures.front() {
+        let kind = front.kind;
+        let room_ready = if !tier.needs_capture_room(cache, kind) {
+            true
+        } else if !allow_evict
+            || *eviction_stepped_this_tick
+            || tier.coordinator().active_eviction().is_some()
+        {
+            false
+        } else {
+            try_ensure_capture_room(tier, cache, family, kind, eviction_stepped_this_tick)
+        };
+        if !room_ready {
+            break;
+        }
+        let cap = deferred_captures.pop_front().expect("checked front");
+        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn)?;
+        cache.capture_session(cap.session);
+        match capture_with_kv_tier_drop_tracking(
+            cache,
+            family,
+            Some(tier),
+            cap.kind,
+            cap.park,
+            &cap.rows,
+            &cap.spans,
+            &cap.placement,
+            cap.after,
+        ) {
+            Ok(true) => {
+                tracing::debug!(kind = ?cap.kind, frontier = cap.rows.len(), park = cap.park, "deferred kv_tier snapshot retained");
+            }
+            Ok(false) => {
+                if cap.kind == SnapshotKind::Turn {
+                    cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, cap.generated);
+                }
+            }
+            Err(error) => {
+                if cap.kind == SnapshotKind::Turn {
+                    cache.note_unmarked_turn(UnmarkedTurn::CaptureError, cap.generated);
+                }
+                tracing::warn!(kind = ?cap.kind, "deferred snapshot not retained: {error:#}");
+            }
+        }
+        release(family, cache, free_slots, &cap.placement, geometry.family, || {
+            engine.cancel(&cap.placement)
+        });
+    }
 
     // 3. Finalize completed or failed restores.
     for completion in report.completions {
@@ -2296,6 +2803,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     probe.encoding(encoded, ms);
                 }
                 let (Prompt { job, tokens, keys }, request_media) = ready.into_parts();
+                let images = image_count(&request_media);
                 let mut placement = pending.placement;
                 let saved_media = meta.as_ref().map_or(&[][..], |m| m.media.as_slice());
                 let approximate_from = meta.as_ref().and_then(|m| m.approximate_from);
@@ -2370,7 +2878,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     resume,
                     job.max_tokens,
                     pending.constraint.is_some(),
-                    job.media.len(),
+                    images,
                     pending.admit_started,
                     job.usage.clone(),
                 );
@@ -2427,6 +2935,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     done: resume,
                     resume,
                     plan: chunk_plan,
+                    pending_points: Vec::new(),
                     chunks: 0,
                     failure: PrefillFailure::Local,
                     placement,
@@ -2460,8 +2969,9 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     .events
                     .send(Err(NativeFailure::Worker(format!("KV tier restore failed: {reason}"))));
                 accepted_events.retire(&pending.ready.job().job.events);
-                let frames: Vec<(u32, u64)> = pending
-                    .card_pages
+                let prefix = tier.take_restore_prefix(conversation_id);
+                let first = prefix.map_or(0, |(count, _)| count);
+                let frames: Vec<(u32, u64)> = pending.card_pages[first..]
                     .iter()
                     .map(|&p| (p, u64::from(cache.pool().generation(p))))
                     .collect();
@@ -2470,7 +2980,15 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         engine.cancel(&pending.placement)
                     });
                 } else {
+                    if let Some((count, backing)) = prefix {
+                        if let Err(error) = tier.coordinator_mut().release_restore_prefix(
+                            cache, family, &pending.card_pages[..count], backing,
+                        ) {
+                            tracing::warn!(%error, "shared prefix release parked for retry");
+                        }
+                    }
                     tier.record_quarantined_state_slot(pending.slot);
+                    tier.sync_restore_cleanup(cache);
                     tracing::error!(
                         conversation_id,
                         slot = pending.slot,
@@ -2494,11 +3012,16 @@ fn shutdown_kv_tier<'a, 'g, B: Backend<'a>>(
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
     family: &B::Prefix,
     in_flight_restores: &mut std::collections::BTreeMap<u64, PendingVaultRestore<'a, 'g, B>>,
+    deferred_captures: &mut std::collections::VecDeque<DeferredKvTierCapture<B::Placement>>,
     accepted_events: &mut AcceptedEvents,
 ) -> Result<()> {
     let Some(tier) = kv_tier else {
         return Ok(());
     };
+    for cap in deferred_captures.drain(..) {
+        let _ = engine.cancel(&cap.placement);
+        let _ = cache.release(family, cap.placement.units());
+    }
     let mut remaining = Vec::with_capacity(in_flight_restores.len());
     for (conv_id, pending) in std::mem::take(in_flight_restores) {
         let _ = pending.ready.job().job.events.send(Err(NativeFailure::Worker(
@@ -2693,6 +3216,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     // Decoding requests waiting for KV pages: they keep their slot and units, skip rounds.
     let mut stalled: Vec<Active<'_, B::Placement, B::Draft>> = Vec::new();
     let mut in_flight_restores: std::collections::BTreeMap<u64, PendingVaultRestore<'_, '_, B>> = std::collections::BTreeMap::new();
+    let mut deferred_captures: std::collections::VecDeque<DeferredKvTierCapture<B::Placement>> = std::collections::VecDeque::new();
+    let mut deferred_capture_waiters = Vec::<DeferredCaptureWaiter<MediaReady<Prompt>>>::new();
+    let mut next_deferred_capture_id = 1u64;
     let kv_tier_wakeup = kv_tier.as_ref().map(|t| t.scheduler_wakeup());
     let (mut requests, mut generated_total, mut admissions) = (0u64, 0u64, 0u64);
     let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
@@ -2732,9 +3258,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
-        if kv_tier.is_some() {
+        let mut eviction_stepped_this_tick = false;
+        if let Some(tier) = kv_tier.as_mut() {
+            tier.begin_scheduler_tick();
             progress_kv_tier(
-                kv_tier.as_mut(),
+                Some(tier),
                 engine,
                 &geometry,
                 family,
@@ -2744,15 +3272,32 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 media,
                 &mut prefills,
                 &mut in_flight_restores,
+                &mut deferred_captures,
                 &mut free_slots,
                 &mut accepted_events,
                 &mut admissions,
+                true,
+                &mut eviction_stepped_this_tick,
+                sidecar_turn.as_deref(),
+            )?;
+            flush_pending_prompt_captures(
+                kv_tier.as_mut(),
+                family,
+                cache,
+                &mut active,
+                &mut stalled,
+                &mut eviction_stepped_this_tick,
                 sidecar_turn.as_deref(),
             )?;
         }
         followers.retain(|f| {
             let closed = f.ready.job().job.events.is_closed();
             if closed { accepted_events.retire(&f.ready.job().job.events); }
+            !closed
+        });
+        deferred_capture_waiters.retain(|w| {
+            let closed = w.ready.job().job.events.is_closed();
+            if closed { accepted_events.retire(&w.ready.job().job.events); }
             !closed
         });
         media.progress_temporal(|prompt| {
@@ -2770,9 +3315,10 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             anyhow::bail!("all scheduler state slots permanently quarantined by unproven KV tier DMA");
         }
         let admit_cap = max_sequences.min(usable_slots);
-        while active.len() + stalled.len() + prefills.len() + in_flight_restores.len() < admit_cap {
+        while active.len() + stalled.len() + prefills.len() + in_flight_restores.len() + deferred_captures.len() < admit_cap {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty()
                 || !in_flight_restores.is_empty()
+                || !deferred_captures.is_empty()
                 || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
             let kv = kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
                 |ready| {
@@ -2781,8 +3327,28 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     closed
                 });
             let remaining = admit_cap - active.len() - stalled.len() - prefills.len()
-                - in_flight_restores.len();
-            let ready = match poll_admission(kv, &mut followers, &prefills, remaining) {
+                - in_flight_restores.len() - deferred_captures.len();
+            let poll = if matches!(kv, AdmissionPoll::Empty) {
+                match wake_deferred_capture_waiter(&mut deferred_capture_waiters, &deferred_captures) {
+                    Some(ready) => AdmissionPoll::Ready(ready),
+                    None => poll_admission(
+                        kv,
+                        &mut followers,
+                        &prefills,
+                        deferred_capture_waiters.len(),
+                        remaining,
+                    ),
+                }
+            } else {
+                poll_admission(
+                    kv,
+                    &mut followers,
+                    &prefills,
+                    deferred_capture_waiters.len(),
+                    remaining,
+                )
+            };
+            let ready = match poll {
                 AdmissionPoll::Blocked => break,
                 AdmissionPoll::Ready(ready) => ready,
                 AdmissionPoll::Empty => match media.poll(|prompt| {
@@ -2920,7 +3486,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             accepted_events.retire(&job.events);
                             continue;
                         }
-                        if !job.media.is_empty() && !media.encoder().available()
+                        if (!job.media.is_empty() || !job.images.is_empty()) && !media.encoder().available()
                             && !job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                             let _ = job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
                             accepted_events.retire(&job.events);
@@ -3015,7 +3581,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 },
             };
             accepted_events.track(&ready.job().job.events);
-            if !ready.job().job.media.is_empty() && !media.encoder().available()
+            if image_count(ready.media()) != 0 && !media.encoder().available()
                 && !ready.job().job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                 let _ = ready.job().job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
                 accepted_events.retire(&ready.job().job.events);
@@ -3056,6 +3622,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             cache.tick();
             let request_neural = effective_neural(neural, &ready.job().job.probe);
             let compatible = |saved: &B::Meta, frontier| engine.snapshot_compatible(saved, frontier, request_neural);
+            let page_rows = cache.pool().page_rows();
             let holding: Vec<Holding<'_>> = prefills
                 .iter()
                 .map(|p| Holding { lease: p.lease, pages: p.placement.units(), draft: family.draft_demand(&p.placement) })
@@ -3064,11 +3631,34 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     pages: &r.card_pages,
                     draft: family.draft_demand(&r.placement),
                 }))
+                .chain(deferred_captures.iter().filter(|c| !c.placement.units().is_empty()).map(|c| {
+                    let pages = c.placement.units();
+                    Holding {
+                        lease: Lease::finished(pages.len().saturating_mul(page_rows)),
+                        pages,
+                        draft: family.draft_demand(&c.placement),
+                    }
+                }))
                 .collect();
 
             let identity = family.record_format();
             let filter_fn: Option<&dyn Fn(&B::Meta, usize) -> bool> =
                 engine.needs_snapshot_filter(request_neural).then_some(&compatible as &dyn Fn(&B::Meta, usize) -> bool);
+            // If an immediate follow-up extends a retiring snapshot parked in `deferred_captures`,
+            // park ONLY this follow-up in the non-head-of-line `deferred_capture_waiters` list
+            // (NEVER in `kv_waiter`'s single head-of-line slot!) and `continue` so unrelated queued
+            // prompts keep admitting immediately with zero head-of-line stall (`#53410` `[NIT] #7`).
+            if !cold && !deferred_captures.is_empty() {
+                if let Some(capture_id) = deferred_captures
+                    .iter()
+                    .find(|c| ready.job().keys.tokens().starts_with(&c.rows))
+                    .map(|c| c.id)
+                {
+                    drop(holding);
+                    deferred_capture_waiters.push(DeferredCaptureWaiter { capture_id, ready });
+                    continue;
+                }
+            }
             // Opt-in `#1521` KV tiering returning-conversation / vaulted-prefix restore path.
             // Completely skipped when `kv_tier` is `None` (`KV_TIER=off`, zero overhead).
             if let Some(tier) = kv_tier.as_mut() {
@@ -3080,7 +3670,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let vault_hit = if cold {
                     None
                 } else {
-                    tier.match_vaulted_prefix(
+                    tier.match_available_vaulted_prefix(
+                        Some(cache),
                         ready.job().keys.tokens(),
                         ready.job().keys.spans(),
                         true,
@@ -3126,7 +3717,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         free_slots.push(slot);
                         return Err(error);
                     }
-                    let outcome = tier.begin_vaulted_restore(
+                    let outcome = tier.begin_vaulted_restore_with_evict_budget(
                         cache,
                         family,
                         reserve.policy_mut(),
@@ -3135,6 +3726,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         family.draft_admission(0),
                         !stalled.is_empty(),
                         vhit.snapshot_id,
+                        &mut eviction_stepped_this_tick,
                         |units| engine.placement(units, slot),
                     );
                     drop(active_demands);
@@ -3172,9 +3764,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 media,
                                 &mut prefills,
                                 &mut in_flight_restores,
+                                &mut deferred_captures,
                                 &mut free_slots,
                                 &mut accepted_events,
                                 &mut admissions,
+                                false,
+                                &mut eviction_stepped_this_tick,
                                 sidecar_turn.as_deref(),
                             )?;
                             continue;
@@ -3183,10 +3778,19 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             drop(holding);
                             engine.abort_admit(slot);
                             free_slots.push(slot);
+                            let more_evict_steps = !tier.has_blocking_work()
+                                && eviction_stepped_this_tick
+                                && cache.freeing_victim_snapshot(None).is_some();
                             let busy_now = busy
                                 || !in_flight_restores.is_empty()
-                                || tier.has_blocking_work();
-                            match kv_waiter.defer_until_release(ready, busy_now, cache.pool().release_epoch()) {
+                                || tier.has_blocking_work()
+                                || more_evict_steps;
+                            let epoch = if more_evict_steps {
+                                cache.pool().release_epoch().wrapping_sub(1)
+                            } else {
+                                cache.pool().release_epoch()
+                            };
+                            match kv_waiter.defer_until_release(ready, busy_now, epoch) {
                                 Ok(()) => break,
                                 Err(ready) => {
                                     let maximum = reserve.largest_prompt(cache, family, &lease, ready.job().job.max_tokens,
@@ -3282,9 +3886,28 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 };
                 let free_h = cache.pool().free_halves();
                 if free_h[0] < need_halves[0] || free_h[1] < need_halves[1] {
-                    match tier.ensure_free_halves(cache, family, need_halves, device_hit.map(|(id, _)| id)) {
+                    let evict_res = if eviction_stepped_this_tick {
+                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
+                    } else {
+                        let res = tier.ensure_free_halves_step(
+                            cache,
+                            family,
+                            need_halves,
+                            device_hit.map(|(id, _)| id),
+                        );
+                        if !matches!(res, Ok(crate::shared::kv_paging::EvictStepResult::NoEvictableVictim)) {
+                            eviction_stepped_this_tick = true;
+                        }
+                        res
+                    };
+                    match evict_res {
                         Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => {
-                            match kv_waiter.defer_until_release(ready, true, cache.pool().release_epoch()) {
+                            let epoch = if !tier.has_blocking_work() {
+                                cache.pool().release_epoch().wrapping_sub(1)
+                            } else {
+                                cache.pool().release_epoch()
+                            };
+                            match kv_waiter.defer_until_release(ready, true, epoch) {
                                 Ok(()) => break,
                                 Err(ready) => {
                                     reject(&mut accepted_events, &ready, "KV tier eviction in progress; admission deferred".into());
@@ -3333,12 +3956,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     free_slots.push(slot);
                     return Err(error);
                 }
-                let build = |units| engine.placement(units, slot);
-                if cold { cache.admit_cold(family, ready.job().tokens.len(), extent, build) }
-                    else if engine.needs_snapshot_filter(request_neural) {
-                        cache.admit_native_compatible(family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
-                            ready.job().keys.spans(), extent, true, Some(&compatible), build)
-                    } else { cache.admit_media(family, ready.job().keys.tokens(), ready.job().keys.spans(), extent, true, build) }
+                ready.job().admit_prefix(cache, family, ready.job().tokens.len(), extent, cold, filter_fn,
+                    |units| engine.placement(units, slot))
             };
             let admitted = match admission {
                 Ok(admitted) => admitted,
@@ -3370,6 +3989,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 probe.encoding(encoded, ms);
             }
             let (Prompt { job, tokens, keys }, request_media) = ready.into_parts();
+            let images = image_count(&request_media);
             admissions += 1;
             let mut placement = admitted.placement;
             // Native ids and this request's grids rebuild positions on EVERY restore.
@@ -3429,7 +4049,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                 continue;
             }
-            let ticket = console::admit(tokens.len(), resume, job.max_tokens, constraint.is_some(), job.media.len(),
+            let ticket = console::admit(tokens.len(), resume, job.max_tokens, constraint.is_some(), images,
                 admit_started, job.usage.clone());
             if let (Some(usage), Some(session)) = (&job.usage, admitted.source.as_ref().and_then(|s| s.session.as_ref())) {
                 usage.session(session.clone(), "prefix");
@@ -3451,9 +4071,50 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             // Family table rows for the whole prompt are read from admission
             // on, in the plan's chunks, overlapping earlier members' work.
             let ahead = if logits.is_none() { engine.read_ahead(&placement, &tokens, resume, &plan.chunks) } else { None };
-            prefills.push(Prefill { job, constraint, tokens, keys, done: resume, resume, plan, chunks: 0, failure: PrefillFailure::Local,
+            prefills.push(Prefill { job, constraint, tokens, keys, done: resume, resume, plan, pending_points: Vec::new(), chunks: 0, failure: PrefillFailure::Local,
                 placement, capacity, lease, seq, logits, first: None, prompt_row: None,
                 started: Instant::now(), ahead, busy: 0.0, phases: [0.0; 2], id: admissions, ticket });
+        }
+        // Proactive capture headroom AFTER admission and BEFORE prefill so newly admitted prompts
+        // on a full bank start vacating a slot before prefill completes (`#53410` `[IMPORTANT] #4`,
+        // `[NIT] #6`), strictly respecting the 1-eviction-step-per-tick budget.
+        if kv_tier.is_some() {
+            if !eviction_stepped_this_tick && deferred_captures.is_empty() {
+                if let Some(tier) = kv_tier.as_mut() {
+                    let min_tok = cache.min_tokens().max(1);
+                    let active_prompt_capture = prefills.iter().any(|p| {
+                        !probe::cold(&p.job.probe)
+                            && (!p.plan.points.is_empty()
+                                || !p.pending_points.is_empty()
+                                || (p.resume < p.tokens.len() && p.tokens.len() >= min_tok))
+                    }) || active.iter().chain(&stalled).any(|a| a.pending_prompt_capture.is_some());
+                    let active_turn_capture = active.iter().any(|a| {
+                        !probe::cold(&a.job.probe)
+                            && a.placement.len().saturating_add(1) >= min_tok
+                    });
+                    match tier.step_capture_headroom(
+                        cache,
+                        family,
+                        active_prompt_capture,
+                        active_turn_capture,
+                    ) {
+                        Ok(true) => eviction_stepped_this_tick = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            eviction_stepped_this_tick = true;
+                            tracing::warn!(error = %err, "kv_tier proactive capture headroom eviction failed");
+                        }
+                    }
+                }
+            }
+            flush_pending_prefill_points(
+                kv_tier.as_mut(),
+                family,
+                cache,
+                &mut prefills,
+                &mut eviction_stepped_this_tick,
+                sidecar_turn.as_deref(),
+            )?;
         }
         let mut admitted_any = false;
         if prefills.due(!active.is_empty()) {
@@ -3489,7 +4150,16 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 Err(anyhow::anyhow!("client went away"))
                             }).collect();
                         }
-                        return prefill_group(engine, family, cache, selector, group, neural);
+                        return prefill_group_with_kv_tier(
+                            engine,
+                            family,
+                            cache,
+                            kv_tier.as_mut(),
+                            &mut eviction_stepped_this_tick,
+                            selector,
+                            group,
+                            neural,
+                        );
                     }
                     group.iter_mut().map(|p| {
                 if p.job.events.is_closed() {
@@ -3580,7 +4250,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 p.commit_chunk(end, outcome)?;
                 probe::prefill_step(&p.job.probe, count);
                 p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
-                finish_point(engine, family, cache, p, neural)?;
+                finish_point(engine, family, cache, kv_tier.as_mut(), &mut eviction_stepped_this_tick, p, neural)?;
                 Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
                     }).collect()
                 });
@@ -3605,7 +4275,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     if p.failure == PrefillFailure::Evicted {
                         engine.abort_admit(placement.slot());
                     }
-                    p.retire(family, cache, &mut free_slots, geometry.family, &error, || engine.cancel(&placement));
+                    if let Some(deferred) = p.retire(family, cache, kv_tier.as_mut(), &mut eviction_stepped_this_tick, &mut next_deferred_capture_id, &mut free_slots, geometry.family, &error, || engine.cancel(&placement)) {
+                        deferred_captures.push_back(deferred);
+                    }
                     accepted_events.retire(&p.job.events);
                     if failed_step && terminal_error.is_none() && engine.require_live().is_err() {
                         terminal_error = Some(error);
@@ -3644,25 +4316,50 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         request_id = p.job.prefill_timing.as_deref().map(|t| tracing::field::display(t.request_id())), "prefill");
                     engine.log_table_stats("prefill");
                 }
+                for point in p.pending_points.drain(..) {
+                    cache.note_capture_skip();
+                    if let Some(tier) = kv_tier.as_mut() {
+                        tier.record_prompt_capture_skipped_blocked();
+                    }
+                    tracing::warn!(
+                        point,
+                        "deferred prefill checkpoint snapshot dropped at end of prefill while kv_tier eviction remained in progress"
+                    );
+                }
                 // The prompt snapshot, taken once the first token is out (it only enqueues copies).
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
                 let mut turn_closed_error: Option<anyhow::Error> = None;
+                let mut prompt_capture_blocked = false;
                 let mut retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, placement: &B::Placement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
                         match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
                             Ok(_sidecar) => {
                                 let capture_blocked = kv_tier.as_mut().is_some_and(|tier| {
-                                    matches!(
-                                        tier.ensure_capture_room(cache, family, SnapshotKind::Prompt),
-                                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
+                                    !try_ensure_capture_room(
+                                        tier,
+                                        cache,
+                                        family,
+                                        SnapshotKind::Prompt,
+                                        &mut eviction_stepped_this_tick,
                                     )
                                 });
-                                if !capture_blocked {
+                                if capture_blocked {
+                                    prompt_capture_blocked = true;
+                                } else {
                                     cache.capture_session(session.clone());
-                                    if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, prompt, &spans, placement,
-                                        After::from_logits(logits, true)) {
+                                    if let Err(error) = capture_with_kv_tier_drop_tracking(
+                                        cache,
+                                        family,
+                                        kv_tier.as_mut(),
+                                        SnapshotKind::Prompt,
+                                        false,
+                                        prompt,
+                                        &spans,
+                                        placement,
+                                        After::from_logits(logits, true),
+                                    ) {
                                         tracing::warn!("prompt snapshot not retained: {error:#}");
                                     }
                                 }
@@ -3682,7 +4379,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         history: p.tokens,
                         output: Output::for_family(geometry.family, snapshot)?,
                         job: p.job, constraint: p.constraint, placement: p.placement, draft: p.seq,
-                        proposed: 0, accepted: 0, cycles: 0, turn: None,
+                        proposed: 0, accepted: 0, cycles: 0, turn: None, pending_prompt_capture: None,
                         capacity: p.capacity, lease: p.lease, next: 0, generated: 0, started: Instant::now(), id: p.id,
                         ticket: p.ticket,
                         loop_abort,
@@ -3699,9 +4396,41 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         if request.emit_first(|placement| retain_prompt(cache, placement), &mut requests, &mut generated_total) {
                             accepted_events.retire(&request.job.events);
                             if turn_closed_error.is_none() {
-                                release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                                let deferred = prompt_capture_blocked
+                                    .then(|| {
+                                        let (rows, logits) = (prompt.clone()?, logits.as_deref()?);
+                                        let id = next_deferred_capture_id;
+                                        next_deferred_capture_id = next_deferred_capture_id.saturating_add(1);
+                                        Some(DeferredKvTierCapture {
+                                            id,
+                                            kind: SnapshotKind::Prompt,
+                                            park: false,
+                                            rows,
+                                            spans: spans.clone(),
+                                            after: After::from_logits(logits, true),
+                                            session: session.clone(),
+                                            placement: request.placement.clone(),
+                                            generated: 0,
+                                        })
+                                    })
+                                    .flatten();
+                                if let Some(deferred) = deferred {
+                                    deferred_captures.push_back(deferred);
+                                } else {
+                                    release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                                }
                             }
                         } else {
+                            if prompt_capture_blocked {
+                                if let (Some(rows), Some(logits)) = (prompt.clone(), logits.as_deref()) {
+                                    request.pending_prompt_capture = Some(PendingPromptCapture {
+                                        rows,
+                                        spans: spans.clone(),
+                                        after: After::from_logits(logits, true),
+                                        session: session.clone(),
+                                    });
+                                }
+                            }
                             active.push(request);
                             admitted_any = true;
                         }
@@ -3711,6 +4440,13 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         let _ = job_events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
                         accepted_events.retire(&job_events);
                         retain_prompt(cache, &placement);
+                        if prompt_capture_blocked {
+                            cache.note_capture_skip();
+                            if let Some(tier) = kv_tier.as_mut() {
+                                tier.record_prompt_capture_skipped_blocked();
+                            }
+                            tracing::warn!("prompt snapshot skipped on admission error while kv_tier eviction was in progress");
+                        }
                         if turn_closed_error.is_none() {
                             release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                         }
@@ -3728,46 +4464,128 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             engine.poll_elastic_vmm(cache, family)?;
             engine.on_active_requests_changed(active.len() + stalled.len() + prefills.len());
         }
-        let holding: Vec<Holding<'_>> = prefills
-            .iter()
-            .map(|p| Holding { lease: p.lease, pages: p.placement.units(), draft: family.draft_demand(&p.placement) })
-            .chain(in_flight_restores.values().map(|r| Holding {
-                lease: r.lease,
-                pages: &r.card_pages,
-                draft: family.draft_demand(&r.placement),
-            }))
-            .collect();
         // Ended requests (early termination, the deadlock break, closed stalls) release their
         // pages inside the round, before anything is granted. Reap closed stalls BEFORE the
         // KV tiering growth estimate so departed clients never add phantom growth or hide free
-        // pages (Review #5381 N2).
-        let mut end_decoding = |cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, mut request: Active<'_, B::Placement, B::Draft>| {
-            if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            let closed = request.job.events.is_closed();
-            cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::KvPressure }, request.generated);
-            if !closed { let _ = request.finish(InferenceFinishReason::Length); }
-            accepted_events.retire(&request.job.events);
-            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
-            release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
-        };
-        if kv_tier.is_some() {
-            Reserve::reap_closed_stalled(cache, &mut stalled, &mut end_decoding);
-        }
-        if let Some(tier) = kv_tier.as_mut() {
-            let growth_halves = reserve.pending_growth_halves(cache, family, &active, &stalled, &holding);
-            let free_h = cache.pool().free_halves();
-            if growth_halves[0] > free_h[0] || growth_halves[1] > free_h[1] {
-                let _ = tier.ensure_free_halves(cache, family, growth_halves, None);
-            }
-        }
+        // pages (Review #5381 N2). Include `deferred_captures` as holders so `KvReserve::round`
+        // never deadlock-breaks a live request while a deferred capture holds pages; if all live
+        // work stalls under genuine pressure, drop the oldest deferred capture and retry
+        // immediately (`#53410` `[BLOCKER] #1`). While a KV-tier eviction is actively vaulting to
+        // satisfy growth, defer unvaulted card eviction in `make_room_for` so a growing request
+        // never drops the snapshot currently being vaulted (`#53410` `[IMPORTANT] #2`).
         let stalled_ids: Vec<_> = stalled.iter().map(|a| a.id).collect();
-        reserve.round(cache, family, &mut active, &mut stalled, &holding, &mut end_decoding)?;
-        drop(holding);
+        let page_rows = cache.pool().page_rows();
+        let deferred_growth_for_kv_tier = loop {
+            let holding: Vec<Holding<'_>> = prefills
+                .iter()
+                .map(|p| Holding { lease: p.lease, pages: p.placement.units(), draft: family.draft_demand(&p.placement) })
+                .chain(in_flight_restores.values().map(|r| Holding {
+                    lease: r.lease,
+                    pages: &r.card_pages,
+                    draft: family.draft_demand(&r.placement),
+                }))
+                .chain(deferred_captures.iter().filter(|c| !c.placement.units().is_empty()).map(|c| {
+                    let pages = c.placement.units();
+                    Holding {
+                        lease: Lease::finished(pages.len().saturating_mul(page_rows)),
+                        pages,
+                        draft: family.draft_demand(&c.placement),
+                    }
+                }))
+                .collect();
+            let mut dropped_pending_prompts = 0u64;
+            let mut end_decoding = |cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, mut request: Active<'_, B::Placement, B::Draft>| {
+                if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
+                let closed = request.job.events.is_closed();
+                if request.pending_prompt_capture.is_some() {
+                    dropped_pending_prompts = dropped_pending_prompts.saturating_add(1);
+                }
+                drop_pending_prompt_capture_on_retire(
+                    cache,
+                    None,
+                    &mut request,
+                    if closed { "stream_closed" } else { "kv_pressure" },
+                );
+                cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::KvPressure }, request.generated);
+                if !closed { let _ = request.finish(InferenceFinishReason::Length); }
+                accepted_events.retire(&request.job.events);
+                crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
+                release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            };
+            if kv_tier.is_some() {
+                Reserve::reap_closed_stalled(cache, &mut stalled, &mut end_decoding);
+            }
+            let mut defer_card_eviction = false;
+            if let Some(tier) = kv_tier.as_mut() {
+                let growth_halves = reserve.pending_growth_halves(cache, family, &active, &stalled, &holding);
+                let free_h = cache.pool().free_halves();
+                if growth_halves[0] > free_h[0] || growth_halves[1] > free_h[1] {
+                    let evict_res = if eviction_stepped_this_tick {
+                        None
+                    } else {
+                        let res = tier.ensure_free_halves_step(cache, family, growth_halves, None);
+                        if !matches!(res, Ok(crate::shared::kv_paging::EvictStepResult::NoEvictableVictim)) {
+                            eviction_stepped_this_tick = true;
+                        }
+                        Some(res)
+                    };
+                    let free_after = cache.pool().free_halves();
+                    let still_short = growth_halves[0] > free_after[0] || growth_halves[1] > free_after[1];
+                    if still_short {
+                        defer_card_eviction = match evict_res {
+                            Some(Ok(crate::shared::kv_paging::EvictStepResult::InProgress)) => true,
+                            Some(_) => tier.coordinator().active_eviction().is_some(),
+                            None => {
+                                tier.coordinator().active_eviction().is_some()
+                                    || cache.freeing_victim_snapshot(None).is_some()
+                            }
+                        };
+                    }
+                }
+            }
+            // A cancelled restore keeps its card pages until its copies have landed. They come back
+            // by themselves, so a round in which everybody waits for them is not a deadlock.
+            defer_card_eviction |= kv_tier
+                .as_ref()
+                .is_some_and(|t| t.coordinator().pending_cleanup_holding_card_pages_count() > 0);
+            cache.set_kv_tier_defer_card_eviction(defer_card_eviction);
+            let round_res = reserve.round(cache, family, &mut active, &mut stalled, &holding, &mut end_decoding);
+            cache.set_kv_tier_defer_card_eviction(false);
+            drop(holding);
+            if let Some(tier) = kv_tier.as_mut() {
+                for _ in 0..dropped_pending_prompts {
+                    tier.record_prompt_capture_skipped_blocked();
+                }
+            }
+            round_res?;
+            if !defer_card_eviction
+                && active.is_empty()
+                && !stalled.is_empty()
+                && prefills.is_empty()
+                && in_flight_restores.is_empty()
+                && !deferred_captures.is_empty()
+            {
+                if drop_oldest_deferred_capture_for_pressure(
+                    kv_tier.as_mut(),
+                    engine,
+                    &geometry,
+                    family,
+                    cache,
+                    &mut deferred_captures,
+                    &mut free_slots,
+                ) {
+                    continue;
+                }
+            }
+            break defer_card_eviction && active.is_empty() && !stalled.is_empty();
+        };
         if active.is_empty() {
             if channel_closed
                 && stalled.is_empty()
                 && prefills.is_empty()
                 && in_flight_restores.is_empty()
+                && deferred_captures.is_empty()
+                && deferred_capture_waiters.is_empty()
                 && media.is_empty()
                 && kv_waiter.len() == 0
                 && followers.is_empty()
@@ -3775,8 +4593,35 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             {
                 return Ok(());
             }
+            if deferred_growth_for_kv_tier {
+                if kv_tier.as_ref().is_some_and(|t| t.has_parked_driver_work()) {
+                    if let Some(wake) = kv_tier_wakeup.as_ref() {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                _ = wake.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                            }
+                        });
+                    }
+                }
+                continue;
+            }
+            if kv_waiter.len() > 0
+                && kv_waiter.retry_due(
+                    cache.pool().admission_free(),
+                    cache.pool().release_epoch(),
+                    !stalled.is_empty()
+                        || !prefills.is_empty()
+                        || !in_flight_restores.is_empty()
+                        || !deferred_captures.is_empty()
+                        || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work()),
+                )
+            {
+                continue;
+            }
             if let Some(wake) = kv_tier_wakeup.as_ref().filter(|_| {
                 !in_flight_restores.is_empty()
+                    || !deferred_captures.is_empty()
                     || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work())
             }) {
                 runtime.block_on(async {
@@ -3818,6 +4663,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 .any(|&p| tier.coordinator().fences().is_quarantined(p, u64::from(cache.pool().generation(p))));
                             if references_bad {
                                 let mut bad = active.remove(idx);
+                                drop_pending_prompt_capture_on_retire(
+                                    cache,
+                                    Some(tier),
+                                    &mut bad,
+                                    "frame_quarantined",
+                                );
                                 cache.note_unmarked_turn(UnmarkedTurn::DecodeError, bad.generated);
                                 if let Some(shared) = shared.as_mut() { shared.release(bad.ticket.id()); }
                                 let _ = bad.job.events.send(Err(NativeFailure::Worker(format!(
@@ -3884,6 +4735,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 continue;
             }
             let mut request = active.remove(index);
+            drop_pending_prompt_capture_on_retire(
+                cache,
+                kv_tier.as_mut(),
+                &mut request,
+                "request_complete",
+            );
             accepted_events.retire(&request.job.events);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
@@ -3896,23 +4753,55 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 experts_s = phases[1], "request complete");
             engine.log_table_stats("decode");
             (lane.steps, lane.verify_s, lane.timing) = (0, 0.0, DraftTiming::default());
-            if let Some(row) = &request.turn {
+            let mut deferred_turn_capture: Option<DeferredKvTierCapture<B::Placement>> = None;
+            if let Some(row) = request.turn.take() {
                 // The conversation so far: every committed row (the last token is not in it).
                 let rows = &request.keyed_history[..request.placement.len()];
                 let spans = request.placement.spans();
                 let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                 let capture_blocked = kv_tier.as_mut().is_some_and(|tier| {
-                    matches!(
-                        tier.ensure_capture_room(cache, family, SnapshotKind::Turn),
-                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
+                    !try_ensure_capture_room(
+                        tier,
+                        cache,
+                        family,
+                        SnapshotKind::Turn,
+                        &mut eviction_stepped_this_tick,
                     )
                 });
                 if capture_blocked {
-                    cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated);
+                    let rows_vec = rows.to_vec();
+                    let spans_vec = spans.to_vec();
+                    let session = request.ticket.session();
+                    let generated = request.generated;
+                    if let Err(error) = request.keep_reply(&tokenizer) {
+                        tracing::warn!("reply tokens not kept: {error:#}");
+                    }
+                    let id = next_deferred_capture_id;
+                    next_deferred_capture_id = next_deferred_capture_id.saturating_add(1);
+                    deferred_turn_capture = Some(DeferredKvTierCapture {
+                        id,
+                        kind: SnapshotKind::Turn,
+                        park: false,
+                        rows: rows_vec,
+                        spans: spans_vec,
+                        after: After::from_logits(&row, true),
+                        session,
+                        placement: request.placement.clone(),
+                        generated,
+                    });
                 } else {
                     cache.capture_session(request.ticket.session());
-                    match cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
-                        After::from_logits(row, true)) {
+                    match capture_with_kv_tier_drop_tracking(
+                        cache,
+                        family,
+                        kv_tier.as_mut(),
+                        SnapshotKind::Turn,
+                        false,
+                        rows,
+                        spans,
+                        &request.placement,
+                        After::from_logits(&row, true),
+                    ) {
                         Ok(true) => tracing::debug!(frontier = rows.len(), generated = request.generated, "turn snapshot retained"),
                         Ok(false) => cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated),
                         Err(error) => {
@@ -3920,12 +4809,16 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             tracing::warn!("turn snapshot not retained: {error:#}");
                         }
                     }
-                }
-                if let Err(error) = request.keep_reply(&tokenizer) {
-                    tracing::warn!("reply tokens not kept: {error:#}");
+                    if let Err(error) = request.keep_reply(&tokenizer) {
+                        tracing::warn!("reply tokens not kept: {error:#}");
+                    }
                 }
             }
-            release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            if let Some(deferred) = deferred_turn_capture {
+                deferred_captures.push_back(deferred);
+            } else {
+                release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            }
         }
         cache.tick();
         if kv_tier.is_some() {
@@ -3940,13 +4833,18 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 media,
                 &mut prefills,
                 &mut in_flight_restores,
+                &mut deferred_captures,
                 &mut free_slots,
                 &mut accepted_events,
                 &mut admissions,
+                false,
+                &mut eviction_stepped_this_tick,
                 sidecar_turn.as_deref(),
             )?;
         }
-        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty()
+        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty()
+            && in_flight_restores.is_empty() && deferred_captures.is_empty()
+            && deferred_capture_waiters.is_empty()
             && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
         if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],
             Instant::now()) {
@@ -3954,7 +4852,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 &reserve, stalled.len(), kv_tier.as_ref(), idle, |s, idle| engine.extend_stats(s, idle));
         }
         console::gauges(|| console::Gauges::prefix_cache(cache, active.len() + stalled.len(), prefills.len(),
-            receive.len() + kv_waiter.len() + followers.len()));
+            receive.len() + kv_waiter.len() + followers.len() + deferred_capture_waiters.len()));
         let elapsed = cycle.elapsed();
         if !console::is_sidecar_scope() {
             crate::shared::phase_stats::GLOBAL.record_decode_call(elapsed.as_nanos() as u64, prefill_waiting, members);
@@ -3972,6 +4870,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             cache,
             family,
             &mut in_flight_restores,
+            &mut deferred_captures,
             &mut accepted_events,
         );
         if let Err(error) = &kv_tier_shutdown {
@@ -4562,6 +5461,7 @@ mod failed_release_tests {
         marks: RefCell<std::collections::BTreeMap<MarkSlot, u64>>,
         live: Cell<Option<(i32, u64)>>,
         restores: Cell<usize>,
+        restored_context: RefCell<Option<(Vec<u32>, Vec<cuteafd_core::MediaSpan>)>>,
     }
     impl PrefixFamily for Queued {
         type Placement = Placed;
@@ -4581,6 +5481,17 @@ mod failed_release_tests {
             assert_eq!(slot, placement.slot);
             self.marks.borrow_mut().insert(mark, value);
             Ok(())
+        }
+        fn restore_with(&self, mark: Option<&cuteafd_engine::prefix::Mark>, _: Option<&()>,
+            placement: &mut Placed, plan: &cuteafd_engine::prefix::RestorePlan,
+            context: &cuteafd_engine::prefix::RestoreContext<'_>) -> Result<(), BoxError> {
+            self.restored_context.replace(Some((context.native_tokens.to_vec(), context.media.to_vec())));
+            let slot = match mark {
+                Some(cuteafd_engine::prefix::Mark::Slot(slot)) => Some(*slot),
+                Some(_) => return Err("test requires arena marks".into()),
+                None => None,
+            };
+            self.restore(slot, placement, plan.resume())
         }
         fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placed, _: usize) -> Result<(), BoxError> {
             if let Some(mark) = mark {
@@ -4609,6 +5520,49 @@ mod failed_release_tests {
         let placement = cache.admit_cold(family, 64, 64, |pages| Placed { pages, slot: 7 })
             .unwrap().placement;
         (cache, placement)
+    }
+
+    #[test]
+    fn admission_looks_up_media_keys_but_restores_native_prefill_ids() -> Result<()> {
+        let family = Queued::default();
+        family.mark_bytes.set(8);
+        let mut cache = PrefixCache::<StubCopyEngine>::new(family.layout(), PrefixConfig {
+            entries: 1, mark_slots: 1, keep_logits: false, min_tokens: 0,
+        }, None)?;
+        let (job, _rx) = testing::native_request("image", 1);
+        let tokens: Vec<u32> = (0..80).collect();
+        let span = cuteafd_core::MediaSpan { start: 60, len: 3, key: cuteafd_core::ImageKey([9; 32]).into() };
+        let keys = MediaKeys::new(&tokens, 128, &[span])?;
+        let prompt = Prompt { job, tokens, keys };
+        assert_ne!(prompt.keys.tokens()[60], prompt.tokens[60]);
+        let build = |pages| Placed { pages, slot: 0 };
+        let original = prompt.admit_prefix(&mut cache, &family, 64, 64, true, None, build)?.placement;
+        family.live.set(Some((0, 42)));
+        assert!(cache.capture_media(&family, SnapshotKind::Prompt, &prompt.keys.tokens()[..64],
+            prompt.keys.spans(), &original, After::default())?);
+        cache.release(&family, &original.pages)?;
+        let compatible = |_: &(), end: usize| end == 64;
+        for filter in [None, Some(&compatible as &dyn Fn(&(), usize) -> bool)] {
+            let hit = prompt.admit_prefix(&mut cache, &family, 72, 80, false, filter, build)?;
+            assert_eq!(hit.resume, 64);
+            let (native, spans) = family.restored_context.take().unwrap();
+            assert_eq!(native, prompt.tokens[..72]);
+            assert_eq!(spans, [span]);
+            cache.release(&family, &hit.placement.pages)?;
+        }
+        assert!(prompt.admit_prefix(&mut cache, &family, 61, 80, false, None, build).is_err());
+        // A failed mark restore must discard the partial binding and retry
+        // cold on the same slot, preserving the image layout for encoding.
+        family.marks.borrow_mut().clear();
+        let mut binds = 0;
+        let cold = prompt.admit_prefix(&mut cache, &family, 72, 80, false, None, |pages| {
+            binds += 1;
+            build(pages)
+        })?;
+        assert_eq!((binds, cold.resume, cold.placement.slot), (2, 0, 0));
+        assert_eq!(family.restored_context.take().unwrap().1, [span]);
+        cache.release(&family, &cold.placement.pages)?;
+        Ok(())
     }
 
     #[test]
@@ -5923,7 +6877,7 @@ mod loop_abort_tests {
             job,
             history: Vec::new(), keyed_history: Vec::new(), constraint: None,
             placement: TestPlacement::default(), draft: TestDraft,
-            proposed: 0, accepted: 0, cycles: 0, turn: None, capacity: usize::MAX,
+            proposed: 0, accepted: 0, cycles: 0, turn: None, pending_prompt_capture: None, capacity: usize::MAX,
             lease: test_lease(max_tokens), next: 0,
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: 1,
@@ -6489,7 +7443,7 @@ mod probed_decode_tests {
             cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 1_000_000).unwrap(), 1)
             .lease(0, 64, 1, usize::MAX).unwrap();
         (Active { job, history: vec![1; 4], keyed_history: vec![1; 4], constraint: None,
-            placement: Placed { len: 4, slot, pages: vec![0] }, draft: Draft, proposed: 0, accepted: 0, cycles: 0, turn: None,
+            placement: Placed { len: 4, slot, pages: vec![0] }, draft: Draft, proposed: 0, accepted: 0, cycles: 0, turn: None, pending_prompt_capture: None,
             capacity: 256, lease, next: 1,
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: slot as u64,
@@ -6569,7 +7523,7 @@ mod probed_decode_tests {
         let plan = cuteafd_engine::prefix::plan_shared_points(0, tokens.len(), |_| 512, &[], Some(point),
             0, 64, Default::default(), &[]);
         queue.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 0, resume: 0,
-            plan, chunks: 0, failure: PrefillFailure::Local, placement: active.placement,
+            plan, pending_points: Vec::new(), chunks: 0, failure: PrefillFailure::Local, placement: active.placement,
             capacity: active.capacity, lease: active.lease, seq: Draft,
             logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
             busy: 0.0, phases: [0.0; 2], id: 7, ticket: active.ticket });
@@ -6585,7 +7539,7 @@ mod probed_decode_tests {
         let mut receive = 1usize..6;
         let mut followers = Vec::new();
         loop {
-            match poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2) {
+            match poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 2) {
                 AdmissionPoll::Blocked => break,
                 AdmissionPoll::Ready(_) => panic!("producer has not reached its capture"),
                 AdmissionPoll::Empty => {
@@ -6595,10 +7549,10 @@ mod probed_decode_tests {
             }
         }
         assert_eq!(receive.len(), 3);
-        assert!(matches!(poll_admission(AdmissionPoll::Ready(9), &mut followers, &queue, 2),
+        assert!(matches!(poll_admission(AdmissionPoll::Ready(9), &mut followers, &queue, 0, 2),
             AdmissionPoll::Ready(9)));
         queue.iter_mut().next().unwrap().done = point;
-        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2),
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 2),
             AdmissionPoll::Ready(1)));
         // A matching producer is again live. Whether capture succeeded (warm
         // despite stale resume 0) or failed (cold), sibling 2 must not requeue.
@@ -6606,10 +7560,27 @@ mod probed_decode_tests {
         p.id = 10;
         p.done = 0;
         assert_eq!(shared_producer(&queue, &sibling, point, 0), Some(10));
-        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1),
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 1),
             AdmissionPoll::Ready(2)));
         assert!(followers.is_empty());
         assert_eq!(receive.next(), Some(3));
+        // Deferred-capture waiters also count toward `remaining` (`#53988` `[NIT] 4`, OCR `#5593` #3):
+        // when `followers.len() + deferred_waiters >= remaining`, polling stops cleanly (`Blocked`),
+        // while `deferred_waiters < remaining` allows unrelated input to keep admitting non-HOL.
+        assert!(matches!(
+            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2),
+            AdmissionPoll::Empty
+        ));
+        assert!(matches!(
+            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2, 2),
+            AdmissionPoll::Blocked
+        ));
+        followers.push(Follower { producer: 10, point, ready: 99 });
+        assert!(matches!(
+            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2),
+            AdmissionPoll::Blocked
+        ));
+        followers.clear();
         queue.iter_mut().next().unwrap().id = 7;
         let mut waiting = vec![Follower { producer: 7, point, ready: 1 },
             Follower { producer: 8, point, ready: 2 }, Follower { producer: 7, point, ready: 3 }];
@@ -6649,7 +7620,7 @@ mod probed_decode_tests {
             let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
             let points = if slot == 0 { vec![(0, 64)] } else { vec![] };
             group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 0, resume: 0,
-                plan: PointPlan { chunks: vec![64, 72], points }, chunks: 0, failure: PrefillFailure::Local,
+                plan: PointPlan { chunks: vec![64, 72], points }, pending_points: Vec::new(), chunks: 0, failure: PrefillFailure::Local,
                 placement, capacity: active.capacity, lease: active.lease, seq: Draft,
                 logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
                 busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
@@ -6693,7 +7664,7 @@ mod probed_decode_tests {
                 let placement = cache.admit_cold(&family, 64, 64, |pages| Placed { pages, len: 4, slot })?.placement;
                 let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
                 group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
-                    plan: PointPlan { chunks: vec![64], points: vec![] }, chunks: 0, failure: PrefillFailure::Local,
+                    plan: PointPlan { chunks: vec![64], points: vec![] }, pending_points: Vec::new(), chunks: 0, failure: PrefillFailure::Local,
                     placement, capacity: active.capacity, lease: active.lease, seq: Draft,
                     logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
                     busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
@@ -6712,9 +7683,11 @@ mod probed_decode_tests {
                 assert!(outcomes[1].is_err());
                 assert!(outcomes[2].is_ok());
             }
+            let mut stepped = false;
+            let mut next_deferred_id = 1;
             for (member, outcome) in group.iter_mut().zip(outcomes) {
                 if let Err(error) = outcome {
-                    member.retire(&family, &mut cache, &mut slots, "fixture", &error, || Ok(()));
+                    member.retire(&family, &mut cache, None, &mut stepped, &mut next_deferred_id, &mut slots, "fixture", &error, || Ok(()));
                 }
             }
             if failed {
@@ -6749,7 +7722,7 @@ mod probed_decode_tests {
             let placement = Placed { pages: vec![], len: 4, slot: slot as i32 };
             let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
             queue.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
-                plan: PointPlan { chunks, points: vec![] }, chunks: 0, failure: PrefillFailure::Local,
+                plan: PointPlan { chunks, points: vec![] }, pending_points: Vec::new(), chunks: 0, failure: PrefillFailure::Local,
                 placement, capacity: active.capacity, lease: active.lease, seq: Draft,
                 logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
                 busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
@@ -9638,7 +10611,7 @@ mod probed_decode_tests {
         assert_eq!(backend2.abort_calls.get(), 1, "failed admission must call abort_admit exactly once");
         assert_eq!(backend2.free_rings.borrow().len(), 2, "abort_admit must return the prepared ring slot");
 
-        // Phase C: restore failure inside `cache.admit_media` falls back to `admit_cold` with the SAME prepared ring
+        // Phase C: restore failure inside `Prompt::admit_prefix` falls back to `admit_cold` with the SAME prepared ring
         // (`placement` called twice for one `prepare_admit`, zero ring leak, empty ring after fallback!).
         let (tx3, rx3) = mpsc::channel(8);
         let events3 = Rc::new(RefCell::new(Vec::new()));
@@ -10410,6 +11383,7 @@ mod probed_decode_tests {
                     output: Output::for_family("qwen4", dir.path())?,
                     generated: 0, started: Instant::now(), id: slot as u64 + 1,
                     ticket: console::Ticket::new(slot as u64 + 1, 0, None), loop_abort, looped: false,
+                    pending_prompt_capture: None,
                 });
                 receivers.push(rx);
             }

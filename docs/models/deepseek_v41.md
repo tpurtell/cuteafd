@@ -150,7 +150,7 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   plane. A checkpoint with an EXL3 head runs it as stored. Single RTX, vocabulary-row-split dual RTX and required push loading
   are supported. The transient BF16 source is retired before graphs; one
   target arena per GPU retains the packed planes. Compared with `all`, the
-  retained head costs another 300.214 MiB total, or 150.107 MiB per dual-RTX
+  retained head costs about 303.91 MiB more in total, or 151.96 MiB per dual-RTX
   GPU. Explicit `all` uses one shared E4M3 copy for target and dSpark (FP32
   scales per row and 128-wide K block); `off` keeps BF16; `draft` retains BF16
   plus E4M3 and remains mounted-load only ([#1572](https://github.com/tpurtell/cuteafd/issues/1572)).

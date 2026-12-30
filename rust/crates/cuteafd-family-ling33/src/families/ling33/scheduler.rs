@@ -242,6 +242,7 @@ pub struct Backend<'a, M, X> {
     spark_kv_tier: RefCell<crate::shared::prefix::SparkKvTierSlot>,
     spark_kv_topology: String,
     host_quota_bytes: u64,
+    explicit_host_budget: bool,
 }
 
 impl<M, X> Drop for Backend<'_, M, X> {
@@ -268,7 +269,7 @@ impl<'a, M, X> Backend<'a, M, X> {
         Self { host: RefCell::new(host), drafter: None, engine, table: Rc::new(RefCell::new(table)), media, snapshots, sizes, memory, marks: RefCell::default(),
             packing, pending: Cell::new(0), profile: RefCell::default(), failed: Cell::new(false),
             spark_kv_tier: RefCell::new(crate::shared::prefix::SparkKvTierSlot::Unadmitted),
-            spark_kv_topology: String::new(), host_quota_bytes: 0 }
+            spark_kv_topology: String::new(), host_quota_bytes: 0, explicit_host_budget: false }
     }
 
     /// Attaches the admitted `#1519` Spark KV-tiering spec and coordinator host prefix quota
@@ -279,10 +280,12 @@ impl<'a, M, X> Backend<'a, M, X> {
         spec: crate::shared::prefix::SparkKvTierSpec,
         topology: String,
         host_quota_bytes: u64,
+        explicit_host_budget: bool,
     ) -> Self {
         self.spark_kv_tier = RefCell::new(crate::shared::prefix::SparkKvTierSlot::Ready(spec));
         self.spark_kv_topology = topology;
         self.host_quota_bytes = host_quota_bytes;
+        self.explicit_host_budget = explicit_host_budget;
         self
     }
 
@@ -620,6 +623,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
                 library: self.library(),
                 fallback_ddr5,
                 mark_host_ddr5,
+                explicit_host_budget: self.explicit_host_budget,
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,

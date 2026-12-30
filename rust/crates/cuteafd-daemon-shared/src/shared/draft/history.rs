@@ -237,6 +237,7 @@ impl Policy {
             let rows: usize = outcomes.iter().map(|o| o.proposed + 1).sum();
             let context = if timing.context.is_empty() { 0 } else { timing.context.iter().sum::<usize>() / timing.context.len() };
             self.history.observe_cost(context, rows, timing.round_us as f64 / 1e6);
+            self.history.observe_pass(outcomes, timing.round_us as f64 / 1e6);
             for (outcome, &start) in outcomes.iter().zip(&timing.context) {
                 self.contexts.insert(outcome.id, start + outcome.accepted + 1);
             }

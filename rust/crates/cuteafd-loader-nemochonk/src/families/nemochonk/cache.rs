@@ -87,7 +87,8 @@ fn checked_gqa_row_int_record_bytes(
 
 /// Whole DSA owner of logical block `block_idx` on `ranks` coordinator GPUs:
 /// alternating by DSA ordinal so rank 0 and rank 1 hold balanced `4/4` (Nano)
-/// or `6/6` (Flash) DSA layers with zero replicated KV.
+/// or `6/6` (Flash) DSA layers with zero replicated KV. The first `cfg.dsa_moved` layers of
+/// rank 1 sit on rank 0 instead (#1634).
 pub fn dsa_owner(cfg: &NemoChonkConfig, block_idx: usize, ranks: usize) -> Option<usize> {
     let block = cfg.blocks.get(block_idx)?;
     let BlockMixer::Dsa { indexer_source_block, .. } = block.mixer else {
@@ -98,7 +99,21 @@ pub fn dsa_owner(cfg: &NemoChonkConfig, block_idx: usize, ranks: usize) -> Optio
         .iter()
         .filter(|b| b.has_indexer())
         .count();
-    Some(ordinal % ranks.max(1))
+    let owner = ordinal % ranks.max(1);
+    Some(if owner == 1 && ordinal / 2 < cfg.dsa_moved { 0 } else { owner })
+}
+
+/// The attention splits a placement may choose from: the balanced one first, then one more layer moved to
+/// card 0 each time while card 1 keeps at least one. Without `movable` only the balanced one.
+pub fn dsa_splits(cfg: &NemoChonkConfig, movable: bool) -> Vec<NemoChonkConfig> {
+    let on_card1 = cfg.blocks.iter().filter(|b| b.has_indexer()).count() / 2;
+    let most = if movable { on_card1.saturating_sub(1) } else { 0 };
+    (0..=most).map(|dsa_moved| NemoChonkConfig { dsa_moved, ..cfg.clone() }).collect()
+}
+
+/// Whole DSA layers on each of two cards.
+pub fn dsa_layers_per_card(cfg: &NemoChonkConfig) -> [usize; 2] {
+    [0, 1].map(|rank| cfg.blocks.iter().filter(|b| dsa_owner(cfg, b.block_idx, 2) == Some(rank)).count())
 }
 
 /// Bytes of one DSA trunk KV record (excluding BMS headers and the FP8 indexer key).

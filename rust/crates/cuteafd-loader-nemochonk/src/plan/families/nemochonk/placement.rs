@@ -60,14 +60,15 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
     }
 }
 
-/// Build the header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
+/// Build the header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks, with the drafter when `mtp` is on.
 pub(super) fn inventory(
     model: &Model,
     input: &PlanInput,
+    mtp: bool,
     gpus: usize,
     sparks: usize,
 ) -> Result<recipe::Inventory> {
-    header_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks)
+    header_inventory(model.cfg(), input, mtp, gpus, sparks)
 }
 
 pub fn header_inventory(
@@ -83,6 +84,33 @@ pub fn header_inventory(
         None => CoreNumericsMode::from_checkpoint(cfg, false, checkpoint.core_view())?,
     };
     header_inventory_for(cfg, input, core_mode, mtp, gpus, sparks)
+}
+
+/// The trunk core arena of each card, and the same for every split with attention layers moved to card 0.
+/// Layers move only on two cards without Sparks and beside an MTP drafter (#1634).
+#[allow(clippy::too_many_arguments)]
+fn trunk_arenas(
+    cfg: &NemoChonkConfig,
+    tensors: &[(String, Vec<usize>, u64)],
+    core_mode: CoreNumericsMode,
+    compact_core: &BTreeMap<String, cuteafd_loader_placement::formats::trellis_core::CoreProjection>,
+    fp8_core: &BTreeMap<String, [usize; 2]>,
+    mtp: bool,
+    gpus: usize,
+    sparks: usize,
+) -> Result<(Vec<WeightArenaLayout>, Vec<Vec<WeightArenaLayout>>)> {
+    let mut splits = cache::dsa_splits(cfg, mtp && gpus == 2 && sparks == 0).into_iter().map(|cfg| {
+        (0..gpus)
+            .map(|gpu| {
+                WeightArenaLayout::new(
+                    format!("nemochonk.r{gpu}.weights"),
+                    weights::trunk_core_regions_with_compact(&cfg, tensors, core_mode, gpu, gpus, compact_core, fp8_core)?,
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+    });
+    let balanced = splits.next().context("NemoChonk has no attention split")??;
+    Ok((balanced, splits.collect::<Result<_>>()?))
 }
 
 pub fn header_inventory_for(
@@ -112,22 +140,8 @@ pub fn header_inventory_for(
             catalog.core_mode.label()
         );
         let fp8_core = BTreeMap::new();
-        let targets = (0..gpus)
-            .map(|gpu| {
-                WeightArenaLayout::new(
-                    format!("nemochonk.r{gpu}.weights"),
-                    weights::trunk_core_regions_with_compact(
-                        cfg,
-                        &catalog.exact_tensors,
-                        core_mode,
-                        gpu,
-                        gpus,
-                        &catalog.core_projections,
-                        &fp8_core,
-                    )?,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (targets, moved_targets) =
+            trunk_arenas(cfg, &catalog.exact_tensors, core_mode, &catalog.core_projections, &fp8_core, mtp, gpus, sparks)?;
         let routed = weights::routed_layers_fitq2(cfg, &catalog, view, gpus, sparks)?;
         let routed_backend = catalog.routed_backend();
         let (mtp_arenas, mtp_expert_backend) = if mtp && catalog.has_mtp {
@@ -168,7 +182,7 @@ pub fn header_inventory_for(
         } else {
             (None, catalog.mtp_expert_backend())
         };
-        let vision = catalog.vision_inventory(cfg, &checkpoint.config)?;
+        let vision = catalog.vision_inventory(cfg, view)?;
         return Ok(recipe::Inventory {
             gpus,
             sparks,
@@ -178,6 +192,7 @@ pub fn header_inventory_for(
             compact_core: catalog.core_projections,
             fp8_core,
             targets,
+            moved_targets,
             routed,
             mtp: mtp_arenas,
             vision,
@@ -204,22 +219,7 @@ pub fn header_inventory_for(
     } else {
         BTreeMap::new()
     };
-    let targets = (0..gpus)
-        .map(|gpu| {
-            WeightArenaLayout::new(
-                format!("nemochonk.r{gpu}.weights"),
-                weights::trunk_core_regions_with_compact(
-                    cfg,
-                    &tensors,
-                    core_mode,
-                    gpu,
-                    gpus,
-                    &compact_core,
-                    &fp8_core,
-                )?,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (targets, moved_targets) = trunk_arenas(cfg, &tensors, core_mode, &compact_core, &fp8_core, mtp, gpus, sparks)?;
 
     let moe_sublayers: Vec<usize> = cfg
         .moe_blocks()
@@ -303,6 +303,7 @@ pub fn header_inventory_for(
         compact_core,
         fp8_core,
         targets,
+        moved_targets,
         routed,
         mtp,
         vision,
@@ -320,12 +321,35 @@ pub(super) fn layout(
     match solve(model, input, report, opts, requested) {
         Ok(memory) => memory,
         Err(error) => {
-            report.refuse_placement(
-                format!("NemoChonk placement refused: {error:#}"),
-                "Use more Spark ranks, automatic RTX onboarding, CORE_VIEW=fp8-compact (on checkpoints \
-                 with qscale_weight), a smaller KV format, fewer PREFIX_SLOTS, or a larger --spark-memory-cap.",
-            );
-            empty(vec![format!("{error:#}")])
+            let fits_without_drafter = opts.native_mtp_layers > 0
+                && model.has_mtp()
+                && cuteafd_loader_placement::placement::expert_cache::is_capacity_shortfall(&error)
+                && {
+                    let mut probe_report = report.clone();
+                    let mut without_mtp = opts.clone();
+                    without_mtp.native_mtp_layers = 0;
+                    solve(model, input, &mut probe_report, &mut without_mtp, requested).is_ok()
+                };
+            let (what, how) = if fits_without_drafter {
+                (
+                    format!(
+                        "NemoChonk placement refused: {error:#} \
+                         (fits without the MTP drafter; pass --mtp 0 or SPECULATOR=off)"
+                    ),
+                    "It fits without the MTP drafter: pass --mtp 0 or SPECULATOR=off to serve without it. \
+                     Otherwise use more Spark ranks, automatic RTX onboarding, CORE_VIEW=fp8-compact (on \
+                     checkpoints with qscale_weight), a smaller KV format, fewer PREFIX_SLOTS, or a larger \
+                     --spark-memory-cap.",
+                )
+            } else {
+                (
+                    format!("NemoChonk placement refused: {error:#}"),
+                    "Use more Spark ranks, automatic RTX onboarding, CORE_VIEW=fp8-compact (on checkpoints \
+                     with qscale_weight), a smaller KV format, fewer PREFIX_SLOTS, or a larger --spark-memory-cap.",
+                )
+            };
+            report.refuse_placement(what.clone(), how);
+            empty(vec![what])
         }
     }
 }
@@ -420,7 +444,7 @@ fn solve(
             );
         }
     }
-    let inv = inventory(model, input, gpus, sparks)?;
+    let inv = inventory(model, input, mtp, gpus, sparks)?;
     // What the routed experts decode and prefill in: a FITQ 2.0 checkpoint's automatic parts follow the installed bank.
     let (decode, fitq_prefill) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
         let view = input.checkpoint().view.as_ref().context(
@@ -599,8 +623,14 @@ fn solve(
         partial_expert_cache: None,
         dmabuf_kv: opts.kv_tier.uses_spark(),
     };
-    let (plan, no_onboard, encoder) =
-        recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    let (cfg, inv, (plan, no_onboard, encoder)) = recipe::place_dsa(
+        cfg,
+        &inv,
+        |cfg, inv| recipe::solve(cfg, inv, &settings, budgets.clone()),
+        |(plan, _, encoder)| recipe::dsa_rank(plan, encoder.as_ref()),
+    )
+    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    let cfg = &cfg;
 
     let onboarded = plan
         .decisions
@@ -852,6 +882,9 @@ fn solve(
         },
         "Sizing only: NemoChonk remains Planned until the M4 native serving engine and M2/M4 kernel censuses land (#962).".into(),
     ];
+    if !inv.moved_targets.is_empty() {
+        notes.push(recipe::dsa_split_note(cfg));
+    }
     if let Some(note) = spark_kv_note {
         notes.push(note);
     }
@@ -975,29 +1008,11 @@ pub(super) fn solve_fitq2(
     );
 
     let mtp = opts.native_mtp_layers > 0 && catalog.has_mtp;
-    if mtp && catalog.mtp_has_quantized_pair_proj {
-        anyhow::bail!(
-            "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
-             BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
-        );
-    }
-    if sparks > 0 && catalog.is_ragged {
-        anyhow::bail!(
-            "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported \
-             (scoped to #1615); serve locally on 2x RTX (0 Sparks)"
-        );
-    }
     if opts.expert_swap_boundary.is_enabled() && catalog.is_ragged {
         anyhow::bail!(
             "NemoChonk EXPERT_SWAP_BOUNDARY={} does not yet support ragged FITQ 2.0 checkpoints; \
              use EXPERT_SWAP_BOUNDARY=off",
             opts.expert_swap_boundary
-        );
-    }
-    if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
-        anyhow::bail!(
-            "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616); \
-             pass --vision off or --vision auto"
         );
     }
     if opts.kv_tier.is_enabled() {
@@ -1272,17 +1287,25 @@ pub(super) fn solve_fitq2(
             modes.len(),
         )
     };
-    let admitted = recipe::admit_with_boundary(
+    let (cfg, inv, admitted) = recipe::place_dsa(
         cfg,
-        catalog,
-        ctx.view,
         &inv,
-        settings,
-        budgets,
-        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
-        &swap,
-        rtx_ws_for_rows,
+        |cfg, inv| {
+            recipe::admit_with_boundary(
+                cfg,
+                catalog,
+                ctx.view,
+                inv,
+                settings.clone(),
+                budgets.clone(),
+                cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+                &swap,
+                &rtx_ws_for_rows,
+            )
+        },
+        |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()),
     )?;
+    let cfg = &cfg;
     let plan = admitted.solved;
     let encoder = admitted.encoder;
     let onboarded = admitted.placement.onboard_layers;
@@ -1411,6 +1434,9 @@ pub(super) fn solve_fitq2(
             "0 Sparks: all routed FITQ 2.0 expert blocks resident on coordinator RTX GPU(s)".into()
         },
     ];
+    if !inv.moved_targets.is_empty() {
+        notes.push(recipe::dsa_split_note(cfg));
+    }
     if let Some(cache) = &admitted.partial_expert_cache {
         let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
             format!(

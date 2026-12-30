@@ -656,8 +656,8 @@ fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
 /// RTX tower; Spark candidates need a Spark worker with tower headroom.
 pub fn qwen_encoders(report: &mut PlanReport, options: &LayoutOptions, sparks: &[DeviceLayout], gpus: usize)
     -> Result<qwen4::QwenEncoders> {
-    use cuteafd_loader_plan::plan::encoder::{candidates, encoder_placement, EncoderGpuBudget, EncoderHardware,
-        EncoderKind, EncoderPlacement, EncoderRequest, EncoderSparkBudget};
+    use cuteafd_loader_plan::plan::encoder::{candidates_or_off, EncoderGpuBudget, EncoderHardware,
+        EncoderPlacement, EncoderRequest, EncoderSparkBudget};
     use cuteafd_loader_plan::plan::MediaMode;
     let towers = qwen_towers(report);
     let (weights, scratch) = match towers.vision {
@@ -674,14 +674,7 @@ pub fn qwen_encoders(report: &mut PlanReport, options: &LayoutOptions, sparks: &
             expert_bytes: device.items.iter().filter(|item| item.category == Category::Experts).map(|item| item.bytes).sum(),
             free_bytes: cuteafd_loader_plan::plan::layout::spark_encoder_headroom(device, options.spark_allocation_budget_bytes) }).collect() };
     let request = EncoderRequest { mode: report.vision, weights, scratch, copies: options.vision_replicas };
-    let mut encoders = candidates(&request, &hardware);
-    if report.vision == MediaMode::Auto && weights > 0 {
-        if !encoders.iter().any(|encoder| matches!(encoder.kind, EncoderKind::Rtx { .. })) {
-            encoders.extend(candidates(&EncoderRequest { mode: MediaMode::Rtx(None), weights, scratch,
-                copies: options.vision_replicas }, &hardware));
-        }
-        encoders.push(encoder_placement(MediaMode::Off, &hardware, 0, 0, 1));
-    }
+    let encoders = candidates_or_off(&request, &hardware);
     if encoders.is_empty() && matches!(report.vision, MediaMode::Spark(_)) && sparks.is_empty() {
         anyhow::bail!("vision-only Spark workers are not supported; set VISION=rtx or RTX_EXPERT_LAYERS");
     }

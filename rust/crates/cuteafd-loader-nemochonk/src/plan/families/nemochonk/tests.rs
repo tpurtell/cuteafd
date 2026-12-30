@@ -677,7 +677,7 @@ fn plan_options(gpus: usize, sparks: usize, concurrency: u64, decode_rows: u32) 
 }
 
 #[cfg(test)]
-fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
+fn assert_device_owners_zero_other(report: &PlanReport, label: &str) {
     let mem = report
         .memory_layout
         .as_ref()
@@ -713,6 +713,11 @@ fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
             device.capacity_bytes
         );
     }
+}
+
+#[cfg(test)]
+fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
+    assert_device_owners_zero_other(report, label);
     let ledger = report
         .phase_ledger
         .as_ref()
@@ -820,6 +825,66 @@ fn bms_target_charges_only_owned_layers_and_keeps_native_mtp_separate() {
         let draft = MtpPages::new(&cfg, kv.draft).unwrap().unwrap();
         assert_eq!(total, 8 * (page.stride() as u64 + 132 * PAGE_ROWS) + draft.page_bytes());
     }
+}
+
+#[test]
+fn dsa_layers_move_from_card_1_to_card_0_only_where_asked() {
+    for (params, blocks) in [(nano_params_json(), 8usize), (flash_params_json(), 12)] {
+        let cfg = NemoChonkConfig::from_params(&params).unwrap();
+        let owners = |cfg: &NemoChonkConfig, ranks| -> Vec<usize> {
+            (0..cfg.blocks.len()).filter_map(|b| cache::dsa_owner(cfg, b, ranks)).collect()
+        };
+        assert_eq!(cache::dsa_splits(&cfg, false), [cfg.clone()], "nothing moves unless it may");
+        let balanced: Vec<usize> = (0..blocks).map(|i| i % 2).collect();
+        assert_eq!(owners(&cfg, 2), balanced);
+        let splits = cache::dsa_splits(&cfg, true);
+        assert_eq!(splits.len(), blocks / 2, "card 1 keeps one layer");
+        let total = |cfg: &NemoChonkConfig| (0..2).map(|rank| DsaPages::new(cfg, rank, 2, GqaRowServingLayout::Fp8).unwrap().page_bytes()).sum::<u64>();
+        for (moved, split) in splits.iter().enumerate() {
+            assert_eq!(split.dsa_moved, moved);
+            assert_eq!(cache::dsa_layers_per_card(split), [blocks / 2 + moved, blocks / 2 - moved]);
+            let expected: Vec<usize> = (0..blocks).map(|i| usize::from(i % 2 == 1 && i / 2 >= moved)).collect();
+            assert_eq!(owners(split, 2), expected);
+            assert_eq!(owners(split, 1), vec![0; blocks]);
+            assert_eq!(total(split), total(&cfg));
+        }
+    }
+}
+
+#[test]
+fn placement_picks_the_dsa_split_with_the_largest_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(), &nano_params_json(), &|_, e, full| if e % 2 == 0 { full - 1 } else { full }, true, true, false, &|_| {},
+    );
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let core = crate::families::nemochonk::fitq2::Fitq2Catalog::open(&cfg, &view, 2).unwrap().core_mode;
+    let inventory = |mtp, gpus| super::placement::header_inventory_for(&cfg, &input, core, mtp, gpus, 0).unwrap();
+    assert!(inventory(false, 2).moved_targets.is_empty(), "no drafter, no move");
+    assert!(inventory(true, 1).moved_targets.is_empty(), "one card, no move");
+    let inv = inventory(true, 2);
+    assert_eq!(inv.moved_targets.len(), 3);
+    let bytes = |targets: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout]| [targets[0].bytes(), targets[1].bytes()];
+    let mut before = bytes(&inv.targets);
+    for targets in &inv.moved_targets {
+        let now = bytes(targets);
+        assert!(now[0] > before[0] && now[1] < before[1], "a moved layer takes its weights along: {before:?} -> {now:?}");
+        before = now;
+    }
+    let choose = |results: [Result<(bool, u64), &'static str>; 4]| {
+        crate::placement::families::nemochonk::place_dsa(&cfg, &inv, |cfg, seen| {
+            let expected = if cfg.dsa_moved == 0 { &inv.targets } else { &inv.moved_targets[cfg.dsa_moved - 1] };
+            assert_eq!(&seen.targets, expected);
+            results[cfg.dsa_moved]
+        }, |&key| key).map(|(cfg, _, key)| (cfg.dsa_moved, key))
+    };
+    let at = |pool| Ok((false, pool));
+    assert_eq!(choose([at(5), at(7), at(9), at(8)]), Ok((2, (false, 9))));
+    assert_eq!(choose([at(7), at(7), at(7), at(7)]), Ok((0, (false, 7))), "a tie moves nothing");
+    assert_eq!(choose([Err("full"), Err("full"), at(7), at(7)]), Ok((2, (false, 7))), "only as many as fit needs");
+    assert_eq!(choose([Err("balanced"), Err("1"), Err("2"), Err("3")]), Err("balanced"));
+    assert_eq!(choose([Ok((true, 5)), Ok((true, 6)), at(9), at(9)]), Ok((1, (true, 6))), "images before pool");
 }
 
 #[test]
@@ -1058,6 +1123,13 @@ fn budgeted_plan_input_nano_1x_and_2x_rtx_c16_c64_rows64_128_bf16_and_fp8() {
                 view_mode.name(),
                 served_report.hints
             );
+            // The plan names an attention split only where one may be chosen: two cards and MTP on, not a drafter that is off (#1634).
+            for mtp in [3, 0] {
+                served_opts.layout.as_mut().unwrap().native_mtp_layers = mtp;
+                let report = input.plan_with_cpu_limit(&served_opts, CPU_30S).unwrap();
+                let split: Vec<_> = report.memory_layout.as_ref().unwrap().notes.iter().filter(|n| n.starts_with("DSA attention layers")).collect();
+                assert_eq!(split.len(), usize::from(gpus == 2 && mtp > 0), "{gpus}xRTX MTP {mtp}: {split:?}");
+            }
         }
     }
 }
@@ -3838,6 +3910,8 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
     }
     cfg_json["quantization_config"] = qcfg;
     let cfg = NemoChonkConfig::from_params(&cfg_json).expect("valid NemoChonk FITQ 2.0 config");
+    // Packages carry the release's params.json beside config.json; the tower reads only that one.
+    std::fs::write(dir.join("params.json"), serde_json::to_vec(base_params).unwrap()).unwrap();
     std::fs::write(
         dir.join("config.json"),
         serde_json::to_vec(&cfg_json).unwrap(),
@@ -4842,7 +4916,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             pointers.extend(["fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids",
                 "block_expert_ids", "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr",
                 "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace", "intermediate_rotations_ptr",
-                "up_suh_ptr", "trellis_lut_ptr"].map(String::from));
+                "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr"].map(String::from));
             let mut scalars: Vec<String> = ["total_experts", "active_m", "grid_x"].map(Into::into).into();
             for name in ["code", "gate_experts", "up_experts", "fc2_experts"] {
                 scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
@@ -4902,7 +4976,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 split.width,
                 compiled_experts,
                 [12, 1],
-                false,
+                emit_ragged,
             );
         }
     }
@@ -5548,7 +5622,7 @@ mod fitq2_native_tests {
             assert_eq!(cat.mtp_expert_backend().is_exl3(), mtp_fitq2);
             assert!(!cat.core_projections.is_empty());
             assert_eq!(cat.routed_manifest.experts.layers, cfg.n_layers);
-            assert_eq!(cat.vision_inventory(&cfg, &checkpoint.config).unwrap().is_some(), with_vision);
+            assert_eq!(cat.vision_inventory(&cfg, &view).unwrap().is_some(), with_vision);
 
             // NEMOCHONK.open + has_native_mtp_weights + fail-closed read_expert_catalog.
             let _model = NEMOCHONK
@@ -8737,7 +8811,7 @@ mod fitq2_native_tests {
         assert!(dep_spark.spark_roles[0].encoder.is_some());
         assert!(dep_spark.spark_roles[1].encoder.is_none());
 
-        // 2. 2x RTX + 0 Sparks with VISION=auto places Pixtral on rtx0.
+        // 2. 2x RTX + 0 Sparks with VISION=auto places Pixtral on the card that leaves the larger pool (#1634).
         let report_rtx = input.plan(&make_opts(2, 0, MediaMode::Auto)).unwrap();
         assert_eq!(report_rtx.runtime, Some(RuntimeStatus::Serving), "{:?}", report_rtx.hints);
         assert!(report_rtx.fits && report_rtx.executable(), "{:?}", report_rtx.hints);
@@ -8745,15 +8819,15 @@ mod fitq2_native_tests {
             .encoder
             .as_ref()
             .expect("2xRTX+0Sparks FITQ 2.0 vision=auto must populate report.encoder");
-        assert_eq!(rtx_enc.kind, EncoderKind::Rtx { gpu: 0 });
-        assert!(report_rtx.bytes_by_owner.contains_key("rtx0 vision"));
+        let EncoderKind::Rtx { gpu } = rtx_enc.kind else { panic!("{:?}", rtx_enc.kind) };
+        assert!(report_rtx.bytes_by_owner.contains_key(&format!("rtx{gpu} vision")));
         let dep_opts_rtx = DeploymentOptions {
             rtx_gpus: 2,
             speculator: "auto".into(),
             ..Default::default()
         };
         let dep_rtx = DeploymentSpec::from_report(&report_rtx, &dep_opts_rtx).unwrap();
-        assert_eq!(dep_rtx.encoder.map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
+        assert_eq!(dep_rtx.encoder.map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu }));
 
         // 3. VISION=off leaves no active encoder and changes encoder_plan_hash vs VISION=auto.
         let report_off = input.plan(&make_opts(1, 2, MediaMode::Off)).unwrap();
@@ -10758,6 +10832,36 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 },
             },
         ];
+        // 6d. Attention layers move only on two cards without Sparks beside MTP, where swapping is refused, so a plan with
+        //     swapping never holds a moved split (#1634). With swapping off, the server's solve and the planner's
+        //     admission choose the same split and pool.
+        let inventory = |gpus, sparks| header_inventory_for(&cfg, &input, cat.core_mode, true, gpus, sparks).unwrap();
+        for (gpus, sparks) in [(1, 0), (1, sparks), (2, sparks)] {
+            assert!(inventory(gpus, sparks).moved_targets.is_empty(), "{label} {gpus} RTX, {sparks} Sparks");
+        }
+        let movable = inventory(2, 0);
+        assert!(!movable.moved_targets.is_empty(), "{label}");
+        let two_cards = recipe::Settings { mtp: true, onboard: p::Pin::Auto, pool: None, ..settings.clone() };
+        let two_budgets = vec![recipe::planned_budget(0, PRO_TOTAL_BYTES), recipe::planned_budget(1, PRO_TOTAL_BYTES), budgets[3].clone()];
+        let admit = |boundary| {
+            recipe::place_dsa(&cfg, &movable, |cfg, inv| {
+                let swap = recipe::ExpertSwapOptions { boundary, budget_bytes: None, ranking: None };
+                recipe::admit_with_boundary(cfg, &cat, &view, inv, two_cards.clone(), two_budgets.clone(), ExpertTileOrder::InputMajor, &swap,
+                    |_| unreachable!("no expert cache on two cards"))
+            }, |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()))
+        };
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let error = admit(boundary).err().unwrap().to_string();
+            assert!(error.contains("requires 1 coordinator GPU"), "{label} {boundary}: {error}");
+            let plan = input.plan(&make_opts(boundary, 2, 0, 3, OnboardSetting::Auto, None, &manifest)).unwrap();
+            assert!(!plan.placement_supported && plan.hints.iter().any(|h| h.what.contains("requires 1 coordinator GPU")), "{label} {boundary}: {:?}", plan.hints);
+        }
+        let (planned, _, admitted) = admit(ExpertSwapBoundary::Off).unwrap();
+        let (served, _, (solved, ..)) = recipe::place_dsa(&cfg, &movable, |cfg, inv| recipe::solve(cfg, inv, &two_cards, two_budgets.clone()),
+            |(solved, _, encoder)| recipe::dsa_rank(solved, encoder.as_ref())).unwrap();
+        assert!(served.dsa_moved > 0, "{label}: MTP on card 1 leaves room on card 0");
+        assert_eq!((planned.dsa_moved, admitted.solved.pool_tokens), (served.dsa_moved, solved.pool_tokens), "{label}");
+
         // 7a. Partial-only (`onboard_layers == 0`) admission for `static` and `on` must report
         //     non-zero GPU 0 expert peak bytes matching the partial arena layout while keeping
         //     `expert_ranges[0].layers == 0` (Review #5415 [IMPORTANT] 4), whereas `off` reports 0.
@@ -11683,21 +11787,26 @@ pub fn write_real_package_ragged_nemochonk_snapshot(
     cfg
 }
 
-/// `#1612` PR 1 end-to-end offline planner & catalog verification mirroring every real-package
-/// form of the `kakapo` NemoChonk-Flash FITQ 2.0 ragged checkpoints (`-no-zeros` / `-empirically-alive`):
+/// Synthetic `#1612`/`#1629` end-to-end offline planner & catalog verification mirroring the
+/// package structure of NemoChonk-Flash FITQ 2.0 ragged checkpoints (with a synthetic ~34.5
+/// blocks/expert width distribution; real 46.6-46.9 blocks/expert SparkNest packages are verified
+/// separately in `real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_and_kv_pool`):
 /// - Opens 92-layer / 512-expert Flash package with companion `params.json` + HF `config.json`,
 ///   `Int8Row` embedding, `InputRotated` head (`Bf16Rows`), exact BF16 trunk DSA `wk`/`wv`,
 ///   mixed core codes (`fq4p5..fq6`, `plain8`), stock ungated bare `gate_up`/`down`, ragged
 ///   intermediate widths (`13..=56` blocks across 36 MoE layers + `mtp.0` `rec.layer == -1`),
-///   quantized `fq6` MTP pair projections, and mixed 211-`NativeVisionFq6` + 65-`Exact` vision;
-/// - Plans 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, `--mtp 0`, `VISION=off` & `VISION=auto`
+///   quantized `fq6` MTP pair projections, and a vision tower of 211 load-decoded `fq6` + 65 `Exact` records;
+/// - Plans 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, BOTH `--mtp 0` and `--mtp 3` (native `fq6`
+///   MTP pair projections + standalone BF16 `weights_proj`/`gate`), `VISION=off` & `VISION=auto`
 ///   cleanly (`fits == true`, `executable() == true`, **`other_bytes == 0`**);
-/// - Fails closed on `VISION=rtx|spark` (`#1616`), `--mtp 3`, `EXPERT_SWAP_BOUNDARY=static|on`,
-///   mismatched `128 * full_blocks != expert_hidden_dim`, and unlisted uniformly shrunk layers.
+/// - Plans `VISION=auto|rtx` with the tower resident as BF16 (`#1616`); fails closed on `EXPERT_SWAP_BOUNDARY=static|on`, missing
+///   dense trellis row policies for any of the 4 quantized MTP projections, mismatched
+///   `128 * full_blocks != expert_hidden_dim`, and unlisted uniformly shrunk layers.
 #[test]
-fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other() {
+fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other() {
     use crate::families::nemochonk::fitq2::{
-        plan_core_exact_staging, plan_trunk_routed_staging, Fitq2Catalog,
+        plan_core_dense_staging, plan_core_exact_staging, plan_trunk_routed_staging,
+        verify_fitq2_program_bank, Fitq2Catalog, Fitq2ProgramBankRequest,
     };
     use cuteafd_core::expert_cache::ExpertSwapBoundary;
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
@@ -11729,11 +11838,11 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
     let manifest = view.fitq2().expect("FITQ 2.0 ragged manifest");
     assert_eq!(manifest.ragged.as_ref().unwrap().layers.len(), 37);
 
-    // Verify exact 211 NativeVisionFq6 + 65 Exact = 276 vision records.
+    // Verify exact 211 load-decoded fq6 + 65 Exact = 276 vision records.
     let vis_fq6 = manifest
         .records
         .values()
-        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
+        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::Decoded { .. }))
         .count();
     let vis_exact = manifest
         .records
@@ -11746,11 +11855,56 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
     assert!(cat_tp2.is_ragged);
     assert!(cat_tp2.embedding_is_int8row);
     assert!(cat_tp2.head_is_input_rotated);
-    assert!(cat_tp2.vision_is_fitq2_fq6);
-    assert!(cat_tp2.mtp_has_quantized_pair_proj);
     assert!(cat_tp2.has_mtp && cat_tp2.mtp_routed_is_fitq2 && cat_tp2.has_vision);
-    assert!(cat_tp2.vision_inventory(&cfg, &view.config().unwrap()).unwrap().is_none());
+    let tower = cat_tp2.vision_inventory(&cfg, &view).unwrap().expect("the fq6 tower's inventory");
+    assert_eq!(tower.arena.bytes(), 3_394_304_256, "the tower is resident as BF16");
+    assert!(tower.decoded_host_bytes > 0);
     assert!(!cat_tp2.core_projections.contains_key("output"));
+
+    // All 4 MTP pair/indexer/LatentMoE projections stay packed native `fq6` (NEVER decompressed via
+    // Bf16Rows or placed in exact_tensors), while sibling BF16 `weights_proj` and `gate` stay verbatim exact.
+    let expected_mtp_fq6 = [
+        ("mtp_layers.0.attention.indexer.wk", [128usize, 5632usize]),
+        ("mtp_layers.0.attention.indexer.wq_b", [1024, 5632]),
+        ("mtp_layers.0.routed_expert_down_proj", [1536, 5632]),
+        ("mtp_layers.0.routed_expert_up_proj", [5632, 1536]),
+    ];
+    for (stem, shape) in expected_mtp_fq6 {
+        let proj = cat_tp2
+            .core_projections
+            .get(stem)
+            .unwrap_or_else(|| panic!("missing native fq6 MTP projection {stem}"));
+        assert_eq!(proj.shape, shape, "{stem}");
+        assert_eq!(proj.width(), 6, "{stem}");
+        assert_eq!(proj.codebook, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::FitqF32);
+        let weight_name = format!("{stem}.weight");
+        assert!(
+            !cat_tp2.exact_tensors.iter().any(|(n, _, _)| n == &weight_name),
+            "{stem} must NOT be expanded into exact_tensors"
+        );
+    }
+    let mtp_dense = plan_core_dense_staging(&cfg, &cat_tp2, manifest, 0, 1, true).unwrap();
+    for (stem, _) in expected_mtp_fq6 {
+        let weight_name = format!("{stem}.weight");
+        assert!(
+            mtp_dense.iter().any(|p| p.record_name == weight_name),
+            "MTP dense staging must include packed fq6 {weight_name}"
+        );
+    }
+    let mtp_exact = plan_core_exact_staging(&cfg, &cat_tp2, manifest, 0, 1, true).unwrap();
+    assert!(
+        mtp_exact.decoded_verbatim.is_empty() && mtp_exact.decoded_embedding.is_none(),
+        "MTP exact staging must never decompress quantized fq6 projections through Bf16Rows"
+    );
+    for verbatim_name in [
+        "mtp_layers.0.attention.indexer.weights_proj.weight",
+        "mtp_layers.0.gate.weight",
+    ] {
+        assert!(
+            mtp_exact.verbatim.iter().any(|e| e.record_name == verbatim_name),
+            "MTP exact staging must preserve standalone BF16 {verbatim_name}"
+        );
+    }
 
     // Verify core exact staging routes Int8Row embedding & InputRotated head through Bf16Rows,
     // and keeps trunk DSA wk/wv in verbatim BF16 on their owning rank.
@@ -11774,7 +11928,7 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
     assert_eq!(routed_r0.len(), 36);
     assert!(routed_r0.values().all(|p| p.verify_accounting().is_ok()));
 
-    // 2. Full PlanInput::open_with_families + 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, --mtp 0.
+    // 2. Full PlanInput::open_with_families + 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, --mtp 0 and --mtp 3.
     let bank_dir = tempfile::tempdir().unwrap();
     let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
         bank_dir.path(),
@@ -11782,7 +11936,19 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         &cat_tp2,
         &Fitq2BankFixtureOpts {
             rtx_worlds: vec![2],
-            spark_worlds: vec![],
+            spark_worlds: vec![2],
+            include_mtp: true,
+            ..Default::default()
+        },
+    );
+    let bank_without_mtp_dir = tempfile::tempdir().unwrap();
+    let bank_without_mtp = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_without_mtp_dir.path(),
+        &cfg,
+        &cat_tp2,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![2],
             include_mtp: false,
             ..Default::default()
         },
@@ -11801,83 +11967,136 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         opts
     };
 
-    for vision_mode in [MediaMode::Off, MediaMode::Auto] {
-        let report = input
-            .plan(&make_opts(0, vision_mode, ExpertSwapBoundary::Off))
-            .unwrap();
-        assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "vision={vision_mode:?}: {:?}", report.hints);
-        assert!(
-            report.fits && report.placement_supported && report.executable(),
-            "2x RTX PRO 6000 --mtp 0 vision={vision_mode:?} must fit and execute: {:?}",
-            report.hints
-        );
-        assert!(report.encoder.as_ref().is_none_or(|e| !e.vision_on()));
-        let acc = report
-            .fitq2
-            .as_ref()
-            .and_then(|f| f.resident_accounting.as_ref())
-            .expect("FITQ 2.0 resident_accounting");
-        assert_eq!(acc.other_bytes, 0, "FITQ 2.0 resident accounting other_bytes must be 0");
-        let mem = report.memory_layout.as_ref().unwrap();
-        for dev in &mem.devices {
-            assert!(
-                dev.items
-                    .iter()
-                    .all(|i| !i.group.trim().is_empty() && !i.group.eq_ignore_ascii_case("other")),
-                "vision={vision_mode:?} {}: unnamed/other item in {:?}",
-                dev.name(),
-                dev.items
+    // Cards with room for the KV floor but not for the tower: `auto` turns images off and says what is missing.
+    // With that many bytes more, images are on.
+    let mut floor = make_opts(0, MediaMode::Off, ExpertSwapBoundary::Off);
+    floor.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    let floor = input.plan(&floor).unwrap();
+    assert!(floor.fits && floor.placement_supported, "{:?}", floor.hints);
+    let needed = floor.memory_layout.unwrap().devices.iter().map(|d| d.used_bytes()).max().unwrap();
+    let on_cards = |vision: MediaMode, card: u64| {
+        let mut opts = make_opts(0, vision, ExpertSwapBoundary::Off);
+        opts.layout.as_mut().unwrap().rtx_bytes = vec![card; 2];
+        let report = input.plan(&opts).unwrap();
+        assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+        report
+    };
+    let card = needed + (1 << 30);
+    let tight = on_cards(MediaMode::Auto, card);
+    let tower_off = tight.encoder.as_ref().unwrap();
+    assert!(!tower_off.vision_on() && tower_off.shortfall > 0, "{tower_off:?}");
+    let hint = tight.hints.iter().find(|h| h.what.starts_with("VISION=auto turned the tower off")).expect("a hint");
+    assert!(hint.what.contains(&format!("{} bytes missing", tower_off.shortfall)), "{hint:?}");
+    for way_out in ["VISION=spark", "KV_MIN_TOKENS", "DECODE_ROWS"] {
+        assert!(hint.how.contains(way_out), "{hint:?}");
+    }
+    assert!(on_cards(MediaMode::Off, card).hints.is_empty());
+    let nearly = on_cards(MediaMode::Auto, card + tower_off.shortfall - (64 << 20));
+    assert!(!nearly.encoder.as_ref().unwrap().vision_on(), "the named bytes are not too many");
+    let roomy = on_cards(MediaMode::Auto, card + tower_off.shortfall + (64 << 20));
+    assert!(roomy.encoder.as_ref().unwrap().vision_on() && roomy.hints.is_empty(), "{:?}", roomy.hints);
+
+    for mtp_depth in [0usize, 3] {
+        for vision_mode in [MediaMode::Off, MediaMode::Auto, MediaMode::Rtx(None)] {
+            let report = input
+                .plan(&make_opts(mtp_depth, vision_mode, ExpertSwapBoundary::Off))
+                .unwrap();
+            assert_eq!(
+                report.runtime,
+                Some(RuntimeStatus::Serving),
+                "mtp={mtp_depth} vision={vision_mode:?}: {:?}",
+                report.hints
             );
             assert!(
-                dev.used_bytes() <= dev.capacity_bytes,
-                "vision={vision_mode:?} {}: used {} > capacity {}",
-                dev.name(),
-                dev.used_bytes(),
-                dev.capacity_bytes
+                report.fits && report.placement_supported && report.executable(),
+                "2x RTX PRO 6000 --mtp {mtp_depth} vision={vision_mode:?} must fit and execute: {:?}",
+                report.hints
+            );
+            assert_eq!(report.encoder.as_ref().is_some_and(|e| e.vision_on()), vision_mode != MediaMode::Off);
+            let acc = report
+                .fitq2
+                .as_ref()
+                .and_then(|f| f.resident_accounting.as_ref())
+                .expect("FITQ 2.0 resident_accounting");
+            assert_eq!(
+                acc.other_bytes, 0,
+                "FITQ 2.0 resident accounting other_bytes must be 0 (mtp={mtp_depth})"
+            );
+            let mem = report.memory_layout.as_ref().unwrap();
+            for dev in &mem.devices {
+                assert!(
+                    dev.items
+                        .iter()
+                        .all(|i| !i.group.trim().is_empty() && !i.group.eq_ignore_ascii_case("other")),
+                    "mtp={mtp_depth} vision={vision_mode:?} {}: unnamed/other item in {:?}",
+                    dev.name(),
+                    dev.items
+                );
+                assert!(
+                    dev.used_bytes() <= dev.capacity_bytes,
+                    "mtp={mtp_depth} vision={vision_mode:?} {}: used {} > capacity {}",
+                    dev.name(),
+                    dev.used_bytes(),
+                    dev.capacity_bytes
+                );
+            }
+            let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").expect("rtx1");
+            assert_eq!(
+                rtx1.items.iter().any(|i| i.group.contains("MTP")),
+                mtp_depth > 0,
+                "mtp={mtp_depth}: rtx1 MTP residency items mismatch: {:?}",
+                rtx1.items
+            );
+            assert!(
+                rtx1.items
+                    .iter()
+                    .any(|i| i.group == "target vocabulary head cuBLAS workspace"),
+                "InputRotated BF16 head must charge target vocabulary head cuBLAS workspace on head rank rtx1: {:?}",
+                rtx1.items
+            );
+            assert!(
+                !rtx1.items.iter().any(|i| {
+                    i.group.contains("vocabulary head projection scratch")
+                        || i.group.contains("half of the target vocabulary")
+                }),
+                "InputRotated BF16 head must not charge split-head or trellis head scratch: {:?}",
+                rtx1.items
             );
         }
-        let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").expect("rtx1");
-        assert!(
-            rtx1.items
-                .iter()
-                .any(|i| i.group == "target vocabulary head cuBLAS workspace"),
-            "InputRotated BF16 head must charge target vocabulary head cuBLAS workspace on head rank rtx1: {:?}",
-            rtx1.items
-        );
-        assert!(
-            !rtx1.items.iter().any(|i| {
-                i.group.contains("vocabulary head projection scratch")
-                    || i.group.contains("half of the target vocabulary")
-            }),
-            "InputRotated BF16 head must not charge split-head or trellis head scratch: {:?}",
-            rtx1.items
-        );
     }
 
-    // 3. Fail-closed checks: explicit VISION=rtx|spark (#1616), --mtp 3, EXPERT_SWAP_BOUNDARY=static|on.
-    for bad_vision in [MediaMode::Rtx(None), MediaMode::Spark(None)] {
-        let r = input
-            .plan(&make_opts(0, bad_vision, ExpertSwapBoundary::Off))
-            .unwrap();
-        assert!(!r.placement_supported, "explicit vision={bad_vision:?} must fail closed");
-        assert!(
-            r.hints.iter().any(|h| h.what.contains("#1616")),
-            "vision={bad_vision:?} refusal should cite #1616: {:?}",
-            r.hints
-        );
+    // Bank verification with mtp=true must verify all 4 quantized MTP dense geometries and fail
+    // closed when PROGRAMS.json omits them.
+    fn bank_req(manifest_path: &std::path::Path) -> Fitq2ProgramBankRequest<'_> {
+        Fitq2ProgramBankRequest {
+            manifest_path,
+            rtx_gpus: 2,
+            sparks: 0,
+            onboard_layers: 36,
+            mtp: true,
+            decode_rows: 64,
+            prefill_rows: 64,
+            prefill_waves: 1,
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+            fitq_decode: Default::default(),
+        }
     }
-    let bad_mtp = input
-        .plan(&make_opts(3, MediaMode::Off, ExpertSwapBoundary::Off))
-        .unwrap();
-    assert!(!bad_mtp.placement_supported, "--mtp 3 with quantized MTP pair projections must fail closed");
+    let bank_report = verify_fitq2_program_bank(&cfg, &cat_tp2, &bank_req(&bank_manifest)).unwrap();
+    assert!(bank_report.mtp_routed_manifests_verified > 0);
+    let missing_mtp_err =
+        verify_fitq2_program_bank(&cfg, &cat_tp2, &bank_req(&bank_without_mtp))
+            .unwrap_err()
+            .to_string();
     assert!(
-        bad_mtp
-            .hints
-            .iter()
-            .any(|h| h.what.contains("--mtp 0") || h.how.contains("--mtp 0")),
-        "MTP refusal should direct user to --mtp 0: {:?}",
-        bad_mtp.hints
+        missing_mtp_err.contains("dense row_policy")
+            && (missing_mtp_err.contains("[N=128, K=5632]")
+                || missing_mtp_err.contains("[N=1024, K=5632]")
+                || missing_mtp_err.contains("[N=1536, K=5632]")
+                || missing_mtp_err.contains("[N=5632, K=1536]")),
+        "missing MTP dense policy must fail closed cleanly: {missing_mtp_err}"
     );
+
+    // 3. Fail-closed checks: EXPERT_SWAP_BOUNDARY=static|on.
     for bad_swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
         let r = input
             .plan(&make_opts(0, MediaMode::Off, bad_swap))
@@ -11885,8 +12104,7 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on ragged must fail closed");
     }
 
-    // 3b. Missing `-ragged` AOT exports must fail closed cleanly with `--fitq-ragged` hint,
-    //     and Spark offload on ragged layers must fail closed cleanly citing PR 4 (#1615).
+    // 3b. Missing `-ragged` AOT exports must fail closed with a `--fitq-ragged` hint.
     let no_ragged_bank_dir = tempfile::tempdir().unwrap();
     let no_ragged_manifest = write_synthetic_nemochonk_fitq2_program_bank(
         no_ragged_bank_dir.path(),
@@ -11925,16 +12143,12 @@ fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_oth
         layout.host_cache_bytes = Some(0);
         layout.workspace_manifest = Some(bank_manifest.clone());
     }
-    let spark_refusal = input.plan(&spark_opts).unwrap();
-    assert!(
-        !spark_refusal.placement_supported && !spark_refusal.executable(),
-        "ragged Spark offload must fail closed until PR 4 (#1615)"
-    );
-    assert!(
-        spark_refusal.hints.iter().any(|h| h.what.contains("#1615")),
-        "ragged Spark refusal must cite #1615: {:?}",
-        spark_refusal.hints
-    );
+    // Leave both compact and full layers on the Sparks even when every layer fits on RTX.
+    spark_opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(2));
+    let spark_report = input.plan(&spark_opts).unwrap();
+    assert!(spark_report.placement_supported && spark_report.executable(), "{:?}", spark_report.hints);
+    assert_eq!(spark_report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+    assert_device_owners_zero_other(&spark_report, "ragged Spark");
 
     // 4. Structural catalog fail-closed checks on tiny ragged NemoChonk fixture:
     //    (a) 128 * full_blocks != cfg.moe.expert_hidden_dim fails closed;
@@ -12077,15 +12291,14 @@ fn non_ragged_ungated_gate_up_startup_fill_specs_and_duplicate_params_rejection(
     );
 }
 
-/// `#1614` PR 3 real-package verification against BOTH local SparkNest ragged NemoChonk-Flash
+/// `#1614`/`#1629` real-package verification against BOTH local SparkNest ragged NemoChonk-Flash
 /// `3.4bpw` packages (`3.4bpw-no-zeros @ a659b478` and `3.4bpw-empirically-alive @ b9e1e1c3`):
 /// - Exact `>=95%` (`RAGGED_FILLED_THRESHOLD_PCT`) hybrid split: **21 filled** + **15 ragged**
 ///   trunk MoE layers + **filled `mtp.0`** (`mtp_is_ragged == false`);
 /// - Rank-asymmetric TP2 routed arenas (`rtx[0] != rtx[1]`, `other_bytes == 0`);
-/// - End-to-end `2x RTX PRO 6000` (0 Sparks, `--mtp 0`) `PlanInput::plan` -> `Serving` with
-///   exact KV pool tokens & per-rank VRAM;
-/// - Fail-closed on `--mtp 3` (Option 1: quantized MTP pair projections), `EXPERT_SWAP_BOUNDARY != off`,
-///   `sparks > 0` (PR 4 `#1615`), and missing `-ragged` AOT exports.
+/// - End-to-end `2x RTX PRO 6000` (0 Sparks, BOTH `--mtp 0` and `--mtp 3` with native `fq6` MTP
+///   pair projections) `PlanInput::plan` -> `Serving` with exact KV pool tokens & per-rank VRAM;
+/// - Fail-closed on `EXPERT_SWAP_BOUNDARY != off` and missing `-ragged` AOT exports.
 #[test]
 fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_and_kv_pool() {
     use crate::families::nemochonk::fitq2::{plan_trunk_routed_staging, Fitq2Catalog};
@@ -12115,7 +12328,7 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
         let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
 
         assert!(cat.is_ragged, "{label}: expected ragged manifest");
-        assert!(cat.mtp_has_quantized_pair_proj, "{label}: expected quantized MTP pair projections");
+        assert!(cat.has_mtp, "{label}: expected bundled MTP drafter");
         assert!(!cat.mtp_is_ragged, "{label}: mtp.0 keeps >=95% width and must stay ZeroFilledFull");
 
         let moe_sublayers: Vec<usize> = cfg
@@ -12165,7 +12378,7 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
         let r1_total: u64 = inv_routed.iter().map(|l| l.rtx[1].bytes()).sum();
         assert_ne!(r0_total, r1_total, "{label}: expected asymmetric TP2 total routed bytes");
 
-        // Full 2x RTX PRO 6000 (95.59 GiB each), 0 Sparks, --mtp 0 planning.
+        // Full 2x RTX PRO 6000 (95.59 GiB each), 0 Sparks, BOTH --mtp 0 and --mtp 3 planning (#1629).
         let bank_dir = tempfile::tempdir().unwrap();
         let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
             bank_dir.path(),
@@ -12173,8 +12386,8 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
             &cat,
             &Fitq2BankFixtureOpts {
                 rtx_worlds: vec![2],
-                spark_worlds: vec![],
-                include_mtp: false,
+                spark_worlds: vec![2],
+                include_mtp: true,
                 ..Default::default()
             },
         );
@@ -12189,45 +12402,80 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
             layout.host_cache_bytes = Some(0);
             layout.workspace_manifest = Some(bank_manifest.clone());
         }
-        for decode_graphs in [true, false] {
-            let mut run_opts = opts.clone();
-            run_opts.layout.as_mut().unwrap().decode_graphs = decode_graphs;
-            let report = input.plan(&run_opts).unwrap();
-            assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label} graphs={decode_graphs}: {:?}", report.hints);
-            assert!(report.fits && report.placement_supported && report.executable(), "{label} graphs={decode_graphs}: {:?}", report.hints);
-            let acc = report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap();
-            assert_eq!(acc.other_bytes, 0, "{label}: other_bytes must be 0");
-            let mem = report.memory_layout.as_ref().unwrap();
-            let rtx0 = mem.devices.iter().find(|d| d.name() == "rtx0").unwrap();
-            let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").unwrap();
-            for dev in &mem.devices {
-                assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
-                assert!(dev.used_bytes() <= dev.capacity_bytes);
+        for mtp_depth in [0usize, 3] {
+            for decode_graphs in [true, false] {
+                let mut run_opts = opts.clone();
+                {
+                    let layout = run_opts.layout.as_mut().unwrap();
+                    layout.native_mtp_layers = mtp_depth;
+                    layout.decode_graphs = decode_graphs;
+                }
+                let report = input.plan(&run_opts).unwrap();
+                assert_eq!(
+                    report.runtime,
+                    Some(RuntimeStatus::Serving),
+                    "{label} mtp={mtp_depth} graphs={decode_graphs}: {:?}",
+                    report.hints
+                );
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label} mtp={mtp_depth} graphs={decode_graphs}: {:?}",
+                    report.hints
+                );
+                assert_eq!(
+                    report.speculator,
+                    Some(if mtp_depth > 0 { "mtp" } else { "off" }),
+                    "{label} mtp={mtp_depth}"
+                );
+                let acc = report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap();
+                assert_eq!(acc.other_bytes, 0, "{label} mtp={mtp_depth}: other_bytes must be 0");
+                let mem = report.memory_layout.as_ref().unwrap();
+                let rtx0 = mem.devices.iter().find(|d| d.name() == "rtx0").unwrap();
+                let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").unwrap();
+                for dev in &mem.devices {
+                    assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+                    assert!(dev.used_bytes() <= dev.capacity_bytes);
+                }
+                assert_eq!(
+                    rtx1.items.iter().any(|i| i.group.to_ascii_lowercase().contains("mtp")),
+                    mtp_depth > 0,
+                    "{label} mtp={mtp_depth}: rtx1 MTP items mismatch: {:?}",
+                    rtx1.items
+                );
+                // Beside the drafter, attention layers move to card 0 and the pool holds a whole 1M context (#1634).
+                let split = mem.notes.iter().find(|n| n.starts_with("DSA attention layers:"));
+                assert_eq!(split.is_some(), mtp_depth > 0, "{label}: {split:?}");
+                assert!(split.is_none_or(|s| !s.contains("(0 moved") && mem.pool_tokens > 1 << 20), "{label}: {} tokens, {split:?}", mem.pool_tokens);
+                let gib = (1u64 << 30) as f64;
+                eprintln!(
+                    "REAL_SPARKNEST {label} (mtp={mtp_depth} decode_graphs={decode_graphs}): filled={filled_count} ragged={ragged_count} mtp_ragged={} \
+                     asymmetric_layers={asymmetric_layers} pool_tokens={} \
+                     rtx0_used={:.2}GiB/{:.2}GiB rtx1_used={:.2}GiB/{:.2}GiB \
+                     rtx0_routed={:.3}GiB rtx1_routed={:.3}GiB r0_ragged={:.3}GiB r1_ragged={:.3}GiB other_bytes={}",
+                    cat.mtp_is_ragged,
+                    mem.pool_tokens,
+                    rtx0.used_bytes() as f64 / gib,
+                    rtx0.capacity_bytes as f64 / gib,
+                    rtx1.used_bytes() as f64 / gib,
+                    rtx1.capacity_bytes as f64 / gib,
+                    r0_total as f64 / gib,
+                    r1_total as f64 / gib,
+                    r0_ragged_bytes as f64 / gib,
+                    r1_ragged_bytes as f64 / gib,
+                    acc.other_bytes,
+                );
             }
-            let gib = (1u64 << 30) as f64;
-            eprintln!(
-                "REAL_SPARKNEST {label} (decode_graphs={decode_graphs}): filled={filled_count} ragged={ragged_count} mtp_ragged={} \
-                 asymmetric_layers={asymmetric_layers} pool_tokens={} \
-                 rtx0_used={:.2}GiB/{:.2}GiB rtx1_used={:.2}GiB/{:.2}GiB \
-                 rtx0_routed={:.3}GiB rtx1_routed={:.3}GiB r0_ragged={:.3}GiB r1_ragged={:.3}GiB other_bytes={}",
-                cat.mtp_is_ragged,
-                mem.pool_tokens,
-                rtx0.used_bytes() as f64 / gib,
-                rtx0.capacity_bytes as f64 / gib,
-                rtx1.used_bytes() as f64 / gib,
-                rtx1.capacity_bytes as f64 / gib,
-                r0_total as f64 / gib,
-                r1_total as f64 / gib,
-                r0_ragged_bytes as f64 / gib,
-                r1_ragged_bytes as f64 / gib,
-                acc.other_bytes,
-            );
         }
 
-        // Fail-closed checks on real package: --mtp 3, EXPERT_SWAP_BOUNDARY=static|on, 2 Sparks, missing -ragged.
-        let mut mtp_opts = opts.clone();
-        mtp_opts.layout.as_mut().unwrap().native_mtp_layers = 3;
-        assert!(!input.plan(&mtp_opts).unwrap().placement_supported, "{label}: --mtp 3 must fail closed");
+        let mut image_opts = opts.clone();
+        image_opts.vision = MediaMode::Auto;
+        image_opts.layout.as_mut().unwrap().native_mtp_layers = 3;
+        let report = input.plan(&image_opts).unwrap();
+        assert!(report.fits && report.executable(), "{label} mtp=3 vision=auto: {:?}", report.hints);
+        assert!(report.encoder.as_ref().is_some_and(|e| e.vision_on()), "{label}: images stay on beside MTP");
+        assert!(report.memory_layout.unwrap().pool_tokens > 1 << 20, "{label}: a whole 1M context with MTP and images");
+
+        // Fail-closed checks on real package: EXPERT_SWAP_BOUNDARY=static|on, missing -ragged.
         for swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
             let mut swap_opts = opts.clone();
             swap_opts.layout.as_mut().unwrap().expert_swap_boundary = swap;
@@ -12243,8 +12491,11 @@ fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_a
             layout.host_cache_bytes = Some(0);
             layout.workspace_manifest = Some(bank_manifest.clone());
         }
+        spark_opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(2));
         let spark_r = input.plan(&spark_opts).unwrap();
-        assert!(!spark_r.placement_supported && spark_r.hints.iter().any(|h| h.what.contains("#1615")));
+        assert!(spark_r.placement_supported && spark_r.executable(), "{label}: {:?}", spark_r.hints);
+        assert_eq!(spark_r.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+        assert_device_owners_zero_other(&spark_r, label);
 
         let no_ragged_dir = tempfile::tempdir().unwrap();
         let no_ragged_manifest = write_synthetic_nemochonk_fitq2_program_bank(
@@ -12306,7 +12557,7 @@ fn ragged_nemochonk_flash_real_block_distribution_mtp_on_2x_rtx_zero_other() {
     let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
     let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
     assert!(cat.is_ragged);
-    assert!(!cat.mtp_has_quantized_pair_proj);
+    assert!(cat.has_mtp);
     assert!(!cat.mtp_is_ragged);
     assert_eq!(cat.trunk_ragged_sublayers.len(), 15);
     assert_eq!(cfg.moe_blocks().len() - cat.trunk_ragged_sublayers.len(), 21);
@@ -12417,7 +12668,7 @@ fn ragged_routed_decode_auto_requires_each_active_mode_and_never_falls_through()
             &cat,
             &Fitq2BankFixtureOpts {
                 rtx_worlds: vec![2],
-                spark_worlds: vec![],
+                spark_worlds: vec![2],
                 include_mtp: false,
                 ..Default::default()
             },
@@ -12434,6 +12685,24 @@ fn ragged_routed_decode_auto_requires_each_active_mode_and_never_falls_through()
             .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
             .unwrap();
         assert_eq!(complete.decode.routed, Policy::Int8, "{label}: complete bank should select Int8");
+
+        // One Spark can lack the compact set even when every RTX program is installed.
+        let resolve_sparks = || {
+            cat.resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 2, 64, false)
+        };
+        assert_eq!(resolve_sparks().unwrap().decode.routed, Policy::Int8, "{label}");
+        let spark = bank_dir.path().join("share/exl3").join(&pkg_name).join("tp2-rank1");
+        let first = spark.join("m1-a8-decode-ragged/v41_exl3.json");
+        let saved_first = std::fs::read(&first).unwrap();
+        for cap in fitq_decode::ROUTED_CAPACITIES {
+            std::fs::remove_file(spark.join(format!("m{cap}-a8-decode-ragged/v41_exl3.json"))).unwrap();
+        }
+        let missing = resolve_sparks().unwrap();
+        assert_eq!(missing.decode.routed, Policy::Exact, "{label}");
+        assert!(missing.why_exact.as_deref().is_some_and(|why| why.contains("tp2-rank1") && why.contains("-ragged")));
+        std::fs::write(first, saved_first).unwrap();
+        let partial = format!("{:#}", resolve_sparks().unwrap_err());
+        assert!(partial.contains("only some of the INT8 decode programs"), "{label}: {partial}");
 
         // Save ragged A8 decode manifests, then remove all `-a8-decode-ragged` exports.
         let mut saved_ragged = Vec::new();
@@ -12500,12 +12769,9 @@ fn ragged_routed_decode_auto_requires_each_active_mode_and_never_falls_through()
     }
 }
 
-/// Claude `#53535` PR 1 finding: even when EVERY trunk layer of a ragged FITQ 2.0 package stays
-/// `>=95%` filled (`ZeroFilledFull`, so `catalog.is_ragged && !catalog.has_ragged_trunk_layers()`),
-/// `solve_fitq2` / `fitq2_executable_plan` MUST still refuse `sparks > 0` naming `#1615` because
-/// Spark mount and SparkNest push do not support ragged trailing zero-fill until PR 4 (`#1615`).
+/// ZeroFilledFull layers use uniform programs even when their on-disk experts differ in width.
 #[test]
-fn ragged_all_filled_layers_still_refuse_sparks_naming_1615() {
+fn ragged_all_filled_layers_use_uniform_spark_programs() {
     use crate::families::nemochonk::fitq2::Fitq2Catalog;
     use cuteafd_loader_plan::plan::PlanInput;
 
@@ -12550,15 +12816,134 @@ fn ragged_all_filled_layers_still_refuse_sparks_naming_1615() {
         layout.host_cache_bytes = Some(0);
         layout.workspace_manifest = Some(manifest);
     }
+    opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(2));
     let report = input.plan(&opts).unwrap();
-    assert!(
-        !report.placement_supported && !report.executable(),
-        "ragged >=95%-filled package with sparks > 0 must fail closed: {:?}",
-        report.hints
+    assert!(report.placement_supported && report.executable(), "{:?}", report.hints);
+    assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+    assert_device_owners_zero_other(&report, "filled Spark");
+}
+
+/// Review `#53781` small item (1): when MTP drafting causes an RTX memory refusal while the exact
+/// same launch fits at `--mtp 0`, the refusal must name `--mtp 0` and `SPECULATOR=off`; when the
+/// trunk itself does not fit even at `--mtp 0`, the refusal must not falsely claim it fits without
+/// the drafter.
+#[test]
+fn nemochonk_fitq2_drafter_capacity_refusal_names_mtp_off_only_when_trunk_fits() {
+    use crate::families::nemochonk::fitq2::Fitq2Catalog;
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &flash_params_json(),
+        &|sub_opt, e, full_blocks| match sub_opt {
+            Some(sub) => 13 + ((sub * 7 + e * 11) % (full_blocks - 12)),
+            None => 50 + (e % (full_blocks - 49)),
+        },
+        true,
+        true,
+        false,
+        &|_| {},
     );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+    let bank_dir = tempfile::tempdir().unwrap();
+    let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_dir.path(),
+        &cfg,
+        &cat,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![],
+            include_mtp: true,
+            ..Default::default()
+        },
+    );
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let make_opts = |rtx_bytes: u64, mtp: usize| {
+        let mut opts = plan_options(2, 0, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![rtx_bytes; 2];
+        layout.native_mtp_layers = mtp;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.workspace_manifest = Some(manifest.clone());
+        opts
+    };
+
+    // Baseline at full PRO 6000 budget gives the exact rtx1 bytes used with and without MTP.
+    let base_off = input.plan(&make_opts(PRO_TOTAL_BYTES, 0)).unwrap();
+    assert!(base_off.fits && base_off.executable());
+    let base_on = input.plan(&make_opts(PRO_TOTAL_BYTES, 3)).unwrap();
+    assert!(base_on.fits && base_on.executable());
+    let rtx1_used = |report: &cuteafd_loader_plan::plan::PlanReport| {
+        report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.name() == "rtx1")
+            .unwrap()
+            .used_bytes()
+    };
+    let rtx1_kv = |report: &cuteafd_loader_plan::plan::PlanReport| {
+        report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.name() == "rtx1")
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| i.category == cuteafd_core::memory_layout::Category::Kv)
+            .map(|i| i.bytes)
+            .sum::<u64>()
+    };
+    // Non-KV floor on rtx1 with MTP vs without MTP: pick a card size strictly between them so
+    // `--mtp 0` fits with full context while `--mtp 3` overflows rtx1 strictly due to the drafter.
+    let floor_off = rtx1_used(&base_off).saturating_sub(rtx1_kv(&base_off));
+    let floor_on = rtx1_used(&base_on).saturating_sub(rtx1_kv(&base_on));
+    assert!(floor_on > floor_off + (4u64 << 30), "MTP drafter must add >4 GiB on rtx1");
+    // Attention layers may move to card 0 beside the drafter (#1634): go down until no split fits.
+    let mut tight_budget = floor_off + (floor_on - floor_off) / 2;
+    while input.plan(&make_opts(tight_budget, 3)).unwrap().fits {
+        tight_budget -= 512 << 20;
+        assert!(tight_budget > floor_off, "the drafter must stop fitting before the trunk does");
+    }
+
+    let fits_off = input.plan(&make_opts(tight_budget, 0)).unwrap();
     assert!(
-        report.hints.iter().any(|h| h.what.contains("#1615")),
-        "ragged Spark refusal must name #1615: {:?}",
-        report.hints
+        fits_off.fits && fits_off.placement_supported,
+        "trunk alone must fit at tight_budget={tight_budget}: {:?}",
+        fits_off.hints
+    );
+    let refused_mtp = input.plan(&make_opts(tight_budget, 3)).unwrap();
+    assert!(!refused_mtp.fits && !refused_mtp.placement_supported);
+    assert!(
+        refused_mtp
+            .hints
+            .iter()
+            .any(|h| h.what.contains("--mtp 0") && h.what.contains("SPECULATOR=off")
+                && h.how.contains("--mtp 0") && h.how.contains("SPECULATOR=off")),
+        "drafter-caused refusal must name --mtp 0 and SPECULATOR=off: {:?}",
+        refused_mtp.hints
+    );
+
+    // When even the trunk does not fit without MTP, do not falsely claim it fits without the drafter.
+    let too_small = floor_off.saturating_sub(4u64 << 30);
+    let refused_both = input.plan(&make_opts(too_small, 3)).unwrap();
+    assert!(!refused_both.fits && !refused_both.placement_supported);
+    assert!(
+        !refused_both
+            .hints
+            .iter()
+            .any(|h| h.what.contains("fits without the MTP drafter")
+                || h.how.contains("fits without the MTP drafter")),
+        "trunk-overflow refusal must not claim it fits without the drafter: {:?}",
+        refused_both.hints
     );
 }

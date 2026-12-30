@@ -124,7 +124,7 @@ mod first_request_tests {
                 assert!(
                     source.contains("cache.tick();\n        if kv_tier.is_some() {")
                         && source.contains(
-                            "let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty()\n            && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());\n        if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],\n            Instant::now()) {\n            publish(stats, requests"
+                            "let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty()\n            && in_flight_restores.is_empty() && deferred_captures.is_empty()\n            && deferred_capture_waiters.is_empty()\n            && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());\n        if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],\n            Instant::now()) {\n            publish(stats, requests"
                         ),
                     "qwen scheduler loop must gate publish behind PublishGate at the completed-request boundary"
                 );

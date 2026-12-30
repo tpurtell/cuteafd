@@ -94,7 +94,7 @@ fn launch<T>(kv_cache: Ring, slots: usize, head_rows: usize, [context, pool]: [u
     prefix.resolve_entries(slots);
     let drafter = Drafter::open_at(&cfg, &target, &DraftRequest { snapshot: &snapshot, ranks: 1, context_slots: slots,
         sequences: cuteafd_loader_lfm3::families::lfm3::draft::batch_sequences(slots), fp8: None, kv_cache,
-        prefix_rings: prefix.keeps_draft(), sms: library.sm_count()? })?;
+        prefix_rings: prefix.keeps_draft_for("lfm3"), sms: library.sm_count()? })?;
     let graphs = [placement::graph_reserve::disabled(0)];
     let admitted = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| admission::solve(&checkpoint,
         admission::Settings { formats, context: p::Context::pinned(context), pool: Some(pool), slots, rows: 256,

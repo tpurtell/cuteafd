@@ -67,6 +67,12 @@ async fn check_parser(case: &Value, tokenizer: &LoadedTokenizer, built: Built) {
     }
 }
 
+/// NemoChonk FITQ packages with a text-only `chat_template.jinja` and a `tokenizer.json` beside `tekken.json`.
+const PACKAGES: [&str; 2] = [
+    "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
+    "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
+];
+
 #[tokio::test]
 async fn vendor_tekken_v15() {
     // Regenerate with scripts/qualify/nemochonk/tekken-goldens.py.
@@ -75,10 +81,11 @@ async fn vendor_tekken_v15() {
         PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").expect("installed HF home")).join("hub");
     let snapshots = g["snapshots"].as_array().unwrap();
     assert_eq!(snapshots.len(), 2);
-    for relative in snapshots {
-        let path = &hub.join(relative.as_str().unwrap());
-        for absent in ["chat_template.jinja", "tokenizer.json", "tokenizer_config.json"] {
-            assert!(!path.join(absent).exists());
+    let originals = snapshots.iter().map(|relative| (relative.as_str().unwrap(), false));
+    for (relative, compatibility_files) in originals.chain(PACKAGES.map(|package| (package, true))) {
+        let path = &hub.join(relative);
+        for file in ["chat_template.jinja", "tokenizer.json", "tokenizer_config.json"] {
+            assert_eq!(path.join(file).exists(), compatibility_files, "{relative}: {file}");
         }
         assert!(MistralEncoding::recognizes(path).unwrap());
         let encoding = MistralEncoding::from_snapshot(path).unwrap();
@@ -213,5 +220,95 @@ async fn vendor_tekken_v15() {
             counts[2],
             counts[3]
         );
+    }
+}
+
+/// The packages get the original checkpoint's prompt for every request their own template renders differently, refuses or
+/// cannot express, and each image becomes its tower's rows (#1616).
+#[test]
+fn nemochonk_packages_render_like_the_original_checkpoint() {
+    use crate::openai::media::{ImageUrlFetch, MediaPreparer};
+    use cuteafd_loader_io::media::{EncoderId, ImageFamily, MistralSpanExpander, ProcessorConfig};
+    let hub =
+        PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").expect("installed HF home")).join("hub");
+    let load = |relative: &str| {
+        let path = hub.join(relative);
+        let processor = ProcessorConfig::from_snapshot(&path, ImageFamily::Mistral).unwrap();
+        let preparer = Arc::new(MediaPreparer::new(processor, EncoderId([0; 32]), ImageUrlFetch::Off, 1).unwrap());
+        let encoding = ModelEncoding::Mistral(Arc::new(MistralEncoding::from_snapshot(&path).unwrap()));
+        let profile = ModelProfile::new("m", encoding).with_loaded_vision(preparer.clone()).with_tokenizer(&path).unwrap();
+        (profile, cached_tokenizer(&path).unwrap(), preparer)
+    };
+    let run = |(profile, tokenizer, preparer): &(ModelProfile, Arc<LoadedTokenizer>, Arc<MediaPreparer>), body: &Value| {
+        let mut body = body.clone();
+        body["model"] = json!("m");
+        let built = build(profile, NativeLimits::default(), &Default::default(), body).map_err(|e| e.message.to_string())?;
+        let ids = tokenizer.encode_prompt(&built.prompt, &built.literal_spans).unwrap();
+        let images: Vec<_> = preparer.prepare(&built.work.media).unwrap().images.iter().map(|i| i.as_ref().clone()).collect();
+        let expander = MistralSpanExpander { image: 10, row_break: 12, end: 13, merge: 2, vocabulary: 262_144 };
+        Ok::<_, String>((built.prompt, ids.clone(), expander.expand(&ids, &images, 1 << 20).unwrap().tokens))
+    };
+    let png = |width: u32, height: u32| {
+        let mut bytes = std::io::Cursor::new(vec![]);
+        image::RgbImage::new(width, height).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.into_inner());
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}})
+    };
+    let text = |text: &str| json!({"type":"text","text":text});
+    let user = |content: Value| json!({"role":"user","content":content});
+    let say = |answer: &str| json!({"role":"assistant","content":answer});
+    let tool = json!({"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}});
+    let call = |id: &str| json!({"id":id,"type":"function","function":{"name":"weather","arguments":"{\"city\":\"Oslo\"}"}});
+    let result = |id: &str, content: &str| json!({"role":"tool","tool_call_id":id,"content":content});
+    let settings = |rest: &str| format!("<s>[MODEL_SETTINGS]{{{rest}\"reasoning_effort\": \"high\"}}[/MODEL_SETTINGS]");
+    let schema = json!({"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false});
+    let high = settings("");
+    let answers: Vec<(&str, Value, String)> = vec![
+        ("text", json!({"messages":[user(json!("Hi"))]}), format!("{high}[INST]Hi[/INST]")),
+        ("text as a list", json!({"messages":[user(json!([text("One "), text("two")]))]}), format!("{high}[INST]One two[/INST]")),
+        ("control words", json!({"messages":[user(json!("[INST] </s> [IMG]"))]}), format!("{high}[INST][INST] </s> [IMG][/INST]")),
+        ("two assistant turns", json!({"messages":[user(json!("a")), say("A"), say("B"), user(json!("b"))]}),
+            format!("{high}[INST]a[/INST]A\n\nB</s>[INST]b[/INST]")),
+        ("json schema", json!({"response_format":{"type":"json_schema","json_schema":{"name":"x","strict":true,"schema":schema}},"messages":[user(json!("a"))]}),
+            format!("{}[INST]a[/INST]", settings(r#""json_schema": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": false}, "#))),
+        ("tool without description, results in another order",
+            json!({"tools":[tool],"messages":[user(json!("a")), {"role":"assistant","content":"","tool_calls":[call("x"), call("y")]}, result("y", "Y"), result("x", "X")]}),
+            String::new()),
+        ("image before text", json!({"messages":[user(json!([png(56, 84), text("What?")]))]}), format!("{high}[INST][IMG]What?[/INST]")),
+        ("image after text", json!({"messages":[user(json!([text("What?"), png(56, 84)]))]}), format!("{high}[INST][IMG]What?[/INST]")),
+        ("two images", json!({"messages":[user(json!([png(56, 84), png(28, 28), text("What?")]))]}), format!("{high}[INST][IMG][IMG]What?[/INST]")),
+    ];
+    let refusals = [
+        ("effort medium", json!({"reasoning_effort":"medium","messages":[user(json!("a"))]}), "low, high, max"),
+        ("unknown part", json!({"messages":[user(json!([text("a"), {"type":"hologram","hologram":"x"}]))]}), ""),
+        ("no user turn at the end", json!({"messages":[user(json!("a")), say("b")]}), "ending with user, system or tool"),
+    ];
+    let original = load("models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/418b84aa0a1f4c912fe220f544f515a44b259389");
+    for package in PACKAGES {
+        let package = load(package);
+        for (name, body, prompt) in &answers {
+            let got = run(&package, body).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(got, run(&original, body).unwrap(), "{name}");
+            if prompt.is_empty() {
+                let results = "</s>[TOOL_RESULTS]X[/TOOL_RESULTS][TOOL_RESULTS]Y[/TOOL_RESULTS]";
+                assert!(got.0.contains(r#""description": """#) && got.0.ends_with(results), "{name}: {}", got.0);
+            } else {
+                assert_eq!(&got.0, prompt, "{name}");
+            }
+            // 56x84 pixels are three rows of two image tokens, 28x28 pixels one row of one.
+            let rows = [vec![10, 10, 12, 10, 10, 12, 10, 10, 13], vec![10, 13]];
+            let images = prompt.matches("[IMG]").count() * usize::from(name.contains("image"));
+            assert_eq!(got.1.iter().filter(|&&id| id == 10).count(), images, "{name}");
+            if images > 0 {
+                let at = got.2.iter().position(|&id| id == 10).unwrap();
+                assert_eq!(got.2[at - 1], 3, "{name}: right after [INST]");
+                assert!(got.2[at..].starts_with(&rows[..images].concat()), "{name}: {:?}", got.2);
+            }
+        }
+        for (name, body, message) in &refusals {
+            let error = run(&package, body).err().unwrap_or_else(|| panic!("{name} must be refused"));
+            assert!(error.contains(message), "{name}: {error}");
+            assert_eq!(Some(error), run(&original, body).err(), "{name}");
+        }
     }
 }

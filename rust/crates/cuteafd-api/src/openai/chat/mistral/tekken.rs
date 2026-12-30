@@ -323,40 +323,7 @@ pub fn prepare_adapter(body: &mut Value) -> Result<(), String> {
             object.remove("response_format");
         }
     }
-    let messages = body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .ok_or("messages must be an array")?;
-    for group in messages.chunk_by_mut(|a, b| a["role"] == "assistant" && b["role"] == "assistant") {
-        if group[0]["role"] == "developer" {
-            group[0]["role"] = json!("system");
-        }
-        if group[0]["role"] != "assistant" {
-            continue;
-        }
-        // The adapter expects results immediately after each call batch.
-        // Tekken groups adjacent assistant messages into one batch.
-        let mut calls = vec![];
-        for message in group.iter_mut() {
-            if let Some(chunks) = message["content"].as_array_mut() {
-                chunks.retain(|c| c["type"] != "thinking");
-            }
-            if message["content"].is_null() {
-                message["content"] = json!("");
-            }
-            if let Some(value) = message.get_mut("tool_calls") {
-                match value.take() {
-                    Value::Null => {}
-                    Value::Array(list) => calls.extend(list),
-                    _ => return Err("tool_calls must be an array".into()),
-                }
-            }
-        }
-        if !calls.is_empty() {
-            group.last_mut().unwrap()["tool_calls"] = Value::Array(calls);
-        }
-    }
-    Ok(())
+    super::prompt::prepare_adapter_messages(body, true)
 }
 
 pub fn render(body: &Value, options: &MistralPromptOptions, settings: &Settings) -> Result<Rendered, String> {

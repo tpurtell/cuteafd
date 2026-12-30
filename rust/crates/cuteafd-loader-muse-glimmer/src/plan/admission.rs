@@ -591,6 +591,7 @@ pub fn resolve_graph_plan(
 }
 
 pub struct Admission {
+    pub dense_warning: Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     pub plan: p::ResolvedPlan,
     pub graph_policies: Vec<graph_reserve::Resolved>,
     pub decode_graph_buckets: bool,
@@ -608,6 +609,29 @@ pub struct Admission {
     pub host_prefix: Option<(u64, u64)>,
     pub media_cache_bytes: u64,
     pub encoder: EncoderPlacement,
+}
+
+// Glimmer's live FITQ qualification covers uniform fq6. Rank sharding changes
+// local shapes but preserves each projection's code, so inspect one rank once.
+fn dense_warning(
+    dense: &[DenseProjectionStaging],
+    world: usize,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+
+    if dense.iter().all(|d| d.marker as usize == FITQ_Q4K6) {
+        return None;
+    }
+    let books = dense
+        .iter()
+        .map(|d| cuteafd_loader_io::Exl3Codebook::FitqF32.native_name(d.marker as usize))
+        .collect::<std::collections::BTreeSet<_>>();
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "fitq_dense",
+        ID,
+        format!("tp={world},codes={}", books.into_iter().collect::<Vec<_>>().join("+")),
+        "Glimmer dense FITQ codes outside uniform fq6 await live fidelity qualification.",
+    ))
 }
 
 fn dense_geometries(
@@ -2186,6 +2210,7 @@ pub fn solve_with_sms(
         ID,
     )?;
     Ok(Admission {
+        dense_warning: fitq_dense.and_then(|dense| dense_warning(dense, world)),
         plan,
         graph_policies,
         decode_graph_buckets,
@@ -2315,6 +2340,10 @@ pub(super) fn layout(
         extent,
         "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into(),
     ];
+    if let Some(warning) = admitted.dense_warning.filter(|_| !opts.inventory) {
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning);
+    }
     if let Some(note) = decode_fallback_note {
         notes.push(note);
     }

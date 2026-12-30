@@ -318,17 +318,7 @@ impl QwenEncoders {
 
     /// The admitted candidate, with the solver's reason when Auto chose Off.
     pub fn admitted(&self, solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Option<EncoderPlacement> {
-        let index = solved.decisions.encoder?;
-        let mut encoder = self.candidates.get(index)?.clone();
-        let declined = self.candidates.iter().any(|candidate| candidate.kind != EncoderKind::Off);
-        if encoder.kind == EncoderKind::Off && declined {
-            let reasons = solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str())
-                .collect::<Vec<_>>().join("; ");
-            encoder.reason = format!("Auto disabled image input to preserve the KV pool floor: {reasons}; free memory or choose a smaller layout");
-            encoder.shortfall = solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes)
-                .filter(|bytes| *bytes > 0).min().unwrap_or(0);
-        }
-        Some(encoder)
+        cuteafd_loader_plan::plan::encoder::admitted(&self.candidates, solved)
     }
 }
 

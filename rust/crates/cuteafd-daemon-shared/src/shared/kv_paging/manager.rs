@@ -4,7 +4,7 @@
 //! Enforces the 4 surgical deltas on v10:
 //! 1. **Eviction-time exclusive store:** zero copy-out when active requests and retained snapshots
 //!    fit on card; under card pressure, selects victims strictly via v10 `freeing_victim`
-//!    (`sole_owner_pages`, ZERO running-request or shared-snapshot victims even between steps),
+//!    (`sole_owner_pages`, no running or shared frames copied),
 //!    bounds per-step work by `config.max_evict_units_per_step` via incremental [`ActiveEviction`],
 //!    and moves complete native units via atomic 5-step [`MigrationTx`].
 //! 2. **Full-card + full-vault no-jam rule:** drops the LRU retained snapshot in the vault first
@@ -80,7 +80,7 @@ pub struct VaultedUnit {
     pub legs: Vec<VaultSlotBinding>,
 }
 
-/// One inactive retained snapshot residing exclusively in a backing vault.
+/// An inactive snapshot with an exclusively vaulted suffix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultedSnapshot {
     pub snapshot_id: u64,
@@ -88,10 +88,48 @@ pub struct VaultedSnapshot {
     pub last_use: u64,
     pub tokens: Vec<u32>,
     pub tier: BackingTier,
+    /// The anchor is protected during the store only. Keep the complete leading
+    /// page identities without pinning them so another retained entry can take over.
+    pub shared_prefix: Option<(EntryId, Vec<(u32, u32)>)>,
     pub units: Vec<VaultedUnit>,
     /// True while a returning conversation is actively restoring (or draining cancellation of)
     /// this snapshot, preventing LRU vault drops or duplicate restores from touching its slots.
     pub pinned_by_restore: bool,
+}
+
+impl VaultedSnapshot {
+    pub(super) fn binding(&self) -> Option<(EntryId, usize)> {
+        self.shared_prefix.as_ref().map(|(id, frames)| (*id, frames.len()))
+    }
+
+    fn prefix_owner<E: CopyEngine, M: Clone + Default>(
+        &self, cache: &PrefixCache<E, M>,
+    ) -> Option<EntryId> {
+        let (id, frames) = self.shared_prefix.as_ref()?;
+        // IDs are immutable and never reused. Only a replacement needs a frame scan.
+        if cache.has_vault_prefix(*id, frames.len()) {
+            Some(*id)
+        } else {
+            cache.find_vault_prefix(frames)
+        }
+    }
+
+    pub(super) fn prefix_available<E: CopyEngine, M: Clone + Default>(
+        &self, cache: &PrefixCache<E, M>,
+    ) -> bool {
+        self.shared_prefix.is_none() || self.prefix_owner(cache).is_some()
+    }
+
+    fn rebind_prefix<E: CopyEngine, M: Clone + Default>(&mut self, cache: &PrefixCache<E, M>) -> bool {
+        if self.shared_prefix.is_none() {
+            return true;
+        }
+        let Some(owner) = self.prefix_owner(cache) else { return false };
+        if let Some((id, _)) = &mut self.shared_prefix {
+            *id = owner;
+        }
+        true
+    }
 }
 
 /// State of a returning conversation restoring its vaulted units without blocking active requests.
@@ -114,6 +152,8 @@ pub struct RestoringConversation {
     /// (`native_unit_rows / cache_page_rows`), derived from geometry rather than dividing
     /// `destination_frames.len() / total_units`.
     pub pages_per_unit: usize,
+    /// Shared placement pages preceding the DMA destinations.
+    pub shared_prefix_pages: usize,
     pub destination_frames: Vec<(u32, u64)>,
     pub total_units: usize,
     pub restored_units: usize,
@@ -175,7 +215,9 @@ pub struct ActiveEviction {
     pub kind: SnapshotKind,
     pub tier: BackingTier,
     pub tokens: Vec<u32>,
+    pub shared_prefix: Option<(EntryId, usize)>,
     pub unit_pages: Vec<u32>,
+    /// DMA and failure quarantine apply only to the private suffix.
     pub unit_frames: Vec<(u32, u64)>,
     pub pages_per_unit: usize,
     pub complete_units: usize,
@@ -188,6 +230,18 @@ pub struct ActiveEviction {
     /// (`None` for mark-free families). Re-verified across incremental steps before ownership flip.
     pub expected_mark_slot: Option<MarkSlot>,
     pub total_vault_lru_dropped: usize,
+}
+
+/// Classifies why an eviction rolled back so callers distinguish non-fault card-side races
+/// (protected `keep` anchor, new shared reference, mark-slot/generation change, or disappeared
+/// card entry) from genuine backing-vault store failures without brittle string matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictRollbackKind {
+    /// Non-fault card-side race: victim matched `keep`, disappeared/became unfreeable, acquired a
+    /// new reference or consumer pin, or changed bank/mark-slot/generation mid-eviction.
+    CardRace,
+    /// Backing-vault store transaction failed or rolled back while writing units to the vault.
+    StoreFailure,
 }
 
 /// Outcome of evicting one inactive snapshot under card pool pressure.
@@ -206,7 +260,7 @@ pub enum EvictOutcome {
         total_units: usize,
         vault_lru_dropped: usize,
     },
-    /// Moved ALL complete native units exclusively to the vault and freed card frames.
+    /// Moved the private complete native units exclusively to the vault and freed card frames.
     MovedToVault {
         snapshot_id: u64,
         evicted_entry: EntryId,
@@ -220,6 +274,7 @@ pub enum EvictOutcome {
     /// Move-out transaction rolled back (cleanly drained, parked in `pending_cleanup`, or
     /// permanently quarantined); source stayed valid on card.
     RolledBack {
+        kind: EvictRollbackKind,
         outcome: CancelOutcome,
         reason: String,
     },
@@ -318,6 +373,14 @@ enum UnitEvictResult {
         lru_dropped: usize,
         release_dma_pages: Vec<u32>,
     },
+    /// Transfer still in-flight on the backing vault after the per-step poll budget: park the
+    /// `MigrationTx` and its retained DMA source pages on [`ActiveEviction`] and return
+    /// [`EvictOutcome::InProgress`] without cancelling or restarting from unit 0.
+    InFlight {
+        tx: MigrationTx,
+        lru_dropped: usize,
+        held_dma_pages: Vec<u32>,
+    },
     DropCleanly {
         release_dma_pages: Vec<u32>,
     },
@@ -343,6 +406,7 @@ pub struct KvTierCoordinator {
     fences: FrameFenceTracker,
     tier_health: BTreeMap<BackingTier, TierHealth>,
     vaulted: BTreeMap<u64, VaultedSnapshot>,
+    last_retained_ids: Vec<EntryId>,
     restoring: BTreeMap<u64, RestoringConversation>,
     active_eviction: Option<ActiveEviction>,
     pending_cleanup: Vec<PendingCleanupItem>,
@@ -363,6 +427,7 @@ impl KvTierCoordinator {
             fences: FrameFenceTracker::new(),
             tier_health,
             vaulted: BTreeMap::new(),
+            last_retained_ids: Vec::new(),
             restoring: BTreeMap::new(),
             active_eviction: None,
             pending_cleanup: Vec::new(),
@@ -474,9 +539,13 @@ impl KvTierCoordinator {
         true
     }
 
-    /// Releases a pre-pin previously acquired via [`Self::try_pin_vaulted_snapshot`].
+    /// Release a pre-pin or a drained restore. A pinned suffix may have missed
+    /// an anchor replacement during the last retained-entry scan.
     pub fn unpin_vaulted_snapshot(&mut self, snapshot_id: u64) {
         if let Some(snap) = self.vaulted.get_mut(&snapshot_id) {
+            if snap.pinned_by_restore && snap.shared_prefix.is_some() {
+                self.last_retained_ids.clear();
+            }
             snap.pinned_by_restore = false;
         }
     }
@@ -801,9 +870,7 @@ impl KvTierCoordinator {
             match cache.release_dma_pages(family, &item.held_cache_pages) {
                 Ok(()) => {
                     if let Some(snap_id) = item.pinned_snapshot_id {
-                        if let Some(snap) = self.vaulted.get_mut(&snap_id) {
-                            snap.pinned_by_restore = false;
-                        }
+                        self.unpin_vaulted_snapshot(snap_id);
                     }
                     if let Some(conv_id) = item.conversation_id {
                         self.restoring.remove(&conv_id);
@@ -1046,8 +1113,8 @@ impl KvTierCoordinator {
                         &BTreeSet::new(),
                         vault,
                     );
-                } else if let Some(snap) = self.vaulted.get_mut(&snap_id) {
-                    snap.pinned_by_restore = false;
+                } else {
+                    self.unpin_vaulted_snapshot(snap_id);
                 }
             }
             if let Some(conv_id) = item.conversation_id {
@@ -1083,6 +1150,23 @@ impl KvTierCoordinator {
         }
 
         Ok((report, ready_cache_items))
+    }
+
+    /// Shared card pages are never transport destinations. Drop our references independently
+    /// of suffix transport fences, including on a pending or unproven cancellation. A sibling
+    /// reader holds its own reference. A quarantined page must never return to the free list.
+    pub(crate) fn release_restore_prefix<E, M, F>(
+        &mut self, cache: &mut PrefixCache<E, M>, family: &F, prefix: &[u32], tier: BackingTier,
+    ) -> Result<(), KvPagingError>
+    where
+        E: CopyEngine,
+        M: Clone + Default,
+        F: PrefixFamily<M>,
+    {
+        let pages = prefix.iter().copied().filter(|&p| {
+            !self.fences.is_quarantined(p, u64::from(cache.pool().generation(p)))
+        }).collect();
+        self.release_or_park_cache_pages(cache, family, pages, Vec::new(), tier)
     }
 
     /// Releases `pages` back to `cache` via `release_dma_pages`, or — if `PrefixCache::release`
@@ -1285,8 +1369,8 @@ impl KvTierCoordinator {
     }
 
     /// Eviction-time exclusive move-out using v10's exact `PrefixCache::freeing_victim_snapshot`
-    /// (`sole_owner_pages`, ZERO running-request victims AND ZERO shared-snapshot victims even
-    /// between steps), strictly bounded by `config.max_evict_units_per_step` units per call.
+    /// (only private units move, even across steps), strictly bounded by
+    /// `config.max_evict_units_per_step` units per call.
     ///
     /// - When card has no pressure, callers simply do not invoke eviction -> `0` copy-out!
     /// - Large multi-unit snapshots persist incremental progress on [`ActiveEviction`] across
@@ -1295,10 +1379,14 @@ impl KvTierCoordinator {
     /// - When a component vault is full, drops the LRU unpinned vaulted snapshot first and
     ///   retries; if no vaulted snapshot can be dropped, drops the inactive card snapshot cleanly
     ///   (`EvictOutcome::DroppedCleanly`) with zero `H_swap`, zero cooldown, and zero jam.
-    /// - If poll budget expires on a unit and cancellation does not drain within the bounded poll
-    ///   attempt, retains the `MigrationTx` safely in `pending_cleanup` and reports
-    ///   `EvictOutcome::RolledBack { outcome: CancelOutcome::PendingCleanup { .. }, .. }` (never
-    ///   dropping the handle or falsely reporting `quarantined: false`).
+    /// - When a store transfer does not finish within `max_poll_rounds` (e.g. async Spark RDMA or
+    ///   PCIe copy), parks the in-flight `MigrationTx` and its retained DMA source page refs on
+    ///   [`ActiveEviction`] and returns [`EvictOutcome::InProgress`] so subsequent ticks resume
+    ///   from the exact in-flight unit without rolling back or restarting from unit 0.
+    /// - If explicit cancellation (`cancel_active_eviction`) or an ownership-change rollback cannot
+    ///   drain within bounded cancel polls, retains the `MigrationTx` safely in `pending_cleanup`
+    ///   and reports `CancelOutcome::PendingCleanup` (never dropping the handle or falsely
+    ///   reporting `quarantined: false`).
     #[allow(clippy::too_many_arguments)]
     pub fn evict_inactive_snapshot_to_vault<E, M, F, V>(
         &mut self,
@@ -1420,12 +1508,14 @@ impl KvTierCoordinator {
             let (victim, expected_mark_slot) = if let Some((entry_id, expected_slot)) = selected {
                 if Some(entry_id) == keep {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim matches protected keep entry".into(),
                     });
                 }
                 let Some(victim) = cache.evictable_snapshot_by_id(entry_id) else {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim disappeared or is no longer freeable"
                             .into(),
@@ -1433,6 +1523,7 @@ impl KvTierCoordinator {
                 };
                 if bank.is_some_and(|kind| victim.kind != kind) {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim bank mismatch".into(),
                     });
@@ -1440,6 +1531,7 @@ impl KvTierCoordinator {
                 let live_slot = cache.snapshot_entry_mark_slot(entry_id);
                 if has_marks && live_slot != expected_slot {
                     return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::CardRace,
                         outcome: CancelOutcome::DrainedClean,
                         reason: "selected eviction victim mark slot changed before store started"
                             .into(),
@@ -1510,21 +1602,28 @@ impl KvTierCoordinator {
                 });
             }
 
-            // Verify EVERY page in the vaulted units is SOLELY owned by this victim snapshot
+            // Verify every page to be moved (excluding a shared prefix) is solely owned
             // (zero running-request refs, zero pending DMA refs, AND zero other retained inactive
-            // snapshots sharing it!).
-            let sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
+            // snapshots sharing it — including any retained `Prompt` sharing a prefix with a
+            // `Turn`, since Landing 1's vault matches whole vaulted snapshots only and never
+            // retires a `Prompt` that the vault cannot serve!).
             let total_unit_pages = complete_units
                 .checked_mul(pages_per_unit)
                 .ok_or(KvPagingError::Overflow("evict_total_unit_pages"))?;
-            let all_complete_pages_sole_owned = victim
+            let vaulted_tokens = if has_marks {
+                victim.tokens.clone()
+            } else {
+                victim.tokens[..complete_units * native_rows].to_vec()
+            };
+            let plan = victim
                 .pages
                 .get(..total_unit_pages)
-                .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
-            if !all_complete_pages_sole_owned {
+                .and_then(|pages| cache.vault_move_plan(&victim, pages, pages_per_unit));
+            let Some(shared_prefix) = plan else {
                 // Victim shares complete-unit pages with a running request, pending DMA, or another
                 // retained inactive snapshot: drop only this victim's refs cleanly (zero duplicate
-                // vault copies, zero dangling card frames for the surviving holder!).
+                // vault copies, zero dangling card frames for the surviving holder, and every
+                // retained Prompt prefix remains intact on card!).
                 cache
                     .evict_snapshot(family, victim.id)
                     .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
@@ -1533,18 +1632,14 @@ impl KvTierCoordinator {
                 return Ok(EvictOutcome::DroppedCleanly {
                     evicted_entry: victim.id,
                 });
-            }
+            };
 
             let unit_pages = victim.pages[..total_unit_pages].to_vec();
-            let unit_frames: Vec<(u32, u64)> = unit_pages
+            let first = shared_prefix.map_or(0, |(_, count)| count);
+            let unit_frames: Vec<(u32, u64)> = unit_pages[first..]
                 .iter()
                 .map(|&p| (p, u64::from(cache.pool().generation(p))))
                 .collect();
-            let vaulted_tokens = if has_marks {
-                victim.tokens.clone()
-            } else {
-                victim.tokens[..complete_units * native_rows].to_vec()
-            };
 
             self.active_eviction = Some(ActiveEviction {
                 entry_id: victim.id,
@@ -1555,8 +1650,9 @@ impl KvTierCoordinator {
                 unit_frames,
                 pages_per_unit,
                 complete_units,
-                next_unit_idx: 0,
-                moved_units: Vec::with_capacity(complete_units),
+                shared_prefix,
+                next_unit_idx: first / pages_per_unit,
+                moved_units: Vec::with_capacity(complete_units - first / pages_per_unit),
                 inflight_tx: None,
                 held_cache_pages: Vec::new(),
                 expected_mark_slot,
@@ -1565,19 +1661,39 @@ impl KvTierCoordinator {
         }
 
         let mut active = self.active_eviction.take().expect("active eviction set");
+        let budget = self.config.max_evict_units_per_step.max(1);
 
-        // Re-verify sole ownership, unchanged page generations, and intact mark slot before
-        // continuing an incremental eviction across steps (a running request or newly captured
-        // snapshot could have forked from `active.entry_id` between steps!).
+        // O(budget) per-step re-verification of sole ownership (accounting for any DMA refs held
+        // by a parked `active.inflight_tx`), unchanged page generations, and intact mark slot
+        // before continuing an incremental eviction across steps! Checking the first private unit catches
+        // any prefix fork from `active.entry_id` immediately without O(N^2) per-step full-entry
+        // rescans; a single full O(N) check runs once at final ownership flip below.
+        let step_start_idx = active.next_unit_idx.saturating_mul(active.pages_per_unit);
+        let step_end_idx = active
+            .next_unit_idx
+            .saturating_add(budget)
+            .min(active.complete_units)
+            .saturating_mul(active.pages_per_unit);
+        let first = active.shared_prefix.map_or(0, |(_, n)| n);
+        let root_end_idx = first + active.pages_per_unit;
+        let checked_indices =
+            (first..root_end_idx).chain(step_start_idx.max(root_end_idx)..step_end_idx);
         let still_sole_owned = Some(active.entry_id) != keep
-            && cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
+            && active.shared_prefix.is_none_or(|(id, count)| cache.has_vault_prefix(id, count))
+            && cache.is_sole_entry_owner_at(
+                active.entry_id,
+                &active.unit_pages,
+                checked_indices.clone(),
+                &active.held_cache_pages,
+            )
             && active
                 .expected_mark_slot
                 .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))
-            && active
-                .unit_frames
-                .iter()
-                .all(|&(p, g)| u64::from(cache.pool().generation(p)) == g);
+            && checked_indices.into_iter().all(|idx| {
+                active.unit_frames.get(idx - first).is_some_and(|&(p, g)| {
+                    u64::from(cache.pool().generation(p)) == g
+                })
+            });
         if !still_sole_owned {
             let (outcome, release_now) = vault.with_vault(cache, |v| {
                 Self::release_units_from_vault(&active.moved_units, v);
@@ -1604,12 +1720,23 @@ impl KvTierCoordinator {
                 self.release_or_park_cache_pages(cache, family, pages, held_frames, active.tier)?;
             }
             return Ok(EvictOutcome::RolledBack {
+                kind: EvictRollbackKind::CardRace,
                 outcome,
                 reason: "eviction victim changed or acquired a new reference between steps".into(),
             });
         }
 
-        let budget = self.config.max_evict_units_per_step.max(1);
+        // Vault handles borrow the cache during submission. Refresh stale anchors
+        // before ranking orphans, but never rescan the vault on every poll of a
+        // parked store. Only changes in retained entries can supply a new anchor.
+        if !cache.retained_entry_ids().eq(self.last_retained_ids.iter().copied()) {
+            self.last_retained_ids.clear();
+            self.last_retained_ids.extend(cache.retained_entry_ids());
+            for snapshot in self.vaulted.values_mut().filter(|s| !s.pinned_by_restore) {
+                snapshot.rebind_prefix(cache);
+            }
+        }
+        let live_entries = self.last_retained_ids.clone();
         let mut units_moved_this_step = 0usize;
         let mut lru_dropped_this_step = 0usize;
 
@@ -1618,7 +1745,7 @@ impl KvTierCoordinator {
             let start = unit_idx * active.pages_per_unit;
             let end = start + active.pages_per_unit;
             let unit_pages = active.unit_pages[start..end].to_vec();
-            let unit_frames = active.unit_frames[start..end].to_vec();
+            let unit_frames = active.unit_frames[start - first..end - first].to_vec();
 
             // Hold explicit `PrefixCache` DMA references on the source pages BEFORE submitting
             // any store DMA so ordinary cache pressure or full-vault retry/eviction can NEVER
@@ -1665,7 +1792,14 @@ impl KvTierCoordinator {
                         ) {
                             Ok(tx) => break tx,
                             Err(KvPagingError::VaultFull { .. }) => {
-                                match self.drop_lru_vault_snapshot(v) {
+                                let orphan = |s: &VaultedSnapshot| s.shared_prefix.as_ref()
+                                    .is_some_and(|(owner, _)| live_entries.binary_search(owner).is_err());
+                                let dropped = self.drop_lru_vault_snapshot_matching(v, orphan)
+                                    .and_then(|id| match id {
+                                        Some(_) => Ok(id),
+                                        None => self.drop_lru_vault_snapshot(v),
+                                    });
+                                match dropped {
                                     Ok(Some(_)) => {
                                         lru_dropped += 1;
                                         continue;
@@ -1824,20 +1958,14 @@ impl KvTierCoordinator {
                         }
                     }
                     _ => {
-                        // Poll budget expired: cancel and drain within bounded cancel polls, or
-                        // retain BOTH `tx` AND `retained_dma_pages` safely in `pending_cleanup`!
-                        Self::release_units_from_vault(&active.moved_units, v);
-                        let (outcome, rel) = self.cancel_eviction_tx(
+                        // Still in-flight after the per-step poll budget: park `tx` AND its
+                        // retained DMA source pages on `ActiveEviction` just like restores do,
+                        // returning `InProgress` so the next scheduler tick resumes without
+                        // cancelling or restarting from unit 0 (`#53219` `[IMPORTANT] #1`).
+                        Ok(UnitEvictResult::InFlight {
                             tx,
-                            active.tier,
-                            retained_dma_pages,
-                            v,
-                            max_poll_rounds,
-                        )?;
-                        Ok(UnitEvictResult::RolledBack {
-                            outcome,
-                            reason: "eviction did not finalize within poll budget".into(),
-                            release_dma_pages: rel,
+                            lru_dropped,
+                            held_dma_pages: retained_dma_pages,
                         })
                     }
                 }
@@ -1872,6 +2000,17 @@ impl KvTierCoordinator {
                     active.total_vault_lru_dropped += lru_dropped;
                     lru_dropped_this_step += lru_dropped;
                     units_moved_this_step += 1;
+                }
+                UnitEvictResult::InFlight {
+                    tx,
+                    lru_dropped,
+                    held_dma_pages,
+                } => {
+                    active.inflight_tx = Some(tx);
+                    active.held_cache_pages = held_dma_pages;
+                    active.total_vault_lru_dropped += lru_dropped;
+                    lru_dropped_this_step += lru_dropped;
+                    break;
                 }
                 UnitEvictResult::DropCleanly { release_dma_pages } => {
                     self.release_or_park_cache_pages(
@@ -1912,7 +2051,11 @@ impl KvTierCoordinator {
                         let bad_pages: Vec<u32> = frames.iter().map(|&(p, _)| p).collect();
                         cache.unlink_snapshots_referencing_pages(family, &bad_pages);
                     }
-                    return Ok(EvictOutcome::RolledBack { outcome, reason });
+                    return Ok(EvictOutcome::RolledBack {
+                        kind: EvictRollbackKind::StoreFailure,
+                        outcome,
+                        reason,
+                    });
                 }
                 UnitEvictResult::ErrorWithRelease {
                     err,
@@ -1935,7 +2078,7 @@ impl KvTierCoordinator {
         if active.next_unit_idx < active.complete_units {
             let evicting_entry = active.entry_id;
             let units_moved_total = active.moved_units.len();
-            let total_units = active.complete_units;
+            let total_units = active.complete_units - first / active.pages_per_unit;
             self.active_eviction = Some(active);
             return Ok(EvictOutcome::InProgress {
                 evicting_entry,
@@ -1946,8 +2089,13 @@ impl KvTierCoordinator {
             });
         }
 
-        // Final exclusive-ownership, mark-slot, and recyclability verification before flip!
-        if !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
+        // Final full-snapshot exclusive-ownership, generation, mark-slot, and recyclability
+        // verification ONCE before ownership flip (O(N) total across the whole eviction)!
+        if !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages[first..])
+            || !active
+                .unit_frames
+                .iter()
+                .all(|&(p, g)| u64::from(cache.pool().generation(p)) == g)
             || !active
                 .expected_mark_slot
                 .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))
@@ -1969,6 +2117,7 @@ impl KvTierCoordinator {
                 CancelOutcome::DrainedClean
             };
             return Ok(EvictOutcome::RolledBack {
+                kind: EvictRollbackKind::CardRace,
                 outcome,
                 reason: "eviction frames became pinned or shared before final ownership flip"
                     .into(),
@@ -1976,21 +2125,22 @@ impl KvTierCoordinator {
         }
 
         // Check snapshot-id overflow BEFORE evicting from card so publication after eviction is
-        // infallible (reclaiming staged vault slots on overflow).
-        if self.next_snapshot_id.checked_add(1).is_none() {
+        // strictly infallible (reclaiming staged vault slots on overflow and never `?`-bailing
+        // after `self.vaulted.insert`, which would orphan metadata/marks!).
+        let Some(next_snapshot_id) = self.next_snapshot_id.checked_add(1) else {
             let _ = vault.with_vault(cache, |v| {
                 Self::release_units_from_vault(&active.moved_units, v);
                 Ok(())
             });
             return Err(KvPagingError::Overflow("vaulted_snapshot_id"));
-        }
+        };
 
         // Step 4 ownership flip: evict card snapshot FIRST (can fail with `Held` when a host
-        // snapshot copy did not drain!); publish vaulted binding ONLY on `Ok(true)`, and cleanly
-        // reclaim ALL staged vault slots on `Err` or missing entry!
+        // snapshot copy did not drain!); publish vaulted binding infallibly ONLY on `Ok(true)`.
         match cache.evict_snapshot(family, active.entry_id) {
             Ok(true) => {
-                let snapshot_id = self.alloc_snapshot_id()?;
+                let snapshot_id = self.next_snapshot_id;
+                self.next_snapshot_id = next_snapshot_id;
                 self.clock = self.clock.saturating_add(1);
                 let units_moved = active.moved_units.len();
                 let vault_lru_dropped = active.total_vault_lru_dropped;
@@ -2002,6 +2152,11 @@ impl KvTierCoordinator {
                         last_use: self.clock,
                         tokens: active.tokens,
                         tier: active.tier,
+                        shared_prefix: active.shared_prefix.map(|(id, count)| {
+                            let frames = active.unit_pages[..count].iter()
+                                .map(|&p| (p, cache.pool().generation(p))).collect();
+                            (id, frames)
+                        }),
                         units: active.moved_units,
                         pinned_by_restore: false,
                     },
@@ -2019,6 +2174,7 @@ impl KvTierCoordinator {
                     Ok(())
                 });
                 Ok(EvictOutcome::RolledBack {
+                    kind: EvictRollbackKind::CardRace,
                     outcome: CancelOutcome::DrainedClean,
                     reason: "eviction victim disappeared before final card eviction".into(),
                 })
@@ -2045,6 +2201,12 @@ impl KvTierCoordinator {
         &mut self,
         mut snapshot: VaultedSnapshot,
     ) -> Result<u64, RecordVaultedSnapshotError> {
+        if snapshot.shared_prefix.is_some() {
+            return Err(RecordVaultedSnapshotError {
+                error: KvPagingError::Rejected("shared bindings require a cache eviction".into()),
+                snapshot,
+            });
+        }
         if snapshot.snapshot_id == 0 {
             let id = match self.alloc_snapshot_id() {
                 Ok(id) => id,
@@ -2089,6 +2251,17 @@ impl KvTierCoordinator {
         let id = snapshot.snapshot_id;
         self.vaulted.insert(id, snapshot);
         Ok(id)
+    }
+
+    /// Resolve again at admission because the anchor can change after lookup.
+    pub(super) fn resolve_snapshot<E: CopyEngine, M: Clone + Default>(
+        &mut self, snapshot_id: u64, cache: &PrefixCache<E, M>,
+    ) -> Option<&VaultedSnapshot> {
+        let snapshot = self.vaulted.get_mut(&snapshot_id)?;
+        if !snapshot.pinned_by_restore && !snapshot.rebind_prefix(cache) {
+            return None;
+        }
+        Some(snapshot)
     }
 
     /// Pre-admission validation shared by `admit_returning_restore` and `restore_then_fork_step`.
@@ -2166,6 +2339,29 @@ impl KvTierCoordinator {
         snapshot_id: u64,
         destination_frames: Vec<(u32, u64)>,
     ) -> Result<RestoreAdmission, KvPagingError> {
+        self.admit_bound_restore(
+            None, reserve, room, active_demands, lease, draft, stalled, conversation_id,
+            snapshot_id, destination_frames,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_bound_restore(
+        &mut self,
+        shared_prefix: Option<(EntryId, usize)>,
+        reserve: &mut KvReserve,
+        room: Room,
+        active_demands: &[Demand<'_>],
+        lease: &Lease,
+        draft: Option<DraftDemand>,
+        stalled: bool,
+        conversation_id: u64,
+        snapshot_id: u64,
+        destination_frames: Vec<(u32, u64)>,
+    ) -> Result<RestoreAdmission, KvPagingError> {
+        if self.vaulted.get(&snapshot_id).and_then(VaultedSnapshot::binding) != shared_prefix {
+            return Err(KvPagingError::Rejected("missing retained prefix binding".into()));
+        }
         let (tier, total_units, pages_per_unit) = self.validate_restore_admission_preconditions(
             conversation_id,
             snapshot_id,
@@ -2198,6 +2394,7 @@ impl KvTierCoordinator {
                 lease: *lease,
                 admitted_pages,
                 pages_per_unit,
+                shared_prefix_pages: shared_prefix.map_or(0, |(_, n)| n),
                 destination_frames,
                 total_units,
                 restored_units: 0,
@@ -2249,16 +2446,32 @@ impl KvTierCoordinator {
         F: PrefixFamily<M>,
         V: VaultHandle<E, M>,
     {
-        let (outcome, release_item) = vault.with_vault(cache, |v| {
-            self.cancel_restore_inner(conversation_id, held_cache_pages, v, max_poll_rounds)
-        })?;
+        let mut suffix = held_cache_pages;
+        let mut prefix = None;
+        let result = vault.with_vault(cache, |v| {
+            if let Some(conv) = self.restoring.get(&conversation_id) {
+                if conv.state == RestoreState::Restoring && conv.tier == v.tier()
+                    && conv.shared_prefix_pages > 0
+                {
+                    if suffix.len() < conv.shared_prefix_pages {
+                        return Err(KvPagingError::InvalidConfig("short restore placement".into()));
+                    }
+                    prefix = Some((suffix.drain(..conv.shared_prefix_pages).collect::<Vec<_>>(), conv.tier));
+                }
+            }
+            self.cancel_restore_inner(conversation_id, suffix, v, max_poll_rounds)
+        });
+        // Even a polling error may have transferred the suffix to pending_cleanup.
+        let prefix_result = match prefix {
+            Some((pages, tier)) => self.release_restore_prefix(cache, family, &pages, tier),
+            None => Ok(()),
+        };
+        let (outcome, release_item) = result?;
         if let Some(item) = release_item {
             match cache.release(family, &item.held_cache_pages) {
                 Ok(()) => {
                     if let Some(snap_id) = item.pinned_snapshot_id {
-                        if let Some(snap) = self.vaulted.get_mut(&snap_id) {
-                            snap.pinned_by_restore = false;
-                        }
+                        self.unpin_vaulted_snapshot(snap_id);
                     }
                 }
                 Err(err) => {
@@ -2269,6 +2482,7 @@ impl KvTierCoordinator {
                 }
             }
         }
+        prefix_result?;
         Ok(outcome)
     }
 
@@ -2457,9 +2671,7 @@ impl KvTierCoordinator {
         // (and park the item in `pending_cleanup` if a dirty family drain fails).
         self.restoring.remove(&conversation_id);
         if held_cache_pages.is_empty() {
-            if let Some(snap) = self.vaulted.get_mut(&snapshot_id) {
-                snap.pinned_by_restore = false;
-            }
+            self.unpin_vaulted_snapshot(snapshot_id);
             return Ok((CancelOutcome::DrainedClean, None));
         }
         Ok((
@@ -2623,7 +2835,7 @@ impl KvTierCoordinator {
                 // Hold vault-slot release until ALL units of this snapshot commit so partial
                 // multi-unit failures never leave freed/reused slots advertised!
                 tx.set_defer_restore_vault_release(true);
-                let reqs = build_fetch_reqs(next_unit_idx, &unit_frames, &tx.legs);
+                let reqs = build_fetch_reqs(unit.logical_unit_idx, &unit_frames, &tx.legs);
                 if let Err(err) = tx.submit_restore(&reqs, vault) {
                     let _ = self.fences.retire_transport(tx.tx_id, true, &[]);
                     return Err(err);
@@ -2833,7 +3045,19 @@ impl KvTierCoordinator {
             )));
         }
         let native_rows = usize::from(self.config.native_unit_rows);
-        let vaulted_prefix_tokens = snap_units
+        let Some(snapshot) = self.resolve_snapshot(snapshot_id, cache) else {
+            return Ok(None);
+        };
+        let shared_prefix = snapshot.binding();
+        let first = shared_prefix.map_or(0, |(_, count)| count);
+        if shared_prefix.is_some_and(|(id, n)| !cache.has_vault_prefix(id, n)
+            || n > cache.pool().full_pages(family.write_frontier(self.vaulted[&snapshot_id].tokens.len())))
+        {
+            return Ok(None);
+        }
+        let logical_units = snap_units.checked_add(first / pages_per_unit)
+            .ok_or(KvPagingError::Overflow("fork_logical_units"))?;
+        let vaulted_prefix_tokens = logical_units
             .checked_mul(native_rows)
             .ok_or(KvPagingError::Overflow("vaulted_prefix_tokens"))?;
         let snap_token_len = self.vaulted[&snapshot_id].tokens.len();
@@ -2859,14 +3083,23 @@ impl KvTierCoordinator {
 
         // Allocate destination card pages in `PrefixCache` covering all vaulted units (which also
         // covers `frontier <= restored_prefix_tokens`).
-        let required_pages = snap_units
+        let required_pages = logical_units
             .checked_mul(pages_per_unit)
             .ok_or(KvPagingError::Overflow("fork_restore_required_pages"))?;
         let alloc_tokens = required_pages
             .checked_mul(page_rows)
             .ok_or(KvPagingError::Overflow("fork_restore_alloc_tokens"))?;
+        if let Some((owner, count)) = shared_prefix {
+            let need = cache.pool().need_for(count..required_pages);
+            if !cache.make_room_for(family, need, Some(owner))
+                .map_err(|e| KvPagingError::Prefix(e.to_string()))?
+                || !cache.has_vault_prefix(owner, count)
+            {
+                return Ok(None);
+            }
+        }
         let admitted = cache
-            .admit_cold(family, alloc_tokens, alloc_tokens, &mut build_placement)
+            .admit_vault_restore(family, alloc_tokens, alloc_tokens, shared_prefix, &mut build_placement)
             .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
         let card_pages = family.pages(&admitted.placement).to_vec();
         if card_pages.len() < required_pages {
@@ -2876,7 +3109,7 @@ impl KvTierCoordinator {
                 card_pages.len()
             )));
         }
-        let dest_frames: Vec<(u32, u64)> = card_pages
+        let dest_frames: Vec<(u32, u64)> = card_pages[first..]
             .iter()
             .map(|&p| (p, u64::from(cache.pool().generation(p))))
             .collect();
@@ -2893,6 +3126,7 @@ impl KvTierCoordinator {
                 lease: *lease,
                 admitted_pages: card_pages.len(),
                 pages_per_unit,
+                shared_prefix_pages: first,
                 destination_frames: dest_frames.clone(),
                 total_units: snap_units,
                 restored_units: 0,
@@ -2913,9 +3147,13 @@ impl KvTierCoordinator {
                 }
                 Ok(RestoreState::Restoring) => continue,
                 Ok(RestoreState::Failed { quiescent, reason }) => {
+                    // No fork will run. Separate the card-only references before parking
+                    // or quarantining suffix destinations.
+                    let mut card_pages = card_pages;
+                    let prefix: Vec<_> = card_pages.drain(..first).collect();
+                    let _ = self.release_restore_prefix(cache, family, &prefix, tier);
                     if !quiescent {
-                        // Unproven DMA: permanently quarantine ALL destination frames and NEVER
-                        // return `card_pages` to `PrefixCache`!
+                        // Unproven DMA: only the suffix is a transport destination.
                         self.fences.quarantine_permanently(&dest_frames, &[]);
                         self.restoring.remove(&conversation_id);
                         return Err(KvPagingError::Transport {
@@ -3184,7 +3422,7 @@ impl KvTierCoordinator {
                     if quiescent { &[] } else { &tx.landing_buffers },
                 );
             }
-            if !quiescent {
+            if !quiescent && !item.held_frames.is_empty() {
                 self.fences
                     .quarantine_permanently(&item.held_frames, affected_buffers);
                 // Permanently quarantined: drop item WITHOUT returning `held_cache_pages`!

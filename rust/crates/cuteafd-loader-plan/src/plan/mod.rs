@@ -577,6 +577,17 @@ impl PlanReport {
         self.hints.push(Hint { what, how: how.into() });
     }
 
+    /// Say which towers `auto` turned off for lack of memory. An explicit placement without room is a refusal instead.
+    /// The requested mode is no guide: some layouts set it to off along with the tower.
+    fn hint_declined_towers(&mut self) {
+        if !self.fits || !self.placement_supported { return; }
+        for (option, tower) in [("VISION", &self.encoder), ("AUDIO", &self.audio_encoder)] {
+            if let Some(tower) = tower.as_ref().filter(|tower| tower.turned_off()) {
+                self.hints.push(tower.auto_off_hint(option));
+            }
+        }
+    }
+
     pub fn executable(&self) -> bool { self.launchable(false) }
 
     pub fn wip_launchable(&self) -> bool { self.launchable(true) }
@@ -2103,6 +2114,7 @@ pub fn finalize_media_report(report: &mut PlanReport, checkpoint: &Checkpoint,
         };
         if let Some(owner) = owner { report.bytes_by_owner.insert(owner, encoder.admitted_bytes()); }
     }
+    report.hint_declined_towers();
     if let Some(encoder) = &report.audio_encoder {
         let owner = match &encoder.kind {
             encoder::EncoderKind::Rtx { gpu } => Some(format!("rtx{gpu} audio")),

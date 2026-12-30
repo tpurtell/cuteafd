@@ -1106,7 +1106,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 mtp,
-                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
+                catalog.has_vision,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),
@@ -1114,37 +1114,16 @@ impl Family for NemoChonk {
             )),
             ..Default::default()
         };
-        let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
-        if sparks > 0 && catalog.is_ragged {
-            let accounting = resident_accounting(&exact, &dense, &[])?;
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: format!(
-                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to #1615)"
-                    ),
-                    how: "Serve locally on 2x RTX (0 Sparks) until #1615 adds ragged Spark mount and SparkNest push.".into(),
-                }],
-                deployment: base_deployment(default_mtp),
-            }));
-        }
+        let default_mtp = catalog.has_mtp;
         let routed_world = if sparks == 0 { ctx.inventory.routed_tp } else { sparks };
         let routed_ep = ctx.inventory.routed_ep;
         let routed_tp = ctx.inventory.routed_tp;
-        let staging_ranks: Vec<usize> = if sparks > 0 {
-            (0..routed_ep).map(|ep_rank| ep_rank * routed_tp).collect()
-        } else if catalog.is_ragged && routed_tp > 1 {
-            (0..routed_tp).collect()
-        } else {
-            vec![0]
-        };
+        // Match Inventory's widest-per-layer scan, including its tie order. Compact
+        // experts can put the extra block on any TP rank within each EP group.
+        let tp_ranks = if catalog.is_ragged { routed_tp } else { 1 };
+        let staging_ranks = (0..tp_ranks).flat_map(|tp_rank| {
+            (0..routed_ep).map(move |ep_rank| ep_rank * routed_tp + tp_rank)
+        });
         let mut widest_by_sub: BTreeMap<usize, MatrixBytes> = BTreeMap::new();
         let mut accounting_opt = None;
         for rank in staging_ranks {
@@ -1276,40 +1255,6 @@ impl Family for NemoChonk {
             .layout
             .as_ref()
             .map_or(default_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
-        if planned_mtp && catalog.mtp_has_quantized_pair_proj {
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling BF16 pair kernels (weights_proj/gate) are fused-only today".into(),
-                    how: "Pass --mtp 0 until unfused BF16 pair projections are exported for quantized MTP core.".into(),
-                }],
-                deployment: base_deployment(false),
-            }));
-        }
-        if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616)".into(),
-                    how: "Pass --vision off (or --vision auto) to serve text-only until #1616 adds FITQ 2.0 vision execution.".into(),
-                }],
-                deployment: base_deployment(planned_mtp),
-            }));
-        }
         let manifest_path = decode_manifest(ctx.options.layout.as_ref());
         let decision = match catalog.resolve_decode(
             &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
@@ -1364,6 +1309,42 @@ impl Family for NemoChonk {
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
+                let fits_without_drafter = planned_mtp
+                    && cuteafd_loader_placement::placement::expert_cache::is_capacity_shortfall(
+                        &error,
+                    )
+                    && {
+                        let mut without_mtp = layout_opts.clone();
+                        without_mtp.native_mtp_layers = 0;
+                        placement::solve_fitq2(
+                            &cfg,
+                            &catalog,
+                            ctx,
+                            &without_mtp,
+                            effective_prefill,
+                            effective_decode,
+                        )
+                        .is_ok()
+                    };
+                let (what, how) = if fits_without_drafter {
+                    (
+                        format!(
+                            "NemoChonk FITQ 2.0 placement refused: {error:#} \
+                             (fits without the MTP drafter; pass --mtp 0 or SPECULATOR=off)"
+                        ),
+                        "It fits without the MTP drafter: pass --mtp 0 or SPECULATOR=off to serve without it. \
+                         Otherwise use 0 or 1 to 8 Spark ranks, \
+                         automatic RTX onboarding, a smaller KV format, or more device memory."
+                            .into(),
+                    )
+                } else {
+                    (
+                        format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
+                        "Use 0 or 1 to 8 Spark ranks, \
+                         automatic RTX onboarding, a smaller KV format, or more device memory."
+                            .into(),
+                    )
+                };
                 return Ok(Some(ExecutablePlan {
                     runtime: RuntimeStatus::Planned,
                     accounting,
@@ -1373,10 +1354,7 @@ impl Family for NemoChonk {
                     memory_layout: None,
                     placement_supported: false,
                     fits: false,
-                    hints: vec![Hint {
-                        what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
-                        how: "Use 0 or 1 to 8 Spark ranks, automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
-                    }],
+                    hints: vec![Hint { what, how }],
                     deployment: base_deployment(planned_mtp),
                 }));
             }
@@ -1472,7 +1450,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 outcome.mtp,
-                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
+                catalog.has_vision,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),

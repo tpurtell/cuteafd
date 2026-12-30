@@ -13,17 +13,81 @@
 //! checkpoint's own `[IMG_BREAK]`/`[IMG_END]` embedding rows (copied from
 //! `tok_embeddings`) into those positions, so the injected span is exactly
 //! what the LM's embedding gather would produce for the marker tokens.
-use super::{ReadTransform,ConstantRegion, Result, TensorRead, TowerSpec, VisionError};
+use super::{ling_fitq::Sources, ReadTransform,ConstantRegion, Result, TensorRead, TowerSpec, VisionError};
 pub use cuteafd_loader_glm5::families::mistral_large4::vision::*;
 use cuteafd_core::DType;
 use cuteafd_ffi::vision::{VisionBlock, VisionSpec, NO_VISION_OFFSET};
-use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
+use cuteafd_loader_io::{
+    formats::fitq2::{Kind, Manifest},
+    media::vision_contracts::pixtral::{is_vision_tensor, NemoChonkPixtralContract},
+    read_safetensors_metadata, SafetensorsTensorMetadata,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
-fn catalog(snapshot: &Path) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
+const EMBEDDING: &str = "tok_embeddings.weight";
+type Catalog = BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>;
+
+/// A tower's tensors and how they are stored.
+struct Stored {
+    tensors: Catalog,
+    /// The `[IMG_BREAK]` and `[IMG_END]` rows of the embedding.
+    markers: [(PathBuf, SafetensorsTensorMetadata); 2],
+    /// Decodes what is not stored as BF16: `fq6` matrices and `int8row` markers.
+    sources: Option<Arc<Sources>>,
+}
+
+impl Stored {
+    /// Official BF16 tensors under their own names.
+    fn bf16(snapshot: &Path, lm_hidden: usize, markers: Markers) -> Result<Self> {
+        let mut tensors = catalog(snapshot)?;
+        let (path, embedding) = tensors.remove(EMBEDDING)
+            .ok_or_else(|| VisionError::Unsupported(format!("missing {EMBEDDING}")))?;
+        let markers = marker_rows(&path, &embedding, lm_hidden, markers)?;
+        Ok(Self { tensors, markers, sources: None })
+    }
+
+    /// A FITQ 2.0 package: the exact BF16 tensors, and the `fq6` matrices as they are after decoding.
+    fn fitq2(root: &Path, manifest: &Manifest, contract: &NemoChonkPixtralContract, markers: Markers)
+        -> anyhow::Result<Self> {
+        contract.check_fitq2(manifest)?;
+        let (mut sources, tensors) = Sources::open_from_manifest(root, manifest, MERGED,
+            is_vision_tensor, is_vision_tensor, |_| None)?;
+        let record = &manifest.records[EMBEDDING];
+        let markers = if record.kind == Kind::Int8Row {
+            [sources.add_int8_row(manifest, EMBEDDING, markers.row_break as usize)?,
+                sources.add_int8_row(manifest, EMBEDDING, markers.end as usize)?]
+        } else {
+            marker_rows(&root.join(&record.shard), &record.parts["data"], contract.lm_hidden, markers)?
+        };
+        Ok(Self { tensors, markers, sources: (!sources.is_empty()).then(|| Arc::new(sources)) })
+    }
+}
+
+/// The two marker rows of a BF16 embedding table, byte for byte.
+fn marker_rows(path: &Path, embedding: &SafetensorsTensorMetadata, lm_hidden: usize, markers: Markers)
+    -> Result<[(PathBuf, SafetensorsTensorMetadata); 2]> {
+    let vocab = *embedding.shape.first().unwrap_or(&0);
+    if embedding.dtype != DType::Bf16 || embedding.shape != [vocab, lm_hidden]
+        || markers.row_break as usize >= vocab || markers.end as usize >= vocab {
+        return Err(VisionError::Unsupported(format!(
+            "tok_embeddings must be BF16 [vocab, {lm_hidden}] holding the markers"
+        )));
+    }
+    let row = (lm_hidden * 2) as u64;
+    Ok([markers.row_break, markers.end].map(|id| (path.to_owned(), SafetensorsTensorMetadata {
+        name: format!("{EMBEDDING}[{id}]"),
+        dtype: DType::Bf16,
+        shape: vec![lm_hidden],
+        byte_offset: embedding.byte_offset + u64::from(id) * row,
+        byte_length: row,
+    })))
+}
+
+fn catalog(snapshot: &Path) -> Result<Catalog> {
     let index_path = cuteafd_loader_placement::plan::checkpoint::index_path(snapshot)
         .map_err(|e| VisionError::Unsupported(e.to_string()))?;
     let index: serde_json::Value = cuteafd_loader_io::read_json_file(&index_path)?;
@@ -59,18 +123,25 @@ impl TowerSpec {
         let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         validate(&config, max_tokens).map_err(VisionError::Unsupported)?;
         let markers = Markers::from_snapshot(snapshot).map_err(VisionError::Unsupported)?;
-        let spec = Self::pack_pixtral(snapshot, max_tokens, LM_HIDDEN, markers, false, false)?;
+        let stored = Stored::bf16(snapshot, LM_HIDDEN, markers)?;
+        let spec = Self::pack_pixtral(stored, max_tokens, LM_HIDDEN, false, false)?;
         debug_assert_eq!(spec.native.weight_bytes, resident_weight_bytes());
         Ok(spec)
     }
 
-    /// NemoChonk's officially bundled Pixtral 30L tower (consolidated `params.json` naming,
-    /// LM width 3072 Nano / 5632 Flash, GELU-tanh adapter).
-    pub fn nemochonk_pixtral(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        use cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract;
-        let params: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("params.json"))?;
+    /// NemoChonk's bundled Pixtral 30L tower (consolidated naming, LM width 3072 Nano / 5632 Flash).
+    /// Its settings are those of `params.json`. `max_span` counts LM rows with the row markers;
+    /// `manifest` is the package's when the tensors are stored in FITQ 2.0.
+    pub fn nemochonk_pixtral(manifest: Option<&Manifest>, snapshot: &Path, max_span: usize) -> Result<Self> {
+        let params = cuteafd_loader_placement::plan::checkpoint::read_plain_config(snapshot)
+            .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
         let contract = NemoChonkPixtralContract::from_params(&params)
             .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+        Self::nemochonk_merged(manifest, snapshot, &contract, contract.merged_capacity(max_span))
+    }
+
+    fn nemochonk_merged(manifest: Option<&Manifest>, snapshot: &Path, contract: &NemoChonkPixtralContract,
+        max_tokens: usize) -> Result<Self> {
         if max_tokens == 0 || max_tokens > contract.max_merged_tokens() {
             return Err(VisionError::Unsupported(format!(
                 "NemoChonk Pixtral merged capacity {max_tokens} outside 1..={}",
@@ -82,23 +153,27 @@ impl TowerSpec {
             row_break: contract.image_break_token_id,
             end: contract.image_end_token_id,
         };
-        let spec = Self::pack_pixtral(snapshot, max_tokens, contract.lm_hidden, markers, contract.tanh_gelu, true)?;
+        let stored = match manifest {
+            Some(manifest) => Stored::fitq2(snapshot, manifest, contract, markers)
+                .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?,
+            None => Stored::bf16(snapshot, contract.lm_hidden, markers)?,
+        };
+        let spec = Self::pack_pixtral(stored, max_tokens, contract.lm_hidden, contract.tanh_gelu, true)?;
         debug_assert_eq!(spec.native.weight_bytes, contract.resident_weight_bytes());
         Ok(spec)
     }
 
     fn pack_pixtral(
-        snapshot: &Path,
+        stored: Stored,
         max_tokens: usize,
         lm_hidden: usize,
-        markers: Markers,
         tanh_gelu: bool,
         interleaved_rope: bool,
     ) -> Result<Self> {
-        let tensors = catalog(snapshot)?;
+        let Stored { tensors, markers, sources } = stored;
         let mut reads = Vec::new();
         let mut cursor = 0usize;
-        // Every tensor stays BF16: the shared RMS program reads BF16 gammas.
+        // Every tensor is resident as BF16: the shared RMS program reads BF16 gammas.
         let mut put = |name: &str, shape: &[usize], vector: bool| -> Result<u64> {
             let (path, metadata) = tensors.get(name).ok_or_else(|| VisionError::Unsupported(format!("missing {name}")))?;
             if metadata.dtype != DType::Bf16 || metadata.shape != shape
@@ -153,38 +228,24 @@ impl TowerSpec {
         native.merger_fc2 = put("vision_language_adapter.w_out.weight", &[lm_hidden, lm_hidden], false)?;
         drop(put);
         let tower = reads.len();
-        if tower != tower_tensors().len()
-            || tensors.keys().filter(|name| *name != "tok_embeddings.weight").count() != tower {
+        if tower != tower_tensors().len() || tensors.len() != tower {
             return Err(VisionError::Unsupported("unmapped Mistral vision tensors; update tower loader".into()));
         }
-        // The two marker rows of the BF16 embedding table, byte for byte.
-        let (path, embedding) = tensors.get("tok_embeddings.weight")
-            .ok_or_else(|| VisionError::Unsupported("missing tok_embeddings.weight".into()))?;
-        let vocab = *embedding.shape.first().unwrap_or(&0);
-        if embedding.dtype != DType::Bf16 || embedding.shape != [vocab, lm_hidden]
-            || markers.row_break as usize >= vocab || markers.end as usize >= vocab {
-            return Err(VisionError::Unsupported(format!(
-                "tok_embeddings must be BF16 [vocab, {lm_hidden}] holding the markers"
-            )));
-        }
-        let row = (lm_hidden * 2) as u64;
-        for (slot, id) in [(4, markers.row_break), (5, markers.end)] {
+        for (slot, (path, metadata)) in [4, 5].into_iter().zip(markers) {
             cursor = (cursor + 255) & !255;
-            let mut metadata = embedding.clone();
-            metadata.name = format!("tok_embeddings.weight[{id}]");
-            metadata.byte_offset += u64::from(id) * row;
-            metadata.byte_length = row;
-            metadata.shape = vec![lm_hidden];
             native.merger_extra[slot] = cursor as u64;
-            reads.push(TensorRead { path: path.clone(), metadata, destination: cursor, transform: ReadTransform::Direct });
-            cursor += row as usize;
+            let bytes = metadata.byte_length as usize;
+            reads.push(TensorRead { path, metadata, destination: cursor, transform: ReadTransform::Direct });
+            cursor += bytes;
         }
         cursor = (cursor + 255) & !255;
         native.inv_freq = cursor as u64;
         native.weight_bytes = (cursor + (HEAD_DIM / 2) * 4) as u64;
         let constant=ConstantRegion::fp32("rotary.inv_freq",native.inv_freq,axial_inv_freq(),
             "Pixtral vendor axial FP32 frequency recipe","PixtralRotaryEmbedding axial interleave (theta=10000)");
-        Self::from_parts_with_constants(native,reads,vec![constant])
+        let mut spec = Self::from_parts_with_constants(native,reads,vec![constant])?;
+        spec.ling_fitq = sources;
+        Ok(spec)
     }
 }
 
@@ -385,7 +446,7 @@ mod tests {
         assert_eq!(proc420.max_image_tokens, 240);
         let spec420 = TowerSpec::from_snapshot(dir420.path(), proc420.max_image_tokens).unwrap();
         assert_eq!(spec420.native.max_tokens, 225);
-        assert!(TowerSpec::nemochonk_pixtral(dir420.path(), 235).is_err());
+        assert!(TowerSpec::nemochonk_merged(None, dir420.path(), &c420, 235).is_err());
 
         // Local/remote encode limits built from `spec.native.max_tokens` (225) accept 15x15
         // (30x30 patches = 900, span 240) and reject 5x47 (10x94 patches = 940 > 900, span 240).
@@ -486,5 +547,300 @@ mod tests {
         let ml4_spec = TowerSpec::from_snapshot(ml4_dir.path(), MAX_MERGED_TOKENS).unwrap();
         assert_eq!(ml4_spec.reads.len(), tower_tensors().len() + 2);
         assert_eq!(ml4_spec.native.weight_bytes, resident_weight_bytes());
+    }
+
+    const W1: [&str; 2] = ["vision_encoder.transformer.layers.1.feed_forward.w1.weight",
+        "vision_encoder.transformer.layers.2.feed_forward.w1.weight"];
+
+    fn flash_contract() -> NemoChonkPixtralContract {
+        NemoChonkPixtralContract::from_params(&flash_params()).unwrap()
+    }
+
+    fn flash_params() -> serde_json::Value {
+        serde_json::json!({"dim": 5632, "norm_eps": 1e-5, "hybrid_layer_pattern": "M-*E", "gdp": {},
+            "residual": {"wide_residual": {}}, "moe": {"expert_latent_dim": 1024}, "vision_encoder": {
+            "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 30, "num_attention_heads": 16,
+            "patch_size": 14, "spatial_merge_size": 2, "num_channels": 3, "image_size": 1540, "max_image_size": 1540,
+            "rope_theta": 10000.0, "add_pre_mm_projector_layer_norm": true, "adapter_bias": false,
+            "projector_gelu_tanh_approximate": true, "image_token_id": 10, "image_break_token_id": 12,
+            "image_end_token_id": 13}})
+    }
+
+    fn read_package(dir: &Path) -> Manifest {
+        use cuteafd_loader_io::formats::fitq2::{Forms, INDEX, MANIFEST};
+        let decoded = cuteafd_loader_io::media::vision_contracts::pixtral::DECODED_MATRICES;
+        Manifest::read(dir, Forms { decoded, int8row_embedding: true, ..Default::default() },
+            &std::fs::read(dir.join(MANIFEST)).unwrap(), &std::fs::read(dir.join(INDEX)).unwrap(), None).unwrap()
+    }
+
+    /// The tower of the Flash packages, sizes only: with `packed` every matrix is `fq6` except the two gates in `W1`,
+    /// otherwise all are BF16. The embedding is `int8row`.
+    fn write_flash_package(dir: &Path, packed: bool) {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
+        use serde_json::json;
+        let mut records = Vec::new();
+        for (name, shape) in flash_contract().tower_tensors() {
+            if packed && shape.len() == 2 && !W1.contains(&name.as_str()) {
+                let sign = format!("VISION.in.{}", name.strip_suffix(".weight").unwrap());
+                let (mut signs, mut parts) = signs_record(shape[1], 128, 5);
+                signs["role"] = json!("vision");
+                parts[0].3.clear();
+                records.push((sign.clone(), -1, (signs, parts)));
+                let (mut record, mut parts) = linear_extents("fq6", [shape[0], shape[1]], [128, 1], &sign);
+                record["role"] = json!("vision");
+                parts.iter_mut().find(|p| p.0 == "s_row").unwrap().3 = 1f32.to_le_bytes().repeat(shape[0]);
+                records.push((name, -1, (record, parts)));
+            } else {
+                records.push((name, -1, (json!({"kind":"exact","dtype":"BF16","role":"vision","shape":shape}),
+                    vec![PartSpec("data", "BF16", shape, Vec::new())])));
+            }
+        }
+        records.push((EMBEDDING.into(), -1, (json!({"kind":"int8row","role":"embedding","shape":[64, 5632]}),
+            vec![PartSpec("scale", "F16", vec![64], 0x3c00u16.to_le_bytes().repeat(64)),
+                PartSpec("u8", "U8", vec![64, 5632], Vec::new())])));
+        write_package(dir, json!({"model_type": "nemochonk"}), records, |root| root["meta"]["names"]["embedding"] = json!(EMBEDDING));
+        std::fs::write(dir.join("params.json"), flash_params().to_string()).unwrap();
+    }
+
+    #[test]
+    fn fitq2_tower_is_resident_exactly_like_the_bf16_original() {
+        use cuteafd_loader::plan::testing::{t, write_safetensors};
+        use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+        let (dir, original) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_flash_package(dir.path(), true);
+        let (manifest, contract) = (read_package(dir.path()), flash_contract());
+        let spec = TowerSpec::nemochonk_pixtral(Some(&manifest), dir.path(), 3080).unwrap();
+
+        let shard = "consolidated-00001-of-00001.safetensors";
+        let mut tensors: Vec<_> = contract.tower_tensors().iter().map(|(name, shape)| t(name, "BF16", shape)).collect();
+        tensors.push(t(EMBEDDING, "BF16", &[64, 5632]));
+        write_safetensors(&original.path().join(shard), &tensors);
+        let map: serde_json::Map<_, _> = tensors.iter().map(|t| (t.0.clone(), shard.into())).collect();
+        std::fs::write(original.path().join("consolidated.safetensors.index.json"),
+            serde_json::json!({"weight_map": map}).to_string()).unwrap();
+        std::fs::write(original.path().join("params.json"), flash_params().to_string()).unwrap();
+        let bf16 = TowerSpec::nemochonk_pixtral(None, original.path(), 3080).unwrap();
+
+        // Same native tower, same places: the fused products read the two layers with a BF16 gate as before.
+        assert_eq!(format!("{:?}", spec.native), format!("{:?}", bf16.native));
+        let places = |spec: &TowerSpec| spec.reads.iter().map(|r| (r.metadata.name.clone(), r.metadata.dtype.clone(),
+            r.metadata.shape.clone(), r.metadata.byte_length, r.destination)).collect::<Vec<_>>();
+        assert_eq!(places(&spec), places(&bf16));
+        let sources = spec.ling_fitq.as_ref().unwrap();
+        for name in W1 { assert!(sources.rows(name).unwrap().is_none(), "{name} is stored as BF16"); }
+
+        // The planner charges the resident bytes and the workspace of one matrix decoder.
+        let host = contract.check_fitq2(&manifest).unwrap();
+        let plan = StillTowerInventory::pixtral(&contract, MAX_MERGED_TOKENS, host).unwrap();
+        assert_eq!(spec.native.weight_bytes, plan.arena.bytes() as u64);
+        assert_eq!(spec.decoded_host_bytes(false) as u64, plan.decoded_host_bytes);
+        assert!(plan.decoded_host_bytes > 0 && bf16.decoded_host_bytes(false) == 0);
+
+        // A tower without packed matrices still decodes its two marker rows: packed values, BF16 values and the scale.
+        let exact = tempfile::tempdir().unwrap();
+        write_flash_package(exact.path(), false);
+        let manifest = read_package(exact.path());
+        let spec = TowerSpec::nemochonk_pixtral(Some(&manifest), exact.path(), 3080).unwrap();
+        assert_eq!(spec.decoded_host_bytes(false), 5632 + 2 * 5632 + 4);
+        assert_eq!(spec.decoded_host_bytes(false) as u64, contract.check_fitq2(&manifest).unwrap());
+
+        std::fs::remove_file(dir.path().join("params.json")).unwrap();
+        let error = TowerSpec::nemochonk_pixtral(Some(&manifest), dir.path(), 3080).unwrap_err();
+        assert!(error.to_string().contains("params.json"), "{error}");
+    }
+
+    #[test]
+    fn fitq2_gate_and_up_of_two_formats_and_int8_markers_load_the_same_by_mount_and_push() -> anyhow::Result<()> {
+        use crate::shared::vision::push::Contribution;
+        use cuteafd_loader_io::formats::fitq2::{fixture::{int8row_record, linear_record, signs_record, write_package, PartSpec},
+            Bf16Rows};
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let (rows, cols) = (256usize, 512usize);
+        let w3 = W1[0].replace("w1", "w3");
+        let sign = "VISION.in.vision_encoder.transformer.layers.1.feed_forward.w3";
+        let gate: Vec<u8> = (0..rows * cols).flat_map(|i| (0x3c00 + (i % 251) as u16).to_le_bytes()).collect();
+        let (mut packed, packed_parts) = linear_record("fq6", [rows, cols], [128, 1], sign, 77);
+        packed["role"] = json!("vision");
+        // Row r of the embedding has the scale 2^-r; its values differ from row to row.
+        let values: Vec<u8> = (0..8 * cols).map(|i| (i * 7 + i / cols) as u8).collect();
+        let row_scales: Vec<u16> = (0..8u16).map(|r| 0x3c00 - (r << 10)).collect();
+        write_package(dir.path(), json!({}), vec![
+            (W1[0].to_owned(), -1, (json!({"kind":"exact","dtype":"BF16","role":"vision","shape":[rows, cols]}),
+                vec![PartSpec("data", "BF16", vec![rows, cols], gate.clone())])),
+            (sign.to_owned(), -1, signs_record(cols, 128, 13)),
+            (w3.clone(), -1, (packed, packed_parts)),
+            (EMBEDDING.to_owned(), -1, int8row_record([8, cols], &row_scales, values.clone())),
+        ], |root| root["meta"]["names"]["embedding"] = json!(EMBEDDING));
+        let manifest = read_package(dir.path());
+        let (mut sources, tensors) = Sources::open_from_manifest(dir.path(), &manifest, MERGED, is_vision_tensor,
+            is_vision_tensor, |_| None)?;
+        let markers = [sources.add_int8_row(&manifest, EMBEDDING, 3)?, sources.add_int8_row(&manifest, EMBEDDING, 5)?];
+        assert!(sources.add_int8_row(&manifest, EMBEDDING, 8).is_err());
+
+        let (up, first) = (gate.len(), 2 * gate.len());
+        let second = first + (cols * 2).next_multiple_of(256);
+        let bytes = second + cols * 2;
+        let mut expected = vec![0u8; bytes];
+        expected[..up].copy_from_slice(&gate);
+        Bf16Rows::open(dir.path(), &manifest, &w3)?.read_into(0..rows, &mut expected[up..first])?;
+        // The two rows through the reader of the whole table.
+        let table = Bf16Rows::open(dir.path(), &manifest, EMBEDDING)?;
+        for (row, start) in [(3, first), (5, second)] {
+            table.read_into(row..row + 1, &mut expected[start..start + cols * 2])?;
+        }
+        assert_ne!(expected[first..first + cols * 2], expected[second..second + cols * 2]);
+
+        let mut reads = vec![];
+        for (name, destination) in [(W1[0], 0), (w3.as_str(), up)] {
+            let (path, metadata) = tensors[name].clone();
+            reads.push(TensorRead { path, metadata, destination, transform: ReadTransform::Direct });
+        }
+        for ((path, metadata), destination) in markers.into_iter().zip([first, second]) {
+            reads.push(TensorRead { path, metadata, destination, transform: ReadTransform::Direct });
+        }
+        let mut spec = TowerSpec::from_parts(VisionSpec { weight_bytes: bytes as u64, ..Default::default() }, reads)?;
+        spec.ling_fitq = Some(Arc::new(sources));
+        let mut mounted = vec![0u8; bytes];
+        spec.stream_weights(64 * 1024, |offset, part| {
+            mounted[offset as usize..offset as usize + part.len()].copy_from_slice(part);
+            Ok(())
+        })?;
+        assert!(mounted == expected, "mounted tower differs");
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1usize << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let alloc = crate::shared::memory::DeviceAllocation::new(&library, bytes, crate::shared::memory::TEST)?;
+        library.copy_h2d(alloc.buffer, &vec![0u8; bytes])?;
+        let records = Contribution::prepare(0, Some((&spec, alloc.buffer.ptr as usize)), None, None, None)?.records();
+        let layout = crate::shared::experts::rtx::dense::RankLayout::new(records.operands, records.steps, 0)?
+            .with_media(&records.media)?;
+        assert_eq!(spec.push_host_staging()?, layout.host_staging);
+        crate::shared::experts::rtx::dense::testing::replay(device, layout, dir.path(), 1, 0)?;
+        let mut pushed = vec![0x5au8; bytes];
+        library.copy_d2h_quiescent(&mut pushed, alloc.buffer)?;
+        assert!(pushed == expected, "pushed tower differs");
+        Ok(())
+    }
+
+    /// (cosine, relative L2) of `actual` against `expected`.
+    fn compare(actual: &[f32], expected: &[f32]) -> (f64, f64) {
+        assert_eq!(actual.len(), expected.len());
+        let (mut dot, mut aa, mut ee, mut dd) = (0f64, 0f64, 0f64, 0f64);
+        for (&a, &e) in actual.iter().zip(expected) {
+            let (a, e) = (f64::from(a), f64::from(e));
+            (dot, aa, ee, dd) = (dot + a * e, aa + a * a, ee + e * e, dd + (a - e) * (a - e));
+        }
+        (dot / (aa * ee).sqrt(), (dd / ee).sqrt())
+    }
+
+    fn bf16(bytes: &[u8]) -> Vec<f32> {
+        bytes.chunks_exact(2).map(|b| f32::from_le_bytes([0, 0, b[0], b[1]])).collect()
+    }
+
+    /// The published FITQ 2.0 packages of NemoChonk-Flash and the BF16 original, as `repository/snapshots/revision`.
+    const PACKAGES: [&str; 2] = [
+        "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
+        "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
+    ];
+    const ORIGINAL: &str =
+        "models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/418b84aa0a1f4c912fe220f544f515a44b259389";
+
+    /// The real towers of [`PACKAGES`] against the BF16 original: every tensor, then the hidden states and
+    /// the projector on images of several sizes. `VISION_HUB` is the Hugging Face hub folder. `VISION_IMAGES` holds `<name>.<rows>x<cols>.rgb` rasters, sizes
+    /// in patches of 14. Prints one JSON object per line.
+    #[test]
+    #[ignore = "requires VISION_HUB, VISION_LIBRARY, VISION_IMAGES and a SM120/SM121 GPU"]
+    fn real_fitq2_towers_against_the_original() {
+        use super::super::VitRuntime;
+        let env = |name: &str| std::path::PathBuf::from(std::env::var(name).unwrap());
+        let (hub, library) = (env("VISION_HUB"), env("VISION_LIBRARY"));
+        let original = hub.join(ORIGINAL);
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        let views = PACKAGES.map(|package| CheckpointView::select(&hub.join(package), CoreView::Original).unwrap());
+        let source = TowerSpec::from_snapshot(&original, 3080).unwrap();
+        let packages = views.each_ref().map(|view| TowerSpec::from_view(view, 3080).unwrap());
+        let arena = |spec: &TowerSpec| {
+            let mut arena = vec![0u8; spec.native.weight_bytes as usize];
+            spec.stream_weights(TowerSpec::UPLOAD_CHUNK_BYTES, |at, bytes| {
+                arena[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }).unwrap();
+            arena
+        };
+        let expected = arena(&source);
+        for ((package, view), spec) in PACKAGES.iter().zip(&views).zip(&packages) {
+            let (manifest, decoded) = (view.fitq2().unwrap(), arena(spec));
+            for (a, b) in source.reads.iter().zip(&spec.reads) {
+                assert_eq!((&a.metadata.name, a.destination), (&b.metadata.name, b.destination));
+                let at = a.destination..a.destination + a.metadata.byte_length as usize;
+                let (cosine, error) = compare(&bf16(&decoded[at.clone()]), &bf16(&expected[at.clone()]));
+                let exact = manifest.records.get(&a.metadata.name).is_some_and(|r| r.kind == Kind::Exact);
+                assert!(!exact || expected[at.clone()] == decoded[at], "{}: exact tensor differs", a.metadata.name);
+                println!("{}", serde_json::json!({"package": package, "tensor": a.metadata.name, "exact": exact, "cosine": cosine, "rel_l2": error}));
+                assert!(cosine > 0.99, "{package} {}: cosine {cosine}", a.metadata.name);
+            }
+        }
+        drop(expected);
+
+        let processor = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&original,
+            cuteafd_loader_io::media::ImageFamily::Mistral).unwrap();
+        let lut = super::super::normalization_lut(&processor);
+        let mut images: Vec<_> = std::fs::read_dir(env("VISION_IMAGES")).unwrap().map(|f| f.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "rgb")).collect();
+        images.sort();
+        assert!(!images.is_empty());
+        // SAFETY: the same trusted native library that the tower owner loads.
+        let native = unsafe { cuteafd_ffi::NativeLibrary::load(&library) }.unwrap();
+        let mut runs = std::iter::once(source).chain(packages).map(|spec| {
+            let bytes = cuteafd_ffi::vision::NativeVision::required(&library, &spec.native).unwrap().total_bytes();
+            let width = spec.native.output_width as usize;
+            let mut runtime = VitRuntime::load(spec, &library, 0, bytes).unwrap();
+            // A panicking observer comes back as a panic, and the tower encodes on afterwards.
+            let (rgb, mut output) = (vec![0u8; 4 * 14 * 14 * 3], vec![0u16; cuteafd_ffi::vision::output_rows([2, 2], true) * width]);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.native.encode_observed(&rgb, [2, 2], &lut, &mut output, &mut |_, _, _, _| panic!("observer"))
+            }));
+            assert_eq!(*panic.unwrap_err().downcast_ref::<&str>().unwrap(), "observer");
+            images.iter().map(|path| {
+                let size = path.file_stem().unwrap().to_str().unwrap().rsplit_once('.').unwrap().1;
+                let (rows, cols) = size.split_once('x').unwrap();
+                let grid = [rows.parse().unwrap(), cols.parse().unwrap()];
+                let mut output = vec![0u16; cuteafd_ffi::vision::output_rows(grid, true) * width];
+                let mut stages = Vec::new();
+                runtime.native.encode_observed(&std::fs::read(path).unwrap(), grid, &lut, &mut output, &mut |stage, data, rows, width| {
+                    // The hidden states are FP32, the output is BF16.
+                    let mut bytes = vec![0u8; rows * width * if stage == 31 { 2 } else { 4 }];
+                    let source = cuteafd_ffi::CuteafdDeviceBuffer { ptr: data as *mut _, bytes: bytes.len(), device_id: 0, flags: 0 };
+                    native.copy_d2h_quiescent(&mut bytes, source).map_err(|e| cuteafd_ffi::vision::VisionError::Runtime(e.to_string()))?;
+                    let values = if stage == 31 { bf16(&bytes) } else {
+                        bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+                    };
+                    assert_eq!(values.len(), rows * width);
+                    stages.push((stage, width, values));
+                    Ok(())
+                }).unwrap();
+                assert_eq!(stages.last().unwrap().0, 31, "the last stage is the projector");
+                stages
+            }).collect::<Vec<_>>()
+        });
+        let original = runs.next().unwrap();
+        for (package, run) in PACKAGES.iter().zip(runs) {
+            for ((path, original), run) in images.iter().zip(&original).zip(&run) {
+                for ((stage, width, expected), (_, _, actual)) in original.iter().zip(run) {
+                    let (cosine, error) = compare(actual, expected);
+                    let mut rows: Vec<f64> = actual.chunks_exact(*width).zip(expected.chunks_exact(*width)).map(|(a, e)| compare(a, e).0).collect();
+                    rows.sort_by(f64::total_cmp);
+                    println!("{}", serde_json::json!({"package": package, "image": path.file_name().unwrap().to_str(), "stage": stage,
+                        "cosine": cosine, "rel_l2": error, "row_cosine_min": rows[0], "row_cosine_p10": rows[rows.len() / 10],
+                        "row_cosine_median": rows[rows.len() / 2]}));
+                    assert!(cosine > 0.9 && rows[rows.len() / 2] > 0.98, "{package} {} stage {stage} is far from the original", path.display());
+                }
+            }
+        }
     }
 }

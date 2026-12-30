@@ -5595,7 +5595,7 @@ if [[ -n "$expert_input" && "$expert_input" != fp8 ]]; then
 fi
 if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == glm5_flash
           || "$family" == muse_spark || "$family" == muse_glimmer || "$family" == minimax_m3 || "$family" == kimi_k3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == hy4_flash || "$family" == hy4 || "$family" == nemochonk || "$family" == glm54 || "$family" == ling33 || "$checkpoint_family" == mistral_large4 ) && "$vision" != off ]] &&
-   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get("vision_config") or d.get("vision_encoder")) else 1)' "$root/snapshots/$revision/$selected_config"; } ||
+   python3 -c 'import runpy,sys; d=runpy.run_path(sys.argv[1])["load_config"](sys.argv[2]); sys.exit(0 if (d.get("vision_config") or d.get("vision_encoder")) else 1)' "$repo_root/scripts/lib/checkpoint-family.py" "$root/snapshots/$revision/$selected_config"; } ||
    [[ "$audio" != off ]]; then
   selected="$(python3 -c '
 import json,sys
@@ -5615,7 +5615,9 @@ if kind=="spark":
     print("spark:"+str(k["rank"]),h,",".join(map(str,ranks)),cap)
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-",cap)
 elif kind=="off":
-    if sys.argv[3]=="auto" and e and e.get("reason"): print("vision auto disabled: "+e["reason"],file=sys.stderr)
+    if sys.argv[3]=="auto" and e and e.get("reason"):
+        ways=[h["how"] for h in p.get("hints") or [] if isinstance(h,dict) and h["what"].startswith("VISION=auto turned")]
+        print("vision auto disabled: "+". ".join([e["reason"]]+ways[:1]),file=sys.stderr)
     print("off",h,"-",cap)
 else: raise ValueError("idle-host launch needs an explicit inventory")
 ' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" "$vision" <<<"$deployment_json")"
@@ -5643,7 +5645,9 @@ if kind=="spark":
     print("spark:"+str(k["rank"]),h,",".join(map(str,ranks)))
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-")
 elif kind=="off" and sys.argv[1]=="auto":
-    if e and e.get("shortfall",0): print("audio auto disabled: "+e["reason"],file=sys.stderr)
+    if e and e.get("reason"):
+        ways=[h["how"] for h in p.get("hints") or [] if isinstance(h,dict) and h["what"].startswith("AUDIO=auto turned")]
+        print("audio auto disabled: "+". ".join([e["reason"]]+ways[:1]),file=sys.stderr)
     print("off",h,"-")
 else: raise ValueError("enabled audio has no launchable admitted owner")
 ' "$audio" "$(printf '%s\n' "${spark_audio_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" <<<"$plan_json")"

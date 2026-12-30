@@ -905,20 +905,25 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // SAFETY: this owner outlives media, weights, retained modules, RemoteArena hosts and executions.
     let library = Arc::new(unsafe { NativeLibrary::load(&config.library) }?);
     census.identify_device(&library)?;
+    let worker_session_id = cuteafd_transport::worker_selection::generate_worker_session_id();
+    let mut media_probe = crate::shared::vision::media_census::Probe {
+        enabled: census.enabled(), device: None, worker: Some((config.rank, worker_session_id)),
+    };
+    media_probe.mark("before_context_bind", None);
     census.sample("before_context", None)?;
     // cudaGetDevice can report the default ordinal with no context current.
     // Bind its runtime primary context on this execution owner before warming
     // any backend's modules, even when the optional census is disabled.
     library.cuda_set_device(library.cuda_get_device()?)?;
     library.cuda_device_synchronize()?;
+    let worker_device_id = library.cuda_get_device()?;
+    media_probe.device = Some(worker_device_id);
+    media_probe.mark("after_context_sync", None);
     if census.enabled() {
         census.sample("after_context_before_media", Some(&library))?;
     }
-    // Unique per-worker-process session identity and genuine pre-media allocatable
-    // baseline captured after primary CUDA context bind and BEFORE any retained
+    // Capture the baseline after primary CUDA context bind and BEFORE any retained
     // media encoder allocates weights, scratch, or cuBLAS state.
-    let worker_session_id = cuteafd_transport::worker_selection::generate_worker_session_id();
-    let worker_device_id = library.cuda_get_device()?;
     let worker_device_info = library.cuda_device_info(worker_device_id)?;
     let worker_sm_major = u32::try_from(worker_device_info.compute_capability_major)?;
     let worker_sm_minor = u32::try_from(worker_device_info.compute_capability_minor)?;
@@ -931,8 +936,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             .to_owned();
         if raw.is_empty() { format!("cuda:{worker_device_id}") } else { raw }
     };
-    let pre_media_allocatable = library
-        .cuda_allocatable_memory_info()
+    let pre_media_allocatable = media_probe.read("pre_media", None, || library.cuda_allocatable_memory_info())
         .context("query Spark pre-media allocatable memory")?;
     // The vision/audio encoders and any co-hosted Spark sidecars load in this
     // process/device's primary CUDA context, never beside expertd in a second
@@ -984,10 +988,11 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     if media_loaded {
         // Drop media + sidecar upload transients before serving any post-media pre-weight
         // rendezvous sample so live headroom reflects only retained owners.
+        media_probe.mark("before_staging_release", Some(reserved));
         library.release_sync_h2d_staging()?;
+        media_probe.mark("after_staging_release", Some(reserved));
         if let Some(sidecars) = &running_sidecars {
-            let (free, total) = library
-                .cuda_allocatable_memory_info()
+            let (free, total) = media_probe.read("post_sidecar", Some(reserved), || library.cuda_allocatable_memory_info())
                 .context("query Spark post-sidecar allocatable memory")?;
             ensure!(
                 total == pre_media_allocatable.1,
@@ -1051,7 +1056,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     Some(worker_session_id),
                     deadline.saturating_duration_since(Instant::now()).min(cuteafd_transport::worker_selection::REQUEST_WAIT),
                     Some(|| {
-                        let (free, total) = library.cuda_allocatable_memory_info()
+                        let (free, total) = media_probe.read("rendezvous", Some(reserved), || library.cuda_allocatable_memory_info())
                             .context("query Spark allocatable pre-weight memory")?;
                         preweight_ledger = cuteafd_ffi::memory_ledger::snapshot();
                         preweight_rss_bytes = current_process_rss_bytes();

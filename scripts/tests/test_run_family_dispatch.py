@@ -2023,9 +2023,9 @@ if "--sidecar-tts" in args:
     tts_host = 203_751_424
     tts_rpc = 8_454_144
     tts_proc = 1_596_606_464
-    def _tts_price(existing_worker, has_blas):
+    def _tts_price(existing_worker, has_blas, has_lt=False):
         bi = 0 if has_blas else tts_bi
-        ro = (0 if has_blas else tts_blt) + tts_host
+        ro = (0 if has_lt else tts_blt) + tts_host
         pr = 0 if existing_worker else tts_proc
         return dict(
             native_ledger_bytes=tts_native,
@@ -2042,7 +2042,8 @@ if "--sidecar-tts" in args:
         owner_bytes=dict(weights=2_268_872_960, kv=474_284_032, workspace=102_811_648, graphs=0),
         spark=dict(
             solo_existing_worker=_tts_price(True, False),
-            shared_blas_existing_worker=_tts_price(True, True),
+            shared_gemm_existing_worker=_tts_price(True, True),
+            shared_blas_existing_worker=_tts_price(True, True, True),
             sidecar_only_new_worker=_tts_price(False, False),
         ),
     )
@@ -6182,7 +6183,8 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket
     config["vision_config"] = {"model_type": "qwen4_vision"}
     plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024,
             "encoder_plan_hash": "ab" * 32,
-            "encoder": {"kind": {"kind": "off"}, "replicas": [], "reason": "no room for the tower"}}
+            "encoder": {"kind": {"kind": "off"}, "replicas": [], "reason": "no room for the tower"},
+            "hints": [{"what": "VISION=auto turned the tower off: no room for the tower", "how": "Free memory."}]}
     keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
             "DECODE_GRAPHS=on\nVISION=auto\nPREFILL_PACKING=exact\n")
     result = _family_launch_result(tmp_path / "auto", config, "Qwen/Qwen4-35B-A3B-FP8",
@@ -6195,7 +6197,7 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket
     assert _kv_flag(serve, "--decode-graph-buckets") == bucket_mode
     assert _kv_flag(serve, "--vision") == "off"
     assert _kv_flag(serve, "--requested-vision") == "auto"
-    assert "vision auto disabled: no room for the tower" in result.stderr.splitlines()
+    assert "vision auto disabled: no room for the tower. Free memory." in result.stderr.splitlines()
     refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
                                     keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr
@@ -7697,6 +7699,20 @@ def test_nemochonk_pixtral_vision_auto_rtx_spark_first_and_params_json_dispatch(
     assert _kv_flag(nano_serve, "--vision-replicas") == "1", nano_serve
     assert _kv_flag(nano_serve, "--media-cache-bytes") == "512MiB", nano_serve
     assert "--vision-peers" not in shlex.split(nano_serve), nano_serve
+
+    # 1b. A config.json in Hugging Face form names no tower; params.json beside it does (#1616).
+    hf_ckpt = tmp_path / "nano_hf_ckpt"
+    shutil.copytree(nano_ckpt, hf_ckpt)
+    hf_cfg = {"model_type": "nemochonk", "architectures": ["NemoChonkForCausalLM"], "hidden_size": 3072}
+    (hf_ckpt / "config.json").write_text(json.dumps(hf_cfg))
+    for vision in ("auto", "rtx"):
+        hf_res = _family_launch_result(
+            tmp_path / f"nano_hf_{vision}", hf_cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + f"VISION={vision}\n",
+            extra_args=("--wip", "nemochonk-v991"), checkpoint_source=hf_ckpt, encoder_plan=nano_plan,
+        )
+        assert hf_res.returncode == 0, hf_res.stderr
+        hf_serve = next(line for line in hf_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+        assert _kv_flag(hf_serve, "--vision") == "rtx:0", hf_serve
 
     # 2. Flash 1xRTX + 2 Sparks -> VISION=auto places Pixtral on Spark 0 first with --vision-peers and --encoder-max-tokens 3080!
     flash_cfg = _nemochonk_config(with_mtp=True)

@@ -62,15 +62,15 @@ def _context(geometries: tuple[str, ...], *, minor: int = 0) -> live_programs.Li
 
 def test_nemochonk_inventory_counts_dedup_and_name_bounds():
     expected_counts = [
-        (("nano",), "original", 100),
-        (("nano",), "all", 142),
-        (("nano2",), "original", 118),
-        (("nano2",), "all", 164),
-        (("flash",), "original", 104),
-        (("flash",), "all", 104),
-        (("flash2",), "original", 130),
-        (("flash2",), "all", 130),
-        (exporter.SUPPORTED_GEOMETRIES, "all", 320),
+        (("nano",), "original", 104),
+        (("nano",), "all", 146),
+        (("nano2",), "original", 122),
+        (("nano2",), "all", 168),
+        (("flash",), "original", 108),
+        (("flash",), "all", 108),
+        (("flash2",), "original", 134),
+        (("flash2",), "all", 134),
+        (exporter.SUPPORTED_GEOMETRIES, "all", 328),
     ]
     for geoms, view, want in expected_counts:
         plan = exporter.plan_programs(geometries=geoms, core_view=view)
@@ -221,9 +221,17 @@ def test_nemochonk_covers_all_required_subsystems_capacities_and_exact_only_rule
         "nemochonk_clamped_relu2_w11264_live",
         "nemochonk_clamped_relu2_w7168_live",
         "nemochonk_clamped_relu2_w3584_live",
-        # Critical BF16 projections: indexer wk N=128, lm_head F32, MTP linear
+        # Critical BF16 projections: indexer wk N=128, standalone weights_proj / router gate (#1629), lm_head F32, MTP linear
         "nemochonk_bf16_projection_k3072_n128_live",
         "nemochonk_bf16_projection_k5632_n128_live",
+        "nemochonk_bf16_projection_k3072_n4",
+        "nemochonk_bf16_projection_k3072_n4_live",
+        "nemochonk_bf16_projection_k5632_n8",
+        "nemochonk_bf16_projection_k5632_n8_live",
+        "nemochonk_bf16_projection_k3072_n512_f32",
+        "nemochonk_bf16_projection_k3072_n512_f32_live",
+        "nemochonk_bf16_projection_k5632_n512_f32",
+        "nemochonk_bf16_projection_k5632_n512_f32_live",
         # Projections of the same rows as one launch: GDP decay + beta, indexer key + weights, gate + latent down
         "nemochonk_bf16_pair_k3072_n24_n72",
         "nemochonk_bf16_pair_k3072_n12_n36",
@@ -248,12 +256,20 @@ def test_nemochonk_covers_all_required_subsystems_capacities_and_exact_only_rule
     missing = required - names
     assert not missing, f"missing required programs: {sorted(missing)}"
 
-    # Prefill launches the pairs as well, and no single program could take over their wider batches.
+    # Prefill launches the pairs as well. Only indexer (wk for KV-only catchup + weights_proj for
+    # quantized MTP wk) and nano2 route_down (where TP2 gdp_value_width=768 coincides with latent_dim=768
+    # alongside standalone router gate) have both halves in `singles`; GDP decay/beta stays paired.
     for geometry in exporter.SUPPORTED_GEOMETRIES:
-        singles = exporter.bf16_projection_shapes(geometry)
+        singles = set(exporter.bf16_projection_shapes(geometry))
+        spec = exporter.GEOMETRY_SPECS[geometry]
         for k, widths, outputs, _ in exporter.bf16_pairs(geometry):
             assert by_name[f"nemochonk_{exporter.bf16_pair_suffix(k, widths, outputs)}"].max_rows == exporter.PREFILL_ROWS
-            assert not all((k, n, output) in singles for n, output in zip(widths, outputs)), (geometry, k, widths)
+            both_single = all((k, n, output) in singles for n, output in zip(widths, outputs))
+            expected_both = (
+                widths == (exporter.INDEX_HEAD_DIM, spec.index_heads)
+                or (geometry == "nano2" and widths == (exporter.NUM_EXPERTS, spec.latent_dim))
+            )
+            assert both_single == expected_both, (geometry, k, widths)
 
     # Exact-only invariants: never emit _live twins for prefill, gdp_commit, or lm_head.
     forbidden = {
@@ -357,7 +373,7 @@ def test_cli_list_dry_run_manifest_and_fail_closed_without_torch(tmp_path: Path)
     data = json.loads(manifest_path.read_text())
     assert data["dry_run"] is True
     assert data["capability"] == [12, 0]
-    assert data["program_count"] == 142
+    assert data["program_count"] == 146
     assert data["families"]["nano"]["core_views"] == ["original", "fp8-compact"]
     assert data["families"]["nano"]["router_bias_space"] == "score"
     assert data["families"]["nano"]["mtp_shortcut_moe"] is True
@@ -799,7 +815,7 @@ def test_live_programs_namespace_scoping_idempotence_and_opt_in_zero_regression(
     n_exact = len(work)
     live_nemochonk.append_live_work(work, _context(("nemochonk_nano",), minor=0))
     n_after = len(work)
-    assert n_after == 142 and n_after > n_exact
+    assert n_after == 146 and n_after > n_exact
     live_nemochonk.append_live_work(work, _context(("nemochonk_nano",), minor=0))
     assert len(work) == n_after
 
@@ -1141,6 +1157,8 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
         ("nemochonk_expert_input_quant_h1536_live", ("expert_input_quant", "live"), {}),
         ("nemochonk_clamped_relu2_w12288_live", ("clamped_relu2", "live"), {}),
         ("nemochonk_bf16_projection_k3072_n128_live", ("bf16_projection", "n128_live"), {}),
+        ("nemochonk_bf16_projection_k5632_n8", ("bf16_projection", "lm_head"), {}),
+        ("nemochonk_bf16_projection_k5632_n512_f32", ("bf16_projection", "lm_head"), {}),
         ("nemochonk_bf16_projection_k3072_n262144_f32", ("bf16_projection", "lm_head"), {}),
         ("nemochonk_bf16_pair_k3072_n24_n72", ("bf16_pair", "exact"), {}),
         ("nemochonk_bf16_pair_k5632_n512_f32_n1536", ("bf16_pair", "exact"), {}),
@@ -1231,14 +1249,19 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
     module = sys.modules["b12x.integration.cuteafd.nemochonk_attn"]
     monkeypatch.setattr(module, "compile_nemochonk_index_topk_aot", compile_topk)
     work = list(exporter.serving_programs(geometries))
-    assert [f"{family}_{suffix}" for family, suffix, *_ in work] == [
-        d.name for d in exporter.plan_programs(geometries=geometries, include_live=False)
-    ]
+
+    def expected_names(include_live):
+        plan = exporter.plan_programs(geometries=geometries, include_live=include_live)
+        k1 = exporter.plan_programs(geometries=geometries, include_live=include_live, k1_only=True)
+        plan.extend(d for d in k1 if d.params["kv_format"] == "i8")
+        return sorted(d.name for d in plan)
+
+    assert [f"{family}_{suffix}" for family, suffix, *_ in work] == expected_names(False)
     work += live_nemochonk.nemochonk_live_twins(work)
     if geometries == ("flash2",):
         names = [f"{family}_{suffix}" for family, suffix, *_ in work]
         assert len(names) == len(set(names))
-        assert set(names) == {d.name for d in exporter.plan_programs(geometries="flash2")}
+        assert sorted(names) == expected_names(True)
         assert "nemochonk_flash_gdp_core_h20_m128_live" in names
         assert not any("_gdp_core_h40_" in name for name in names)
         assert {params["num_q_heads"] for _, _, op, params, _ in work if op == "sparse_mqa"} == {16, 32}
@@ -1288,7 +1311,34 @@ def test_plain_k1_inventory(geometry, heads):
         } | {(h, "prefill", 4096, 1, False) for h in heads}
 
 
-def test_builder_preflight_covers_private_targets_only_when_requested_or_unfiltered():
+@pytest.mark.parametrize("geometries", [("nano",), ("flash",), ("flash2",), ("nano", "flash", "flash2")])
+def test_serving_union_adds_only_sparse_i8_target_and_mtp(stubbed_sparkinfer, geometries):
+    work = list(exporter.serving_programs(geometries))
+    live_nemochonk.append_live_work(work, _context(tuple(f"nemochonk_{g}" for g in geometries)))
+    expected = {
+        d.name: d for d in exporter.plan_programs(geometries=geometries, k1_only=True)
+        if d.params["kv_format"] == "i8"
+    }
+    assert {params["kv_format"] for _, _, _, params, _ in work if "kv_format" in params} == set(
+        exporter.SERVING_KV_FORMATS
+    ) == {"bf16", "fp8", "i8"}
+    for family, suffix, op, params, factory in work:
+        if params.get("kv_format") != "i8":
+            continue
+        desc = expected.pop(f"{family}_{suffix}")
+        assert (op, params) == (desc.op, desc.params)
+        assert factory.keywords["live_rows"] == desc.live_rows
+        if op == "kv_cache_write":
+            assert factory.func is exporter._compile_plain_k1_write
+            assert factory.args == (sys.modules["b12x.integration.cuteafd._nemochonk_k1"]._compile_rows,)
+            assert factory.keywords["slot_dtype"] == params["slot_dtype"]
+        else:
+            assert factory.func is sys.modules["b12x.integration.cuteafd.nemochonk_attn"]._compile_sparse_mqa
+            assert factory.keywords == {**params, "live_rows": desc.live_rows}
+    assert not expected
+
+
+def test_standalone_builder_preflight_covers_private_targets_only_when_requested_or_unfiltered():
     serving = set(exporter.required_builder_symbols(exporter.plan_programs(geometries="all")))
     private = set(exporter.required_builder_symbols(exporter.plan_programs(k1_only=True)))
     private.update(exporter.required_builder_symbols(exporter.plan_programs(bms_only=True)))

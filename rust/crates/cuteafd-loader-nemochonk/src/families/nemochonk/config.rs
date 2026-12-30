@@ -378,6 +378,9 @@ pub struct NemoChonkConfig {
     pub sublayer_to_mixer_block: Vec<Option<usize>>,
     /// Consolidated sublayer index -> logical block index whose dense FFN lives at `layers.{sublayer}.*`.
     pub sublayer_to_dense_block: Vec<Option<usize>>,
+    /// Attention layers of card 1 that sit on card 0 instead, to make room for the MTP drafter (#1634).
+    /// Set only by the placement solve; read only by `cache::dsa_owner`.
+    pub dsa_moved: usize,
 }
 
 fn req_usize(obj: &Value, key: &str) -> Result<usize> {
@@ -808,6 +811,7 @@ impl NemoChonkConfig {
             blocks,
             sublayer_to_mixer_block,
             sublayer_to_dense_block,
+            dsa_moved: 0,
         })
     }
 

@@ -1,6 +1,6 @@
 //! Planner-owned launch decisions. Live artifact proof and measured placement
 //! remain launcher/runtime responsibilities, not offline identity claims.
-use super::{encoder::EncoderPlacement, sidecar::SparkSidecarRole, PlanReport};
+use super::{encoder::EncoderPlacement, sidecar::{SparkBlas, SparkSidecarRole}, PlanReport};
 use cuteafd_loader_placement::placement::Placement;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -85,6 +85,9 @@ pub struct TtsOwnerBytes {
 #[derive(Debug, Serialize)]
 pub struct TtsSparkSizing {
     pub solo_existing_worker: super::sidecar::SparkSidecarPrice,
+    /// Media encoder owns GEMM. TTS still pays for the first Lt plan.
+    pub shared_gemm_existing_worker: super::sidecar::SparkSidecarPrice,
+    /// Another audio sidecar owns both GEMM and Lt initialization.
     pub shared_blas_existing_worker: super::sidecar::SparkSidecarPrice,
     pub sidecar_only_new_worker: super::sidecar::SparkSidecarPrice,
 }
@@ -229,24 +232,9 @@ impl<'a> DeploymentSpec<'a> {
             let native_ledger_bytes = ledger
                 .total_bytes()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let solo_existing_worker = super::sidecar::price_spark_sidecar(
-                super::sidecar::SidecarKind::Tts,
-                native_ledger_bytes,
-                true,
-                false,
-            )?;
-            let shared_blas_existing_worker = super::sidecar::price_spark_sidecar(
-                super::sidecar::SidecarKind::Tts,
-                native_ledger_bytes,
-                true,
-                true,
-            )?;
-            let sidecar_only_new_worker = super::sidecar::price_spark_sidecar(
-                super::sidecar::SidecarKind::Tts,
-                native_ledger_bytes,
-                false,
-                false,
-            )?;
+            let price = |worker, blas| super::sidecar::price_spark_sidecar(
+                super::sidecar::SidecarKind::Tts, native_ledger_bytes, worker, blas,
+            );
             self.tts_sizing = Some(TtsSizing {
                 native_ledger_bytes,
                 owner_bytes: TtsOwnerBytes {
@@ -256,9 +244,10 @@ impl<'a> DeploymentSpec<'a> {
                     graphs: ledger.graphs_bytes,
                 },
                 spark: TtsSparkSizing {
-                    solo_existing_worker,
-                    shared_blas_existing_worker,
-                    sidecar_only_new_worker,
+                    solo_existing_worker: price(true, SparkBlas::Cold)?,
+                    shared_gemm_existing_worker: price(true, SparkBlas::Gemm)?,
+                    shared_blas_existing_worker: price(true, SparkBlas::GemmAndLt)?,
+                    sidecar_only_new_worker: price(false, SparkBlas::Cold)?,
                 },
             });
         }
@@ -431,7 +420,7 @@ impl<'a> DeploymentSpec<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::plan::{ExpertPlacement, MediaMode, PlanReport, PlannedEngramPlacement};
     use cuteafd_core::memory_layout::MemoryLayout;
@@ -442,7 +431,7 @@ mod tests {
     use cuteafd_loader_io::formats::mapped_preload::MappedPlacement;
     use std::collections::BTreeMap;
 
-    fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
+    pub(in crate::plan) fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
         PlanReport {
             fitq2: None,
             companion: None,
@@ -736,23 +725,27 @@ mod tests {
             super::super::sidecar::SidecarKind::Tts,
             2_845_968_640,
             true,
-            false,
+            SparkBlas::Cold,
         )?;
         let shared = super::super::sidecar::price_spark_sidecar(
             super::super::sidecar::SidecarKind::Tts,
             2_845_968_640,
             true,
-            true,
+            SparkBlas::GemmAndLt,
         )?;
         let sidecar_only = super::super::sidecar::price_spark_sidecar(
             super::super::sidecar::SidecarKind::Tts,
             2_845_968_640,
             false,
-            false,
+            SparkBlas::Cold,
         )?;
         assert_eq!(
             value["tts_sizing"]["spark"]["solo_existing_worker"]["total_bytes"],
             solo.total_bytes
+        );
+        assert_eq!(
+            value["tts_sizing"]["spark"]["shared_gemm_existing_worker"]["total_bytes"],
+            shared.total_bytes + super::super::sidecar::SM121_CUBLASLT_INIT_BYTES
         );
         assert_eq!(
             value["tts_sizing"]["spark"]["shared_blas_existing_worker"]["total_bytes"],

@@ -942,6 +942,31 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
             del manifest["tensors"][name]
         path.write_text(json.dumps(manifest))
 
+        # The tower's matrices are decoded at load, so they select no program; only fq6 is taken (#1616).
+        names = ("vision_encoder.transformer.layers.0.feed_forward.w3.weight", "vision_language_adapter.w_out.weight")
+        for name in names:
+            manifest["tensors"][name] = {
+                "kind": "packed", "code": "fq6", "tile_order": "input_major", "shape": [6144, 2048],
+                "rot_in": 128, "rot_out": 1, "parts": {"streams": name + ".st", "s_row": name + ".s"}}
+        path.write_text(json.dumps(manifest))
+        assert wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}) == (fam0, local)
+        for field, value in (("code", "fq5"), ("rot_in", 16), ("rot_out", 128), ("kind", "plain8")):
+            good = manifest["tensors"][names[0]][field]
+            manifest["tensors"][names[0]][field] = value
+            path.write_text(json.dumps(manifest))
+            with pytest.raises(ValueError, match=f"NemoChonk vision matrix {names[0]}"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+            manifest["tensors"][names[0]][field] = good
+        for part in ("streams", "s_row"):
+            good = manifest["tensors"][names[0]]["parts"].pop(part)
+            path.write_text(json.dumps(manifest))
+            with pytest.raises(ValueError, match=f"NemoChonk vision matrix {names[0]} .*missing required parts"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+            manifest["tensors"][names[0]]["parts"][part] = good
+        for name in names:
+            del manifest["tensors"][name]
+        path.write_text(json.dumps(manifest))
+
         for tp in range(1, 9):
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})
             assert fam == "nemochonk"

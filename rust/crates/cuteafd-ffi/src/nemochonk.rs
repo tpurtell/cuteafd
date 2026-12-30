@@ -659,13 +659,15 @@ impl NemoChonkGeometry {
         }
         shapes.insert((d, MQA_KV_HEADS * MQA_HEAD_DIM, NemoChonkProjectionOutput::Bf16));
 
-        // DSA FP8 indexer projections (`wk` alone for the KV-only unit)
+        // DSA FP8 indexer projections (`wk` alone for the KV-only unit; standalone `weights_proj`
+        // when `wk` is quantized as native FITQ 2.0 dense trellis).
         shapes.insert((
             d,
             self.index_heads() * INDEX_HEAD_DIM,
             NemoChonkProjectionOutput::Bf16,
         ));
         shapes.insert((d, INDEX_HEAD_DIM, NemoChonkProjectionOutput::Bf16));
+        shapes.insert((d, self.index_heads(), NemoChonkProjectionOutput::Bf16));
 
         // Dense & shared FFN projections
         shapes.insert((d, self.dense_inter(), NemoChonkProjectionOutput::Bf16));
@@ -679,7 +681,9 @@ impl NemoChonkGeometry {
             shapes.insert((self.full_shared_inter(), d, NemoChonkProjectionOutput::Bf16));
         }
 
-        // LatentMoE up projection
+        // Standalone router gate (FP32 logits, when `routed_expert_down_proj` is quantized)
+        // and LatentMoE up projection.
+        shapes.insert((d, NUM_EXPERTS, NemoChonkProjectionOutput::F32));
         shapes.insert((self.latent_dim(), d, NemoChonkProjectionOutput::Bf16));
 
         // LM head (F32)
@@ -6756,9 +6760,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_orig.len(), 100);
+        assert_eq!(nano_orig.len(), 104);
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128"));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128_live"));
+        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n4"));
+        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n4_live"));
+        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n512_f32"));
+        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n512_f32_live"));
         for pair in ["k3072_n24_n72", "k3072_n128_n4", "k3072_n512_f32_n768"] {
             assert!(nano_orig.iter().any(|n| *n == format!("nemochonk_bf16_pair_{pair}")));
         }
@@ -6784,7 +6792,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_all.len(), 142);
+        assert_eq!(nano_all.len(), 146);
         assert!(nano_all.iter().any(|n| n == "nemochonk_mxfp8_k3072_n4096_live"));
         assert!(nano_all.iter().any(|n| n == "nemochonk_wide_residual_read_norm_s3_h3072_mxfp8_live"));
 
@@ -6800,9 +6808,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        // Flash has 4 more programs than Nano (104 vs 100) because dsa_q_dim=8192 != shared_inter=7168,
+        // Flash has 4 more programs than Nano (108 vs 104) because dsa_q_dim=8192 != shared_inter=7168,
         // whereas Nano deduplicates dsa_q_dim=4096 == shared_inter=4096 (2 exact + 2 live).
-        assert_eq!(flash_orig.len(), 104);
+        assert_eq!(flash_orig.len(), 108);
+        assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8"));
+        assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8_live"));
+        assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n512_f32"));
+        assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n512_f32_live"));
         let flash_all = NemoChonkGeometry::FLASH
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6829,7 +6841,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_orig.len(), 118);
+        assert_eq!(nano2_orig.len(), 122);
         let nano2_all = NemoChonkGeometry::NANO_TP2
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6842,7 +6854,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_all.len(), 164);
+        assert_eq!(nano2_all.len(), 168);
 
         let flash2_orig = NemoChonkGeometry::FLASH_TP2
             .program_names(
@@ -6856,7 +6868,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(flash2_orig.len(), 130);
+        assert_eq!(flash2_orig.len(), 134);
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_pair_k5632_n128_n8"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_flash_gdp_core_h40_m128_live"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_router_logit_live"));
@@ -6885,7 +6897,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(union_all.len(), 320);
+        assert_eq!(union_all.len(), 328);
         for name in &union_all {
             validate_program_name(name).unwrap();
         }

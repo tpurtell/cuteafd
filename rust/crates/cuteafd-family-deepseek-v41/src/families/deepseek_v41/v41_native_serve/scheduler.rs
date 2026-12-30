@@ -17,6 +17,7 @@ use crate::families::deepseek_v41::v41_backbone_lane::Capture;
 use super::prefix::{draft_id, keyed, ImageKeys, V41Cache as PrefixCache, SnapshotKind};
 use super::console;
 use crate::shared::loop_abort::LoopAbort;
+use crate::shared::qwen::scheduler::Prompt;
 
 #[cfg(test)]
 pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
@@ -471,7 +472,7 @@ fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache
 /// slots, then `holders` (waiting on encodes or packed into the admission wave) at their
 /// prompt. Also the slots of the decoding ones, in the same order.
 fn reserve_demands<'r>(reserve: &KvReserve, requests: &'r Requests<'_>, active: &[Option<Active<'_>>],
-    holders: &[(CacheLease, &admission::Prepared)], verify_rows: usize, limit: usize)
+    holders: &[(CacheLease, &Prompt)], verify_rows: usize, limit: usize)
     -> Result<(Vec<Demand<'r>>, Vec<usize>)> {
     let mut demands = Vec::new();
     let mut slots = Vec::new();
@@ -485,8 +486,8 @@ fn reserve_demands<'r>(reserve: &KvReserve, requests: &'r Requests<'_>, active: 
     }
     for &(lease, prepared) in holders {
         let pages = requests.units(lease)?;
-        let Ok(reserved) = reserve.lease(prepared.prompt.len(), prepared.job.max_tokens, verify_rows, limit) else { continue };
-        demands.push(Demand { lease: reserved, held: pages.len(), pages, committed: prepared.prompt.len(), produced: 0,
+        let Ok(reserved) = reserve.lease(prepared.tokens.len(), prepared.job.max_tokens, verify_rows, limit) else { continue };
+        demands.push(Demand { lease: reserved, held: pages.len(), pages, committed: prepared.tokens.len(), produced: 0,
             decoding: false, draft: None });
     }
     Ok((demands, slots))
@@ -500,7 +501,7 @@ struct V41Ledger<'s, 'a, 'd, 'w, 'p, C: DraftChain<'a>> {
     reserve: KvReserve,
     requests: &'s mut Requests<'a>,
     active: &'s mut [Option<Active<'a>>],
-    holders: &'s [(CacheLease, &'p admission::Prepared)],
+    holders: &'s [(CacheLease, &'p Prompt)],
     prefixes: &'s mut PrefixCache<'a>,
     draft: Option<&'d mut DraftRuntime<'w, 'a, C>>,
     verify_rows: usize,
@@ -556,7 +557,7 @@ impl<'a, C: DraftChain<'a>> Ledger for V41Ledger<'_, 'a, '_, '_, '_, C> {
 /// threshold with `length`. Runs only at a drained boundary: no lane round is in flight.
 #[allow(clippy::too_many_arguments)]
 fn reserve_round<'a, C: DraftChain<'a>>(reserve: &mut KvReserve, requests: &mut Requests<'a>,
-    active: &mut [Option<Active<'a>>], holders: &[(CacheLease, &admission::Prepared)], prefixes: &mut PrefixCache<'a>,
+    active: &mut [Option<Active<'a>>], holders: &[(CacheLease, &Prompt)], prefixes: &mut PrefixCache<'a>,
     mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, verify_rows: usize, limit: usize) -> Result<()> {
     // A stalled request whose client left retires now (its units and draft slot return).
     for entry in active.iter_mut() {
@@ -574,7 +575,7 @@ fn reserve_round<'a, C: DraftChain<'a>>(reserve: &mut KvReserve, requests: &mut 
     ledger.error.map_or(Ok(()), Err)
 }
 
-type PackedAdmission = (admission::Prepared, u64, CacheLease, usize, ImageKeys,
+type PackedAdmission = (Prompt, u64, CacheLease, usize,
     Option<(usize, Option<RetainedScores>)>, (Instant, Instant));
 
 fn native_coordinator_exact_cap(manifest: &serde_json::Value) -> Result<usize> {
@@ -642,17 +643,12 @@ fn pending_prefix_hit(prompt: &[u32], earlier: &[u32]) -> bool {
     !earlier.is_empty() && prompt.starts_with(earlier)
 }
 
-/// The one admission predicate: `prepared` is deferred while an earlier text
-/// member (this wave or still prefilling) shares a pending prefix hit, because
-/// that member will publish its prompt snapshot once prefilled. `earlier` yields
-/// `(is_text, member)`; the flag is the queued entry's `images` flag, not
-/// `member.images`, which queued entries store empty. The admission loop and
-/// `host_pending` both call this, so they cannot disagree.
-fn prefix_deferred<'a>(prepared: &admission::Prepared,
-    mut earlier: impl Iterator<Item = (bool, &'a admission::Prepared)>) -> bool {
-    prepared.images.is_empty() && !crate::shared::probe::cold(&prepared.job.probe)
-        && earlier.any(|(text, earlier)| text && !crate::shared::probe::cold(&earlier.job.probe)
-            && pending_prefix_hit(&prepared.prompt, &earlier.prompt))
+/// Defer text only behind another text prompt that will publish a snapshot.
+/// The shared prompt retains span identities after encode jobs are dropped.
+fn prefix_deferred<'a>(prepared: &Prompt, mut earlier: impl Iterator<Item = &'a Prompt>) -> bool {
+    prepared.keys.spans().is_empty() && !crate::shared::probe::cold(&prepared.job.probe)
+        && earlier.any(|earlier| earlier.keys.spans().is_empty() && !crate::shared::probe::cold(&earlier.job.probe)
+            && pending_prefix_hit(&prepared.tokens, &earlier.tokens))
 }
 
 /// Every `prefix_waiters` entry is blocked on an in-flight donor. Waking the
@@ -662,23 +658,22 @@ fn prefix_deferred<'a>(prepared: &admission::Prepared,
 /// pushes it back and re-enters the round — tens of thousands of times until
 /// the donor's decode debt drains.
 fn prefix_waiters_blocked(waiters: &std::collections::VecDeque<admission::Prepared>,
-    donors: &[(bool, &admission::Prepared)]) -> bool {
-    !waiters.is_empty() && waiters.iter().all(|waiter| prefix_deferred(waiter, donors.iter().copied()))
+    donors: &[&Prompt]) -> bool {
+    !waiters.is_empty() && waiters.iter().all(|waiter| prefix_deferred(&waiter.request, donors.iter().copied()))
 }
 
 /// The `Wake`'s host-side pending flag: an image backlog with a free encoder
 /// slot, or a `prefix_waiter` that is admissible now. A waiter blocked on a
 /// donor still in `prefills` is NOT pending: it must not stop lane 0 at round 0.
 fn host_pending(media_full: bool, media_backlog: bool,
-    waiters: &std::collections::VecDeque<admission::Prepared>, donors: &[(bool, &admission::Prepared)]) -> bool {
+    waiters: &std::collections::VecDeque<admission::Prepared>, donors: &[&Prompt]) -> bool {
     (!media_full && media_backlog) || (!waiters.is_empty() && !prefix_waiters_blocked(waiters, donors))
 }
 
 /// Only cold, whole-unit text prompts pack in this phase. Prefix continuations,
 /// media and scoring retain their ordinary prefill transaction.
-/// A prompt the packer may take: its request, lease and whether it must run
-/// alone (it restored a prefix or carried images).
-type PackMember<'p> = (&'p admission::Prepared, CacheLease, bool);
+/// A pack candidate carries its prompt, lease and whether it restored a prefix.
+type PackMember<'p> = (&'p Prompt, CacheLease, bool);
 
 #[allow(clippy::too_many_arguments)]
 fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
@@ -693,13 +688,13 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
     let limits = packing_limits(args.prefill_packing, args.prefill_batch_tokens as usize,
         args.max_context_tokens as usize, draft.as_ref().map(|d| d.prefill_tap_capacity()), NATIVE_COORDINATOR_EXACT_CAP);
     let eligible: Vec<_> = admitted.iter().enumerate().filter_map(|(i, &(prepared, lease, hit))| {
-        (!hit && prepared.images.is_empty() && !prepared.prompt.is_empty()
-            && prepared.prompt.len() <= limits.chunk_rows
+        (!hit && prepared.keys.spans().is_empty() && !prepared.tokens.is_empty()
+            && prepared.tokens.len() <= limits.chunk_rows
             && packing_probe_allowed(&prepared.job.probe)
             && !prepared.job.events.is_closed()
             && requests.cache().committed_end(lease).ok() == Some(0)).then_some(i)
     }).collect();
-    let chunks: Vec<_> = eligible.iter().map(|&i| (0, admitted[i].0.prompt.len())).collect();
+    let chunks: Vec<_> = eligible.iter().map(|&i| (0, admitted[i].0.tokens.len())).collect();
     for range in prefill_packing::groups(eligible.len(), |range|
         packing_group_fits(&chunks[range], &limits, prefill.prompt_suffixes.len())) {
         if range.len() == 1 { continue; }
@@ -707,7 +702,7 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
         let indices = &eligible[range.clone()];
         stall::tick();
         let segments = prefill_packing::plan(&chunks[range], &limits)?;
-        let members: Vec<_> = indices.iter().map(|&i| (admitted[i].1, admitted[i].0.prompt.as_slice())).collect();
+        let members: Vec<_> = indices.iter().map(|&i| (admitted[i].1, admitted[i].0.tokens.as_slice())).collect();
         let result = (|| -> Result<Vec<RetainedScores>> {
             prefill_hold(&mut || prefixes.prefill_hold());
             for (_, transport) in &mut prefill.slots { P::begin_request(transport)?; }
@@ -773,7 +768,7 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
 /// prefill step, with the rows of them all.
 fn report_packed(admitted: &[PackMember<'_>], indices: &[usize],
     out: &std::collections::BTreeMap<usize, Result<RetainedScores>>) {
-    let step_rows = indices.iter().map(|&i| admitted[i].0.prompt.len()).sum();
+    let step_rows = indices.iter().map(|&i| admitted[i].0.tokens.len()).sum();
     for i in indices.iter().filter(|&i| matches!(out.get(i), Some(Ok(_)))) {
         crate::shared::probe::prefill_step(&admitted[*i].0.job.probe, step_rows);
     }
@@ -800,32 +795,27 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
         let id = 96000 + slot as u64;
         let lease = requests.admit(slot, id)?;
         if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
-        let (events, receive) = mpsc::unbounded_channel();
+        let (job, receive) = crate::shared::qwen::scheduler::testing::native_request("", 1);
         receivers.push(receive);
-        let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
-            prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
-            max_tokens: 1, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None };
-        let images = super::prefix::media_keys(tokens, &[])?;
-        let now = Instant::now();
-        admitted.push((admission::Prepared { job, prompt: tokens.to_vec(), images: Vec::new() },
-            id, lease, slot, images, (now, now)));
+        let (request, _, _) = admission::prepare(job, tokens.to_vec(), Default::default())?;
+        admitted.push((request, id, lease, slot));
     }
     let members: Vec<PackMember<'_>> = admitted.iter().map(|(prepared, _, lease, ..)| (prepared, *lease, false)).collect();
     let mut packed = prefill_packed_admissions::<P>(lib, runtime, requests, prefill,
         &members, args, draft.as_deref_mut(), &mut prefixes, None)?;
     drop(members);
     ensure!(packed.len() == prompts.len(), "hardware check did not actually pack every prompt");
-    for (_, id, lease, _, _, _) in &admitted {
+    for (_, id, lease, _) in &admitted {
         requests.release_if_present(*lease)?;
         if let Some(draft) = draft.as_deref_mut() { draft.release(*id)?; }
     }
     let mut agree = 0;
     let mut kl_sum = 0.0;
     let mut reference_rows = Vec::new();
-    for (member, (prepared, id, _, slot, _, _)) in admitted.into_iter().enumerate() {
+    for (member, (prepared, id, _, slot)) in admitted.into_iter().enumerate() {
         let lease = requests.admit(slot, id)?;
         if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
-        let alone = super::prefill(lib, runtime, requests, prefill, None, lease, &prepared.prompt,
+        let alone = super::prefill(lib, runtime, requests, prefill, None, lease, &prepared.tokens,
             super::PrefillShape::from_args(args), &prepared.job, draft.as_deref_mut(), &mut || Ok(()), None)?;
         let packed = packed.remove(&member).context("missing packed hardware result")??;
         let (a, b) = (alone.logits()?, packed.logits()?);
@@ -842,7 +832,7 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
         let (a, b) = (log_probs(&a), log_probs(&b));
         let kl = a.iter().zip(&b).map(|(&a, &b)| a.exp() * (a - b)).sum::<f64>();
         let same = alone.select(None)? == packed.select(None)?;
-        eprintln!("V4.1 packed/singleton informational member={member} window={} rows={} KL={kl:.8} top1={same}", window.id, prepared.prompt.len());
+        eprintln!("V4.1 packed/singleton informational member={member} window={} rows={} KL={kl:.8} top1={same}", window.id, prepared.tokens.len());
         kl_sum += kl;
         agree += usize::from(same);
         requests.release_if_present(lease)?;
@@ -857,16 +847,13 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
 /// An admitted prompt waiting in the decode-share queue: everything its
 /// admission produced, kept until it joins the running requests.
 pub(super) struct Waiting<'a> {
-    prepared: admission::Prepared,
+    prepared: Prompt,
     id: u64,
     lease: CacheLease,
-    image_keys: ImageKeys,
     /// Prompt rows its restored prefix covered, and that prefix's retained
     /// logits (a whole-prompt hit selects from them without a call).
     cached: usize,
     hit_scores: Option<RetainedScores>,
-    /// It carried images (their spans drop once their features are installed).
-    images: bool,
     ticket: console::Ticket,
     constraint: Option<crate::shared::constraints::State<'a>>,
     decoder: cuteafd_loader_io::StreamingTokenDecoder,
@@ -913,7 +900,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
     fn run(&mut self, waiting: &mut Waiting<'a>, cursor: &mut super::prefill_target::V41Prefill<P::Suffix>)
         -> Result<Option<RetainedScores>> {
         let Waiting { prepared, lease, cached, hit_scores, .. } = waiting;
-        let (job, prompt, lease) = (&prepared.job, prepared.prompt.as_slice(), *lease);
+        let (job, prompt, lease) = (&prepared.job, prepared.tokens.as_slice(), *lease);
         // `queue::chunk` already answered a stored packed result and a client
         // that left; this prompt's next call runs now.
         let first_call = cursor.at_start();
@@ -949,8 +936,8 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
     }
 
     fn admit(&mut self, slot: usize, waiting: Waiting<'a>, scores: RetainedScores) -> Result<()> {
-        let Waiting { prepared, id, lease, image_keys, cached, images, mut ticket, mut constraint, decoder, reserve, .. } = waiting;
-        let admission::Prepared { job, prompt, .. } = prepared;
+        let Waiting { prepared, id, lease, cached, ticket, mut constraint, decoder, reserve, .. } = waiting;
+        let Prompt { job, tokens: prompt, keys: image_keys } = &prepared;
         let events = job.events.clone();
         let result = (|| -> Result<(u32, Option<RetainedScores>)> {
             self.requests.record_state(lease, &job.probe, "prompt")?;
@@ -976,11 +963,12 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
             Err(error) => {
                 let reset = round_failure::needs_reset(&error);
                 queue::Host::<_, super::prefill_target::V41Prefill<P::Suffix>>::fail(self,
-                    Waiting { prepared: admission::Prepared { job, prompt, images: Vec::new() }, id, lease, image_keys,
-                        cached, hit_scores: None, images, ticket, constraint, decoder, packed: None, reserve }, error)?;
+                    Waiting { prepared, id, lease,
+                        cached, hit_scores: None, ticket, constraint, decoder, packed: None, reserve }, error)?;
                 return if reset { self.reset_links() } else { Ok(()) };
             }
         };
+        let Prompt { job, tokens: prompt, keys: image_keys } = prepared;
         // The lane it was announced on at admission (queued prompts count in `loads`).
         let lane = ticket.lane();
         let loop_abort = self.args.loop_abort.config().guard(job.finish_detail.clone(), id);
@@ -1052,7 +1040,7 @@ fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtim
         && entry.request().is_some_and(|w| w.packed.is_none());
     let members: Vec<PackMember<'_>> = waiting.iter().filter(|entry| fresh(entry)).map(|entry| {
         let w = entry.request().expect("queued prompts hold their request");
-        (&w.prepared, w.lease, w.cached > 0 || w.images)
+        (&w.prepared, w.lease, w.cached > 0)
     }).collect();
     if members.len() < 2 { return Ok(()); }
     if !whole {
@@ -1224,15 +1212,15 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 + prefills.len();
             let backlog = !media.full() && !media.backlog.is_empty();
             stall::mark(stall::Phase::Admission, busy_slots + 1);
-            let (prepared, id, lease, slot, image_keys, hit, restore) = if let Some(leased) = media_ready.pop_front() {
+            let (prepared, id, lease, slot, hit, restore) = if let Some(leased) = media_ready.pop_front() {
                 tracing::info!(request_id=leased.id, encoder_ms=leased.started.elapsed().as_secs_f64()*1000.0,
                     "native asynchronous vision preparation");
                 leased.into_admitted()
             } else {
             let Some(slot) = (0..active.len()).find(|&slot| active[slot].is_none() && !media.holds(slot)
                 && !held_slots.contains(&slot) && !prefills.iter().any(|queued| queued.slot == slot)) else { break };
-            let mut prepared = match kv_waiter.poll(0, requests.release_epoch(), busy_slots > 0,
-                |prepared| prepared.job.events.is_closed()) {
+            let prepared = match kv_waiter.poll(0, requests.release_epoch(), busy_slots > 0,
+                |prepared| prepared.request.job.events.is_closed()) {
                 cuteafd_engine::prefix::AdmissionPoll::Ready(prepared) => prepared,
                 cuteafd_engine::prefix::AdmissionPoll::Blocked => break,
                 cuteafd_engine::prefix::AdmissionPoll::Empty if !prefix_waiters.is_empty() => prefix_waiters.pop_front().unwrap(),
@@ -1289,31 +1277,31 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 prepared
                 }
             };
-            if prepared.job.events.is_closed() { continue; }
+            if prepared.request.job.events.is_closed() { continue; }
             // An earlier member (this wave or still prefilling) will publish its
             // prompt snapshot once prefilled. Defer before leasing, while unrelated
             // queued prompts still pack.
             if prefixes.engine().enabled()
-                && prefix_deferred(&prepared, admitted.iter().map(|(earlier, ..)| (earlier.images.is_empty(), earlier))
+                && prefix_deferred(&prepared.request, admitted.iter().map(|(earlier, ..)| earlier)
                     .chain(prefills.iter().filter_map(|queued| queued.request())
-                        .map(|waiting| (!waiting.images, &waiting.prepared)))) {
+                        .map(|waiting| &waiting.prepared))) {
                 next_wave.push_back(prepared);
                 continue;
             }
-            if !prepared.images.is_empty() && media.full() {
+            if !prepared.request.keys.spans().is_empty() && media.full() {
                 // Encoder waiters are full: wait host-side, holding no lease.
                 if media.backlog.len() < (args.concurrency as usize).max(8) {
                     media.backlog.push_back(prepared);
                 } else {
-                    let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
+                    let _ = prepared.request.job.events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
                         "image admission queue full".into())));
                 }
                 continue;
             }
             // The drain rule over every leased request (decoding, waiting on encodes, packed
             // into this wave) decides whether a new reservation is safe now.
-            let Ok(new_lease) = reserve.lease(prepared.prompt.len(), prepared.job.max_tokens, verify_rows, limit) else {
-                let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(prepared.prompt.len(), limit.saturating_sub(1),
+            let Ok(new_lease) = reserve.lease(prepared.request.tokens.len(), prepared.request.job.max_tokens, verify_rows, limit) else {
+                let _ = prepared.request.job.events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(prepared.request.tokens.len(), limit.saturating_sub(1),
                     "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool")));
                 continue;
             };
@@ -1332,14 +1320,14 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     None if busy_slots > 0 || !admitted.is_empty() => {
                         tracing::debug!(busy_slots, "waiting for the KV drain rule");
                         if let Err(prepared) = kv_waiter.defer_until_release(prepared, true, requests.release_epoch()) {
-                            let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
+                            let _ = prepared.request.job.events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
                                 "KV admission queue full".into())));
                         }
                         break;
                     }
                     None => {
-                        let maximum = reserve.largest_prompt(prefixes.room(), &new_lease, prepared.job.max_tokens, limit, None);
-                        let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(new_lease.prompt(), maximum,
+                        let maximum = reserve.largest_prompt(prefixes.room(), &new_lease, prepared.request.job.max_tokens, limit, None);
+                        let _ = prepared.request.job.events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(new_lease.prompt(), maximum,
                             "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool")));
                         continue;
                     }
@@ -1351,18 +1339,14 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             })() {
                 Ok(lease) => lease,
                 Err(error) => {
-                    let _ = prepared.job.events.send(Err(format!("{error:#}").into()));
+                    let _ = prepared.request.job.events.send(Err(format!("{error:#}").into()));
                     return Err(error);
                 }
             };
-            let events = prepared.job.events.clone();
+            let events = prepared.request.job.events.clone();
             let admitted = (|| -> Result<_> {
-                let admission::Prepared { job, prompt, images } = &mut prepared;
+                let Prompt { job, tokens: prompt, keys } = &prepared.request;
                 if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
-                let image_keys = super::prefix::media_keys(prompt, images)?;
-                if !images.is_empty() {
-                    requests.attach_images(lease, crate::families::deepseek_v41::v41_requests::RequestImages::new(images)?)?;
-                }
                 let restore_started = Instant::now();
                 // Units for the prompt and one decode chunk (the shared reservation rule) are
                 // allocated here and the best snapshot restored into them.
@@ -1372,8 +1356,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 // remainder needs capacity, but must not extend the CED restore target.
                 let scoring = super::scoring_frontier(&job.probe, prompt.len());
                 let prefill_end = scoring.unwrap_or(prompt.len());
-                let restored = prefixes.admit(requests, draft.as_deref_mut(), lease, draft_id, &image_keys.tokens()[..prefill_end],
-                    &prompt[..prefill_end], image_keys.spans(), rows, cold)?;
+                let restored = prefixes.admit(requests, draft.as_deref_mut(), lease, draft_id, &prepared.request,
+                    prefill_end, rows, cold)?;
                 job.prefix_cache_source.set(restored.cached, restored.source.as_ref().is_some_and(|source| source.host));
                 if let (Some(probe), Some(source)) = (&job.probe, &restored.source) {
                     probe.provenance(serde_json::json!({"prefix_restore": source}));
@@ -1383,14 +1367,14 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 }
                 let hit = (restored.cached > 0).then_some((restored.cached, restored.scores));
                 let restore = (restore_started, Instant::now());
-                let resume = if images.is_empty() { prompt.len() } else {
+                let resume = if keys.spans().is_empty() { prompt.len() } else {
                     let source_end = requests.cache().history_end(lease)? as usize;
                     // Encode only when a span from the restored frontier on lacks features.
                     if requests.images(lease)?.needed(source_end, prompt.len())?.is_empty() { prompt.len() } else { source_end }
                 };
-                Ok((image_keys, hit, restore, resume))
+                Ok((hit, restore, resume))
             })();
-            let (image_keys, hit, restore, resume) = match admitted {
+            let (hit, restore, resume) = match admitted {
                 Ok(value) => value,
                 Err(error) => {
                     round_failure::release_admission(&mut *requests, draft.as_deref_mut(), lease, id);
@@ -1398,7 +1382,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                         if busy_slots > 0 {
                             tracing::debug!(request_id=id, busy_slots, "waiting for request KV token budget");
                             if let Err(prepared) = kv_waiter.defer_until_release(prepared, true, requests.release_epoch()) {
-                                let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
+                                let _ = prepared.request.job.events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
                                     "KV admission queue full".into())));
                             }
                             break;
@@ -1413,40 +1397,40 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     continue;
                 }
             };
+            let admission::Prepared { request: prepared, media: request_media, jobs } = prepared;
             // Prefix restore provenance belongs to this admission, not the last
             // request restored while draining the queued packed members.
             if let (Some(usage), Some(session)) = (&prepared.job.usage,
                 prefixes.restored_session().filter(|_| hit.is_some())) {
                 usage.session(session.to_owned(), "prefix");
             }
-            if resume < prepared.prompt.len() {
+            if resume < prepared.tokens.len() {
                 // Encode what the restored frontier still needs; the lease waits.
-                let leased = admission::Leased { prepared, id, lease, slot, image_keys, hit, restore, resume,
+                let leased = admission::Leased { prepared, id, lease, slot, hit, restore, resume,
                     started: Instant::now() };
-                if let Err((leased, error)) = media.enqueue(leased) {
+                if let Err((leased, error)) = media.enqueue(leased, request_media, jobs) {
                     leased.fail(error, requests, draft.as_deref_mut());
                 }
                 continue;
             }
-            (prepared, id, lease, slot, image_keys, hit, restore)
+            (prepared, id, lease, slot, hit, restore)
             };
             held_slots.insert(slot);
             // Its rows depend only on its tokens and restored frontier, both known
             // now: fetch them while it waits behind earlier members, packed or not.
-            let prefill_end = super::scoring_frontier(&prepared.job.probe, prepared.prompt.len()).unwrap_or(prepared.prompt.len());
-            start_admission_lookahead(requests, lease, &prepared.prompt[..prefill_end], args);
-            admitted.push_back((prepared, id, lease, slot, image_keys, hit, restore));
+            let prefill_end = super::scoring_frontier(&prepared.job.probe, prepared.tokens.len()).unwrap_or(prepared.tokens.len());
+            start_admission_lookahead(requests, lease, &prepared.tokens[..prefill_end], args);
+            admitted.push_back((prepared, id, lease, slot, hit, restore));
         }
         prefix_waiters.extend(next_wave);
         stall::mark(stall::Phase::Admission, active.iter().flatten().count() + admitted.len());
-        while let Some((prepared, id, lease, slot, image_keys, hit, restore)) = admitted.pop_front() {
+        while let Some((prepared, id, lease, slot, hit, restore)) = admitted.pop_front() {
             let lane = cuteafd_loader_plan::plan::decode_lanes::assign(loads, lanes);
             let events = prepared.job.events.clone();
-            let admission::Prepared { job, prompt, images } = prepared;
+            let Prompt { job, tokens: prompt, keys } = prepared;
             let mut ticket = console::Ticket::new(id, lane as u8, job.usage.clone());
             let (cached, hit_scores) = hit.map_or((0, None), |(end, scores)| (end, scores));
-            let image_count = images.len();
-            drop(images);
+            let image_count = keys.spans().len();
             let ready = (|| -> Result<_> {
                 crate::shared::serve::RequestFailure::check_lane(id, loads[lane],
                     lane_capacity(active.len(), usize::from(lanes)))?;
@@ -1469,8 +1453,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 Ok((constraint, decoder, reserve)) => { loads[lane] += 1; prefills.push(queue::Queued { slot,
                     cursor: super::prefill_target::V41Prefill::new(),
                     queued_at: Instant::now(), started: false,
-                    request: Some(Waiting { prepared: admission::Prepared { job, prompt, images: Vec::new() }, id, lease,
-                        image_keys, cached, hit_scores, images: image_count > 0, ticket, constraint, decoder,
+                    request: Some(Waiting { prepared: Prompt { job, tokens: prompt, keys }, id, lease,
+                        cached, hit_scores, ticket, constraint, decoder,
                         packed: None, reserve }) }) }
                 Err(error) => {
                     let failure = error.downcast_ref::<crate::shared::serve::RequestFailure>()
@@ -1580,11 +1564,11 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             admission::Wake { media_pending: media.len() > 0,
                 media_slots: media.len() + prefills.len(),
                 host_pending: {
-                    let donors: Vec<(bool, &admission::Prepared)> = prefills.iter().filter_map(|queued| queued.request())
-                        .map(|waiting| (!waiting.images, &waiting.prepared)).collect();
+                    let donors: Vec<&Prompt> = prefills.iter().filter_map(|queued| queued.request())
+                        .map(|waiting| &waiting.prepared).collect();
                     host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)
                 },
-                retry: kv_waiter.pending().map(|prepared| (&prepared.job, requests.release_epoch())),
+                retry: kv_waiter.pending().map(|prepared| (&prepared.request.job, requests.release_epoch())),
                 prefill_due: cycle.map(|started| started + Duration::from_secs_f64(prefills.decode_seconds())),
                 gpu_turn: turn.raw() }));
         // The call's wall time, whether prompts were waiting to prefill behind it, and
@@ -3723,9 +3707,9 @@ mod sampling_tests {
         assert!(host.contains("if self.whole ||") && host.contains("super::prefill(self.lib"), "{host}");
         assert!(host.contains("queue::advance(&mut step, cursor, false)"));
         // Images: queued only once installed; the encoder path never pushes.
-        let media = serve.find("if resume < prepared.prompt.len() {").unwrap();
+        let media = serve.find("if resume < prepared.tokens.len() {").unwrap();
         let parked = &serve[media..media + serve[media..].find("continue;").unwrap()];
-        assert!(parked.contains("media.enqueue(leased)") && !parked.contains("prefills.push"), "{parked}");
+        assert!(parked.contains("media.enqueue(leased, request_media, jobs)") && !parked.contains("prefills.push"), "{parked}");
         assert!(serve.contains("leased.into_admitted()"));
         // Queued prompts hold their slots and keep the engine busy.
         assert!(serve.contains("!prefills.iter().any(|queued| queued.slot == slot)"));
@@ -3816,15 +3800,9 @@ mod sampling_tests {
     }
 
     fn prepared(prompt: &[u32]) -> admission::Prepared {
-        let (events, _output) = mpsc::unbounded_channel();
-        admission::Prepared {
-            job: NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
-                finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
-                constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 1,
-                sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
-            prompt: prompt.to_vec(),
-            images: Vec::new(),
-        }
+        let (job, _output) = crate::shared::qwen::scheduler::testing::native_request("", 1);
+        let (request, media, jobs) = admission::prepare(job, prompt.to_vec(), Default::default()).unwrap();
+        admission::Prepared { request, media, jobs }
     }
 
     /// Every prompt a packed pass finished reports one step with the rows of them all; one the
@@ -3834,7 +3812,7 @@ mod sampling_tests {
         use cuteafd_api::openai::probe::{Probe, ProbeSpec};
         let probes = [(); 4].map(|()| Probe::new(ProbeSpec::default()));
         let prompts = [300, 5_000, 200, 70].iter().zip(&probes).map(|(&rows, probe)| {
-            let mut prompt = prepared(&vec![1; rows]);
+            let mut prompt = prepared(&vec![1; rows]).request;
             prompt.job.probe = Some(probe.clone());
             prompt
         }).collect::<Vec<_>>();
@@ -3857,7 +3835,7 @@ mod sampling_tests {
     fn prefix_waiters_blocked_on_in_flight_donor_do_not_trigger_round_zero_admission_spin() {
         let waiters = std::collections::VecDeque::from([prepared(&[1, 2, 3, 4])]);
         let donor = prepared(&[1, 2]);
-        let donors = [(true, &donor)];
+        let donors = [&donor.request];
         assert!(prefix_waiters_blocked(&waiters, &donors), "the donor is still prefilling");
         assert!(!host_pending(false, false, &waiters, &donors),
             "a blocked waiter is not host_pending: no round-0 Admission spin");
@@ -3872,7 +3850,7 @@ mod sampling_tests {
     fn a_blocked_prefix_waiter_wakes_once_its_donor_publishes() {
         let waiters = std::collections::VecDeque::from([prepared(&[1, 2, 3, 4])]);
         let donor = prepared(&[1, 2]);
-        assert!(prefix_waiters_blocked(&waiters, &[(true, &donor)]));
+        assert!(prefix_waiters_blocked(&waiters, &[&donor.request]));
         // The donor left `prefills`: the waiter is admissible and wakes the lanes.
         assert!(!prefix_waiters_blocked(&waiters, &[]));
         assert!(host_pending(false, false, &waiters, &[]));
@@ -3885,26 +3863,24 @@ mod sampling_tests {
     fn an_unrelated_donor_does_not_block_a_waiter_and_media_backlog_still_wakes() {
         let waiters = std::collections::VecDeque::from([prepared(&[9, 9, 9])]);
         let donor = prepared(&[1, 2]);
-        assert!(!prefix_waiters_blocked(&waiters, &[(true, &donor)]), "no shared prefix: admissible");
-        assert!(host_pending(false, false, &waiters, &[(true, &donor)]));
+        assert!(!prefix_waiters_blocked(&waiters, &[&donor.request]), "no shared prefix: admissible");
+        assert!(host_pending(false, false, &waiters, &[&donor.request]));
         let empty = std::collections::VecDeque::new();
         assert!(host_pending(false, true, &empty, &[]), "an image backlog still wakes the lanes");
         assert!(!host_pending(true, true, &empty, &[]), "a full encoder does not");
         assert!(!host_pending(false, false, &empty, &[]));
     }
 
-    /// Queued entries keep `prepared.images` empty and carry the image flag
-    /// beside it, so a queued image donor is not a text donor: admission lets
-    /// the waiter in, and so must `host_pending`.
     #[test]
     fn a_queued_image_donor_does_not_block_a_waiter() {
         let waiters = std::collections::VecDeque::from([prepared(&[1, 2, 3, 4])]);
-        let donor = prepared(&[1, 2]);
-        assert!(prefix_waiters_blocked(&waiters, &[(true, &donor)]));
-        assert!(!prefix_waiters_blocked(&waiters, &[(false, &donor)]), "an image donor publishes no text snapshot");
-        assert!(host_pending(false, false, &waiters, &[(false, &donor)]));
-        assert!(prefix_deferred(&waiters[0], [(true, &donor)].into_iter()));
-        assert!(!prefix_deferred(&waiters[0], [(false, &donor)].into_iter()));
+        let mut donor = prepared(&[1, 2]).request;
+        assert!(prefix_waiters_blocked(&waiters, &[&donor]));
+        let span = cuteafd_core::MediaSpan { start: 1, len: 1, key: cuteafd_core::ImageKey([1; 32]).into() };
+        donor.keys = ImageKeys::new(&donor.tokens, VOCAB as u32, &[span]).unwrap();
+        assert!(!prefix_waiters_blocked(&waiters, &[&donor]), "an image donor publishes no text snapshot");
+        assert!(host_pending(false, false, &waiters, &[&donor]));
+        assert!(!prefix_deferred(&waiters[0].request, [&donor].into_iter()));
     }
 
     #[test]

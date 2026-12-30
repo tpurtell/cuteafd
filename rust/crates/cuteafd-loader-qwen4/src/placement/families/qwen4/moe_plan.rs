@@ -252,6 +252,10 @@ pub struct MoeExecution {
     pub embedding_bytes: u64,
     pub core_arenas: Vec<Allocation>,
     pub graph_reserves: Vec<graph_reserve::Resolved>,
+    /// Structured `[UNQUALIFIED_WORK]` warnings for extrapolated graph reserves (e.g.,
+    /// `ATTENTION_PLACEMENT=heads` exact-row sizing above the measured SM120 `C<=16`,
+    /// `<=4,096`-token census). Emitted by both planner and runtime after admission finalizes.
+    pub graph_reserve_warnings: Vec<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     pub encoder: Option<EncoderPlacement>,
     /// A compact view's admitted trellis core owners at the solved placement.
     pub compact: Option<crate::families::qwen4::core_admission::CoreCharges>,
@@ -1074,14 +1078,23 @@ impl Model {
         core: &CorePrograms,
     ) -> Result<cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason> {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
-        use crate::{serving_capacity::qwen_graphs::qwen4_moe_b15_resolve_reserve, serving_capacity::qwen_graphs::qwen4_moe_heads_resolve_reserve, serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve};
+        use crate::{
+            serving_capacity::qwen_graphs::qwen4_moe_b15_resolve_reserve,
+            serving_capacity::qwen_graphs::qwen4_moe_heads_resolve_reserve,
+            serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve,
+            serving_capacity::qwen_graphs::Qwen4MoeHeadsGraphInputs,
+        };
         if shape.attention == AttentionPlacement::Heads {
             if mode == BucketsMode::Off {
                 shape.live_core = false;
                 return Ok(BucketReason::ExplicitOff);
             }
             if mode == BucketsMode::Auto {
-                // Keep `auto` on exact-row graphs until a live 2x RTX `heads` bucket census is measured.
+                // `DECODE_GRAPH_BUCKETS=auto` resolves to exact-row graphs (`live_core = false`,
+                // sizing via `qwen4_moe_heads_resolve_reserve(..., live = false)` -> `372/362 MiB`
+                // at measured `C<=8` / `C<=16` short / `off`, scaling upward with concurrency and
+                // context), NOT the `140 MiB` `buckets=on` reserve, until a dedicated `heads`
+                // bucket census promotes `auto`.
                 shape.live_core = false;
                 return Ok(BucketReason::UnsupportedShape);
             }
@@ -1094,7 +1107,11 @@ impl Model {
             ensure!(core.live, "{}", BucketReason::MissingLiveExports.detail());
             core.require_head_split(shape.kv_format, true)?;
             let key = QwenGraphShapeKey::resolve(shape.rtx, shape.sparks > 0);
-            ensure!(qwen4_moe_heads_resolve_reserve(key, 0, true)?.bytes > 0, "{}", BucketReason::ZeroReserve.detail());
+            ensure!(
+                qwen4_moe_heads_resolve_reserve(key, 0, true, Qwen4MoeHeadsGraphInputs::MEASURED_BASELINE)?.bytes > 0,
+                "{}",
+                BucketReason::ZeroReserve.detail()
+            );
             shape.live_core = true;
             return Ok(BucketReason::Qualified);
         }
@@ -2082,6 +2099,15 @@ impl<'a> QwenMoe<'a> {
         Ok(self)
     }
 
+    fn heads_graph_inputs(&self) -> crate::serving_capacity::qwen_graphs::Qwen4MoeHeadsGraphInputs {
+        crate::serving_capacity::qwen_graphs::Qwen4MoeHeadsGraphInputs {
+            sequences: usize::try_from(self.shape.sequences).unwrap_or(usize::MAX),
+            decode_rows: self.shape.decode_rows,
+            drafts: self.shape.mtp || self.drafter.is_some(),
+            max_context_tokens: self.context.served(self.pool.ceiling()),
+        }
+    }
+
     fn resolve_graph_reserve(&self, key: QwenGraphShapeKey, rank: usize, dual_cut: Option<usize>)
         -> std::result::Result<graph_reserve::Resolved, GraphCensusError>
     {
@@ -2092,7 +2118,12 @@ impl<'a> QwenMoe<'a> {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_b15_resolve_reserve(key, rank, self.shape.live_core)
             }
             GraphReserveSource::Heads => {
-                crate::serving_capacity::qwen_graphs::qwen4_moe_heads_resolve_reserve(key, rank, self.shape.live_core)
+                crate::serving_capacity::qwen_graphs::qwen4_moe_heads_resolve_reserve(
+                    key,
+                    rank,
+                    self.shape.live_core,
+                    self.heads_graph_inputs(),
+                )
             }
             GraphReserveSource::Default => {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(key, rank, dual_cut)
@@ -3234,6 +3265,19 @@ impl<'a> QwenMoe<'a> {
         } else {
             Ok(graph_reserve::disabled(rank))
         }).collect::<Result<Vec<_>>>()?;
+        let graph_reserve_warnings = if heads
+            && s.graphs
+            && !s.live_core
+            && matches!(self.graph_census, GraphReserveSource::Heads)
+        {
+            crate::serving_capacity::qwen_graphs::qwen4_moe_heads_exact_unqualified_warning(
+                self.heads_graph_inputs(),
+            )
+            .into_iter()
+            .collect()
+        } else {
+            Vec::new()
+        };
         let compact = self.compact.as_ref().map(|compact| compact.admitted(solved, cfg, s, &owners)).transpose()?;
         Ok(MoeExecution {
             compact,
@@ -3250,6 +3294,7 @@ impl<'a> QwenMoe<'a> {
             embedding_bytes,
             core_arenas,
             graph_reserves,
+            graph_reserve_warnings,
             encoder: self.encoders.admitted(solved),
         })
     }
@@ -8156,5 +8201,173 @@ pub mod tests {
         s_128.decode_rows = 128;
         assert!(recipe(&model, &s_128, sampled_budgets(&s_128), &expert, &core_exact).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_graph_reserve_matrix_covers_heads_layers_buckets_and_drafters() -> Result<()> {
+        use crate::serving_capacity::qwen_graphs::{
+            qwen4_moe_heads_resolve_reserve, qwen4_moe_resolve_reserve_for_cut,
+            Qwen4MoeHeadsGraphInputs, QwenGraphShapeKey,
+        };
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        let (_dir, expert, base_core, model) = fixture()?;
+        let core_exact = base_core.with_head_split_exports(false);
+        let core_live = base_core.with_live_and_bms_exports().with_head_split_exports(true);
+
+        // Cover `heads` vs `layers` x `DECODE_GRAPH_BUCKETS={off, auto, on}` x `off` / `DFlash2` / `MTP`
+        // at measured `C<=8, <=4096` tokens (proving `heads` + `auto` resolves to exact rows `372/362 MiB`,
+        // NOT `140 MiB`, while explicit `buckets=on` remains `140/140 MiB`), plus concurrency/context
+        // scaling across `C=8, 16, 32, 64` and `4096` vs `32768` tokens.
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+            for attention in [AttentionPlacement::Heads, AttentionPlacement::Layers] {
+                for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
+                    // 2x RTX layers has no calibrated live-core working set (`on` fails closed; `auto` falls back to exact).
+                    if attention == AttentionPlacement::Layers && mode == BucketsMode::On {
+                        let mut s = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+                        s.attention = attention;
+                        s.graphs = true;
+                        s.context_pin = Some(4_096);
+                        let err = model
+                            .resolve_live_core(&mut s, mode, true, true, false, &expert, &core_live)
+                            .unwrap_err();
+                        assert!(err.to_string().contains("uncalibrated"), "layers+on must fail closed: {err:#}");
+                        s.live_core = true;
+                        let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_live)?
+                            .admit()
+                            .unwrap_err();
+                        assert!(err.to_string().contains("uncalibrated"), "layers+live admit must fail closed: {err:#}");
+                        continue;
+                    }
+                    let core = if mode == BucketsMode::Off { &core_exact } else { &core_live };
+                    for (label, mtp, dflash2) in [("off", false, false), ("dflash2", false, true), ("mtp", true, false)] {
+                        let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
+                        s.attention = attention;
+                        s.graphs = true;
+                        s.sequences = 8;
+                        s.context_pin = Some(4_096);
+                        let reason = model.resolve_live_core(&mut s, mode, true, true, dflash2, &expert, core)?;
+                        match (attention, mode) {
+                            (AttentionPlacement::Heads, BucketsMode::Off) => {
+                                assert!(!s.live_core, "heads off {label}");
+                                assert_eq!(reason, BucketReason::ExplicitOff);
+                            }
+                            (AttentionPlacement::Heads, BucketsMode::Auto) => {
+                                // Explicit regression for #5654 [IMPORTANT 3]: `auto` resolves to exact rows, NOT `140 MiB`.
+                                assert!(!s.live_core, "heads auto must resolve to exact rows ({label})");
+                                assert_eq!(reason, BucketReason::UnsupportedShape);
+                            }
+                            (AttentionPlacement::Heads, BucketsMode::On) => {
+                                assert!(s.live_core, "heads on {label}");
+                                assert_eq!(reason, BucketReason::Qualified);
+                            }
+                            (AttentionPlacement::Layers, BucketsMode::Off) => {
+                                assert!(!s.live_core, "layers off {label}");
+                                assert_eq!(reason, BucketReason::ExplicitOff);
+                            }
+                            (AttentionPlacement::Layers, BucketsMode::Auto) => {
+                                assert!(!s.live_core, "layers auto {label}");
+                                assert_eq!(reason, BucketReason::UnsupportedShape);
+                            }
+                            _ => unreachable!(),
+                        }
+                        let mut plan = recipe(&model, &s, sampled_budgets(&s), &expert, core)?;
+                        if dflash2 {
+                            plan = plan.with_drafter(b15_test_drafter(&model, &s)?)?;
+                        }
+                        let solved = plan.admit()?;
+                        let exec = plan.execution(&solved)?;
+                        let actual: Vec<u64> = exec.graph_reserves.iter().map(|r| r.bytes).collect();
+                        let softs: Vec<u64> = exec.graph_reserves.iter().map(|r| r.base_bytes).collect();
+                        let headrooms: Vec<Option<u64>> = exec.graph_reserves.iter().map(|r| r.growth_headroom).collect();
+                        match (attention, mode) {
+                            (AttentionPlacement::Heads, BucketsMode::Off | BucketsMode::Auto) => {
+                                assert_eq!(actual, vec![372 << 20, 362 << 20], "heads {mode:?} {label}");
+                                assert_eq!(softs, vec![344 << 20, 338 << 20], "heads {mode:?} soft {label}");
+                                assert_eq!(headrooms, vec![Some(28 << 20), Some(24 << 20)], "heads {mode:?} headroom {label}");
+                                assert!(exec.graph_reserve_warnings.is_empty(), "C=8 ctx=4096 is in measured regime");
+                            }
+                            (AttentionPlacement::Heads, BucketsMode::On) => {
+                                assert_eq!(actual, vec![140 << 20, 140 << 20], "heads live {label} must stay 140 MiB");
+                                assert_eq!(softs, vec![132 << 20, 132 << 20], "heads live soft {label}");
+                                assert_eq!(headrooms, vec![Some(8 << 20), Some(8 << 20)], "heads live headroom {label}");
+                                assert!(exec.graph_reserve_warnings.is_empty());
+                            }
+                            (AttentionPlacement::Layers, BucketsMode::Off | BucketsMode::Auto) => {
+                                let cut = exec.owners.iter().position(|&owner| owner == 1);
+                                let expected: Vec<u64> = (0..2)
+                                    .map(|r| qwen4_moe_resolve_reserve_for_cut(QwenGraphShapeKey::Dual0Spark, r, cut).unwrap().bytes)
+                                    .collect();
+                                assert_eq!(actual, expected, "layers {mode:?} {label} cut={cut:?}");
+                                assert!(exec.graph_reserve_warnings.is_empty());
+                            }
+                            _ => unreachable!(),
+                        }
+                        for rank in 0u8..2 {
+                            let items = solved.items(Location::coordinator(rank))?;
+                            let bd = cuteafd_loader_placement::placement::reserve::breakdown(
+                                format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+                            );
+                            assert_eq!(bd.other_bytes, 0, "{attention:?} mode={mode:?} {label} rtx{rank}");
+                        }
+                    }
+                }
+            }
+
+            // Concurrency (`C=8, 16, 32, 64`) and context (`2051, 4096, 32768`) scaling under
+            // `ATTENTION_PLACEMENT=heads` exact rows (`off` and `auto`), verifying exact agreement
+            // between `QwenMoe::admit()` and `qwen4_moe_heads_resolve_reserve`, zero `other_bytes`,
+            // and `[UNQUALIFIED_WORK]` emitted iff `C > 16 || ctx > 4096`.
+            for (label, sequences, ctx, mtp, dflash2, exp_hard_mib, expect_warn) in [
+                ("C=8_off_4096", 8u32, 4_096u64, false, false, [372u64, 362], false),
+                ("C=16_off_4096", 16, 4_096, false, false, [372, 362], false),
+                ("C=16_dflash2_short", 16, 2_051, false, true, [372, 362], false),
+                ("C=16_dflash2_4096", 16, 4_096, false, true, [398, 386], false),
+                ("C=16_mtp_32768", 16, 32_768, true, false, [534, 522], true),
+                ("C=32_off_4096", 32, 4_096, false, false, [388, 376], true),
+                ("C=32_mtp_short", 32, 2_051, true, false, [494, 478], true),
+                ("C=32_dflash2_4096", 32, 4_096, false, true, [558, 542], true),
+                ("C=64_off_short", 64, 2_051, false, false, [668, 648], true),
+                ("C=64_off_4096", 64, 4_096, false, false, [746, 726], true),
+                ("C=64_mtp_4096", 64, 4_096, true, false, [878, 856], true),
+                ("C=64_mtp_32768", 64, 32_768, true, false, [1_188, 1_164], true),
+            ] {
+                let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
+                s.attention = AttentionPlacement::Heads;
+                s.graphs = true;
+                s.sequences = sequences;
+                s.context_pin = Some(ctx);
+                let reason = model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, dflash2, &expert, &core_live)?;
+                assert_eq!(reason, BucketReason::UnsupportedShape, "{label}");
+                assert!(!s.live_core, "{label}");
+                let mut plan = recipe(&model, &s, sampled_budgets(&s), &expert, &core_exact)?;
+                if dflash2 {
+                    plan = plan.with_drafter(b15_test_drafter(&model, &s)?)?;
+                }
+                let solved = plan.admit()?;
+                let exec = plan.execution(&solved)?;
+                let inputs = Qwen4MoeHeadsGraphInputs {
+                    sequences: sequences as usize,
+                    decode_rows: DECODE_ROWS,
+                    drafts: mtp || dflash2,
+                    max_context_tokens: ctx,
+                };
+                for rank in 0..2 {
+                    let expected = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, false, inputs)?;
+                    assert_eq!(exec.graph_reserves[rank], expected, "{label} rank {rank}");
+                    assert_eq!(exec.graph_reserves[rank].bytes, exp_hard_mib[rank] << 20, "{label} rank {rank} hard");
+                    let items = solved.items(Location::coordinator(rank as u8))?;
+                    let bd = cuteafd_loader_placement::placement::reserve::breakdown(
+                        format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+                    );
+                    assert_eq!(bd.other_bytes, 0, "{label} rtx{rank}");
+                }
+                assert_eq!(exec.graph_reserve_warnings.len(), usize::from(expect_warn), "{label} warnings");
+                if expect_warn {
+                    assert_eq!(exec.graph_reserve_warnings[0].area, "decode_graph_reserve");
+                    assert_eq!(exec.graph_reserve_warnings[0].family, "qwen4_moe");
+                }
+            }
+            Ok(())
+        })
     }
 }

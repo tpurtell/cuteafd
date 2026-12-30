@@ -408,7 +408,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             );
             anyhow::ensure!(
                 shape.mark_ring_bytes == 0,
-                "Qwen4 MoE KV_TIER={} does not support warm DFlash2 prefix rings (--qwen4-moe-prefix-draft; use cold DFlash2 or KV_TIER=off; #1521)",
+                "Qwen4 MoE KV_TIER={} does not support warm DFlash2 prefix rings (PREFIX_DRAFT=on; use PREFIX_DRAFT=off/auto or KV_TIER=off; #1521)",
                 opts.kv_tier.label()
             );
             anyhow::ensure!(
@@ -745,6 +745,12 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             // The note reaches a plan's output; `plan` logs the warning only with RUST_LOG set.
             notes.push(warning.format());
             report.unqualified_work_warnings.push(warning);
+        }
+        for warning in &exec.graph_reserve_warnings {
+            notes.push(warning.format());
+            if !report.unqualified_work_warnings.contains(warning) {
+                report.unqualified_work_warnings.push(warning.clone());
+            }
         }
     }
     MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }

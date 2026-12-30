@@ -2237,3 +2237,123 @@ def test_sparknest_legacy_preview_only(tmp_path, monkeypatch, capsys):
     args.dry_run = False
     assert gc.collect(root, args, docker_bin=str(docker)) == 0
     assert target.is_dir() and not wip.exists()
+
+
+@pytest.mark.parametrize('argv', [
+    [b'ssh-agent', b'tmux'],
+    [b'/usr/bin/ssh-agent', b'tmux'],
+    [b'/bin/ssh-agent', b'/usr/bin/tmux'],
+    [b'ssh-agent', b'-t', b'3600', b'tmux'],
+    [b'ssh-agent', b'-a', b'/tmp/agent.sock', b'-TU', b'--', b'tmux'],
+    [b'ssh-agent', b'tmux', b'-u'],
+    [b'ssh-agent', b'tmux', b'-2', b'-L', b'dev'],
+    [b'ssh-agent', b'tmux', b'new'],
+    [b'ssh-agent', b'tmux', b'new', b'-s', b'work'],
+    [b'ssh-agent', b'tmux', b'new-session', b'-A', b'-s', b'work'],
+    [b'ssh-agent', b'tmux', b'attach'],
+    [b'ssh-agent', b'tmux', b'attach', b'-t', b'work'],
+    [b'ssh-agent', b'tmux', b'attach-session', b'-d', b'-t', b'work'],
+    [b'ssh-agent', b'tmux', b'a', b'-t', b'work'],
+    [b'ssh-agent', b'tmux', b'at', b'-t', b'work'],
+    [b'/usr/bin/ssh-agent', b'-D'],
+    [b'/usr/bin/ssh-agent', b'-D', b'-a', b'/run/user/1000/gcr/.ssh'],
+    [b'ssh-agent', b'-s'],
+    [b'ssh-agent'],
+    [b'/usr/bin/ssh-agent'],
+])
+def test_ssh_agent_known_non_dumpable_infra_proc_allows_daemon_and_tmux_wrappers(tmp_path, argv):
+    proc_root = tmp_path / 'proc'
+    pdir = proc_root / '432685'
+    pdir.mkdir(parents=True)
+    assert gc._known_non_dumpable_infra_proc(pdir, 'ssh-agent', argv, proc_root, {}) is True
+
+
+@pytest.mark.parametrize('comm,argv', [
+    ('ssh-agent', [b'ssh-agent', b'sh']),
+    ('ssh-agent', [b'ssh-agent', b'sh', b'-c', b'cargo build']),
+    ('ssh-agent', [b'ssh-agent', b'bash', b'-c', b'sleep 60']),
+    ('ssh-agent', [b'ssh-agent', b'python3', b'scripts/build/wip.sh']),
+    ('ssh-agent', [b'/usr/bin/ssh-agent', b'python3', b'-c', b'import time; time.sleep(60)']),
+    ('ssh-agent', [b'/tmp/evil-ssh-agent']),
+    ('ssh-agent', [b'/tmp/evil-ssh-agent', b'tmux']),
+    ('ssh-agent', [b'ssh-agent', b'/tmp/evil-tmux']),
+    ('ssh-agent', [b'ssh-agent', b'-D', b'tmux']),
+    ('ssh-agent', [b'ssh-agent', b'-D', b'bash', b'-c', b'evil']),
+    ('ssh-agent', [b'ssh-agent', b'-k']),
+    ('ssh-agent', [b'ssh-agent', b'-t']),
+    ('ssh-agent', [b'ssh-agent', b'--']),
+    ('ssh-agent', [b'ssh-agent', b'tmux', b'--']),
+    ('ssh-agent', [b'ssh-agent', b'tmux', b'-c', b'cargo build']),
+    ('ssh-agent', [b'ssh-agent', b'tmux', b'run-shell', b'cargo build']),
+    ('ssh-agent', [b'ssh-agent', b'tmux', b'new', b'-s', b'work', b'bash', b'-c', b'cargo build']),
+    ('ssh-agent', [b'ssh-agent', b'tmux', b'new', b'-s']),
+    ('ssh-agent', [b'ssh-agent', b'tmux', b'-L']),
+    ('python3', [b'ssh-agent', b'tmux']),
+])
+def test_ssh_agent_known_non_dumpable_infra_proc_rejects_spoofed_commands(tmp_path, comm, argv):
+    proc_root = tmp_path / 'proc'
+    pdir = proc_root / '432699'
+    pdir.mkdir(parents=True)
+    assert gc._known_non_dumpable_infra_proc(pdir, comm, argv, proc_root, {}) is False
+
+
+def test_scan_and_target_check_allow_setgid_ssh_agent_tmux_and_reject_spoofed(tmp_path, monkeypatch):
+    """#1642 regression: unreadable setgid `ssh-agent tmux` / `/usr/bin/ssh-agent tmux` wrappers
+    settle cleanly in both `_scan_processes_detailed` and `_proc_check_target`, while spoofed
+    `ssh-agent sh` / `ssh-agent python3` remain fail-closed unknown unreadable processes."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+
+    cache_root = tmp_path / 'caches'
+    target_dir = cache_root / 'builds/idle'
+    target_dir.mkdir(parents=True)
+    proc_root = tmp_path / 'proc'
+    my_uid, my_gid = os.getuid(), os.getgid()
+    created: list[Path] = []
+
+    def add_unreadable_proc(pid: int, cmdline: bytes, *, with_setgid_status: bool = True) -> None:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / 'comm').write_text('ssh-agent\n', encoding='utf-8')
+        (pdir / 'cmdline').write_bytes(cmdline)
+        (pdir / 'stat').write_text(
+            f'{pid} (ssh-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n', encoding='utf-8',
+        )
+        (pdir / 'cgroup').write_text('0::/user.slice/user-1000.slice/session-5.scope\n', encoding='utf-8')
+        (pdir / 'maps').write_bytes(b'')
+        (pdir / 'environ').write_bytes(b'')
+        if with_setgid_status:
+            (pdir / 'status').write_text(
+                f'Name:\tssh-agent\nState:\tS (sleeping)\nPPid:\t1\n'
+                f'Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n'
+                f'Gid:\t{my_gid}\t{my_gid}\t102\t{my_gid}\n'
+                f'CapPrm:\t0000000000000000\n',
+                encoding='utf-8',
+            )
+        (pdir / 'fd').mkdir()
+        for link_name in ('cwd', 'root', 'exe'):
+            (pdir / link_name).symlink_to(Path('/tmp'))
+        os.chmod(pdir / 'environ', 0o000)
+        os.chmod(pdir / 'fd', 0o000)
+        created.append(pdir)
+
+    try:
+        add_unreadable_proc(432685, b'ssh-agent\x00tmux\x00', with_setgid_status=True)
+        add_unreadable_proc(432686, b'/usr/bin/ssh-agent\x00tmux\x00', with_setgid_status=False)
+        add_unreadable_proc(432687, b'ssh-agent\x00-t\x003600\x00tmux\x00attach\x00-t\x00dev\x00', with_setgid_status=True)
+        add_unreadable_proc(432690, b'ssh-agent\x00sh\x00-c\x00cargo build\x00', with_setgid_status=True)
+        add_unreadable_proc(432691, b'ssh-agent\x00python3\x00scripts/build/wip.sh\x00', with_setgid_status=False)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gc.time, 'sleep', lambda _s: None)
+            _, _, scan_unknown = gc._scan_processes_detailed(cache_root, proc_root=proc_root)
+            _, tgt_unknown = gc._proc_check_target(target_dir, cache_root=cache_root, proc_root=proc_root)
+        assert sorted(p['pid'] for p in scan_unknown) == [432690, 432691], scan_unknown
+        assert sorted(p['pid'] for p in tgt_unknown) == [432690, 432691], tgt_unknown
+    finally:
+        for pdir in created:
+            for child, mode in ((pdir / 'environ', 0o600), (pdir / 'fd', 0o700)):
+                try:
+                    os.chmod(child, mode)
+                except OSError:
+                    pass

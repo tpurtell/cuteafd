@@ -475,6 +475,9 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     if let Some(layout) = draft::drafter_report(&admitted, &ids)? {
         crate::shared::draft::report::publish(layout);
     }
+    if let Some(warning) = &admitted.dense_warning {
+        warning.emit();
+    }
     let plan = &admitted.plan;
     placement::reserve::log_plan(plan, ID);
     let policies = &admitted.graph_policies;

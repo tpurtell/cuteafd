@@ -365,13 +365,9 @@ impl ProcessorConfig {
         // Consolidated Mistral checkpoints (NemoChonk) ship `params.json` (`vision_encoder`)
         // without `processor_config.json`; derive the exact Pixtral CLIP/bicubic contract.
         if family == ImageFamily::Mistral && !snapshot.join("processor_config.json").is_file() {
-            let params_path = snapshot.join("params.json");
-            if params_path.is_file() {
-                let document: serde_json::Value = crate::read_json_file(&params_path)
-                    .map_err(|e| MediaError::Config(e.to_string()))?;
-                let config = Self::for_family(family);
-                return Self::mistral_from_params(&document, config);
-            }
+            let document: serde_json::Value = crate::read_json_file(&snapshot.join("params.json"))
+                .map_err(|e| MediaError::Config(e.to_string()))?;
+            return Self::mistral_from_params(&document, Self::for_family(family));
         }
         // GLM's standard HF snapshot embeds image/video processors in this file.
         // MiMo/Qwen keep their existing AutoProcessor precedence unchanged.
@@ -526,7 +522,6 @@ impl ProcessorConfig {
         let edge = vis
             .get("max_image_size")
             .and_then(serde_json::Value::as_u64)
-            .or_else(|| vis.get("image_size").and_then(serde_json::Value::as_u64))
             .filter(|&n| n > 0)
             .ok_or_else(|| MediaError::Config("vision_encoder.max_image_size must be a positive integer".into()))?;
         config.max_pixels = edge;

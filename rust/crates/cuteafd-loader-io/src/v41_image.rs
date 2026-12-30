@@ -4,6 +4,7 @@ use image::{ImageReader, Limits};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
+use std::sync::Arc;
 
 mod resize;
 pub const V41_IMAGE_TOKEN_ID: u32 = 129264;
@@ -104,7 +105,7 @@ pub enum V41ImageTokenType {
 pub struct V41Image {
     grid: V41ImageGrid,
     /// Contiguous little-endian BF16 [vit_h * vit_w, 3, 14, 14].
-    patches: Vec<u8>,
+    patches: Arc<[u8]>,
     identity: [u8; 32],
 }
 impl V41Image {
@@ -219,7 +220,7 @@ impl V41Image {
         hash.update(&patches);
         Ok(Self {
             grid,
-            patches,
+            patches: patches.into(),
             identity: hash.finalize().into(),
         })
     }
@@ -228,6 +229,11 @@ impl V41Image {
     }
     pub fn patches(&self) -> &[u8] {
         &self.patches
+    }
+    /// Transfer the preprocessed patches into the encoder queue without a
+    /// second full image copy on the scheduling thread.
+    pub fn into_patches(self) -> Arc<[u8]> {
+        self.patches
     }
     /// Content identity includes preprocessed pixels and two-dimensional geometry.
     /// URL/placeholder tokens alone are not safe image-prefix cache identities.

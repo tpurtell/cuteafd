@@ -13,6 +13,8 @@ experts for the v10 2× RTX release card. Release cards are pending.
 
 Use the original consolidated snapshot with `params.json`,
 `consolidated.safetensors.index.json`, the indexed shards and `tekken.json`.
+Quantized packages use `tekken.json` too, even with a `tokenizer.json` and a chat template beside it. The efforts are
+`low`, `high` (default) and `max`; a direct chat request with another one gets a 400 that names them.
 A coordinator build must include the Nano SM120 programs and the
 `fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
 
@@ -51,6 +53,12 @@ The routed INT8 decode programs have now run and passed live smoke and `PREFILL_
 two RTX cards (both 3.4-bit ragged Flash packages), while Sparks and formal fidelity qualification remain open; launches
 that use them still emit `[UNQUALIFIED_WORK]` warnings until the measured table records passed card and Spark runs.
 
+On two RTX cards every DSA attention layer sits whole on one card, half of them on each. The MTP drafter lies on the
+second card, so without Sparks the planner moves attention layers with their KV to the first card when that gives a
+larger KV pool. The plan and the server log name the split. Without the drafter the halves stay as they are.
+This holds for every NemoChonk with MTP on two cards without Sparks: the plan of the original Nano (32 requests, FP8 KV)
+moves one of eight layers and grows from 16.9M to 20.4M pool tokens, or to 19.3M with images. Nano has not run live this way.
+
 The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
 more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit
 Flash package on 2 RTX without Sparks, MTP and INT8 decode, prompts of about 11,500 tokens with 9,300 in front of the
@@ -85,6 +93,20 @@ message that names it; `EXL3_PREFILL=exact` runs such a package.
 
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).
+
+## Images
+
+Every checkpoint brings its own image tower: 30 Pixtral layers of width 2048, patches of 14 pixels, one row per 2 x 2
+patches, images up to 1540 pixels a side. `VISION=auto` places it as described under [media](../options.md#media).
+
+The tower's settings come only from `vision_encoder` in `params.json`, also for FITQ 2.0 packages, whose `config.json`
+does not have them. A missing file or key stops the start with its name.
+
+The tower runs in BF16. A FITQ 2.0 package may store any of its 213 matrices as `fq6` (input rotation 128, no output
+rotation) and the others as BF16, in any mix. The packed ones are decoded to BF16 while loading, so the tower needs the
+same memory as the original: 3.16 GiB for Flash, plus the workspace. Norms and the patch convolution must be BF16. Any
+other code or rotation is refused with the tensor's name. The `[IMG_BREAK]` and `[IMG_END]` rows of an image come from
+the token embedding, stored as BF16 or as `int8row`.
 
 ## Shared gates
 

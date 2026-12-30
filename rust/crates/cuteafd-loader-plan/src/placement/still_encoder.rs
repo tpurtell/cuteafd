@@ -68,10 +68,7 @@ impl StillEncoder {
         hardware: &EncoderHardware, media_cache: u64) -> Result<Self,Refusal> {
         let request=EncoderRequest {mode,weights:inventory.arena.bytes() as u64,
             scratch:inventory.scratch,copies:replicas};
-        let mut candidates=encoder::candidates(&request,hardware);
-        if mode==MediaMode::Auto && request.weights>0 {
-            candidates.push(encoder::encoder_placement(MediaMode::Off,hardware,0,0,1));
-        }
+        let candidates=encoder::candidates_or_off(&request,hardware);
         if candidates.is_empty() {return Err(Refusal::InvalidFact("still encoder has no candidate device".into()));}
         Ok(Self {inventory,candidates,media_cache,load_host:0,rtx_mount_decode:true})
     }
@@ -197,7 +194,7 @@ impl StillEncoder {
         require_spark_worker_for(&self.candidates, variables, requires);
     }
     pub fn admitted(&self,solved:&ResolvedPlan)->Option<EncoderPlacement> {
-        solved.decisions.encoder.and_then(|index|self.candidates.get(index).cloned())
+        encoder::admitted(&self.candidates,solved)
     }
 }
 

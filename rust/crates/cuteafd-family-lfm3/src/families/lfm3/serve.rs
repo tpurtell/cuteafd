@@ -126,7 +126,7 @@ impl Args {
             sequences: cuteafd_loader_lfm3::families::lfm3::draft::batch_sequences(self.max_sequences),
             fp8: self.draft_fp8,
             kv_cache: self.draft_kv_cache,
-            prefix_rings: self.prefix.keeps_draft(),
+            prefix_rings: self.prefix.keeps_draft_for("lfm3"),
             sms,
         })
         .map(Some)

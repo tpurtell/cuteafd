@@ -60,6 +60,10 @@ mod heads;
 mod speculation;
 pub use heads::HeadSplit;
 pub(crate) use heads::head_split_needs_copy_streams;
+#[cfg(test)]
+pub(super) use heads::tests::{
+    qwen4_moe_head_split_manifest, qwen4_moe_test_config, PROGRAMS as FLASH_TEST_PROGRAMS,
+};
 
 pub const PAGE_ROWS: usize = 64;
 /// Views are 256-byte aligned; `PAGE_ROWS` rows of every supported record size

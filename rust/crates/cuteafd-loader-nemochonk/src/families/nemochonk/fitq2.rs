@@ -33,6 +33,7 @@ use cuteafd_loader_io::{
         },
         fitq2::{self as io_fitq2, slots::SlotPrograms, A8Block, Bf16Rows, Kind, Manifest, Record},
     },
+    media::vision_contracts::pixtral::NemoChonkPixtralContract,
     read_json_file, RoutedExpertShape, SafetensorsTensorMetadata,
 };
 use cuteafd_loader_placement::{
@@ -52,13 +53,12 @@ use cuteafd_loader_placement::{
         },
         trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout},
     },
-    media::still_tower::{StillTowerInventory, StillTowerKind},
+    media::still_tower::StillTowerInventory,
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
         fitq_decode::{self, RoutedPrograms},
         fitq_prefill,
     },
-    serving_capacity::WeightArenaLayout,
 };
 use serde_json::Value;
 
@@ -255,23 +255,6 @@ fn check_record_input_rotated_128(name: &str, record: &Record, manifest: &Manife
     let _ = Bf16Rows::host_bytes(&record.kind, [*n, *k])
         .with_context(|| format!("{name}: invalid InputRotated Bf16Rows decode geometry"))?;
     Ok(())
-}
-
-/// True iff `manifest` quantizes `mtp_layers.0` pair projections (`indexer.wk` or
-/// `routed_expert_down_proj`), whose sibling BF16 kernels (`weights_proj` / `gate`)
-/// are fused-only today.
-pub fn mtp_has_quantized_pair_proj(manifest: &Manifest) -> bool {
-    [
-        "mtp_layers.0.attention.indexer.wk.weight",
-        "mtp_layers.0.routed_expert_down_proj.weight",
-    ]
-    .iter()
-    .any(|name| {
-        manifest
-            .records
-            .get(*name)
-            .is_some_and(|r| matches!(r.kind, Kind::Linear { .. }))
-    })
 }
 
 fn is_trunk_dsa_kv(cfg: &NemoChonkConfig, name: &str) -> bool {
@@ -837,13 +820,7 @@ pub struct Fitq2Catalog {
     pub routed: SlotPrograms,
     pub has_mtp: bool,
     pub mtp_routed_is_fitq2: bool,
-    /// True iff `mtp_layers.0` quantizes `indexer.wk` or `routed_expert_down_proj` (whose paired
-    /// BF16 siblings `weights_proj` and `gate` only have fused BF16 kernels today; requires `--mtp 0`).
-    pub mtp_has_quantized_pair_proj: bool,
     pub has_vision: bool,
-    /// True iff the bundled Pixtral vision tower contains native FITQ 2.0 `Kind::NativeVisionFq6`
-    /// records (PR 1 requires `VISION=off` / `VISION=auto` -> off until `#1616` implements execution).
-    pub vision_is_fitq2_fq6: bool,
     /// True iff `tok_embeddings.weight` is stored as `Kind::Int8Row` (`Bf16Rows` load decode).
     /// Note: NemoChonk does not yet track a `Phase::Load` host staging ledger (`MountLoad` /
     /// `fitq2_lanes`) in `placement/families/nemochonk.rs`; runtime staging records
@@ -866,56 +843,13 @@ pub struct Fitq2Catalog {
     /// `InputRotated` head, exact BF16 trunk DSA `wk`/`wv`, and native MXFP4 MTP experts when `!mtp_routed_is_fitq2`).
     pub exact_tensors: Vec<(String, Vec<usize>, u64)>,
     /// Logical `SafetensorsTensorMetadata` (with physical `byte_offset`/`byte_length`) for every
-    /// `Kind::Exact` record, used for Pixtral validation and direct physical-offset staging.
+    /// `Kind::Exact` record, used for direct physical-offset staging.
     pub exact_headers: Vec<SafetensorsTensorMetadata>,
     /// Logical `name -> (shard_filename, logical_meta_with_physical_offset)` for `RankWeights`.
     pub exact_shards: BTreeMap<String, (String, SafetensorsTensorMetadata)>,
 }
 
-/// Naming convention of one ungated NemoChonk routed expert layer (`w1`/`w2` legacy vs stock `fitq`
-/// `gate_up`/`down` or `up`/`down`, with or without `.weight` suffix).
-#[derive(Clone, Copy)]
-enum RoutedPairStyle {
-    LegacyW1W2,
-    GateUpDownBare,
-    GateUpDownWeight,
-    UpDownBare,
-    UpDownWeight,
-}
-
-impl RoutedPairStyle {
-    fn detect(manifest: &Manifest, layer_prefix: &str) -> Result<Self> {
-        let candidates = [
-            (Self::LegacyW1W2, "w1.weight"),
-            (Self::GateUpDownBare, "gate_up"),
-            (Self::GateUpDownWeight, "gate_up.weight"),
-            (Self::UpDownBare, "up"),
-            (Self::UpDownWeight, "up.weight"),
-        ];
-        for (style, fc1_suffix) in candidates {
-            if manifest
-                .records
-                .contains_key(&format!("{layer_prefix}.experts.0.{fc1_suffix}"))
-            {
-                return Ok(style);
-            }
-        }
-        bail!(
-            "NemoChonk FITQ 2.0 checkpoint lacks routed expert 0 under {layer_prefix}.experts.0.* \
-             (expected w1.weight, gate_up, gate_up.weight, up, or up.weight)"
-        )
-    }
-
-    const fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::LegacyW1W2 => ("w1.weight", "w2.weight"),
-            Self::GateUpDownBare => ("gate_up", "down"),
-            Self::GateUpDownWeight => ("gate_up.weight", "down.weight"),
-            Self::UpDownBare => ("up", "down"),
-            Self::UpDownWeight => ("up.weight", "down.weight"),
-        }
-    }
-}
+use cuteafd_loader_placement::formats::fitq2::NemoChonkRoutedPair as RoutedPairStyle;
 
 impl Fitq2Catalog {
     /// Open and exhaustively audit a native FITQ 2.0 NemoChonk checkpoint view.
@@ -968,7 +902,6 @@ impl Fitq2Catalog {
             }
             accounted.insert(weight);
         }
-        let mtp_has_quantized_pair_proj = mtp_has_quantized_pair_proj(manifest);
 
         // 2. Validate every sparse MoE sublayer's ungated clamped_relu2 routed experts
         //    (`w1/w2`, `gate_up/down`, or `up/down`), enforcing FORMAT-3b.md §1 full_blocks == config width
@@ -1088,7 +1021,7 @@ impl Fitq2Catalog {
 
         // 3. Validate native exact tensors, load-decoded Bf16Rows tensors (`int8row` embedding,
         //    `InputRotated` head), exact BF16 trunk DSA `wk`/`wv`, and optional Pixtral vision
-        //    (pure exact BF16 OR stock FITQ 2.0 mixed BF16 + `NativeVisionFq6`).
+        //    (exact BF16, or `fq6` matrices decoded to BF16 while loading).
         let mtp_form = if has_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
         let exact_contract = expected_exact_contract(cfg, mtp_form, has_vision);
         let mut exact_tensors = Vec::with_capacity(exact_contract.len() + 32);
@@ -1096,7 +1029,6 @@ impl Fitq2Catalog {
         let mut exact_shards = BTreeMap::new();
         let mut embedding_is_int8row = false;
         let mut head_is_input_rotated = false;
-        let mut vision_is_fitq2_fq6 = false;
 
         // 3a. Optional `InputRotated` output head (`Bf16Rows` load decode, whole BF16 on `head_rank`).
         if !core_projections.contains_key("output") {
@@ -1145,7 +1077,7 @@ impl Fitq2Catalog {
         }
 
         // 3c. Expected exact contract entries (with Int8Row embedding, quantized MTP linears, and
-        //     mixed BF16 + NativeVisionFq6 vision accepted cleanly).
+        //     load-decoded `fq6` vision matrices accepted cleanly).
         for (name, (dtype, shape)) in &exact_contract {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             if core_projections.contains_key(stem) {
@@ -1174,18 +1106,13 @@ impl Fitq2Catalog {
             }
             if has_vision
                 && weights::is_vision_tensor(name)
-                && matches!(rec.kind, Kind::NativeVisionFq6 { .. })
+                && matches!(rec.kind, Kind::Decoded { .. })
             {
                 ensure!(
-                    shape.len() == 2 && *dtype == DType::Bf16 && name.ends_with(".weight"),
-                    "{name}: NativeVisionFq6 is only valid on 2D BF16 vision linear weights"
-                );
-                ensure!(
                     rec.shape == *shape,
-                    "{name}: NativeVisionFq6 shape {:?} differs from expected {shape:?}",
+                    "{name}: vision matrix shape {:?} differs from expected {shape:?}",
                     rec.shape
                 );
-                vision_is_fitq2_fq6 = true;
                 accounted.insert(name.clone());
                 continue;
             }
@@ -1307,7 +1234,7 @@ impl Fitq2Catalog {
         }
 
         // 5. Exhaustive audit: every remaining record in `manifest.records` must be a valid
-        //    `Kind::Signs` record (block 128 for core/routed; valid bitset for native fq6 vision);
+        //    `Kind::Signs` record of block 128;
         //    zero stray or unvalidated records allowed.
         for (name, rec) in &manifest.records {
             if accounted.contains(name) {
@@ -1318,9 +1245,8 @@ impl Fitq2Catalog {
                     let [n] = rec.shape.as_slice() else {
                         bail!("{name}: invalid FITQ 2.0 signs shape {:?}", rec.shape);
                     };
-                    let allow_non128_vision = vision_is_fitq2_fq6 && *n > 0;
                     ensure!(
-                        (*n > 0 && *n % FITQ2_ROTATION_WIDTH == 0) || allow_non128_vision,
+                        *n > 0 && *n % FITQ2_ROTATION_WIDTH == 0,
                         "{name}: FITQ 2.0 signs length {n} must be a multiple of {FITQ2_ROTATION_WIDTH}"
                     );
                     let bits = rec
@@ -1378,9 +1304,7 @@ impl Fitq2Catalog {
             routed,
             has_mtp,
             mtp_routed_is_fitq2,
-            mtp_has_quantized_pair_proj,
             has_vision,
-            vision_is_fitq2_fq6,
             embedding_is_int8row,
             head_is_input_rotated,
             is_ragged,
@@ -1483,42 +1407,24 @@ impl Fitq2Catalog {
         }
     }
 
-    /// Build the exact bundled Pixtral 30L `StillTowerInventory` from the validated logical
-    /// FITQ 2.0 exact headers (never relying on opaque physical safetensors part names).
+    /// The bundled Pixtral tower, resident as BF16; its `fq6` matrices are decoded while loading.
+    /// Its settings are those of `params.json`, which the view's config carries.
     pub fn vision_inventory(
         &self,
         cfg: &NemoChonkConfig,
-        config: &Value,
+        view: &CheckpointView,
     ) -> Result<Option<StillTowerInventory>> {
-        if !self.has_vision || self.vision_is_fitq2_fq6 {
+        if !self.has_vision {
             return Ok(None);
         }
         let vis = cfg
             .vision
             .as_ref()
             .context("NemoChonk FITQ 2.0 vision inventory requires vision_encoder config")?;
-        use cuteafd_loader_io::media::vision_contracts::pixtral;
-        let contract = pixtral::NemoChonkPixtralContract::from_params(config)?;
-        contract.validate_tensors(self.exact_headers.iter())?;
-        let max_output_rows = vis.max_merged_tokens();
-        let limit = contract.max_merged_tokens();
-        ensure!(
-            (1..=limit).contains(&max_output_rows),
-            "Pixtral still tower merged rows {max_output_rows} outside 1..={limit}"
-        );
-        let arena = WeightArenaLayout::new("nemochonk/vision", contract.resident_regions())?;
-        ensure!(
-            arena.bytes() as u64 == contract.resident_weight_bytes(),
-            "Pixtral packed vision arena differs from contract"
-        );
-        let scratch = pixtral::scratch_bytes(max_output_rows as u64, contract.lm_hidden)?;
-        Ok(Some(StillTowerInventory {
-            kind: StillTowerKind::Pixtral,
-            arena,
-            scratch,
-            max_output_rows,
-            decoded_host_bytes: 0,
-        }))
+        let contract = NemoChonkPixtralContract::from_params(&view.config()?)?;
+        let manifest = view.fitq2().context("NemoChonk FITQ 2.0 vision inventory requires a manifest")?;
+        let host = contract.check_fitq2(manifest)?;
+        StillTowerInventory::pixtral(&contract, vis.max_merged_tokens(), host).map(Some)
     }
 }
 
@@ -2086,8 +1992,8 @@ pub fn plan_trunk_routed_staging(
         } else {
             layer.verify_accounting()?;
             ensure!(
-                !layer.is_ragged(),
-                "{prefix}: NemoChonk FITQ 2.0 ragged Spark EP offload is not yet supported (scoped to #1615)"
+                layer.is_ragged() == catalog.sublayer_is_ragged(sublayer),
+                "{prefix}: EP staging storage disagrees with Fitq2Catalog trunk_ragged_sublayers"
             );
             cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block(
                 &layer,
@@ -2856,37 +2762,6 @@ pub fn fitq2_package_tile_order_for_entries(
     resolved.context("NemoChonk FITQ 2.0 routed packages resolved zero capacities")
 }
 
-/// Read and enforce one consistent Option-C [`ExpertTileOrder`] across every required
-/// capacity manifest inside one SM121 Spark rank's FITQ 2.0 package directory.
-pub fn fitq2_spark_package_tile_order(
-    package: &Path,
-    geometry: cuteafd_core::ExpertGeometry,
-    executions: &cuteafd_core::SparkExecutions,
-    programs: RoutedPrograms,
-) -> Result<ExpertTileOrder> {
-    programs.check_spark_executions(executions)?;
-    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
-    let mut resolved: Option<ExpertTileOrder> = None;
-    for cap in programs.capacities(row_policy, executions.capacity() as usize)? {
-        let path = package.join(programs.export(cap)).join("v41_exl3.json");
-        let doc: Value = read_json_file(&path).with_context(|| {
-            format!(
-                "reading NemoChonk FITQ 2.0 Spark routed manifest {}",
-                path.display()
-            )
-        })?;
-        let order = parse_fitq2_routed_layout(&doc)
-            .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
-        merge_consistent_tile_order(&mut resolved, order, &path, "Spark")?;
-    }
-    resolved.with_context(|| {
-        format!(
-            "NemoChonk FITQ 2.0 Spark routed package {} resolved zero capacities",
-            package.display()
-        )
-    })
-}
-
 fn validate_relative_artifact_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path> {
     ensure!(!raw.is_empty(), "{label} path must be non-empty");
     let rel = Path::new(raw);
@@ -3638,19 +3513,21 @@ impl Fitq2Catalog {
         let trunk = root(self.routed_manifest.decoder_tiers())?;
         let rtx_layout = trunk.join(format!("rtx-tp{gpus}"));
         if self.has_ragged_trunk_layers() || (draft.is_some() && self.mtp_is_ragged) {
-            let mut required: Vec<(PathBuf, bool)> = self
-                .trunk_ragged_modes(cfg, cfg.moe_blocks().len())
-                .into_iter()
-                .map(|ragged| (rtx_layout.clone(), ragged))
+            // Resolve before placement. Both device types can own either active trunk mode.
+            let modes = self.trunk_ragged_modes(cfg, cfg.moe_blocks().len());
+            let mut required: Vec<(PathBuf, bool)> = modes
+                .iter()
+                .map(|&ragged| (rtx_layout.clone(), ragged))
                 .collect();
             if let Some(tiers) = draft {
                 required.push((root(tiers)?.join("rtx-tp1"), self.mtp_is_ragged));
             }
             // A separate SM121 build verifies the sealed policy on each remote worker.
             if sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)? {
-                required.extend(
-                    (0..sparks).map(|rank| (trunk.join(format!("tp{sparks}-rank{rank}")), false)),
-                );
+                for rank in 0..sparks {
+                    let layout = trunk.join(format!("tp{sparks}-rank{rank}"));
+                    required.extend(modes.iter().map(|&ragged| (layout.clone(), ragged)));
+                }
             }
             if required.is_empty() {
                 return Err(fitq_decode::NoInt8("no NemoChonk routed INT8 decode programs".into()).into());
@@ -4060,11 +3937,10 @@ pub fn verify_fitq2_program_bank_with_partial(
     let moe_blocks = cfg.moe_blocks();
     let moe_layers = moe_blocks.len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
-        ensure!(
-            !catalog.is_ragged,
-            "NemoChonk FITQ 2.0 ragged Spark offload is not yet supported (scoped to #1615); \
-             serve locally on 2x RTX (0 Sparks)"
-        );
+        let spark_modes: BTreeSet<_> = moe_blocks[req.onboard_layers..]
+            .iter()
+            .map(|&b| catalog.sublayer_is_ragged(cfg.blocks[b].mixer_sublayer))
+            .collect();
         let split = cuteafd_core::tp_units::fitq_spark_split(req.sparks, cfg.moe.expert_hidden_dim)
             .map_err(|_| anyhow::anyhow!(
                 "NemoChonk FITQ 2.0 supports 1..=8 Sparks, got {}",
@@ -4091,41 +3967,44 @@ pub fn verify_fitq2_program_bank_with_partial(
         if pkg_root_has_spark_layouts(&trunk_pkg_dir, req.sparks)? {
             for rank in 0..req.sparks {
                 let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
-                for &cap in &caps {
-                    let export_dir = layout_dir.join(programs.export(cap));
-                    let path = export_dir.join("v41_exl3.json");
-                    let doc: Value = read_json_file(&path).with_context(|| {
-                        format!(
-                            "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
-                            path.display()
-                        )
-                    })?;
-                    verify_fitq2_routed_manifest_with_experts(
-                        &doc,
-                        cfg,
-                        trunk_tiers,
-                        Some(expected_inter),
-                        compiled_experts,
-                        Some([12, 1]),
-                        Some(catalog.a8_block),
-                        req.fitq_prefill,
-                        decode,
-                        Some(cap),
-                    )
-                    .with_context(|| format!("verifying {}", path.display()))?;
-                    let order = parse_fitq2_routed_layout(&doc)
-                        .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-                    merge_consistent_tile_order(
-                        &mut spark_tile_order,
-                        order,
-                        &path,
-                        "Spark routed export",
-                    )?;
-                    verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
-                        .with_context(|| {
-                            format!("verifying Spark routed export {}", export_dir.display())
+                for &ragged in &spark_modes {
+                    for &cap in &caps {
+                        let export_dir = layout_dir.join(programs.export_for(cap, ragged));
+                        let path = export_dir.join("v41_exl3.json");
+                        let doc: Value = read_json_file(&path).with_context(|| {
+                            format!(
+                                "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
+                                path.display()
+                            )
                         })?;
-                    spark_routed_manifests_verified += 1;
+                        verify_fitq2_routed_manifest_with_experts_ragged(
+                            &doc,
+                            cfg,
+                            trunk_tiers,
+                            Some(expected_inter),
+                            compiled_experts,
+                            Some([12, 1]),
+                            Some(catalog.a8_block),
+                            req.fitq_prefill,
+                            decode,
+                            Some(cap),
+                            ragged,
+                        )
+                        .with_context(|| format!("verifying {}", path.display()))?;
+                        let order = parse_fitq2_routed_layout(&doc)
+                            .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+                        merge_consistent_tile_order(
+                            &mut spark_tile_order,
+                            order,
+                            &path,
+                            "Spark routed export",
+                        )?;
+                        verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
+                            .with_context(|| {
+                                format!("verifying Spark routed export {}", export_dir.display())
+                            })?;
+                        spark_routed_manifests_verified += 1;
+                    }
                 }
             }
             spark_bank_verified_locally = true;

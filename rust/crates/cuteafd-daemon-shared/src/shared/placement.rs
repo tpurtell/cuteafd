@@ -279,26 +279,19 @@ impl SparkAdmission {
         programs: impl Into<RoutedPrograms>,
         ranks: &[Fitq2SparkRankInput<'_>],
     ) -> Result<Self> {
-        let single_entry = [ExpertPackage {
-            geometry,
-            package: ranks.first().map(|r| r.package.to_path_buf()).unwrap_or_default(),
-            layers: working.spark_layers.clone(),
-            ragged: false,
-        }];
+        let packages = |dir: &std::path::Path| super::experts::exl3::fitq2::spark_packages(
+            view, geometry, dir, working.spark_layers.iter().copied(),
+        );
+        let entries = packages(ranks.first().map_or(std::path::Path::new(""), |r| r.package));
         let internal: Vec<Fitq2SparkRankInternal<'_>> = ranks
             .iter()
             .map(|r| Fitq2SparkRankInternal {
                 plans: r.plans,
-                source: Fitq2SparkRankSource::Installed(std::borrow::Cow::Owned(vec![ExpertPackage {
-                    geometry,
-                    package: r.package.to_path_buf(),
-                    layers: working.spark_layers.clone(),
-                    ragged: false,
-                }])),
+                source: Fitq2SparkRankSource::Installed(std::borrow::Cow::Owned(packages(r.package))),
                 device_budget: r.device_budget,
             })
             .collect();
-        Self::plan_fitq2_impl(view, &single_entry, working, world, model, programs.into(), &internal, true)
+        Self::plan_fitq2_impl(view, &entries, working, world, model, programs.into(), &internal, true)
     }
 
     /// Multi-package native FITQ 2.0 Spark rank admission (e.g. Ling-3.3-flash `Unclamped` `L4..63` +
@@ -343,13 +336,10 @@ impl SparkAdmission {
         programs: impl Into<RoutedPrograms>,
         ranks: &[Fitq2RemoteSparkRankInput<'_>],
     ) -> Result<Self> {
-        let single_entry = [ExpertPackage {
-            geometry,
-            package: std::path::PathBuf::new(),
-            layers: working.spark_layers.clone(),
-            ragged: false,
-        }];
-        Self::plan_fitq2_remote_workers_packages(view, &single_entry, working, world, model, programs, ranks)
+        let entries = super::experts::exl3::fitq2::spark_packages(
+            view, geometry, std::path::Path::new(""), working.spark_layers.iter().copied(),
+        );
+        Self::plan_fitq2_remote_workers_packages(view, &entries, working, world, model, programs, ranks)
     }
 
     /// Multi-package counterpart of [`Self::plan_fitq2_remote_workers`]: validates `entries`
@@ -505,7 +495,10 @@ impl SparkAdmission {
                 .zip(input.plans.iter())
                 .enumerate()
             {
-                let layer_geom = ExpertPackage::of(entries, layer)?.geometry;
+                let entry = ExpertPackage::of(entries, layer)?;
+                ensure!(entry.ragged == plan.is_ragged(),
+                    "FITQ 2.0 Spark rank {rank} layer {layer} storage disagrees with package");
+                let layer_geom = entry.geometry;
                 let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(
                     layer_geom.experts as usize,
                     ep_groups,
@@ -572,7 +565,7 @@ impl SparkAdmission {
                     ensure!(
                         rank_entries.len() == entries.len()
                             && rank_entries.iter().zip(entries).all(|(r, d)| {
-                                r.geometry == d.geometry && r.layers == d.layers
+                                r.geometry == d.geometry && r.layers == d.layers && r.ragged == d.ragged
                             }),
                         "FITQ 2.0 Spark rank {rank} expert packages disagree with deployment entries"
                     );
@@ -748,7 +741,7 @@ impl SparkAdmission {
         use cuteafd_core::OwnerBytes;
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::{
-            placement::rtx_onboard::routed_capacity_manifest,
+            placement::rtx_onboard::routed_capacity_manifest_for,
             serving_capacity::{Exl3WorkspaceAlign, Exl3WorkspaceLayout},
             V41Exl3Layer,
         };
@@ -765,10 +758,6 @@ impl SparkAdmission {
             ExpertPackage::held(entries, layers).into_iter().map(|(entry, _)| entry).collect()
         };
         ensure!(!active.is_empty(), "FITQ 2.0 Spark rank {rank} has no active expert packages");
-        ensure!(
-            active.iter().all(|entry| !entry.ragged),
-            "FITQ 2.0 Spark rank {rank} does not yet support ragged expert packages (pending #1615)"
-        );
         let lead = active[0].geometry;
 
         let input_format = Exl3Worker::input_format(Some(model))?;
@@ -821,11 +810,12 @@ impl SparkAdmission {
             let mut manifests = BTreeMap::<u32, serde_json::Value>::new();
             let mut reduction_dirs = Vec::with_capacity(required_capacities.len());
             for &cap in &required_capacities {
-                let meta = routed_capacity_manifest(
+                let meta = routed_capacity_manifest_for(
                     &entry.package,
                     Exl3Codebook::FitqF32,
                     cap,
                     programs,
+                    entry.ragged,
                 )?;
                 if entry_geom == ExpertGeometry::DEEPSEEK_V41 {
                     ensure!(ep_groups == 1, "V4.1 FITQ 2.0 Spark ranks require EP1");
@@ -849,7 +839,7 @@ impl SparkAdmission {
                     "FITQ 2.0 Spark rank {rank} m{cap} requires SM121 non-segment {expected_output_dtype}-output Option-C export (got output_dtype={:?})",
                     meta.get("output_dtype")
                 );
-                let dir = entry.package.join(programs.export(cap));
+                let dir = entry.package.join(programs.export_for(cap, entry.ragged));
                 if !entry_residencies.is_empty() {
                     Exl3Execution::validate_planned_residencies(&dir, &entry_residencies, entry_geom)?;
                 }

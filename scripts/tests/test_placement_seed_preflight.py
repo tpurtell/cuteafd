@@ -992,6 +992,10 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     policy, reports = fleet
     host = reports[0]['host']
     old = next(iter(reports[0]['checkouts'].values()))
+    # Pre-#1642 deployed baseline (current CLI/multihost/nest-kache + pre-#1642 agent) stays accepted.
+    old[gate.GC_AGENT] = gate.PRE_1642_GC_AGENT_SHA
+    gate.verify(policy, ATTEMPT, reports)
+    old[gate.GC_AGENT] = gate.GC_FILES[gate.GC_AGENT]
     # Cross-pairs mixing post-#1478 files with pre-#1478 agents/collectors are rejected.
     for overrides in (
         {gate.GC_PRUNE: gate.PRE_1478_PRUNE_SHA},

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, path::Path};
 
 use cuteafd_loader_io::formats::fitq2::transform::{
-    sign_bitset_bytes, unpack_signs_f16_range_into,
+    SIGN_POS_F16_BITS, sign_bitset_bytes, unpack_signs_f16_range_into,
 };
 use std::ops::Range;
 
@@ -15,20 +15,32 @@ pub struct SignWrite {
     packed: usize,
     total: usize,
     selected: Range<usize>,
+    bytes: usize,
+    filled: bool,
     /// Where they go, from the start of the rank.
     pub at: usize,
 }
 
 impl SignWrite {
     pub fn bytes(&self) -> usize {
-        self.selected.len() * 2
+        self.bytes
     }
 
     /// From the rank's delivered packed tail into `out`, which has [`Self::bytes`].
     pub fn unpack(&self, tail: &[u8], out: &mut [u8]) -> Result<()> {
-        let packed = self.packed..self.packed + sign_bitset_bytes(self.total)?;
-        let bits = tail.get(packed).context("FITQ signs outside the tail")?;
-        Ok(unpack_signs_f16_range_into(bits, self.total, self.selected.clone(), out)?)
+        ensure!(out.len() == self.bytes, "bad FITQ sign output");
+        let (real, padding) = out.split_at_mut(self.selected.len() * 2);
+        if !real.is_empty() {
+            let packed = self.packed..self.packed + sign_bitset_bytes(self.total)?;
+            let bits = tail.get(packed).context("FITQ signs outside the tail")?;
+            unpack_signs_f16_range_into(bits, self.total, self.selected.clone(), real)?;
+        }
+        // A filled neuron has a neutral rotation. Compact layers leave unused rotations at zero.
+        let pad = if self.filled { SIGN_POS_F16_BITS } else { 0 };
+        for slot in padding.chunks_exact_mut(2) {
+            slot.copy_from_slice(&pad.to_le_bytes());
+        }
+        Ok(())
     }
 }
 
@@ -58,17 +70,20 @@ impl<'a> Fitq2RoutedSigns<'a> {
         };
         let mut records = HashMap::<_, Range<usize>>::new();
         for layer in layers {
-            ensure!(
-                !layer.is_ragged(),
-                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until #1615)",
-                layer.layer_prefix
-            );
             let mut coverage = HashMap::<&str, Vec<Range<usize>>>::new();
             let first = plan.writes.len();
             for p in &layer.projections {
+                p.routed_payload_bytes()?;
+                let (input, output) = if p.kind.is_down() {
+                    (layer.local_intermediate, layer.hidden)
+                } else {
+                    (layer.hidden, layer.local_intermediate)
+                };
                 ensure!(
-                    !p.has_trailing_zero_fill(),
-                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until #1615)",
+                    input.checked_mul(2) == Some(p.input_signs_bytes)
+                        && output.checked_mul(2) == Some(p.output_signs_bytes)
+                        && (!layer.is_ragged() || !p.has_trailing_zero_fill()),
+                    "{}: bad FITQ rotation stride",
                     p.record_name
                 );
                 for (part, total, selected, bytes, targets) in [
@@ -88,23 +103,27 @@ impl<'a> Fitq2RoutedSigns<'a> {
                     ),
                 ] {
                     ensure!(
-                        !selected.is_empty()
+                        (!selected.is_empty() || layer.is_ragged())
                             && selected.end <= total
-                            && selected.len().checked_mul(2) == Some(bytes)
+                            && selected.len() <= bytes / 2
                             && sign_bitset_bytes(total)? as u64 == part.byte_length
                             && !targets.is_empty(),
                         "bad FITQ sign extent"
                     );
                     let key = (&part.shard, part.byte_offset, part.byte_length);
-                    let packed = match records.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            let start = plan.packed_bytes;
-                            plan.packed_bytes = start
-                                .checked_add(usize::try_from(part.byte_length)?)
-                                .context("FITQ sign tail overflow")?;
-                            plan.parts.push(part);
-                            e.insert(start..plan.packed_bytes).clone()
+                    let packed = if selected.is_empty() {
+                        0..0
+                    } else {
+                        match records.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let start = plan.packed_bytes;
+                                plan.packed_bytes = start
+                                    .checked_add(usize::try_from(part.byte_length)?)
+                                    .context("FITQ sign tail overflow")?;
+                                plan.parts.push(part);
+                                e.insert(start..plan.packed_bytes).clone()
+                            }
                         }
                     };
                     plan.scratch_bytes = plan.scratch_bytes.max(bytes);
@@ -121,6 +140,8 @@ impl<'a> Fitq2RoutedSigns<'a> {
                             packed: packed.start,
                             total,
                             selected: selected.clone(),
+                            bytes,
+                            filled: p.has_trailing_zero_fill(),
                             at: usize::try_from(arena.offset)? + view.offset() + offset,
                         });
                     }
@@ -296,20 +317,6 @@ impl Builder {
                         .is_some_and(|end| end <= capacity)),
             "FITQ routed arena size mismatch"
         );
-        for layer in layers {
-            ensure!(
-                !layer.is_ragged(),
-                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until #1615)",
-                layer.layer_prefix
-            );
-            for p in &layer.projections {
-                ensure!(
-                    !p.has_trailing_zero_fill(),
-                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until #1615)",
-                    p.record_name
-                );
-            }
-        }
         let mut source = self.fitq2_sources(snapshot)?;
         for layer in layers {
             let destination = |name: &str, offset: usize, bytes: usize| -> Result<Destination> {
@@ -332,22 +339,31 @@ impl Builder {
                 })
             };
             for p in &layer.projections {
+                let (tile_bytes, scale_bytes) = p.routed_payload_bytes()?;
+                let scales = source(&p.s_row_part)?;
+                let append_scales = |builder: &mut Self| -> Result<()> {
+                    if scale_bytes > 0 {
+                        builder.contiguous(
+                            &scales,
+                            p.s_row_range
+                                .start
+                                .checked_mul(4)
+                                .context("FITQ scale overflow")? as u64,
+                            scale_bytes as u64,
+                            destination(&p.srow_buffer, p.srow_offset, scale_bytes)?,
+                        )?;
+                    }
+                    Ok(())
+                };
+                if tile_bytes == 0 {
+                    append_scales(self)?;
+                    continue;
+                }
                 let weights = source(&p.weights_part)?;
-                let tiles = destination(&p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
+                let tiles = destination(&p.tiles_buffer, p.tiles_offset, tile_bytes)?;
                 let k = p.k_tile_range.len();
                 let n = p.n_tile_range.len();
                 let pitch = p.global_shape[0] / 16;
-                ensure!(
-                    k > 0
-                        && n > 0
-                        && p.tile_bytes > 0
-                        && p.n_tile_range.end <= pitch
-                        && p.k_tile_range.end <= p.global_shape[1] / 16
-                        && k.checked_mul(n).and_then(|v| v.checked_mul(p.tile_bytes))
-                            == Some(p.tiles_bytes),
-                    "bad FITQ tile extent for {}",
-                    p.record_name
-                );
                 let stride = pitch
                     .checked_mul(p.tile_bytes)
                     .context("FITQ stride overflow")?;
@@ -359,7 +375,10 @@ impl Builder {
                     .context("FITQ source overflow")?;
                 // Each pattern must be monotone in both address spaces. N64
                 // transposes the outer axes, so give each N64 block its own run.
+                // Filled projections land compactly in input-major order at the start
+                // of their own view. The mount transform expands them in place after Done.
                 let width = match p.tile_order {
+                    _ if p.has_trailing_zero_fill() => n,
                     ExpertTileOrder::InputMajor => n,
                     ExpertTileOrder::N64Major => {
                         ensure!(n % 4 == 0, "partial FITQ N64 block");
@@ -387,19 +406,7 @@ impl Builder {
                         },
                     )?;
                 }
-                ensure!(
-                    p.s_row_range.len().checked_mul(4) == Some(p.row_scales_bytes),
-                    "bad FITQ scale extent"
-                );
-                self.contiguous(
-                    &source(&p.s_row_part)?,
-                    p.s_row_range
-                        .start
-                        .checked_mul(4)
-                        .context("FITQ scale overflow")? as u64,
-                    p.row_scales_bytes as u64,
-                    destination(&p.srow_buffer, p.srow_offset, p.row_scales_bytes)?,
-                )?;
+                append_scales(self)?;
             }
         }
         Ok(())
@@ -515,7 +522,12 @@ fn real_fitq2_routed_matrices() -> Result<()> {
                 )?;
             }
         }
-        assert!(signs.writes().windows(2).all(|two| two[0].at + two[0].bytes() <= two[1].at));
+        assert!(
+            signs
+                .writes()
+                .windows(2)
+                .all(|two| two[0].at + two[0].bytes() <= two[1].at)
+        );
         let mut actual = HashMap::new();
         for write in signs.writes() {
             let mut data = vec![0; write.bytes()];

@@ -540,6 +540,11 @@ _GLM54_VISION_DECODED_RE = re.compile(
     r'^model\.visual\.(?:blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate|up|down)_proj)'
     r'|merger\.(?:proj|(?:gate|up|down)_proj))\.weight\Z'
 )
+# NemoChonk (#1616): the loader decodes the tower and projector matrices (fq6 rot_in=128 rot_out=1) to BF16.
+_NEMOCHONK_VISION_RE = re.compile(
+    r'^(?:vision_encoder\.transformer\.layers\.\d+\.(?:attention\.w[qkvo]|feed_forward\.w[123])'
+    r'|patch_merger\.merging_layer|vision_language_adapter\.w_(?:in|out))\.weight\Z'
+)
 _FITQ2_HOST_DECODED_CODES = frozenset({'fq4', 'fq4p5', 'fq5', 'fq5p5', 'fq6'})
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
@@ -1008,6 +1013,17 @@ def fitq2_native_scope(family, values) -> str:
                     if record.get('code') not in _FITQ2_HOST_DECODED_CODES:
                         raise ValueError(f'GLM-5.4 decoded vision matrix {name} in {manifest_path} has unsupported host-decoded code {record.get("code")!r}')
                 continue
+        if family == 'nemochonk' and _NEMOCHONK_VISION_RE.match(name) and kind in ('packed', 'plain8'):
+            if (kind != 'packed' or record.get('code') != 'fq6' or record.get('tile_order') != _FITQ2_TILE_ORDER
+                    or record.get('rot_in') != _FITQ2_ROTATION or record.get('rot_out') != 1):
+                raise ValueError(
+                    f'NemoChonk vision matrix {name} in {manifest_path} requires packed fq6 '
+                    f'tile_order={_FITQ2_TILE_ORDER!r} rot_in={_FITQ2_ROTATION} rot_out=1, got {record!r}'
+                )
+            parts, req = record.get('parts'), ('streams', 's_row')
+            if not isinstance(parts, dict) or any(not isinstance(parts.get(k), str) or not parts[k] for k in req):
+                raise ValueError(f'NemoChonk vision matrix {name} in {manifest_path} is missing required parts {req}')
+            continue
         # These loaders decode input-only rotated heads to BF16 at load time.
         plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33', 'deepseek_v41', 'nemochonk')
                         and name == names['head'] and record.get('rot_out') == 1)

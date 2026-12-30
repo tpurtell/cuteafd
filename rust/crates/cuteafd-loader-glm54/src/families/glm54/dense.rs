@@ -58,6 +58,13 @@ pub struct DenseCore {
     pub programs: BTreeSet<String>,
 }
 
+impl DenseCard {
+    /// Width of the largest partial in either alternating TP2 receive slot.
+    pub fn partial_bytes(&self) -> usize {
+        if self.staging.iter().any(|part| part.stem.ends_with(".self_attn.o_proj")) { 4 } else { 2 }
+    }
+}
+
 /// The indexer's key projection and head weights lie one behind the other, as one matrix of 128 + 32 outputs. This is
 /// the name of its region in the indexer.
 pub const INDEX_KW: &str = "kw";

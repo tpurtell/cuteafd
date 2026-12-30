@@ -23,6 +23,7 @@ pub mod local;
 pub mod still;
 pub mod remote;
 pub mod worker;
+pub(crate) mod media_census;
 pub mod audio;
 pub mod pcm_audio;
 pub mod push;
@@ -328,7 +329,16 @@ impl TowerSpec {
                 max_tokens.min(cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS),
             )
             .map_err(|error| VisionError::Unsupported(error.to_string())),
+            _ if Self::is_nemochonk(&cfg) => Self::nemochonk_pixtral(view.fitq2(), view.snapshot(), max_tokens),
             _ => Self::from_snapshot(view.snapshot(), max_tokens),
+        }
+    }
+
+    /// NemoChonk: the release's consolidated config, or the `config.json` of a FITQ 2.0 package.
+    fn is_nemochonk(config: &serde_json::Value) -> bool {
+        match config["model_type"].as_str() {
+            Some(model) => model == "nemochonk",
+            None => config.get("vision_encoder").is_some() && config.get("hybrid_layer_pattern").is_some(),
         }
     }
 
@@ -357,10 +367,12 @@ impl TowerSpec {
                 .map_err(|error| VisionError::Unsupported(error.to_string())),
             // `max_tokens` counts the LM span; the tower's capacity is its merged [IMG] rows.
             Some("mistral_large4") => Self::mistral_large4(snapshot, mistral::merged_capacity(max_tokens)),
-            None if cfg.get("vision_encoder").is_some() && cfg.get("hybrid_layer_pattern").is_some() => {
-                let contract = cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract::from_params(&cfg)
-                    .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
-                Self::nemochonk_pixtral(snapshot, contract.merged_capacity(max_tokens))
+            _ if Self::is_nemochonk(&cfg) => {
+                use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+                let view = cuteafd_loader_io::formats::fitq2::detected(&cfg)
+                    .then(|| CheckpointView::select(snapshot, CoreView::Original))
+                    .transpose().map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+                Self::nemochonk_pixtral(view.as_ref().and_then(|view| view.fitq2()), snapshot, max_tokens)
             }
             kind => Err(VisionError::Unsupported(format!("tower model_type {kind:?}; add a tower exporter/kernel"))),
         }
@@ -643,6 +655,10 @@ impl TowerSpec {
                 {
                     continue;
                 }
+                if let Some(row) = source.int8_row(&m.name).map_err(|e| VisionError::Unsupported(format!("{e:#}")))? {
+                    upload(read.destination as u64, &row)?;
+                    continue;
+                }
                 if let Some(matrix) = source.rows(&m.name).map_err(|e|VisionError::Unsupported(format!("{e:#}")))? {
                     let [rows, cols] = matrix.shape();
                     let stride = cols * 2;
@@ -874,6 +890,8 @@ impl VitRuntime {
                 required.total_bytes()
             )));
         }
+        let probe = media_census::Probe::vision(device);
+        probe.mark("before_vision_prepare", Some(admitted_bytes));
         let mut native = NativeVision::prepare(
             library,
             &spec.native,
@@ -881,6 +899,7 @@ impl VitRuntime {
             admitted_bytes,
             cuteafd_ffi::memory_ledger::MediaTags::new("media/vision"),
         )?;
+        probe.mark("after_vision_prepare", Some(admitted_bytes));
         // Zero-initialize the device arena once so alignment padding matches
         // `vec![0u8; weight_bytes]`, then stream weights in bounded host chunks.
         let _ = native.weight_arena()?;
@@ -888,6 +907,7 @@ impl VitRuntime {
             native.upload_range(offset, bytes).map_err(VisionError::from)
         })?;
         native.commit_weights()?;
+        probe.mark("after_vision_upload", Some(admitted_bytes));
         spec.release_upload_sources();
         Ok(Self { native, spec })
     }

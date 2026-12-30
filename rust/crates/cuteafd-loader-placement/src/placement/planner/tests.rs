@@ -3530,6 +3530,42 @@ fn automatic_vision_checks_minimum_before_maximizing_pool() {
         Err(Refusal::FullContextShortfall { .. })));
 }
 
+/// The missing bytes of declined vision are what the tower needs with every other choice free, not what the text layout
+/// leaves: that one filled the card with a layer. One byte less than named is still too little.
+#[test]
+fn declined_vision_names_the_fewest_missing_bytes() {
+    let recipe = |towers: &[&[(u8, u64)]]| {
+        let mut contract = Linear { onboard: 1, maximum: 64, ..Linear::new() }.prepare(&request()).unwrap();
+        contract.gpus = 2;
+        let variable = contract.variables.len();
+        contract.variables.push(Variable::Encoder(EncoderOption::ordered(&[vec![true; towers.len()], vec![false]].concat())));
+        for (option, parts) in towers.iter().enumerate() {
+            for &(gpu, bytes) in *parts {
+                let owner = Allocation { location: Location::coordinator(gpu), ..allocation(&format!("tower.{option}.{gpu}"), bytes) };
+                let mut tower = Component::allocation(owner, ByteCurve::fixed(bytes, 1), false, 1);
+                tower.activation = Activation::choice(variable, option);
+                contract.components.push(tower);
+            }
+        }
+        Prepared(contract)
+    };
+    let solved = |cards: [u64; 2], recipe: &Prepared|
+        solve(request(), vec![gpu_budget(0, cards[0]), gpu_budget(1, cards[1])], recipe).unwrap();
+    // 64 bytes of KV and the tower on card 0. The text layout also has the layer's 64 there.
+    let one = recipe(&[&[(0, 128)]]);
+    let off = solved([187, 0], &one);
+    assert_eq!((off.decisions.encoder, off.decisions.onboard_layers.clone()), (Some(1), vec![vec![0], vec![]]));
+    assert_eq!(off.encoder_diagnostics, [("5 bytes missing on rtx0".to_string(), 5)]);
+    assert_eq!(solved([191, 0], &one).encoder_diagnostics[0].1, 1);
+    assert_eq!(solved([192, 0], &one).decisions.encoder, Some(0));
+    // The nearer of two homes counts.
+    let two = recipe(&[&[(0, 128)], &[(1, 128)]]);
+    assert_eq!(solved([187, 126], &two).encoder_diagnostics, [("2 bytes missing on rtx1".to_string(), 2)]);
+    // A tower that needs more of both cards has no single number.
+    let both = recipe(&[&[(0, 128), (1, 128)]]);
+    assert_eq!(solved([187, 126], &both).encoder_diagnostics, [("more memory on one device alone is not enough".to_string(), 0)]);
+}
+
 #[test]
 fn encoder_priority_follows_pool_and_onboarding_before_slack() {
     struct WithEncoder;

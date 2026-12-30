@@ -466,15 +466,22 @@ def _public_server(server):
     return cleaned
 
 
-def reject_local_endpoints(value):
+def reject_local_endpoints(value, *, _allow_loopback=False, _path=()):
     """Catch deployment addresses outside known server fields. Never echo a match."""
     if isinstance(value, dict):
         for key, item in value.items():
             reject_local_endpoints(key)
-            reject_local_endpoints(item)
+            # Model-generated prose fields (already encoded verbatim in window tokens)
+            # may cite loopback examples like 127.0.0.1 when explaining local-server
+            # source files (e.g. client.rs). Private/link-local/unspecified addresses
+            # remain rejected everywhere, and loopback stays rejected in all metadata.
+            prose = (_path == ('windows', 'provenance', 'generation')
+                     and key in ('content', 'reasoning_content')
+                     and isinstance(item, str))
+            reject_local_endpoints(item, _allow_loopback=prose, _path=(*_path, key))
     elif isinstance(value, list):
         for item in value:
-            reject_local_endpoints(item)
+            reject_local_endpoints(item, _allow_loopback=False, _path=_path)
     elif isinstance(value, str):
         # Check all JSON strings, including readable window text and prompts.
         # Treat underscores as host-label separators and a final period as
@@ -488,7 +495,7 @@ def reject_local_endpoints(value):
                 address = ipaddress.ip_address(candidate)
             except ValueError:
                 continue
-            if not address.is_global:
+            if not address.is_global and not (_allow_loopback and address.is_loopback):
                 raise ValueError('local network address in publication metadata')
 
 

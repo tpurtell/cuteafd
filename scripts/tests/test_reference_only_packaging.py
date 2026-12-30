@@ -740,6 +740,26 @@ def test_public_panel_rejects_stray_local_endpoints_without_echoing(endpoint):
     assert endpoint not in str(error.value)
 
 
+def test_public_panel_allows_loopback_only_in_generated_prose_and_blocks_private_ips():
+    for field in ('content', 'reasoning_content'):
+        ok = dict(set_sha256='sealed', windows=[dict(
+            provenance=dict(generation={field: 'Example URL: http://127.0.0.1:8000/v1 or [::1]:8000'}))
+        ])
+        packager.public_panel(ok)
+        for private in ('192.168.1.5', '10.0.0.1', '172.16.0.1', 'fd00::1', 'fe80::1', '0.0.0.0', '::'):
+            bad = dict(set_sha256='sealed', windows=[dict(
+                provenance=dict(generation={field: f'Leaked host {private}'}))
+            ])
+            with pytest.raises(ValueError, match='local network address'):
+                packager.public_panel(bad)
+    # Loopback remains rejected in generation metadata fields such as endpoint.
+    bad_endpoint = dict(set_sha256='sealed', windows=[dict(
+        provenance=dict(generation=dict(endpoint='http://127.0.0.1:8000/v1')))
+    ])
+    with pytest.raises(ValueError, match='local network address'):
+        packager.public_panel(bad_endpoint)
+
+
 def test_hy4_flash_publication_binds_engram_arithmetic_to_revision():
     from families.hy4_flash import sources
     for revision, (checkpoint, config, index) in sources.CHECKPOINTS.items():

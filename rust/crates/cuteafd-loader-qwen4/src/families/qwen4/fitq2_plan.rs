@@ -1824,10 +1824,11 @@ pub fn place_tower(homes: Vec<EncoderPlacement>, text: Option<EncoderPlacement>,
     match (best, text) {
         (Some((Some(_), home, solved)), _) => Ok((home, solved)),
         (declined, Some(mut text)) => {
-            if let Some((_, tower, (_, _, hints))) = declined {
-                text.reason = missing(&tower, &hints);
+            let declined = declined.map(|(_, tower, (_, _, hints))| text.reason = missing(&tower, &hints)).is_some();
+            let mut solved = solve(&text)?;
+            if declined && solved.1 {
+                solved.2.push(text.auto_off_hint("VISION"));
             }
-            let solved = solve(&text)?;
             Ok((text, solved))
         }
         (Some((None, home, mut solved)), None) => {
@@ -9772,6 +9773,9 @@ mod tests {
         let dropped = plan(&whole, MediaMode::Auto, &[tight], Some(1 << 20))?;
         assert!(dropped.fits && kind(&dropped) == Some(EncoderKind::Off), "{}", hints(&dropped));
         assert!(dropped.encoder.as_ref().unwrap().reason.contains("does not fit beside this launch"), "{:?}", dropped.encoder);
+        // This solve counts pool units, not missing bytes: the hint gives the reason alone.
+        let hint = dropped.hints.iter().find(|hint| hint.what.starts_with("VISION=auto turned the tower off")).context("no hint")?;
+        assert!(hint.what.contains("does not fit beside this launch") && !hint.what.contains("bytes missing"), "{hint:?}");
         assert!(tower_bytes(&dropped, 0).is_empty());
         let refused = plan(&whole, rtx(0), &[tight], Some(1 << 20))?;
         assert!(!refused.fits && hints(&refused).contains("VISION=rtx:0: the vision tower (1332301128 bytes) does not fit"),

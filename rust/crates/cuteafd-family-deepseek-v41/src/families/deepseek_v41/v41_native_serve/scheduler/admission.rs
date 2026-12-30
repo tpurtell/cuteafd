@@ -1,59 +1,61 @@
 //! Token-budget admission is checked at a completed stack boundary.
 use super::*;
-use cuteafd_core::{ImageKey, MediaKey, MediaSpan};
-use cuteafd_engine::media::{EmbeddingCache, EncoderClient, MediaAdmission, MediaError, MediaPoll, MediaWaiter,
+use cuteafd_engine::media::{EmbeddingCache, EncodeJob, EncoderClient, MediaAdmission, MediaError, MediaPoll, MediaWaiter,
     RequestMedia};
 
+/// Host work still eligible for deferral. Only the Prompt survives admission.
 pub(super) struct Prepared {
-    pub job: NativeRequest,
-    pub prompt: Vec<u32>,
-    pub images: Vec<cuteafd_loader_io::V41ImageSpan>,
+    pub request: Prompt,
+    pub media: RequestMedia,
+    pub jobs: Vec<EncodeJob>,
 }
+
 impl Prepared {
-    pub fn new(
-        mut job: NativeRequest,
-        snapshot: &std::path::Path,
-        limits: cuteafd_api::openai::NativeLimits,
-    ) -> Result<Self> {
-        let prompt = crate::shared::probe::prompt_ids(&job.probe, || {
+    pub fn new(job: NativeRequest, snapshot: &std::path::Path, limits: cuteafd_api::openai::NativeLimits)
+        -> Result<Self> {
+        let tokens = crate::shared::probe::prompt_ids(&job.probe, || {
             Ok(cuteafd_loader_io::encode_tokenizer_prompt(snapshot, &job.prompt, &job.literal_spans)?)
         }).map_err(cuteafd_api::openai::NativeFailure::from_admission_error)?;
-        let (prompt, images) = if job.images.is_empty() {
-            (prompt, Vec::new())
-        } else {
-            let expanded = cuteafd_loader_io::V41VisionPrompt::expand(
-                &prompt,
-                std::mem::take(&mut job.images),
-                limits.context() as usize,
-            ).map_err(cuteafd_api::openai::NativeFailure::bad_request)?;
-            (expanded.tokens, expanded.images)
-        };
-        if let Some(from) = super::super::scoring_frontier(&job.probe, prompt.len()) {
-            if images.iter().any(|span| span.start + span.image.grid().tokens() > from) {
-                return Err(cuteafd_api::openai::NativeFailure::BadRequest(
-                    "image spans must precede V4.1 teacher-forced scoring".into()).into());
-            }
-        }
-        // An oversized prompt is the client's fault, not the replica's: report it
-        // as a bad request so the gateway does not mark this replica down.
-        job.max_tokens = limits.output_for_prompt(prompt.len(), job.max_tokens)
-            .map_err(cuteafd_api::openai::NativeFailure::bad_request)?;
-        Ok(Self {
-            job,
-            prompt,
-            images,
-        })
+        let (request, media, jobs) = prepare(job, tokens, limits)?;
+        Ok(Self { request, media, jobs })
     }
+}
+
+/// The shared Backend::prepare contract. Expand native placeholders before
+/// budgeting, then keep the same span order for cache keys and encode jobs.
+pub(super) fn prepare(mut job: NativeRequest, tokens: Vec<u32>, limits: cuteafd_api::openai::NativeLimits)
+    -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+    use crate::families::deepseek_v41::v41_vision_encoder::Encoder;
+    use cuteafd_api::openai::NativeFailure;
+    ensure!(job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
+        NativeFailure::BadRequest("V4.1 accepts only native image payloads".into()));
+    let (tokens, images) = if job.images.is_empty() {
+        (tokens, Vec::new())
+    } else {
+        let expanded = cuteafd_loader_io::V41VisionPrompt::expand(
+            &tokens, std::mem::take(&mut job.images), limits.context() as usize,
+        ).map_err(NativeFailure::bad_request)?;
+        (expanded.tokens, expanded.images)
+    };
+    if let Some(from) = super::super::scoring_frontier(&job.probe, tokens.len()) {
+        ensure!(images.iter().all(|span| span.start + span.image.grid().tokens() <= from),
+            NativeFailure::BadRequest("image spans must precede V4.1 teacher-forced scoring".into()));
+    }
+    job.max_tokens = limits.output_for_prompt(tokens.len(), job.max_tokens).map_err(NativeFailure::bad_request)?;
+    if job.stop_token_ids.is_empty() { job.stop_token_ids.push(1); }
+    let keys = super::super::prefix::media_keys(&tokens, &images).map_err(NativeFailure::bad_request)?;
+    let media = RequestMedia::new(keys.spans().to_vec(), IMAGE_ROW_BYTES / 2, tokens.len())?;
+    let jobs = images.into_iter().map(|span| Encoder::image_job(span.image)).collect();
+    Ok((Prompt { job, tokens, keys }, media, jobs))
 }
 
 /// An admitted request (lease, restored prefix, draft slot) waiting for the
 /// encodes its restored frontier still needs. Decode keeps running meanwhile.
 pub(super) struct Leased {
-    pub prepared: Prepared,
+    pub prepared: Prompt,
     pub id: u64,
     pub lease: CacheLease,
     pub slot: usize,
-    pub image_keys: ImageKeys,
     pub hit: Option<(usize, Option<RetainedScores>)>,
     pub restore: (Instant, Instant),
     /// The frontier the restored prefix reached; images from here on are encoded.
@@ -61,9 +63,8 @@ pub(super) struct Leased {
     pub started: Instant,
 }
 impl Leased {
-    pub fn into_admitted(self) -> (Prepared, u64, CacheLease, usize, ImageKeys,
-        Option<(usize, Option<RetainedScores>)>, (Instant, Instant)) {
-        (self.prepared, self.id, self.lease, self.slot, self.image_keys, self.hit, self.restore)
+    pub fn into_admitted(self) -> PackedAdmission {
+        (self.prepared, self.id, self.lease, self.slot, self.hit, self.restore)
     }
     /// Release the lease and draft slot without answering the client.
     pub fn release<'a, C: DraftChain<'a>>(&self, requests: &mut Requests<'a>,
@@ -119,17 +120,10 @@ impl<C: EncoderClient> Media<C> {
     /// Park a request at the encoder: `resume` is the frontier its restored
     /// prefix reached (V4.1 restores before encoding, so the engine's resume is
     /// exact and never reconciles).
-    pub fn enqueue(&mut self, leased: Leased) -> std::result::Result<(), (Leased, anyhow::Error)> {
-        let (slot, resume) = (leased.slot, leased.resume);
-        let waiter = (|| {
-            let spans = &leased.prepared.images;
-            let media: Vec<MediaSpan> = spans.iter().map(|span| MediaSpan { start: span.start,
-                len: span.image.grid().tokens(), key: MediaKey::Image(ImageKey(*span.image.identity())) }).collect();
-            let jobs = spans.iter().map(|span|
-                crate::families::deepseek_v41::v41_vision_encoder::Encoder::image_job(&span.image)).collect();
-            let request = RequestMedia::new(media, 5120, leased.prepared.prompt.len())?;
-            MediaWaiter::new(slot, request, jobs, resume)
-        })();
+    pub fn enqueue(&mut self, leased: Leased, media: RequestMedia, jobs: Vec<EncodeJob>)
+        -> std::result::Result<(), (Leased, anyhow::Error)> {
+        let slot = leased.slot;
+        let waiter = MediaWaiter::new(slot, media, jobs, leased.resume);
         let waiter = match waiter { Ok(waiter) => waiter, Err(error) => return Err((leased, error.into())) };
         if let Err((_, error)) = self.admission.enqueue(waiter) { return Err((leased, media_failure(error))); }
         self.leased_waits += 1;
@@ -179,7 +173,7 @@ impl<C: EncoderClient> Media<C> {
         for request in self.leased.iter_mut().filter_map(Option::take) {
             request.fail(anyhow::anyhow!(unavailable()), requests, draft.as_deref_mut());
         }
-        for prepared in self.backlog.drain(..) { let _ = prepared.job.events.send(Err(unavailable())); }
+        for prepared in self.backlog.drain(..) { let _ = prepared.request.job.events.send(Err(unavailable())); }
         let _ = self.admission.poll(|_| true);
     }
     pub fn stats(&self) -> serde_json::Value {
@@ -210,9 +204,10 @@ fn bounded_image_admissions(concurrency: usize, limit: usize) -> Result<usize> {
 /// Copy each span's encoded rows into the request's V4.1 image table.
 fn install(requests: &mut Requests<'_>, request: &Leased, media: &RequestMedia) -> Result<()> {
     let (lease, prepared) = (request.lease, &request.prepared);
-    for index in requests.images(lease)?.needed(request.resume, prepared.prompt.len())? {
+    ensure!(media.spans() == prepared.keys.spans(), "encoded spans differ from restored request");
+    for index in requests.images(lease)?.needed(request.resume, prepared.tokens.len())? {
         let rows = media.span_features(index).context("encoded span missing")?;
-        ensure!(rows.len() == prepared.images[index].image.grid().tokens() * IMAGE_ROW_BYTES,
+        ensure!(rows.len() == media.spans()[index].len * IMAGE_ROW_BYTES,
             cuteafd_api::openai::NativeFailure::Unavailable("invalid V4.1 feature reply".into()));
         requests.install_image_features(lease, index, rows.to_vec())?;
     }
@@ -311,7 +306,7 @@ mod tests {
             job.events = events.clone();
             let Some(prepared) = crate::shared::api::admission_result(&events,
                 Prepared::new(job, std::path::Path::new("/unused-probe-snapshot"), limits)) else { continue; };
-            assert_eq!(prepared.prompt, [1]);
+            assert_eq!(prepared.request.tokens, [1]);
             admitted += 1;
         }
         assert_eq!(admitted, 1, "admission must continue after rejecting a client request");
@@ -342,6 +337,58 @@ mod tests {
         job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
         let failure = reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(1024, 4).unwrap());
         assert!(matches!(failure, cuteafd_api::openai::NativeFailure::BadRequest(_)), "{failure:?}");
+    }
+
+    #[test]
+    fn native_images_keep_job_order_and_replay_barriers_after_expansion() -> Result<()> {
+        use crate::families::deepseek_v41::v41_requests::RequestImages;
+        use cuteafd_loader_io::{V41Image, V41_IMAGE_TOKEN_ID as IMAGE};
+        let (mut job, _rx) = request();
+        job.images = vec![V41Image::from_rgb(1, 1, &[1, 2, 3])?, V41Image::from_rgb(1, 1, &[4, 5, 6])?];
+        let ids: Vec<_> = job.images.iter().map(|image| *image.identity()).collect();
+        let first_patches = job.images[0].patches().as_ptr();
+        let mut tokens = vec![42, IMAGE, 7, IMAGE];
+        tokens.extend(43..180);
+        let (prompt, media, jobs) = prepare(job, tokens, Default::default())?;
+        assert!(prompt.job.images.is_empty());
+        assert_eq!(prompt.job.stop_token_ids, [1]);
+        assert_eq!(media.spans(), prompt.keys.spans());
+        assert_eq!(media.spans().len(), 2);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].image_input()?.1.as_ptr(), first_patches);
+        for (i, span) in media.spans().iter().enumerate() {
+            assert_eq!(span.key.bytes(), &ids[i]);
+            assert_eq!((jobs[i].key, jobs[i].tokens), (span.key, span.len));
+            let range = span.start..span.checked_end().unwrap();
+            assert!(prompt.tokens[range.clone()].iter().all(|&t| t == IMAGE));
+            assert!(prompt.keys.tokens()[range].iter().all(|&t| t >= 0x8000_0000));
+        }
+        // Bounded replay must reconstruct the three preceding Engram rows
+        // from image barriers and text, independent of encoder residency.
+        let resume = media.spans()[1].start;
+        let common = media.spans()[1].checked_end().unwrap() + 130;
+        let replay = super::super::super::prefix::plan(cuteafd_engine::prefix::RestoreCandidate {
+            common, snapshot_end: common + 1, target_end: prompt.tokens.len(), resume: common - 128,
+            media: media.spans(), saved_media: media.spans(),
+        });
+        assert_eq!(replay.resume(), common - 128);
+        let images = RequestImages::from_media(media.spans())?;
+        assert_eq!(images.mask((resume - 3) as u64, 3)?, Some(vec![true, true, false]));
+        assert_eq!(images.mask((replay.resume() - 3) as u64, 3)?, Some(vec![true, false, false]));
+        assert_eq!(images.needed(resume, prompt.tokens.len())?, vec![1]);
+        assert_eq!(images.needed(replay.resume(), prompt.tokens.len())?, Vec::<usize>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn text_admission_preserves_control_ids_and_explicit_stops() -> Result<()> {
+        let (mut job, _rx) = request();
+        job.stop_token_ids = vec![3, 7];
+        let (prompt, media, jobs) = prepare(job, vec![1, cuteafd_loader_io::V41_IMAGE_TOKEN_ID], Default::default())?;
+        assert!(media.spans().is_empty() && jobs.is_empty());
+        assert_eq!(prompt.keys.tokens(), prompt.tokens);
+        assert_eq!(prompt.job.stop_token_ids, [3, 7]);
+        Ok(())
     }
 
     #[test]
@@ -437,10 +484,7 @@ mod tests {
         Ok(())
     }
     fn request() -> (NativeRequest, mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
-        let (events, output) = mpsc::unbounded_channel();
-        (NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(),
-            audio: Vec::new(), max_tokens: 1, sampling: Default::default(), stop_token_ids: Vec::new(), events,
-            usage: None, probe: None }, output)
+        crate::shared::qwen::scheduler::testing::native_request("", 1)
     }
     #[test]
     fn blocked_admission_does_not_join_lanes_until_a_request_retires() {

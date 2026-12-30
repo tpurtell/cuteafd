@@ -1328,6 +1328,7 @@ fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrar
     }
     let fixture = Fixture::build_with_live_rows_in(&std::env::current_dir()?.join("native-fixtures"))?;
     let library = fixture.load()?;
+    fixture.enable_f32_add_event(&library)?;
     for id in 0..gpus { fixture.configure_memory(&library, id as i32, 95 << 30)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;

@@ -520,6 +520,34 @@ impl PrefixDraft {
     pub const fn keeps(self, host: bool) -> bool {
         match self { Self::Auto => host, Self::On => true, Self::Off => false }
     }
+
+    /// Whether a launch keeps the drafter's prefix rings under optional `KV_TIER`:
+    /// `Auto` stays on when `host` is enabled AND either `kv_tier_enabled` is false OR the family
+    /// vaults its drafter rings inside its positional mark (`vaults_draft_rings == true`, e.g.
+    /// LFM3 `#1583`, where `mark_segments` covers the full mark including `mark_rings` and
+    /// `VaultedSnapshotMeta::family_meta` carries `RingSpan`). Families that do not vault draft
+    /// rings (e.g. Qwen4 MoE) resolve `Auto` to `false` under `KV_TIER != off`, while explicit
+    /// `On` stays `true` so startup validation fails closed.
+    pub const fn keeps_with_kv_tier(
+        self,
+        host: bool,
+        kv_tier_enabled: bool,
+        vaults_draft_rings: bool,
+    ) -> bool {
+        self.keeps(host && (!kv_tier_enabled || vaults_draft_rings))
+    }
+}
+
+/// Whether `family` vaults its drafter context rings inside its KV-tier positional mark so
+/// `PREFIX_DRAFT=auto` can remain enabled (`true`) under `KV_TIER != off`.
+///
+/// LFM3 (`#1583`) appends its DFlash2 context rings to `cache.mark(slot)` (covered verbatim by
+/// `Prefix::mark_segments` / `layout.mark_bytes`, with `RingSpan` carried in
+/// `VaultedSnapshotMeta::family_meta` and restored via `drafter.restore_context`), while static
+/// and elastic sidecars run without a drafter (`mark_rings = 0`). Qwen4 MoE does not yet vault
+/// draft rings under `KV_TIER` (`#1521`).
+pub fn family_kv_tier_vaults_draft_rings(family: &str) -> bool {
+    matches!(family, "lfm3")
 }
 impl std::str::FromStr for PrefixDraft {
     type Err = String;
@@ -2001,7 +2029,7 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         supports_kv_tier_host_ddr5: true,
         supports_kv_tier_spark: true,
         requires_host_mark_budget: true,
-        summary_reason: "qwen4 (qwen4 / qwen4_moe) supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted GDN/PLE/index-tail (+ optional BMS open-page) positional marks and Frontier metadata bounded within HOST_CACHE_BYTES when native MTP is off (--mtp 0), warm DFlash2 rings (--qwen4-moe-prefix-draft) are off, and ELASTIC_VMM=off (draft-off and cold DFlash2 supported; #1521)",
+        summary_reason: "qwen4 (qwen4 / qwen4_moe) supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 with vaulted GDN/PLE/index-tail (+ optional BMS open-page) positional marks and Frontier metadata bounded within HOST_CACHE_BYTES when native MTP is off (--mtp 0), warm DFlash2 rings (PREFIX_DRAFT=on) are off (PREFIX_DRAFT=auto resolves off under KV_TIER), and ELASTIC_VMM=off (draft-off and cold DFlash2 supported; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "step5",
