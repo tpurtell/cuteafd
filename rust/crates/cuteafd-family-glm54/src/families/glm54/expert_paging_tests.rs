@@ -720,6 +720,7 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
             expert_codes: expert_codes.clone(),
             descriptor_map: partial_plan.descriptor_map.clone(),
             resident_bitset: partial_plan.resident_bitset(),
+            spark_resident: None,
             bitset_device_offset: 0,
         }],
         1,

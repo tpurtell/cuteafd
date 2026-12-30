@@ -21,7 +21,8 @@ use crate::shared::experts::exl3::execution::validate_slot_layer;
 use crate::shared::experts::pull::Ticket;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_cache::{
-    build_resident_bitset, resident_bitset_words, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+    build_complete_spark_resident_bitset, build_resident_bitset, resident_bitset_words,
+    SparkPoolMode, V1_MAX_LOCAL_SLOTS_PER_LAYER,
 };
 use cuteafd_loader_placement::V41Exl3Residency;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -478,6 +479,9 @@ pub struct LayerResidentState {
     pub descriptor_map: Vec<i32>,
     /// Complete host `resident_bitset[ceil(E / 64)]` (`u64`), identical to the device layout.
     pub resident_bitset: Vec<u64>,
+    /// Authoritative `ceil(E / 64)` bitset of experts confirmed resident on the Sparks
+    /// (`#1657` / `#1564` seam; all-1s across `0..E` under [`SparkPoolMode::Complete`]).
+    pub spark_resident: Vec<u64>,
     /// Per-tier free local slots for FC1 (`gate`/`up`, paired when `gated`).
     pub fc1_free: Vec<VecDeque<usize>>,
     /// Per-tier free local slots for FC2 (`down`).
@@ -532,6 +536,37 @@ impl LayerResidentState {
     pub fn is_resident(&self, expert_id: usize) -> bool {
         expert_id < self.layout.experts
             && ((self.resident_bitset[expert_id / 64] >> (expert_id % 64)) & 1) != 0
+    }
+
+    /// True iff `expert_id` is confirmed resident on the Sparks (always true under
+    /// [`SparkPoolMode::Complete`]; `#1564` / `#1661` seam).
+    pub fn is_spark_resident(&self, expert_id: usize) -> bool {
+        expert_id < self.layout.experts
+            && ((self.spark_resident[expert_id / 64] >> (expert_id % 64)) & 1) != 0
+    }
+
+    pub fn spark_resident_bitset(&self) -> &[u64] {
+        &self.spark_resident
+    }
+
+    /// Experts currently held ONLY on the RTX card(s) (`resident & !spark_resident`; always
+    /// all-0s under [`SparkPoolMode::Complete`], ready for `#1564` / `#1661`).
+    pub fn card_only_bitset(&self) -> Vec<u64> {
+        self.resident_bitset
+            .iter()
+            .zip(&self.spark_resident)
+            .map(|(&r, &s)| r & !s)
+            .collect()
+    }
+
+    /// Residents that also have a confirmed Spark copy (`resident & spark_resident`; equals
+    /// `resident_bitset` under [`SparkPoolMode::Complete`], ready for `#1661` loop rules).
+    pub fn movable_resident_bitset(&self) -> Vec<u64> {
+        self.resident_bitset
+            .iter()
+            .zip(&self.spark_resident)
+            .map(|(&r, &s)| r & s)
+            .collect()
     }
 
     pub fn resident_experts(&self) -> Vec<usize> {
@@ -605,7 +640,35 @@ impl LayerResidentState {
             &self.descriptor_map,
             true,
             Some(&self.resident_bitset),
-        )
+        )?;
+        let e = self.layout.experts;
+        let full_mask = build_complete_spark_resident_bitset(e)?;
+        ensure!(
+            self.spark_resident.len() == full_mask.len(),
+            "layer {} spark_resident bitset words {} != expected {}",
+            self.layer_id,
+            self.spark_resident.len(),
+            full_mask.len()
+        );
+        for (w, (&s, (&r, &m))) in self
+            .spark_resident
+            .iter()
+            .zip(self.resident_bitset.iter().zip(&full_mask))
+            .enumerate()
+        {
+            ensure!(
+                (s & !m) == 0,
+                "layer {} spark_resident word {w} sets out-of-range expert bits ({s:#x})",
+                self.layer_id
+            );
+            ensure!(
+                ((r | s) & m) == m,
+                "layer {} expert coverage gap in word {w}: resident|spark ({:#x}) != all ({m:#x})",
+                self.layer_id,
+                r | s
+            );
+        }
+        Ok(())
     }
 
     /// Serialized little-endian byte payload for `descriptor_map` (`3 * E * 4` bytes).
@@ -651,6 +714,7 @@ impl LayerResidentState {
 #[derive(Debug)]
 pub struct MasterResidentTable {
     global_epoch: SwapEpoch,
+    spark_pool_mode: SparkPoolMode,
     layers: BTreeMap<usize, LayerResidentState>,
     retiring: Vec<RetiringBundle>,
 }
@@ -664,14 +728,27 @@ pub struct MasterLayerInit {
     pub expert_codes: Vec<ExpertCodePair>,
     pub descriptor_map: Vec<i32>,
     pub resident_bitset: Vec<u64>,
+    /// Optional explicit Spark-residency bitset (`None` defaults to all-1s for
+    /// [`SparkPoolMode::Complete`]; `#1564` seam).
+    pub spark_resident: Option<Vec<u64>>,
     pub bitset_device_offset: usize,
 }
 
 impl MasterResidentTable {
-    /// Construct the master resident table and deterministically unmap up to `k_stage` highest-ID
-    /// startup resident experts per swappable `(layer, codes)` pool so every swappable pool begins
-    /// with free physical destination slots for zero-stall background repacking.
+    /// Construct the master resident table under [`SparkPoolMode::Complete`] and deterministically
+    /// unmap up to `k_stage` highest-ID startup resident experts per swappable `(layer, codes)`
+    /// pool so every swappable pool begins with free physical destination slots for zero-stall
+    /// background repacking.
     pub fn new(inits: Vec<MasterLayerInit>, k_stage: usize) -> Result<Self> {
+        Self::new_with_mode(inits, k_stage, SparkPoolMode::Complete)
+    }
+
+    /// Construct the master resident table under an explicit [`SparkPoolMode`] (`#1564` seam).
+    pub fn new_with_mode(
+        inits: Vec<MasterLayerInit>,
+        k_stage: usize,
+        spark_pool_mode: SparkPoolMode,
+    ) -> Result<Self> {
         ensure!(!inits.is_empty(), "MasterResidentTable requires at least one partial layer");
         let mut layers = BTreeMap::new();
         for init in inits {
@@ -684,6 +761,20 @@ impl MasterResidentTable {
                 "layer {} invalid online master init",
                 init.layer_id
             );
+            let complete_spark = build_complete_spark_resident_bitset(e)?;
+            let spark_resident = match init.spark_resident {
+                Some(bits) => {
+                    if spark_pool_mode.is_complete() {
+                        ensure!(
+                            bits == complete_spark,
+                            "layer {} SparkPoolMode::Complete requires all-1s spark_resident bitset",
+                            init.layer_id
+                        );
+                    }
+                    bits
+                }
+                None => complete_spark,
+            };
             let descriptor_bits = if e <= 512 { 9 } else { 10 };
             let num_tiers = init.layout.tiers.len();
             ensure!(
@@ -712,6 +803,7 @@ impl MasterResidentTable {
                 expert_codes: init.expert_codes,
                 descriptor_map: init.descriptor_map,
                 resident_bitset: init.resident_bitset,
+                spark_resident,
                 fc1_free: vec![VecDeque::new(); num_tiers],
                 fc2_free: vec![VecDeque::new(); num_tiers],
                 fc1_caps,
@@ -792,9 +884,14 @@ impl MasterResidentTable {
         }
         Ok(Self {
             global_epoch: SwapEpoch(0),
+            spark_pool_mode,
             layers,
             retiring: Vec::new(),
         })
+    }
+
+    pub fn spark_pool_mode(&self) -> SparkPoolMode {
+        self.spark_pool_mode
     }
 
     pub fn global_epoch(&self) -> SwapEpoch {
@@ -926,6 +1023,14 @@ impl MasterResidentTable {
         ensure!(
             !layer.is_resident(promote_expert),
             "layer {layer_id} promote_expert {promote_expert} is already resident"
+        );
+        ensure!(
+            layer.is_spark_resident(promote_expert),
+            "layer {layer_id} promote_expert {promote_expert} is not resident on Spark"
+        );
+        ensure!(
+            layer.is_spark_resident(evict_expert),
+            "layer {layer_id} evict_expert {evict_expert} has no confirmed Spark copy; refusing unbacked eviction"
         );
         let evicted_bundle = layer
             .decode_bundle(evict_expert)?

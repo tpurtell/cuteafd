@@ -187,6 +187,7 @@ impl<'a> OnlineStepDriver<'a> {
                 expert_codes,
                 descriptor_map: staging.descriptor_map.clone(),
                 resident_bitset: staging.resident_bitset(),
+                spark_resident: None,
                 bitset_device_offset: bitset_off,
             });
             swappable_layer_ids.push(layer_id);

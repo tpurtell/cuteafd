@@ -814,6 +814,7 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
             expert_codes: expert_codes.clone(),
             descriptor_map: partial_plan.descriptor_map.clone(),
             resident_bitset: partial_plan.resident_bitset(),
+            spark_resident: None,
             bitset_device_offset: 0,
         }],
         1,

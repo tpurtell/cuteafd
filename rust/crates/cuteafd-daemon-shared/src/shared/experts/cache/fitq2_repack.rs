@@ -158,14 +158,11 @@ pub fn fitq2_spark_share_bytes(
             && hidden > 0
             && global_intermediate > 0
             && hidden % 16 == 0
-            && global_intermediate % spark_world == 0,
-        "invalid FITQ 2.0 share geometry (H={hidden}, I={global_intermediate}, world={spark_world})"
+            && global_intermediate % FITQ2_ROTATION_BLOCK == 0
+            && (global_intermediate / FITQ2_ROTATION_BLOCK) % spark_world == 0,
+        "invalid even H{FITQ2_ROTATION_BLOCK} FITQ 2.0 share geometry (H={hidden}, I={global_intermediate}, world={spark_world}); use fitq2_spark_share_bytes_for_rank for uneven H{FITQ2_ROTATION_BLOCK} splits"
     );
     let local_i = global_intermediate / spark_world;
-    ensure!(
-        local_i % 16 == 0,
-        "Spark local_intermediate {local_i} must be a multiple of 16"
-    );
     fitq2_spark_share_bytes_for_local_width(hidden, local_i, gated, codes)
 }
 
@@ -3428,7 +3425,7 @@ mod tests {
     #[test]
     fn exhaustive_tp1_tp2_even_uneven_straddling_gated_ungated_round_trip() -> Result<()> {
         let intermediates = [640usize, 768, 896, 1024, 1152, 1280, 1408, 1536, 2048];
-        let spark_tps = [1usize, 2, 3, 4, 6, 8];
+        let spark_tps = [1usize, 2, 3, 4, 5, 6, 7, 8];
         let code_cases = [
             (
                 vec![FITQ_FQ2, FITQ_FQ4],
@@ -3510,7 +3507,43 @@ mod tests {
                 }
             }
         }
-        assert!(case_idx >= 180, "expected >= 180 matrix cases, ran {case_idx}");
+        assert!(case_idx >= 240, "expected >= 240 matrix cases (incl. TP5 & TP7), ran {case_idx}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_equal_size_share_helper_rejects_uneven_h128_blocks() -> Result<()> {
+        let fq4 = ExpertCodePair {
+            fc1_marker: FITQ_FQ4 as u32,
+            fc2_marker: FITQ_FQ4 as u32,
+        };
+        // Codex #5722 nit: I=640 / TP2 has 5 H128 blocks -> routed_shard gives 384 and 256,
+        // NEVER 320/320. Legacy equal-size `fitq2_spark_share_bytes` must fail closed here,
+        // while `fitq2_spark_share_bytes_for_rank` returns the exact asymmetric byte counts.
+        for &(global_i, tp) in &[(640usize, 2usize), (768, 4), (896, 2), (1152, 5), (1280, 7)] {
+            for gated in [true, false] {
+                let err = fitq2_spark_share_bytes(256, global_i, tp, gated, fq4).unwrap_err();
+                assert!(
+                    err.to_string().contains("fitq2_spark_share_bytes_for_rank"),
+                    "unexpected uneven error for I={global_i} TP{tp}: {err}"
+                );
+                let mut widths = Vec::new();
+                for r in 0..tp {
+                    let shard = routed_shard(global_i, tp, r)?;
+                    let rank_bytes =
+                        fitq2_spark_share_bytes_for_rank(256, global_i, tp, r, gated, fq4)?;
+                    let direct_bytes =
+                        fitq2_spark_share_bytes_for_local_width(256, shard.width, gated, fq4)?;
+                    assert_eq!(rank_bytes, direct_bytes);
+                    widths.push(shard.width);
+                }
+                assert_eq!(widths.iter().sum::<usize>(), global_i);
+            }
+        }
+        // Even H128 blocks still succeed and match rank 0 == rank 1 identically.
+        let even = fitq2_spark_share_bytes(256, 768, 2, true, fq4)?;
+        assert_eq!(even, fitq2_spark_share_bytes_for_rank(256, 768, 2, 0, true, fq4)?);
+        assert_eq!(even, fitq2_spark_share_bytes_for_rank(256, 768, 2, 1, true, fq4)?);
         Ok(())
     }
 

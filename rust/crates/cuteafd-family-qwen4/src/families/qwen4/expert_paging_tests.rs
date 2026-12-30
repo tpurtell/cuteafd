@@ -1176,6 +1176,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
             expert_codes: expert_codes.clone(),
             descriptor_map: partial_plan.descriptor_map.clone(),
             resident_bitset: partial_plan.resident_bitset(),
+            spark_resident: None,
             bitset_device_offset: 0,
         }],
         1,

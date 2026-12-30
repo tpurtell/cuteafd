@@ -144,6 +144,33 @@ impl fmt::Display for ExpertPrefillOnCard {
 #[error("unsupported {EXPERT_PREFILL_ON_CARD_KEY}={0:?}; expected none or all")]
 pub struct ExpertPrefillOnCardError(pub String);
 
+/// Spark-side expert pool completeness mode (`#1564` / `#1657`).
+///
+/// PR 2 (`#1657`) admits and executes strictly [`Self::Complete`] (100% Spark backing for every
+/// remote layer; `spark_resident` is all-1s across `0..E`). Sub-100% Spark pool admission and
+/// card-to-Spark return (`#1564`) extends this enum without rewriting residency structs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SparkPoolMode {
+    /// Every Spark-backed remote layer holds 100% of experts (`spark_resident` = all-1s).
+    #[default]
+    Complete,
+}
+
+impl SparkPoolMode {
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+impl fmt::Display for SparkPoolMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Complete => f.write_str("complete"),
+        }
+    }
+}
+
 impl FromStr for ExpertPrefillOnCard {
     type Err = ExpertPrefillOnCardError;
 
@@ -289,6 +316,23 @@ pub struct StartupFillBudget {
 /// Number of `u64` words required to store an `E`-expert residency bitset (`ceil(E / 64)`).
 pub const fn resident_bitset_words(experts: usize) -> usize {
     experts.div_ceil(64)
+}
+
+/// Build the exact `ceil(E / 64)`-word residency bitset representing 100% Spark residency
+/// (`0..experts`, with trailing unused bits above `experts` strictly zeroed; `#1657` / `#1564` seam).
+pub fn build_complete_spark_resident_bitset(experts: usize) -> Result<Vec<u64>, ExpertCacheError> {
+    if experts == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "layer must have > 0 experts".into(),
+        ));
+    }
+    let words = resident_bitset_words(experts);
+    let mut out = vec![u64::MAX; words];
+    let rem = experts % 64;
+    if rem != 0 {
+        out[words - 1] = (1u64 << rem) - 1;
+    }
+    Ok(out)
 }
 
 /// Build the exact `ceil(E / 64)`-word residency bitset for sorted unique `resident` expert IDs.
@@ -1319,6 +1363,24 @@ mod tests {
         assert_eq!("on".parse::<ExpertSwapBoundary>().unwrap(), ExpertSwapBoundary::On);
         assert!("cohort".parse::<ExpertSwapBoundary>().is_err());
         assert!("auto".parse::<ExpertSwapBoundary>().is_err());
+        assert_eq!(SparkPoolMode::default(), SparkPoolMode::Complete);
+        assert!(SparkPoolMode::Complete.is_complete());
+        assert_eq!(SparkPoolMode::Complete.to_string(), "complete");
+        assert!(build_complete_spark_resident_bitset(0).is_err());
+        assert_eq!(build_complete_spark_resident_bitset(1).unwrap(), vec![0b1]);
+        assert_eq!(build_complete_spark_resident_bitset(64).unwrap(), vec![u64::MAX]);
+        assert_eq!(
+            build_complete_spark_resident_bitset(65).unwrap(),
+            vec![u64::MAX, 0b1]
+        );
+        assert_eq!(
+            build_complete_spark_resident_bitset(128).unwrap(),
+            vec![u64::MAX, u64::MAX]
+        );
+        assert_eq!(
+            build_complete_spark_resident_bitset(130).unwrap(),
+            vec![u64::MAX, u64::MAX, 0b11]
+        );
     }
 
     #[test]

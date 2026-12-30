@@ -26,8 +26,11 @@ pub use epoch::{
     LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable, PromotionId,
     ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,
 };
+pub use cuteafd_core::expert_cache::SparkPoolMode;
 pub use fitq2_repack::{
-    build_fitq2_spark_export_spec, fitq2_residency_hidden, fitq2_spark_share_bytes,
+    build_fitq2_spark_export_spec, fitq2_card_pull_bytes, fitq2_overlapping_spark_ranks,
+    fitq2_overlapping_spark_tp_ranks, fitq2_residency_hidden, fitq2_spark_share_bytes,
+    fitq2_spark_share_bytes_for_local_width, fitq2_spark_share_bytes_for_rank,
     fitq2_total_pull_bytes, Fitq2BufferExtent, Fitq2ExpertExportSpec, Fitq2LayerDeviceTarget,
     Fitq2RepackPlan, Fitq2SparkLayerExportSpec, Fitq2TargetBuffer, Fitq2TargetGeometry,
     RepackCopyOp,
