@@ -419,8 +419,12 @@ fn partial_cache_inventory_reconciles_one_to_one_with_admitted_hy4_plan() -> Res
                     layer_id,
                     Fitq2LayerDeviceTarget {
                         layer_id,
+                        world: 1,
+                        rank: 0,
                         hidden: model.cfg.routed_expert_hidden,
                         global_intermediate: model.cfg.moe_intermediate,
+                        local_intermediate: model.cfg.moe_intermediate,
+                        intermediate_offset: 0,
                         experts: model.cfg.experts,
                         gated: true,
                         tile_order: ExpertTileOrder::InputMajor,
@@ -785,8 +789,12 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
     let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &partial_plan)?;
     let geom = Fitq2TargetGeometry {
         layer_id: 0,
+        world: 1,
+        rank: 0,
         hidden: spark_spec.hidden,
         global_intermediate: spark_spec.local_intermediate * 2,
+        local_intermediate: spark_spec.local_intermediate * 2,
+        intermediate_offset: 0,
         experts: spark_spec.experts.len(),
         gated: true,
         tile_order: ExpertTileOrder::InputMajor,
@@ -1032,8 +1040,12 @@ fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
                 layer_id,
                 Fitq2LayerDeviceTarget {
                     layer_id,
+                    world: 1,
+                    rank: 0,
                     hidden: model.cfg.routed_expert_hidden,
                     global_intermediate: model.cfg.moe_intermediate,
+                    local_intermediate: model.cfg.moe_intermediate,
+                    intermediate_offset: 0,
                     experts: model.cfg.experts,
                     gated: true,
                     tile_order: ExpertTileOrder::InputMajor,

@@ -757,6 +757,7 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
                 views,
                 tile_order: p.tile_order,
                 spark: p.spark,
+                global_intermediate: p.global_intermediate,
             },
             budget: ExpertLoadBudget {
                 resident_bytes: end - start,

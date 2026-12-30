@@ -196,8 +196,12 @@ fn make_synthetic_layer_init(
     };
     let geom = Fitq2TargetGeometry {
         layer_id,
+        world: 1,
+        rank: 0,
         hidden: TEST_H,
         global_intermediate: TEST_I,
+        local_intermediate: TEST_I,
+        intermediate_offset: 0,
         experts: total_experts,
         gated: true,
         tile_order: ExpertTileOrder::InputMajor,
@@ -870,8 +874,12 @@ fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() ->
 
             let target_geom = Fitq2TargetGeometry {
                 layer_id,
+                world: 1,
+                rank: 0,
                 hidden: rtx_full_plan.hidden,
                 global_intermediate: rtx_full_plan.global_intermediate,
+                local_intermediate: rtx_full_plan.local_intermediate,
+                intermediate_offset: rtx_full_plan.intermediate_start,
                 experts: rtx_full_plan.experts,
                 gated: rtx_full_plan.gated,
                 tile_order: rtx_full_plan.tile_order,
@@ -966,8 +974,12 @@ fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() ->
                 )?;
                 let partial_geom = Fitq2TargetGeometry {
                     layer_id,
+                    world: 1,
+                    rank: 0,
                     hidden: partial_plan.hidden,
                     global_intermediate: partial_plan.global_intermediate,
+                    local_intermediate: partial_plan.local_intermediate,
+                    intermediate_offset: partial_plan.intermediate_start,
                     experts: partial_plan.experts,
                     gated: partial_plan.gated,
                     tile_order: partial_plan.tile_order,
@@ -1262,8 +1274,12 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
     //    and wire `OnlineSwapCoordinator` with `PullTransportClient` + `CpuAreaRepack`.
     let target_geom = Fitq2TargetGeometry {
         layer_id,
+        world: 1,
+        rank: 0,
         hidden: partial_plan.hidden,
         global_intermediate: partial_plan.global_intermediate,
+        local_intermediate: partial_plan.local_intermediate,
+        intermediate_offset: partial_plan.intermediate_start,
         experts: partial_plan.experts,
         gated: partial_plan.gated,
         tile_order: partial_plan.tile_order,
@@ -1776,8 +1792,12 @@ fn fitq2_ungated_clamped_relu2_spark_export_and_repack_matches_rtx_tp1_byte_for_
         }
         let target_geom = Fitq2TargetGeometry {
             layer_id: 0,
+            world: 1,
+            rank: 0,
             hidden: rtx_full_plan.hidden,
             global_intermediate: rtx_full_plan.global_intermediate,
+            local_intermediate: rtx_full_plan.local_intermediate,
+            intermediate_offset: rtx_full_plan.intermediate_start,
             experts: rtx_full_plan.experts,
             gated: false,
             tile_order: rtx_full_plan.tile_order,
@@ -1963,8 +1983,12 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
     }
     let target_geom = Fitq2TargetGeometry {
         layer_id,
+        world: 1,
+        rank: 0,
         hidden: rtx_full_plan.hidden,
         global_intermediate: rtx_full_plan.global_intermediate,
+        local_intermediate: rtx_full_plan.local_intermediate,
+        intermediate_offset: rtx_full_plan.intermediate_start,
         experts: rtx_full_plan.experts,
         gated: rtx_full_plan.gated,
         tile_order: rtx_full_plan.tile_order,
@@ -2081,8 +2105,12 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
     let (slot_stride, _) = cuteafd_core::expert_cache::online_pull_area_logical_bytes(max_pull, 2)?;
     let l2_geom = Fitq2TargetGeometry {
         layer_id: 2,
+        world: 1,
+        rank: 0,
         hidden: l2_partial.hidden,
         global_intermediate: l2_partial.global_intermediate,
+        local_intermediate: l2_partial.local_intermediate,
+        intermediate_offset: l2_partial.intermediate_start,
         experts: 4,
         gated: true,
         tile_order: ExpertTileOrder::InputMajor,
@@ -3323,8 +3351,12 @@ fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous
         }
         let target_geom = Fitq2TargetGeometry {
             layer_id: 0,
+            world: 1,
+            rank: 0,
             hidden: rtx_full_plan.hidden,
             global_intermediate: rtx_full_plan.global_intermediate,
+            local_intermediate: rtx_full_plan.local_intermediate,
+            intermediate_offset: rtx_full_plan.intermediate_start,
             experts: total_e,
             gated: rtx_full_plan.gated,
             tile_order: rtx_full_plan.tile_order,
@@ -3430,8 +3462,12 @@ fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous
             cuteafd_core::expert_cache::online_pull_area_logical_bytes(max_pull, 2)?;
         let l1_geom = Fitq2TargetGeometry {
             layer_id: 1,
+            world: 1,
+            rank: 0,
             hidden: l1_partial.hidden,
             global_intermediate: l1_partial.global_intermediate,
+            local_intermediate: l1_partial.local_intermediate,
+            intermediate_offset: l1_partial.intermediate_start,
             experts: total_e,
             gated: true,
             tile_order: ExpertTileOrder::InputMajor,
@@ -3656,8 +3692,12 @@ fn online_swap_repack_preserves_uniform_suh_and_detects_mismatched_swapped_in_su
         )?;
         let geom = Fitq2TargetGeometry {
             layer_id: 0,
+            world: 1,
+            rank: 0,
             hidden,
             global_intermediate: inter,
+            local_intermediate: inter,
+            intermediate_offset: 0,
             experts: 4,
             gated: true,
             tile_order: ExpertTileOrder::InputMajor,
