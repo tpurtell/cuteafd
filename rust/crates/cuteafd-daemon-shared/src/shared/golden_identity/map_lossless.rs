@@ -82,25 +82,33 @@ impl std::fmt::Display for Count {
 /// each sequence of a group.
 pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, group: usize, report: &mut Report) -> Result<()> {
     ensure!(!prompts.is_empty() && prompts.iter().all(|prompt| !prompt.is_empty()) && rows > 1 && group > 0, "nothing to draft for");
-    let (before, mut all) = (runner.swaps(true)?, Count::default());
-    let groups = prompts.chunks(1).chain(prompts.chunks(group).filter(|group| group.len() > 1));
-    for prompts in groups {
-        let mut count = Count::default();
-        let found = together(runner, prompts, rows, &mut count)?;
-        let lengths = prompts.iter().map(|prompt| prompt.len().to_string()).collect::<Vec<_>>().join(", ");
-        report.push(format!("drafting on a changing map equals serial decode on the map of each step, prompts of {lengths} tokens: {count}"), true, found);
-        all.add(count);
+    runner.swaps(true)?;
+    // Each kind has to show by itself that it had something to find: a step over several sequences takes paths that a single
+    // one never does.
+    let alone = prompts.chunks(1).collect::<Vec<_>>();
+    let grouped = prompts.chunks(group).filter(|group| group.len() > 1).collect::<Vec<_>>();
+    for (kind, groups) in [("single", alone), ("grouped", grouped)] {
+        let (before, mut all) = (runner.swaps(false)?, Count::default());
+        for prompts in &groups {
+            let mut count = Count::default();
+            let found = together(runner, prompts, rows, &mut count)?;
+            let lengths = prompts.iter().map(|prompt| prompt.len().to_string()).collect::<Vec<_>>().join(", ");
+            report.push(format!("drafting on a changing map equals serial decode on the map of each step, prompts of {lengths} tokens: {count}"), true, found);
+            all.add(count);
+        }
+        let after = runner.swaps(false)?;
+        let swaps = after.swaps_committed - before.swaps_committed;
+        let mut missing = Vec::new();
+        if groups.is_empty() { missing.push(format!("no {kind} run: nothing {kind} was checked")); } else {
+            for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
+                (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
+                (all.different > 0, "a changed map never changed a bit")] {
+                if !is_there { missing.push(what.to_owned()); }
+            }
+        }
+        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round",
+            after.swaps_deferred_by_pin - before.swaps_deferred_by_pin), true, missing);
     }
-    let after = runner.swaps(false)?;
-    let swaps = after.swaps_committed - before.swaps_committed;
-    let mut missing = Vec::new();
-    for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
-        (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
-        (all.different > 0, "a changed map never changed a bit")] {
-        if !is_there { missing.push(what.to_owned()); }
-    }
-    report.push(format!("the comparison had something to find: {all}, {swaps} swaps, {} held back by a round",
-        after.swaps_deferred_by_pin - before.swaps_deferred_by_pin), true, missing);
     Ok(())
 }
 

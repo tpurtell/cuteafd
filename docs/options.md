@@ -1302,9 +1302,9 @@ reason, and is no pass. `--report` and `--baseline` compare a pushed launch with
 
 `--map-lossless` runs one other check instead, for a launch with `--draft` and `--expert-swap-boundary on`: whether drafting stays
 exact while experts are swapped. It drafts behind eight prompts, each alone and then four at once, and decodes every kept row again
-without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The check fails too if no
-draft was kept or none rejected, if no expert was swapped, or if the swaps never changed a bit of any answer. It needs `--max-sequences` of 12 or more;
-`--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The runs of one prompt and
+the runs of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never changed a bit of
+any answer. It needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 
