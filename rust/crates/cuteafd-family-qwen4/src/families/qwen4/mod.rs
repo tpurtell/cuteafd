@@ -2976,7 +2976,7 @@ impl Opened {
                 fitq_prefill: args.fitq_prefill.fitq_core(),
                 fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
                 vision: plan.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
-            }).unmeasured() {
+            }).unmeasured_for_execution(&exec, args.fitq_prefill) {
                 warning.emit();
             }
         }

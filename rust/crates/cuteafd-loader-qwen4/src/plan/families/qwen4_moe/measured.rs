@@ -91,8 +91,25 @@ impl ServingCell<'_> {
         settings
     }
 
+    /// Only admitted MUL1 owners can change a measured A16 cell. In particular, a plain
+    /// INT8 request on the original view runs just the routed programs.
+    pub fn unmeasured_for_execution(&self, exec: &crate::placement::families::qwen4::moe_plan::MoeExecution,
+        request: fitq_prefill::Request) -> Vec<UnqualifiedWorkWarning> {
+        use cuteafd_loader_placement::formats::mul1_prefill::Precision;
+        let core = exec.compact.iter().flat_map(|core| &core.ranks)
+            .any(|rank| rank.projections[1].mul1().is_some_and(|owner| owner.precision == Precision::A8));
+        // MUL1 routed auto is always A16 and explicit INT8 fails admission without the programs.
+        let routed = !exec.onboard_layers.is_empty() && request.routed() == fitq_prefill::Request::Int8
+            && fitq_prefill::declared_codebook(self.config) == Some(cuteafd_loader_io::Exl3Codebook::Mul1);
+        self.unmeasured_with_mul1(core, routed)
+    }
+
     /// One warning for each result this cell has none of.
     pub fn unmeasured(&self) -> Vec<UnqualifiedWorkWarning> {
+        self.unmeasured_with_mul1(false, false)
+    }
+
+    fn unmeasured_with_mul1(&self, core_int8: bool, routed_int8: bool) -> Vec<UnqualifiedWorkWarning> {
         let mut wanted = vec![Measurement::Fidelity, Measurement::PrefixCache];
         if self.speculator != "off" {
             wanted.push(Measurement::LosslessSpeculation);
@@ -100,9 +117,12 @@ impl ServingCell<'_> {
         if self.vision {
             wanted.push(Measurement::Vision);
         }
-        // Every row was measured with 16-bit decode.
-        let measured = if self.fitq_decode.int8() { &[] } else { MEASURED };
-        unmeasured("qwen4_moe", &self.settings(), &wanted, measured)
+        let mut settings = self.settings();
+        if core_int8 { settings.push(("mul1-core-prefill", "int8".into())); }
+        if routed_int8 { settings.push(("mul1-rtx-prefill", "int8".into())); }
+        // Every row was measured with 16-bit decode and every MUL1 row with 16-bit prefill.
+        let measured = if self.fitq_decode.int8() || core_int8 || routed_int8 { &[] } else { MEASURED };
+        unmeasured("qwen4_moe", &settings, &wanted, measured)
     }
 }
 
@@ -133,6 +153,24 @@ mod tests {
         assert!(areas(&mul1, CoreView::K6Compact, (1, 0), "dflash2").is_empty());
         assert_eq!(areas(&mul1, CoreView::K6Compact, (2, 0), "dflash2"), ["lossless_speculation"]);
         assert!(areas(&mul1, CoreView::K6Compact, (2, 0), "off").is_empty());
+    }
+
+    #[test]
+    fn mul1_int8_prefill_does_not_inherit_exact_measurements() {
+        let config = exl3("mul1", 4, None);
+        let cell = ServingCell { config: &config, core: CoreView::K6Compact, rtx: 1, sparks: 0, speculator: "dflash2",
+            kv: GqaRowServingLayout::Fp8, fitq_prefill: fitq_prefill::Policy::Int8,
+            fitq_decode: fitq_decode::Decode::EXACT, vision: false };
+        assert!(cell.unmeasured_with_mul1(false, false).is_empty());
+        for (core, routed) in [(true, false), (false, true), (true, true)] {
+            let warnings = cell.unmeasured_with_mul1(core, routed);
+            assert_eq!(warnings.iter().map(|w| w.area).collect::<Vec<_>>(),
+                ["fidelity", "prefix_cache", "lossless_speculation"]);
+            for warning in warnings {
+                assert_eq!(warning.cell.contains("mul1-core-prefill=int8"), core);
+                assert_eq!(warning.cell.contains("mul1-rtx-prefill=int8"), routed);
+            }
+        }
     }
 
     #[test]
