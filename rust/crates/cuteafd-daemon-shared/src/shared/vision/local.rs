@@ -170,15 +170,17 @@ impl LocalEncoder {
 impl EncoderClient for LocalEncoder {
     fn submit(&mut self, job: media::EncodeJob) -> Result<media::EncoderTicket, MediaError> {
         self.validate(&job)?;
-        // Leave the rest of the clip in MediaAdmission with its reservations
-        // and no encode timer. One pair may wait behind the running turn.
-        // Stills can enter between pairs even when a clip has hundreds left.
-        if self.glm54 && !self.queue.is_empty() && Glm54Images::is_pair(&job) {
+        // A single waiting pair can sit first or just behind the oldest still.
+        // Neither stream needs the other to drain. Remaining pairs stay in
+        // MediaAdmission without an encode timer until this pair starts.
+        let pair = self.glm54 && Glm54Images::is_pair(&job);
+        if pair && self.queue.iter().take(2).any(|p| Glm54Images::is_pair(&p.job)) {
             return Err(MediaError::QueueFull);
         }
         let id = media::EncoderTicket(self.next);
         self.next = self.next.checked_add(1).ok_or(MediaError::QueueFull)?;
-        self.queue.push_back(Pending { id, job });
+        let index = if pair { self.queue.len().min(1) } else { self.queue.len() };
+        self.queue.insert(index, Pending { id, job });
         Ok(id)
     }
     fn poll(&mut self, id: media::EncoderTicket) -> Option<Result<EncodeOutput, MediaError>> {
@@ -287,12 +289,8 @@ mod tests {
     use std::sync::{atomic::Ordering, mpsc};
     use std::time::Instant;
 
-    #[test]
-    fn glm54_long_clip_backpressures_before_starting_pair_timers_and_yields_to_a_still() {
-        use cuteafd_core::media::ImagePixels;
-        use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaSpan, MediaWaiter};
+    fn glm54_test_encoder() -> (LocalEncoder, mpsc::Receiver<super::super::Work>) {
         use cuteafd_loader_io::media::ImageFamily;
-        const PAIRS: usize = 320;
         let (queue, jobs) = mpsc::sync_channel::<super::super::Work>(1);
         // Let the test drive completion rather than racing the owner thread.
         let (started, turns) = mpsc::channel();
@@ -306,6 +304,43 @@ mod tests {
             healthy: Arc::new(true.into()), turn: None, batch: false };
         let config = ProcessorConfig::for_family(ImageFamily::Glm54);
         let local = LocalEncoder::new(service, &config, 1, 8000);
+        (local, turns)
+    }
+
+    #[test]
+    fn glm54_pairs_and_stills_take_turns_under_continuous_still_load() {
+        use cuteafd_core::media::ImagePixels;
+        let (mut local, turns) = glm54_test_encoder();
+        let image = |key: u8, height| {
+            let rgb = (0..28 * height * 3).map(|i| i as u8).collect();
+            media::EncodeJob::image_with_pixels(ImageKey([key; 32]), [1, 2, 2], rgb,
+                ImagePixels::full(28, height), 1, 1)
+        };
+        let mut oldest = local.submit(image(0, 28)).unwrap();
+        let cancelled = local.submit(image(99, 56)).unwrap();
+        local.cancel(cancelled);
+        for i in 1..=8 {
+            // Keep a still waiting even after the oldest gets its turn.
+            let next = local.submit(image(i, 28)).unwrap();
+            let pair = local.submit(image(i + 10, 56)).unwrap();
+            assert!(matches!(local.submit(image(i + 11, 56)), Err(MediaError::QueueFull)));
+            for (id, key) in [(oldest, i - 1), (pair, i + 10)] {
+                assert!(local.poll(id).is_none());
+                let work = turns.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                let super::super::EncoderJob::Vision(job) = work.job else { panic!("expected image") };
+                work.reply.send(Ok(job.output)).unwrap();
+                assert_eq!(local.poll(id).unwrap().unwrap().key, ImageKey([key; 32]).into());
+            }
+            oldest = next;
+        }
+    }
+
+    #[test]
+    fn glm54_long_clip_backpressures_before_starting_pair_timers_and_yields_to_a_still() {
+        use cuteafd_core::media::ImagePixels;
+        use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaSpan, MediaWaiter};
+        const PAIRS: usize = 320;
+        let (local, turns) = glm54_test_encoder();
         let mut admission = MediaAdmission::new(EmbeddingCache::new(4096), local, 2);
         admission.set_temporal_layout(1024, Glm54Images::is_pair);
         let request = |clip: bool| {
