@@ -1129,6 +1129,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
     }
 
+    /// A failed drain can park prefix references even after the transport retired.
+    pub(crate) fn sync_restore_cleanup(&mut self, cache: &mut PrefixCache<E, M>) {
+        self.prune_stale_meta();
+        self.sync_pending_flag(cache);
+        self.refresh_accounting(cache);
+    }
+
     fn refresh_accounting(&mut self, cache: &PrefixCache<E, M>) {
         let page_rows = cache.layout().page_rows.max(1);
         let native_rows = usize::from(self.coordinator.config().native_unit_rows).max(1);
@@ -2648,26 +2655,25 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             state => {
                 let quiescent = !matches!(state, Some((_, RestoreState::Failed { quiescent: false, .. })));
                 let _ = self.coordinator.finish_restore(conversation_id);
-                let outcome = if quiescent && self.coordinator.fences().all_recyclable(&tracked_frames) {
-                    if let Err(error) = cache.release(family, &card_pages) {
-                        self.record_quarantined_state_slot(slot);
-                        self.prune_stale_meta();
-                        self.sync_pending_flag(cache);
-                        self.refresh_accounting(cache);
-                        return Err(KvPagingError::Prefix(error.to_string()));
-                    }
-                    CancelOutcome::DrainedClean
+                let result = if quiescent && self.coordinator.fences().all_recyclable(&tracked_frames) {
+                    cache.release(family, &card_pages)
+                        .map(|()| CancelOutcome::DrainedClean)
+                        .map_err(|error| {
+                            self.record_quarantined_state_slot(slot);
+                            KvPagingError::Prefix(error.to_string())
+                        })
                 } else {
                     self.record_quarantined_state_slot(slot);
-                    if let Some((count, tier)) = prefix {
-                        self.coordinator.release_restore_prefix(cache, family, &card_pages[..count], tier)?;
-                    }
-                    CancelOutcome::Quarantined { frames: tracked_frames }
+                    let release = match prefix {
+                        Some((count, tier)) => self.coordinator.release_restore_prefix(
+                            cache, family, &card_pages[..count], tier,
+                        ),
+                        None => Ok(()),
+                    };
+                    release.map(|()| CancelOutcome::Quarantined { frames: tracked_frames })
                 };
-                self.prune_stale_meta();
-                self.sync_pending_flag(cache);
-                self.refresh_accounting(cache);
-                return Ok(outcome);
+                self.sync_restore_cleanup(cache);
+                return result;
             }
         };
 

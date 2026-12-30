@@ -539,9 +539,13 @@ impl KvTierCoordinator {
         true
     }
 
-    /// Releases a pre-pin previously acquired via [`Self::try_pin_vaulted_snapshot`].
+    /// Release a pre-pin or a drained restore. A pinned suffix may have missed
+    /// an anchor replacement during the last retained-entry scan.
     pub fn unpin_vaulted_snapshot(&mut self, snapshot_id: u64) {
         if let Some(snap) = self.vaulted.get_mut(&snapshot_id) {
+            if snap.pinned_by_restore && snap.shared_prefix.is_some() {
+                self.last_retained_ids.clear();
+            }
             snap.pinned_by_restore = false;
         }
     }
@@ -866,9 +870,7 @@ impl KvTierCoordinator {
             match cache.release_dma_pages(family, &item.held_cache_pages) {
                 Ok(()) => {
                     if let Some(snap_id) = item.pinned_snapshot_id {
-                        if let Some(snap) = self.vaulted.get_mut(&snap_id) {
-                            snap.pinned_by_restore = false;
-                        }
+                        self.unpin_vaulted_snapshot(snap_id);
                     }
                     if let Some(conv_id) = item.conversation_id {
                         self.restoring.remove(&conv_id);
@@ -1111,8 +1113,8 @@ impl KvTierCoordinator {
                         &BTreeSet::new(),
                         vault,
                     );
-                } else if let Some(snap) = self.vaulted.get_mut(&snap_id) {
-                    snap.pinned_by_restore = false;
+                } else {
+                    self.unpin_vaulted_snapshot(snap_id);
                 }
             }
             if let Some(conv_id) = item.conversation_id {
@@ -2469,9 +2471,7 @@ impl KvTierCoordinator {
             match cache.release(family, &item.held_cache_pages) {
                 Ok(()) => {
                     if let Some(snap_id) = item.pinned_snapshot_id {
-                        if let Some(snap) = self.vaulted.get_mut(&snap_id) {
-                            snap.pinned_by_restore = false;
-                        }
+                        self.unpin_vaulted_snapshot(snap_id);
                     }
                 }
                 Err(err) => {
@@ -2671,9 +2671,7 @@ impl KvTierCoordinator {
         // (and park the item in `pending_cleanup` if a dirty family drain fails).
         self.restoring.remove(&conversation_id);
         if held_cache_pages.is_empty() {
-            if let Some(snap) = self.vaulted.get_mut(&snapshot_id) {
-                snap.pinned_by_restore = false;
-            }
+            self.unpin_vaulted_snapshot(snapshot_id);
             return Ok((CancelOutcome::DrainedClean, None));
         }
         Ok((

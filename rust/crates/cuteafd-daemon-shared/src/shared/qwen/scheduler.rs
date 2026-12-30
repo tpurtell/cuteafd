@@ -2962,6 +2962,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         }
                     }
                     tier.record_quarantined_state_slot(pending.slot);
+                    tier.sync_restore_cleanup(cache);
                     tracing::error!(
                         conversation_id,
                         slot = pending.slot,

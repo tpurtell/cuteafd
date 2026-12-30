@@ -4113,6 +4113,28 @@ fn kv_tier_cache_helpers_ownership_superseded_rules_and_eviction_protection() {
 }
 
 #[test]
+fn vault_prefix_rebind_accepts_the_last_physical_page_with_reserved_ids() {
+    let fake = Fake::pooled(MARK_PAGES + 1, 2);
+    let mut pc = cache(&fake, 4, 0);
+    // Hold the low IDs until the prompt gets the highest one, then free them for its mark.
+    let build = |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 };
+    let held = pc.admit_cold(&fake, MARK_PAGES * ROWS, MARK_PAGES * ROWS, build).unwrap().placement;
+    let mut prompt = pc.admit_cold(&fake, ROWS, ROWS, build).unwrap().placement;
+    pc.release(&fake, &held.pages).unwrap();
+    let page = prompt.pages[0];
+    assert_eq!(page as usize, pc.pool().total_pages() - 1);
+    assert!(page as usize >= pc.pool().capacity());
+    let tokens = seq(100, ROWS);
+    fake.forward(&mut prompt, &tokens).unwrap();
+    assert!(pc.capture(&fake, SnapshotKind::Prompt, &tokens, &prompt, After::default()).unwrap());
+    pc.release(&fake, &prompt.pages).unwrap();
+    let owner = pc.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+    assert_eq!(pc.find_vault_prefix(&[(page, pc.pool().generation(page))]), Some(owner));
+    assert_eq!(pc.find_vault_prefix(&[(pc.pool().total_pages() as u32, 0)]), None);
+    pc.clear(&fake).unwrap();
+}
+
+#[test]
 fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() {
     let mut fake = Fake::new(24, 4, 0);
     fake.rule = ReuseRule::paged(ROWS);

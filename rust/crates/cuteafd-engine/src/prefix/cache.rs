@@ -2124,7 +2124,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// vaulted prefix. Tokens or recycled page numbers alone cannot establish identity.
     pub fn find_vault_prefix(&self, frames: &[(u32, u32)]) -> Option<EntryId> {
         if frames.is_empty() || frames.iter().any(|&(page, generation)| {
-            page as usize >= self.pool.capacity() || self.pool.refs(page) == 0
+            page as usize >= self.pool.total_pages() || self.pool.refs(page) == 0
                 || self.pool.generation(page) != generation
         }) {
             return None;
