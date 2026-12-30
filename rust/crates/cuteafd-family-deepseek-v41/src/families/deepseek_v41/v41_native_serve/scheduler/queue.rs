@@ -34,6 +34,10 @@ impl<T, C> Queued<T, C> {
     pub fn request(&self) -> Option<&T> { self.request.as_ref() }
 }
 
+/// At a stable prefix, the remaining generation marker is a separate call.
+/// Only whole-prompt mode runs it in the same queue chunk.
+pub(in crate::families::deepseek_v41::v41_native_serve) enum AfterMark { Admit, Continue, Yield }
+
 /// What a round's chunk does with a prompt, implemented by the serve loop
 /// (and by fakes in tests).
 pub(in crate::families::deepseek_v41::v41_native_serve) trait Host<T, C> {
@@ -43,6 +47,8 @@ pub(in crate::families::deepseek_v41::v41_native_serve) trait Host<T, C> {
     /// The prefilled prompt joins the running requests. An error is fatal to
     /// the serve loop (a release that failed), as before the queue.
     fn admit(&mut self, slot: usize, request: T, output: Self::Output) -> Result<()>;
+    /// A packed pass and a singleton can both finish at an intermediate prompt mark.
+    fn finish_prefill(&mut self, request: &mut T, output: &Self::Output) -> Result<AfterMark>;
     /// Answer the client and release the request's owners (lease, draft).
     fn fail(&mut self, request: T, error: anyhow::Error) -> Result<()>;
     /// Stop, reset and restart every expert link (both decode lanes and the
@@ -95,6 +101,18 @@ pub(in crate::families::deepseek_v41::v41_native_serve) fn chunk<T, C, H: Host<T
         Ok(_) if host.closed(request) => Err(super::super::ClientGone.into()),
         Ok(Some(output)) => Ok(Some(output)),
         Ok(None) => host.run(request, &mut entry.cursor),
+    };
+    let outcome = match outcome {
+        Ok(Some(output)) => match host.finish_prefill(request, &output) {
+            Err(error) => Err(error),
+            Ok(AfterMark::Admit) => Ok(Some(output)),
+            Ok(action) => {
+                entry.cursor = host.rest();
+                if matches!(action, AfterMark::Continue) { host.run(request, &mut entry.cursor) }
+                else { Ok(None) }
+            }
+        },
+        other => other,
     };
     // Watchdog progress: a chunk (a call, or a whole prompt) completed.
     super::stall::tick();
@@ -193,6 +211,11 @@ mod tests {
             let mut driver = Driver { tokens: request.tokens, rows: self.rows, waves: self.waves, id: request.id,
                 log: self.log.clone(), sleep: self.sleep };
             advance(&mut driver, cursor, self.whole)
+        }
+        fn finish_prefill(&mut self, request: &mut Prompt, output: &usize) -> Result<AfterMark> {
+            if *output == request.id { return Ok(AfterMark::Admit); }
+            request.tokens = 1;
+            Ok(if self.whole { AfterMark::Continue } else { AfterMark::Yield })
         }
         fn admit(&mut self, slot: usize, request: Prompt, output: usize) -> Result<()> {
             assert_eq!(request.id, output);
@@ -412,6 +435,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packed_prompt_mark_runs_the_tail_before_admitting_its_scores() {
+        for share in [0.0, 0.2] {
+            let mut host = host(share, 2752, 3);
+            let mut queue = queue(&mut host, share, &[600], &Rc::default());
+            // Marker logits deliberately differ from the generation logits (id 0).
+            queue.iter_mut().next().unwrap().request.as_mut().unwrap().packed = Some(Ok(99));
+            round(&mut queue, &mut host);
+            if share > 0.0 {
+                assert!(host.admitted.is_empty() && host.log.borrow().is_empty());
+                while !queue.is_empty() { round(&mut queue, &mut host); }
+            }
+            assert_eq!(host.admitted, [(10, 0)]);
+            assert_eq!(&*host.log.borrow(), &[(0, 0..1), (0, 1..1)]);
+        }
+    }
+
     /// A packed pass that succeeded for a member whose client left: answered
     /// as client-gone in its own chunk, no reset; its peer is admitted.
     #[test]
@@ -514,6 +554,7 @@ mod tests {
             fn run(&mut self, _: &mut Prompt, _: &mut Cursor) -> Result<Option<usize>> {
                 Err(crate::shared::gpu_turn::media_stalled_for_test().into())
             }
+            fn finish_prefill(&mut self, req: &mut Prompt, out: &usize) -> Result<AfterMark> { self.0.finish_prefill(req, out) }
             fn admit(&mut self, slot: usize, req: Prompt, out: usize) -> Result<()> { self.0.admit(slot, req, out) }
             fn fail(&mut self, req: Prompt, err: anyhow::Error) -> Result<()> { self.0.fail(req, err) }
             fn reset_links(&mut self) -> Result<()> { self.0.reset_links() }
