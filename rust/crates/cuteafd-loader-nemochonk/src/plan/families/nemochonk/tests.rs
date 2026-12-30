@@ -1808,6 +1808,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         (GqaRowServingLayout::I8, GqaPlaneKvLayout::Bf16),
         (GqaRowServingLayout::Fp8, GqaPlaneKvLayout::I8),
         (GqaRowServingLayout::I8, GqaPlaneKvLayout::I8),
+        (GqaRowServingLayout::I8I4, GqaPlaneKvLayout::I8),
     ] {
         let mut opts = serveable_opts();
         let layout = opts.layout.as_mut().unwrap();
@@ -1855,12 +1856,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             "compressed Spark decode reply",
             Box::new(|o| {
                 o.layout.as_mut().unwrap().spark_reply_formats.decode = Some(SparkReplyFormat::I6);
-            }),
-        ),
-        (
-            "integer DSA KV i8:i4",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I8I4;
             }),
         ),
         (

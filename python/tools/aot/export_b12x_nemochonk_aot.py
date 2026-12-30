@@ -52,7 +52,7 @@ BMS_WRITERS = {
 }
 SUPPORTED_KV_FORMATS: tuple[str, ...] = ("bf16", "fp8")
 # PROGRAMS.json packages the shared target/MTP kernels ahead of launcher admission.
-SERVING_K1_FORMATS = ("i8",)
+SERVING_K1_FORMATS = ("i8", "i8:i4")
 SERVING_KV_FORMATS = SUPPORTED_KV_FORMATS + SERVING_K1_FORMATS
 SUPPORTED_CORE_VIEWS: tuple[str, ...] = ("original", "fp8-compact")
 SUPPORTED_DECODE_ROWS: tuple[int, ...] = (64, 128)
@@ -1858,7 +1858,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--k1-only", action="store_true",
-        help="export only the offline i8, i8:i4 and i4 DSA writers and sparse readers (no serving support)",
+        help="export only the i8, i8:i4 and i4 DSA writers and sparse readers (i4 is offline only)",
     )
     selection.add_argument(
         "--bms-only", action="store_true",

@@ -411,28 +411,28 @@ fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<
     bms_plan::validate_manifest(&candidate,Some(&manifest),&bms_plan::pinned_revision()?)
 }
 
-/// Before a restart, require the exact i8 symbols for the selected heads, rows and active caches.
+/// Before a restart, require the exact K1 symbols for the selected heads, rows and active caches.
 /// TP2 assigns whole attention layers to a rank, so both ranks use the checkpoint's full head count.
 fn check_nemochonk_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
     use cuteafd_loader_nemochonk::families::nemochonk::NemoChonkConfig;
-    let target = args.kv.nemochonk.dsa == GqaRowServingLayout::I8;
+    let target = args.kv.nemochonk.dsa;
     let draft = args.speculator == "mtp" && args.native_mtp_layers > 0
         && args.kv.nemochonk.draft == GqaPlaneKvLayout::I8;
-    if !target && !draft {
+    if !matches!(target, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4) && !draft {
         return Ok(());
     }
     let cfg = NemoChonkConfig::from_params(config)?;
     let rows = args.decode_rows.as_option().unwrap_or(cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS);
-    let required = crate::families::nemochonk::programs::i8_program_names(cfg.n_heads, rows as usize, target)?;
+    let required = crate::families::nemochonk::programs::k1_program_names(cfg.n_heads, rows as usize, target, draft)?;
     let path = args.workspace_manifest.as_deref()
         .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let manifest: serde_json::Value = cuteafd_loader_io::read_json_file(path)
-        .with_context(|| format!("NemoChonk i8 KV requires the coordinator manifest {}", path.display()))?;
+        .with_context(|| format!("NemoChonk K1 KV requires the coordinator manifest {}", path.display()))?;
     let programs = manifest["programs"].as_array().context("invalid NemoChonk program manifest")?;
     for name in required {
         anyhow::ensure!(programs.iter().any(|p| p["name"] == name),
-            "NemoChonk i8 KV requires missing coordinator export {name} in {}", path.display());
+            "NemoChonk K1 KV requires missing coordinator export {name} in {}", path.display());
     }
     Ok(())
 }
@@ -3671,7 +3671,7 @@ mod tests {
     }
 
     #[test]
-    fn nemochonk_kv_cache_resolution_admits_uniform_i8_target_and_draft() {
+    fn nemochonk_kv_cache_resolution_admits_k1_target_and_draft() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowServingLayout as ServingRow};
         let default = resolved_kv("nemochonk", &[]).unwrap().nemochonk;
         assert_eq!(default.dsa, ServingRow::Fp8);
@@ -3681,6 +3681,7 @@ mod tests {
             ("bf16", ServingRow::Bf16),
             ("fp8", ServingRow::Fp8),
             ("i8", ServingRow::I8),
+            ("i8:i4", ServingRow::I8I4),
         ] {
             let kv = resolved_kv("nemochonk", &[("GQA_KV_CACHE", raw)]).unwrap().nemochonk;
             assert_eq!(kv.dsa, expected, "GQA_KV_CACHE={raw}");
@@ -3690,8 +3691,8 @@ mod tests {
             assert_eq!(kv.draft, expected, "DRAFT_KV_CACHE={raw}");
         }
 
-        // Four-bit and BMS layouts and unsupported splits must fail closed at option resolution.
-        for bad_gqa in ["i8:i4", "i4", "i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
+        // Uniform four-bit, BMS and unsupported splits must fail closed at option resolution.
+        for bad_gqa in ["i4", "i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
             assert!(
                 resolved_kv("nemochonk", &[("GQA_KV_CACHE", bad_gqa)]).is_err(),
                 "GQA_KV_CACHE={bad_gqa} must fail closed"

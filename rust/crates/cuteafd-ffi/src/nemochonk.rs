@@ -230,8 +230,8 @@ pub enum NemoChonkKvFormat {
     Bf16,
     Fp8,
     I8,
-    // Four-bit K1 bindings are for offline packages only.
     I8I4,
+    // Uniform four-bit K1 bindings are for offline packages only.
     I4,
     // Target sparse readers only. Writers use the distinct open/seal ABI.
     I4m,
@@ -239,7 +239,7 @@ pub enum NemoChonkKvFormat {
 }
 
 impl NemoChonkKvFormat {
-    pub const ALL: [Self; 3] = [Self::Bf16, Self::Fp8, Self::I8];
+    pub const ALL: [Self; 4] = [Self::Bf16, Self::Fp8, Self::I8, Self::I8I4];
 
     pub const fn bms(self) -> Option<GqaBmsKvLayout> {
         match self {
@@ -283,8 +283,9 @@ impl NemoChonkKvFormat {
             "bf16" => Ok(Self::Bf16),
             "fp8" => Ok(Self::Fp8),
             "i8" => Ok(Self::I8),
+            "i8:i4" => Ok(Self::I8I4),
             _ => Err(NemoChonkError::Invalid(
-                "unsupported NemoChonk kv_format; expected bf16, fp8 or i8",
+                "unsupported NemoChonk kv_format; expected bf16, fp8, i8 or i8:i4",
             )),
         }
     }
@@ -6750,6 +6751,8 @@ mod tests {
 
     #[test]
     fn program_inventory_matches_python_exporter_counts_and_name_limits() {
+        // Each K1 format adds four writers and five sparse readers per head count.
+        let k1 = |head_counts: usize| 2 * (4 + 5 * head_counts);
         let nano_orig = NemoChonkGeometry::NANO
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6762,7 +6765,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_orig.len(), 113);
+        assert_eq!(nano_orig.len(), 104 + k1(1));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128"));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128_live"));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n4"));
@@ -6794,7 +6797,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_all.len(), 155);
+        assert_eq!(nano_all.len(), 146 + k1(1));
         assert!(nano_all.iter().any(|n| n == "nemochonk_mxfp8_k3072_n4096_live"));
         assert!(nano_all.iter().any(|n| n == "nemochonk_wide_residual_read_norm_s3_h3072_mxfp8_live"));
 
@@ -6812,7 +6815,7 @@ mod tests {
             .unwrap();
         // Flash has 4 more programs than Nano (108 vs 104) because dsa_q_dim=8192 != shared_inter=7168,
         // whereas Nano deduplicates dsa_q_dim=4096 == shared_inter=4096 (2 exact + 2 live).
-        assert_eq!(flash_orig.len(), 117);
+        assert_eq!(flash_orig.len(), 108 + k1(1));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8_live"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n512_f32"));
@@ -6843,7 +6846,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_orig.len(), 136);
+        assert_eq!(nano2_orig.len(), 122 + k1(2));
         let nano2_all = NemoChonkGeometry::NANO_TP2
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6856,7 +6859,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_all.len(), 182);
+        assert_eq!(nano2_all.len(), 168 + k1(2));
 
         let flash2_orig = NemoChonkGeometry::FLASH_TP2
             .program_names(
@@ -6870,7 +6873,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(flash2_orig.len(), 148);
+        assert_eq!(flash2_orig.len(), 134 + k1(2));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_pair_k5632_n128_n8"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_flash_gdp_core_h40_m128_live"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_router_logit_live"));
@@ -6899,7 +6902,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(union_all.len(), 347);
+        assert_eq!(union_all.len(), 328 + k1(3));
         for name in &union_all {
             validate_program_name(name).unwrap();
         }
@@ -7871,7 +7874,7 @@ for family, suffix, *_ in exporter.serving_programs(("nano", "nano2", "flash", "
     #[test]
     fn plain_k1_inventory_matches_exporter() {
         for fmt in PLAIN_K1 {
-            let serving = fmt == NemoChonkKvFormat::I8;
+            let serving = matches!(fmt, NemoChonkKvFormat::I8 | NemoChonkKvFormat::I8I4);
             assert_eq!(NemoChonkKvFormat::parse(fmt.as_str()).ok(), serving.then_some(fmt));
             assert_eq!(NemoChonkKvFormat::ALL.contains(&fmt), serving);
             assert!(fmt.page_bytes(PAGE_SIZE / 2).is_err());
