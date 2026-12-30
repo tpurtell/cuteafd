@@ -1006,6 +1006,13 @@ impl Recipe for MuseRecipe<'_> {
                         .collect::<std::collections::BTreeSet<_>>();
                     for owner in layout.allocations(&prefix, location).into_iter()
                         .filter(|owner| !weights.contains(&owner.id)) {
+                        if owner.location == location {
+                            if let Some(mut tail) = request_list_tail(&owner.id, location, owner.lifetime,
+                                vec![owner.bytes], self.maximum_pages)? {
+                                tail.activation = activation.clone();
+                                contract.components.push(tail);
+                            }
+                        }
                         let bytes = ByteCurve::fixed(owner.bytes, self.maximum_pages);
                         let mut component = Component::allocation(owner, bytes, false, self.maximum_pages);
                         component.activation = activation.clone();
@@ -1021,8 +1028,21 @@ impl Recipe for MuseRecipe<'_> {
                 .try_fold(0u64, |sum, bytes| sum.checked_add(bytes)).ok_or(Refusal::Overflow("Muse drafter"))?;
             if let Some(mut component) = buffer("muse.drafter".into(), Location::coordinator(home), bytes,
                 Lifetime::RESIDENT, Category::Drafter, "Drafter", self.maximum_pages) {
-                component.activation = activation;
+                component.activation = activation.clone();
                 contract.components.push(component);
+                // MuseDraft allocates stored logits, trimmed logits and input ids separately.
+                // Only the single-rank charge also contains the DFlash rings and workspace.
+                let trimmed = drafter.runtime.checked_mul(self.cfg.vocab_size as u64)
+                    .ok_or(Refusal::Overflow("Muse trimmed draft logits"))?;
+                let stored = drafter.head_scratch.checked_sub(trimmed)
+                    .ok_or_else(|| invalid("Muse drafter head scratch below trimmed logits"))?;
+                let mut requests = vec![stored, trimmed, drafter.runtime];
+                if drafter.tp2.is_empty() { requests.extend_from_slice(&drafter.single_requests); }
+                if let Some(mut tail) = request_list_tail("muse.drafter", Location::coordinator(home),
+                    Lifetime::RESIDENT, requests, self.maximum_pages)? {
+                    tail.activation = activation;
+                    contract.components.push(tail);
+                }
             }
         }
         // A Spark tower keeps a retained expert worker: a full onboarding has
@@ -1074,8 +1094,8 @@ impl Recipe for MuseRecipe<'_> {
                 contract.components.push(component);
             }
         }
-        if self.gpus == 2 {
-            // Pool the exchange words and idle slot with all fixed small GPU requests.
+        if self.gpus == 2 || self.drafter.is_some() {
+            // Pool the draft metadata, exchange words and idle slot with all fixed small GPU requests.
             // Large media towers and Spark owners must not multiply the pool's selection domain.
             let small = contract.components.iter().filter(|component| match &component.kind {
                 ComponentKind::Allocation { template, .. } => template.location.domain == Domain::Device
@@ -1702,7 +1722,7 @@ mod contract_tests {
         let config = serde_json::from_str(include_str!(
             "../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
         let draft_cfg = GlmDflashConfig::from_value(&config).unwrap();
-        let base = super::super::drafter_inventory(&cfg, &config, 16, 16, 202_112, 188,
+        let base = super::super::drafter_inventory(&cfg, &config, 16, 16, cfg.vocab_size, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
         for ranks in [1, 2] {
             let mut draft = base.clone();
@@ -1743,7 +1763,23 @@ mod contract_tests {
             let selected = vec![0; contract.variables.len()];
             let facts = contract.facts(&selected, 1).unwrap();
             assert_eq!(facts.resident_weights.len(), ranks);
-            assert_eq!(facts.allocation_granularity.len(), ranks);
+            let draft_tail = facts.allocation_granularity.iter().find(|o| o.id == "muse.drafter.tail").unwrap();
+            assert_eq!(draft_tail.location, Location::coordinator(1));
+            let requests = &draft_tail.backings[0].requests;
+            if ranks == 1 {
+                // #20091 Ready and First Request: NVIDIA BF16 drafter, unpadded target head.
+                assert_eq!(requests.len(), 44);
+                assert_eq!(requests.iter().sum::<u64>(), 1_002_384_064);
+                assert_eq!(draft_tail.bytes().unwrap(), 6_324_224);
+                let small = requests.iter().filter(|&&bytes| bytes <= SM120_SHARED_REQUEST_BYTES).sum::<u64>();
+                assert_eq!(small, 2_075_328);
+                let pool = facts.allowances.iter().filter(|a| a.source.starts_with(SUB_MIB_POOL_GROUP)
+                    && a.location == draft_tail.location && a.lifetime.first == Phase::Ready).collect::<Vec<_>>();
+                assert_eq!(pool.len(), 1);
+                assert_eq!(pool[0].bytes, (2 << 20) - small);
+            } else {
+                assert_eq!(requests, &[103_448_576, 103_448_576, 512]);
+            }
             for rank in 0..ranks {
                 let gpu = if ranks == 1 { 1 } else { (1 - rank) as u8 };
                 let arena = draft.arena(rank, gpu).unwrap();
@@ -1759,6 +1795,14 @@ mod contract_tests {
                     for owner in layout.owners() {
                         let id = format!("muse.drafter.rank{rank}.{}", owner.id);
                         assert_eq!(facts.allocations.iter().any(|allocation| allocation.id == id), !weights.contains(owner.id.as_str()));
+                        let tail = facts.allocation_granularity.iter().find(|o| o.id == format!("{id}.tail"));
+                        let rounded = !weights.contains(owner.id.as_str()) && owner.location == Location::coordinator(0)
+                            && owner.bytes > SM120_SHARED_REQUEST_BYTES && owner.bytes % (2 << 20) != 0;
+                        assert_eq!(tail.is_some(), rounded, "{id}");
+                        if let Some(tail) = tail {
+                            assert_eq!((tail.location, tail.lifetime), (root.location, owner.lifetime));
+                            assert_eq!(tail.backings[0].requests, [owner.bytes]);
+                        }
                     }
                 }
             }

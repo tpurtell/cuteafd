@@ -956,6 +956,14 @@ fn check_drafter_admission(full: bool) {
     let arena = expected.arena(0, 1).unwrap();
     let arena_bytes = arena.bytes() as u64;
     let tail = arena_bytes.div_ceil(2 << 20) * (2 << 20) - arena_bytes;
+    let (mut requests, scratch) = cuteafd_loader_plan::draft_physical::draft_device_requests(
+        &config, 16, 16, &[u64::from(sms)], expected.representation, 2, cuteafd_core::GqaPlaneKvLayout::Fp8)
+        .unwrap().unwrap();
+    requests[0].extend(&scratch[0]);
+    requests[0].extend([202_112 * 512, 202_048 * 512, 512]);
+    assert_eq!(requests[0].iter().sum::<u64>(), nonweights);
+    let tail = tail + requests[0].iter().filter(|&&b| b > 1 << 20)
+        .map(|&b| b.div_ceil(2 << 20) * (2 << 20) - b).sum::<u64>();
     assert_eq!(expected.runtime, (16 * 8 * 4) as u64, "draft ids");
     assert_eq!(expected.head_scratch, (16 * 8 * (202_112 + 202_048) * 4) as u64);
     if full {
@@ -995,12 +1003,16 @@ fn check_drafter_admission(full: bool) {
     let memory = single_plain.memory_layout.as_ref().unwrap();
     let device = memory.devices.iter().find(|device|
         device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx).unwrap();
-    let charged = nonweights + arena_bytes + tail;
+
     let draft_device = single_drafted.memory_layout.as_ref().unwrap().devices.iter().find(|device|
         device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx).unwrap();
     assert_eq!(draft_device.items.iter().filter(|item| item.group == "Drafter").map(|item| item.bytes).sum::<u64>(), nonweights);
     let fixed = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
         .filter(|item| item.group != "full-layer KV (paged K+V records)").map(|item| item.bytes).sum::<u64>();
+    let pool = draft_device.items.iter().filter(|item| item.group.starts_with("sub-MiB request pool"))
+        .map(|item| item.bytes).sum::<u64>();
+    assert!(pool > 0 && pool < 2 << 20);
+    let charged = nonweights + arena_bytes + tail + pool;
     assert_eq!(fixed(draft_device) - fixed(device), charged);
     let page_rows = crate::families::muse_spark::cache::PAGE_ROWS;
     let record_bytes = crate::families::muse_spark::cache::DEFAULT_KV.record_bytes(cfg.kv_heads, cfg.head_dim);
