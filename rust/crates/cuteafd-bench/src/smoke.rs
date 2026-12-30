@@ -1123,7 +1123,7 @@ fn config_spark_requirement(
     env_spark_hosts: Option<&str>,
 ) -> ConfigSparkRequirement {
     if config.get("EXPERT_BACKEND").map(String::as_str) == Some("local")
-        || matches!(family, Some("qwen3_5" | "lfm3"))
+        || matches!(family, Some("qwen3_5" | "lfm3" | "muse_glimmer"))
     {
         return ConfigSparkRequirement::default();
     }
@@ -2951,7 +2951,7 @@ struct ResolvedSparkHosts {
 
 /// Pure effective Spark host selection matching `scripts/lib/release-common.sh`
 /// (`release-common.sh:1886-1913,1985-2068`) and `run-family.sh:marker_launch_hosts`:
-/// - `EXPERT_BACKEND=local` or RTX-only families (`qwen3_5`, `lfm3`) -> `[]`.
+/// - `EXPERT_BACKEND=local` or RTX-only families (`qwen3_5`, `lfm3`, `muse_glimmer`) -> `[]`.
 /// - Non-empty `SPARK_COUNT` / `SPARK_HOSTS` env overrides win over the config file.
 /// - Effective `SPARK_COUNT=0` -> `[]` (never widens to leased hosts).
 /// - Under a managed lease (`leased = Some(verified_leased_hosts)`):
@@ -2972,7 +2972,7 @@ fn select_effective_spark_hosts(
     leased: Option<&[String]>,
 ) -> Vec<String> {
     if config.get("EXPERT_BACKEND").map(String::as_str) == Some("local")
-        || matches!(family, Some("qwen3_5" | "lfm3"))
+        || matches!(family, Some("qwen3_5" | "lfm3" | "muse_glimmer"))
     {
         return Vec::new();
     }
@@ -6152,6 +6152,13 @@ while True:
         assert!(resolve_effective_verified_spark_hosts(
             &empty_cfg, Some("lfm3"), None, None, Some(&verified_kakapo), &[], None, Some(42),
         ).hosts.is_empty());
+        assert!(resolve_effective_verified_spark_hosts(
+            &empty_cfg, Some("muse_glimmer"), None, None, Some(&verified_kakapo), &[], None, Some(42),
+        ).hosts.is_empty());
+        assert_eq!(
+            config_spark_requirement(&empty_cfg, Some("muse_glimmer"), Some("1"), None),
+            ConfigSparkRequirement::default(),
+        );
 
         // (b) File SPARK_COUNT=0 overridden by env SPARK_COUNT=1 + verified exclusive kakapo -> resolves kakapo.
         let overridden = resolve_effective_verified_spark_hosts(
