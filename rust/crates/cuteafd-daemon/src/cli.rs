@@ -346,10 +346,13 @@ pub(crate) struct PlanArgs {
     pub attention: CoreViewArgs,
     /// Host RAM preload policy for mapped tables: `auto` (default: applies an
     /// 8 GiB cap to preload ONLY separate split per-row scale tensors when
-    /// mapped tables stay local and host RAM >= 64 GiB; never preloads full row
-    /// tables and lets `ENGRAM_PLACEMENT=auto` promote to Spark), `0` (disable
-    /// preload), or a positive GiB cap (every table when all fit and the runtime
-    /// preloads rows, else all separate per-row scales when they fit).
+    /// mapped tables stay local, the host has at least 64 GB of RAM installed
+    /// (`MemTotal >= 60 GiB`), and the scales fit after fixed host owners and
+    /// local host cache; never preloads full row tables, never pushes
+    /// `HOST_CACHE_PLACEMENT=auto` to Sparks, and lets `ENGRAM_PLACEMENT=auto`
+    /// promote to Spark), `0` (disable preload), or a positive GiB cap (every
+    /// table when all fit and the runtime preloads rows, else all separate
+    /// per-row scales when they fit).
     #[arg(long, default_value = "auto", value_parser = parse_scale_preload_gib)]
     pub mapped_scale_preload_gib: cuteafd_loader_plan::plan::ScalePreloadSetting,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]

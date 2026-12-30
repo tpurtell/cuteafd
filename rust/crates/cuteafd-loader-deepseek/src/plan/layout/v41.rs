@@ -594,6 +594,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             );
         }
         refined
+    } else if host_facts.mapped.preloaded_bytes != probe_host.mapped.preloaded_bytes {
+        // Under `MAPPED_SCALE_PRELOAD_GIB=auto`, the onboarding probe defers optional scale
+        // preload so tight host RAM or active media cache cannot reject the probe or drop an
+        // encoder; re-solve once with the admitted `host_facts` whenever final auto preload
+        // was admitted so `admitted.host_ledger` and `report.mapped_placement` agree byte-for-byte.
+        solve_v41(&host_facts, vec![encoder.clone()])?
     } else {
         probe_admitted
     };

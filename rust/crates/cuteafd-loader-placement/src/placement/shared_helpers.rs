@@ -519,16 +519,20 @@ mod tests {
         assert_eq!(int8_mp.scale_bytes, (r0 + r1) * 2);
         assert_eq!(int8_mp.table_bytes, (r0 + r1) * 258);
         assert_eq!(int8_mp.host_budget_bytes, shape.preload_budget(budget, 258));
-        // Under `auto`, 64 GiB host preloads the ~1.43 GiB F16 scales only; 63.9 GiB stays mapped.
-        let below_64g = (64u64 << 30) - (100 << 20);
-        let int8_auto_off = engram_mapped_placement(&int8_refs, shape, below_64g, below_64g, auto)?;
-        assert_eq!((int8_auto_off.mapped, int8_auto_off.preloaded, int8_auto_off.preloaded_bytes), (4, 0, 0));
-        let int8_auto_on = engram_mapped_placement(&int8_refs, shape, 60u64 << 30, 64u64 << 30, auto)?;
-        assert_eq!(
-            (int8_auto_on.mapped, int8_auto_on.preloaded, int8_auto_on.preloaded_bytes, int8_auto_on.cap_bytes),
-            (2, 2, (r0 + r1) * 2, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)
-        );
-        assert!(!int8_auto_on.tables_preloaded());
+        // Under `auto`, hosts with MemTotal >= 60 GiB (64 GB installed, e.g. 60 / 62.5 / 63.9 GiB)
+        // preload the ~1.43 GiB F16 scales only; 48 GiB / 59.9 GiB stay mapped.
+        for below in [48u64 << 30, (60u64 << 30) - (100 << 20)] {
+            let int8_auto_off = engram_mapped_placement(&int8_refs, shape, below, below, auto)?;
+            assert_eq!((int8_auto_off.mapped, int8_auto_off.preloaded, int8_auto_off.preloaded_bytes), (4, 0, 0));
+        }
+        for at_or_above in [60u64 << 30, (62u64 << 30) + (512 << 20), (64u64 << 30) - (100 << 20)] {
+            let int8_auto_on = engram_mapped_placement(&int8_refs, shape, 55u64 << 30, at_or_above, auto)?;
+            assert_eq!(
+                (int8_auto_on.mapped, int8_auto_on.preloaded, int8_auto_on.preloaded_bytes, int8_auto_on.cap_bytes),
+                (2, 2, (r0 + r1) * 2, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)
+            );
+            assert!(!int8_auto_on.tables_preloaded());
+        }
 
         // 2. FITQ 2.0 packedrow fq6 (Morrowmake 2.60bpw): U32 [R, 48] + 1-D F16 [R] -> 194 B/row.
         let fq6_headers = vec![

@@ -645,9 +645,10 @@ pub struct PlanOptions {
     pub draft_length: Option<u32>,
     pub attention_precision: attention_precision::AttentionPrecision,
     /// Host RAM preload policy for mapped tables: `Auto` (default: 8 GiB cap for
-    /// separate split per-row scales when local and host RAM >= 64 GiB) or an
-    /// explicit byte cap (`CapBytes(0)` keeps all mapped; positive cap takes every
-    /// table when all fit, else separate per-row scales).
+    /// separate split per-row scales when local, host has >= 64 GB RAM installed
+    /// (`MemTotal >= 60 GiB`), and scales fit after fixed host owners and local
+    /// host cache) or an explicit byte cap (`CapBytes(0)` keeps all mapped;
+    /// positive cap takes every table when all fit, else separate per-row scales).
     pub mapped_scale_preload: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
     /// Available host budget override for offline planning; live cgroup-aware sample otherwise.
     pub mapped_scale_host_budget_bytes: Option<u64>,

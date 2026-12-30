@@ -7557,26 +7557,35 @@ fn mapped_scale_plan_is_all_or_nothing_and_charges_host_bytes() {
         assert!(render(&report).contains(&p.label()));
     }
     // Default `Auto` policy applies an 8 GiB cap to the 2 separate scale tensors when
-    // host_total >= 64 GiB and budget fits, stays mapped-only below 64 GiB, never promotes
-    // full row tables even when total table bytes < 8 GiB on a 512 GiB host, and rejects
-    // scale tensors > 8 GiB unless an explicit numeric cap covers them.
-    let below_64g = (64u64 << 30) - (100 << 20);
-    let auto_below = super::plan(dir.path(), &PlanOptions {
-        inventory_host_memory: Some((below_64g, below_64g)),
-        ..Default::default()
-    }).unwrap();
-    assert_eq!((auto_below.mapped_placement.mapped, auto_below.mapped_placement.preloaded, auto_below.mapped_placement.preloaded_bytes, auto_below.mapped_placement.cap_bytes), (4, 0, 0, 0));
-    assert!(auto_below.mapped_placement.auto_scale_preload);
-    let auto_512g = super::plan(dir.path(), &PlanOptions {
-        inventory_host_memory: Some((512u64 << 30, 460u64 << 30)),
-        ..Default::default()
-    }).unwrap();
-    assert_eq!(
-        (auto_512g.mapped_placement.mapped, auto_512g.mapped_placement.preloaded, auto_512g.mapped_placement.preloaded_bytes, auto_512g.mapped_placement.cap_bytes),
-        (2, 2, 64, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)
-    );
-    assert!(!auto_512g.mapped_placement.tables_preloaded());
-    assert!(render(&auto_512g).contains(&format!("cap auto ({} bytes)", cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)));
+    // host_total >= 60 GiB (64 GB installed, e.g. ~62.5 GiB MemTotal) and budget fits, stays
+    // mapped-only below 60 GiB (48 GiB / 59.9 GiB), never promotes full row tables even when
+    // total table bytes < 8 GiB on a 512 GiB host, and rejects scale tensors > 8 GiB unless an
+    // explicit numeric cap covers them.
+    for below in [48u64 << 30, (60u64 << 30) - (100 << 20)] {
+        let auto_below = super::plan(dir.path(), &PlanOptions {
+            inventory_host_memory: Some((below, below)),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!((auto_below.mapped_placement.mapped, auto_below.mapped_placement.preloaded, auto_below.mapped_placement.preloaded_bytes, auto_below.mapped_placement.cap_bytes), (4, 0, 0, 0));
+        assert!(auto_below.mapped_placement.auto_scale_preload);
+    }
+    for (total, avail) in [
+        (60u64 << 30, 56u64 << 30),
+        ((62u64 << 30) + (512 << 20), 58u64 << 30),
+        ((64u64 << 30) - (100 << 20), 58u64 << 30),
+        (512u64 << 30, 460u64 << 30),
+    ] {
+        let auto_on = super::plan(dir.path(), &PlanOptions {
+            inventory_host_memory: Some((total, avail)),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(
+            (auto_on.mapped_placement.mapped, auto_on.mapped_placement.preloaded, auto_on.mapped_placement.preloaded_bytes, auto_on.mapped_placement.cap_bytes),
+            (2, 2, 64, cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)
+        );
+        assert!(!auto_on.mapped_placement.tables_preloaded());
+        assert!(render(&auto_on).contains(&format!("cap auto ({} bytes)", cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES)));
+    }
 
     // Synthetic > 8 GiB scale tensors (9 GiB total across 2 layers) are rejected under `Auto`
     // even on 512 GiB host RAM, while an explicit 12 GiB cap admits them.

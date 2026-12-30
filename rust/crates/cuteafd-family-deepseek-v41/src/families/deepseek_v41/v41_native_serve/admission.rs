@@ -5616,17 +5616,28 @@ mod admission_tests {
             assert!(full.host.engram_unqualified_warning.is_none(), "{label}");
             assert!(full_evs.is_empty(), "{label} full preload must emit 0 warnings");
         }
-        //    (d2) Item #1684: 63.9 GiB off vs 64 GiB on, explicit =0 off on 512 GiB, and 512 GiB `auto`
+        //    (d2) Item #1684 (Review #5781): 48 GiB / 59.9 GiB off vs 60 GiB / 62.5 GiB (real 64 GB
+        //         machine) / 63.9 GiB / 512 GiB on, explicit =0 off on 512 GiB, and 512 GiB `auto`
         //         local preloads ONLY scales (never 189 GiB full row tables)!
-        let host_63_9g = ((64u64 << 30) - (100 << 20), (64u64 << 30) - (200 << 20));
-        let host_64g = (64u64 << 30, 60u64 << 30);
+        let host_48g = (48u64 << 30, 46u64 << 30);
+        let host_59_9g = ((60u64 << 30) - (100 << 20), (60u64 << 30) - (200 << 20));
+        let host_60g = (60u64 << 30, 56u64 << 30);
+        let host_62_5g = ((62u64 << 30) + (512 << 20), 58u64 << 30);
+        let host_63_9g = ((64u64 << 30) - (100 << 20), 58u64 << 30);
         let expected_fp8_scales = (cuteafd_core::ENGRAM_ROWS[0] + cuteafd_core::ENGRAM_ROWS[1]) * 8;
-        let (below_64g, _) =
-            run_daemon_auto("fp8-1x3-63.9g", fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, host_63_9g, preload_auto, None)?;
-        assert_eq!(below_64g.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
-        assert_eq!(below_64g.host.mapped.preloaded_bytes, 0);
-        assert!(below_64g.host.mapped.reason.contains("64 GiB"));
-        for (lbl, h) in [("fp8-1x3-64g", host_64g), ("fp8-1x3-512g", host_512g)] {
+        for (lbl, h) in [("fp8-1x3-48g", host_48g), ("fp8-1x3-59.9g", host_59_9g)] {
+            let (below_60g, _) =
+                run_daemon_auto(lbl, fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, h, preload_auto, None)?;
+            assert_eq!(below_60g.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{lbl}");
+            assert_eq!(below_60g.host.mapped.preloaded_bytes, 0, "{lbl}");
+            assert!(below_60g.host.mapped.reason.contains("60 GiB"), "{lbl}: {}", below_60g.host.mapped.reason);
+        }
+        for (lbl, h) in [
+            ("fp8-1x3-60g", host_60g),
+            ("fp8-1x3-62.5g", host_62_5g),
+            ("fp8-1x3-63.9g", host_63_9g),
+            ("fp8-1x3-512g", host_512g),
+        ] {
             let (admitted, _) =
                 run_daemon_auto(lbl, fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, h, preload_auto, None)?;
             assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{lbl}");
@@ -8429,34 +8440,45 @@ mod admission_tests {
             };
             let local_args = make_args(0);
             let expected_f16_scales = (r0 + r1) * 2;
-            let host_63_9g = ((64u64 << 30) - (100 << 20), (64u64 << 30) - (200 << 20));
-            let host_64g = (64u64 << 30, 60u64 << 30);
+            let host_48g = (48u64 << 30, 46u64 << 30);
+            let host_59_9g = ((60u64 << 30) - (100 << 20), (60u64 << 30) - (200 << 20));
+            let host_60g = (60u64 << 30, 56u64 << 30);
+            let host_62_5g = ((62u64 << 30) + (512 << 20), 58u64 << 30);
+            let host_63_9g = ((64u64 << 30) - (100 << 20), 58u64 << 30);
 
-            // Below 64 GiB: `auto` keeps FITQ 2.0 scales mapped-only (preloaded_bytes == 0).
-            let admitted_local_small = resolve_with_owners_for_host_with_catalog_and_preflight(
-                &local_args,
-                &memory_1rtx,
-                no_experts(),
-                Vec::new(),
-                &[0],
-                0,
-                &[],
-                &[],
-                &[],
-                None,
-                &[],
-                host_63_9g,
-                SparkEngramCommitSelection::Policy,
-                Some(&catalog),
-                |_| Ok(()),
-                |_| Ok(()),
-            )?;
-            assert_eq!(admitted_local_small.host.mapped.preloaded, 0, "{label} <64 GiB");
-            assert_eq!(admitted_local_small.host.mapped.preloaded_bytes, 0, "{label} <64 GiB");
-            assert!(admitted_local_small.host.mapped.reason.contains("64 GiB"), "{label}");
+            // Below 60 GiB (48 GiB / 59.9 GiB): `auto` keeps FITQ 2.0 scales mapped-only (preloaded_bytes == 0).
+            for (h_label, host_below) in [("48g", host_48g), ("59.9g", host_59_9g)] {
+                let admitted_local_small = resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &local_args,
+                    &memory_1rtx,
+                    no_experts(),
+                    Vec::new(),
+                    &[0],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_below,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )?;
+                assert_eq!(admitted_local_small.host.mapped.preloaded, 0, "{label}/{h_label} <60 GiB");
+                assert_eq!(admitted_local_small.host.mapped.preloaded_bytes, 0, "{label}/{h_label} <60 GiB");
+                assert!(admitted_local_small.host.mapped.reason.contains("60 GiB"), "{label}/{h_label}");
+            }
 
-            // At 64 GiB and 192 GiB: `auto` preloads ONLY the ~1.43 GiB F16 separate scale tensors.
-            for (h_label, host_mem) in [("64g", host_64g), ("192g", host_192g)] {
+            // At 60 GiB, real 64 GB host (~62.5 GiB), 63.9 GiB, and 192 GiB: `auto` preloads ONLY
+            // the ~1.43 GiB F16 separate scale tensors.
+            for (h_label, host_mem) in [
+                ("60g", host_60g),
+                ("62.5g", host_62_5g),
+                ("63.9g", host_63_9g),
+                ("192g", host_192g),
+            ] {
                 let admitted_local = resolve_with_owners_for_host_with_catalog_and_preflight(
                     &local_args,
                     &memory_1rtx,
@@ -8577,6 +8599,358 @@ mod admission_tests {
                 );
                 Ok(())
             })?;
+        }
+        Ok(())
+    }
+
+    /// Review #5781 [IMPORTANT #1 & #2]: end-to-end `cuteafd plan` + `serve-native` daemon parity
+    /// verifying that `MAPPED_SCALE_PRELOAD_GIB=auto` on hosts with >= 64 GB installed RAM
+    /// (`MemTotal >= 60 GiB`, including real `62.5 GiB` and `96 GiB` hosts):
+    /// 1. With explicit `HOST_CACHE_BYTES` leaving `3 GiB` after fixed owners + local host cache
+    ///    and `HOST_CACHE_PLACEMENT=local` (or `0` Sparks): SUCCEEDS cleanly with mapped scales
+    ///    (`preloaded_bytes == 0`) and full local host cache intact (never refused!).
+    /// 2. With `3 GiB` spare + `HOST_CACHE_PLACEMENT=auto` + `1x3` Sparks (where Engram stays
+    ///    Local and Sparks have ample room for KV): KEEPS HOST CACHE LOCAL (NOT pushed to Sparks!)
+    ///    with `preloaded_bytes == 0` and zero Spark KV preflight calls.
+    /// 3. With `8 GiB` spare (>= 5.72 GiB official scales): PRELOADS scales (`preloaded_bytes ==
+    ///    scale_bytes`) AND keeps local host cache intact in BOTH `plan` and `serve-native` (1-RTX
+    ///    and 2-RTX).
+    /// 4. With explicit numeric `MAPPED_SCALE_PRELOAD_GIB=8` on the tight `3 GiB`-spare host:
+    ///    preserves today's explicit-cap behavior unchanged (refused on `local` / `0` Sparks;
+    ///    pushes HostCache to Sparks on `auto` + `1x3`).
+    #[test]
+    fn auto_scale_preload_respects_fixed_owners_and_host_cache_in_plan_and_daemon() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, HostCachePlacementMode, ResolvedEngramPlacement,
+            ResolvedHostCachePlacement,
+        };
+        use cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy;
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader_plan::plan::{
+            ExpertPlacement, MediaMode, PlanInput, PlanOptions, ScalePreloadSetting,
+            decode_rows::DecodeRowsSetting, layout::LayoutOptions,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let plan_input = PlanInput::open_with_families(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let expected_fp8_scales = (cuteafd_core::ENGRAM_ROWS[0] + cuteafd_core::ENGRAM_ROWS[1]) * 8;
+        let pro_bytes = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
+        let chunk = 256u64 << 20;
+
+        let run_daemon = |rtx_gpus: usize,
+                          card_bytes: u64,
+                          sparks: usize,
+                          host_mem: (u64, u64),
+                          onboard: LocalLayers,
+                          experts: Vec<ExpertCost>,
+                          hc_bytes: HostBudget,
+                          hc_mode: HostCachePlacementArg,
+                          preload: ScalePreloadSetting,
+                          preflight_calls: &AtomicUsize|
+         -> Result<Admitted> {
+            let mut a = args(dir.path());
+            a.rtx_gpus = rtx_gpus as u32;
+            a.peers = (1..=sparks)
+                .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                .collect();
+            a.dspark = false;
+            a.prefill_batch_tokens = 2048;
+            a.prefill_waves = 2;
+            a.decode_lanes = Some(if rtx_gpus == 2 { 2 } else { 1 });
+            a.decode_rows = DecodeRowsSetting::explicit(64);
+            a.max_context_tokens = 262_144;
+            a.concurrency = 16;
+            a.rtx_expert_layers = onboard;
+            a.prefix.prefix_cache_entries = 20;
+            a.prefix.host_cache_bytes = hc_bytes;
+            a.prefix.host_cache_placement = hc_mode;
+            a.engram_placement = EngramPlacementArg::Auto;
+            a.mapped_scale_preload_gib = preload;
+            let card_usize = usize::try_from(card_bytes)?;
+            let memory = vec![(card_usize.saturating_sub(4usize << 30), card_usize); rtx_gpus];
+            let deferred = vec![0u64; rtx_gpus];
+            resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a,
+                &memory,
+                experts,
+                Vec::new(),
+                &deferred,
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_mem,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| {
+                    preflight_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+        };
+
+        let run_plan_case = |rtx_gpus: usize,
+                             card_bytes: u64,
+                             sparks: usize,
+                             host_mem: (u64, u64),
+                             onboard: Option<OnboardSetting>,
+                             hc_bytes: Option<u64>,
+                             hc_mode: HostCachePlacementMode,
+                             preload: ScalePreloadPolicy|
+         -> Result<cuteafd_loader_plan::plan::PlanReport> {
+            let opts = PlanOptions {
+                vision: MediaMode::Off,
+                audio: MediaMode::Off,
+                placement: ExpertPlacement::from_spark_ranks(sparks),
+                coordinator_budget_bytes: card_bytes,
+                coordinator_gpu_budget_bytes: card_bytes,
+                inventory_host_memory: Some(host_mem),
+                mapped_scale_preload: preload,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host_mem),
+                    rtx_bytes: vec![card_bytes; rtx_gpus],
+                    spark_rank_parts: cuteafd_loader_placement::serving_capacity::spark_memory::serving_parts_for(sparks),
+                    spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(sparks),
+                    host_cache_bytes: hc_bytes,
+                    host_cache_placement: hc_mode,
+                    engram_placement: EngramPlacementMode::Auto,
+                    onboard,
+                    prefill_rows: 2048,
+                    prefill_waves: 2,
+                    prefill_lanes: 2,
+                    decode_lanes: if rtx_gpus == 2 { 2 } else { 1 },
+                    decode_rows: 64,
+                    context_tokens: 262_144,
+                    concurrency: 16,
+                    mimo_prefix_entries: 20,
+                    expert_usage: true,
+                    native_mtp_layers: 0,
+                    physical_sms: Some(188),
+                    workspace_manifest: Some(manifest.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            Ok(plan_input.plan(&opts)?)
+        };
+
+        let assert_plan_daemon_parity = |label: &str,
+                                         report: &cuteafd_loader_plan::plan::PlanReport,
+                                         admitted: &Admitted| {
+            assert!(report.fits && report.placement_supported, "{label}: plan refused: {:?}", report.hints);
+            let plan_host = report.host_ledger.as_ref().expect("plan host_ledger");
+            assert_eq!(plan_host.shortfall_bytes, 0, "{label}: plan shortfall");
+            assert_eq!(admitted.host_ledger.shortfall_bytes, 0, "{label}: daemon shortfall");
+            assert_eq!(report.mapped_placement, admitted.host.mapped, "{label}: mapped_placement parity");
+            assert_eq!(plan_host.host_budget_bytes, admitted.host_ledger.host_budget_bytes, "{label}: host_budget_bytes parity");
+            assert_eq!(plan_host.resident_bytes, admitted.host_ledger.resident_bytes, "{label}: resident_bytes parity");
+            assert_eq!(plan_host.headroom_bytes, admitted.host_ledger.headroom_bytes, "{label}: headroom_bytes parity");
+            assert_eq!(
+                admitted.host.host_budget.fixed_owners,
+                admitted.host_ledger.resident_bytes,
+                "{label}: fixed_owners == resident_bytes"
+            );
+            assert_eq!(
+                report.host_cache_placement.as_ref().expect("plan host_cache").resolved,
+                admitted.host_cache_decision.resolved,
+                "{label}: host_cache_placement parity"
+            );
+            assert_eq!(
+                report.engram_placement.as_ref().expect("plan engram").resolved,
+                admitted.host.engram_decision.resolved,
+                "{label}: engram_placement parity"
+            );
+        };
+
+        let real_64gb = ((62u64 << 30) + (512 << 20), 58u64 << 30);
+        let host_96gb = (96u64 << 30, 90u64 << 30);
+        let card_512g = 512u64 << 30;
+        let card_256g = 256u64 << 30;
+        let real_1rtx_experts = families::deepseek_v41::expert_costs(&catalog, 1, 0)?;
+
+        for (host_label, host_mem) in [("64gb-real", real_64gb), ("96gb", host_96gb)] {
+            let calls = AtomicUsize::new(0);
+
+            // Baseline fixed host owners (without scale preload) for 1x0, 2x0, and 1x3 (fixed 4 layers + Auto probe).
+            let base_1x0 = run_daemon(
+                1, card_512g, 0, host_mem, LocalLayers::All, no_experts(), HostBudget::Bytes(0),
+                HostCachePlacementArg::Local, ScalePreloadSetting::Gib(0.0), &calls,
+            )?;
+            let base_2x0 = run_daemon(
+                2, card_256g, 0, host_mem, LocalLayers::All, no_experts(), HostBudget::Bytes(0),
+                HostCachePlacementArg::Local, ScalePreloadSetting::Gib(0.0), &calls,
+            )?;
+            let base_1x3 = run_daemon(
+                1, pro_bytes, 3, host_mem, LocalLayers::Count(4), no_experts(), HostBudget::Bytes(0),
+                HostCachePlacementArg::Auto, ScalePreloadSetting::Gib(0.0), &calls,
+            )?;
+            assert_eq!(base_1x3.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+
+            let quota_for = |fixed: u64, spare_gib: u64| {
+                ((host_mem.1 - fixed - (spare_gib << 30)) / chunk) * chunk
+            };
+
+            // 1. Tight 3 GiB headroom + 0 Sparks (1-RTX & 2-RTX) + HOST_CACHE_PLACEMENT=local/auto:
+            //    BOTH plan AND daemon MUST SUCCEED with preloaded_bytes == 0 and full local HostCache!
+            for (topo, rtx, card, fixed) in [
+                ("1x0", 1usize, card_512g, base_1x0.host_ledger.resident_bytes),
+                ("2x0", 2usize, card_256g, base_2x0.host_ledger.resident_bytes),
+            ] {
+                let q_3g = quota_for(fixed, 3);
+                let q_8g = quota_for(fixed, 8);
+                for (hc_arg, hc_mode) in [
+                    (HostCachePlacementArg::Local, HostCachePlacementMode::Local),
+                    (HostCachePlacementArg::Auto, HostCachePlacementMode::Auto),
+                ] {
+                    let lbl = format!("{host_label}-{topo}-3g-{hc_mode}-auto");
+                    let daemon = run_daemon(
+                        rtx, card, 0, host_mem, LocalLayers::All, no_experts(), HostBudget::Bytes(q_3g),
+                        hc_arg, ScalePreloadSetting::Auto, &calls,
+                    )?;
+                    let plan = run_plan_case(
+                        rtx, card, 0, host_mem, Some(OnboardSetting::All), Some(q_3g),
+                        hc_mode, ScalePreloadPolicy::Auto,
+                    )?;
+                    assert_plan_daemon_parity(&lbl, &plan, &daemon);
+                    assert_eq!(daemon.host_cache_decision.resolved, ResolvedHostCachePlacement::Local, "{lbl}");
+                    assert_eq!(daemon.host_ledger.host_budget_bytes, q_3g, "{lbl}");
+                    assert_eq!(daemon.host.mapped.preloaded, 0, "{lbl}");
+                    assert_eq!(daemon.host.mapped.preloaded_bytes, 0, "{lbl}");
+                    assert!(
+                        daemon.host.mapped.reason.contains("insufficient host RAM after fixed owners and host cache"),
+                        "{lbl}: {}",
+                        daemon.host.mapped.reason
+                    );
+                    assert!(
+                        plan.bytes_by_owner.get("host-preloaded").is_none(),
+                        "{lbl}: suppressed auto preload must not remain in bytes_by_owner"
+                    );
+                }
+
+                // 3. Ample 8 GiB headroom + 0 Sparks (1-RTX & 2-RTX) + Auto:
+                //    BOTH plan AND daemon MUST PRELOAD SCALES and keep local HostCache intact!
+                let lbl_8g = format!("{host_label}-{topo}-8g-local-auto");
+                let daemon_8g = run_daemon(
+                    rtx, card, 0, host_mem, LocalLayers::All, no_experts(), HostBudget::Bytes(q_8g),
+                    HostCachePlacementArg::Local, ScalePreloadSetting::Auto, &calls,
+                )?;
+                let plan_8g = run_plan_case(
+                    rtx, card, 0, host_mem, Some(OnboardSetting::All), Some(q_8g),
+                    HostCachePlacementMode::Local, ScalePreloadPolicy::Auto,
+                )?;
+                assert_plan_daemon_parity(&lbl_8g, &plan_8g, &daemon_8g);
+                assert_eq!(daemon_8g.host_ledger.host_budget_bytes, q_8g, "{lbl_8g}");
+                assert_eq!(daemon_8g.host.mapped.preloaded, 2, "{lbl_8g}");
+                assert_eq!(daemon_8g.host.mapped.preloaded_bytes, expected_fp8_scales, "{lbl_8g}");
+                assert_eq!(
+                    plan_8g.bytes_by_owner.get("host-preloaded").copied(),
+                    Some(expected_fp8_scales),
+                    "{lbl_8g}"
+                );
+
+                // 4a. Explicit numeric MAPPED_SCALE_PRELOAD_GIB=8 on tight 3 GiB 0-Spark host:
+                //     preserves today's explicit-cap refusal in BOTH plan AND daemon!
+                let lbl_exp = format!("{host_label}-{topo}-3g-explicit8");
+                let daemon_exp = run_daemon(
+                    rtx, card, 0, host_mem, LocalLayers::All, no_experts(), HostBudget::Bytes(q_3g),
+                    HostCachePlacementArg::Local, ScalePreloadSetting::Gib(8.0), &calls,
+                );
+                assert!(daemon_exp.is_err(), "{lbl_exp}: explicit 8 GiB cap must still refuse tight host in daemon");
+                let plan_exp = run_plan_case(
+                    rtx, card, 0, host_mem, Some(OnboardSetting::All), Some(q_3g),
+                    HostCachePlacementMode::Local, ScalePreloadPolicy::CapBytes(8u64 << 30),
+                )?;
+                assert!(!plan_exp.fits, "{lbl_exp}: explicit 8 GiB cap must still refuse tight host in plan");
+            }
+
+            // 2. Tight 3 GiB headroom + 1x3 Sparks (Engram stays Local; Sparks have room for KV):
+            //    Exercise BOTH fixed `Layers(4)` AND `Onboard::Auto` (onboarding-probe path)!
+            //    - HOST_CACHE_PLACEMENT=local + Auto -> SUCCEEDS, local HostCache, preloaded_bytes == 0.
+            //    - HOST_CACHE_PLACEMENT=auto  + Auto -> KEEPS HOST CACHE LOCAL (NOT pushed to Sparks!),
+            //      preloaded_bytes == 0, 0 preflight calls, 0 [UNQUALIFIED_WORK] warnings!
+            //    - Ample 8 GiB headroom + HOST_CACHE_PLACEMENT=auto + Auto -> PRELOADS SCALES + local HostCache!
+            //    - Explicit MAPPED_SCALE_PRELOAD_GIB=8 + 3 GiB headroom + HOST_CACHE_PLACEMENT=auto ->
+            //      preserves today's explicit-cap behavior (preloads scales, pushes HostCache to Sparks)!
+            let q3_1x3 = quota_for(base_1x3.host_ledger.resident_bytes, 3);
+            let q8_1x3 = quota_for(base_1x3.host_ledger.resident_bytes, 8);
+
+            for (onboard_lbl, d_onboard, d_experts, p_onboard) in [
+                ("fixed4", LocalLayers::Count(4), no_experts(), Some(OnboardSetting::Layers(4))),
+                ("auto-probe", LocalLayers::Auto, real_1rtx_experts.clone(), None),
+            ] {
+                for (hc_arg, hc_mode) in [
+                    (HostCachePlacementArg::Local, HostCachePlacementMode::Local),
+                    (HostCachePlacementArg::Auto, HostCachePlacementMode::Auto),
+                ] {
+                    let lbl = format!("{host_label}-1x3-{onboard_lbl}-3g-{hc_mode}-auto");
+                    let calls_before = calls.load(Ordering::Relaxed);
+                    let daemon = run_daemon(
+                        1, pro_bytes, 3, host_mem, d_onboard, d_experts.clone(), HostBudget::Bytes(q3_1x3),
+                        hc_arg, ScalePreloadSetting::Auto, &calls,
+                    )?;
+                    let plan = run_plan_case(
+                        1, pro_bytes, 3, host_mem, p_onboard, Some(q3_1x3),
+                        hc_mode, ScalePreloadPolicy::Auto,
+                    )?;
+                    assert_plan_daemon_parity(&lbl, &plan, &daemon);
+                    assert_eq!(calls.load(Ordering::Relaxed), calls_before, "{lbl}: Spark KV preflight must NOT run");
+                    assert_eq!(daemon.host_cache_decision.resolved, ResolvedHostCachePlacement::Local, "{lbl}: HostCache must stay local");
+                    assert!(!daemon.spark_host_cache_active(), "{lbl}");
+                    assert_eq!(daemon.spark_kv_grant, None, "{lbl}");
+                    assert_eq!(daemon.dmabuf_kv_pad_bytes, vec![0], "{lbl}");
+                    assert!(daemon.host.host_cache_unqualified_warning.is_none(), "{lbl}");
+                    assert_eq!(daemon.host_ledger.host_budget_bytes, q3_1x3, "{lbl}");
+                    assert_eq!(daemon.host.mapped.preloaded, 0, "{lbl}");
+                    assert_eq!(daemon.host.mapped.preloaded_bytes, 0, "{lbl}");
+                    assert!(
+                        daemon.host.mapped.reason.contains("insufficient host RAM after fixed owners and host cache"),
+                        "{lbl}: {}",
+                        daemon.host.mapped.reason
+                    );
+                }
+
+                let lbl_1x3_8g = format!("{host_label}-1x3-{onboard_lbl}-8g-auto-auto");
+                let daemon_1x3_8g = run_daemon(
+                    1, pro_bytes, 3, host_mem, d_onboard, d_experts.clone(), HostBudget::Bytes(q8_1x3),
+                    HostCachePlacementArg::Auto, ScalePreloadSetting::Auto, &calls,
+                )?;
+                let plan_1x3_8g = run_plan_case(
+                    1, pro_bytes, 3, host_mem, p_onboard, Some(q8_1x3),
+                    HostCachePlacementMode::Auto, ScalePreloadPolicy::Auto,
+                )?;
+                assert_plan_daemon_parity(&lbl_1x3_8g, &plan_1x3_8g, &daemon_1x3_8g);
+                assert_eq!(daemon_1x3_8g.host_cache_decision.resolved, ResolvedHostCachePlacement::Local, "{lbl_1x3_8g}");
+                assert_eq!(daemon_1x3_8g.host_ledger.host_budget_bytes, q8_1x3, "{lbl_1x3_8g}");
+                assert_eq!(daemon_1x3_8g.host.mapped.preloaded, 2, "{lbl_1x3_8g}");
+                assert_eq!(daemon_1x3_8g.host.mapped.preloaded_bytes, expected_fp8_scales, "{lbl_1x3_8g}");
+
+                let lbl_1x3_exp = format!("{host_label}-1x3-{onboard_lbl}-3g-auto-explicit8");
+                let daemon_1x3_exp = run_daemon(
+                    1, pro_bytes, 3, host_mem, d_onboard, d_experts, HostBudget::Bytes(q3_1x3),
+                    HostCachePlacementArg::Auto, ScalePreloadSetting::Gib(8.0), &calls,
+                )?;
+                let plan_1x3_exp = run_plan_case(
+                    1, pro_bytes, 3, host_mem, p_onboard, Some(q3_1x3),
+                    HostCachePlacementMode::Auto, ScalePreloadPolicy::CapBytes(8u64 << 30),
+                )?;
+                assert_plan_daemon_parity(&lbl_1x3_exp, &plan_1x3_exp, &daemon_1x3_exp);
+                assert_eq!(daemon_1x3_exp.host.mapped.preloaded_bytes, expected_fp8_scales, "{lbl_1x3_exp}");
+                assert_eq!(
+                    daemon_1x3_exp.host_cache_decision.resolved,
+                    ResolvedHostCachePlacement::Spark,
+                    "{lbl_1x3_exp}: explicit 8 GiB cap must preserve overflow to Spark"
+                );
+                assert_eq!(daemon_1x3_exp.host_ledger.host_budget_bytes, 0, "{lbl_1x3_exp}");
+            }
         }
         Ok(())
     }

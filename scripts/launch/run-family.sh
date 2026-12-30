@@ -1960,8 +1960,10 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 # with RAM for the tables whose checkpoint store has slow random reads.
 # MAPPED_SCALE_PRELOAD_GIB (auto or GiB; default auto) controls host memory preload for
 # mapped Engram tables: `auto` applies an 8 GiB cap to preload ONLY separate split
-# per-row scale tensors when Engram stays local and host RAM >= 64 GiB (never preloads
-# full row tables, lets ENGRAM_PLACEMENT=auto promote to Sparks, and is allowed with
+# per-row scale tensors when Engram stays local, the host has at least 64 GB of RAM
+# installed (MemTotal >= 60 GiB), and scales fit after fixed host owners and local host
+# cache (never preloads full row tables, never pushes HOST_CACHE_PLACEMENT=auto to
+# Sparks, lets ENGRAM_PLACEMENT=auto promote to Sparks, and is allowed with
 # ENGRAM_PLACEMENT=spark); explicit `0` disables preload; an explicit positive GiB cap
 # that holds every table (about 189 GiB for the official checkpoint) loads them all
 # before readiness, while a smaller positive cap that holds the scales (~6 GiB /
