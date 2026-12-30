@@ -102,6 +102,13 @@ impl<'a, K: Hash + Eq + Copy + Debug> SectionGraphs<'a, K> {
         work()
     }
 
+    /// Fill the bank in priority order. Later startup shapes can use remaining
+    /// capacity but cannot displace earlier captures. Serving stays adaptive.
+    pub fn prewarm_in_order<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guards: Vec<_> = self.banks.iter().filter_map(|bank| bank.graphs.borrow().retain_during_prewarm()).collect();
+        self.prewarm(work)
+    }
+
     /// Settle a sibling's outstanding events even when it has no more work.
     pub fn poll(&self) -> Result<()> {
         self.cycles.borrow_mut().poll()?;

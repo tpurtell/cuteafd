@@ -387,12 +387,15 @@ impl<'a> Engine<'a> {
         self.graphs = Some(Graphs::new(self.gpus.iter().map(|gpu| &*gpu.stream), reserves, &self.lists.decode)?);
         if crate::shared::decode_graph::prewarm_enabled() {
             let graphs = self.graphs.as_ref().context("GLM-5.4 records no graphs")?;
-            let (plan, mtp_entries) = super::prewarm::plan(&self.layout, self.gpus.len(), placement, self.mtp.is_some())?;
-            graphs.prewarm(|| {
-                super::prewarm::record(plan, |rows, columns| self.warm(graphs, rows, columns))?;
-                if let Some(native) = &self.mtp { native.warm(self, graphs, mtp_entries)?; }
-                Ok(())
-            })?;
+            let (plan, mtp_entries, bootstrap) = super::prewarm::plan(&self.layout, self.gpus.len(), placement, self.mtp.is_some())?;
+            let warm = || {
+                let target = |rows, columns| self.warm(graphs, rows, columns);
+                match &self.mtp {
+                    Some(native) => native.warm(self, graphs, plan, mtp_entries, bootstrap, target),
+                    None => super::prewarm::record(plan, target),
+                }
+            };
+            if bootstrap { graphs.prewarm_in_order(warm)?; } else { graphs.prewarm(warm)?; }
         }
         Ok(())
     }

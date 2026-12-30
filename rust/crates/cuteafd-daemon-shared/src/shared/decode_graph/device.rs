@@ -622,6 +622,21 @@ struct HitHistogram {
 
 pub enum Miss { Capture(u64), Eager }
 pub type SharedCache = Arc<Mutex<DeviceCache>>;
+
+pub(super) struct WarmBank(SharedCache, u64);
+
+impl WarmBank {
+    pub(super) fn enter(cache: &SharedCache, bank: u64) -> Option<Self> {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).warming_banks.insert(bank)
+            .then(|| Self(cache.clone(), bank))
+    }
+}
+
+impl Drop for WarmBank {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).warming_banks.remove(&self.1);
+    }
+}
 // Banks and capture tickets own the controller, not the process registry.
 // After teardown the next serving lifetime must sample a fresh baseline.
 static DEVICES: OnceLock<Mutex<HashMap<i32, std::sync::Weak<Mutex<DeviceCache>>>>> = OnceLock::new();
@@ -2133,6 +2148,7 @@ pub struct DeviceCache {
     pending_destroy: usize,
     cycle_demand_nodes: u64,
     bank_lanes: HashMap<u64, usize>,
+    warming_banks: HashSet<u64>,
     lanes: [LaneEpoch; 2],
     clocks: Arc<[EpochClock; 2]>,
     lagged: Vec<LaggedCredit>,
@@ -2201,7 +2217,7 @@ impl DeviceCache {
             queues: std::array::from_fn(|_| Queue::default()), classes: HashMap::new(),
             pending_growth: 0, pools: Pools::default(), basis: Basis::Bytes,
             chain_only: true, unmeasured: false, pending_destroy: 0, cycle_demand_nodes: 0,
-            bank_lanes: HashMap::new(), lanes: std::array::from_fn(|_| LaneEpoch::default()), clocks: Arc::new(std::array::from_fn(|_| EpochClock::default())),
+            warming_banks: HashSet::new(), bank_lanes: HashMap::new(), lanes: std::array::from_fn(|_| LaneEpoch::default()), clocks: Arc::new(std::array::from_fn(|_| EpochClock::default())),
             lagged: Vec::new(), epochs: EpochStats::default(), reuse_captures: HashSet::new(), selected_epochs: HashMap::new(), pending_lanes: [0; 2], donor_always: super::donor_always(), donor_cold_lag: super::donor_cold_lag(), lane_max_cycles: [1; 2], site_lanes: HashMap::new(), update_sites: Default::default(), native_graphs: HashMap::new(), bank_launches: HashMap::new(), donor_candidates: HashMap::new(), update_requests: HashMap::new(),
             observer: GrowthObserver::default(), diagnostic_observer: None, memory_query: None, captured_since_observation: false,
             counters: HashMap::new(), started: Instant::now(), clock_ms: 0, last_report: Instant::now(),
@@ -2634,6 +2650,10 @@ impl DeviceCache {
     /// Shared eviction and donor safety floor. Event-enabled caches also
     /// require proof that the last use completed; others use cycle age alone.
     fn cold_age(&self, record: &Record) -> Option<u64> {
+        // Startup geometries advance the completion clock without replaying
+        // earlier keys. Keep priority-ordered banks out of both ARC victim
+        // selection and donor updates until their last retry settles.
+        if self.warming_banks.contains(&record.identity.bank) { return None; }
         let used = record.used()?;
         let lane = self.bank_lane(record.identity.bank);
         if self.event_completion && used > self.lanes[lane].completed { return None }
@@ -4125,6 +4145,21 @@ mod tests {
         cache.charged = if hard { 1000 } else { 10 };
         (cache, donor)
     }
+    #[test]
+    fn priority_prewarm_protects_the_bank_from_eviction_and_donation_only_during_startup() {
+        let (cache, donor) = aged_update_fixture(5, false);
+        let shared = Arc::new(Mutex::new(cache));
+        {
+            let _guard = WarmBank::enter(&shared, 1).unwrap();
+            let mut cache = shared.lock().unwrap();
+            assert_eq!(cache.cold_donor(&[3, 7, 11]), None);
+            assert_eq!(cache.mark_victim(false), None);
+        }
+        let mut cache = shared.lock().unwrap();
+        assert_eq!(cache.cold_donor(&[3, 7, 11]), Some(donor));
+        assert_eq!(cache.mark_victim(false), Some(donor));
+    }
+
     #[test]
     fn event_completion_gates_donors_and_retirement_independent_of_age() {
         let (mut cache, donor) = aged_update_fixture(5, false);

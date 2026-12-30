@@ -3,7 +3,7 @@
 //! image injection, expert dispatch, feedback copies and peer joins stay ordered
 //! on those streams around the sections.
 use super::*;
-use crate::families::glm54::{graphs::{local_sections, Pass, Section}, prewarm::{native_plan, strides, NativeEntry}};
+use crate::families::glm54::{graphs::{local_sections, Pass, Section}, prewarm::{native_plan, record, strides, NativeEntry}};
 use crate::shared::decode_graph::{device::Cycle, sections::warm_with_retry};
 
 pub(super) struct Step {
@@ -78,10 +78,28 @@ fn shapes(layout: &Layout, ranks: usize, slots: usize, depth: usize) -> Vec<(Pas
     shapes
 }
 
+/// Finish both passes (including deferred retries) at a width before spending
+/// capacity on the next. Reuse and Update never read the page table.
+fn record_steps(target: Vec<(usize, usize)>, native: Vec<(Pass, usize, usize)>, bootstrap: bool,
+    mut verify: impl FnMut(usize, usize) -> Result<bool>, mut predict: impl FnMut((Pass, usize, usize)) -> Result<bool>) -> Result<()> {
+    let mut batch = |target, native| {
+        record(target, &mut verify)?;
+        warm_with_retry(native, &mut predict, |(pass, rows, columns)|
+            tracing::warn!(?pass, rows, columns, "GLM-5.4 native MTP graph prewarm incomplete after retry"))
+    };
+    if !bootstrap { return batch(target, native); }
+    for (i, group) in target.chunk_by(|a, b| a.1 == b.1).enumerate() {
+        let steps = native.iter().copied().filter(|&(_, _, columns)| columns == group[0].1 || (i == 0 && columns == 0)).collect();
+        batch(group.to_vec(), steps)?;
+    }
+    Ok(())
+}
+
 impl<'a> Native<'a> {
-    pub(in super::super) fn warm(&self, engine: &Engine<'a>, graphs: &Graphs<'a>, entries: Option<Vec<NativeEntry>>) -> Result<()> {
+    pub(in super::super) fn warm(&self, engine: &Engine<'a>, graphs: &Graphs<'a>, target: Vec<(usize, usize)>,
+        entries: Option<Vec<NativeEntry>>, bootstrap: bool, verify: impl FnMut(usize, usize) -> Result<bool>) -> Result<()> {
         let plan = native_plan(shapes(&engine.layout, engine.gpus.len(), self.slots, self.depth), entries);
-        warm_with_retry(plan, |(pass, rows, columns)| {
+        record_steps(target, plan, bootstrap, verify, |(pass, rows, columns)| {
             let step = match pass {
                 Pass::First => &self.first,
                 Pass::Reuse => &self.next,
@@ -100,7 +118,7 @@ impl<'a> Native<'a> {
                 Ok(())
             })?;
             Ok(complete)
-        }, |(pass, rows, columns)| tracing::warn!(?pass, rows, columns, "GLM-5.4 native MTP graph prewarm incomplete after retry"))
+        })
     }
 }
 
@@ -108,6 +126,28 @@ impl<'a> Native<'a> {
 mod tests {
     use super::*;
     use cuteafd_loader_glm54::families::glm54::testing;
+
+    #[test]
+    fn native_mtp_prewarm_retries_short_shapes_before_long_strides() -> Result<()> {
+        let target = vec![(1, 64), (4, 64), (1, 128), (4, 128)];
+        let native = vec![(Pass::First, 1, 64), (Pass::First, 1, 128), (Pass::Update, 4, 0), (Pass::Reuse, 4, 0)];
+        for bootstrap in [true, false] {
+            let visits = std::cell::RefCell::new(Vec::new());
+            let visit = |key| {
+                visits.borrow_mut().push(key);
+                Ok(!matches!(key, (Pass::Target | Pass::First, 1, 64)))
+            };
+            record_steps(target.clone(), native.clone(), bootstrap, |r, c| visit((Pass::Target, r, c)), visit)?;
+            let verify: Vec<_> = target.iter().map(|&(r, c)| (Pass::Target, r, c)).collect();
+            let expected = if bootstrap {
+                vec![verify[0], verify[1], verify[0], native[0], native[2], native[3], native[0], verify[2], verify[3], native[1]]
+            } else {
+                [verify.as_slice(), &[verify[0]], &native, &[native[0]]].concat()
+            };
+            assert_eq!(visits.into_inner(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_mtp_prewarms_the_legal_shapes_including_clipped_strides() {
