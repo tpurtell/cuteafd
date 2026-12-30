@@ -1377,7 +1377,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         break;
                     };
                     let Some(dst_bundle) =
-                        self.master.reserve_dest_bundle(dec.layer_id, dec.codes)?
+                        self.master.reserve_dest_bundle(dec.layer_id, dec.pool())?
                     else {
                         self.telemetry.k_stage_stalls += 1;
                         continue;

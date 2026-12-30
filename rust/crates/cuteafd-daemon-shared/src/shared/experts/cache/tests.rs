@@ -143,16 +143,14 @@ fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_bre
     let spec_l3 = LayerPolicySpec {
         layer_id: 3,
         total_experts: 6,
-        expert_codes: vec![fq4, fq4, fq4, fq4, fq6, fq6],
+        expert_pools: [fq4, fq4, fq4, fq4, fq6, fq6].map(|c| Some(c.uniform())).into(),
         initial_resident: vec![0, 1, 4],
-        swappable_codes: [fq4, fq6].into_iter().collect(),
     };
     let spec_l4 = LayerPolicySpec {
         layer_id: 4,
         total_experts: 4,
-        expert_codes: vec![fq4; 4],
+        expert_pools: vec![Some(fq4.uniform()); 4],
         initial_resident: vec![0, 1],
-        swappable_codes: [fq4].into_iter().collect(),
     };
     let cfg = OnlinePolicyConfig {
         base_hysteresis: 1.35,
@@ -207,7 +205,7 @@ fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_bre
 // Synthetic mock #1518 transport + mock GPU repack harness for fault injection
 // ---------------------------------------------------------------------------
 
-fn make_synthetic_layer_init(
+pub(super) fn make_synthetic_layer_init(
     layer_id: usize,
     total_experts: usize,
     initial_resident: &[usize],
@@ -281,6 +279,56 @@ fn make_synthetic_layer_init(
         },
         geom,
     )
+}
+
+#[test]
+fn width_classes_partition_victims_and_stalls_even_with_identical_codes() -> Result<()> {
+    use policy::{SwapPoolKey, WidthClass};
+    let codes = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let key = |n| SwapPoolKey { codes, width_class: WidthClass::Compact(std::num::NonZeroUsize::new(n).unwrap()) };
+    let (small, large) = (key(4), key(8));
+    let spec = LayerPolicySpec {
+        layer_id: 3,
+        total_experts: 8,
+        // Fixed resident 2 and cold source 5 have no reserve. The uniform
+        // resident and large cold candidate must never be paired either.
+        expert_pools: vec![Some(large), Some(small), None, Some(small), Some(large), None,
+            Some(codes.uniform()), Some(codes.uniform())],
+        initial_resident: vec![0, 1, 2, 6],
+    };
+    let mut policy = AdaptivePerLayerPolicy::new(
+        OnlinePolicyConfig { max_swaps_per_step: 3, ..Default::default() }, &[spec], 0,
+    )?;
+    policy.observe_layer(3, 0, 10, &[(3, 5), (4, 9), (5, 10), (7, 3)]);
+    let (picks, stalls) = policy.choose_swaps(0, 3, &[(3, large)].into());
+    assert_eq!(stalls, 1);
+    assert_eq!(picks.iter().map(|d| (d.pool(), d.promote_expert, d.evict_expert)).collect::<Vec<_>>(),
+        [(small, 3, 1), (codes.uniform(), 7, 6)]);
+    let all_blocked = [(3, small), (3, large), (3, codes.uniform())].into();
+    assert_eq!(policy.choose_swaps(0, 3, &all_blocked), (vec![], 3));
+    Ok(())
+}
+
+#[test]
+fn zero_slack_keeps_startup_map_and_uniform_slots_reject_compact_requests() -> Result<()> {
+    use policy::{SwapPoolKey, WidthClass};
+    let (init, _) = make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+    let key = init.expert_codes[0].uniform();
+    let mut master = MasterResidentTable::new(vec![init], 0)?;
+    assert_eq!(master.layer(3).unwrap().resident_experts(), vec![0, 1, 2]);
+    assert_eq!(master.pools_without_free_slots(), [(3, key)].into());
+    assert!(master.reserve_dest_bundle(3, key)?.is_none());
+
+    let (init, _) = make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+    let mut master = MasterResidentTable::new(vec![init], 2)?;
+    let compact = SwapPoolKey { width_class: WidthClass::Compact(std::num::NonZeroUsize::new(4).unwrap()), ..key };
+    assert!(master.reserve_dest_bundle(3, compact)?.is_none());
+    let first = master.reserve_dest_bundle(3, key)?.unwrap();
+    assert_eq!((first.fc1_local, first.fc2_local), (2, 2));
+    master.release_unused_bundle(3, first)?;
+    assert_eq!(master.reserve_dest_bundle(3, key)?.unwrap().fc2_local, 1);
+    assert_eq!(master.reserve_dest_bundle(3, key)?, Some(first));
+    Ok(())
 }
 
 struct MockPullTicket {
@@ -3225,7 +3273,7 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     // rejects `evict_expert == 1` as not resident when fence 1 completes).
     let tmp_bundle = coord
         .master
-        .reserve_dest_bundle(3, fq4)?
+        .reserve_dest_bundle(3, fq4.uniform())?
         .expect("second k_stage slot must be free");
     coord.master.commit_swap(3, 6, 1, tmp_bundle, &coord.epochs)?;
     assert!(!coord.master().layer(3).unwrap().is_resident(1));
@@ -3268,7 +3316,7 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     // Clear the transient `commit_swap` failure condition (restore expert 1 as resident).
     let restore_bundle = coord
         .master
-        .reserve_dest_bundle(3, fq4)?
+        .reserve_dest_bundle(3, fq4.uniform())?
         .expect("retired expert 1 slot must be free");
     coord.master.commit_swap(3, 1, 6, restore_bundle, &coord.epochs)?;
     assert!(coord.master().layer(3).unwrap().is_resident(1));

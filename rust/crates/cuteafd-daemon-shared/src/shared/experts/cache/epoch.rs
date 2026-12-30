@@ -16,7 +16,7 @@
 //!      `AbortingRepack` and holds the slot + destination bundle until the repack fence is
 //!      proven complete (or permanently `Quarantined` if event query/drain fails!).
 
-use super::policy::{ExpertCodePair, LayerPolicySpec};
+use super::policy::{ExpertCodePair, LayerPolicySpec, SwapPoolKey, WidthClass};
 use crate::shared::experts::exl3::execution::validate_slot_layer;
 use crate::shared::experts::pull::Ticket;
 use anyhow::{ensure, Context, Result};
@@ -466,6 +466,16 @@ impl StagingAllocator {
     }
 }
 
+/// Each class is a FIFO subsequence of the tier queue. Uniform layers always
+/// take the front. A local keeps its class through cancellation and retirement.
+fn first_matching_slot(
+    free: &VecDeque<usize>,
+    widths: &[WidthClass],
+    class: WidthClass,
+) -> Option<usize> {
+    free.iter().position(|&local| widths[local] == class)
+}
+
 /// Complete host-side descriptor & bitset table for one swappable partial layer.
 #[derive(Debug)]
 pub struct LayerResidentState {
@@ -473,7 +483,11 @@ pub struct LayerResidentState {
     pub layout: V41Exl3Residency,
     pub gated: bool,
     pub descriptor_bits: u32,
-    pub expert_codes: Vec<ExpertCodePair>,
+    expert_keys: Vec<SwapPoolKey>,
+    // Stable after startup since every swap preserves the count per key.
+    active_pools: BTreeSet<SwapPoolKey>,
+    fc1_widths: Vec<Vec<WidthClass>>,
+    fc2_widths: Vec<Vec<WidthClass>>,
     /// Complete host `descriptor_map[3 * E]` (`i32`), identical to the device layout.
     pub descriptor_map: Vec<i32>,
     /// Complete host `resident_bitset[ceil(E / 64)]` (`u64`), identical to the device layout.
@@ -544,34 +558,18 @@ impl LayerResidentState {
         self.layout.tiers.iter().position(|&t| t == marker as usize)
     }
 
-    /// Planar `(fc1_marker, fc2_marker)` groups that have both an allocated RTX tier pair AND at
-    /// least one resident expert (and free or evictable capacity) so swapping is legal.
-    pub fn swappable_codes(&self) -> BTreeSet<ExpertCodePair> {
-        let mut resident_by_codes = BTreeMap::<ExpertCodePair, usize>::new();
-        for eid in 0..self.layout.experts {
-            if self.is_resident(eid) {
-                *resident_by_codes.entry(self.expert_codes[eid]).or_default() += 1;
-            }
-        }
-        let mut out = BTreeSet::new();
-        for (codes, count) in resident_by_codes {
-            if count == 0 {
-                continue;
-            }
-            let Some(t1) = self.tier_index_for_marker(codes.fc1_marker) else {
-                continue;
-            };
-            let Some(t2) = self.tier_index_for_marker(codes.fc2_marker) else {
-                continue;
-            };
-            // Must have at least 1 cold expert with the same codes and room for k_stage (>= 1 free or > 0 resident).
-            let has_cold = (0..self.layout.experts)
-                .any(|eid| !self.is_resident(eid) && self.expert_codes[eid] == codes);
-            if has_cold && self.fc1_caps[t1] > 1 && self.fc2_caps[t2] > 1 {
-                out.insert(codes);
-            }
-        }
-        out
+    /// Both projections must have a matching destination before either is popped.
+    fn available_slots(&self, key: SwapPoolKey) -> Option<[(usize, usize); 2]> {
+        let t1 = self.tier_index_for_marker(key.codes.fc1_marker)?;
+        let t2 = self.tier_index_for_marker(key.codes.fc2_marker)?;
+        let p1 = first_matching_slot(&self.fc1_free[t1], &self.fc1_widths[t1], key.width_class)?;
+        let p2 = first_matching_slot(&self.fc2_free[t2], &self.fc2_widths[t2], key.width_class)?;
+        Some([(t1, p1), (t2, p2)])
+    }
+
+    fn fits(&self, bundle: SlotBundle, class: WidthClass) -> bool {
+        self.fc1_widths[bundle.fc1_tier].get(bundle.fc1_local) == Some(&class)
+            && self.fc2_widths[bundle.fc2_tier].get(bundle.fc2_local) == Some(&class)
     }
 
     fn set_expert_bundle(&mut self, expert_id: usize, bundle: Option<SlotBundle>) {
@@ -709,7 +707,10 @@ impl MasterResidentTable {
                 layout: init.layout,
                 gated: init.gated,
                 descriptor_bits,
-                expert_codes: init.expert_codes,
+                expert_keys: init.expert_codes.into_iter().map(ExpertCodePair::uniform).collect(),
+                active_pools: BTreeSet::new(),
+                fc1_widths: fc1_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
+                fc2_widths: fc2_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
                 descriptor_map: init.descriptor_map,
                 resident_bitset: init.resident_bitset,
                 fc1_free: vec![VecDeque::new(); num_tiers],
@@ -728,13 +729,13 @@ impl MasterResidentTable {
                 state.fc1_caps.iter().map(|&c| vec![false; c]).collect();
             let mut used_fc2: Vec<Vec<bool>> =
                 state.fc2_caps.iter().map(|&c| vec![false; c]).collect();
-            let mut resident_by_codes = BTreeMap::<ExpertCodePair, Vec<usize>>::new();
+            let mut resident_by_key = BTreeMap::<SwapPoolKey, Vec<usize>>::new();
             for eid in 0..e {
                 if let Some(bundle) = state.decode_bundle(eid)? {
                     used_fc1[bundle.fc1_tier][bundle.fc1_local] = true;
                     used_fc2[bundle.fc2_tier][bundle.fc2_local] = true;
-                    resident_by_codes
-                        .entry(state.expert_codes[eid])
+                    resident_by_key
+                        .entry(state.expert_keys[eid])
                         .or_default()
                         .push(eid);
                 }
@@ -753,30 +754,24 @@ impl MasterResidentTable {
                     }
                 }
             }
-            if k_stage > 0 {
-                for (codes, mut residents) in resident_by_codes {
-                    let Some(t1) = state.tier_index_for_marker(codes.fc1_marker) else {
-                        continue;
-                    };
-                    let Some(t2) = state.tier_index_for_marker(codes.fc2_marker) else {
-                        continue;
-                    };
-                    // Only carve k_stage slack when there are cold experts to swap with AND >1 resident.
-                    let has_cold = (0..e)
-                        .any(|eid| !state.is_resident(eid) && state.expert_codes[eid] == codes);
-                    if !has_cold || residents.len() <= 1 {
-                        continue;
-                    }
-                    residents.sort_unstable();
-                    let need_fc1 = k_stage.saturating_sub(state.fc1_free[t1].len());
-                    let need_fc2 = k_stage.saturating_sub(state.fc2_free[t2].len());
-                    let unmap = need_fc1.max(need_fc2).min(residents.len() - 1);
-                    for eid in residents.into_iter().rev().take(unmap) {
-                        if let Some(bundle) = state.decode_bundle(eid)? {
-                            state.set_expert_bundle(eid, None);
-                            state.fc1_free[bundle.fc1_tier].push_back(bundle.fc1_local);
-                            state.fc2_free[bundle.fc2_tier].push_back(bundle.fc2_local);
-                        }
+            for (key, residents) in resident_by_key {
+                let Some(t1) = state.tier_index_for_marker(key.codes.fc1_marker) else { continue };
+                let Some(t2) = state.tier_index_for_marker(key.codes.fc2_marker) else { continue };
+                if !(0..e).any(|eid| !state.is_resident(eid) && state.expert_keys[eid] == key) {
+                    continue;
+                }
+                // Uniform layers keep their existing shared-tier slack and stall accounting.
+                if state.fc1_caps[t1] > 1 && state.fc2_caps[t2] > 1 {
+                    state.active_pools.insert(key);
+                }
+                let need_fc1 = k_stage.saturating_sub(state.fc1_free[t1].len());
+                let need_fc2 = k_stage.saturating_sub(state.fc2_free[t2].len());
+                let unmap = need_fc1.max(need_fc2).min(residents.len() - 1);
+                for eid in residents.into_iter().rev().take(unmap) {
+                    if let Some(bundle) = state.decode_bundle(eid)? {
+                        state.set_expert_bundle(eid, None);
+                        state.fc1_free[bundle.fc1_tier].push_back(bundle.fc1_local);
+                        state.fc2_free[bundle.fc2_tier].push_back(bundle.fc2_local);
                     }
                 }
             }
@@ -820,55 +815,44 @@ impl MasterResidentTable {
             .map(|l| LayerPolicySpec {
                 layer_id: l.layer_id,
                 total_experts: l.layout.experts,
-                expert_codes: l.expert_codes.clone(),
+                expert_pools: l.expert_keys.iter()
+                    .map(|key| l.active_pools.get(key).copied())
+                    .collect(),
                 initial_resident: l.resident_experts(),
-                swappable_codes: l.swappable_codes(),
             })
             .collect()
     }
 
-    /// Set of `(layer_id, codes)` pools that currently have zero free destination slots
+    /// Set of `(layer_id, pool)` pools that currently have zero free destination slots
     /// (because all `k_stage` slack slots are either reserved in flight or awaiting epoch retirement).
-    pub fn pools_without_free_slots(&self) -> BTreeSet<(usize, ExpertCodePair)> {
+    pub fn pools_without_free_slots(&self) -> BTreeSet<(usize, SwapPoolKey)> {
         let mut blocked = BTreeSet::new();
         for (&layer_id, layer) in &self.layers {
-            for codes in layer.swappable_codes() {
-                let has_free = layer
-                    .tier_index_for_marker(codes.fc1_marker)
-                    .zip(layer.tier_index_for_marker(codes.fc2_marker))
-                    .is_some_and(|(t1, t2)| {
-                        !layer.fc1_free[t1].is_empty() && !layer.fc2_free[t2].is_empty()
-                    });
-                if !has_free {
-                    blocked.insert((layer_id, codes));
+            for &key in &layer.active_pools {
+                if layer.available_slots(key).is_none() {
+                    blocked.insert((layer_id, key));
                 }
             }
         }
         blocked
     }
 
-    /// Pop a free physical `(fc1_local, fc2_local)` destination bundle for `(layer_id, codes)`.
+    /// Pop a free physical `(fc1_local, fc2_local)` destination bundle for `(layer_id, pool)`.
     /// Returns `None` if either pool currently has no free slots (`k_stage` stall).
     pub fn reserve_dest_bundle(
         &mut self,
         layer_id: usize,
-        codes: ExpertCodePair,
+        key: SwapPoolKey,
     ) -> Result<Option<SlotBundle>> {
         let layer = self
             .layers
             .get_mut(&layer_id)
             .with_context(|| format!("unknown online layer {layer_id}"))?;
-        let Some(fc1_tier) = layer.tier_index_for_marker(codes.fc1_marker) else {
+        let Some([(fc1_tier, p1), (fc2_tier, p2)]) = layer.available_slots(key) else {
             return Ok(None);
         };
-        let Some(fc2_tier) = layer.tier_index_for_marker(codes.fc2_marker) else {
-            return Ok(None);
-        };
-        if layer.fc1_free[fc1_tier].is_empty() || layer.fc2_free[fc2_tier].is_empty() {
-            return Ok(None);
-        }
-        let fc1_local = layer.fc1_free[fc1_tier].pop_front().unwrap();
-        let fc2_local = layer.fc2_free[fc2_tier].pop_front().unwrap();
+        let fc1_local = layer.fc1_free[fc1_tier].remove(p1).unwrap();
+        let fc2_local = layer.fc2_free[fc2_tier].remove(p2).unwrap();
         Ok(Some(SlotBundle {
             fc1_tier,
             fc1_local,
@@ -931,17 +915,22 @@ impl MasterResidentTable {
             .decode_bundle(evict_expert)?
             .with_context(|| format!("layer {layer_id} evict_expert {evict_expert} is not resident"))?;
         ensure!(
-            layer.expert_codes[promote_expert] == layer.expert_codes[evict_expert],
-            "layer {layer_id} planar code mismatch between promote {promote_expert} and evict {evict_expert}"
+            layer.expert_keys[promote_expert] == layer.expert_keys[evict_expert],
+            "layer {layer_id} planar code mismatch or width mismatch between promote {promote_expert} and evict {evict_expert}"
         );
         ensure!(
-            layer.tier_index_for_marker(layer.expert_codes[promote_expert].fc1_marker)
+            layer.tier_index_for_marker(layer.expert_keys[promote_expert].codes.fc1_marker)
                 == Some(new_bundle.fc1_tier)
-                && layer.tier_index_for_marker(layer.expert_codes[promote_expert].fc2_marker)
+                && layer.tier_index_for_marker(layer.expert_keys[promote_expert].codes.fc2_marker)
                     == Some(new_bundle.fc2_tier),
             "layer {layer_id} destination bundle {new_bundle:?} tier disagrees with expert {promote_expert} codes"
         );
 
+        let class = layer.expert_keys[promote_expert].width_class;
+        ensure!(
+            layer.fits(new_bundle, class) && layer.fits(evicted_bundle, class),
+            "layer {layer_id} destination or victim slot disagrees with width {class:?}"
+        );
         let saved_desc = layer.descriptor_map.clone();
         let saved_bits = layer.resident_bitset.clone();
         layer.set_expert_bundle(evict_expert, None);
@@ -1006,4 +995,34 @@ impl MasterResidentTable {
             .map(|l| l.descriptor_map_bytes() + l.bitset_bytes())
             .sum()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn width_matching_is_atomic_across_permuted_projection_slots() -> Result<()> {
+    let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+    let codes = init.expert_codes[0];
+    let small = WidthClass::Compact(std::num::NonZeroUsize::new(4).unwrap());
+    let large = WidthClass::Compact(std::num::NonZeroUsize::new(8).unwrap());
+    let key = SwapPoolKey { codes, width_class: small };
+    let mut master = MasterResidentTable::new(vec![init], 2)?;
+    let layer = master.layers.get_mut(&3).unwrap();
+    // Both FIFOs start [2, 1]. Only FC1 has a small slot.
+    layer.fc1_widths[0] = vec![small, small, large];
+    layer.fc2_widths[0] = vec![small, large, large];
+    layer.expert_keys.fill(key);
+    layer.active_pools = [key].into();
+    assert_eq!(master.pools_without_free_slots(), [(3, key)].into());
+    assert!(master.reserve_dest_bundle(3, key)?.is_none());
+    master.layers.get_mut(&3).unwrap().fc2_widths[0][2] = small;
+    assert!(master.pools_without_free_slots().is_empty());
+    let dst = master.reserve_dest_bundle(3, key)?.unwrap();
+    assert_eq!((dst.fc1_local, dst.fc2_local), (1, 2));
+    let tracker = ReaderEpochTracker::new(1)?;
+    let wrong = SlotBundle { fc2_local: 1, ..dst };
+    assert!(master.commit_swap(3, 4, 0, wrong, &tracker).is_err());
+    assert_eq!(master.global_epoch(), SwapEpoch(0));
+    master.release_unused_bundle(3, dst)?;
+    assert_eq!(master.reserve_dest_bundle(3, key)?, Some(dst));
+    Ok(())
 }
