@@ -641,6 +641,15 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
         "CUTEAFD_WIP_MIMO_AOT": "ON",
         "CUTEAFD_WIP_EXPERT_FAMILIES": "glmf:fp8;mimo:fp8",
     }
+    v41 = {"CUTEAFD_WIP_V41_AOT": "ON", "CUTEAFD_WIP_EXPERT_FAMILIES": "v41:exl3-k2p53-mul1"}
+    mul1 = "CUTEAFD_WIP_V41_MUL1_A8_DECODE"
+    for role in ("coordinator", "expert"):
+        default = _eval_wip_native_key(src, role, v41)
+        assert default == _eval_wip_native_key(src, role, {**v41, mul1: "OFF"})
+        enabled = _eval_wip_native_key(src, role, {**v41, mul1: "ON"})
+        fitq_only = _eval_wip_native_key(src, role, {**v41, "CUTEAFD_WIP_FITQ_A8_DECODE": "v41_fitq"})
+        assert len({default, enabled, fitq_only}) == 3
+
     nano = {"CUTEAFD_WIP_EXPERT_FAMILIES": "nemochonk_nano:mxfp4"}
     normal = _eval_wip_native_key(src, "expert", nano)
     assert normal == _eval_wip_native_key(src, "expert", {**nano, "CUTEAFD_WIP_NANO_REPLY": "OFF"})
@@ -1914,3 +1923,44 @@ if __name__ == "__main__":
         assert ev == "uncacheable", det
         assert _parse_kv(prog)["hits"] == "0", prog
         assert manifest["spawned"] is True and manifest["worker_uncacheable"] == 1, manifest
+
+
+def test_wip_v41_mul1_decode_slot_and_docker_forwarding():
+    wip = (ROOT / "wip.sh").read_text()
+    builder = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    flag = "CUTEAFD_WIP_V41_MUL1_A8_DECODE"
+    arg = flag + "=${" + flag + "-OFF}"
+    assert f'-e "{arg}"' in wip
+    assert f"-e '{arg}'" in wip.split('build_command="docker exec', 1)[1].splitlines()[0]
+    assert 'v41_mul1_a8_decode="${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}"' in builder
+    assert '-DCUTEAFD_V41_MUL1_A8_DECODE="$v41_mul1_a8_decode"' in builder
+    inputs = wip.split("wip_print_build_key_inputs() {", 1)[1].split("\n}", 1)[0]
+    key_line, = (line for line in inputs.splitlines() if flag in line)
+    for value in (None, "OFF", "ON"):
+        env = minimal_env()
+        env.pop(flag, None)
+        if value is not None:
+            env[flag] = value
+        output = subprocess.check_output(["bash", "-eu", "-c", key_line], env=env, text=True)
+        assert output == (f"{flag}=ON\n" if value == "ON" else "")
+
+
+@pytest.mark.parametrize("value,exl3,reason", [
+    ("", "ON", "must be ON or OFF"),
+    ("on", "ON", "must be ON or OFF"),
+    ("ON", "OFF", "requires EXL3 AOT"),
+])
+def test_wip_v41_mul1_decode_validation(value, exl3, reason):
+    # Run both guards in isolation, before any build, cache lookup or SSH.
+    flag = "CUTEAFD_WIP_V41_MUL1_A8_DECODE"
+    for file, marker in (("wip.sh", 'case "${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}"'),
+                         ("scripts/build/build-wip-artifacts.sh", 'exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"')):
+        source = (ROOT / file).read_text()
+        start = source.index(marker)
+        guard = source[start:source.index("\nesac", start) + 5]
+        result = subprocess.run(
+            ["bash", "-eu", "-c", 'release_die() { echo "$1" >&2; exit 2; }\n' + guard],
+            env=minimal_env({flag: value, "CUTEAFD_WIP_EXL3_AOT": exl3}), capture_output=True, text=True,
+        )
+        assert result.returncode == 2
+        assert flag in result.stderr and reason in result.stderr
