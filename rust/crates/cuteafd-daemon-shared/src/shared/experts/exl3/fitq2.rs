@@ -766,6 +766,7 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
             },
             fitq_ws_a8_bound: Default::default(),
             fitq_ws_a8_shared_suh: Default::default(),
+            layer_wide: p.layer_wide.clone(),
         });
     }
     ensure!(
@@ -1457,11 +1458,11 @@ mod tests {
 
     /// `#1571` regression test across BOTH gated and ungated partial-residency FITQ 2.0 layers,
     /// via BOTH direct mount AND SparkNest push:
-    /// - Resident experts sharing one `sign_in` while uncached slots are zeroed pass
-    ///   `fitq_ws_a8_one_suh`, `fitq_ws_a8_bound`, and `accum_shift` (including when expert 0
-    ///   is cold/zeroed).
-    /// - Two *resident* experts with differing `sign_in` records still fail closed with the
-    ///   `one-SUH` error.
+    /// - Experts sharing one `sign_in` while uncached slots are zeroed pass `fitq_ws_a8_one_suh`,
+    ///   `fitq_ws_a8_bound`, and `accum_shift`. With a cold expert 0, row 0 of the input-sign
+    ///   tables, which the programs read for every route, still holds the layer's signs (#1645).
+    /// - The bound and shift are those of the complete layer, whichever experts are resident.
+    /// - An expert with its own `sign_in` record fails closed, resident or cold.
     #[test]
     fn partial_residency_fitq_ws_a8_checks_mounted_and_pushed_gated_and_ungated() -> Result<()> {
         use super::super::fitq_ws_a8;
@@ -1488,11 +1489,12 @@ mod tests {
         let (hidden, top_k) = (256usize, 2usize);
 
         for gated in [true, false] {
-            for (selected, ragged) in [
-                (&[0usize, 1][..], false),
-                (&[1usize, 3][..], false), // expert 0 cold/zeroed
-                (&[0usize, 1][..], true),  // two resident experts disagree
-                (&[1usize, 3][..], true),  // expert 0 cold, resident 1 vs 3 disagree
+            for (selected, own_sign) in [
+                (&[0usize, 1][..], None),
+                (&[1usize, 3][..], None),    // expert 0 cold
+                (&[0usize, 1][..], Some(1)), // two resident experts disagree
+                (&[1usize, 3][..], Some(3)), // expert 0 cold, resident 1 vs 3 disagree
+                (&[1usize, 3][..], Some(2)), // only a cold expert disagrees
             ] {
                 let dir = tempfile::tempdir_in(fixture.directory())?;
                 let d = dir.path();
@@ -1503,14 +1505,13 @@ mod tests {
                     ("L1.e2.d", hidden, 1, 0),
                     ("L1.e3.d", hidden, 1, 0),
                 ];
-                let bad_expert = selected[1];
-                if ragged {
-                    signs.push(("L1.ragged.in", hidden, 1, 0));
+                if own_sign.is_some() {
+                    signs.push(("L1.own.in", hidden, 1, 0));
                 }
                 let mut linears = Vec::new();
                 for e in 0..4usize {
                     let code = if e % 2 == 0 { "fq4" } else { "fq6" };
-                    let sign_in = if ragged && e == bad_expert { "L1.ragged.in" } else { "L1.in" };
+                    let sign_in = if own_sign == Some(e) { "L1.own.in" } else { "L1.in" };
                     let down_sign = format!("L1.e{e}.d");
                     if gated {
                         linears.push(lin(&format!("layers.1.experts.{e}.gate_proj.weight"), 1, "gate", [256, hidden], code, sign_in, 0));
@@ -1531,26 +1532,50 @@ mod tests {
                     selected,
                 )?;
                 assert!(plan.is_partial_residency());
+                // Cold expert 2 has the largest FC2 row scales of the layer.
+                let largest = &plan.layer_wide.as_ref().unwrap().fc2_scales[2].1;
+                std::os::unix::fs::FileExt::write_all_at(
+                    &std::fs::OpenOptions::new().write(true).open(d.join(&largest.shard))?,
+                    &1e4f32.to_le_bytes().repeat(hidden),
+                    largest.byte_offset,
+                )?;
+                let whole = plan_routed_layer_staging(&view, "layers.1", 1, 0, false, true, ExpertTileOrder::InputMajor)?;
+                assert!(whole.layer_wide.is_none());
+                let whole_layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &whole)?;
+                let bytes = rank_arena_layout(device.id, "fitq2", &[&whole])?.bytes();
+                let whole = mount_fitq2_layers(device, &view, vec![(whole, whole_layout)], 4096, bytes + 4096)?;
+                let whole_bound = whole[0].fitq_ws_a8_bound(&library, hidden)?;
+                let whole_row_0 = |name: &str| -> Result<Vec<u16>> {
+                    Ok(whole[0].read_suh_table(&library, name)?[..hidden].to_vec())
+                };
                 let residency = || residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &plan);
 
-                let expected_first = selected[0];
-                let expected_proj = if gated { "gate" } else { "up" };
                 let check = |weights: &Exl3Weights<'_>, how: &str| -> Result<(f64, i32)> {
+                    let how = format!("{how} gated={gated} selected={selected:?} own_sign={own_sign:?}");
                     match weights.fitq_ws_a8_one_suh(&library, hidden, gated, false) {
-                        Ok(()) => ensure!(!ragged, "{how} gated={gated} selected={selected:?}: ragged resident SUH bound"),
+                        Ok(()) => ensure!(own_sign.is_none(), "{how}: experts with different sign_in records bound"),
                         Err(error) => {
                             let msg = format!("{error:#}");
                             ensure!(
-                                ragged
-                                    && msg.contains(&format!("{expected_proj} SUH row {bad_expert} differs from {expected_proj} row {expected_first}"))
-                                    && msg.contains("sign_in")
+                                own_sign.is_some()
+                                    && msg.contains("name different sign_in records")
                                     && msg.contains("EXL3_PREFILL=exact"),
-                                "{how} gated={gated} selected={selected:?}: unexpected error {msg}"
+                                "{how}: unexpected error {msg}"
                             );
                         }
                     }
-                    let bound = weights.fitq_ws_a8_bound(&library, hidden).with_context(|| how.to_owned())?;
-                    ensure!(bound > 0.0, "{how}: FC2 bound must be positive");
+                    if own_sign.is_none() {
+                        for name in if gated { &["gate_suh", "up_suh"][..] } else { &["up_suh"] } {
+                            ensure!(weights.read_suh_table(&library, name)?[..hidden] == whole_row_0(name)?,
+                                "{how}: {name} row 0 is not the layer's input-sign row");
+                        }
+                    }
+                    if selected[0] != 0 {
+                        ensure!(weights.read_suh_table(&library, "down_svh")?[..hidden].iter().all(|&half| half == 0),
+                            "{how}: only the input signs of cold expert 0 are filled");
+                    }
+                    let bound = weights.fitq_ws_a8_bound(&library, hidden).with_context(|| how.clone())?;
+                    ensure!(bound > 0.0 && bound == whole_bound, "{how}: bound {bound} of the complete layer {whole_bound}");
                     Ok((bound, fitq_ws_a8::accum_shift(plan.local_intermediate, top_k, bound)?))
                 };
 
@@ -1606,7 +1631,7 @@ mod tests {
                     budget,
                     Some(ready),
                 )?;
-                assert_eq!(check(&pushed[0], "push")?, by_mount, "gated={gated} selected={selected:?} ragged={ragged}");
+                assert_eq!(check(&pushed[0], "push")?, by_mount, "gated={gated} selected={selected:?} own_sign={own_sign:?}");
             }
         }
         Ok(())

@@ -178,9 +178,11 @@ impl<'a> Fitq2RoutedSigns<'a> {
                                 .hidden
                                 .checked_mul(2)
                                 .context("FITQ partial sign row overflow")?;
-                            selected
-                                .iter()
-                                .map(|&e| {
+                            let row_0 = (name != "down_svh" && layer.fills_input_sign_row_0()).then_some(0);
+                            row_0
+                                .into_iter()
+                                .chain(selected.iter().copied())
+                                .map(|e| {
                                     let start = e * row;
                                     start..start + row
                                 })

@@ -718,10 +718,12 @@ impl Fitq2Stager {
                 if selected.binary_search(&expert).is_ok() {
                     continue;
                 }
-                if plan.gated {
-                    sink.zero_view("gate_suh", expert * hidden_row, hidden_row)?;
+                if expert > 0 || !plan.fills_input_sign_row_0() {
+                    if plan.gated {
+                        sink.zero_view("gate_suh", expert * hidden_row, hidden_row)?;
+                    }
+                    sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
                 }
-                sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
                 sink.zero_view("down_svh", expert * hidden_row, hidden_row)?;
                 sink.zero_view("intermediate_rotations", expert * inter_row, inter_row)?;
             }
