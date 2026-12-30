@@ -463,6 +463,8 @@ impl<'a> OnlineStepDriver<'a> {
                 swaps_matured = t.swaps_matured,
                 swap_hits_gained = t.swap_hits_gained,
                 swap_hits_lost = t.swap_hits_lost,
+                hysteresis = self.coordinator.policy().effective_hysteresis(),
+                hold_ms = self.coordinator.policy().effective_hold_ns() / 1_000_000,
                 ready_commits_pending = t.ready_commits_pending,
                 pull_failed_link = t.pull_failed_link,
                 pull_failed_starved = t.pull_failed_starved,

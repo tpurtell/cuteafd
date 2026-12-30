@@ -4,8 +4,8 @@
 //! `scripts/dev/expert_cache_replay.py`:
 //! - Dual-timescale EWMA over distinct-wave appearances (`tau_short = 5s`, `tau_long = 60s`,
 //!   `short_weight = 0.65`).
-//! - Multiplicative hysteresis margin (`1.35`, with bounded adaptive throttle up to `2.5` when
-//!   link failures or low swap utility occur) + minimum residency hold (`2.0s`).
+//! - Multiplicative hysteresis margin (`1.35`) + minimum residency hold (`2.0s`), both raised by the
+//!   net-benefit throttle (up to `2.5` and `4.0s`) while matured swaps are not worth their transfer.
 //! - Per-layer fixed slot quota (`SLOT_ABI_VERSION = 1`, `<= 511` local slots/layer, zero
 //!   `b12x` / SparkInfer ABI changes) with exact planar `(fc1_marker, fc2_marker)` pool matching.
 //! - Strictly deterministic tie-breaking (`f64::total_cmp` + `(layer_id, expert_id)`).
@@ -31,13 +31,14 @@ pub struct OnlinePolicyConfig {
     pub tau_short_ns: u64,
     /// Long EWMA time constant (nanoseconds). Default: `60_000_000_000` (60.0 s).
     pub tau_long_ns: u64,
-    /// Blend weight on `ema_short` (`score = w * ema_short + (1 - w) * ema_long`). Default: `0.65`.
+    /// Blend weight on the short average, both averages taken as rates. Default: `0.65`.
     pub short_weight: f64,
     /// Base hysteresis ratio `promote_score > evict_score * hysteresis`. Default: `1.35`.
     pub base_hysteresis: f64,
     /// Upper bound on adaptive hysteresis throttle. Default: `2.50`.
     pub max_hysteresis: f64,
-    /// Minimum residency hold duration before an expert becomes eligible for eviction. Default: `2.0 s`.
+    /// Minimum residency hold duration before an expert becomes eligible for eviction. Default: `2.0 s`;
+    /// the throttle raises it up to twice this.
     pub min_hold_ns: u64,
     /// Per-expert retry cooldown after `Failed(Link)` / `Failed(Starved)` / `Failed(Stalled)`. Default: `5.0 s`.
     pub retry_cooldown_ns: u64,
@@ -45,6 +46,10 @@ pub struct OnlinePolicyConfig {
     pub min_cold_score: f64,
     /// How long a committed swap is watched before its worth is counted. Default: `4.0 s`.
     pub swap_eval_ns: u64,
+    /// Matured swaps per throttle decision. Default: `4`.
+    pub throttle_min_swaps: u64,
+    /// Hits a swap has to gain beyond those it loses to pay for its transfer. Default: `1.0`.
+    pub break_even_hits: f64,
     /// Shortest time between two decisions. A decision reads and scores every expert, so it costs the same
     /// however few swaps come out of it. Default: `0` (every tick); [`super::OnlineStepDriver`] sets 20 ms.
     pub decide_every_ns: u64,
@@ -68,6 +73,8 @@ impl Default for OnlinePolicyConfig {
             retry_cooldown_ns: 5_000_000_000,
             min_cold_score: 1e-6,
             swap_eval_ns: 4_000_000_000,
+            throttle_min_swaps: 4,
+            break_even_hits: 1.0,
             decide_every_ns: 0,
             max_in_flight: DEFAULT_PULL_STAGING_SLOTS,
             max_swaps_per_step: DEFAULT_PULL_STAGING_SLOTS,
@@ -155,7 +162,8 @@ struct ExpertTrack {
     resident: bool,
     in_flight: bool,
     retiring: bool,
-    hold_until_ns: u64,
+    /// When a swap brought it onto the card; `None` for experts of the startup fill.
+    installed_ns: Option<u64>,
     cooldown_until_ns: u64,
 }
 
@@ -172,6 +180,11 @@ struct LayerTrack {
 pub struct AdaptivePerLayerPolicy {
     config: OnlinePolicyConfig,
     effective_hysteresis: f64,
+    effective_hold_ns: f64,
+    /// Hits gained and lost of the swaps matured since the last throttle decision, and their number.
+    throttle: (u64, u64, u64),
+    /// The first observed wave: the averages have seen nothing before it.
+    first_observed_ns: Option<u64>,
     layers: BTreeMap<usize, LayerTrack>,
     /// Committed swaps still watched, oldest first; the hits are the experts' counts at the commit.
     watched: VecDeque<SwapValue>,
@@ -213,7 +226,7 @@ impl AdaptivePerLayerPolicy {
                     retiring: false,
                     // Startup resident experts start immediately eligible for replacement once
                     // real workload signal arrives (so startup blind fill adapts quickly).
-                    hold_until_ns: start_ns,
+                    installed_ns: None,
                     cooldown_until_ns: 0,
                 })
                 .collect();
@@ -236,6 +249,9 @@ impl AdaptivePerLayerPolicy {
         }
         Ok(Self {
             effective_hysteresis: config.base_hysteresis,
+            effective_hold_ns: config.min_hold_ns as f64,
+            throttle: (0, 0, 0),
+            first_observed_ns: None,
             config,
             layers,
             watched: VecDeque::new(),
@@ -255,11 +271,31 @@ impl AdaptivePerLayerPolicy {
         self.effective_hysteresis
     }
 
-    /// Adjust the effective hysteresis ratio within `[base_hysteresis, max_hysteresis]`.
-    pub fn set_effective_hysteresis(&mut self, value: f64) {
-        if value.is_finite() {
-            self.effective_hysteresis =
-                value.clamp(self.config.base_hysteresis, self.config.max_hysteresis);
+    pub fn effective_hold_ns(&self) -> u64 {
+        self.effective_hold_ns as u64
+    }
+
+    /// The net-benefit throttle of `scripts/dev/expert_cache_replay.py`: every
+    /// [`OnlinePolicyConfig::throttle_min_swaps`] matured swaps, compare the hits they gained with
+    /// those they lost plus the break-even, and make swaps rarer (< 1.10) or freer (>= 1.35).
+    fn throttle(&mut self, swap: &SwapValue) {
+        let (gained, lost, swaps) = &mut self.throttle;
+        *gained += swap.hits_gained;
+        *lost += swap.hits_lost;
+        *swaps += 1;
+        if *swaps < self.config.throttle_min_swaps {
+            return;
+        }
+        let cost = *lost as f64 + *swaps as f64 * self.config.break_even_hits;
+        let ratio = *gained as f64 / cost.max(1.0);
+        self.throttle = (0, 0, 0);
+        let (base, hold) = (self.config.base_hysteresis, self.config.min_hold_ns as f64);
+        if ratio < 1.10 {
+            self.effective_hysteresis = (self.effective_hysteresis * 1.40).min(self.config.max_hysteresis);
+            self.effective_hold_ns = (self.effective_hold_ns * 1.25).min(hold * 2.0);
+        } else if ratio >= 1.35 {
+            self.effective_hysteresis = (self.effective_hysteresis * 0.90).max(base);
+            self.effective_hold_ns = (self.effective_hold_ns * 0.95).max(hold);
         }
     }
 
@@ -285,6 +321,9 @@ impl AdaptivePerLayerPolicy {
             layer.last_update_ns = now_ns;
         }
         layer.total_waves = layer.total_waves.saturating_add(wave_delta);
+        if !distinct_counts.is_empty() {
+            self.first_observed_ns.get_or_insert(now_ns);
+        }
         for &(eid, count) in distinct_counts {
             if let Some(track) = layer.experts.get_mut(eid) {
                 let inc = count as f64;
@@ -295,16 +334,31 @@ impl AdaptivePerLayerPolicy {
         }
     }
 
-    #[inline]
-    fn score(&self, track: &ExpertTrack) -> f64 {
+    /// What one decayed count of the short and of the long average adds to a score. A decayed count at a
+    /// constant rate grows with its time constant, so each is divided by the time it has effectively
+    /// seen: the blend is then one of rates (waves per second), as in the replay simulator. The decay since
+    /// the layer's last update is part of the weights, so layers seen at different times compare.
+    fn weights(&self, layer: &LayerTrack, now_ns: u64) -> (f64, f64) {
+        let first = self.first_observed_ns.unwrap_or(now_ns);
+        let elapsed = now_ns.saturating_sub(first).max(1_000_000) as f64;
+        let stale = now_ns.saturating_sub(layer.last_update_ns) as f64;
+        let weight = |share: f64, tau_ns: u64| {
+            let tau = tau_ns as f64;
+            share * (-stale / tau).exp() / (tau * 1e-9 * (1.0 - (-elapsed / tau).exp()))
+        };
         let w = self.config.short_weight;
-        w * track.ema_short + (1.0 - w) * track.ema_long
+        (weight(w, self.config.tau_short_ns), weight(1.0 - w, self.config.tau_long_ns))
     }
 
-    /// Current blended Arm 3 score for `(layer_id, expert_id)`.
+    #[inline]
+    fn score((short, long): (f64, f64), track: &ExpertTrack) -> f64 {
+        short * track.ema_short + long * track.ema_long
+    }
+
+    /// Blended Arm 3 score of `(layer_id, expert_id)`, in waves per second, at the layer's last update.
     pub fn expert_score(&self, layer_id: usize, expert_id: usize) -> Option<f64> {
-        let track = self.layers.get(&layer_id)?.experts.get(expert_id)?;
-        Some(self.score(track))
+        let layer = self.layers.get(&layer_id)?;
+        Some(Self::score(self.weights(layer, layer.last_update_ns), layer.experts.get(expert_id)?))
     }
 
     /// Select up to `budget` deterministic swaps across all swappable layers.
@@ -313,7 +367,7 @@ impl AdaptivePerLayerPolicy {
     /// - Every candidate matches exact planar `(fc1_marker, fc2_marker)` pool compatibility.
     /// - Neither `promote_expert` nor `evict_expert` is currently `in_flight` or `retiring`.
     /// - `promote_expert` is outside retry cooldown and exceeds `evict_score * effective_hysteresis`.
-    /// - `evict_expert` has passed `hold_until_ns`.
+    /// - `evict_expert` has been on the card for the effective hold time.
     /// - At most one candidate per `(layer_id, codes)` per call so victims never collide.
     /// - Strictly deterministic ordering via `f64::total_cmp` + `(layer_id, promote_expert, evict_expert)`.
     pub fn select_swaps(
@@ -338,11 +392,13 @@ impl AdaptivePerLayerPolicy {
         }
         let hyst = self.effective_hysteresis;
         let min_cold = self.config.min_cold_score;
+        let hold_ns = self.effective_hold_ns();
         let mut candidates = Vec::new();
         // Per code pair of the layer: the best expert to promote and the worst resident one.
         let mut pools: Vec<(Option<(usize, f64)>, Option<(usize, f64)>)> = Vec::new();
 
         for (&layer_id, layer) in &self.layers {
+            let weights = self.weights(layer, now_ns);
             pools.clear();
             pools.resize(layer.pools.len(), (None, None));
             for (eid, track) in layer.experts.iter().enumerate() {
@@ -350,9 +406,9 @@ impl AdaptivePerLayerPolicy {
                 if track.in_flight || track.retiring {
                     continue;
                 }
-                let s = self.score(track);
+                let s = Self::score(weights, track);
                 if track.resident {
-                    if now_ns < track.hold_until_ns {
+                    if track.installed_ns.is_some_and(|at| now_ns.saturating_sub(at) < hold_ns) {
                         continue;
                     }
                     // Lowest score; tie-break: the higher expert_id is evicted first.
@@ -433,7 +489,7 @@ impl AdaptivePerLayerPolicy {
                 p.resident = true;
                 p.in_flight = false;
                 p.retiring = false;
-                p.hold_until_ns = now_ns.saturating_add(self.config.min_hold_ns);
+                p.installed_ns = Some(now_ns);
             }
             if let Some(v) = layer.experts.get_mut(evict_expert) {
                 v.resident = false;
@@ -452,7 +508,7 @@ impl AdaptivePerLayerPolicy {
         }
     }
 
-    /// The swaps whose watch time ended, with what each was worth.
+    /// The swaps whose watch time ended, with what each was worth. They drive the throttle.
     pub fn mature_swaps(&mut self, now_ns: u64) -> Vec<SwapValue> {
         let mut matured = Vec::new();
         while let Some(&swap) = self.watched.front() {
@@ -461,11 +517,13 @@ impl AdaptivePerLayerPolicy {
             }
             self.watched.pop_front();
             let count = |eid: usize| self.layers.get(&swap.layer_id).and_then(|l| l.experts.get(eid)).map_or(0, |e| e.appearances);
-            matured.push(SwapValue {
+            let value = SwapValue {
                 hits_gained: count(swap.promote_expert) - swap.hits_gained,
                 hits_lost: count(swap.evict_expert) - swap.hits_lost,
                 ..swap
-            });
+            };
+            self.throttle(&value);
+            matured.push(value);
         }
         matured
     }
@@ -539,6 +597,42 @@ mod value_tests {
         let value = SwapValue { layer_id: 0, promote_expert: 2, evict_expert: 1, committed_ns: S, hits_gained: 3, hits_lost: 1 };
         assert_eq!(p.mature_swaps(5 * S), [value]);
         assert!(p.mature_swaps(9 * S).is_empty(), "each swap is counted once");
+    }
+
+    #[test]
+    fn a_constant_rate_scores_as_that_rate_and_the_short_average_has_its_weight() {
+        let mut p = policy(OnlinePolicyConfig::default(), 3, 1);
+        // Expert 0 at 100 waves/s throughout, expert 1 at 100/s until it stops, expert 2 at 100/s from then on.
+        let mut tick = |p: &mut AdaptivePerLayerPolicy, i: u64, busy: usize| p.observe_layer(0, i * S / 10, 10, &[(0, 10), (busy, 10)]);
+        for i in 0..3000 { tick(&mut p, i, 1); }
+        assert!((p.expert_score(0, 0).unwrap() - 100.0).abs() < 2.0, "{:?}", p.expert_score(0, 0));
+        // After 5 s = one short time constant: 0.65 * (1 - 1/e) + 0.35 * (1 - e^(-1/12)) = 0.44 of the rate has moved.
+        // Raw counts moved 0.16 of it.
+        for i in 3000..3050 { tick(&mut p, i, 2); }
+        let share = p.expert_score(0, 2).unwrap() / p.expert_score(0, 0).unwrap();
+        assert!((share - 0.44).abs() < 0.02, "{share}");
+    }
+
+    #[test]
+    fn swaps_that_gain_nothing_become_rarer_and_good_ones_free_again() {
+        let mut p = policy(OnlinePolicyConfig { throttle_min_swaps: 2, ..Default::default() }, 4, 2);
+        let (mut now, mut hot, mut cold) = (S, 1, 2);
+        let mut swaps = |p: &mut AdaptivePerLayerPolicy, gained, lost| {
+            for _ in 0..2 {
+                p.commit_swap(0, cold, hot, now, false);
+                p.observe_layer(0, now, 9, &[(cold, gained), (hot, lost)]);
+                (hot, cold) = (cold, hot);
+                now += 4 * S;
+                p.mature_swaps(now);
+            }
+            (p.effective_hysteresis(), p.effective_hold_ns())
+        };
+        assert_eq!(swaps(&mut p, 9, 9), (1.35 * 1.40, 2_500_000_000), "as many hits lost as gained");
+        assert_eq!(swaps(&mut p, 12, 9).0, 1.35 * 1.40, "1.2 after the break-even: no change");
+        for _ in 0..9 { swaps(&mut p, 9, 9); }
+        assert_eq!(swaps(&mut p, 9, 9), (2.5, 4_000_000_000), "bounded");
+        for _ in 0..19 { swaps(&mut p, 40, 9); }
+        assert_eq!(swaps(&mut p, 40, 9), (1.35, 2_000_000_000));
     }
 
     #[test]
