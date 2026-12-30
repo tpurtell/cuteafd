@@ -131,11 +131,12 @@ impl<'a, P: VerificationTarget<'a>, C: DraftChain<'a>> LaneCommit for Commit<'_,
 async fn retire_completed<M: round_failure::RoundMember, F: std::future::Future<Output = Result<()>>>(
     active: &RefCell<&mut [Option<M>]>, slots: impl IntoIterator<Item = usize>, lane: usize, round_id: u64,
     mut release: impl FnMut(M) -> F,
-) {
+) -> Result<()> {
     for slot in slots {
         let request = active.borrow_mut()[slot].take().unwrap();
         let request_id = request.id();
         if let Err(error) = release(request).await {
+            if error.is::<lanes::UnprovenDrain>() { return Err(error); }
             tracing::error!(lane, request_id, %error,
                 "independent lane request release failed; the serve loop continues");
         } else {
@@ -143,6 +144,7 @@ async fn retire_completed<M: round_failure::RoundMember, F: std::future::Future<
                 "independent lane request retired");
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,6 +154,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
     prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>,
 ) -> Result<()> {
     let lane = lease.index();
+    let library = pass.graph_library()?;
     // K=2 bounds our two simultaneously in-flight decode/prefill operations.
     // Their live cycles protect all possible launches: no free before kernels
     // finish, and no donor update can change an executable a live lane may use.
@@ -165,6 +168,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
         let mut round_id = 0u64;
         loop {
             if lease.stopping() { return Ok(()); }
+            lanes::check_drain(library, Ok(()))?;
             // This lane has completed all of its own GPU/transport work. Retire
             // only its requests; the peer need not stop or migrate survivors.
             let retired: Vec<_> = active.borrow().iter().enumerate().filter_map(|(slot, entry)|
@@ -172,7 +176,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                     .map(|_| slot)).collect();
             if !retired.is_empty() { control.retired(); }
             retire_completed(active, retired, lane, round_id,
-                |request| retire(lane, request, requests, prefixes, draft)).await;
+                |request| retire(lane, request, requests, prefixes, draft)).await?;
             // Admission and prefill rounds run between lane sets: both lanes stop.
             let members: Vec<_> = {
                 let active = active.borrow();
@@ -444,16 +448,12 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                     "native independent lane round");
                 Ok(())
             }.await;
-            let stopped_capture = pass.set_route_capture(false);
-            let discarded = if let Some(batch) = &mut batch {
-                // Successful commits relinquish ownership. Failed execution or
-                // commit must drain/discard this lane before the outer reset.
-                pass.discard(batch)
-            } else { Ok(()) };
-            // Still attempt both cleanups. A failed discard must prevent
-            // reconnect even if the original failure named one request.
-            let operation = lanes::after_cleanup(operation, stopped_capture);
-            lanes::after_cleanup(operation, discarded)?;
+            let operation = lanes::check_drain(library, operation);
+            super::finish_decode_pass(operation, || {
+                let stopped_capture = pass.set_route_capture(false);
+                let discarded = batch.as_mut().map_or(Ok(()), |batch| pass.discard(batch));
+                lanes::after_cleanup(stopped_capture, discarded)
+            })?;
             // Commit/discard settled this lane's host state; its graphs complete
             // by event on every stream they launched on (no host drain here).
             graph_cycles.complete()?;
@@ -505,8 +505,10 @@ async fn retire<'a, C: DraftChain<'a>>(lane: usize, mut request: Active<'a>, req
             Ok(())
         }.await;
         if let Err(error) = retained {
+            if error.is::<lanes::UnprovenDrain>() { return Err(error); }
             if let Err(cleanup) = prefixes.borrow_mut().abort_retain(lane, &mut requests.borrow_mut(),
                 draft.borrow_mut().as_deref_mut()) {
+                if cleanup.is::<lanes::UnprovenDrain>() { return lanes::after_cleanup(Err(error), Err(cleanup)); }
                 tracing::error!(%cleanup, "draining failed independent snapshot");
             }
             tracing::warn!(%error, "completed request prefix was not retained");
@@ -755,7 +757,7 @@ mod tests {
             let id = request.id();
             released.push(id);
             std::future::ready(if id == 1 { Err(anyhow::anyhow!("injected release failure")) } else { Ok(()) })
-        }));
+        })).unwrap();
         assert_eq!(released, [1, 2], "cleanup continues after a per-request error");
         assert!(active[0].is_none() && active[1].is_none());
         assert!(!active[2].as_ref().unwrap().failed, "peer lane survives");

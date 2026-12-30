@@ -18,6 +18,7 @@ use super::prefix::{draft_id, keyed, ImageKeys, V41Cache as PrefixCache, Snapsho
 use super::console;
 use crate::shared::loop_abort::LoopAbort;
 use crate::shared::qwen::scheduler::Prompt;
+use crate::shared::serve::lanes;
 
 #[cfg(test)]
 pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
@@ -197,7 +198,10 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
         let retained = request.next_after_commit.as_ref().context("finished request has no retained logits")
             .and_then(|next| prefixes.retain(requests, draft.as_deref_mut(), SnapshotKind::Turn,
                 &keyed(&request.image_keys, &request.tokens), request.image_keys.spans(), next, request.lease, id));
-        if let Err(error) = retained { tracing::warn!(%error, "completed request prefix was not retained"); }
+        if let Err(error) = retained {
+            if error.is::<lanes::UnprovenDrain>() { return Err(error); }
+            tracing::warn!(%error, "completed request prefix was not retained");
+        }
     }
     // Release both owners even if one cleanup reports an error.
     let target = requests.release_if_present(request.lease);
@@ -534,11 +538,12 @@ impl<'a, C: DraftChain<'a>> Ledger for V41Ledger<'_, 'a, '_, '_, '_, C> {
         request.stalled = false;
         let ended = request.end(InferenceFinishReason::Length)
             .and_then(|()| retire_request(request, self.requests, self.prefixes, self.draft.as_deref_mut()));
-        if let Err(error) = ended { self.fail(error); }
+        if let Err(error) = ended { self.fail(error); return; }
         // Return the units to the pool now (the cache releases a retired request's units).
         if let Err(error) = self.prefixes.tick(self.requests, self.draft.as_deref_mut()) { self.fail(error); }
     }
     fn grow(&mut self, index: usize, pages: usize) -> bool {
+        if self.error.is_some() { return false; }
         let slot = self.slots()[index];
         let lease = self.active[slot].as_ref().unwrap().lease;
         match self.prefixes.extend(self.requests, self.draft.as_deref_mut(), lease, pages * UNIT_TOKENS) {
@@ -880,6 +885,7 @@ struct Round<'r, 'w, 'a, P: ServingTarget<'w, 'a>> {
     prefixes: &'r mut PrefixCache<'a>,
     times: &'r mut super::prefill_target::V41PrefillTimes,
     active: &'r mut [Option<Active<'a>>],
+    fatal_admission: &'r mut Option<mpsc::UnboundedSender<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>>,
     /// `--decode-share 0`: whole prompts (`run_to_end`), never interleaved.
     whole: bool,
     /// Shared paired-RTX turn offered between prefill chunks/units.
@@ -949,6 +955,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
                 let draft_request = draft_id(&self.draft, id);
                 if let Err(error) = self.prefixes.retain(self.requests, self.draft.as_deref_mut(), SnapshotKind::Prompt,
                     image_keys.tokens(), image_keys.spans(), &scores, lease, draft_request) {
+                    if error.is::<lanes::UnprovenDrain>() { return Err(error); }
                     tracing::warn!(%error, "prompt prefix was not retained");
                 }
             }
@@ -988,6 +995,10 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
     fn fail(&mut self, waiting: Waiting<'a>, error: anyhow::Error) -> Result<()> {
         let Waiting { prepared, id, lease, mut ticket, .. } = waiting;
         let events = &prepared.job.events;
+        if error.is::<lanes::UnprovenDrain>() || self.lib.is_quarantined_after_failed_drain() {
+            *self.fatal_admission = Some(events.clone());
+            return Err(error);
+        }
         if error.downcast_ref::<super::ScoringDone>().is_some() {
             ticket.finishing();
             ticket.done(0);
@@ -1134,6 +1145,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let mut prefills = finish_startup::<QueuedPrompt<'a, P::Suffix>>(&args.decode_share, ready)?;
     let result = crate::shared::api::run_scheduler(|| {
     loop {
+        lanes::check_drain(lib, Ok(()))?;
         let has_live_active = active
             .iter()
             .flatten()
@@ -1176,7 +1188,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         {
             let mut releaser = round_failure::RetireAdapter { requests: &mut *requests,
                 prefixes: &mut prefixes, draft: draft.as_deref_mut() };
-            let report = round_failure::retire_done(&mut active, &mut releaser);
+            let report = round_failure::retire_done(&mut active, &mut releaser)?;
             // Both retire paths still retire closed requests: the predicate now
             // lives in `round_failure::RoundMember::is_done`, so nothing done may
             // remain after the pass.
@@ -1375,7 +1387,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 };
                 Ok((hit, restore, resume))
             })();
-            let (hit, restore, resume) = match admitted {
+            let (hit, restore, resume) = match lanes::check_drain(lib, admitted) {
                 Ok(value) => value,
                 Err(error) if error.is::<crate::shared::serve::lanes::UnprovenDrain>() => {
                     // Keep the binding and its lease pinned. Notify after both
@@ -1481,11 +1493,15 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             let mut round = Round { lib, args, runtime, first: &mut *first, first_transport: &mut *first_transport,
                 second_transport: second_transport.as_deref_mut(), requests: &mut *requests, prefill: &mut *prefill_slots,
                 draft: draft.as_deref_mut(), prefixes: &mut prefixes, times: &mut times, active: &mut active, whole,
-                turn: &turn };
+                turn: &turn, fatal_admission: &mut fatal_admission };
             // The packed pass runs inside the round's timed window: its time is owed too,
             // while each unit's own `turn.offer()` wait for a co-resident sidecar is excluded.
             let finished = prefills.round_with(turn.prefill_excluded(), &mut round, prepare_round::<P>,
-                |round, entry| queue::chunk(round, entry))?;
+                |round, entry| {
+                    lanes::check_drain(lib, Ok(()))?;
+                    let chunk = queue::chunk(round, entry);
+                    lanes::check_drain(lib, chunk)
+                })?;
             let mut round_error: Option<anyhow::Error> = None;
             for (entry, result) in finished {
                 if let Err(error) = result {
@@ -1609,9 +1625,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     // every active RemoteArena engine BEFORE draining/waking client requests so pending RDMA ops
     // abort cleanly and `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) is
     // strictly emitted before clients observe terminal completion.
-    let quarantine = lib.is_quarantined_after_failed_drain()
-        || result.as_ref().is_err_and(|e| e.is::<crate::shared::serve::lanes::UnprovenDrain>());
-    if quarantine { lib.quarantine_module_after_failed_drain(); }
+    let mut result = lanes::check_drain(lib, result);
+    let quarantine = lib.is_quarantined_after_failed_drain();
     let terminal_reason = match &result {
         Err(error) => Some(cuteafd_transport::health::failure_reason().unwrap_or_else(|| {
             let reason = format!("scheduler stopped: {error:#}");
@@ -1635,14 +1650,20 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     } else {
         let mut releaser = round_failure::RetireAdapter { requests: &mut *requests,
             prefixes: &mut prefixes, draft: draft.as_deref_mut() };
-        let report = round_failure::drain_on_exit(&mut active, &mut releaser, &message);
-        if report.retired + report.errors > 0 {
-            tracing::warn!(retired = report.retired, errors = report.errors, "serve loop stopped; drained active members");
+        match round_failure::drain_on_exit(&mut active, &mut releaser, &message) {
+            Ok(report) if report.retired + report.errors > 0 => {
+                tracing::warn!(retired = report.retired, errors = report.errors, "serve loop stopped; drained active members");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                result = lanes::check_drain(lib, lanes::after_cleanup(result, Err(error)));
+                for member in active.iter_mut().flatten() { member.console_retire(); }
+            }
         }
     }
     admitted.extend(media_ready.drain(..).map(admission::Leased::into_admitted));
     let mut release = |lease, id| {
-        if !quarantine { round_failure::release_admission(requests, draft.as_deref_mut(), lease, id); }
+        if !lib.is_quarantined_after_failed_drain() { round_failure::release_admission(requests, draft.as_deref_mut(), lease, id); }
     };
     round_failure::drain_admissions(&mut admitted, &message, &mut release);
     media.stop(&mut release);
@@ -2549,7 +2570,8 @@ async fn execute_logits<'a>(lib: &'a NativeLibrary, pass: &mut TargetPass<'_, 'a
         logits.stream.copy_d2h(&mut bytes, logits.logits)?;
         ScoreRows::new(VOCAB, bytes)
     }.await;
-    pass.set_route_capture(false);
+    let result = lanes::check_drain(lib, result);
+    if !lib.is_quarantined_after_failed_drain() { pass.set_route_capture(false); }
     result
 }
 
@@ -2766,6 +2788,15 @@ pub(super) fn record_v41_constrained_round(
     }
 }
 
+/// A failed abort leaves commit writes outstanding. In that case even
+/// resetting capture or discarding private proposals would reuse live state.
+fn finish_decode_pass(operation: Result<()>, cleanup: impl FnOnce() -> Result<()>) -> Result<()> {
+    if operation.as_ref().is_err_and(|error| error.is::<lanes::UnprovenDrain>()) {
+        return operation;
+    }
+    lanes::after_cleanup(operation, cleanup())
+}
+
 fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
     lane: usize, pass: &mut TargetPass<'w, 'a>, requests: &mut Requests<'a>,
     transport: &mut NativeTp4Wave<'a>, active: &mut [Option<Active<'a>>],
@@ -2833,82 +2864,32 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative)?);
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
-    let batch_id = batch.as_ref().unwrap().cache()?.identity();
-    if let Some((round, raw_all_masks_none, raw_forced)) = sampling_round {
-        pass.set_capture(capture);
-        let next = runtime.block_on(execute_sampled_rows(pass, requests,
-            batch.as_mut().unwrap(), transport, &round));
-        pass.set_route_capture(false);
-        // Reuse the shared tail below by re-entering the same control flow.
-        let next = match next {
-            Ok(next) => next,
-            Err(error) => {
-                if let Some(batch) = &mut batch { pass.discard(batch)?; }
-                return Err(error);
-            }
-        };
-        let verified_us = started.elapsed().as_micros() as u64 - prepared_us;
-        let (accepted, emitted, emissions, accepted_inputs, _, _) = commit_lane(lib, lane, pass, requests,
-            active, members, &inputs, &mut batch, &next, draft.as_deref_mut(), 0,
-            Some(&round), retain_enabled, false)?;
-        let live = console::live();
-        // A loop abort can cut a round's emission short: count only what was
-        // actually emitted, not the accepted-but-unemitted tail.
-        let before: Vec<usize> = members.iter()
-            .map(|&slot| active[slot].as_ref().map_or(0, |r| r.generated)).collect();
-        for (&slot, tokens) in members.iter().zip(&emissions) {
-            let request = active[slot].as_mut().unwrap();
-            if let Err(error) = request.emit(tokens) {
-                request.failed = !request.job.events.is_closed();
-                let _ = request.job.events.send(Err(format!("{error:#}").into()));
-                request.finished = true;
-            }
-        }
-        let mut emissions = emissions;
-        for (tokens, (&slot, &before)) in emissions.iter_mut().zip(members.iter().zip(&before)) {
-            tokens.truncate(active[slot].as_ref().map_or(0, |r| r.generated).saturating_sub(before));
-        }
-        let tally = console::Tally::new(proposal, &inputs, &accepted_inputs, &emissions, live);
-        tally.usage(members.iter().map(|&slot| active[slot].as_ref().and_then(|r| r.job.usage.as_ref())));
-        let layer_us = pass.captured_layer_us();
-        observe_lane_round(draft.as_deref_mut(), active, members, &inputs, &accepted_inputs, &emissions,
-            || lane_timing(lane, started, draft_us, verified_us, &seeds));
-        record_v41_constrained_round(lane, active, members, &inputs, &emissions, &shaped, &round_meta,
-            &raw_all_masks_none, &raw_forced);
-        if let Some(live) = live {
-            live.push(console_round(tally, lane, false, started, draft_us, prepare_us, verified_us,
-                &layer_us, pass.captured_ffn_split(), active, members, &inputs, Some(&round)));
-        }
-        tracing::debug!(target: "cuteafd::timing", speculative,
-            requests=members.len(), lane0=if lane == 0 { members.len() } else { 0 },
-            lane1=if lane == 1 { members.len() } else { 0 },
-            proposed=inputs.iter().map(|r| r.len()-1).sum::<usize>(), accepted, emitted,
-            draft_us, prepare_us, verify_us=started.elapsed().as_micros() as u64 - prepared_us,
-            total_us=started.elapsed().as_micros() as u64, "native scheduler round");
-        return Ok(());
-    }
-    // Compact greedy runs checked argmax on the device and never downloads
-    // logits; only `CpuFallback` downloads logits for host selection and
-    // increments `cpu_fallback_rounds` (with zero device rows).
-    sampling_stats::record_logits_path(path);
-    let next = runtime.block_on(execute_logits(
-        lib,
-        pass,
-        requests,
-        &mut batch,
-        transport,
-        capture,
-        path == RoundSamplingPath::CompactGreedy,
-    ));
-    let executed_us = started.elapsed().as_micros() as u64;
     let result = (|| -> Result<()> {
-        let next = next?;
+        let batch_id = batch.as_ref().unwrap().cache()?.identity();
+        let round = sampling_round.as_ref().map(|(round, ..)| round);
+        let next = if let Some(round) = round {
+            pass.set_capture(capture);
+            let next = runtime.block_on(execute_sampled_rows(pass, requests,
+                batch.as_mut().unwrap(), transport, round));
+            let next = lanes::check_drain(lib, next);
+            if !lib.is_quarantined_after_failed_drain() { pass.set_route_capture(false); }
+            next?
+        } else {
+            // Compact greedy runs checked argmax; only CpuFallback downloads logits.
+            sampling_stats::record_logits_path(path);
+            runtime.block_on(execute_logits(lib, pass, requests, &mut batch, transport, capture,
+                path == RoundSamplingPath::CompactGreedy))?
+        };
+        let verify_us = started.elapsed().as_micros() as u64 - prepared_us;
         tracing::debug!(target: "cuteafd::cost_model", batch=batch_id, lane,
             requests=members.len(), rows=inputs.iter().map(Vec::len).sum::<usize>(),
-            prepared_us, verify_us=executed_us-prepared_us, "verification round cost");
-        let (accepted, emitted, emissions, accepted_inputs, raw_all_masks_none, raw_forced) = commit_lane(lib, lane, pass, requests,
-            active, members, &inputs, &mut batch, &next, draft.as_deref_mut(),
-            executed_us-prepared_us, None, retain_enabled, want_forced_trace)?;
+            prepared_us, verify_us, "verification round cost");
+        let (accepted, emitted, emissions, accepted_inputs, cpu_masks, cpu_forced) = commit_lane(lib, lane,
+            pass, requests, active, members, &inputs, &mut batch, &next, draft.as_deref_mut(),
+            if round.is_some() { 0 } else { verify_us }, round, retain_enabled,
+            round.is_none() && want_forced_trace)?;
+        let (raw_all_masks_none, raw_forced) = sampling_round.as_ref()
+            .map(|(_, masks, forced)| (masks, forced)).unwrap_or((&cpu_masks, &cpu_forced));
         let live = console::live();
         // A loop abort can cut a round's emission short: count only what was
         // actually emitted, not the accepted-but-unemitted tail.
@@ -2930,26 +2911,25 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         tally.usage(members.iter().map(|&slot| active[slot].as_ref().and_then(|r| r.job.usage.as_ref())));
         let layer_us = pass.captured_layer_us();
         observe_lane_round(draft.as_deref_mut(), active, members, &inputs, &accepted_inputs, &emissions,
-            || lane_timing(lane, started, draft_us, executed_us - prepared_us, &seeds));
+            || lane_timing(lane, started, draft_us, verify_us, &seeds));
         record_v41_constrained_round(lane, active, members, &inputs, &emissions, &shaped, &round_meta,
-            &raw_all_masks_none, &raw_forced);
+            raw_all_masks_none, raw_forced);
         if let Some(live) = live {
-            live.push(console_round(tally, lane, false, started, draft_us, prepare_us, executed_us - prepared_us,
-                &layer_us, pass.captured_ffn_split(), active, members, &inputs, None));
+            live.push(console_round(tally, lane, false, started, draft_us, prepare_us, verify_us,
+                &layer_us, pass.captured_ffn_split(), active, members, &inputs, round));
         }
         tracing::debug!(target: "cuteafd::timing", speculative,
             requests=members.len(), lane0=if lane == 0 { members.len() } else { 0 },
             lane1=if lane == 1 { members.len() } else { 0 },
             proposed=inputs.iter().map(|r| r.len()-1).sum::<usize>(), accepted, emitted,
-            draft_us, prepare_us, verify_us=executed_us-prepared_us,
+            draft_us, prepare_us, verify_us,
             total_us=started.elapsed().as_micros() as u64, "native scheduler round");
         Ok(())
     })();
-    if result.is_err() {
-        // The sole execution future has returned before discarding private state.
-        if let Some(batch) = &mut batch { pass.discard(batch)?; }
-    }
-    result
+    // Both sampled and logits commits relinquish the batch on success. A
+    // request-local rejection still leaves a Ready pass to discard.
+    let result = lanes::check_drain(lib, result);
+    finish_decode_pass(result, || batch.as_mut().map_or(Ok(()), |batch| pass.discard(batch)))
 }
 
 /// Sample one unconstrained stochastic request's verification rows.
@@ -3602,6 +3582,20 @@ mod sampling_tests {
     use super::*;
     use crate::families::deepseek_v41::v41_native_serve::scores::{ROW_BYTES, VOCAB};
 
+    #[test]
+    fn single_lane_discard_failure_requires_quarantine() {
+        use crate::shared::serve::RequestFailure;
+        let rejected = || Err(RequestFailure::new(12, "commit rejected").into());
+        let mut discarded = false;
+        let retry = finish_decode_pass(rejected(), || { discarded = true; Ok(()) }).unwrap_err();
+        assert!(discarded && retry.is::<RequestFailure>() && !retry.is::<lanes::UnprovenDrain>());
+        let failed = finish_decode_pass(rejected(), || anyhow::bail!("discard failed")).unwrap_err();
+        assert!(failed.is::<lanes::UnprovenDrain>() && failed.is::<RequestFailure>());
+        assert!(format!("{failed:#}").contains("discard failed"));
+        let fatal = finish_decode_pass(Err(failed), || panic!("discard after failed abort")).unwrap_err();
+        assert!(fatal.is::<lanes::UnprovenDrain>());
+    }
+
     /// 29 active on lane 0, 31 on lane 1 and 3 prompts queued on lane 0. Balancing
     /// before counting the queued prompts gave [30, 30] + 3 = [33, 30], one past
     /// the 32-member lane, and the lane guard shed a live stream (#2661).
@@ -3774,9 +3768,15 @@ mod sampling_tests {
     fn lane_rounds_trace_their_console_times_and_context() {
         let source = include_str!("scheduler.rs");
         let code = source.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
-        assert_eq!(code.matches("|| lane_timing(lane, started, draft_us, ").count(), 2);
-        assert!(code.contains("|| lane_timing(lane, started, draft_us, verified_us, &seeds)"));
-        assert!(code.contains("|| lane_timing(lane, started, draft_us, executed_us - prepared_us, &seeds)"));
+        // Both serial verification paths feed one commit, trace and console tail.
+        let single = code.split_once("fn single_lane_round<").unwrap().1
+            .split_once("\n}\n").unwrap().0;
+        let measured = single.find("let verify_us = started.elapsed().as_micros() as u64 - prepared_us;").unwrap();
+        assert!(single.find("execute_sampled_rows(").unwrap() < measured);
+        assert!(single.find("execute_logits(").unwrap() < measured);
+        let tail = &single[measured..];
+        assert_eq!(tail.matches("|| lane_timing(lane, started, draft_us, verify_us, &seeds)").count(), 1);
+        assert!(tail.contains("console_round(tally, lane, false, started, draft_us, prepare_us, verify_us,"));
         let lanes = include_str!("scheduler/independent.rs");
         assert!(lanes.contains("|| lane_timing(lane, started, draft_us, verify_us, &drafting)"));
         let timing = lane_timing(1, Instant::now(), 1500, 7000, &[(4, 11, 8192, 64), (5, 12, 131072, 64)]);

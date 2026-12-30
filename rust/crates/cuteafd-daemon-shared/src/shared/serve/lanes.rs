@@ -164,6 +164,25 @@ pub trait LaneCommit {
 #[error("device or transport drainage could not be established")]
 pub struct UnprovenDrain;
 
+fn mark_unproven(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<UnprovenDrain>() { error } else { error.context(UnprovenDrain) }
+}
+
+/// Reconcile typed lane failures with lower-level stream owners, which can
+/// latch the library and return an ordinary error. Do this before any recovery
+/// or publication, even when the enclosing operation appears to have succeeded.
+pub fn check_drain<T>(library: &cuteafd_ffi::NativeLibrary, result: Result<T>) -> Result<T> {
+    if !library.is_quarantined_after_failed_drain()
+        && !result.as_ref().is_err_and(|error| error.is::<UnprovenDrain>()) {
+        return result;
+    }
+    library.quarantine_module_after_failed_drain();
+    Err(match result {
+        Err(error) => mark_unproven(error),
+        Ok(_) => UnprovenDrain.into(),
+    })
+}
+
 /// Keep the original error downcastable, including when the failed operation
 /// was request-local. Check for UnprovenDrain before any narrower recovery.
 pub fn after_cleanup(operation: Result<()>, cleanup: Result<()>) -> Result<()> {
@@ -172,7 +191,7 @@ pub fn after_cleanup(operation: Result<()>, cleanup: Result<()>) -> Result<()> {
         Ok(()) => cleanup,
         Err(error) => error.context(format!("cleanup failed: {cleanup:#}")),
     };
-    Err(error.context(UnprovenDrain))
+    Err(mark_unproven(error))
 }
 
 /// Begin, wait (yielding to peer lanes) and publish one commit. Failure drains
@@ -336,15 +355,25 @@ mod tests {
 
     #[test]
     fn failed_commit_drain_survives_another_lanes_round_error() {
-        let mut late = Fake { fail_publish: true, fail_drain: true, ..Fake::default() };
-        let error = block_on(LaneSet::default().join(
-            async { anyhow::bail!("peer verify failed") }, commit(&mut late),
-        )).unwrap_err();
-        assert!(error.is::<UnprovenDrain>());
-        assert_eq!(error.root_cause().to_string(), "publish failed");
-        assert!(format!("{error:#}").contains("abort failed"));
-        assert!(format!("{error:#}").contains("peer verify failed"));
-        assert_eq!(late.log, ["begin", "publish", "abort"]);
+        for first in [false, true] {
+            for local in [false, true] {
+                let mut late = Fake { fail_publish: true, fail_drain: true, ..Fake::default() };
+                let peer = async {
+                    if local { return Err(super::super::RequestFailure::new(42, "peer verify failed").into()); }
+                    anyhow::bail!("peer verify failed")
+                };
+                let set = LaneSet::default();
+                let joined = if first { block_on(set.join(commit(&mut late), peer)) }
+                    else { block_on(set.join(peer, commit(&mut late))) };
+                let error = after_cleanup(joined, Err(anyhow::anyhow!("second cleanup failed"))).unwrap_err();
+                assert!(error.is::<UnprovenDrain>());
+                assert_eq!(format!("{error:#}").matches(&UnprovenDrain.to_string()).count(), 1);
+                assert_eq!(error.root_cause().to_string(), "publish failed");
+                assert!(format!("{error:#}").contains("abort failed"));
+                assert!(format!("{error:#}").contains("peer verify failed"));
+                assert_eq!(late.log, ["begin", "publish", "abort"]);
+            }
+        }
     }
 
     #[test]

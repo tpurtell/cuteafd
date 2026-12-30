@@ -321,6 +321,7 @@ impl<'a> BackboneCache<'a> {
         if let Err(error) = &result {
             // Ring/carry writes may still be in flight: page quarantine alone cannot make
             // the request slot safe to reuse. Require process restart, not a cold retry.
+            self.prefix_stream.library.quarantine_module_after_failed_drain();
             self.poison(&anyhow::anyhow!("V4.1 prefix copy drain failed; restart required: {error:#}"));
         }
         result
@@ -548,6 +549,7 @@ mod rollback_tests {
             fixture.configure_pack(&lib, 0, 1)?;
             let lease = bank.begin_request(0, 7)?;
             assert!(bank.prefix_drain().is_err());
+            assert!(lib.is_quarantined_after_failed_drain());
             assert!(bank.poisoned.get());
             assert!(bank.bind_sources(lease, [&[], &[], &[], &[]], [0; 4]).is_err());
             assert!(bank.begin_request(0, 8).is_err(), "queued second request cannot reuse the slot");

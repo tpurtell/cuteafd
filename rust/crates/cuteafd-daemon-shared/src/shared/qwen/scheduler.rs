@@ -3036,18 +3036,15 @@ fn shutdown_kv_tier<'a, 'g, B: Backend<'a>>(
     let Some(tier) = kv_tier else {
         return Ok(());
     };
+    lanes::check_drain(engine.library(), Ok(()))?;
     for cap in deferred_captures.drain(..) {
-        let _ = engine.cancel(&cap.placement);
-        let _ = cache.release(family, cap.placement.units());
+        lanes::check_drain(engine.library(), engine.cancel(&cap.placement))?;
+        lanes::check_drain(engine.library(), cache.release(family, cap.placement.units()).map_err(Into::into))?;
     }
     let mut remaining = Vec::with_capacity(in_flight_restores.len());
-    for (conv_id, pending) in std::mem::take(in_flight_restores) {
-        let _ = pending.ready.job().job.events.send(Err(NativeFailure::Worker(
-            "scheduler shutting down during KV tier restore".into(),
-        )));
-        accepted_events.retire(&pending.ready.job().job.events);
-        let _ = engine.cancel(&pending.placement);
-        remaining.push((conv_id, pending.card_pages));
+    for (&conv_id, pending) in in_flight_restores.iter_mut() {
+        lanes::check_drain(engine.library(), engine.cancel(&pending.placement))?;
+        remaining.push((conv_id, std::mem::take(&mut pending.card_pages)));
     }
     let report = tier
         .shutdown(cache, family, remaining)
@@ -3064,6 +3061,15 @@ fn shutdown_kv_tier<'a, 'g, B: Backend<'a>>(
             report.driver_timed_out_non_quiescent,
             report.pending_cleanup_remaining
         );
+    }
+    // On a shutdown failure the outer terminal path owns these notifications,
+    // after the module and tier have been quarantined.
+    lanes::check_drain(engine.library(), Ok(()))?;
+    for pending in std::mem::take(in_flight_restores).into_values() {
+        let _ = pending.ready.job().job.events.send(Err(NativeFailure::Worker(
+            "scheduler shutting down during KV tier restore".into(),
+        )));
+        accepted_events.retire(&pending.ready.job().job.events);
     }
     Ok(())
 }
@@ -3257,6 +3263,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let (family, cache, selector) = gpu_owners.parts_mut();
         let run_result = crate::shared::api::run_scheduler(|| {
     loop {
+        lanes::check_drain(engine.library(), Ok(()))?;
         if elastic_stop_signal
             .as_ref()
             .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire))
@@ -4287,7 +4294,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let prefilled = prefilled.and_then(|()| {
                     engine.require_live().inspect_err(|_| p.failure = PrefillFailure::FailedPass)
                 });
-                if let Err(error) = prefilled {
+                if let Err(error) = lanes::check_drain(engine.library(), prefilled) {
+                    if error.is::<lanes::UnprovenDrain>() { return Err(error); }
                     let _sidecar = if p.failure == PrefillFailure::Cancelled {
                         crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?
                     } else {
@@ -4721,6 +4729,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         } else {
             None
         };
+        lanes::check_drain(engine.library(), Ok(()))?;
         if active.is_empty() {
             if let (Some(tier), Some(event)) = (kv_tier.as_mut(), decode_step_fence.take()) {
                 tier.retire_gpu_step(event);
@@ -4739,6 +4748,10 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let round_res = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
                     &mut lane, &mut active, &mut shared, selector, cache, family, &mut free_slots, &mut trace,
                     &mut accepted_events, cycle, admitted_any || resumed_from_stalled)));
+                let round_res = lanes::check_drain(engine.library(), round_res);
+                if round_res.as_ref().is_err_and(|error| error.is::<lanes::UnprovenDrain>()) {
+                    return round_res.map(drop);
+                }
                 if let (Some(tier), Some(event)) = (kv_tier.as_mut(), decode_step_fence.take()) {
                     tier.retire_gpu_step(event);
                 }
@@ -4751,6 +4764,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 (cycle, finished)
             }
         };
+        lanes::check_drain(engine.library(), Ok(()))?;
         if let (Some(tier), Some(event)) = (kv_tier.as_mut(), decode_step_fence.take()) {
             tier.retire_gpu_step(event);
         }
@@ -4886,36 +4900,33 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         engine.on_active_requests_changed(active.len() + stalled.len() + prefills.len());
     }
         });
-        // Review #5381 I14: quiesce & shut down KV tier DMA strictly BEFORE destroying the
-        // elastic VMM pool, and log any tier shutdown error before combining results.
-        let kv_tier_shutdown = shutdown_kv_tier(
-            kv_tier.as_mut(),
-            engine,
-            cache,
-            family,
-            &mut in_flight_restores,
-            &mut deferred_captures,
-            &mut accepted_events,
-        );
-        if let Err(error) = &kv_tier_shutdown {
-            tracing::error!(error = %format!("{error:#}"), "kv_tier shutdown failed");
-        }
-        let unproven_dma = kv_tier_shutdown.is_err()
-            || run_result.as_ref().is_err_and(|error| error.is::<lanes::UnprovenDrain>())
-            || engine.library().is_quarantined_after_failed_drain();
-        let combined = if unproven_dma {
-            // A failed rollback, lane drain or tier shutdown may still target
-            // these pages. Keep elastic mappings intact until process exit.
+        // A failed lane drain can still target tier and elastic mappings.
+        // Latch before cancellation, release, tier shutdown or any client wakeup.
+        let run_result = lanes::check_drain(engine.library(), run_result);
+        let run_result = if engine.library().is_quarantined_after_failed_drain() {
+            run_result
+        } else {
+            // Quiesce tier DMA before destroying the elastic VMM pool.
+            let kv_tier_shutdown = shutdown_kv_tier(
+                kv_tier.as_mut(), engine, cache, family, &mut in_flight_restores,
+                &mut deferred_captures, &mut accepted_events,
+            );
+            if let Err(error) = &kv_tier_shutdown {
+                engine.library().quarantine_module_after_failed_drain();
+                tracing::error!(error = %format!("{error:#}"), "kv_tier shutdown failed");
+            }
             run_result.and(kv_tier_shutdown)
+        };
+        let combined = if engine.library().is_quarantined_after_failed_drain() {
+            // Preserve the tier's shutdown diagnostic on a non-quiescent exit.
+            run_result
         } else {
             let shutdown_result = engine.shutdown_elastic_vmm(cache, family);
-            run_result.and(shutdown_result)
+            lanes::check_drain(engine.library(), run_result.and(shutdown_result))
         };
-        (combined, unproven_dma)
+        (combined, engine.library().is_quarantined_after_failed_drain())
     };
     if unproven_dma {
-        // Latch the module before waking clients or dropping other engine owners.
-        engine.library().quarantine_module_after_failed_drain();
         gpu_owners.quarantine_for_unproven_dma();
         std::mem::forget(kv_tier);
     }
@@ -5207,7 +5218,8 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let mut raw_forced: Vec<Vec<Option<u32>>> = Vec::new();
     // Probed and unprobed rows share this one served (graphed) step: a probe
     // only reads its rows' logits back after the step, on the step's stream.
-    let step = engine.verify_device_async(&mut rows, spec, cache.pool()).await
+    let step = engine.verify_device_async(&mut rows, spec, cache.pool()).await;
+    let step = lanes::check_drain(engine.library(), step)
         .and_then(|logits| engine.guard_step_consumer(|| {
             let logits = logits.context("decode needs every layer")?;
             // Each row draws at the position after it, masked along its sequence's drafts.
@@ -5228,7 +5240,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let elapsed = timer.elapsed().as_secs_f64();
     lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec), spec, 1e3 * elapsed);
     lane.verify_s += elapsed;
-    let (selected, logits) = match step {
+    let (selected, logits) = match lanes::check_drain(engine.library(), step) {
         Ok(step) => step,
         Err(error) if error.is::<lanes::UnprovenDrain>() => return Err(error),
         Err(error) => {
@@ -5555,6 +5567,40 @@ mod failed_release_tests {
         let placement = cache.admit_cold(family, 64, 64, |pages| Placed { pages, slot: 7 })
             .unwrap().placement;
         (cache, placement)
+    }
+
+    #[test]
+    fn admission_returns_failed_eviction_drain_and_failed_restore_rollback() -> Result<()> {
+        use cuteafd_engine::prefix::PrefixError;
+        for cold in [false, true] {
+            let family = Queued::default();
+            family.mark_bytes.set(8);
+            let mut cache = PrefixCache::<StubCopyEngine>::new(family.layout(), PrefixConfig {
+                entries: 1, mark_slots: 1, keep_logits: false, min_tokens: 0,
+            }, None)?;
+            let (job, _rx) = testing::native_request("prefix", 1);
+            let tokens: Vec<u32> = (0..80).collect();
+            let keys = MediaKeys::new(&tokens, 128, &[])?;
+            let prompt = Prompt { job, tokens, keys };
+            let build = |pages| Placed { pages, slot: 0 };
+            let original = prompt.admit_prefix(&mut cache, &family, 64, 64, true, None, build)?.placement;
+            family.live.set(Some((0, 42)));
+            assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt.tokens[..64], &original, After::default())?);
+            if !cold {
+                cache.release(&family, &original.pages)?;
+                family.marks.borrow_mut().clear(); // Force restore rollback before a cold retry.
+            }
+            // Cold allocation needs both pages, forcing eviction of a pending capture.
+            family.fail_on.set(family.drains.get() + 1);
+            let failure = prompt.admit_prefix(&mut cache, &family, 72, 80, cold, None, build)
+                .err().expect("unproven restore must not retry");
+            assert!(failure.requires_quarantine());
+            assert!(matches!((cold, failure),
+                (false, PrefixError::Rollback { .. }) | (true, PrefixError::Drain { .. })));
+            assert_eq!(family.discarded.get(), None);
+            assert_eq!(cache.pool().refs(original.pages[0]), 2);
+        }
+        Ok(())
     }
 
     #[test]
@@ -11324,7 +11370,11 @@ mod probed_decode_tests {
             fn mark_segments(&self, _: MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
         }
 
+        #[derive(Clone, Copy)]
+        enum VerifyFault { Typed, Latched }
+
         struct GuardedBackend<'a> {
+            verify_fault: Option<VerifyFault>,
             library: &'a NativeLibrary,
             head: cuteafd_ffi::CuteafdDeviceBuffer,
             stream: *mut std::ffi::c_void,
@@ -11363,6 +11413,16 @@ mod probed_decode_tests {
                 pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
                 self.events.borrow_mut().push("target_wait");
                 tokio::task::yield_now().await;
+                if let Some(fault) = self.verify_fault {
+                    let error = anyhow::anyhow!("async verify failed");
+                    return match fault {
+                        VerifyFault::Typed => Err(error.context(lanes::UnprovenDrain)),
+                        VerifyFault::Latched => {
+                            self.library.quarantine_module_after_failed_drain();
+                            Err(error)
+                        }
+                    };
+                }
                 self.verify_device(sequences, spec, pool)
             }
             fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
@@ -11400,18 +11460,20 @@ mod probed_decode_tests {
         }
 
         let fixture = Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        fixture.configure_memory(&library, 0, 1 << 30)?;
-        fixture.immediate_copies(&library)?;
-        let device = Device { library: &library, id: 0 };
-        let stream = Stream::new(device)?;
-        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/guarded-head"))?;
         let dir = loop_abort_tests::byte_tokenizer();
-
-        for fail_compute_drain in [false, true] {
+        for (fail_compute_drain, verify_fault) in [
+            (false, None), (true, None), (false, Some(VerifyFault::Typed)), (false, Some(VerifyFault::Latched)),
+        ] {
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/guarded-head"))?;
             let events = std::rc::Rc::new(RefCell::new(Vec::new()));
             let quarantined = std::rc::Rc::new(Cell::new(false));
             let engine = GuardedBackend {
+                verify_fault,
                 library: &library,
                 head: head.buffer,
                 stream: stream.raw,
@@ -11464,6 +11526,19 @@ mod probed_decode_tests {
                 &mut selector, &mut cache, &family, &mut free, &mut trace, &mut accepted,
                 Instant::now(), false,
             ))).expect_err("terminal guarded selection failure must propagate out of decode_round");
+            if verify_fault.is_some() {
+                assert!(err.is::<lanes::UnprovenDrain>());
+                assert!(format!("{err:#}").contains("async verify failed"));
+                assert!(engine.require_live().is_ok() && library.is_quarantined_after_failed_drain());
+                assert_eq!(events.borrow().as_slice(), ["target_wait"]);
+                assert_eq!(active.len(), 2);
+                assert!(free.is_empty());
+                for page in owned_pages { assert_eq!(cache.pool().refs(page), 1); }
+                for mut rx in receivers {
+                    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                }
+                continue;
+            }
             assert!(
                 format!("{err:#}").contains("exceed the token selector's"),
                 "unexpected error: {err:#}"
@@ -11522,6 +11597,7 @@ mod probed_decode_tests {
         #[derive(Clone, Copy, Debug)]
         enum GuardMode {
             Guarded { fail_compute_drain: bool },
+            LibraryQuarantined,
             Unguarded,
         }
 
@@ -11669,6 +11745,11 @@ mod probed_decode_tests {
             fn guard_step_consumer<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> where Self: Sized {
                 match self.mode {
                     GuardMode::Unguarded => body(),
+                    GuardMode::LibraryQuarantined => {
+                        let result = body();
+                        if result.is_err() { self.library.quarantine_module_after_failed_drain(); }
+                        result
+                    }
                     GuardMode::Guarded { fail_compute_drain } => {
                         self.events.borrow_mut().push("guard_enter");
                         let res = body();
@@ -11710,6 +11791,7 @@ mod probed_decode_tests {
             for mode in [
                 GuardMode::Guarded { fail_compute_drain: false },
                 GuardMode::Guarded { fail_compute_drain: true },
+                GuardMode::LibraryQuarantined,
                 GuardMode::Unguarded,
             ] {
                 // A failed drain permanently quarantines its NativeLibrary.
@@ -11822,6 +11904,12 @@ mod probed_decode_tests {
                         assert!(err.is::<lanes::UnprovenDrain>());
                         assert!(library.is_quarantined_after_failed_drain());
                         assert!(shutdown.is_none(), "elastic mappings still have unproven DMA");
+                    }
+                    GuardMode::LibraryQuarantined => {
+                        assert!(res.unwrap_err().is::<lanes::UnprovenDrain>());
+                        assert!(engine.require_live().is_ok() && library.is_quarantined_after_failed_drain());
+                        assert_eq!(trace_events, ["prefill_device"]);
+                        assert!(shutdown.is_none());
                     }
                     GuardMode::Unguarded => {
                         let (pool_free, _) = shutdown.expect("clean pool snapshot");
