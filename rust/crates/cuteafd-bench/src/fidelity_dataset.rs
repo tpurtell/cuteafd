@@ -59,6 +59,9 @@ pub const KIMI_K31_MANIFEST_SHA256: &str = "59f2c71b10474fb702308fa8b180bc394ef6
 pub const MUSE_SPARK_REVISION: &str = "d18a3b292cc0a279998123f2ddd16999869bb658";
 pub const MUSE_SPARK_CONFIG: &str = "muse-spark-v1_20261031_own-text-bf16";
 pub const MUSE_SPARK_MANIFEST_SHA256: &str = "b9ec12b2e008a87d20f88edfe731252b5298d8f4da31cb34a96e5451a92bc717";
+pub const MUSE_GLIMMER_REVISION: &str = "1510556f3e0c93d982bed5bcd7dcee45ef742ddc";
+pub const MUSE_GLIMMER_CONFIG: &str = "muse-glimmer-1.5-30b-v1_20261221_own-text-bf16-f32";
+pub const MUSE_GLIMMER_MANIFEST_SHA256: &str = "3796ceeb44bbe50f60b43e593d656eb70ce1e154c7d51c0c3fb6c3fadf469549";
 pub const NEMOCHONK_REVISION: &str = "66b91261e0ecf8ca6fd70165ef5657596fb8e43e";
 pub const NEMOCHONK_CONFIG: &str = "nemochonk-flash-v2_20261222_own-text-mxfp4-f32";
 pub const NEMOCHONK_MANIFEST_SHA256: &str = "1f1132ec0570ea5ef0671c01ffc2071392fa418543a94eae3972625d359f4931";
@@ -419,6 +422,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (KIMI_K3_REVISION, KIMI_K3_CONFIG) => Some(KIMI_K3_MANIFEST_SHA256),
         (KIMI_K31_REVISION, KIMI_K31_CONFIG) => Some(KIMI_K31_MANIFEST_SHA256),
         (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
+        (MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG) => Some(MUSE_GLIMMER_MANIFEST_SHA256),
         (NEMOCHONK_REVISION, NEMOCHONK_CONFIG) => Some(NEMOCHONK_MANIFEST_SHA256),
         (GLM54_REVISION, GLM54_CONFIG) => Some(GLM54_MANIFEST_SHA256),
         (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG) => Some(MISTRAL_LARGE4_MANIFEST_SHA256),
@@ -1154,6 +1158,43 @@ fn glm54_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && ["cast_ledger_sha256", "reference_adapter_sha256", "golden_sha256", "layer_major_sha256",
             "shape_invariant_sha256", "checkpoint_reader_sha256", "fixed_geometry_sha256"]
             .iter().all(|key| source[*key].as_str().is_some_and(cuteafd_api::openai::probe::sha256_hex))
+}
+
+pub(crate) const MUSE_GLIMMER_ROOT: &str = "meta-models/Muse-Glimmer-1.5-30B";
+const MUSE_GLIMMER_ROOT_REVISION: &str = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa";
+const MUSE_GLIMMER_SOURCES: [(&str, &str); 6] = [
+    ("config_sha256", "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e"),
+    ("headers_sha256", "e4a52d85d4625c875acc95426d1b713955cf08271ed5df9af98e647b118ff482"),
+    ("transformers_revision", "62d7ebd7de4938e072b7aaeb881593b79dc56835"),
+    ("modeling_muse_glimmer_sha256", "e69eb21d6efd815a48499d4d0e4180afda2f443beb441a734d50efc2cf83f975"),
+    ("configuration_muse_glimmer_sha256", "6b228da707b517685b21b01b2362096c5dbcad7ed4f0b404778e0fc936057eab"),
+    ("masking_utils_sha256", "187f37d77576d3f9d2ce7ea702525fa59b588821e606a91837abb51f087b3f59"),
+];
+
+fn muse_glimmer_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    let identity = &provenance["snapshot_identity"];
+    let source = &provenance["source_pin"];
+    let gates = &provenance["gates"];
+    let forward = &provenance["official_forward"];
+    manifest["root_checkpoint"]["id"] == MUSE_GLIMMER_ROOT
+        && manifest["root_checkpoint"]["revision"] == MUSE_GLIMMER_ROOT_REVISION
+        && manifest["checkpoint"] == MUSE_GLIMMER_ROOT && manifest["vocab"] == 202048
+        && identity["config_sha256"] == source["config_sha256"]
+        && identity["tokenizer_sha256"] == "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+        && source["checkpoint"] == MUSE_GLIMMER_ROOT && source["revision"] == MUSE_GLIMMER_ROOT_REVISION
+        && source["transformers"] == "5.18.0.dev0"
+        && MUSE_GLIMMER_SOURCES.iter().all(|(key, pin)| source[*key] == *pin)
+        && ["cast_ledger_sha256", "reference_lock_sha256", "reference_adapter_sha256",
+            "golden_sha256", "layer_major_sha256", "shape_invariant_sha256"]
+            .iter().all(|key| source[*key].as_str().is_some_and(cuteafd_api::openai::probe::sha256_hex))
+        && gates["fixed_rows"] == 128 && gates["arithmetic"]["dtype"] == "float32"
+        && gates["arithmetic"]["matmul_precision"] == "highest"
+        && gates["arithmetic"]["torch_matmul_tf32"] == false && gates["arithmetic"]["cudnn_tf32"] == false
+        && gates["official_forward"] == *forward && forward["passed"] == true
+        && forward["layers"].as_array().is_some_and(|layers| layers.len() == 52)
+        && forward["top1"].as_f64().is_some_and(|x| x.is_finite() && (0.99..=1.0).contains(&x))
+        && forward["kl"].as_f64().is_some_and(|x| x.is_finite() && (0.0..=1e-4).contains(&x))
+        && forward["relative_logit_l2"].as_f64().is_some_and(|x| x.is_finite() && (0.0..=0.01).contains(&x))
 }
 
 pub(crate) const LING33_ROOT: &str = "inclusionAI/Ling-3.3-flash";
@@ -2183,6 +2224,8 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             nemochonk_reference_sources(provenance, manifest)
         } else if manifest["family"] == "glm54" {
             glm54_reference_sources(provenance, manifest)
+        } else if manifest["family"] == "muse_glimmer" {
+            muse_glimmer_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ling33" {
             ling33_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {
@@ -3823,6 +3866,97 @@ mod tests {
     }
 
     #[test]
+    fn muse_glimmer_reference_requires_pinned_sources_f32_arithmetic_and_official_forward() {
+        let (mut qualification, mut manifest) = kimi_reference_qualification();
+        let config = "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e";
+        let tokenizer = "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d";
+        manifest["family"] = json!("muse_glimmer");
+        manifest["checkpoint"] = json!(MUSE_GLIMMER_ROOT);
+        manifest["vocab"] = json!(202048);
+        manifest["root_checkpoint"] = json!({"id": MUSE_GLIMMER_ROOT, "revision": MUSE_GLIMMER_ROOT_REVISION});
+        for path in ["reference_provenance", "prefix_qualification"] {
+            let identity = &mut qualification[path]["snapshot_identity"];
+            identity["checkpoint"] = json!(MUSE_GLIMMER_ROOT);
+            identity["snapshot_revision"] = json!(MUSE_GLIMMER_ROOT_REVISION);
+            identity["config_sha256"] = json!(config);
+            identity["tokenizer_sha256"] = json!(tokenizer);
+        }
+        qualification["prefix_qualification"]["vocab"] = json!(202048);
+        let mut source = json!({
+            "checkpoint": MUSE_GLIMMER_ROOT,
+            "revision": MUSE_GLIMMER_ROOT_REVISION,
+            "transformers": "5.18.0.dev0",
+        });
+        for (key, pin) in MUSE_GLIMMER_SOURCES { source[key] = json!(pin); }
+        for key in ["cast_ledger_sha256", "reference_lock_sha256", "reference_adapter_sha256",
+            "golden_sha256", "layer_major_sha256", "shape_invariant_sha256"] {
+            source[key] = json!("d".repeat(64));
+        }
+        let layers: Vec<_> = (0..52).map(|i| json!({"layer": i, "max_abs_hidden_difference": 0.0, "relative_hidden_l2": 0.0})).collect();
+        let forward = json!({
+            "passed": true, "top1": 1.0, "kl": 2.7e-11, "relative_logit_l2": 2.98e-6, "layers": layers,
+        });
+        let provenance = &mut qualification["reference_provenance"];
+        provenance["source_pin"] = source;
+        provenance["official_forward"] = forward.clone();
+        provenance["gates"] = json!({
+            "fixed_rows": 128,
+            "arithmetic": {"dtype": "float32", "matmul_precision": "highest", "torch_matmul_tf32": false, "cudnn_tf32": false},
+            "official_forward": forward,
+        });
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        for (key, pin) in MUSE_GLIMMER_SOURCES {
+            let mut changed = qualification.clone();
+            changed["reference_provenance"]["source_pin"][key] = json!("d".repeat(pin.len()));
+            assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
+        }
+        for (path, value) in [
+            ("/source_pin/transformers", json!("5.22.1")),
+            ("/source_pin/cast_ledger_sha256", json!("bad")),
+            ("/gates/arithmetic/torch_matmul_tf32", json!(true)),
+            ("/gates/fixed_rows", json!(64)),
+            ("/official_forward/passed", json!(false)),
+            ("/official_forward/kl", json!(0.001)),
+        ] {
+            let mut changed = qualification.clone();
+            *changed["reference_provenance"].pointer_mut(path).unwrap() = value;
+            assert!(qualification_label(&changed, &manifest).is_err(), "{path}");
+        }
+        let mut wrong_root = manifest.clone();
+        wrong_root["root_checkpoint"]["id"] = json!("meta-models/Muse-Spark-Open-816B-A42B");
+        assert!(qualification_label(&qualification, &wrong_root).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the locally staged Muse-Glimmer reference"]
+    fn prepared_muse_glimmer_reference() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_MUSE_GLIMMER_REFERENCE_CONFIG").unwrap());
+        let bytes = std::fs::read(root.join("manifest.json")).unwrap();
+        assert_eq!(digest(&bytes), MUSE_GLIMMER_MANIFEST_SHA256);
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG), Some(MUSE_GLIMMER_MANIFEST_SHA256));
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let reference = load(&root, &manifest).unwrap();
+        assert_eq!(reference.windows.len(), 64);
+        assert_eq!(quick_windows(&reference).unwrap().len(), 8);
+        for (shape, expected) in [("decode", 11950), ("prefill", 10932)] {
+            let windows = standard_windows(&reference, shape, true).unwrap();
+            assert_eq!(windows.len(), 32);
+            let generated = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
+                .filter(|role| *role == "gen").count();
+            assert_eq!(generated, expected);
+        }
+        for (key, pin) in MUSE_GLIMMER_SOURCES {
+            let mut other = qualification.clone();
+            let value = &mut other["reference_provenance"]["source_pin"][key];
+            assert_eq!(*value, pin, "{key}");
+            *value = json!(pin.chars().rev().collect::<String>());
+            assert!(qualification_label(&other, &manifest).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn inkling_reference_requires_native_root_and_real_pinned_helper_evidence() {
         let (mut qualification, mut manifest) = kimi_reference_qualification();
         let root = "thinkingmachines/Inkling-2-Small-MXFP8";
@@ -4302,7 +4436,8 @@ mod tests {
             (KIMI_K31_REVISION, KIMI_K31_CONFIG),
             (NEMOCHONK_REVISION, NEMOCHONK_CONFIG),
             (GLM54_REVISION, GLM54_CONFIG),
-            (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),
+            (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG),
+            (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
             (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG),
             (HY4_REVISION, HY4_CONFIG), (HY41_FLASH_REVISION, HY41_FLASH_CONFIG), (HY4_FULL_REVISION, HY4_FULL_CONFIG),
@@ -4368,6 +4503,19 @@ mod tests {
             let balance = standard_balance(&reference);
             assert_eq!(balance["decode"]["generated_positions"], 10629);
             assert_eq!(balance["prefill"]["generated_positions"], 10475);
+        }
+        if commit == MUSE_GLIMMER_REVISION && config == MUSE_GLIMMER_CONFIG {
+            assert_eq!(reference.checkpoint, MUSE_GLIMMER_ROOT);
+            assert_eq!(reference.windows.len(), 64);
+            assert_eq!(identity["qualification"], "reference");
+            assert_eq!(identity["text_checkpoint"], MUSE_GLIMMER_ROOT);
+            assert_eq!((reference.expect.top1_min, reference.expect.kl_max), (0.90, 0.06));
+            assert_eq!(quick_windows(&reference).unwrap().len(), 8);
+            assert_eq!(standard_windows(&reference, "decode", false).unwrap().len(), 64);
+            for (half, generated) in [("decode", 11950), ("prefill", 10932)] {
+                assert_eq!(standard_windows(&reference, half, true).unwrap().len(), 32);
+                assert_eq!(standard_balance(&reference)[half]["generated_positions"], generated);
+            }
         }
         if commit == MISTRAL_LARGE4_REVISION && config == MISTRAL_LARGE4_CONFIG {
             assert_eq!(reference.checkpoint, "mistralai/Mistral-Large-4-1T-A52B");
