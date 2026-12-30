@@ -1577,17 +1577,22 @@ mod media_defaults_tests {
                 .split_once("prefills.settle(")
                 .unwrap_or_else(|| panic!("{rel} missing `prefills.settle(`"));
             let prefill_block = strip_line_comments(prefill_block_raw);
-            assert!(
-                prefill_block.contains("turn.prefill_excluded()"),
-                "{rel} prefill round must pass turn.prefill_excluded()"
-            );
             if is_v41 {
+                let shared = crates.join("cuteafd-daemon-shared/src/shared/qwen/scheduler/slot_prefill.rs");
+                let round = strip_line_comments(&std::fs::read_to_string(shared)?);
+                assert!(prefill_block.contains("slot_prefill::round(&mut prefills, &turn,"));
+                assert!(round.contains("queue.round_with(turn.prefill_excluded(), host,"),
+                    "{rel} shared prefill round must exclude time lent to the sidecar");
                 assert_eq!(
                     prefill_block.matches("offer(").count(),
                     0,
                     "{rel} V4.1 prefill round must not issue outer wrapper offer() calls on top of unit-level offers: {prefill_block}"
                 );
             } else {
+                assert!(
+                    prefill_block.contains("turn.prefill_excluded()"),
+                    "{rel} prefill round must pass turn.prefill_excluded()"
+                );
                 let before_round_call = prefill_block
                     .split("turn.prefill_excluded()")
                     .next()

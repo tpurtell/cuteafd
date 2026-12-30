@@ -212,10 +212,12 @@ mod tests {
             );
         }
         let v41 = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
-        let v41_queue = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler/queue.rs");
+        let serve = v41.split_once("pub(super) fn serve<").unwrap().1.split_once("\n}").unwrap().0;
+        let slot_prefill = include_str!("qwen/scheduler/slot_prefill.rs");
         assert!(v41.contains("phase_stats::GLOBAL.time_idle_wait("));
         assert!(v41.contains("phase_stats::GLOBAL.record_decode_call("));
-        assert!(v41_queue.contains("host.phases().record_prefill_queue_wait("));
+        assert!(serve.contains("slot_prefill::round(&mut prefills, &turn,"));
+        assert!(slot_prefill.contains("host.phases().record_prefill_queue_wait("));
         // V4.1's serving_stats delegates phases, exchange and graph_instantiate_ns to shared code.
         let v41_stats = v41
             .split_once("fn serving_stats<")

@@ -78,12 +78,18 @@ mod tests {
     /// The links as the serve loop sees them: a call that fails part-way may
     /// leave a wave unlanded (`dirty`) until `reset_links`; a call on dirty
     /// links is the bug #2475's review found, so it panics.
-    struct FakeHost { whole: bool, rows: usize, waves: usize, log: Rc<RefCell<Vec<(usize, Range<usize>)>>>,
+    struct FakeHost<'a> {
+        before_call: Option<Box<dyn FnMut(usize) -> Result<()> + 'a>>,
+        expire_on_progress: Option<&'a crate::shared::gpu_turn::GpuTurn>,
+        quarantine_after_chunk: bool,
+        drain_checks: RefCell<Vec<usize>>,
+        whole: bool, rows: usize, waves: usize, log: Rc<RefCell<Vec<(usize, Range<usize>)>>>,
         leases: BTreeSet<usize>, admitted: Vec<(usize, usize)>, failed: Vec<(usize, String)>, sleep: Duration,
         resets: usize, dirty: bool, fault: Option<usize>, phases: crate::shared::phase_stats::PhaseStats }
-    impl Host<Prompt, Cursor> for FakeHost {
+    impl Host<Prompt, Cursor> for FakeHost<'_> {
         type Output = usize;
         fn run(&mut self, request: &mut Prompt, cursor: &mut Cursor, tail: bool) -> Result<Option<usize>> {
+            if let Some(before_call) = &mut self.before_call { before_call(request.id)?; }
             if tail {
                 self.log.borrow_mut().push((request.id, request.tokens - 1..request.tokens));
                 return Ok(Some(request.id));
@@ -121,7 +127,14 @@ mod tests {
             Ok(())
         }
         fn needs_reset(&self, error: &anyhow::Error) -> bool { super::super::round_failure::needs_reset(error) }
-        fn check_drain<R>(&self, result: Result<R>) -> Result<R> { result }
+        fn progress(&self) {
+            if let Some(turn) = self.expire_on_progress { turn.expire_media_deadline_for_test(); }
+        }
+        fn check_drain<R>(&self, result: Result<R>) -> Result<R> {
+            self.drain_checks.borrow_mut().push(self.admitted.len());
+            anyhow::ensure!(!self.quarantine_after_chunk || self.admitted.is_empty(), "latched drain failure");
+            result
+        }
         fn take_stored(&mut self, request: &mut Prompt) -> Option<Result<usize>> { request.packed.take() }
         fn mark_recovered(&mut self, request: &mut Prompt) -> bool {
             super::super::round_failure::mark_recovered(&mut request.packed)
@@ -130,8 +143,9 @@ mod tests {
         fn phases(&self) -> &crate::shared::phase_stats::PhaseStats { &self.phases }
     }
 
-    fn host(share: f64, rows: usize, waves: usize) -> FakeHost {
-        FakeHost { whole: share == 0.0, rows, waves, log: Rc::default(), leases: BTreeSet::new(), admitted: Vec::new(),
+    fn host<'a>(share: f64, rows: usize, waves: usize) -> FakeHost<'a> {
+        FakeHost { before_call: None, expire_on_progress: None, quarantine_after_chunk: false,
+            drain_checks: RefCell::default(), whole: share == 0.0, rows, waves, log: Rc::default(), leases: BTreeSet::new(), admitted: Vec::new(),
             failed: Vec::new(), sleep: Duration::ZERO, resets: 0, dirty: false, fault: None,
             phases: crate::shared::phase_stats::PhaseStats::new() }
     }
@@ -359,6 +373,40 @@ mod tests {
         assert!(host.log.borrow().is_empty(), "packed members make no call of their own");
     }
 
+    #[test]
+    fn shared_round_checks_pack_and_both_chunk_boundaries_on_quarantine() {
+        let media = crate::shared::gpu_turn::SchedulerMedia::new(None).unwrap();
+        let mut fake = host(0.0, 2752, 3);
+        fake.quarantine_after_chunk = true;
+        let mut q = queue(&mut fake, 0.0, &[600, 700], &Rc::default());
+        let error = slot_prefill::round(&mut q, &media, &mut fake, |host, _| {
+            assert!(host.drain_checks.borrow().is_empty());
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "latched drain failure");
+        // Pack, first entry, first completion (latched), second entry (refused).
+        assert_eq!(*fake.drain_checks.borrow(), [0, 0, 1, 1]);
+        assert_eq!(fake.admitted, [(10, 0)]);
+        assert!(fake.log.borrow().iter().all(|(id, _)| *id == 0));
+        assert_eq!(q.iter().map(|e| e.request().unwrap().id).collect::<Vec<_>>(), [1]);
+        assert_eq!(fake.resets, 0);
+    }
+
+    #[test]
+    fn shared_round_reports_a_turn_stall_after_a_successful_chunk() {
+        use crate::shared::gpu_turn::{GpuTurn, MediaStalled, SchedulerMedia};
+        let turn = GpuTurn::new();
+        let media = SchedulerMedia::new(Some(&turn)).unwrap();
+        let mut fake = host(0.0, 2752, 3);
+        fake.expire_on_progress = Some(&turn);
+        let mut q = queue(&mut fake, 0.0, &[600], &Rc::default());
+        let error = slot_prefill::round(&mut q, &media, &mut fake, |_, _| Ok(())).unwrap_err();
+        assert!(error.is::<MediaStalled>());
+        assert_eq!(fake.admitted, [(10, 0)]);
+        assert!(q.is_empty());
+        assert_eq!(fake.resets, 0);
+    }
+
     /// Finding 2: between prefill chunks (both `share > 0` across prompt chunks and
     /// `share == 0` inside whole-prompt `run_to_end_yielding`), offering `SchedulerMedia`
     /// lets a co-resident sidecar take `GpuTurn::media()`, excludes the wait time from
@@ -373,15 +421,14 @@ mod tests {
         //    and acquires GpuTurn::media() between prompt 0 and prompt 1 without inflating debt.
         let turn = Arc::new(GpuTurn::new());
         let media = SchedulerMedia::new(Some(&turn)).unwrap();
+        let mut sidecar_handle: Option<std::thread::JoinHandle<()>> = None;
+        let (sidecar_done_tx, sidecar_done_rx) = mpsc::channel();
         let mut fake = host(0.5, 2752, 3);
         let closed = Rc::default();
         let mut q = queue(&mut fake, 0.5, &[20000, 20000], &closed);
-        let (sidecar_done_tx, sidecar_done_rx) = mpsc::channel();
-        let mut sidecar_handle: Option<std::thread::JoinHandle<()>> = None;
-        let mut chunks_seen = 0usize;
-        let finished = q.round_with(media.prefill_excluded(), &mut fake, |_, _| Ok(()), |host, entry| {
+        fake.before_call = Some(Box::new(|id| {
             media.offer(|| Ok(()))?;
-            if chunks_seen == 0 {
+            if id == 0 {
                 // Queue a sidecar waiter after chunk 0 starts so the offer before chunk 1 yields.
                 let sidecar_turn = Arc::clone(&turn);
                 let tx = sidecar_done_tx.clone();
@@ -392,10 +439,12 @@ mod tests {
                 }));
                 while !turn.has_waiters() { std::thread::yield_now(); }
             }
-            chunks_seen += 1;
-            chunk(host, entry)
-        }).unwrap();
-        assert!(finished.is_empty());
+            Ok(())
+        }));
+        slot_prefill::round(&mut q, &media, &mut fake, |_, _| Ok(())).unwrap();
+        assert_eq!(fake.log.borrow().len(), 2);
+        assert_eq!(q.len(), 2);
+        drop(fake);
         assert_eq!(sidecar_done_rx.recv_timeout(Duration::from_secs(5)), Ok("sidecar-ran"));
         sidecar_handle.unwrap().join().unwrap();
         q.settle(true);
@@ -437,7 +486,7 @@ mod tests {
 
         // 3. MediaStalled inside Host::run propagates out of slot_prefill::round without resetting links
         //    and leaves entry.request intact for exit cleanup.
-        struct StallingHost(FakeHost);
+        struct StallingHost(FakeHost<'static>);
         impl Host<Prompt, Cursor> for StallingHost {
             type Output = usize;
             fn run(&mut self, _: &mut Prompt, _: &mut Cursor, _: bool) -> Result<Option<usize>> {
@@ -447,6 +496,7 @@ mod tests {
             fn admit(&mut self, slot: usize, req: Prompt, out: usize) -> Result<()> { self.0.admit(slot, req, out) }
             fn fail(&mut self, req: Prompt, err: anyhow::Error) -> Result<()> { self.0.fail(req, err) }
             fn reset_links(&mut self) -> Result<()> { self.0.reset_links() }
+            fn progress(&self) { self.0.progress(); }
             fn check_client(&self, req: &Prompt) -> Result<()> { self.0.check_client(req) }
             fn needs_reset(&self, error: &anyhow::Error) -> bool { self.0.needs_reset(error) }
             fn check_drain<R>(&self, result: Result<R>) -> Result<R> { result }

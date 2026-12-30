@@ -36,13 +36,12 @@ pub trait Host<T, C> {
     fn finish_prefill(&mut self, request: &mut T, output: &Self::Output) -> Result<AfterMark>;
     /// Answer the client and release the request's owners (lease, draft).
     fn fail(&mut self, request: T, error: anyhow::Error) -> Result<()>;
-    /// Stop, reset and restart every expert link (both decode lanes and the
-    /// prefill slots): a failed call may have left a wave unlanded.
+    /// Reset all links that may still have work in flight after a failed call.
     fn reset_links(&mut self) -> Result<()>;
     /// Check cancellation only at a drained boundary.
     fn check_client(&self, request: &T) -> Result<()>;
     fn needs_reset(&self, error: &anyhow::Error) -> bool;
-    fn progress(&self) {}
+    fn progress(&self);
     /// Propagate a latched stream failure even after a successful call.
     fn check_drain<R>(&self, result: Result<R>) -> Result<R>;
     /// A packed group's stored result for this prompt, taken.

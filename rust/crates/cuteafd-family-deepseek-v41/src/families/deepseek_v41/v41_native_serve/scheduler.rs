@@ -3631,6 +3631,17 @@ mod sampling_tests {
         assert_eq!(serve.matches("slot_prefill::round(&mut prefills, &turn, &mut round, prepare_round::<P>)").count(), 1);
         let code = source.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
         assert_eq!(code.matches("pack_waiting::<P>(").count(), 1);
+        let adapter = code.split_once("impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host").unwrap().1
+            .split_once("
+}").unwrap().0;
+        for hook in [
+            "ensure!(!waiting.prepared.job.events.is_closed(), super::ClientGone);",
+            "fn needs_reset(&self, error: &anyhow::Error) -> bool { round_failure::needs_reset(error) }",
+            "fn progress(&self) { stall::tick(); }",
+            "fn check_drain<R>(&self, result: Result<R>) -> Result<R> { lanes::check_drain(self.lib, result) }",
+        ] {
+            assert!(adapter.contains(hook), "missing native prefill hook {hook}");
+        }
         // A prompt deferred behind a pending snapshot wakes the lanes (#976 review A2),
         // but only once it is admissible: a waiter blocked on a donor still in
         // `prefills` must not stop lane 0 at round 0.
