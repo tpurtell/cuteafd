@@ -2310,8 +2310,7 @@ pub struct Hy4Engine<'a> {
     bms: Option<Rc<BmsRanks<'a>>>,
 }
 
-/// Only the private golden runner can exercise the unqualified i8 heads path.
-/// Serving always uses the same placement policy as admission.
+/// Only the golden runner can exercise whole-layer splits.
 #[derive(Clone, Copy)]
 pub(super) enum EnginePlacement {
     Serving(AttentionPlacement),
@@ -2327,16 +2326,8 @@ impl EnginePlacement {
 
     pub(super) fn context_split(self, gpus: usize, formats: KvFormats) -> Result<bool> {
         formats.validate()?;
-        let attention = match self {
-            Self::Serving(p) => {
-                formats.check_attention_placement(gpus, p)?;
-                p
-            }
-            Self::Golden(p) => {
-                formats.check_golden_attention_placement(gpus, p)?;
-                p
-            }
-        };
+        let attention = self.attention();
+        formats.check_attention_placement(gpus, attention)?;
         match (gpus, attention) {
             (1 | 2, AttentionPlacement::Heads) => Ok(false),
             (2, AttentionPlacement::Context) => Ok(true),
@@ -2543,6 +2534,11 @@ impl<'a> Hy4Engine<'a> {
         let gpus = devices.len();
         ensure!(matches!(gpus, 1 | 2), "Hy4Engine supports 1 or 2 GPUs, got {gpus}");
         let context_split = placement.context_split(gpus, formats)?;
+        if gpus == 2 && placement.attention() == AttentionPlacement::Heads && formats.has_int() {
+            let area = match placement { EnginePlacement::Golden(_) => "golden", EnginePlacement::Serving(_) => "serve" };
+            cuteafd_core::unqualified_work::warn_unqualified_work(area, "hy4_flash", "tp2_heads_integer_kv",
+                &format!("Replicated MLA={} SWA={} KV awaits two-RTX qualification (#1595)", formats.dsa, formats.swa));
+        }
         let parts = placement::target_parts(gpus, placement.attention());
         let modes = placement::layer_modes(&cfg, gpus, placement.attention());
         let whole_pair = parts == 1 && gpus == 2;

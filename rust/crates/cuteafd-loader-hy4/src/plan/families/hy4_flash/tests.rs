@@ -896,21 +896,26 @@ fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Res
     assert_eq!(two_auto.placement, KvPlacement::PartitionedContext);
     assert_eq!(two_auto.logical_unit_rows, 128);
 
-    for (dsa, swa) in [(I8, I8), (I4, I8), (Fp8, I8), (I8, Bf16), (Fp8, Fp8), (Bf16, Bf16)] {
-        let two_heads = model.cache_geometry(CacheOptions {
-            coordinator_ranks: 2,
-            attention_placement: Some(AttentionPlacement::Heads),
+    let heads = |dsa, swa| model.cache_geometry(CacheOptions {
+        coordinator_ranks: 2,
+        attention_placement: Some(AttentionPlacement::Heads),
+        hy4_flash_kv: KvFormats { dsa, swa },
+        ..CacheOptions::default()
+    });
+    for (dsa, swa) in [(I4m, I8), (I4, I8RopeI8), (Fp8, I8), (I8, Bf16)] {
+        assert!(matches!(heads(dsa, swa), Err(CacheGeometryError::Unsupported { .. })),
+            "2-GPU heads must refuse BMS or mismatched KV {dsa}/{swa}");
+    }
+    for (dsa, swa) in [(I8, I8), (I4, I8), (I8RopeI8, I8RopeI8), (I4RopeI8, I8RopeI8), (Fp8, Fp8), (Bf16, Bf16)] {
+        let geometry = heads(dsa, swa)?.expect("2-GPU heads cache geometry");
+        let single = model.cache_geometry(CacheOptions {
+            coordinator_ranks: 1,
             hy4_flash_kv: KvFormats { dsa, swa },
             ..CacheOptions::default()
-        });
-        if dsa.int().is_some() || swa.int().is_some() {
-            assert!(matches!(two_heads, Err(CacheGeometryError::Unsupported { .. })),
-                "2-GPU heads must refuse integer KV {dsa}/{swa}");
-        } else {
-            let geometry = two_heads?.expect("2-GPU heads cache geometry");
-            assert_eq!(geometry.placement, KvPlacement::Replicated);
-            assert_eq!(geometry.logical_unit_rows, 64);
-        }
+        })?.expect("1-GPU cache geometry");
+        assert_eq!(geometry.placement, KvPlacement::Replicated);
+        assert_eq!(geometry.logical_unit_rows, 64);
+        assert_eq!(geometry.ranks, [single.ranks[0]; 2], "replicated DSA pages, SWA rings and marks for {dsa}/{swa}");
     }
 
     for (dsa, swa) in [(I4m, I8), (I8, I8), (Fp8, I8), (I8, Bf16), (Fp8, Fp8), (Bf16, Bf16)] {
@@ -1259,6 +1264,13 @@ fn check_hy4_flash_integer_plans_need_both_records_installed_programs(
         let opts = PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
             attention_placement: attention, vision: cuteafd_loader_plan::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
         let report = input.plan(&opts).unwrap();
+        if gpus == 2 && attention == Some(AttentionPlacement::Heads) && report.placement_supported {
+            assert!(report.fits, "{formats:?}: {:?}", report.hints);
+            assert_eq!(report.attention_placement, AttentionPlacement::Heads);
+            for device in &report.memory_layout.as_ref().unwrap().devices {
+                assert!(device.items.iter().all(|item| !item.group.eq_ignore_ascii_case("other")), "{}", device.name());
+            }
+        }
         (report.placement_supported, format!("{:?}", report.hints))
     };
     let empty = serde_json::json!({"programs": []});
@@ -1286,16 +1298,12 @@ fn check_hy4_flash_integer_plans_need_both_records_installed_programs(
             let complete = exported_manifest(&programs);
             let (supported, hints) = plan_with_attention(gpus, None, formats, &complete);
             assert!(supported, "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
-            // 1-GPU heads (whole) accepts integer KV; 2-GPU heads refuses fail-closed.
-            if case < 2 {
-                let (heads_ok, heads_hints) = plan_with_attention(
-                    gpus, Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads), formats, &complete,
-                );
-                assert_eq!(heads_ok, gpus == 1, "{gpus} GPUs heads {dsa:?}/{swa:?}: {heads_hints}");
-                if gpus == 2 {
-                    assert!(heads_hints.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{heads_hints}");
-                }
-            }
+            // Heads has a complete per-rank DSA cache and needs no context partials or staging gather.
+            let heads = exported_manifest(&record_programs(formats, RecordScope { gpus, context_split: false, draft_tp: Some(gpus) }));
+            let (heads_ok, heads_hints) = plan_with_attention(
+                gpus, Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads), formats, &heads,
+            );
+            assert!(heads_ok, "{gpus} GPUs heads {dsa:?}/{swa:?}: {heads_hints}");
             let index = complete["programs"].as_array().unwrap().iter().position(|entry| entry["name"] == name.as_str()).unwrap();
             let mut without = complete.clone();
             without["programs"].as_array_mut().unwrap().remove(index);

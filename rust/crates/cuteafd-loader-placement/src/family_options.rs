@@ -581,35 +581,9 @@ impl Hy4FlashKvFormats {
         gpus: usize,
         attention: AttentionPlacement,
     ) -> Result<()> {
-        self.check_attention_placement_inner(gpus, attention, false)
-    }
-
-    /// Private Hy4 Flash golden qualification shares every other admission check.
-    pub fn check_golden_attention_placement(
-        self,
-        gpus: usize,
-        attention: AttentionPlacement,
-    ) -> Result<()> {
-        self.check_attention_placement_inner(gpus, attention, true)
-    }
-
-    fn check_attention_placement_inner(
-        self,
-        gpus: usize,
-        attention: AttentionPlacement,
-        qualify_i8_heads: bool,
-    ) -> Result<()> {
-        if self.has_int()
-            && gpus == 2
-            && attention == AttentionPlacement::Heads
-            && !(qualify_i8_heads && self.dsa == MlaKvLayout::I8 && self.swa == MlaKvLayout::I8)
-        {
-            anyhow::bail!(
-                "hy4_flash integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) is not qualified with 2-GPU \
-                 ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU",
-                self.dsa,
-                self.swa.format().content
-            );
+        if gpus == 2 && attention == AttentionPlacement::Heads {
+            // Cache-only plans can pass raw record pairs without going through launch parsing.
+            self.validate()?;
         }
         ensure!(
             !(self.dsa.is_bms() && gpus == 2 && attention != AttentionPlacement::Context),
