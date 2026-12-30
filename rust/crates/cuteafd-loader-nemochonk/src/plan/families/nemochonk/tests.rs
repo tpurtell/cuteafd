@@ -13533,11 +13533,11 @@ fn ragged_packages_page_only_their_full_width_layers() {
     }
 
     // Partial layers run the uniform programs, so their exports are checked even if the whole layers are all compact.
-    let request = Fitq2ProgramBankRequest {
+    let request = |onboard_layers| Fitq2ProgramBankRequest {
         manifest_path: &manifest,
         rtx_gpus: 1,
         sparks: 0,
-        onboard_layers: 15,
+        onboard_layers,
         mtp: false,
         decode_rows: 64,
         prefill_rows: 64,
@@ -13545,17 +13545,20 @@ fn ragged_packages_page_only_their_full_width_layers() {
         fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
         fitq_decode: Default::default(),
     };
-    let verify = |partial| verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request, partial);
+    let verify = |partial| verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request(15), partial);
     verify(Some(64)).unwrap();
     let entries = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
-    for package in entries(&manifest.parent().unwrap().join("exl3")) {
-        let card = package.join("rtx-tp1");
-        for export in if card.is_dir() { entries(&card) } else { Vec::new() } {
-            if !export.to_string_lossy().ends_with("-ragged") {
-                std::fs::remove_dir_all(export).unwrap();
-            }
-        }
-    }
+    let cards = entries(&manifest.parent().unwrap().join("exl3")).into_iter().map(|package| package.join("rtx-tp1"));
+    let (ragged, uniform): (Vec<_>, Vec<_>) = cards.filter(|card| card.is_dir()).flat_map(|card| entries(&card))
+        .partition(|export| export.to_string_lossy().ends_with("-ragged"));
+    // Without a compact layer on the card its programs may be missing.
+    assert!(!ragged.is_empty());
+    let moved = |export: &std::path::PathBuf| export.with_extension("moved");
+    ragged.iter().for_each(|export| std::fs::rename(export, moved(export)).unwrap());
+    verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request(0), Some(64)).unwrap();
+    assert!(verify(Some(64)).is_err(), "compact layers without ragged programs");
+    ragged.iter().for_each(|export| std::fs::rename(moved(export), export).unwrap());
+    uniform.iter().for_each(|export| std::fs::remove_dir_all(export).unwrap());
     verify(None).unwrap();
     assert!(verify(Some(64)).is_err(), "partial layers without uniform programs");
 }

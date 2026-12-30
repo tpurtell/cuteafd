@@ -2523,7 +2523,7 @@ mod tests {
         });
         refused("another full width", &|plan| plan.global_intermediate += 128);
 
-        // Pull every expert from two Sparks into its slot on the card.
+        // The experts as two Sparks export them.
         let mut sparks = Vec::new();
         for rank in 0..2 {
             let plan = plan_routed_layer_staging(&view, "layers.3", 2, rank, true, false, order)?;
@@ -2531,15 +2531,13 @@ mod tests {
             assert!(exports_experts(&residency, order) && !exports_experts(&residency, ExpertTileOrder::N64Major));
             sparks.push((build_fitq2_spark_export_spec(&residency, order)?, stage(&plan)?));
         }
-        let residency = residency_for_fitq2_layer(LAYER, &whole)?;
-        let geometry = Fitq2TargetGeometry::from_routed_shard(
-            3, 1, 0, whole.hidden, whole.global_intermediate, whole.experts, false, order, residency.tiers.clone(),
-            residency.projection_counts.clone(),
-        )?;
-        let mut card: BTreeMap<String, Vec<u8>> =
-            whole.arena_regions.iter().map(|(name, bytes)| (name.clone(), vec![0u8; *bytes])).collect();
-        let slot = |word: i32| ((word >> 9) as usize, (word & 511) as usize);
-        for expert in 0..whole.experts {
+        // Pull `expert` into the slot that `plan`, a layer on the card, gives to expert `holder`.
+        let pull = |plan: &RoutedLayerStaging, card: &mut BTreeMap<String, Vec<u8>>, expert: usize, holder: usize| -> Result<()> {
+            let residency = residency_for_fitq2_layer(LAYER, plan)?;
+            let geometry = Fitq2TargetGeometry::from_routed_shard(
+                3, 1, 0, plan.hidden, plan.global_intermediate, plan.experts, false, order, residency.tiers.clone(),
+                residency.projection_counts.clone(),
+            )?;
             let (mut pulled, mut lengths) = (Vec::new(), Vec::new());
             for (spec, sink) in &sparks {
                 let export = &spec.experts[expert];
@@ -2551,14 +2549,16 @@ mod tests {
             }
             let export = &sparks[0].0.experts[expert];
             let codes = ExpertCodePair { fc1_marker: export.fc1_marker, fc2_marker: export.fc2_marker };
+            let slot = |word: i32| ((word >> 9) as usize, (word & 511) as usize);
             let [(fc1_tier, fc1_local), (fc2_tier, fc2_local)] =
-                [1, 2].map(|row| slot(whole.descriptor_map[row * whole.experts + expert]));
+                [1, 2].map(|row| slot(plan.descriptor_map[row * plan.experts + holder]));
             let bundle = SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local };
-            Fitq2RepackPlan::build(&geometry, 2, expert, codes, bundle, &lengths)?.execute_cpu(&pulled, &mut card)?;
-        }
-        let card_views: Views = &|name| card[name].clone();
-        for p in &whole.projections {
-            assert_eq!(shared(card_views, p), shared(whole_views, p), "{}", p.record_name);
+            Fitq2RepackPlan::build(&geometry, 2, expert, codes, bundle, &lengths)?.execute_cpu(&pulled, card)
+        };
+        // The record `p` of `whole` has arrived at `slot`, the same record's place on the card.
+        let arrived = |card: &BTreeMap<String, Vec<u8>>, slot: &RoutedProjectionSource, p: &RoutedProjectionSource| {
+            let card_views: Views = &|name| card[name].clone();
+            assert_eq!(shared(card_views, slot), shared(whole_views, p), "{}", p.record_name);
             // Written out by hand: which of the expert's blocks each of the slot's four blocks holds.
             let holds = match p.expert {
                 0 => [Some(0), Some(1), Some(2), None],
@@ -2567,7 +2567,7 @@ mod tests {
                 _ => [Some(0), Some(1), Some(2), Some(3)],
             };
             for (at, real) in holds.into_iter().enumerate() {
-                let got = block(card_views, p, at);
+                let got = block(card_views, slot, at);
                 if let Some(real) = real {
                     assert_eq!(got, block(whole_views, p, real), "{} slot block {at}", p.record_name);
                 } else {
@@ -2575,6 +2575,38 @@ mod tests {
                     assert!(got[1].iter().all(|&byte| byte == 0), "{} slot block {at}", p.record_name);
                     assert!(got[2].chunks_exact(2).all(|sign| sign == 0x3c00u16.to_le_bytes()), "{}", p.record_name);
                     assert!(got[0].iter().any(|&byte| byte != 0), "{}: a real tile fills the block", p.record_name);
+                }
+            }
+        };
+        let mut card = whole.arena_regions.iter().map(|(name, bytes)| (name.clone(), vec![0u8; *bytes])).collect();
+        for expert in 0..whole.experts {
+            pull(&whole, &mut card, expert, expert)?;
+        }
+        whole.projections.iter().for_each(|p| arrived(&card, p, p));
+
+        // The same into the partial layer: expert 1, narrow and not resident, replaces expert 5, which filled its slot.
+        // Expert 13 has the next slot of the same tier.
+        let (new, old) = (1, 5);
+        for row in [1, 2].map(|row| row * partial.experts) {
+            assert_eq!((partial.descriptor_map[row + new], partial.descriptor_map[row + old] + 1), (-1, partial.descriptor_map[row + 13]));
+        }
+        let mut card = partial.arena_regions.iter().map(|(name, _)| (name.clone(), of(&partial_sink, name))).collect();
+        pull(&partial, &mut card, new, old)?;
+        for slot in &partial.projections {
+            let of_expert = |expert: usize| whole.projections.iter().find(|w| w.expert == expert && w.kind == slot.kind).unwrap();
+            if slot.expert == old {
+                // Tiles and scales lie in the slot, signs with the expert's number.
+                let p = of_expert(new);
+                let slot = RoutedProjectionSource {
+                    tiles_buffer: slot.tiles_buffer.clone(), tiles_offset: slot.tiles_offset,
+                    srow_buffer: slot.srow_buffer.clone(), srow_offset: slot.srow_offset, ..p.clone()
+                };
+                arrived(&card, &slot, p);
+            } else {
+                let (views, same): (Views, _) = (&|name| card[name].clone(), of_expert(slot.expert));
+                assert_eq!(shared(views, slot), shared(whole_views, same), "{}", slot.record_name);
+                for b in 0..4 {
+                    assert_eq!(block(views, slot, b), block(whole_views, same, b), "{} block {b}", slot.record_name);
                 }
             }
         }

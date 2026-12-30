@@ -3906,10 +3906,17 @@ mod tests {
         };
         use cuteafd_loader_placement::{
             formats::fitq2::{plan_partial_routed_layer_staging, plan_routed_layer_staging, rank_arena_layout},
-            placement::expert_cache::Fitq2SplitWorkSizing,
+            placement::{expert_cache::Fitq2SplitWorkSizing, OnboardSetting},
             plan::checkpoint::{CheckpointView, CoreView},
         };
+        use crate::families::nemochonk::{options, startup};
+        use clap::Parser;
 
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: options::Args,
+        }
         const DECODE_ROWS: usize = 64;
         const ROWS: usize = 1024;
         let fixture = Fixture::build_for_tests()?;
@@ -3987,7 +3994,8 @@ mod tests {
         let int8 = fitq_prefill::Policy::Int8;
         let programs = RoutedPrograms { prefill: int8, decode: int8, c6_decode: false };
         let package = tempfile::tempdir_in(fixture.directory())?;
-        let root = package.path().join("rtx-tp1");
+        let suffix = cuteafd_loader_io::Exl3Codebook::FitqF32.package_suffix();
+        let root = package.path().join(format!("nano{suffix}")).join("rtx-tp1");
         write_slot_programs(&root, geometry, 1, catalog.routed.class, order, programs, false, ROWS)?;
         let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), ROWS)?;
         let load = |pinned: bool, prefill_on_card: bool| -> Result<TrunkExperts<'_>> {
@@ -4007,10 +4015,39 @@ mod tests {
         drop(load(false, false)?);
         let error = load(true, false).err().expect("a compact layer without ragged programs");
         assert!(format!("{error:#}").contains("-ragged"), "{error:#}");
+        // The start checks and loads the programs before it knows which layers the card gets. Returns what it loaded.
+        let trunk: Vec<usize> = cfg.moe_blocks().iter().map(|&block| cfg.blocks[block].mixer_sublayer).collect();
+        let start = |boundary: &str, sparks: usize, onboard: OnboardSetting| -> Result<Vec<std::path::PathBuf>> {
+            let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0", "--exl3-prefill", "rtx:int8", "--exl3-decode", "rtx:int8",
+                "--expert-swap-boundary", boundary])?.args;
+            let resolved = options::resolve_for_checkpoint_view(&args, &cfg, &view, false, sparks, &catalog.routed_backend())?;
+            let whole = !startup::pages_without_whole_layers(&resolved, sparks, onboard);
+            let entries = startup::packages_on_card(&catalog.trunk_expert_packages(&cfg, &root, &trunk), whole);
+            let plan = startup::plan_fitq2_routed_startup_packages(&resolved, geometry, 1, Some(&entries), ROWS, None, false)?;
+            let order = plan.trunk.context("trunk plan")?.0;
+            let loaded = startup::preload_trunk_exl3(device, &root, Some((&entries, order)), 1, ROWS, geometry, &resolved)?;
+            Ok(loaded.context("one card")?.iter().map(|module| module.directory().to_path_buf()).collect())
+        };
+        use OnboardSetting::{All, Auto, Layers};
+        for boundary in ["static", "on"] {
+            assert_eq!(start(boundary, 2, Layers(0))?, uniform, "{boundary}");
+        }
+        // Everywhere else the card may get a compact layer, so the start asks for its programs at once.
+        let may_hold = [("static", 2, Auto), ("on", 2, Layers(1)), ("static", 2, All), ("off", 2, Auto), ("off", 0, Layers(0))];
+        for (boundary, sparks, onboard) in may_hold {
+            let error = start(boundary, sparks, onboard).expect_err("a start without ragged programs");
+            assert!(format!("{error:#}").contains("-ragged"), "{boundary} {sparks} {onboard:?}: {error:#}");
+        }
+        let compact_only = catalog.trunk_expert_packages(&cfg, &root, &[compact]);
+        assert_eq!(startup::packages_on_card(&compact_only, false).len(), 1, "nothing to page: the entry stays");
 
         write_ragged_siblings(&root, geometry, programs, ROWS)?;
         let ragged: Vec<_> = capacities.iter().map(|&capacity| root.join(programs.export_for(capacity, true))).collect();
         modules.extend(install_cpu_slot_modules(&ragged, geometry, 1, catalog.routed.class, 4)?);
+        assert_eq!(start("static", 2, Layers(0))?, uniform);
+        for (boundary, sparks, onboard) in may_hold {
+            assert_eq!(start(boundary, sparks, onboard)?, [&uniform[..], &ragged[..]].concat(), "{boundary} {sparks} {onboard:?}");
+        }
         let directories = [uniform, ragged].concat();
         let topk = cfg.moe.num_experts_per_tok;
         let plane = |bytes: usize| Allocation::new(device, bytes, Tag::workspace("test"));
