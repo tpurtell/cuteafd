@@ -3607,7 +3607,8 @@ def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
     if fitq:
         config["quantization_config"] = {"quant_method": "fitq"}
     keys = f"RTX_GPUS={rtx}\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS=64\n"
-    result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)))
+    result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41"})
     assert _deployment_plans(result), result.stderr
 
 
