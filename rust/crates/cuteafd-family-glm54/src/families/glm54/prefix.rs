@@ -620,6 +620,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_mtp_host_geometry_matches_admission() -> Result<()> {
+        use crate::shared::{bms_mla::open_pages::OpenPages, memory::{device::Device, TEST}};
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_loader_glm54::families::glm54::{admission::{gather_mtp, Cards, FactsRequest}, Catalog, Launch, LaunchRequest, Purpose};
+        use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
+        use cuteafd_loader_plan::plan::MediaMode;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for gpu in 0..2 { fixture.configure_memory(&library, gpu, 2 << 30)?; }
+        let dir = tempfile::tempdir()?;
+        let package = testing::write_planner_inputs(dir.path(), |_| "fq4");
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        for (gpus, kv) in [(1, MlaKvLayout::Fp8), (2, MlaKvLayout::Fp8), (1, MlaKvLayout::I4m)] {
+            let mut catalog = Catalog::open(&view)?;
+            catalog.cfg = catalog.cfg.with_kv_cache(kv);
+            let programs = if kv.is_bms() {
+                let path = dir.path().join("i4m");
+                std::fs::create_dir(&path)?;
+                testing::install(&path, &catalog.cfg, catalog.routed_programs(&view)?, testing::exported_scratch)
+            } else { package.programs.clone() };
+            let launch = Launch::open(&view, catalog.into(), &LaunchRequest {
+                purpose: Purpose::Serve, programs: &programs, sms: &[188, 188][..gpus], sparks: 4,
+                decode_rows: 64, prefill_rows: 256, waves: 1, context: 8192, sequences: 2,
+                prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO,
+            })?;
+            let inputs = gather_mtp(&FactsRequest {
+                checkpoint: &checkpoint, launch: &launch, cards: Cards::Planned(vec![95 << 30; gpus]),
+                sparks: vec![115 << 30; 4], explicit_context: true, pool_tokens: None, target_pool_tokens: None,
+                draft: None, vision: MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+                host: (256 << 30, 240 << 30), host_cache_bytes: None, prefix_entries: 32, prefix_mark_budget: 1 << 30,
+                prefix_slots: None, prefix_min_tokens: None, replies: Default::default(), decode_graphs: true,
+                expert_usage: false, resident_weight_limit: None, kv_tier: Default::default(),
+            }, 3)?;
+            let (cfg, slots, layout) = (&inputs.cfg, inputs.shape.sequences, inputs.cache(3)?);
+            let mut pairs = Vec::new();
+            let mut banks = Vec::new();
+            for gpu in 0..gpus {
+                let device = Device { library: &library, id: gpu as i32 };
+                let mut cache = Cache::new(device, layout.clone())?;
+                if let Some(segment) = MarkLayout::new(cfg, gpus).open_rows {
+                    let staging = cuteafd_core::BmsStaging::new(slots, segment.layers, segment.channels, 64)
+                        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                    cache.open = Some(OpenPages::allocate(device, "glm54", staging)?);
+                }
+                let allocate = |bytes| Allocation::new(device, bytes, TEST).map(Rc::new);
+                banks.push([allocate(layout.bank(0).len())?, allocate(layout.index_bank(0).len())?]);
+                pairs.push((cache, Rc::new(Stream::new(device)?)));
+            }
+            let device = pairs[0].1.device;
+            let draft = inputs.native_draft().unwrap();
+            let pending = Rc::new(Allocation::new(device, draft.pending_bytes, TEST)?);
+            let open = draft.open.map(|staging| OpenPages::allocate(device, "glm54", staging)).transpose()?;
+            let window = WindowPool::new(WindowPages::new(cfg, gpus), slots, layout.window_ids().start, layout.window_pages)?;
+            let prefix = Prefix::new(cfg, pairs, Rc::new(RefCell::new(window)), inputs.mark_slots)?
+                .with_mtp(Some(MtpCache { pending, slots, pitch: cfg.hidden * 2, banks, open }))?;
+            let live = prefix.layout().host_geometry();
+            assert_eq!(inputs.host_geometry, live, "gpus={gpus} kv={kv:?}");
+            // Only the lead card holds the draft mark. Other cards contribute a target mark each.
+            assert_eq!(inputs.mark_bytes + (gpus - 1) as u64 * prefix.mark_bytes as u64, live.mark_bytes);
+        }
+        Ok(())
+    }
+
     /// `#1521` PR 7: verifies GLM-5.4 `Prefix::kv_tier_spec()`, `Prefix::layout()`,
     /// `Cache::new_with_dmabuf`, and `PrefixFamilyPageMapper::component_specs()` 1:1 parity with
     /// `spark_kv_components_for_layout` across BOTH 1-GPU (`Uniform`) and 2-GPU (`Parity`

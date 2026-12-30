@@ -165,10 +165,11 @@ fn gather_with(request: &FactsRequest<'_>, mtp: Option<usize>) -> Result<Glm54In
     // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
     // to 2 HostStore staging slots.
     let host_stages_marks = raw_quota > 0 && !request.kv_tier.is_enabled();
+    let mark_bytes = mark + draft_mark;
     let mark_slots = match request.prefix_entries {
         0 => 0,
         entries => request.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.sequences as u64,
-            entries, mark + draft_mark, request.prefix_mark_budget, host_stages_marks)),
+            entries, mark_bytes, request.prefix_mark_budget, host_stages_marks)),
     };
     if request.kv_tier.is_enabled() {
         ensure!(
@@ -205,7 +206,7 @@ fn gather_with(request: &FactsRequest<'_>, mtp: Option<usize>) -> Result<Glm54In
         steps: (0..gpus).map(|gpu| launch.step_layout(gpu)).collect::<Result<_>>()?,
         contexts: (0..gpus).filter_map(|gpu| launch.context_layout(gpu).transpose()).collect::<Result<_>>()?,
         mark_slots: mark_slots.try_into()?,
-        mark_bytes: mark,
+        mark_bytes,
         // The experts, the tower and the drafter have loaders of their own.
         weight_load: MountLoad { fitq2_lanes: launch.card_staging_bytes()?, ..MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
             !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)? }.allocations("glm54.mount"),
