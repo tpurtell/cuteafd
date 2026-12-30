@@ -664,6 +664,7 @@ pub fn admit_with_boundary(
                 bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
             let card_scratch = bank.card_scratch_for_rows(&dry_classes, workspace_rows)?;
+            let further_code = bank.further_code_bytes(&dry_classes, workspace_rows)?;
             let remote_count = inputs.routed.len() - pinned_p;
             let split = Fitq2SplitWorkSizing::compute(
                 launch.shape.decode_rows,
@@ -708,6 +709,7 @@ pub fn admit_with_boundary(
                 workspace_rows,
                 card_workspace,
                 card_scratch,
+                further_code,
                 split,
                 online: online_sizing,
             });
@@ -834,6 +836,7 @@ pub fn admit_with_boundary(
             bank.card_workspace_for_rows(&actual_classes, workspace_rows)?;
         let card_workspace = [ws_scratch as u64, ws_output as u64];
         let card_scratch = bank.card_scratch_for_rows(&actual_classes, workspace_rows)?;
+        let further_code = bank.further_code_bytes(&actual_classes, workspace_rows)?;
         let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
 
         let mut pass2_inputs = inputs.clone();
@@ -845,6 +848,7 @@ pub fn admit_with_boundary(
             workspace_rows,
             card_workspace,
             card_scratch: card_scratch.clone(),
+            further_code,
             split,
             online: attempt_online_sizing,
         });

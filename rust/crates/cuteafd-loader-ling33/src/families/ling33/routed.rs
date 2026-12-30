@@ -112,6 +112,9 @@ pub fn classes_for_layers(cfg: &Ling33Config, layers: &[usize]) -> Vec<Activatio
         .collect()
 }
 
+/// What CUDA takes from the card at once for program code.
+const CODE_BLOCK_BYTES: u64 = 2 << 20;
+
 /// `classes` with all of their programs.
 fn all_programs(classes: &[ActivationClass]) -> Vec<CardClass> {
     classes.iter().map(|&class| CardClass { class, decode_only: false }).collect()
@@ -342,6 +345,25 @@ impl RoutedBank {
             package.decode_only = classes.iter().any(|bound| bound.class == class && bound.decode_only);
         }
         packages
+    }
+
+    /// The card memory for the code of the expert packages beyond the largest one, which `ling33/driver-after-sample` was
+    /// measured with. CUDA loads a package's programs when they are created and takes 2 MiB blocks for them, so this is
+    /// the size of their libraries, rounded up for each package: 14 MiB for a complete package at 4 bits, where 12 were
+    /// measured, and 2 MiB for one that only decodes, which took no block of its own (#1659).
+    pub fn further_code_bytes(&self, classes: &[CardClass], rows: usize) -> Result<u64> {
+        let sizes = classes.iter().map(|bound| {
+            let capacities =
+                self.programs.package_capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows, bound.decode_only)?;
+            let libraries = capacities.iter().try_fold(0u64, |sum, &capacity| {
+                let library = self.card_dir(bound.class).join(self.programs.export(capacity)).join("libcuteafd_exl3.so");
+                let size = std::fs::metadata(&library)
+                    .with_context(|| format!("missing expert program library {}", library.display()))?.len();
+                anyhow::Ok(sum + size)
+            })?;
+            Ok(libraries.next_multiple_of(CODE_BLOCK_BYTES))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(sizes.iter().sum::<u64>() - sizes.iter().max().copied().unwrap_or(0))
     }
 
     /// The deployment's full list of Spark [`ExpertPackage`] entries for `rank` (`[Unclamped(4..64), Clamp10(64..72)]`).
