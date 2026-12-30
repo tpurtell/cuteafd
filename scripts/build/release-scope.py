@@ -222,6 +222,28 @@ FITQ2_OFFLINE_PACKAGES = {
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
+        ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
+}
+# Pinned FITQ 2.0 checkpoints whose manifests require ragged routed-expert sibling exports (#1537).
+FITQ2_RAGGED_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
+        'nemochonk_flash',
+}
+# Pinned FITQ 2.0 checkpoints whose bundled vision tower is quantized in fq6 and maps to a
+# `fitq2_<tag>` vision owner in libcuteafd_native.so (CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON).
+FITQ2_VISION_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5', '9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8'): 'hy4f',
+    ('wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw', '7ca84673ccba6d65e125d8b5fe0998dc9a3d120e'): 'glm54',
+    ('wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw', '7b071cf34c70d23d9783f1adf40b6d1cd6ce5970'): 'glm54',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'ling33',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'ling33',
+}
+# Release family -> (vision_attention.cmake fitq2_<tag>, fitq_manifest.json vision tensor prefixes).
+FITQ2_VISION_FAMILIES = {
+    'hy4_flash': ('hy4f', ('vit.',)),
+    'glm54': ('glm54', ('model.visual.',)),
+    'ling33': ('ling33', ('model.visual.', 'linear_proj.')),
 }
 # The two Ling-3.3 activation geometries share the routed slot class of each
 # published width map (scripts/tests/fixtures/fitq2-core-codes.json).
@@ -330,6 +352,8 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
             if family == 'ling33' and values.get('VISION', 'auto') != 'off':
                 scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
+            if ragged := FITQ2_RAGGED_OFFLINE_PACKAGES.get(pin):
+                scopes['CUTEAFD_WIP_FITQ_RAGGED'] = ragged
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
@@ -384,10 +408,11 @@ def fitq_worlds(_packages, _family):
 EXL3_CAPACITIES = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
 
 
-def fitq_slot_packages(repo, experts):
+def fitq_slot_packages(repo, experts, ragged=()):
     """The geometry, codes and programs of each FITQ 2.0 slot package among `experts`, as the packager of the build revision
     lists them. The engine never replaces a missing one with a program of another package."""
     registry = scopes_module(repo)._load_fitq_aot_registry()
+    ragged_set = set(ragged)
     result, packager = {}, None
     for item in sorted(experts):
         geometry, kind = item.split(':', 1)
@@ -399,11 +424,16 @@ def fitq_slot_packages(repo, experts):
         require(name is not None and geometry in registry.FITQ_SLOT_GEOMETRIES,
                 f'{item} is not a FITQ 2.0 slot package of {geometry}')
         packager = packager or expert_packager(repo)
+        want_ragged = geometry in ragged_set
         # Every rank width of a role has the same programs; only their options differ.
-        result[item] = dict(geometry=geometry, bits=list(menu), programs={role: [
+        record = dict(geometry=geometry, bits=list(menu), programs={role: [
             f'm{capacity}' + (f'-{schedule}' if schedule else '') for capacity, schedule, _ in packager['slot_exports'](
-                geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES, a8_decode=True)]
+                geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES,
+                a8_decode=True, ragged=want_ragged)]
             for role in ('coordinator', 'expert')})
+        if want_ragged:
+            record['ragged'] = True
+        result[item] = record
     return result
 
 
@@ -501,6 +531,41 @@ def derive(repo, matrix, scope='all', environ=None):
 QWEN4_MOE_KIT = 'scripts/build/package-qwen4moe-program-kit.py'
 EXPERT_PACKAGER = 'python/tools/aot/package_exl3_aot.py'
 DENSE_EXPORTER = 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py'
+VISION_EXPORTER = 'python/tools/aot/export_b12x_vision_aot.py'
+
+
+def fitq2_vision_symbols(repo, tag):
+    """The libcuteafd_native.so dynamic init symbols for one CUTEAFD_ENABLE_FITQ2_VISION_AOT family."""
+    path = repo / VISION_EXPORTER
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('release_vision_exporter', path)
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    if not hasattr(exporter, 'fitq2_vision_names'):
+        return None
+    return [f'cuteafd_{name}_cuda_init' for name in exporter.fitq2_vision_names(tag)]
+
+
+def entry_fitq2_vision_family(repo, family, values):
+    """The `vision_attention.cmake` fitq2_<tag> family required by `values`, or None."""
+    if values.get('VISION', 'auto') == 'off' or family not in FITQ2_VISION_FAMILIES:
+        return None
+    tag, prefixes = FITQ2_VISION_FAMILIES[family]
+    wip = scopes_module(repo)
+    snapshot = wip.checkpoint_snapshot(values)
+    if snapshot is not None:
+        manifest_path = snapshot / 'fitq_manifest.json'
+        if not manifest_path.is_file():
+            return None
+        tensors = json.loads(manifest_path.read_text(encoding='utf-8')).get('tensors', {})
+        if any(isinstance(rec, dict) and name.startswith(prefixes)
+               and rec.get('kind') == 'packed' and rec.get('code') == 'fq6' and rec.get('rot_out') == 1
+               for name, rec in tensors.items()):
+            return tag
+        return None
+    pin = (values.get('MODEL_ID'), values.get('MODEL_REVISION'))
+    return tag if FITQ2_VISION_OFFLINE_PACKAGES.get(pin) == tag else None
 
 
 def expert_packager(repo):
@@ -569,6 +634,8 @@ def requirements(repo, matrix, scope):
         if family == 'deepseek_v41':
             if any(s.startswith('v41:exl3-') for s in experts):
                 programs = {'dense_trellis_k6'}
+                if any(s.endswith('-fitq') for s in experts) and values.get('VISION', 'auto') != 'off':
+                    programs.add('fitq2_fq6_vision')
         elif family == 'deepseek_v4':
             tag = 'dsv4p' if any(s.startswith('dsv4p:') for s in experts) else 'dsv4f'
             programs = {tag, tag + '2'} if dual else {tag}
@@ -667,14 +734,27 @@ def requirements(repo, matrix, scope):
             entry_record['flash_reply_geometry'] = flash_reply_geometry(repo)
         if family == 'qwen4_moe':
             entry_record['qwen4_moe_kit'] = scopes_module(repo).qwen4_moe_kit_contract()
-        if slots := fitq_slot_packages(repo, experts | set(spark_experts)):
+        ragged_geoms = tokens(scopes.get('CUTEAFD_WIP_FITQ_RAGGED', ''))
+        if slots := fitq_slot_packages(repo, experts | set(spark_experts), ragged=ragged_geoms):
             # The Spark inventory checker runs over stdin without a checkout.
             entry_record['fitq_slot_packages'] = slots
+        if vision_tag := entry_fitq2_vision_family(repo, family, values):
+            if vision_syms := fitq2_vision_symbols(repo, vision_tag):
+                entry_record['fitq2_vision_group'] = f'fitq2_{vision_tag}'
+                entry_record['fitq2_vision_symbols'] = vision_syms
         if decode is not None and 'dense_trellis_k6' in programs and family in FITQ_DENSE_A8_DECODE_INVENTORY:
             name = FITQ_DENSE_A8_DECODE_INVENTORY[family]
             entry_record['fitq_dense_int8_decode'] = {name: decode[name]}
         result.append(entry_record)
     if scope == 'all':
+        vision_union = sorted({sym for rec in result for sym in rec.get('fitq2_vision_symbols', ())})
+        if vision_union:
+            # Complete releases ship native fq6 vision AOT on both coordinator and Spark
+            # (e.g. Hy4.1-flash 1 RTX + 1 Spark may place the vision tower on the Spark even
+            # when the release cards run on RTX only).
+            result.append(dict(name='fitq2-vision-aot', family='fitq2_vision', programs=[], experts=[],
+                               spark_experts=[], spark_count=1, context_split=False, audio=False,
+                               fitq2_vision_group='fitq2_vision', fitq2_vision_symbols=vision_union))
         if decode is not None:
             result.append(dict(name='fitq-dense-int8-decode', family='fitq_dense_int8_decode', programs=[], experts=[],
                                spark_experts=[], spark_count=0, context_split=False, audio=False,
@@ -949,6 +1029,9 @@ def check_fitq_slot_package(package, metadata, contract, layouts, role):
     has the same codes and program names."""
     require((metadata.get('geometry'), metadata.get('codebook')) == (contract['geometry'], 'fitq'),
             f'{package}: wrong FITQ 2.0 slot geometry or codebook')
+    if contract.get('ragged'):
+        require(metadata.get('fitq_ragged') is True,
+                f'{package}: missing FITQ 2.0 ragged sibling exports (fitq_ragged=true)')
     variants = {v['directory']: v for v in metadata['variants']}
     wanted = [f'{layout}/{program}' for layout in layouts for program in contract['programs'][role]]
     missing = [name for name in wanted if name not in variants]
@@ -956,6 +1039,9 @@ def check_fitq_slot_package(package, metadata, contract, layouts, role):
     wrong = [name for name in wanted if (variants[name].get('fitq_abi'), variants[name].get('codebook'),
                                          variants[name].get('bits')) != (1, 'fitq', contract['bits'])]
     require(not wrong, f'{package}: wrong FITQ 2.0 slot ABI or codes {wrong}')
+    if contract.get('ragged'):
+        wrong_ragged = [name for name in wanted if name.endswith('-ragged') and variants[name].get('ragged') is not True]
+        require(not wrong_ragged, f'{package}: FITQ 2.0 ragged variants missing ragged=true {wrong_ragged}')
 
 
 def check_inventory(root, role, wanted, symbols=None):
@@ -1023,6 +1109,11 @@ def check_inventory(root, role, wanted, symbols=None):
                     f"expert_reply_fp8_h{geometry['hidden']}_k{geometry['top_k']}_{fmt}{suffix}"
                     for fmt in (1, 2) for suffix in ('', '_segmented')}
                 require(required <= names, f'missing Flash reply programs {sorted(required - names)}')
+            if role == 'expert' and 'fitq2_fq6_vision' in entry['programs']:
+                manifest = read_json(share / 'PROGRAMS.json')
+                present = {p.get('family') for p in manifest.get('programs', [])}
+                require('fitq2_fq6_vision' in present,
+                        'PROGRAMS.json missing V4.1 FITQ 2.0 vision program family fitq2_fq6_vision')
             if role == 'expert' and entry['family'] == 'ergo':
                 manifest = read_json(share / 'PROGRAMS.json')
                 present = {p.get('family') for p in manifest.get('programs', [])}
@@ -1102,6 +1193,12 @@ def check_inventory(root, role, wanted, symbols=None):
                                     f'V41_EXPERT_TP_AOT.json missing native expert package {item}')
                     for symbol in required:
                         require(symbol in symbols, f'missing native expert package {item} ({symbol})')
+            if vision_symbols := entry.get('fitq2_vision_symbols'):
+                group = entry.get('fitq2_vision_group', 'fitq2_vision')
+                missing = [sym for sym in vision_symbols if sym not in symbols]
+                require(not missing,
+                        f'libcuteafd_native.so lacks {group} vision AOT symbols {missing} '
+                        '(rebuild with CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON and CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON)')
             if entry['audio']:
                 require('cuteafd_audio_required' in symbols, 'missing audio tower package (cuteafd_audio_required)')
                 if entry['family'] == 'muse_spark':
@@ -1138,7 +1235,7 @@ def revision_requirements(repo, revision):
     require(matrices, 'build revision is missing its shipping matrix')
     family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
-        QWEN4_MOE_KIT, EXPERT_PACKAGER, DENSE_EXPORTER,
+        QWEN4_MOE_KIT, EXPERT_PACKAGER, DENSE_EXPORTER, VISION_EXPORTER,
         'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,

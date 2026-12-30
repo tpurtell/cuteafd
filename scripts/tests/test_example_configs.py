@@ -1824,9 +1824,24 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(variant, size, rtx, 
         ("k4", "min"): "This layout is not tested yet",
     }
     assert tested[(variant, size)] in " ".join(text.replace("#", " ").split())
+    if variant == "4bpw":
+        for flag in (
+            "CUTEAFD_WIP_FITQ_DENSE_CODES=fq5p5",
+            "CUTEAFD_WIP_VISION_ATTENTION_AOT=ON",
+            "CUTEAFD_WIP_FITQ2_VISION_AOT=ON",
+        ):
+            assert flag in text, f"{name} missing {flag}"
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
     guide = (ROOT / "docs/models/hy4_flash.md").read_text()
     assert f"examples/configs/{name}" in guide and revision in guide
+    if variant == "4bpw":
+        for snippet in (
+            "CUTEAFD_WIP_FITQ_DENSE_CODES=fq5p5 CUTEAFD_WIP_VISION_ATTENTION_AOT=ON CUTEAFD_WIP_FITQ2_VISION_AOT=ON",
+            "39 of 42 rows",
+            "0.0198",
+            "0.0244",
+        ):
+            assert snippet in guide, f"docs/models/hy4_flash.md missing {snippet!r}"
     assert not [token for token in PRIVATE if token in text]
 
 

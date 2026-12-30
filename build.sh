@@ -185,6 +185,37 @@ fitq_ragged_pattern='^(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash
 export CUTEAFD_RELEASE_FITQ_RAGGED="$fitq_ragged"
 printf -v release_fitq_ragged_assignment 'export CUTEAFD_RELEASE_FITQ_RAGGED=%q' "$fitq_ragged"
 release_scope_exports+=$'\n'"$release_fitq_ragged_assignment"
+# Default native FITQ 2.0 fq6 vision AOT (fitq2_{hy4f,glm54,ling33} in
+# libcuteafd_native.so) when Hy4-flash, GLM-5.4, or Ling-3.3 FITQ 2.0 experts
+# are in scope and vision attention AOT is enabled (both coordinator and Spark,
+# since 1 RTX + 1 Spark can place the vision tower on a Spark). `${VAR-default}`
+# preserves explicit caller overrides (`ON`, `OFF`, or empty `""` normalized to
+# `OFF`).
+vision_attention_aot="${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}"
+case "$vision_attention_aot" in
+  ON|OFF) ;;
+  *) release_die "CUTEAFD_RELEASE_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" ;;
+esac
+default_fitq2_vision_aot="OFF"
+fitq2_vision_pattern=';(hy4f|glm|ling33_unclamped|ling33_clamp10):exl3-k[^;]*-fitq;'
+if [[ "$vision_attention_aot" == ON && ";$all_release_experts;" =~ $fitq2_vision_pattern ]]; then
+  default_fitq2_vision_aot="ON"
+fi
+fitq2_vision_aot="${CUTEAFD_RELEASE_FITQ2_VISION_AOT-$default_fitq2_vision_aot}"
+[[ -n "$fitq2_vision_aot" ]] || fitq2_vision_aot="OFF"
+case "$fitq2_vision_aot" in
+  ON|OFF) ;;
+  *) release_die "CUTEAFD_RELEASE_FITQ2_VISION_AOT must be ON, OFF or empty, got: $fitq2_vision_aot" ;;
+esac
+if [[ "$fitq2_vision_aot" == ON && "$vision_attention_aot" != ON ]]; then
+  release_die "CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON requires CUTEAFD_RELEASE_VISION_ATTENTION_AOT=ON"
+fi
+export CUTEAFD_RELEASE_VISION_ATTENTION_AOT="$vision_attention_aot"
+export CUTEAFD_RELEASE_FITQ2_VISION_AOT="$fitq2_vision_aot"
+printf -v release_vision_attention_assignment 'export CUTEAFD_RELEASE_VISION_ATTENTION_AOT=%q' "$vision_attention_aot"
+release_scope_exports+=$'\n'"$release_vision_attention_assignment"
+printf -v release_fitq2_vision_assignment 'export CUTEAFD_RELEASE_FITQ2_VISION_AOT=%q' "$fitq2_vision_aot"
+release_scope_exports+=$'\n'"$release_fitq2_vision_assignment"
 
 
 release_load_config "$config"
@@ -753,6 +784,7 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   -e "CUTEAFD_RELEASE_FP8_MOE_BF16_FAMILIES=$bf16_families" \
   -e "CUTEAFD_RELEASE_AUDIO_AOT=$audio_aot" \
   -e "CUTEAFD_RELEASE_VISION_ATTENTION_AOT=${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}" \
+  -e "CUTEAFD_RELEASE_FITQ2_VISION_AOT=${CUTEAFD_RELEASE_FITQ2_VISION_AOT:-OFF}" \
   ${coordinator_native_build_env_args[@]+"${coordinator_native_build_env_args[@]}"} \
   ${release_export_jobs_env_args[@]+"${release_export_jobs_env_args[@]}"} \
   -e "CUTEAFD_RELEASE_DSV4_AOT=${CUTEAFD_RELEASE_DSV4_AOT:-ON}" \
@@ -997,6 +1029,7 @@ docker run --rm --name "$export_container" \
   -e "CUTEAFD_RELEASE_FP8_MOE_BF16_FAMILIES=$bf16_families" \
   -e "CUTEAFD_RELEASE_AUDIO_AOT=$audio_aot" \
   -e "CUTEAFD_RELEASE_VISION_ATTENTION_AOT=${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}" \
+  -e "CUTEAFD_RELEASE_FITQ2_VISION_AOT=${CUTEAFD_RELEASE_FITQ2_VISION_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_ERGO_AOT=${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_QWEN4_MOE_AOT=${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_NEMOCHONK_AOT=${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" \
