@@ -275,6 +275,7 @@ pub(super) fn make_synthetic_layer_init(
             expert_codes: vec![fq4; total_experts],
             descriptor_map: desc,
             resident_bitset: bitset,
+            spark_resident: None,
             bitset_device_offset,
         },
         geom,
@@ -1531,6 +1532,7 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
             expert_codes,
             descriptor_map: partial_plan.descriptor_map.clone(),
             resident_bitset: partial_plan.resident_bitset(),
+            spark_resident: None,
             bitset_device_offset: 0,
         }],
         1,
@@ -2360,6 +2362,7 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
             expert_codes: vec![code; 4],
             descriptor_map: l2_partial.descriptor_map.clone(),
             resident_bitset: l2_partial.resident_bitset(),
+            spark_resident: None,
             bitset_device_offset: 0,
         }],
         1,
@@ -3717,6 +3720,7 @@ fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous
                 expert_codes: vec![code; total_e],
                 descriptor_map: l1_partial.descriptor_map.clone(),
                 resident_bitset: l1_partial.resident_bitset(),
+                spark_resident: None,
                 bitset_device_offset: 0,
             }],
             1,
@@ -3994,5 +3998,1702 @@ fn online_swap_repack_preserves_uniform_suh_and_detects_mismatched_swapped_in_su
             assert!(post_res?);
         }
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `#1657` PR 2 Dual-Card (`CARDS = 2`) Coordinator, Driver & Seam Tests
+// ---------------------------------------------------------------------------
+
+struct DualCardMockPullTicket {
+    ticket: Ticket,
+    card: u8,
+    offset: u64,
+    ranks: Vec<u8>,
+    state: State,
+    cancel_calls: usize,
+    close_calls: usize,
+}
+
+struct DualCardMockPullInner {
+    board: Board,
+    serial: u64,
+    spark_world: usize,
+    shares_by_rank: Vec<u32>,
+    fail_request_on_card: BTreeMap<u8, PullError>,
+    tickets: Vec<DualCardMockPullTicket>,
+    live_ranges: BTreeMap<(u8, u64), Ticket>,
+    request_log: Vec<(ExpertKey, u8, u64, Vec<u8>)>,
+}
+
+struct DualCardMockPull {
+    inner: RefCell<DualCardMockPullInner>,
+}
+
+impl DualCardMockPull {
+    fn new(spark_world: usize, shares_by_rank: Vec<u32>) -> Self {
+        assert_eq!(shares_by_rank.len(), spark_world);
+        Self {
+            inner: RefCell::new(DualCardMockPullInner {
+                board: Board::default(),
+                serial: 0,
+                spark_world,
+                shares_by_rank,
+                fail_request_on_card: BTreeMap::new(),
+                tickets: Vec::new(),
+                live_ranges: BTreeMap::new(),
+                request_log: Vec::new(),
+            }),
+        }
+    }
+
+    fn set_state(&self, ticket: Ticket, state: State) {
+        let mut inner = self.inner.borrow_mut();
+        let mut remove_key = None;
+        if let Some(t) = inner.tickets.iter_mut().find(|t| t.ticket == ticket) {
+            t.state = state;
+            if state.ended() {
+                remove_key = Some((t.card, t.offset));
+            }
+        }
+        if let Some(k) = remove_key {
+            inner.live_ranges.remove(&k);
+        }
+    }
+
+    fn inject_request_error(&self, card: u8, err: PullError) {
+        self.inner.borrow_mut().fail_request_on_card.insert(card, err);
+    }
+
+    fn close_calls(&self, ticket: Ticket) -> usize {
+        self.inner
+            .borrow()
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket)
+            .map_or(0, |t| t.close_calls)
+    }
+
+    fn cancel_calls(&self, ticket: Ticket) -> usize {
+        self.inner
+            .borrow()
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket)
+            .map_or(0, |t| t.cancel_calls)
+    }
+
+    fn request_log(&self) -> Vec<(ExpertKey, u8, u64, Vec<u8>)> {
+        self.inner.borrow().request_log.clone()
+    }
+}
+
+impl ExpertPullClient for DualCardMockPull {
+    fn spark_world(&self) -> usize {
+        self.inner.borrow().spark_world
+    }
+
+    fn card_count(&self) -> usize {
+        2
+    }
+
+    fn shares(&self, _key: ExpertKey) -> Result<Vec<Share>, PullError> {
+        let inner = self.inner.borrow();
+        Ok(inner
+            .shares_by_rank
+            .iter()
+            .enumerate()
+            .map(|(r, &bytes)| Share { rank: r as u8, bytes })
+            .collect())
+    }
+
+    fn request(&self, _key: ExpertKey, _offset: u64) -> Result<Ticket, PullError> {
+        Err(PullError::Range)
+    }
+
+    fn request_on_card(
+        &self,
+        key: ExpertKey,
+        card: u8,
+        offset: u64,
+        ranks: &[u8],
+    ) -> Result<Ticket, PullError> {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(err) = inner.fail_request_on_card.remove(&card) {
+            return Err(err);
+        }
+        assert!(
+            !inner.live_ranges.contains_key(&(card, offset)),
+            "SAFETY VIOLATION: reused card {card} staging offset {offset} while prior ticket live/Cancelling!"
+        );
+        inner.serial += 1;
+        let serial = inner.serial;
+        let ticket = inner.board.open(serial).ok_or(PullError::Full)?;
+        inner.live_ranges.insert((card, offset), ticket);
+        inner
+            .request_log
+            .push((key, card, offset, ranks.to_vec()));
+        inner.tickets.push(DualCardMockPullTicket {
+            ticket,
+            card,
+            offset,
+            ranks: ranks.to_vec(),
+            state: State::Queued,
+            cancel_calls: 0,
+            close_calls: 0,
+        });
+        Ok(ticket)
+    }
+
+    fn state(&self, ticket: Ticket) -> State {
+        self.inner
+            .borrow()
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket)
+            .map_or(State::Closed, |t| t.state)
+    }
+
+    fn cancel(&self, ticket: Ticket) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(t) = inner.tickets.iter_mut().find(|t| t.ticket == ticket) {
+            t.cancel_calls += 1;
+            if !t.state.ended() {
+                t.state = State::Cancelling;
+            }
+        }
+    }
+
+    fn close(&self, ticket: Ticket) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(t) = inner.tickets.iter_mut().find(|t| t.ticket == ticket) {
+            assert!(
+                t.state.ended(),
+                "SAFETY VIOLATION: close() called on non-ended ticket {:?}",
+                t.state
+            );
+            t.close_calls += 1;
+            t.state = State::Closed;
+            inner.board.close(ticket);
+        }
+    }
+}
+
+struct DualCardMockRepack {
+    next_fence: u64,
+    ready: BTreeMap<u64, Result<bool>>,
+    fail_start_on_card: BTreeMap<usize, bool>, // true = PostEnqueue, false = PreEnqueue
+    started: Vec<(usize, usize, u64, usize, usize)>,
+}
+
+impl DualCardMockRepack {
+    fn new() -> Self {
+        Self {
+            next_fence: 1,
+            ready: BTreeMap::new(),
+            fail_start_on_card: BTreeMap::new(),
+            started: Vec::new(),
+        }
+    }
+
+    fn set_ready(&mut self, fence: u64, val: Result<bool>) {
+        self.ready.insert(fence, val);
+    }
+
+    fn fail_start(&mut self, card: usize, post_enqueue: bool) {
+        self.fail_start_on_card.insert(card, post_enqueue);
+    }
+}
+
+impl RepackExecutor for DualCardMockRepack {
+    fn start_repack(
+        &mut self,
+        slot: usize,
+        slot_offset: u64,
+        plan: &Fitq2RepackPlan,
+    ) -> std::result::Result<u64, RepackStartError> {
+        self.start_repack_on_card(0, slot, slot_offset, plan)
+    }
+
+    fn start_repack_on_card(
+        &mut self,
+        card: usize,
+        slot: usize,
+        slot_offset: u64,
+        plan: &Fitq2RepackPlan,
+    ) -> std::result::Result<u64, RepackStartError> {
+        assert_eq!(plan.target_world, 2);
+        assert_eq!(plan.target_rank, card);
+        if let Some(post) = self.fail_start_on_card.remove(&card) {
+            return if post {
+                Err(RepackStartError::PostEnqueue(anyhow::anyhow!(
+                    "injected card {card} post-enqueue failure"
+                )))
+            } else {
+                Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
+                    "injected card {card} pre-enqueue failure"
+                )))
+            };
+        }
+        let fence = self.next_fence;
+        self.next_fence += 1;
+        self.ready.insert(fence, Ok(false));
+        self.started
+            .push((card, slot, slot_offset, plan.layer_id, plan.expert_id));
+        Ok(fence)
+    }
+
+    fn poll_repack(&mut self, fence_id: u64) -> Result<bool> {
+        match self.ready.get(&fence_id) {
+            Some(Ok(true)) => {
+                self.ready.remove(&fence_id);
+                Ok(true)
+            }
+            Some(Ok(false)) => Ok(false),
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("unknown repack fence_id {fence_id}"),
+        }
+    }
+
+    fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()> {
+        self.ready.remove(&fence_id);
+        Ok(())
+    }
+}
+
+fn make_dual_card_coordinator(
+    global_inter: usize,
+    spark_world: usize,
+    gated: bool,
+    k_stage: usize,
+    staging_slots: usize,
+) -> Result<OnlineSwapCoordinator<DualCardMockPull, DualCardMockRepack>> {
+    use cuteafd_loader_placement::formats::fitq2::routed_shard;
+
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let total_experts = 8usize;
+    let initial_resident = [0usize, 1, 2, 3];
+    let cap = initial_resident.len();
+    let mut desc = vec![-1i32; 3 * total_experts];
+    for (local, &eid) in initial_resident.iter().enumerate() {
+        if gated {
+            desc[eid] = local as i32;
+        }
+        desc[total_experts + eid] = local as i32;
+        desc[2 * total_experts + eid] = local as i32;
+    }
+    let bitset = build_resident_bitset(total_experts, &initial_resident)?;
+    let s0 = routed_shard(global_inter, 2, 0)?;
+    let s1 = routed_shard(global_inter, 2, 1)?;
+    let mk_buf = |name: &str, bytes: usize| V41Exl3ResidentBuffer {
+        name: name.into(),
+        bytes,
+        initial_words: Vec::new(),
+    };
+    let mut bufs = vec![
+        mk_buf("up_suh", total_experts * TEST_H * 2),
+        mk_buf("down_svh", total_experts * TEST_H * 2),
+        mk_buf(
+            "intermediate_rotations",
+            total_experts * (if gated { 3 } else { 2 }) * s0.width * 2,
+        ),
+        mk_buf("descriptor_map", 3 * total_experts * 4),
+    ];
+    if gated {
+        bufs.push(mk_buf("gate_suh", total_experts * TEST_H * 2));
+    }
+    let layout = V41Exl3Residency {
+        layer: V41Exl3Layer::Backbone(3),
+        world: 2,
+        rank: 0,
+        ep_groups: 1,
+        ep_rank: 0,
+        total_experts,
+        codebook: Exl3Codebook::FitqF32,
+        ergo_unit_major: false,
+        ergo_spark_grouped: false,
+        fitq2_abi: Default::default(),
+        partial_residency: true,
+        resident_bitset: Some(bitset.clone()),
+        intermediate_start: s0.first,
+        experts: total_experts,
+        intermediate: s0.width,
+        tiers: vec![CODE_FQ4 as usize],
+        projection_counts: vec![[if gated { cap } else { 0 }, cap, cap]],
+        unit_map: None,
+        buffers: bufs,
+        loads: Vec::new(),
+    };
+    let master = MasterResidentTable::new_with_mode(
+        vec![MasterLayerInit {
+            layer_id: 3,
+            layout,
+            gated,
+            expert_codes: vec![fq4; total_experts],
+            descriptor_map: desc,
+            resident_bitset: bitset,
+            spark_resident: None,
+            bitset_device_offset: 0,
+        }],
+        k_stage,
+        SparkPoolMode::Complete,
+    )?;
+
+    let mk_geom = |rank: usize, first: usize, width: usize| Fitq2TargetGeometry {
+        layer_id: 3,
+        world: 2,
+        rank,
+        hidden: TEST_H,
+        global_intermediate: global_inter,
+        local_intermediate: width,
+        intermediate_offset: first,
+        experts: total_experts,
+        gated,
+        tile_order: ExpertTileOrder::InputMajor,
+        tiers: vec![CODE_FQ4 as usize],
+        projection_counts: vec![[if gated { cap } else { 0 }, cap, cap]],
+    };
+    let g0 = mk_geom(0, s0.first, s0.width);
+    let g1 = mk_geom(1, s1.first, s1.width);
+    let pull0 = fitq2_card_pull_bytes(&g0, spark_world, fq4)? as u64;
+    let pull1 = fitq2_card_pull_bytes(&g1, spark_world, fq4)? as u64;
+    let (stride0, _) =
+        cuteafd_core::expert_cache::online_pull_area_logical_bytes(pull0, staging_slots)?;
+    let (stride1, _) =
+        cuteafd_core::expert_cache::online_pull_area_logical_bytes(pull1, staging_slots)?;
+    let shares_by_rank: Vec<u32> = (0..spark_world)
+        .map(|tp| {
+            fitq2_spark_share_bytes_for_rank(TEST_H, global_inter, spark_world, tp, gated, fq4)
+                .map(|b| b as u32)
+        })
+        .collect::<Result<_>>()?;
+    let cfg = OnlinePolicyConfig {
+        base_hysteresis: 1.0,
+        max_hysteresis: 1.0,
+        min_hold_ns: 0,
+        retry_cooldown_ns: 1_000,
+        max_in_flight: staging_slots,
+        max_swaps_per_step: staging_slots,
+        ..Default::default()
+    };
+    OnlineSwapCoordinator::new_multi_card(
+        cfg,
+        master,
+        vec![BTreeMap::from([(3, g0)]), BTreeMap::from([(3, g1)])],
+        2,
+        staging_slots,
+        vec![stride0, stride1],
+        spark_world,
+        Some(DualCardMockPull::new(spark_world, shares_by_rank)),
+        DualCardMockRepack::new(),
+        0,
+    )?
+    .with_routed_tp(spark_world)
+}
+
+#[test]
+fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_pin() -> Result<()> {
+    for (label, global_inter, spark_world, gated, want_ranks0, want_ranks1) in [
+        // Uneven H128: I=640 -> RTX card 0 = [0..384), card 1 = [384..640); Spark TP2 matches 1:1.
+        ("uneven-I640-tp2-ungated", 640usize, 2usize, false, vec![0u8], vec![1u8]),
+        // Straddling Spark TP3: I=768 -> RTX card 0 = [0..384), card 1 = [384..768);
+        // Spark TP3 = [0..256), [256..512), [512..768) -> rank 1 straddles onto BOTH cards!
+        ("straddling-I768-tp3-gated", 768usize, 3usize, true, vec![0u8, 1], vec![1u8, 2]),
+    ] {
+        let mut coord = make_dual_card_coordinator(global_inter, spark_world, gated, 2, 2)?;
+        assert_eq!(coord.card_count(), 2, "{label}");
+        assert_eq!(coord.master().spark_pool_mode(), SparkPoolMode::Complete, "{label}");
+        if global_inter == 640 {
+            assert!(
+                coord.staging().slot_stride_bytes_for_card(0).unwrap()
+                    > coord.staging().slot_stride_bytes_for_card(1).unwrap(),
+                "{label}: card 0 (384 cols) must have strictly larger pull stride than card 1 (256 cols)"
+            );
+        }
+
+        // Trigger promotion of cold expert 5 on layer 3.
+        let hot = RouteDeltaBatch {
+            hot_routes: 0,
+            cold_routes: 50,
+            observed_waves: 5,
+            layers: vec![(3, 5, vec![(5, 50)])],
+        };
+        let s0 = coord.tick(10_000, Some(&hot), |_| Ok(true))?;
+        assert_eq!(s0.swaps_requested, 1, "{label}");
+        let log = coord.pull_client().unwrap().request_log();
+        assert_eq!(log.len(), 2, "{label}: one pull request per RTX card");
+        assert_eq!((log[0].1, &log[0].3), (0u8, &want_ranks0), "{label} card 0 overlapping ranks");
+        assert_eq!((log[1].1, &log[1].3), (1u8, &want_ranks1), "{label} card 1 overlapping ranks");
+
+        let (t0, t1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Pulling { ticket: t0 }, CardTransferState::Pulling { ticket: t1 }] => (*t0, *t1),
+            other => panic!("{label}: unexpected card states {other:?}"),
+        };
+
+        // Card 0 finishes pull + repack FIRST while card 1 is still Pulling -> MUST NOT commit!
+        coord.pull_client().unwrap().set_state(t0, State::Complete);
+        let s1 = coord.tick(20_000, None, |_| Ok(true))?;
+        assert_eq!((s1.swaps_committed, coord.global_epoch().0), (0, 0), "{label}");
+        assert_eq!(coord.pull_client().unwrap().close_calls(t0), 1, "{label}: pre-enqueue close(t0)");
+        let f0 = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Repacking { repack_fence_id }, CardTransferState::Pulling { .. }] => *repack_fence_id,
+            other => panic!("{label}: expected [Repacking, Pulling], got {other:?}"),
+        };
+        coord.repack_mut().set_ready(f0, Ok(true));
+        let s2 = coord.tick(30_000, None, |_| Ok(true))?;
+        assert_eq!((s2.swaps_committed, coord.global_epoch().0), (0, 0), "{label}: card 0 RepackReady alone must NOT advance epoch");
+        assert!(
+            matches!(
+                coord.slot_card_states(0),
+                Some([CardTransferState::RepackReady, CardTransferState::Pulling { .. }])
+            ),
+            "{label}"
+        );
+        assert!(!coord.master().layer(3).unwrap().is_resident(5), "{label}");
+
+        // Now card 1 finishes pull -> starts repack (still NOT committed until card 1 repack finishes!).
+        coord.pull_client().unwrap().set_state(t1, State::Complete);
+        let s3 = coord.tick(40_000, None, |_| Ok(true))?;
+        assert_eq!((s3.swaps_committed, coord.global_epoch().0), (0, 0), "{label}");
+        let f1 = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::RepackReady, CardTransferState::Repacking { repack_fence_id }] => *repack_fence_id,
+            other => panic!("{label}: expected [RepackReady, Repacking], got {other:?}"),
+        };
+        coord.repack_mut().set_ready(f1, Ok(true));
+        let s4 = coord.tick(50_000, None, |_| Ok(true))?;
+        assert_eq!((s4.swaps_committed, coord.global_epoch().0), (1, 1), "{label}: atomic dual-card epoch flip");
+        assert!(coord.master().layer(3).unwrap().is_resident(5), "{label}");
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)), "{label}");
+
+        // Round pin (`begin_spec_round`) freezes BOTH cards at epoch 1 while a second dual-card swap
+        // completes into `ready_commits`, then commits atomically after `end_spec_round`!
+        let (pin, pinned_ep) = coord.begin_spec_round();
+        assert_eq!(pinned_ep, SwapEpoch(1), "{label}");
+        let hot2 = RouteDeltaBatch {
+            hot_routes: 0,
+            cold_routes: 100,
+            observed_waves: 5,
+            layers: vec![(3, 5, vec![(6, 100)])],
+        };
+        let sp0 = coord.tick(60_000, Some(&hot2), |_| Ok(true))?;
+        assert_eq!(sp0.swaps_requested, 1, "{label}");
+        let (pt0, pt1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
+            other => panic!("{label}: {other:?}"),
+        };
+        coord.pull_client().unwrap().set_state(pt0, State::Complete);
+        coord.pull_client().unwrap().set_state(pt1, State::Complete);
+        let _ = coord.tick(70_000, None, |_| Ok(true))?;
+        let (pf0, pf1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Repacking { repack_fence_id: a }, CardTransferState::Repacking { repack_fence_id: b }] => (*a, *b),
+            other => panic!("{label}: {other:?}"),
+        };
+        coord.repack_mut().set_ready(pf0, Ok(true));
+        coord.repack_mut().set_ready(pf1, Ok(true));
+        let sp2 = coord.tick(80_000, None, |_| Ok(true))?;
+        assert_eq!(
+            (sp2.swaps_committed, sp2.swaps_deferred, sp2.ready_commits_pending, coord.global_epoch().0),
+            (0, 1, 1, 1),
+            "{label}: round pin must freeze epoch across both cards while freeing staging slot"
+        );
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)), "{label}");
+        assert!(!coord.master().layer(3).unwrap().is_resident(6), "{label}");
+
+        // Enter a synchronized dual-card step at epoch 1, unpin, commit to epoch 2, verify retiring bundle
+        // waits for `end_all_lanes_step` fence!
+        let (step_ep, changed) = coord.begin_all_lanes_step(SwapEpoch(0))?;
+        assert_eq!((step_ep, changed), (SwapEpoch(1), vec![3]), "{label}");
+        coord.end_spec_round(pin)?;
+        let sc = coord.tick(90_000, None, |_| Ok(false))?;
+        assert_eq!((sc.swaps_committed, coord.global_epoch().0), (1, 2), "{label}");
+        assert!(coord.master().layer(3).unwrap().is_resident(6), "{label}");
+        assert_eq!(coord.master().retiring_count(), 1, "{label}: retiring bundle pinned by active dual-card lanes");
+        coord.end_all_lanes_step(step_ep, 42)?;
+        let s_wait = coord.tick(100_000, None, |_| Ok(false))?;
+        assert_eq!((s_wait.bundles_reclaimed, coord.master().retiring_count()), (0, 1), "{label}");
+        let s_done = coord.tick(110_000, None, |fid| Ok(fid == 42))?;
+        assert_eq!((s_done.bundles_reclaimed, coord.master().retiring_count()), (1, 0), "{label}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishing() -> Result<()> {
+    let hot = |expert: usize| RouteDeltaBatch {
+        hot_routes: 0,
+        cold_routes: 60,
+        observed_waves: 5,
+        layers: vec![(3, 5, vec![(expert, 60)])],
+    };
+    let free_slots = |c: &OnlineSwapCoordinator<DualCardMockPull, DualCardMockRepack>| {
+        let l = c.master().layer(3).unwrap();
+        (l.fc1_free[0].len(), l.fc2_free[0].len())
+    };
+
+    // (a) Card 1 hits Failed(Link) AFTER card 0 reached RepackReady -> clean rollback, dst_bundle reclaimed, epoch stays 0!
+    {
+        let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+        let init_free = free_slots(&coord);
+        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        let (t0, t1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
+            other => panic!("{other:?}"),
+        };
+        coord.pull_client().unwrap().set_state(t0, State::Complete);
+        coord.tick(20_000, None, |_| Ok(true))?;
+        let f0 = match coord.slot_card_states(0).unwrap()[0] {
+            CardTransferState::Repacking { repack_fence_id } => repack_fence_id,
+            other => panic!("{other:?}"),
+        };
+        coord.repack_mut().set_ready(f0, Ok(true));
+        coord.tick(30_000, None, |_| Ok(true))?;
+        assert_eq!(coord.slot_card_states(0).unwrap()[0], CardTransferState::RepackReady);
+
+        // Card 1 fails on link -> card 0's RepackReady discards cleanly, NO publication!
+        coord.pull_client().unwrap().set_state(t1, State::Failed(Failure::Link));
+        let s = coord.tick(40_000, None, |_| Ok(true))?;
+        assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 0, 0));
+        assert!(!coord.master().layer(3).unwrap().is_resident(5));
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+        assert_eq!(free_slots(&coord), init_free, "dst_bundle must be returned on clean rollback");
+    }
+
+    // (b) Card 1 hits Cancelled WHILE card 0 is mid-Repacking -> card 0 transitions to AbortingRepack
+    //     and holds slot + dst_bundle until card 0's repack fence finishes draining!
+    {
+        let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+        let init_free = free_slots(&coord);
+        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        let (t0, t1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
+            other => panic!("{other:?}"),
+        };
+        coord.pull_client().unwrap().set_state(t0, State::Complete);
+        coord.tick(20_000, None, |_| Ok(true))?;
+        let f0 = match coord.slot_card_states(0).unwrap()[0] {
+            CardTransferState::Repacking { repack_fence_id } => repack_fence_id,
+            other => panic!("{other:?}"),
+        };
+        coord.pull_client().unwrap().set_state(t1, State::Cancelled);
+        coord.tick(30_000, None, |_| Ok(true))?;
+        assert!(matches!(
+            coord.slot_card_states(0),
+            Some([CardTransferState::AbortingRepack { repack_fence_id }, CardTransferState::Aborted]) if *repack_fence_id == f0
+        ));
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::AbortingRepack { .. })));
+        assert_eq!(free_slots(&coord), (init_free.0 - 1, init_free.1 - 1), "dst_bundle held while draining");
+
+        // Pause new orders briefly so we verify slot 0 and dst_bundle return cleanly to Free/init_free
+        // before Step 4 immediately re-schedules expert 5 (Cancelled has no retry cooldown).
+        coord.set_controls(trace::Controls { order: false, ..Default::default() });
+        coord.repack_mut().set_ready(f0, Ok(true));
+        let s = coord.tick(40_000, None, |_| Ok(true))?;
+        assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 0, 0));
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+        assert_eq!(free_slots(&coord), init_free, "dst_bundle returned after proven repack drain");
+        // Re-enabling orders immediately reuses the cleanly freed slot & bundle!
+        coord.set_controls(trace::Controls::default());
+        let s_retry = coord.tick(50_000, None, |_| Ok(true))?;
+        assert_eq!(s_retry.swaps_requested, 1);
+    }
+
+    // (c) Card 1 repack hits PostEnqueue AFTER card 0 reached RepackReady -> slot Quarantined AND
+    //     dst_bundle permanently retained (`bundle_tainted == true`), epoch stays 0!
+    {
+        let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+        let init_free = free_slots(&coord);
+        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        let (t0, t1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
+            other => panic!("{other:?}"),
+        };
+        coord.pull_client().unwrap().set_state(t0, State::Complete);
+        coord.tick(20_000, None, |_| Ok(true))?;
+        let f0 = match coord.slot_card_states(0).unwrap()[0] {
+            CardTransferState::Repacking { repack_fence_id } => repack_fence_id,
+            other => panic!("{other:?}"),
+        };
+        coord.repack_mut().set_ready(f0, Ok(true));
+        coord.tick(30_000, None, |_| Ok(true))?;
+        coord.repack_mut().fail_start(1, true);
+        coord.pull_client().unwrap().set_state(t1, State::Complete);
+        let s = coord.tick(40_000, None, |_| Ok(true))?;
+        assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 1, 0));
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
+        assert_eq!(
+            free_slots(&coord),
+            (init_free.0 - 1, init_free.1 - 1),
+            "tainted dst_bundle must NEVER be returned to MasterResidentTable"
+        );
+    }
+
+    // (d) Card 1 poll_repack fails AFTER card 0 reached RepackReady -> slot Quarantined & dst_bundle retained!
+    {
+        let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+        let init_free = free_slots(&coord);
+        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        let (t0, t1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
+            other => panic!("{other:?}"),
+        };
+        coord.pull_client().unwrap().set_state(t0, State::Complete);
+        coord.pull_client().unwrap().set_state(t1, State::Complete);
+        coord.tick(20_000, None, |_| Ok(true))?;
+        let (f0, f1) = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Repacking { repack_fence_id: a }, CardTransferState::Repacking { repack_fence_id: b }] => (*a, *b),
+            other => panic!("{other:?}"),
+        };
+        coord.repack_mut().set_ready(f0, Ok(true));
+        coord.repack_mut().set_ready(f1, Err(anyhow::anyhow!("injected card 1 cuda_event_query error")));
+        let s = coord.tick(30_000, None, |_| Ok(true))?;
+        assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 1, 0));
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
+        assert_eq!(free_slots(&coord), (init_free.0 - 1, init_free.1 - 1));
+    }
+
+    // (e) Partial launch failure: card 0 opens ticket, card 1 request_on_card fails with PullError::Full
+    //     -> card 0 ticket MUST be cancelled and tracked in Cancelling until ended() before slot frees!
+    {
+        let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+        let init_free = free_slots(&coord);
+        coord.pull_client().unwrap().inject_request_error(1, PullError::Full);
+        let s = coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        assert_eq!(s.swaps_requested, 0);
+        let t0 = match coord.slot_card_states(0).unwrap() {
+            [CardTransferState::Cancelling { ticket, .. }, CardTransferState::Aborted] => *ticket,
+            other => panic!("expected [Cancelling, Aborted], got {other:?}"),
+        };
+        assert_eq!(coord.pull_client().unwrap().cancel_calls(t0), 1);
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
+        // Tick while still Cancelling -> slot stays occupied!
+        coord.tick(20_000, None, |_| Ok(true))?;
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
+        // Once card 0 reaches terminal Cancelled -> slot & dst_bundle reclaim cleanly!
+        coord.set_controls(trace::Controls { order: false, ..Default::default() });
+        coord.pull_client().unwrap().set_state(t0, State::Cancelled);
+        coord.tick(30_000, None, |_| Ok(true))?;
+        assert_eq!(coord.pull_client().unwrap().close_calls(t0), 1);
+        assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+        assert_eq!(free_slots(&coord), init_free);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn spark_pool_mode_complete_seam_invariants() -> Result<()> {
+    let (mut init, _) = make_synthetic_layer_init(3, 8, &[0, 1, 2, 3], 0);
+    // Default (`spark_resident: None`) under `SparkPoolMode::Complete` populates all-1s across 0..8.
+    let master = MasterResidentTable::new_with_mode(vec![init], 1, SparkPoolMode::Complete)?;
+    assert_eq!(master.spark_pool_mode(), SparkPoolMode::Complete);
+    let layer = master.layer(3).unwrap();
+    assert_eq!(layer.spark_resident_bitset(), &[0xFFu64]);
+    assert_eq!(layer.card_only_bitset(), vec![0u64]);
+    assert_eq!(layer.movable_resident_bitset(), layer.resident_bitset);
+    for eid in 0..8 {
+        assert!(layer.is_spark_resident(eid));
+    }
+
+    // Explicit non-complete `spark_resident` under `SparkPoolMode::Complete` MUST fail closed!
+    let (mut bad_init, _) = make_synthetic_layer_init(3, 8, &[0, 1, 2, 3], 0);
+    bad_init.spark_resident = Some(vec![0xFEu64]);
+    let err = MasterResidentTable::new_with_mode(vec![bad_init], 1, SparkPoolMode::Complete)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("SparkPoolMode::Complete requires all-1s"), "{err}");
+    // Keep clippy/compiler happy on unused mut.
+    init = make_synthetic_layer_init(4, 8, &[0, 1], 0).0;
+    assert!(init.spark_resident.is_none());
+    Ok(())
+}
+
+#[test]
+fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_cards() -> Result<()> {
+    use crate::shared::memory::{
+        device::{Allocation, Device, Stream},
+        Tag,
+    };
+    use cuteafd_core::expert_cache::{
+        plan_balanced_static_startup_fill, ExpertSwapBoundary, StartupFillBudget,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::{plan_partial_routed_layer_staging, ExpertTileOrder},
+        placement::expert_cache::{
+            Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission, Fitq2PartialCacheCard,
+            Fitq2SplitWorkSizing, OnlinePullPlanSizing, OnlinePullTopology,
+        },
+        serving_capacity::WeightArenaLayout,
+    };
+
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let d0 = Device { library: &library, id: 0 };
+    let d1 = Device { library: &library, id: 1 };
+    let s0 = Stream::new(d0)?;
+    let s1 = Stream::new(d1)?;
+
+    // Build real FITQ 2.0 3-code checkpoint (H=128, I=256 -> RTX TP2: card 0 = [0..128), card 1 = [128..256)).
+    let snap_dir = tempfile::tempdir()?;
+    materialize_fitq2_writer_3code(snap_dir.path())?;
+    let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+    let layer_id = 0usize;
+    let prefix = "model.layers.0.mlp";
+    let resident_init = [0usize, 1, 2];
+    let staging0 = plan_partial_routed_layer_staging(
+        &view,
+        prefix,
+        2,
+        0,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &resident_init,
+    )?;
+    let staging1 = plan_partial_routed_layer_staging(
+        &view,
+        prefix,
+        2,
+        1,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &resident_init,
+    )?;
+    let num_experts = staging0.experts;
+    let res0 = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(layer_id),
+        &staging0,
+    )?;
+    let res1 = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(layer_id),
+        &staging1,
+    )?;
+
+    // Allocate real per-card device buffers for `Fitq2LayerDeviceTarget` on GPU 0 and GPU 1.
+    fn alloc_target<'a>(
+        dev: Device<'a>,
+        layer_id: usize,
+        rank: usize,
+        staging: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+        res: &V41Exl3Residency,
+    ) -> Result<(Fitq2LayerDeviceTarget, Vec<Allocation<'a>>)> {
+        let mut owned = Vec::new();
+        let mut mk = |name: &str| -> Result<CuteafdDeviceBuffer> {
+            let bytes = res
+                .buffers
+                .iter()
+                .find(|b| b.name == name)
+                .with_context(|| format!("missing {name}"))?
+                .bytes;
+            let a = Allocation::new(dev, bytes, Tag::workspace("test/rtx2-target"))?;
+            let buf = a.buffer;
+            owned.push(a);
+            Ok(buf)
+        };
+        let descriptor_map = mk("descriptor_map")?;
+        let gate_suh = staging.gated.then(|| mk("gate_suh")).transpose()?;
+        let up_suh = mk("up_suh")?;
+        let down_svh = mk("down_svh")?;
+        let intermediate_rotations = mk("intermediate_rotations")?;
+        let mut tier_w13 = Vec::new();
+        let mut tier_w2 = Vec::new();
+        let mut tier_w13_srow = Vec::new();
+        let mut tier_w2_srow = Vec::new();
+        for t in 0..res.tiers.len() {
+            tier_w13.push(mk(&format!("tier{t}_w13"))?);
+            tier_w2.push(mk(&format!("tier{t}_w2"))?);
+            tier_w13_srow.push(mk(&format!("tier{t}_w13_srow"))?);
+            tier_w2_srow.push(mk(&format!("tier{t}_w2_srow"))?);
+        }
+        let target = Fitq2LayerDeviceTarget {
+            layer_id,
+            world: 2,
+            rank,
+            hidden: staging.hidden,
+            global_intermediate: staging.global_intermediate,
+            local_intermediate: staging.local_intermediate,
+            intermediate_offset: staging.intermediate_start,
+            experts: staging.experts,
+            gated: staging.gated,
+            tile_order: staging.tile_order,
+            tiers: res.tiers.clone(),
+            projection_counts: res.projection_counts.clone(),
+            descriptor_map,
+            gate_suh,
+            up_suh,
+            down_svh,
+            intermediate_rotations,
+            tier_w13,
+            tier_w2,
+            tier_w13_srow,
+            tier_w2_srow,
+        };
+        Ok((target, owned))
+    }
+
+    let (t0, owners0) = alloc_target(d0, layer_id, 0, &staging0, &res0)?;
+    let (t1, owners1) = alloc_target(d1, layer_id, 1, &staging1, &res1)?;
+    let targets = [t0, t1];
+    let split = Fitq2SplitWorkSizing::compute(8, staging0.hidden, 2, num_experts, 1)?
+        .with_prefill_for_cards(2, 16, 2, staging0.hidden, 2, 1)?;
+    let prefill_sizing = split.prefill.unwrap();
+    let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
+        &view,
+        staging0.hidden,
+        staging0.global_intermediate,
+        num_experts,
+        staging0.gated,
+        OnlinePullTopology {
+            rtx_world: 2,
+            spark_world: 2,
+            routed_tp: 2,
+        },
+        1,
+    )?
+    .with_prefill_bitsets(num_experts, 1)?;
+    let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        &view,
+        &[(layer_id, prefix.to_owned(), 0, false)],
+        2,
+        0,
+    )?;
+    let online_admission = Fitq2OnlineCacheAdmission {
+        sizing: online_sizing,
+        expert_codes: cuteafd_loader_placement::placement::expert_cache::extract_online_expert_codes(
+            &specs,
+            &[layer_id],
+        ),
+    };
+
+    let bitset_bytes = usize::try_from(split.bitset_bytes)?;
+    let words = cuteafd_core::expert_cache::resident_bitset_words(num_experts);
+    let mut host_bitsets = vec![0u8; bitset_bytes];
+    let mut layer_skip_spark = BTreeMap::from([(layer_id, (0usize, false))]);
+
+    let mut driver = OnlineStepDriver::start_multi(
+        "test-rtx2",
+        &library,
+        &[0, 1],
+        num_experts,
+        &[(layer_id, &staging0, 0)],
+        &online_admission,
+        &[], // CPU static fallback (transport_down = true) while full dual-card driver + sync runs!
+        |card, lid| {
+            assert_eq!(lid, layer_id);
+            Ok(Some(targets[card].clone()))
+        },
+        vec![vec![Box::new(owners0)], vec![Box::new(owners1)]],
+        &mut host_bitsets,
+        &mut layer_skip_spark,
+    )?
+    .expect("partial layer must instantiate dual-card OnlineStepDriver");
+    assert_eq!(driver.card_count(), 2);
+    assert!(driver.is_transport_down());
+
+    let mut share = PrefillShare::all(&mut host_bitsets, prefill_sizing.bitset_table_offset, words, [(layer_id, 0, true)])?;
+    driver.enable_prefill_share()?;
+
+    let bs0 = Allocation::new(d0, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
+    let bs1 = Allocation::new(d1, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
+    d0.run(|| library.copy_h2d(bs0.buffer, &host_bitsets))?;
+    d1.run(|| library.copy_h2d(bs1.buffer, &host_bitsets))?;
+
+    // 1. Startup tables match identically across host, GPU 0, and GPU 1!
+    let m0 = driver.map_state_multi(&[&bs0, &bs1], Some(&share), true)?;
+    assert_eq!(m0.host, m0.card, "startup host and both GPUs must agree identically");
+    // Swapped device IDs and undersized bitset buffers must be refused fail-closed.
+    assert!(driver.map_state_multi(&[&bs1, &bs0], Some(&share), false).is_err());
+    let short_prefill_bs1 = Allocation::new(
+        d1,
+        prefill_sizing.bitset_table_offset + words * 8 - 1,
+        Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+    )?;
+    assert!(driver.map_state_multi(&[&bs0, &short_prefill_bs1], Some(&share), false).is_err());
+    let short_res_bs1 = Allocation::new(
+        d1,
+        words * 8 - 1,
+        Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+    )?;
+    assert!(driver.map_state_multi(&[&bs0, &short_res_bs1], None, false).is_err());
+
+    // 2. Update PrefillShare wanted mask -> host diverges until `begin_step_multi_with_prefill`
+    //    publishes the EXACT same updated prefill bitset to BOTH GPU 0 and GPU 1 atomically!
+    let resident_now = driver.resident_experts(layer_id).unwrap();
+    assert!(!resident_now.is_empty());
+    let first_res = resident_now[0];
+    let mut wanted = vec![0u64; words];
+    wanted[first_res / 64] |= 1u64 << (first_res % 64);
+    share.set_wanted(layer_id, &wanted)?;
+    let m_dirty = driver.map_state_multi(&[&bs0, &bs1], Some(&share), true)?;
+    assert_ne!(m_dirty.host, m_dirty.card, "cards must keep old prefill share before step boundary");
+
+    // SAFETY: `bs0`/`bs1` and `s0`/`s1` are live per-device allocations/streams drained before drop.
+    let token = unsafe {
+        driver.begin_step_multi_with_prefill(
+            &[bs0.buffer.ptr, bs1.buffer.ptr],
+            Some(&mut share),
+            &[s0.raw, s1.raw],
+        )?
+    };
+    assert!(driver.is_map_in_use());
+    unsafe { driver.end_step_multi(token, &[s0.raw, s1.raw])? };
+    s0.drain()?;
+    s1.drain()?;
+
+    // Verify BOTH GPU 0 and GPU 1 received identical updated tables!
+    let m_after = driver.map_state_multi(&[&bs0, &bs1], Some(&share), true)?;
+    assert_eq!(m_after.host, m_dirty.host);
+    assert_eq!(m_after.card, m_after.host, "both GPU 0 and GPU 1 must publish identical prefill share");
+    assert_eq!(m_after.steps, 1);
+    driver.tick()?;
+    assert!(!driver.is_map_in_use(), "after both cards complete, map is idle");
+    driver.drain_repack_shutdown()?;
+    drop(driver);
+
+    // 3. Also verify shared `PartialExpertCache::new_multi` on 2 GPUs!
+    let (pt0, powners0) = alloc_target(d0, layer_id, 0, &staging0, &res0)?;
+    let (pt1, powners1) = alloc_target(d1, layer_id, 1, &staging1, &res1)?;
+    let ptargets = [pt0, pt1];
+    let split_decode_only = Fitq2SplitWorkSizing::compute(8, staging0.hidden, 2, num_experts, 1)?;
+    let online_decode_only = Fitq2OnlineCacheAdmission {
+        sizing: OnlinePullPlanSizing::compute_with_tp_for_cards(
+            &view,
+            staging0.hidden,
+            staging0.global_intermediate,
+            num_experts,
+            staging0.gated,
+            OnlinePullTopology {
+                rtx_world: 2,
+                spark_world: 2,
+                routed_tp: 2,
+            },
+            1,
+        )?,
+        expert_codes: online_admission.expert_codes.clone(),
+    };
+    let plan = plan_balanced_static_startup_fill(
+        &specs,
+        &StartupFillBudget {
+            boundary: ExpertSwapBoundary::On,
+            cache_bytes: 16 << 20,
+            per_layer_local_cap: cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        },
+        None,
+    )?;
+    let admission = Fitq2PartialCacheAdmission {
+        plan,
+        rtx_layers: vec![(layer_id, staging0)],
+        partial_layer_ids: vec![layer_id],
+        arena_layout: WeightArenaLayout::new("r0", vec![("w".into(), 256)])?,
+        card1: Some(Fitq2PartialCacheCard {
+            rtx_layers: vec![(layer_id, staging1)],
+            arena_layout: WeightArenaLayout::new("r1", vec![("w".into(), 256)])?,
+        }),
+        spark_pool_mode: SparkPoolMode::Complete,
+        workspace_rows: 8,
+        card_workspace: [0, 0],
+        card_scratch: Vec::new(),
+        split: split_decode_only,
+        online: Some(online_decode_only),
+        reference_off_onboard_layers: 0,
+        reference_off_arena_bytes: 0,
+    };
+    let mut partial = PartialExpertCache::new_multi(
+        "test-rtx2-shared",
+        &library,
+        &[d0, d1],
+        num_experts,
+        8,
+        &admission,
+        &[],
+        |card, _| Ok(Some(ptargets[card].clone())),
+        vec![vec![Box::new(powners0)], vec![Box::new(powners1)]],
+    )?;
+    assert_eq!(partial.card_count(), 2);
+    assert_eq!(partial.card_bitsets(0).buffer.device_id, 0);
+    assert_eq!(partial.card_bitsets(1).buffer.device_id, 1);
+    assert_eq!(partial.card_rtx_ids(1).buffer.device_id, 1);
+    assert_eq!(partial.card_cold_masks(1).buffer.device_id, 1);
+    assert_eq!(partial.hot_plus_shared().buffer.device_id, 0);
+    // SAFETY: live per-card streams drained before drop.
+    let tok = unsafe { partial.begin_step_multi(&[s0.raw, s1.raw])? }.expect("online token");
+    unsafe { partial.end_step_multi(tok, &[s0.raw, s1.raw])? };
+    s0.drain()?;
+    s1.drain()?;
+    partial.tick()?;
+    partial.drain_repack_shutdown()?;
+    Ok(())
+}
+
+/// Shared dual-card (`GPU 0` + `GPU 1`) real `OnlineStepDriver` + real `#1518` `PullTransport` +
+/// real `GpuRepackExecutor::new_multi_card` harness for deterministic card-1 event-hold tests
+/// (Review #5779 `[IMPORTANT]` #2).
+fn build_dual_card_live_driver_harness<'a>(
+    library: &'a Arc<NativeLibrary>,
+    snap_dir: &std::path::Path,
+) -> Result<(
+    OnlineStepDriver<'a>,
+    crate::shared::memory::device::Allocation<'a>,
+    crate::shared::memory::device::Allocation<'a>,
+    crate::shared::memory::device::Stream<'a>,
+    crate::shared::memory::device::Stream<'a>,
+    usize,
+)> {
+    use crate::shared::experts::pull::{Link, Op, Stamps};
+    use crate::shared::experts::pull_ring::{
+        self as ring,
+        testing::Arena,
+        Catalog, Copier, Producer, BATCH, HEAD_WORDS, ORDERS, PIECE, STATUS,
+    };
+    use crate::shared::experts::pull_transport::{AreaMemory, PullTransport};
+    use crate::shared::memory::{
+        device::{Allocation, Device, Stream},
+        Tag,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::{
+            plan_partial_routed_layer_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
+        },
+        placement::expert_cache::{
+            Fitq2OnlineCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            OnlinePullTopology,
+        },
+    };
+    use std::sync::atomic::Ordering::{Acquire, Release};
+
+    struct HostRankCopier {
+        base: *mut u8,
+        payloads: BTreeMap<(u32, u32), Vec<u8>>,
+        queued: Vec<(u32, u32, usize, usize, usize)>,
+        marked: usize,
+    }
+    // SAFETY: `base` points into the paired `Arc<Arena>` retained inside `DualCardRingLink`.
+    unsafe impl Send for HostRankCopier {}
+    impl Copier for HostRankCopier {
+        fn copy(&mut self, layer: u32, expert: u32, from: usize, to: usize, bytes: usize) -> Result<()> {
+            anyhow::ensure!(to + bytes <= ring::RING, "copy past ring");
+            self.queued.push((layer, expert, from, to, bytes));
+            Ok(())
+        }
+        fn mark(&mut self) -> Result<()> {
+            self.marked = self.queued.len();
+            Ok(())
+        }
+        fn done(&mut self) -> Result<bool> {
+            for (layer, expert, from, to, bytes) in self.queued.drain(..self.marked) {
+                let src = &self.payloads[&(layer, expert)][from..from + bytes];
+                // SAFETY: bounds checked in `copy` and `Arena` stays live for `self`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(to), bytes);
+                }
+            }
+            self.marked = 0;
+            Ok(true)
+        }
+    }
+
+    struct DualCardRingLink {
+        sparks: Vec<(Arc<Arena>, Producer<HostRankCopier>)>,
+        heads: Vec<Vec<u64>>,
+        /// `(host_backed_device_ptr, bytes)` per card; owned `Allocation`s outlive the pull thread
+        /// because `PullTransport::drop` joins the pull thread before dropping its `Area`s.
+        card_ptrs: Vec<(*mut u8, usize)>,
+    }
+    // SAFETY: `sparks` pointers stay inside their owned `Arc<Arena>`s, and `card_ptrs` stay valid
+    // until after `PullTransport::drop` joins this thread.
+    unsafe impl Send for DualCardRingLink {}
+    impl Link for DualCardRingLink {
+        fn ranks(&self) -> usize {
+            self.sparks.len()
+        }
+        fn start(&mut self, rank: usize, op: Op, _card: u8) -> Result<bool> {
+            let (arena, producer) = &mut self.sparks[rank];
+            match op {
+                Op::Write { index, words, count } => {
+                    for i in 0..count {
+                        arena.word(ORDERS, index + i).store(words[i], Release);
+                    }
+                    producer.step(BATCH)?;
+                    producer.step(0)?;
+                }
+                Op::Head => {
+                    producer.step(BATCH)?;
+                    producer.step(0)?;
+                    for i in 0..HEAD_WORDS {
+                        self.heads[rank][i] = arena.word(STATUS, i).load(Acquire);
+                    }
+                }
+                Op::Data { slot, bytes, card, offset } => {
+                    let src = arena.bytes(slot * PIECE, bytes);
+                    let (base, len) = self.card_ptrs[usize::from(card)];
+                    let off = usize::try_from(offset)?;
+                    anyhow::ensure!(off + bytes <= len, "card {card} pull data exceeds area");
+                    // SAFETY: `off + bytes <= len`, host-backed CPU fixture allocation stays live.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(off), bytes);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        fn done(&mut self, _rank: usize) -> Result<bool> {
+            Ok(true)
+        }
+        fn head(&self, rank: usize, index: usize) -> u64 {
+            self.heads[rank][index]
+        }
+        fn fail(&mut self, _reason: &str) -> bool {
+            true
+        }
+    }
+
+    struct DeviceAreaMemory<'a>(Allocation<'a>);
+    impl AreaMemory for DeviceAreaMemory<'_> {
+        fn buffer(&self) -> CuteafdDeviceBuffer {
+            self.0.buffer
+        }
+    }
+
+    let d0 = Device { library, id: 0 };
+    let d1 = Device { library, id: 1 };
+    let s0 = Stream::new(d0)?;
+    let s1 = Stream::new(d1)?;
+
+    materialize_fitq2_writer_3code(snap_dir)?;
+    let view = CheckpointView::select(snap_dir, CoreView::Original)?;
+    let layer_id = 2usize;
+    let prefix = "model.layers.2.mlp";
+    let spark_world = 2usize;
+    // Initial residents `[0, 1]` with `k_stage = 1` keeps expert 0 resident and leaves local slot 1
+    // free; cold expert 3 has the same code pair as expert 0 and can swap into slot 1 immediately!
+    let resident_init = [0usize, 1];
+
+    let staging0 = plan_partial_routed_layer_staging(
+        &view,
+        prefix,
+        2,
+        0,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &resident_init,
+    )?;
+    let staging1 = plan_partial_routed_layer_staging(
+        &view,
+        prefix,
+        2,
+        1,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &resident_init,
+    )?;
+    let num_experts = staging0.experts;
+    let res0 = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(layer_id),
+        &staging0,
+    )?;
+    let res1 = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(layer_id),
+        &staging1,
+    )?;
+
+    fn alloc_target<'a>(
+        dev: Device<'a>,
+        layer_id: usize,
+        rank: usize,
+        staging: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+        res: &V41Exl3Residency,
+    ) -> Result<(Fitq2LayerDeviceTarget, Vec<Allocation<'a>>)> {
+        let mut owned = Vec::new();
+        let mut mk = |name: &str| -> Result<CuteafdDeviceBuffer> {
+            let bytes = res
+                .buffers
+                .iter()
+                .find(|b| b.name == name)
+                .with_context(|| format!("missing {name}"))?
+                .bytes;
+            let a = Allocation::new(dev, bytes, Tag::workspace("test/rtx2-wait-target"))?;
+            let buf = a.buffer;
+            owned.push(a);
+            Ok(buf)
+        };
+        let descriptor_map = mk("descriptor_map")?;
+        let gate_suh = staging.gated.then(|| mk("gate_suh")).transpose()?;
+        let up_suh = mk("up_suh")?;
+        let down_svh = mk("down_svh")?;
+        let intermediate_rotations = mk("intermediate_rotations")?;
+        let mut tier_w13 = Vec::new();
+        let mut tier_w2 = Vec::new();
+        let mut tier_w13_srow = Vec::new();
+        let mut tier_w2_srow = Vec::new();
+        for t in 0..res.tiers.len() {
+            tier_w13.push(mk(&format!("tier{t}_w13"))?);
+            tier_w2.push(mk(&format!("tier{t}_w2"))?);
+            tier_w13_srow.push(mk(&format!("tier{t}_w13_srow"))?);
+            tier_w2_srow.push(mk(&format!("tier{t}_w2_srow"))?);
+        }
+        Ok((
+            Fitq2LayerDeviceTarget {
+                layer_id,
+                world: 2,
+                rank,
+                hidden: staging.hidden,
+                global_intermediate: staging.global_intermediate,
+                local_intermediate: staging.local_intermediate,
+                intermediate_offset: staging.intermediate_start,
+                experts: staging.experts,
+                gated: staging.gated,
+                tile_order: staging.tile_order,
+                tiers: res.tiers.clone(),
+                projection_counts: res.projection_counts.clone(),
+                descriptor_map,
+                gate_suh,
+                up_suh,
+                down_svh,
+                intermediate_rotations,
+                tier_w13,
+                tier_w2,
+                tier_w13_srow,
+                tier_w2_srow,
+            },
+            owned,
+        ))
+    }
+
+    let (t0, owners0) = alloc_target(d0, layer_id, 0, &staging0, &res0)?;
+    let (t1, owners1) = alloc_target(d1, layer_id, 1, &staging1, &res1)?;
+    let targets = [t0, t1];
+
+    // Stage both Spark ranks and construct real `#1518` `Producer`s + `Catalog`s.
+    let mut sparks = Vec::with_capacity(spark_world);
+    let mut catalogs = Vec::with_capacity(spark_world);
+    for rank in 0..spark_world {
+        let sp_plan = plan_routed_layer_staging_ep(
+            &view,
+            prefix,
+            spark_world,
+            rank,
+            1,
+            0,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let mut sink = HostArenaSink::new(
+            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                format!("rtx2-wait-spark-{rank}"),
+                sp_plan.arena_regions.clone(),
+            )?,
+        );
+        stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
+        let sp_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(layer_id),
+            &sp_plan,
+        )?;
+        let spec = build_fitq2_spark_export_spec(&sp_res, ExpertTileOrder::InputMajor)?;
+        let mut sizes = Vec::with_capacity(spec.experts.len());
+        let mut payloads = BTreeMap::new();
+        for (eid, exp) in spec.experts.iter().enumerate() {
+            let mut bytes = Vec::with_capacity(exp.total_bytes);
+            for ext in &exp.extents {
+                let src = sink.view_bytes(&ext.buffer_name)?;
+                bytes.extend_from_slice(&src[ext.offset..ext.offset + ext.bytes]);
+            }
+            sizes.push(exp.total_bytes as u32);
+            payloads.insert((layer_id as u32, eid as u32), bytes);
+        }
+        let catalog = Catalog::new([(layer_id as u32, sizes)]);
+        let arena = Arc::new(Arena::new());
+        arena.word(ORDERS, ring::EPOCH).store(1, Release);
+        let copier = HostRankCopier {
+            base: arena.base(),
+            payloads,
+            queued: Vec::new(),
+            marked: 0,
+        };
+        // SAFETY: `arena` lives alongside `producer` inside `sparks`.
+        let mut producer = unsafe { Producer::new(arena.base(), copier, catalog.clone()) }?;
+        producer.step(0)?;
+        sparks.push((arena, producer));
+        catalogs.push(catalog);
+    }
+
+    let split = Fitq2SplitWorkSizing::compute(8, staging0.hidden, 2, num_experts, 1)?;
+    let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
+        &view,
+        staging0.hidden,
+        staging0.global_intermediate,
+        num_experts,
+        staging0.gated,
+        OnlinePullTopology {
+            rtx_world: 2,
+            spark_world,
+            routed_tp: spark_world,
+        },
+        1,
+    )?;
+    let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        &view,
+        &[(layer_id, prefix.to_owned(), 0, false)],
+        2,
+        0,
+    )?;
+    let online_admission = Fitq2OnlineCacheAdmission {
+        sizing: online_sizing,
+        expert_codes: cuteafd_loader_placement::placement::expert_cache::extract_online_expert_codes(
+            &specs,
+            &[layer_id],
+        ),
+    };
+
+    let area0_bytes = usize::try_from(online_sizing.card_pull(0)?.pull_area_logical_bytes)?;
+    let area1_bytes = usize::try_from(online_sizing.card_pull(1)?.pull_area_logical_bytes)?;
+    let area0 = Allocation::new(d0, area0_bytes, Tag::workspace("test/rtx2-pull-area0"))?;
+    let area1 = Allocation::new(d1, area1_bytes, Tag::workspace("test/rtx2-pull-area1"))?;
+    let card_ptrs = vec![
+        (area0.buffer.ptr.cast::<u8>(), area0.buffer.bytes),
+        (area1.buffer.ptr.cast::<u8>(), area1.buffer.bytes),
+    ];
+    let link = DualCardRingLink {
+        sparks,
+        heads: vec![vec![0; HEAD_WORDS]; spark_world],
+        card_ptrs,
+    };
+    let stamps: &'static Stamps = Box::leak(Box::default());
+    stamps.restart(0);
+    let areas: Vec<Box<dyn AreaMemory + 'a>> =
+        vec![Box::new(DeviceAreaMemory(area0)), Box::new(DeviceAreaMemory(area1))];
+    let transport = PullTransport::start(link, areas, &catalogs, stamps, |_, _| {})?;
+    let pull_client = PullTransportClient::new_multi(transport, 2, spark_world)?;
+
+    let bitset_bytes = usize::try_from(split.bitset_bytes)?;
+    let mut host_bitsets = vec![0u8; bitset_bytes];
+    let mut layer_skip_spark = BTreeMap::from([(layer_id, (0usize, false))]);
+    let driver = OnlineStepDriver::start_multi_with_pull_for_test(
+        "test-rtx2-card1-wait",
+        library,
+        &[0, 1],
+        num_experts,
+        &[(layer_id, &staging0, 0)],
+        &online_admission,
+        Some(pull_client),
+        |card, lid| {
+            assert_eq!(lid, layer_id);
+            Ok(Some(targets[card].clone()))
+        },
+        vec![vec![Box::new(owners0)], vec![Box::new(owners1)]],
+        &mut host_bitsets,
+        &mut layer_skip_spark,
+    )?
+    .expect("partial layer must instantiate dual-card OnlineStepDriver");
+    assert_eq!(driver.card_count(), 2);
+    assert!(!driver.is_transport_down());
+
+    let bs0 = Allocation::new(d0, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
+    let bs1 = Allocation::new(d1, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
+    d0.run(|| library.copy_h2d(bs0.buffer, &host_bitsets))?;
+    d1.run(|| library.copy_h2d(bs1.buffer, &host_bitsets))?;
+
+    Ok((driver, bs0, bs1, s0, s1, layer_id))
+}
+
+/// Review #5779 `[IMPORTANT]` #2 (Fault 4: `cache/mod.rs:721` — polling card 0's repack event for
+/// card 1): holding back card 1's CUDA events while card 0's repack completes MUST prevent the
+/// swap from finishing repack, queueing into `ready_commits`, or committing until card 1 completes.
+#[test]
+fn dual_card_card1_repack_event_hold_blocks_commit_until_card1_completes() -> Result<()> {
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+
+    struct ReleaseOnDrop<'a>(&'a cuteafd_ffi::native_library_lifetime_fixture::Fixture, &'a NativeLibrary);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.hold_device_events(self.1, 1, false);
+        }
+    }
+
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, bs0, bs1, s0, s1, layer_id) =
+        build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let _release = ReleaseOnDrop(&fixture, &library);
+
+    // Hold ONLY device 1's recorded CUDA events; device 0 completes immediately.
+    fixture.hold_device_events(&library, 1, true)?;
+
+    // Drive hot misses on cold expert 3 (same code pair as resident expert 0).
+    let obs = driver.observer();
+    let routes = vec![ExpertProtocolV2RouteEntry {
+        row_index: 0,
+        expert_id: 3,
+        gate_weight: 1.0,
+    }];
+    for _ in 0..8 {
+        obs.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
+    }
+    let s = driver.tick_at(10_000_000, true)?;
+    assert_eq!(s.swaps_requested, 1, "expected 1 dual-card swap requested");
+
+    // Advance until both #1518 pulls complete and card 0's repack reaches RepackReady while card 1
+    // stays in Repacking because device 1's repack event is held.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut t_ns = 20_000_000u64;
+    loop {
+        driver.tick_at(t_ns, true)?;
+        t_ns += 2_000_000;
+        let t = driver.telemetry();
+        assert_eq!(
+            t.swaps_committed, 0,
+            "NOTHING must commit while card 1's repack event is held (catches polling card 0's repack event for card 1)"
+        );
+        assert_eq!(t.current_epoch, 0, "epoch must stay 0 while card 1's repack event is held");
+        assert_eq!(driver.ready_commit_count(), 0, "swap must not queue ready while card 1 repacks");
+        if matches!(
+            driver.coordinator_slot_card_states(0),
+            Some([CardTransferState::RepackReady, CardTransferState::Repacking { .. }])
+        ) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for [RepackReady, Repacking], got {:?} (telemetry={:?})",
+            driver.coordinator_slot_card_states(0),
+            t
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Extra ticks while card 1 is still held MUST leave card 1 in Repacking and commit nothing!
+    for _ in 0..5 {
+        t_ns += 2_000_000;
+        let tick = driver.tick_at(t_ns, true)?;
+        assert_eq!(tick.swaps_committed, 0);
+        assert_eq!(driver.telemetry().current_epoch, 0);
+        assert_eq!(driver.telemetry().active_staging_slots, 1);
+        assert_eq!(driver.ready_commit_count(), 0);
+        assert!(matches!(
+            driver.coordinator_slot_card_states(0),
+            Some([CardTransferState::RepackReady, CardTransferState::Repacking { .. }])
+        ));
+    }
+
+    // Release device 1 -> card 1's repack event completes and the swap commits cleanly!
+    fixture.hold_device_events(&library, 1, false)?;
+    t_ns += 2_000_000;
+    let commit = driver.tick_at(t_ns, true)?;
+    assert_eq!(commit.swaps_committed, 1);
+    assert_eq!(driver.telemetry().current_epoch, 1);
+    assert_eq!(driver.telemetry().active_staging_slots, 0);
+
+    // Publish epoch 1 onto both cards and prove both cards match host identically.
+    let tok = unsafe { driver.begin_step_multi(&[bs0.buffer.ptr, bs1.buffer.ptr], &[s0.raw, s1.raw])? };
+    assert_eq!(tok.0, SwapEpoch(1));
+    unsafe { driver.end_step_multi(tok, &[s0.raw, s1.raw])? };
+    s0.drain()?;
+    s1.drain()?;
+    let m = driver.map_state_multi(&[&bs0, &bs1], None, true)?;
+    assert_eq!(m.host, m.card);
+    driver.drain_repack_shutdown()?;
+    Ok(())
+}
+
+/// Review #5779 `[IMPORTANT]` #2 (Faults 1, 2, 3):
+/// - Fault 1 (`driver.rs:747`): skip card 1's step event when polling,
+/// - Fault 2 (`driver.rs:1137`): never record card 1's step event,
+/// - Fault 3 (`driver.rs:964`): skip card 1 in the wait on a full ring.
+///
+/// Holds back ONLY device 1's recorded CUDA events while device 0 completes immediately, then
+/// asserts: (a) evicted `SlotBundle` is NOT reclaimed while card 1's step event is pending,
+/// (b) none of the 8 ring frames are reused while card 1 holds them, and (c) the 9th
+/// `begin_step_multi` blocks in `cuda_event_synchronize` on card 1's oldest event until card 1 is
+/// released, after which the ring slot reuses and the retiring bundle reclaims cleanly.
+#[test]
+fn dual_card_card1_step_event_hold_protects_retiring_bundle_and_full_ring_wait() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+
+    struct ReleaseOnDrop<'a>(&'a cuteafd_ffi::native_library_lifetime_fixture::Fixture, &'a NativeLibrary);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.hold_device_events(self.1, 1, false);
+        }
+    }
+    let _release = ReleaseOnDrop(&fixture, &library);
+
+    let snap_dir = tempfile::tempdir()?;
+    let ready_for_ninth = Arc::new(AtomicBool::new(false));
+    let ninth_returned = Arc::new(AtomicBool::new(false));
+    let library_worker = Arc::clone(&library);
+    let snap_path = snap_dir.path().to_path_buf();
+    let ready_worker = Arc::clone(&ready_for_ninth);
+    let ninth_worker = Arc::clone(&ninth_returned);
+    let fixture_worker = &fixture;
+
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(move || -> Result<()> {
+            let (mut driver, bs0, bs1, s0, s1, layer_id) =
+                build_dual_card_live_driver_harness(&library_worker, &snap_path)?;
+
+            // 1. Pin the map and complete a dual-card swap repack (device 1 unheld) so the swap
+            //    waits in `ready_commits` at epoch 0.
+            let _pin_epoch = driver.begin_spec_round();
+            let obs = driver.observer();
+            let routes = vec![ExpertProtocolV2RouteEntry {
+                row_index: 0,
+                expert_id: 3,
+                gate_weight: 1.0,
+            }];
+            for _ in 0..8 {
+                obs.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
+            }
+            driver.tick_at(10_000_000, true)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut t_ns = 20_000_000u64;
+            while driver.ready_commit_count() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out staging ready dual-card swap: {:?}",
+                    driver.telemetry()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                t_ns += 2_000_000;
+                driver.tick_at(t_ns, true)?;
+            }
+            assert_eq!(driver.telemetry().current_epoch, 0);
+
+            // 2. Hold ONLY device 1's CUDA events; device 0 completes immediately.
+            fixture_worker.hold_device_events(&library_worker, 1, true)?;
+
+            // 3. Run step 0 on epoch 0: card 0's step event completes immediately, card 1's stays held.
+            let tok0 = unsafe {
+                driver.begin_step_multi(&[bs0.buffer.ptr, bs1.buffer.ptr], &[s0.raw, s1.raw])?
+            };
+            assert_eq!(tok0, (SwapEpoch(0), 0));
+            unsafe { driver.end_step_multi(tok0, &[s0.raw, s1.raw])? };
+
+            // 4. Unpin and commit the ready swap (epoch 0 -> 1). Because step 0's epoch-0 fence is
+            //    still held on card 1, the evicted SlotBundle MUST enter retiring_bundles and MUST
+            //    NOT be reclaimed across ticks! (Catches Faults 1 & 2!)
+            driver.end_spec_round()?;
+            t_ns += 2_000_000;
+            let commit = driver.tick_at(t_ns, true)?;
+            assert_eq!(commit.swaps_committed, 1);
+            assert_eq!(driver.telemetry().current_epoch, 1);
+            for _ in 0..3 {
+                t_ns += 2_000_000;
+                driver.tick_at(t_ns, true)?;
+                assert!(
+                    driver.is_map_in_use(),
+                    "epoch-0 fence MUST remain active while card 1's step event is held (Fault 1/2)"
+                );
+                assert_eq!(
+                    driver.telemetry().retiring_bundles,
+                    1,
+                    "evicted SlotBundle MUST NOT be reclaimed while card 1 still reads epoch 0 (Fault 1/2)"
+                );
+            }
+
+            // 5. Fill the remaining ONLINE_STEP_EVENT_RING - 1 ring slots while card 1 stays held:
+            //    every slot 1..ONLINE_STEP_EVENT_RING must be distinct (slot 0 NEVER reused!).
+            let ring_depth = cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING;
+            for expected_slot in 1..ring_depth {
+                let tok = unsafe {
+                    driver.begin_step_multi(&[bs0.buffer.ptr, bs1.buffer.ptr], &[s0.raw, s1.raw])?
+                };
+                assert_eq!(
+                    tok,
+                    (SwapEpoch(1), expected_slot),
+                    "ring frame must not reuse slot 0 while card 1's step event is held"
+                );
+                unsafe { driver.end_step_multi(tok, &[s0.raw, s1.raw])? };
+            }
+            assert_eq!(driver.telemetry().retiring_bundles, 1);
+            assert_eq!(fixture_worker.held_event_sync_stats(&library_worker, 1)?, (0, 0));
+
+            // 6. All 8 ring frames are full and held by card 1 (while card 0 completed all 8!).
+            //    Signal coordinator and call the 9th `begin_step_multi`, which MUST block in
+            //    `cuda_event_synchronize` on card 1's oldest event until card 1 is released!
+            ready_worker.store(true, Release);
+            let tok8 = unsafe {
+                driver.begin_step_multi(&[bs0.buffer.ptr, bs1.buffer.ptr], &[s0.raw, s1.raw])?
+            };
+            ninth_worker.store(true, Release);
+            assert_eq!(tok8, (SwapEpoch(1), 0), "after card 1 completes, oldest ring slot 0 reuses");
+            unsafe { driver.end_step_multi(tok8, &[s0.raw, s1.raw])? };
+
+            // 7. With card 1 released, ticking MUST retire all step fences and reclaim the bundle!
+            t_ns += 2_000_000;
+            driver.tick_at(t_ns, true)?;
+            assert!(!driver.is_map_in_use(), "after card 1 release, all step fences must retire");
+            assert_eq!(
+                driver.telemetry().retiring_bundles,
+                0,
+                "evicted SlotBundle must reclaim once card 1 completes"
+            );
+            s0.drain()?;
+            s1.drain()?;
+            driver.drain_repack_shutdown()?;
+            Ok(())
+        });
+
+        // Wait for worker to fill all 8 ring frames and enter the 9th `begin_step_multi`.
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready_for_ninth.load(Acquire) {
+            if worker.is_finished() {
+                return worker.join().unwrap();
+            }
+            assert!(std::time::Instant::now() < wait_deadline, "worker stalled before 9th step");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Wait for the 9th `begin_step_multi` to block on card 1's oldest step event in
+        // `cuda_event_synchronize` — if Fault 3 skips card 1, `ninth_returned` flips true
+        // immediately with `waiting == 0` and this assertion fails deterministically!
+        let sync_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let (waiting, _total) = fixture.held_event_sync_stats(&library, 1)?;
+            if waiting >= 1 {
+                assert!(
+                    !ninth_returned.load(Acquire),
+                    "9th begin_step_multi reused ring frame before card 1 released (Fault 3)"
+                );
+                break;
+            }
+            assert!(
+                !ninth_returned.load(Acquire),
+                "9th begin_step_multi returned WITHOUT waiting on card 1's held event (Fault 3)"
+            );
+            assert!(
+                std::time::Instant::now() < sync_deadline,
+                "timed out waiting for 9th begin_step_multi to synchronize card 1's oldest step event"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Release device 1 so the 9th `begin_step_multi` unblocks and finishes cleanly.
+        fixture.hold_device_events(&library, 1, false)?;
+        worker.join().unwrap()?;
+        let (_waiting, total_waits) = fixture.held_event_sync_stats(&library, 1)?;
+        assert!(
+            total_waits >= 1,
+            "full-ring wait must have synchronized on card 1's held step event (total_waits={total_waits})"
+        );
+        Ok(())
+    })?;
     Ok(())
 }

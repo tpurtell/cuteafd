@@ -1877,7 +1877,7 @@ pub fn startup_fill_specs(
 
 /// Balanced `#1520` / `#1574` startup fill across NemoChonk's non-pinned ungated FITQ 2.0
 /// routed sublayers, then staging their exact ungated FITQ 2.0 slot-ABI partial descriptors
-/// on `(world, rank)` (A16 only: `a8 = false`).
+/// on `(world=1, rank=0)` (A16 only: `a8 = false`).
 pub fn plan_balanced_partial_fill(
     cfg: &NemoChonkConfig,
     view: &CheckpointView,
@@ -1890,7 +1890,42 @@ pub fn plan_balanced_partial_fill(
     Vec<(usize, RoutedLayerStaging)>,
     Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
 )> {
-    let specs = startup_fill_specs(cfg, view, pinned_sublayers, 1, 0)?;
+    let (fill_plan, mut staged_by_card, specs) = plan_balanced_partial_fill_for_cards(
+        cfg,
+        view,
+        pinned_sublayers,
+        budget,
+        expert_order,
+        1,
+        tile_order,
+    )?;
+    Ok((fill_plan, staged_by_card.remove(0), specs))
+}
+
+/// Balanced `#1520` / `#1574` / `#1657` startup fill across NemoChonk's non-pinned ungated
+/// FITQ 2.0 routed sublayers for `world in 1..=2` RTX cards (`rank 0..world`).
+///
+/// Plans ONE shared [`StartupFillPlan`] using rank-0 specs (rank 0 holds the wider H128 block on
+/// uneven splits), then stages identical `(descriptor_map, resident_bitset)` layouts for every
+/// card `0..world` so all RTX cards begin in exact `SwapEpoch(0)` sync.
+pub fn plan_balanced_partial_fill_for_cards(
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    pinned_sublayers: &BTreeSet<usize>,
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+    world: usize,
+    tile_order: ExpertTileOrder,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<Vec<(usize, RoutedLayerStaging)>>,
+    Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+)> {
+    ensure!(
+        matches!(world, 1 | 2),
+        "NemoChonk FITQ 2.0 balanced partial fill supports 1 or 2 RTX cards, got {world}"
+    );
+    let specs = startup_fill_specs(cfg, view, pinned_sublayers, world, 0)?;
     let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
         &specs,
         budget,
@@ -1904,22 +1939,43 @@ pub fn plan_balanced_partial_fill(
             (sub, format!("layers.{sub}"))
         })
         .collect();
-    let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
-        view,
-        &fill_plan,
-        &prefixes,
-        1,
-        0,
-        false,
-        tile_order,
-    )?;
-    for (sublayer, layer) in &staged {
-        ensure!(
-            !layer.gated,
-            "NemoChonk FITQ 2.0 partial layer {sublayer} must be ungated clamped_relu2"
-        );
+    let mut staged_by_card: Vec<Vec<(usize, RoutedLayerStaging)>> = Vec::with_capacity(world);
+    for rank in 0..world {
+        let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
+            view,
+            &fill_plan,
+            &prefixes,
+            world,
+            rank,
+            false,
+            tile_order,
+        )?;
+        for (sublayer, layer) in &staged {
+            ensure!(
+                !layer.gated,
+                "NemoChonk FITQ 2.0 partial layer {sublayer} rank {rank}/{world} must be ungated clamped_relu2"
+            );
+        }
+        if rank > 0 {
+            let ref_card = &staged_by_card[0];
+            ensure!(
+                staged.len() == ref_card.len(),
+                "NemoChonk FITQ 2.0 rank {rank} partial layer count {} != rank 0 count {}",
+                staged.len(),
+                ref_card.len()
+            );
+            for ((id0, l0), (id_r, l_r)) in ref_card.iter().zip(&staged) {
+                ensure!(
+                    id0 == id_r
+                        && l0.descriptor_map == l_r.descriptor_map
+                        && l0.resident_bitset() == l_r.resident_bitset(),
+                    "NemoChonk FITQ 2.0 rank {rank} partial layer {id_r} residency diverges from rank 0 ({id0})"
+                );
+            }
+        }
+        staged_by_card.push(staged);
     }
-    Ok((fill_plan, staged, specs))
+    Ok((fill_plan, staged_by_card, specs))
 }
 
 /// Plan `#1061` [`RoutedLayerStaging`] descriptors for every NemoChonk trunk routed MoE sublayer

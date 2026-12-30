@@ -3428,6 +3428,7 @@ fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
                     expert_codes,
                     descriptor_map: staging.descriptor_map.clone(),
                     resident_bitset: staging.resident_bitset(),
+                    spark_resident: None,
                     bitset_device_offset: 0,
                 });
             }

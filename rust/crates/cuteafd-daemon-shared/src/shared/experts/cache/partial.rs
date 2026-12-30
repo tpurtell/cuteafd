@@ -1,4 +1,4 @@
-//! Shared FITQ2 partial residency and online swap state for single-card decode.
+//! Shared FITQ2 partial residency and online swap state across `1..=2` RTX cards.
 use super::{
     Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner, SwapEpoch,
     WaveRouteObserver,
@@ -12,15 +12,17 @@ use cuteafd_ffi::{CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
 use std::{collections::BTreeMap, ffi::c_void, net::SocketAddr, sync::Arc};
 
-/// Decode overlaps local experts with masked Spark waves. Prefill stays unmasked on Sparks.
+/// Decode overlaps local experts with masked Spark waves across `1..=2` RTX cards under one
+/// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks.
 pub struct PartialExpertCache<'a> {
-    /// Per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`).
-    bitsets: Allocation<'a>,
+    /// Per-card `u64` residency bitsets (`OWNER_LANE_META`, `len == card_count`).
+    bitsets: Vec<Allocation<'a>>,
     /// Physical layer ID -> `(bitset_byte_offset, skip_spark)`.
     layers: BTreeMap<usize, (usize, bool)>,
     max_rows: usize,
-    rtx_ids: Allocation<'a>,
-    cold_masks: Allocation<'a>,
+    rtx_ids: Vec<Allocation<'a>>,
+    cold_masks: Vec<Allocation<'a>>,
+    /// GPU-0 shared hot/reduced accumulator (`OWNER_SPLIT_WORK`).
     hot_plus_shared: Allocation<'a>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
@@ -36,12 +38,52 @@ impl<'a> PartialExpertCache<'a> {
         decode_rows: usize,
         cache: &Fitq2PartialCacheAdmission,
         spark_peers: &[SocketAddr],
-        get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        mut get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+    ) -> Result<Self> {
+        Self::new_multi(
+            family,
+            library_arc,
+            &[device],
+            experts,
+            decode_rows,
+            cache,
+            spark_peers,
+            |card, layer_id| {
+                ensure!(card == 0, "{family} single-card PartialExpertCache::new got card {card}");
+                get_target(layer_id)
+            },
+            vec![dest_owners],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_multi(
+        family: &'static str,
+        library_arc: &'a Arc<NativeLibrary>,
+        devices: &[Device<'a>],
+        experts: usize,
+        decode_rows: usize,
+        cache: &Fitq2PartialCacheAdmission,
+        spark_peers: &[SocketAddr],
+        get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
         ensure!(
             !cache.partial_layer_ids.is_empty(),
             "{family} partial expert cache requires nonempty partial_layer_ids"
+        );
+        ensure!(
+            !devices.is_empty() && devices.len() == cache.rtx_world(),
+            "{family} partial expert cache devices ({}) != admitted rtx_world ({})",
+            devices.len(),
+            cache.rtx_world()
+        );
+        ensure!(
+            dest_owners_by_card.len() == devices.len(),
+            "{family} dest_owners_by_card len {} != devices {}",
+            dest_owners_by_card.len(),
+            devices.len()
         );
         let bitset_bytes = usize::try_from(cache.split.bitset_bytes)?;
         let expected_words = cuteafd_core::expert_cache::resident_bitset_words(experts);
@@ -55,7 +97,19 @@ impl<'a> PartialExpertCache<'a> {
         let mut layers = BTreeMap::new();
         let mut partial_entries = Vec::with_capacity(cache.partial_layer_ids.len());
         let mut partial_idx = 0usize;
-        for &(layer_id, ref staging) in &cache.rtx_layers {
+        let card0_layers = cache
+            .card_rtx_layers(0)
+            .with_context(|| format!("{family} missing card 0 rtx_layers"))?;
+        let card1_layers = if devices.len() == 2 {
+            Some(
+                cache
+                    .card_rtx_layers(1)
+                    .with_context(|| format!("{family} missing card 1 rtx_layers"))?,
+            )
+        } else {
+            None
+        };
+        for &(layer_id, ref staging) in card0_layers {
             if cache.partial_layer_ids.binary_search(&layer_id).is_err() {
                 continue;
             }
@@ -74,6 +128,17 @@ impl<'a> PartialExpertCache<'a> {
                 mask.len() == expected_words,
                 "layer {layer_id} bitset word count mismatch"
             );
+            if let Some(c1_layers) = card1_layers {
+                let (_, c1_staging) = c1_layers
+                    .iter()
+                    .find(|(id, _)| *id == layer_id)
+                    .with_context(|| format!("{family} card 1 missing partial layer {layer_id}"))?;
+                ensure!(
+                    c1_staging.resident_bitset() == mask
+                        && c1_staging.descriptor_map == staging.descriptor_map,
+                    "{family} card 1 partial layer {layer_id} disagrees with card 0 residency"
+                );
+            }
             for (word_idx, &word) in mask.iter().enumerate() {
                 let dst = offset + word_idx * 8;
                 host_bitsets[dst..dst + 8].copy_from_slice(&word.to_le_bytes());
@@ -91,56 +156,66 @@ impl<'a> PartialExpertCache<'a> {
             cache.partial_layer_ids.len()
         );
 
-        let bitsets = Allocation::new(
-            device,
-            bitset_bytes,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
-        )?;
-        let rtx_ids = Allocation::new(
-            device,
-            usize::try_from(cache.split.split_rtx_ids_bytes)?,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
-        )?;
-        let cold_masks = Allocation::new(
-            device,
-            usize::try_from(cache.split.split_cold_masks_bytes)?,
-            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
-        )?;
+        let mut bitsets = Vec::with_capacity(devices.len());
+        let mut rtx_ids = Vec::with_capacity(devices.len());
+        let mut cold_masks = Vec::with_capacity(devices.len());
+        for &device in devices {
+            bitsets.push(Allocation::new(
+                device,
+                bitset_bytes,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+            )?);
+            rtx_ids.push(Allocation::new(
+                device,
+                usize::try_from(cache.split.split_rtx_ids_bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?);
+            cold_masks.push(Allocation::new(
+                device,
+                usize::try_from(cache.split.split_cold_masks_bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?);
+        }
         let hot_plus_shared = Allocation::new(
-            device,
+            devices[0],
             usize::try_from(cache.split.split_hot_shared_bytes)?,
             Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
         )?;
 
+        let device_ids: Vec<i32> = devices.iter().map(|d| d.id).collect();
         let online = if let Some(online_cfg) = &cache.online {
-            OnlineStepDriver::start(
+            OnlineStepDriver::start_multi(
                 family,
                 library_arc,
-                device.id,
+                &device_ids,
                 experts,
                 &partial_entries,
                 online_cfg,
                 spark_peers,
                 get_target,
-                dest_owners,
+                dest_owners_by_card,
                 &mut host_bitsets,
                 &mut layers,
             )?
         } else {
             None
         };
-        device.run(|| device.library.copy_h2d(bitsets.buffer, &host_bitsets))?;
+        for (&device, bs) in devices.iter().zip(&bitsets) {
+            device.run(|| device.library.copy_h2d(bs.buffer, &host_bitsets))?;
+        }
 
         tracing::info!(
             boundary = %cache.plan.boundary,
+            rtx_world = devices.len(),
+            spark_pool_mode = %cache.spark_pool_mode,
             partial_layers = layers.len(),
             cached_experts = cache.plan.cached_expert_count,
-            arena_bytes = cache.arena_layout.bytes(),
+            arena_bytes = cache.total_arena_bytes(),
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
             ref_off_arena_bytes = cache.reference_off_arena_bytes,
-            "{family} EXPERT_SWAP_BOUNDARY partial cache installed on GPU 0"
+            "{family} EXPERT_SWAP_BOUNDARY partial cache installed"
         );
         Ok(Self {
             bitsets,
@@ -151,6 +226,10 @@ impl<'a> PartialExpertCache<'a> {
             hot_plus_shared,
             online,
         })
+    }
+
+    pub fn card_count(&self) -> usize {
+        self.bitsets.len()
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
@@ -166,7 +245,11 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     pub fn bitset_ptr(&self, offset: usize) -> *mut c_void {
-        self.bitsets.buffer.ptr.wrapping_byte_add(offset)
+        self.card_bitset_ptr(0, offset)
+    }
+
+    pub fn card_bitset_ptr(&self, card: usize, offset: usize) -> *mut c_void {
+        self.bitsets[card].buffer.ptr.wrapping_byte_add(offset)
     }
 
     pub fn layers(&self) -> &BTreeMap<usize, (usize, bool)> {
@@ -176,13 +259,22 @@ impl<'a> PartialExpertCache<'a> {
         self.max_rows
     }
     pub fn bitsets(&self) -> &Allocation<'a> {
-        &self.bitsets
+        &self.bitsets[0]
+    }
+    pub fn card_bitsets(&self, card: usize) -> &Allocation<'a> {
+        &self.bitsets[card]
     }
     pub fn rtx_ids(&self) -> &Allocation<'a> {
-        &self.rtx_ids
+        &self.rtx_ids[0]
+    }
+    pub fn card_rtx_ids(&self, card: usize) -> &Allocation<'a> {
+        &self.rtx_ids[card]
     }
     pub fn cold_masks(&self) -> &Allocation<'a> {
-        &self.cold_masks
+        &self.cold_masks[0]
+    }
+    pub fn card_cold_masks(&self, card: usize) -> &Allocation<'a> {
+        &self.cold_masks[card]
     }
     pub fn hot_plus_shared(&self) -> &Allocation<'a> {
         &self.hot_plus_shared
@@ -198,12 +290,24 @@ impl<'a> PartialExpertCache<'a> {
     /// Keep the GPU 0 stream live through completion, pair each token with
     /// [`Self::end_step`] on that stream and drain before dropping the cache, even on error.
     pub unsafe fn begin_step(&mut self, stream: *mut c_void) -> Result<Option<(SwapEpoch, usize)>> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_multi(&[stream]) }
+    }
+
+    /// # Safety
+    /// Keep every card's stream live through completion, pair each token with
+    /// [`Self::end_step_multi`] on those streams, and drain before dropping the cache.
+    pub unsafe fn begin_step_multi(
+        &mut self,
+        streams: &[*mut c_void],
+    ) -> Result<Option<(SwapEpoch, usize)>> {
         let Some(online) = &mut self.online else {
             return Ok(None);
         };
-        // SAFETY: The owned bitsets cover every swappable layer and are disjoint from
+        let bases: Vec<*mut c_void> = self.bitsets.iter().map(|b| b.buffer.ptr).collect();
+        // SAFETY: Owned per-card bitsets cover every swappable layer and are disjoint from
         // descriptor maps and lane metadata. The caller guarantees stream and token lifetimes.
-        unsafe { online.begin_step(self.bitsets.buffer.ptr, stream).map(Some) }
+        unsafe { online.begin_step_multi(&bases, streams).map(Some) }
     }
 
     /// # Safety
@@ -214,11 +318,23 @@ impl<'a> PartialExpertCache<'a> {
         token: (SwapEpoch, usize),
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.end_step_multi(token, &[stream]) }
+    }
+
+    /// # Safety
+    /// Pass the unreleased token and live per-card streams from [`Self::begin_step_multi`].
+    /// Drain all streams before dropping the cache.
+    pub unsafe fn end_step_multi(
+        &mut self,
+        token: (SwapEpoch, usize),
+        streams: &[*mut c_void],
+    ) -> Result<()> {
         let Some(online) = &mut self.online else {
             return Ok(());
         };
-        // SAFETY: The caller guarantees pairing and stream lifetime.
-        unsafe { online.end_step(token, stream) }
+        // SAFETY: The caller guarantees pairing and stream lifetimes.
+        unsafe { online.end_step_multi(token, streams) }
     }
 
     pub fn begin_round(&mut self) {

@@ -630,9 +630,17 @@ fn resolve_inner(
                 "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires a native FITQ 2.0 checkpoint"
             )));
         }
-        if devices.len() != 1 {
+        if !matches!(devices.len(), 1 | 2) {
             return Err(OptionError::ExpertSwapBoundary(format!(
-                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} supports 1 coordinator GPU (drop --split-device)"
+                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} supports 1 or 2 coordinator GPUs (got {})",
+                devices.len()
+            )));
+        }
+        if devices.len() > 1 && view.and_then(|v| v.fitq2()).is_some_and(|m| m.ragged.is_some()) {
+            return Err(OptionError::ExpertSwapBoundary(format!(
+                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} on {} coordinator GPUs does not yet support ragged FITQ 2.0 checkpoints; \
+                 use 1 coordinator GPU or EXPERT_SWAP_BOUNDARY=off",
+                devices.len()
             )));
         }
         if spark_ranks == 0 {
@@ -1417,8 +1425,12 @@ pub(super) mod tests {
         assert_eq!(on_no_mtp.expert_swap_boundary, ExpertSwapBoundary::On);
         assert_eq!(on_no_mtp.mtp, 0);
 
-        // 5. Non-FITQ2 (MXFP4/MC), TP2, and 0 Sparks all fail closed for both `static` and `on`.
-        for mode in ["static", "on"] {
+        // 5. 2×RTX TP2 (`--split-device 1`) resolves cleanly for both `static` and `on`,
+        //    while non-FITQ2 (MXFP4/MC) and 0 Sparks still fail closed.
+        for (mode, expected) in [
+            ("static", ExpertSwapBoundary::Static),
+            ("on", ExpertSwapBoundary::On),
+        ] {
             let non_fitq2 = resolve(
                 &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", mode, "--mtp", "0"]),
                 &cfg,
@@ -1437,8 +1449,28 @@ pub(super) mod tests {
                 true,
                 2,
                 &slots_backend,
-            );
-            assert!(matches!(tp2, Err(OptionError::ExpertSwapBoundary(_))));
+            )
+            .unwrap();
+            assert_eq!(tp2.devices.len(), 2);
+            assert_eq!(tp2.expert_swap_boundary, expected);
+            assert_eq!(tp2.expert_prefill_on_card, ExpertPrefillOnCard::None);
+
+            let tp2_prefill_all = resolve_for_checkpoint_view(
+                &parse(&[
+                    "--host-cache-bytes", "0", "--expert-swap-boundary", mode,
+                    "--expert-prefill-on-card", "all", "--mtp", "0",
+                    "--split-device", "1",
+                ]),
+                &cfg,
+                &view,
+                true,
+                2,
+                &slots_backend,
+            )
+            .unwrap();
+            assert_eq!(tp2_prefill_all.devices.len(), 2);
+            assert_eq!(tp2_prefill_all.expert_swap_boundary, expected);
+            assert_eq!(tp2_prefill_all.expert_prefill_on_card, ExpertPrefillOnCard::All);
 
             let no_sparks = resolve_for_checkpoint_view(
                 &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", mode, "--mtp", "0"]),
@@ -1613,12 +1645,24 @@ pub(super) mod tests {
             assert_eq!(resolved.mtp, depth);
         }
 
-        // 4. `EXPERT_SWAP_BOUNDARY=static|on` pages the full-width layers of a ragged checkpoint (#1646).
+        // 4. `EXPERT_SWAP_BOUNDARY=static|on` pages the full-width layers of a ragged checkpoint on 1 card (#1646),
+        //    and fails closed on 2 coordinator cards until 2xRTX ragged paging is implemented (#1657).
         for mode in ["static", "on"] {
             let flags = ["--host-cache-bytes", "0", "--mtp", "0", "--vision", "off", "--expert-swap-boundary", mode];
             let resolved = resolve_for_checkpoint_view(&parse(&flags), &cfg, &view, true, 2, &routed)
                 .unwrap_or_else(|e| panic!("--expert-swap-boundary {mode}: {e}"));
             assert_eq!(resolved.expert_swap_boundary.to_string(), mode);
+
+            let tp2_flags = [
+                "--host-cache-bytes", "0", "--mtp", "0", "--vision", "off",
+                "--split-device", "1", "--expert-swap-boundary", mode,
+            ];
+            let err = resolve_for_checkpoint_view(&parse(&tp2_flags), &cfg, &view, true, 2, &routed)
+                .unwrap_err();
+            assert!(
+                matches!(err, OptionError::ExpertSwapBoundary(ref m) if m.contains("2 coordinator GPUs") && m.contains("ragged")),
+                "expected 2-card ragged ExpertSwapBoundary refusal for {mode}, got {err:?}"
+            );
         }
 
         // 5. Mixed Spark and RTX placement stays available with MTP and swap off.

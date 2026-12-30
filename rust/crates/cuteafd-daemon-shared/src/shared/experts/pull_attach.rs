@@ -68,10 +68,27 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
 /// checksum table (the hardware test's).
 pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr], gpus: &[i32], area_bytes: usize, tables: bool)
     -> Result<(PullTransport<'a>, Vec<Table>)> {
-    ensure!(!gpus.is_empty() && gpus.len() <= CARDS && !peers.is_empty() && peers.len() <= MAX_RANKS,
-        "expert pull: {} cards and {} Sparks", gpus.len(), peers.len());
+    let card_specs: Vec<(i32, usize)> = gpus.iter().map(|&gpu| (gpu, area_bytes)).collect();
+    attach_per_card(library, peers, &card_specs, tables)
+}
+
+/// As [`attach`], with an explicit `(device_id, area_bytes)` pair per RTX card so uneven TP2
+/// splits (`#1657`) allocate each card's exact admitted `pull_area_logical_bytes` (`other_bytes == 0`).
+pub fn attach_per_card<'a>(
+    library: &'a Arc<NativeLibrary>,
+    peers: &[std::net::SocketAddr],
+    card_specs: &[(i32, usize)],
+    tables: bool,
+) -> Result<(PullTransport<'a>, Vec<Table>)> {
+    ensure!(!card_specs.is_empty() && card_specs.len() <= CARDS && !peers.is_empty() && peers.len() <= MAX_RANKS,
+        "expert pull: {} cards and {} Sparks", card_specs.len(), peers.len());
+    let mut seen_gpus = std::collections::BTreeSet::new();
+    for &(gpu, area_bytes) in card_specs {
+        ensure!(seen_gpus.insert(gpu), "expert pull: duplicate GPU id {gpu}");
+        ensure!(area_bytes > 0, "expert pull: GPU {gpu} requires positive area_bytes");
+    }
     let rdma = resolve_coordinator_rdma_selection(peers)?;
-    for &gpu in gpus {
+    for &(gpu, _) in card_specs {
         let probe = Device { library, id: gpu }.run(|| cuteafd_transport::gpu_landing_probe(library, &rdma, 1 << 20, 1))?;
         ensure!(probe.usable(), "expert pull: on card {gpu} the network card's writes are not ordered for the card's kernels \
             (ordering attribute {}, {})", probe.writes_ordering, probe.status);
@@ -83,7 +100,7 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
     let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&ctx)));
     let client = RemoteArenaClusterClient::new(Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx))));
     let (mut areas, mut cards) = (Vec::<Box<dyn AreaMemory + 'a>>::new(), Vec::new());
-    for &gpu in gpus {
+    for &(gpu, area_bytes) in card_specs {
         let device = Device { library, id: gpu };
         let allocation = Allocation::dmabuf_exportable(device, area_bytes, crate::shared::memory::Tag::experts("experts/pull-area"))?;
         let buffer = allocation.buffer;
@@ -121,7 +138,8 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
         }
     };
     let stamps = STAMPS.get_or_init(Stamps::default);
-    tracing::info!(cards = gpus.len(), sparks = peers.len(), area_bytes, shared_port_monitor = monitor.is_some(),
+    let area_bytes_per_card: Vec<usize> = card_specs.iter().map(|&(_, b)| b).collect();
+    tracing::info!(cards = card_specs.len(), sparks = peers.len(), ?area_bytes_per_card, shared_port_monitor = monitor.is_some(),
         experts = catalogs.iter().map(|catalog| catalog.layers().map(|layer| layer.1.len()).sum::<usize>()).sum::<usize>(),
         "expert pull attached");
     Ok((PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| {

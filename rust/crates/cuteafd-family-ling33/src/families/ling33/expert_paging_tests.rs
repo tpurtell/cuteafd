@@ -1070,6 +1070,8 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                 rtx_layers,
                 partial_layer_ids: partial_layers.clone(),
                 arena_layout,
+                card1: None,
+                spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
                 workspace_rows: engine.layout.decode_rows,
                 card_workspace: [4096, 4096],
                 card_scratch: vec![4096],

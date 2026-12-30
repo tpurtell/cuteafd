@@ -300,6 +300,31 @@ impl Fixture {
         Ok(())
     }
 
+    /// Hold back all CUDA events recorded on streams belonging to `device` until released.
+    /// Unrecorded events stay ready (matching real CUDA), so omitting `cuda_event_record` is caught.
+    pub fn hold_device_events(&self, library: &NativeLibrary, device: i32, hold: bool) -> Result<()> {
+        // SAFETY: the CPU fixture owns this mutex-protected per-device event hold control.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(i32, i32)> =
+                library.lib.get(b"fixture_hold_device_events")?;
+            configure(device, i32::from(hold));
+        }
+        Ok(())
+    }
+
+    /// Returns `(currently_waiting, total_waits)` of `cuda_event_synchronize` calls blocked on held
+    /// events belonging to `device`.
+    pub fn held_event_sync_stats(&self, library: &NativeLibrary, device: i32) -> Result<(usize, usize)> {
+        let (mut waiting, mut total) = (0usize, 0usize);
+        // SAFETY: the CPU fixture writes two live stack outputs under its mutex.
+        unsafe {
+            let query: Symbol<unsafe extern "C" fn(i32, *mut usize, *mut usize)> =
+                library.lib.get(b"fixture_held_event_sync_stats")?;
+            query(device, &mut waiting, &mut total);
+        }
+        Ok((waiting, total))
+    }
+
     pub fn resident(&self) -> Result<bool> {
         Ok(fs::read_to_string("/proc/self/maps")?
             .lines()

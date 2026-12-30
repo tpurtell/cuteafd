@@ -50,9 +50,16 @@ pub enum JoinOp {
         block: usize,
         sublayer: usize,
     },
+    /// Rank 1 half of a 2×RTX partial-cached routed MoE layer (`split_routes_by_bitset` +
+    /// `Exl3Tp2[1]` into rank 1's persistent FP32 output buffer, outside CUDA graph capture).
+    PartialTp2Dispatch {
+        block: usize,
+        sublayer: usize,
+    },
     SparkLand {
         block: usize,
         sublayer: usize,
+        partial_tp2: bool,
     },
 }
 
@@ -242,12 +249,33 @@ fn push_spark_send(raw: &mut Vec<RawItem>, block: usize, sublayer: usize, from_s
     raw.push(RawItem::Join(JoinOp::SparkDispatch { block, sublayer }));
 }
 
+/// Rank 1 routes and projects one 2×RTX partial-cached layer's rows and launches its local TP2
+/// hot-expert shard into `Exl3Tp2[1].output()` (independent of `stage`, so the mixer may reuse
+/// `stage` right after).
+fn push_partial_tp2_r1(raw: &mut Vec<RawItem>, block: usize, sublayer: usize, from_shortcut: bool) {
+    raw.push(RawItem::Local {
+        rank: 1,
+        op: LocalOp::MoeRouteAndDown { sublayer, from_shortcut },
+    });
+    raw.push(RawItem::Join(JoinOp::PartialTp2Dispatch { block, sublayer }));
+}
+
 impl StepPlan {
     pub fn build(
         cfg: &NemoChonkConfig,
         ranks: usize,
         split_head: bool,
         is_onboarded: impl Fn(usize) -> bool,
+    ) -> Result<Self> {
+        Self::build_with_partial(cfg, ranks, split_head, is_onboarded, |_| false)
+    }
+
+    pub fn build_with_partial(
+        cfg: &NemoChonkConfig,
+        ranks: usize,
+        split_head: bool,
+        is_onboarded: impl Fn(usize) -> bool,
+        is_partial: impl Fn(usize) -> bool,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2) && (ranks == 2 || !split_head),
@@ -261,6 +289,14 @@ impl StepPlan {
         // departs ahead of the mixer and the Sparks work behind it.
         let send_first = |ffn: BlockFfn| match ffn {
             BlockFfn::Moe { sublayer } if shortcut && !is_onboarded(sublayer) => Some(sublayer),
+            _ => None,
+        };
+        let send_partial_r1 = |ffn: BlockFfn| match ffn {
+            BlockFfn::Moe { sublayer }
+                if shortcut && !is_onboarded(sublayer) && is_partial(sublayer) =>
+            {
+                Some(sublayer)
+            }
             _ => None,
         };
 
@@ -359,6 +395,7 @@ impl StepPlan {
                         raw.push(RawItem::Join(JoinOp::SparkLand {
                             block: block_idx,
                             sublayer,
+                            partial_tp2: false,
                         }));
                         raw.push(RawItem::Local {
                             rank: 0,
@@ -399,6 +436,9 @@ impl StepPlan {
                             });
                             if let (0, Some(sublayer)) = (r, send_first(block.ffn)) {
                                 push_spark_send(&mut raw, block_idx, sublayer, true);
+                            }
+                            if let (1, Some(sublayer)) = (r, send_partial_r1(block.ffn)) {
+                                push_partial_tp2_r1(&mut raw, block_idx, sublayer, true);
                             }
                             raw.push(RawItem::Local {
                                 rank: r,
@@ -479,6 +519,9 @@ impl StepPlan {
                         if let (0, Some(sublayer)) = (other, send_first(block.ffn)) {
                             push_spark_send(&mut raw, block_idx, sublayer, true);
                         }
+                        if let (1, Some(sublayer)) = (other, send_partial_r1(block.ffn)) {
+                            push_partial_tp2_r1(&mut raw, block_idx, sublayer, true);
+                        }
                         raw.extend(post_ffn[owner].drain(..));
                         if attn_fence[owner] {
                             raw.push(RawItem::Join(JoinOp::PeerSignal {
@@ -505,6 +548,9 @@ impl StepPlan {
                         });
                         if let (0, Some(sublayer)) = (owner, send_first(block.ffn)) {
                             push_spark_send(&mut raw, block_idx, sublayer, true);
+                        }
+                        if let (1, Some(sublayer)) = (owner, send_partial_r1(block.ffn)) {
+                            push_partial_tp2_r1(&mut raw, block_idx, sublayer, true);
                         }
                         raw.push(RawItem::Local {
                             rank: owner,
@@ -674,11 +720,15 @@ impl StepPlan {
                             payload: PeerPayload::PartialF32,
                         }));
 
+                        let partial = is_partial(sublayer);
                         raw.extend(post_mixer[1].drain(..));
                         raw.push(RawItem::Local {
                             rank: 1,
                             op: LocalOp::MoeWideRead { sublayer },
                         });
+                        if !shortcut && partial {
+                            push_partial_tp2_r1(&mut raw, block_idx, sublayer, false);
+                        }
                         raw.push(RawItem::Local {
                             rank: 1,
                             op: LocalOp::MoeSharedBody {
@@ -700,9 +750,25 @@ impl StepPlan {
                             at: 1,
                             slot: PeerSlot::Ffn,
                         }));
+                        if partial {
+                            // `PeerWait(0/1, Ffn)` guarantees `attn` is causally free on both
+                            // ranks: rank 1 pushes its FP32 TP2 hot-expert partial into
+                            // `recv[0, Attn]`, and rank 0 reduces it with `Exl3Tp2[0]` before
+                            // landing the masked Spark wave and pushing `LatentSumBf16` back.
+                            raw.push(RawItem::Join(JoinOp::PeerPush {
+                                from: 1,
+                                slot: PeerSlot::Attn,
+                                payload: PeerPayload::Tp2RoutedLatent,
+                            }));
+                            raw.push(RawItem::Join(JoinOp::PeerWait {
+                                at: 0,
+                                slot: PeerSlot::Attn,
+                            }));
+                        }
                         raw.push(RawItem::Join(JoinOp::SparkLand {
                             block: block_idx,
                             sublayer,
+                            partial_tp2: partial,
                         }));
                         raw.push(RawItem::Join(JoinOp::PeerPush {
                             from: 0,
@@ -982,7 +1048,12 @@ mod tests {
                     JoinOp::PeerPush { from, slot, .. } => sim.push(from, slot_idx(slot)),
                     JoinOp::PeerSignal { from, slot } => sim.signal(from, slot_idx(slot)),
                     JoinOp::PeerWait { at, slot } => sim.wait(at, slot_idx(slot)),
-                    JoinOp::SparkDispatch { .. } | JoinOp::SparkLand { .. } => {}
+                    JoinOp::SparkDispatch { .. } | JoinOp::PartialTp2Dispatch { .. } => {}
+                    JoinOp::SparkLand { partial_tp2, .. } => {
+                        if partial_tp2 {
+                            sim.read(0, slot_idx(PeerSlot::Attn));
+                        }
+                    }
                 },
             }
         }
@@ -1279,10 +1350,21 @@ mod tests {
                     let sent = [self.get(0, "latent_down"), self.get(0, "routes")];
                     self.wave = Some((sublayer, val("experts", sublayer, &sent)));
                 }
-                JoinOp::SparkLand { sublayer, .. } => {
+                JoinOp::PartialTp2Dispatch { sublayer, .. } => {
+                    let v = [self.get(1, "latent_down"), self.get(1, "routes"), 2];
+                    self.set(1, "trunk_out", val("experts", sublayer, &v));
+                }
+                JoinOp::SparkLand { sublayer, partial_tp2, .. } => {
                     let (sent, sum) = self.wave.take().expect("land without a wave");
                     assert_eq!(sent, sublayer);
-                    self.set(0, "latent_sum", sum);
+                    let landed = if partial_tp2 {
+                        let peer = self.recv[0][slot_idx(PeerSlot::Attn)]
+                            .expect("partial_tp2 SparkLand without rank-1 partial");
+                        val("partial_tp2_land", sublayer, &[sum, peer])
+                    } else {
+                        sum
+                    };
+                    self.set(0, "latent_sum", landed);
                 }
             }
         }
@@ -1291,6 +1373,15 @@ mod tests {
     /// The layer formula itself: mixer, then FFN, with the routed rows read before the mixer when
     /// the model has the shortcut input.
     fn reference_logits(cfg: &NemoChonkConfig, ranks: usize, onboarded: impl Fn(usize) -> bool) -> u64 {
+        reference_logits_with_partial(cfg, ranks, onboarded, |_| false)
+    }
+
+    fn reference_logits_with_partial(
+        cfg: &NemoChonkConfig,
+        ranks: usize,
+        onboarded: impl Fn(usize) -> bool,
+        partial: impl Fn(usize) -> bool,
+    ) -> u64 {
         let split = |op: &str, id: usize, inputs: &[u64], split: bool| {
             let part = |p: u64| val(op, id, &[inputs, &[p]].concat());
             if split { val("sum", 0, &[part(1), part(2)]) } else { part(0) }
@@ -1314,6 +1405,10 @@ mod tests {
                     let rows = [val("down", sublayer, &[input]), val("route", sublayer, &[input])];
                     let latent = if tp2 && onboarded(sublayer) {
                         split("experts", sublayer, &rows, true)
+                    } else if tp2 && partial(sublayer) {
+                        let r0_wave = val("experts", sublayer, &rows);
+                        let r1_hot = val("experts", sublayer, &[rows[0], rows[1], 2]);
+                        val("partial_tp2_land", sublayer, &[r0_wave, r1_hot])
                     } else {
                         val("experts", sublayer, &rows)
                     };
@@ -1441,6 +1536,143 @@ mod tests {
                     .context("block without a mixer")?;
                 assert_eq!(send < mixer, cfg.moe.shortcut_moe_pos1, "block {b} on {ranks} RTX");
                 assert!(at(0, &|op| matches!(op, LocalOp::MoeSharedBody { sublayer: s, .. } if s == sublayer)) > Some(send));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tp2_partial_step_plans_are_capturable_protocol_safe_and_dataflow_exact() -> Result<()> {
+        for base_cfg in [nano_config(), flash_config()] {
+            let moe_subs: Vec<usize> = base_cfg
+                .moe_blocks()
+                .into_iter()
+                .map(|b| base_cfg.blocks[b].mixer_sublayer)
+                .collect();
+            for shortcut in [true, false] {
+                let mut cfg = base_cfg.clone();
+                cfg.moe.shortcut_moe_pos1 = shortcut;
+                for cfg_split in cache::dsa_splits(&cfg, true) {
+                    for (onboard_count, partial_kind) in [
+                        (0usize, "all"),
+                        (4, "tail"),
+                        (moe_subs.len() - 1, "last_only"),
+                        (0, "alternating"),
+                    ] {
+                        let onboarded = |sub: usize| {
+                            moe_subs
+                                .iter()
+                                .position(|&s| s == sub)
+                                .is_some_and(|i| i < onboard_count)
+                        };
+                        let partial = |sub: usize| match partial_kind {
+                            "all" | "tail" | "last_only" => !onboarded(sub),
+                            "alternating" => moe_subs
+                                .iter()
+                                .position(|&s| s == sub)
+                                .is_some_and(|i| i % 2 == 0),
+                            _ => unreachable!(),
+                        };
+                        for split_head in [false, true] {
+                            let plan = StepPlan::build_with_partial(
+                                &cfg_split, 2, split_head, onboarded, partial,
+                            )?;
+
+                            // 1. Zero 2-node sections, isolated DSA, fused capturable head.
+                            let mut head_sections = 0usize;
+                            for sec in plan.sections() {
+                                let min_nodes: usize = sec
+                                    .ops
+                                    .iter()
+                                    .map(|op| op.min_nodes(cfg_split.moe.expert_latent_rms_norm))
+                                    .sum();
+                                if !sec.capturable {
+                                    assert!(
+                                        min_nodes == 1
+                                            && sec.ops.len() == 1
+                                            && matches!(sec.ops[0], LocalOp::WideReadMixer { .. }),
+                                        "unexpected uncapturable TP2 partial section ({partial_kind}, shortcut={shortcut}): {:?}",
+                                        sec.ops
+                                    );
+                                } else {
+                                    assert!(min_nodes >= 3);
+                                }
+                                if sec.has_dsa {
+                                    assert!(!sec.has_gdp, "DSA section mixed with GDP");
+                                }
+                                if sec.has_head {
+                                    head_sections += 1;
+                                    assert!(sec.capturable);
+                                }
+                            }
+                            assert_eq!(head_sections, 1);
+
+                            // 2. Every partial layer emits both `PartialTp2Dispatch` and `SparkLand(partial_tp2: true)`.
+                            let partial_dispatches = plan
+                                .chunks
+                                .iter()
+                                .filter(|c| matches!(c, StepChunk::Join(JoinOp::PartialTp2Dispatch { .. })))
+                                .count();
+                            let partial_lands = plan
+                                .chunks
+                                .iter()
+                                .filter(|c| matches!(c, StepChunk::Join(JoinOp::SparkLand { partial_tp2: true, .. })))
+                                .count();
+                            let expected_partials =
+                                moe_subs.iter().copied().filter(|&s| partial(s)).count();
+                            assert_eq!(partial_dispatches, expected_partials);
+                            assert_eq!(partial_lands, expected_partials);
+
+                            // 3. Vector-clock TP2 protocol simulator proves deadlock + slot-reuse safety
+                            //    across 3 consecutive steps + MTP host/device embeds + split head.
+                            let mut sim = Tp2ProtocolSim::new(0);
+                            for _ in 0..3 {
+                                emit_entry(&mut sim);
+                                emit_step_plan(&mut sim, &plan);
+                                if split_head {
+                                    emit_split_head(&mut sim);
+                                }
+                                emit_mtp_host_embed(&mut sim);
+                                if split_head {
+                                    emit_split_head(&mut sim);
+                                }
+                                emit_mtp_device_embed(&mut sim);
+                                if split_head {
+                                    emit_split_head(&mut sim);
+                                }
+                            }
+                            sim.verify();
+
+                            // 4. Symbolic stage dataflow proves rank 0 & rank 1 preserve every
+                            //    stage/shortcut/partial plane without clobbering across mixers.
+                            let mut flow = Dataflow {
+                                cfg: &cfg_split,
+                                planes: Default::default(),
+                                recv: Default::default(),
+                                wave: None,
+                                logits: None,
+                            };
+                            for r in 0..2 {
+                                flow.set(r, "residual", 1);
+                            }
+                            for chunk in &plan.chunks {
+                                match chunk {
+                                    StepChunk::Section(sec) => {
+                                        sec.ops.iter().for_each(|&op| flow.local(sec.rank, op))
+                                    }
+                                    StepChunk::Join(join) => flow.join(*join),
+                                }
+                            }
+                            assert!(flow.wave.is_none());
+                            assert_eq!(
+                                flow.logits,
+                                Some(reference_logits_with_partial(
+                                    &cfg_split, 2, onboarded, partial
+                                ))
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

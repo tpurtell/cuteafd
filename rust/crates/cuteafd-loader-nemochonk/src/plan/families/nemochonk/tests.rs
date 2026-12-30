@@ -10555,7 +10555,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             &cfg,
             &cat,
             &Fitq2BankFixtureOpts {
-                rtx_worlds: vec![1],
+                rtx_worlds: vec![1, 2],
                 spark_worlds: vec![sparks],
                 include_mtp: true,
                 routed_layout: Some("option_c_input_major"),
@@ -10839,14 +10839,74 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         );
         assert_eq!(bank_report.rtx_tile_order, Some(ExpertTileOrder::InputMajor));
 
-        // 6. Fail-closed refusals on unsupported cells:
-        // 6a. TP2 (rtx=2) refuses both `static` and `on`.
+        // 6. Dual-card (`2×RTX`, `#1657`) admission & fail-closed checks:
+        // 6a. TP2 (rtx=2) admits BOTH `static` and `on` (with and without `EXPERT_PREFILL_ON_CARD=all`),
+        //     achieving `other_bytes == 0` on GPU 0, GPU 1, and all Sparks, emitting `[UNQUALIFIED_WORK]`
+        //     for `2xRTX+{sparks}xSpark`, and verifying `rtx-tp2` exports when `onboard_layers == 0`.
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            let r = input
-                .plan(&make_opts(boundary, 2, sparks, 0, OnboardSetting::Auto, None, &manifest))
-                .unwrap();
-            assert!(!r.placement_supported, "{label} TP2 must refuse {boundary}");
+            for prefill_on_card in [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All] {
+                let mut opts = make_opts(
+                    boundary,
+                    2,
+                    sparks,
+                    0,
+                    OnboardSetting::Layers(0),
+                    Some(262_144),
+                    &manifest,
+                );
+                opts.layout.as_mut().unwrap().expert_prefill_on_card = prefill_on_card;
+                let r = input.plan(&opts).unwrap();
+                assert!(
+                    r.fits && r.placement_supported && r.executable(),
+                    "{label} TP2 {boundary}/{prefill_on_card}: hints={:?}",
+                    r.hints
+                );
+                assert_zero_other(&format!("{label} TP2 {boundary}/{prefill_on_card}"), &r);
+                let mem = r.memory_layout.as_ref().unwrap();
+                assert!(
+                    mem.notes.iter().any(|n| n.contains(&format!("EXPERT_SWAP_BOUNDARY={boundary}: rtx_world=2")) && !n.contains("fell back")),
+                    "{label} TP2 {boundary}/{prefill_on_card} notes: {:?}",
+                    mem.notes
+                );
+                assert!(
+                    r.unqualified_work_warnings.iter().any(|w| {
+                        w.area == "expert_swap_boundary"
+                            && w.cell.contains(&format!("2xRTX+{sparks}xSpark"))
+                    }),
+                    "{label} TP2 {boundary}/{prefill_on_card} must emit 2xRTX [UNQUALIFIED_WORK]: {:?}",
+                    r.unqualified_work_warnings
+                );
+                for gpu in 0..2 {
+                    let dev = mem.devices.iter().find(|d| d.name() == format!("rtx{gpu}")).unwrap();
+                    assert!(
+                        dev.items.iter().any(|i| i.group == cuteafd_core::expert_cache::OWNER_LANE_META),
+                        "{label} TP2 rtx{gpu} missing OWNER_LANE_META"
+                    );
+                    assert!(
+                        dev.items.iter().any(|i| i.group == cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+                        "{label} TP2 rtx{gpu} missing OWNER_SPLIT_WORK"
+                    );
+                }
+            }
         }
+        let tp2_bank_req = Fitq2ProgramBankRequest {
+            manifest_path: &manifest,
+            rtx_gpus: 2,
+            sparks,
+            onboard_layers: 0,
+            mtp: false,
+            decode_rows: 64,
+            prefill_rows: 2752,
+            prefill_waves: 3,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: fitq_decode::Decode::EXACT,
+        };
+        let tp2_bank_report =
+            fitq2::verify_fitq2_program_bank_with_partial(&cfg, &cat, &tp2_bank_req, Some(64)).unwrap();
+        assert!(
+            tp2_bank_report.rtx_routed_manifests_verified > 0,
+            "{label}: P==0 TP2 partial bank check must verify rtx-tp2 decode exports"
+        );
         // 6a'. EXPERT_PREFILL_ON_CARD=all needs partial layers.
         for boundary in [ExpertSwapBoundary::Off, ExpertSwapBoundary::Static] {
             let mut opts = make_opts(boundary, 1, sparks, 0, OnboardSetting::Layers(0), Some(262_144), &manifest);
@@ -10974,9 +11034,9 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         };
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
             let error = admit(boundary).err().unwrap().to_string();
-            assert!(error.contains("requires 1 coordinator GPU"), "{label} {boundary}: {error}");
+            assert!(error.contains("requires active Sparks (1..=8)"), "{label} {boundary}: {error}");
             let plan = input.plan(&make_opts(boundary, 2, 0, 3, OnboardSetting::Auto, None, &manifest)).unwrap();
-            assert!(!plan.placement_supported && plan.hints.iter().any(|h| h.what.contains("requires 1 coordinator GPU")), "{label} {boundary}: {:?}", plan.hints);
+            assert!(!plan.placement_supported && plan.hints.iter().any(|h| h.what.contains("requires active Sparks (1..=8)")), "{label} {boundary}: {:?}", plan.hints);
         }
         let (planned, _, admitted) = admit(ExpertSwapBoundary::Off).unwrap();
         let (served, _, (solved, ..)) = recipe::place_dsa(&cfg, &movable, |cfg, inv| recipe::solve(cfg, inv, &two_cards, two_budgets.clone()),
@@ -11219,7 +11279,102 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             check_rank(&plans, &capped, 0);
         }
 
-        // 7b. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
+        // 7b. Direct 2×RTX `admit_with_boundary` verification (`static` + `on`, `prefill_on_card=none|all`,
+        //     MTP active so GPU 1 is tighter `head_rank`): verifies `rtx_world == 2`, `card1.is_some()`,
+        //     `SparkPoolMode::Complete`, identical card0/card1 residency maps, exact TP2 `prefill_hot`
+        //     (FP32 on BOTH cards) + GPU-0-only `prefill_hot_reduced` (BF16), single pinned host staging,
+        //     and `placement.tp2.peak_bytes == [arena0, arena1]`.
+        let inv2 = header_inventory_for(&cfg, &input, cat.core_mode, true, 2, sparks).unwrap();
+        let budgets2 = vec![
+            recipe::planned_budget(0, PRO_TOTAL_BYTES),
+            recipe::planned_budget(1, PRO_TOTAL_BYTES),
+            recipe::spark_budget(0, 115u64 << 30),
+            recipe::spark_budget(1, 115u64 << 30),
+            budgets[3].clone(),
+        ];
+        let settings2 = recipe::Settings { mtp: true, ..settings.clone() };
+        let rtx_ws_parts_tp2 = |rows: usize, compact: bool| {
+            assert!(!compact, "{label}: no compact layer");
+            workspace::rtx_exl3_workspace_parts_for_backend(
+                &cfg,
+                (cfg.moe.expert_hidden_dim / 2) as u64,
+                rows as u64,
+                &inv2.routed_backend,
+                cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
+            )
+        };
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let [none2, all2] = [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All].map(|prefill_on_card| {
+                recipe::admit_with_boundary(
+                    &cfg,
+                    &cat,
+                    &view,
+                    &inv2,
+                    settings2.clone(),
+                    budgets2.clone(),
+                    ExpertTileOrder::InputMajor,
+                    &recipe::ExpertSwapOptions {
+                        boundary,
+                        prefill_on_card,
+                        budget_bytes: None,
+                        ranking: None,
+                    },
+                    rtx_ws_parts_tp2,
+                )
+                .unwrap()
+            });
+            for (tag, adm) in [("none", &none2), ("all", &all2)] {
+                assert!(adm.spark_pool.is_some(), "{label} TP2 {boundary}/{tag} must populate spark_pool");
+                let cache = adm
+                    .partial_expert_cache
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label} TP2 {boundary}/{tag} must admit partial cache"));
+                assert_eq!(cache.rtx_world(), 2, "{label} TP2 {boundary}/{tag}");
+                assert_eq!(
+                    cache.spark_pool_mode,
+                    cuteafd_core::expert_cache::SparkPoolMode::Complete,
+                    "{label} TP2 {boundary}/{tag}"
+                );
+                let c1 = cache.card1.as_ref().expect("card1 populated on 2xRTX");
+                assert_eq!(c1.rtx_layers.len(), cache.rtx_layers.len());
+                for ((id0, l0), (id1, l1)) in cache.rtx_layers.iter().zip(&c1.rtx_layers) {
+                    assert_eq!((id0, &l0.descriptor_map, l0.resident_bitset()), (id1, &l1.descriptor_map, l1.resident_bitset()));
+                }
+                let tp2 = adm.placement.tp2.expect("TP2 range reported for partial-only 2xRTX");
+                assert_eq!(tp2.layers, 0);
+                assert_eq!(tp2.peak_bytes, [cache.arena_layout.bytes() as u64, c1.arena_layout.bytes() as u64]);
+                // Pinned host staging MUST appear at most once (zero double-counting on GPU 1!).
+                let stage_count = adm
+                    .solved
+                    .facts
+                    .allocations
+                    .iter()
+                    .filter(|a| a.id.ends_with(".lane_meta_stage"))
+                    .count();
+                assert!(stage_count <= 1, "{label} TP2 {boundary}/{tag}: lane_meta_stage doubled ({stage_count})");
+            }
+            // Verify 2xRTX `EXPERT_PREFILL_ON_CARD=all` charges FP32 `prefill_hot` on BOTH cards
+            // plus BF16 `prefill_hot_reduced` on GPU 0 ONLY!
+            let rows = settings2.prefill.rows as usize;
+            let waves = settings2.prefill.waves as usize;
+            let alloc_sum = |adm: &recipe::AdmittedFitq2Boundary, suffix: &str| -> u64 {
+                adm.solved
+                    .facts
+                    .allocations
+                    .iter()
+                    .filter(|a| a.id.ends_with(suffix))
+                    .map(|a| a.bytes)
+                    .sum()
+            };
+            let prefill_hot_per_card = (waves * rows * h * 4) as u64;
+            let prefill_hot_reduced = (rows * h * 2).next_multiple_of(256) as u64;
+            assert_eq!(alloc_sum(&all2, ".prefill_hot"), 2 * prefill_hot_per_card, "{label} TP2 {boundary}");
+            assert_eq!(alloc_sum(&all2, ".prefill_hot_reduced"), prefill_hot_reduced, "{label} TP2 {boundary}");
+            assert_eq!(alloc_sum(&none2, ".prefill_hot"), 0, "{label} TP2 {boundary}");
+            assert_eq!(alloc_sum(&none2, ".prefill_hot_reduced"), 0, "{label} TP2 {boundary}");
+        }
+
+        // 7c. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
         //     must cleanly fall back to pass1 `Ok` with `partial_cache_fallback = Some(CardVramShortfall)`
         //     and NEVER return `Err`!
         let tiny_swap = recipe::ExpertSwapOptions {
@@ -11275,6 +11430,272 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             r.hints
         );
     }
+}
+
+/// Review #5779 (`[BLOCKER]` + `[IMPORTANT]` #1): verify `EXPERT_SWAP_BOUNDARY=on` admission over
+/// ALL `{1, 2} RTX x {1, 2, 4} Sparks` layouts (plus `6 Sparks` EP3×TP2 so every coordinate of
+/// `(rtx_world, spark_world, routed_tp)` is distinct), asserting exact `(rtx_world, spark_world,
+/// routed_tp)`, `cache.rtx_world() == sizing.rtx_world()`, per-card `.pull_area` owners, and
+/// fail-closed contract validation on mismatched `OnlinePullPlanSizing` worlds.
+#[test]
+fn nemochonk_fitq2_online_swap_admission_all_rtx_and_spark_topologies() {
+    use crate::families::nemochonk::{fitq2::Fitq2Catalog, workspace};
+    use crate::placement::families::nemochonk as recipe;
+    use super::placement::header_inventory_for;
+    use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        placement::{
+            expert_cache::{Fitq2SplitWorkSizing, OnlinePullPlanSizing, OnlinePullTopology},
+            planner as p,
+        },
+        plan::{fitq_decode, fitq_prefill},
+    };
+    use cuteafd_loader_plan::plan::PlanInput;
+    use sha2::{Digest, Sha256};
+
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+        dir.path(),
+        &flash_params_json(),
+        &Fitq2FixtureOpts {
+            core_code: "fq6",
+            routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+            include_mtp: true,
+            ..Default::default()
+        },
+        &sha,
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+    let host_budget = p::Budget {
+        id: "host".into(),
+        locations: vec![p::Location::HOST, p::Location::PINNED],
+        physical_bytes: 256u64 << 30,
+        logical_bytes: 256u64 << 30,
+        headroom: 26u64 << 30,
+        baseline: p::Baseline::Sampled {
+            free: 200u64 << 30,
+            phase: p::Phase::Load,
+            source: "test".into(),
+        },
+    };
+    let base_settings = recipe::Settings {
+        context: p::Context::resolve(262_144, Some(262_144)),
+        pool: Some(262_144),
+        target: None,
+        slots: 16,
+        marks: 2,
+        decode_rows: 64,
+        device_sampling: true,
+        prefill: p::PrefillShape { rows: 2752, waves: 3 },
+        kv: NemoChonkKvFormats::DEFAULT,
+        onboard: p::Pin::Exact(0),
+        mtp: false,
+        vision: MediaMode::Off,
+        vision_replicas: 1,
+        vision_peer_ranks: None,
+        media_cache_bytes: 0,
+        graphs: false,
+        host_prefix: None,
+        replies: Default::default(),
+        weight_limit: None,
+        peer_diagnostics: false,
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
+        fitq_prefill: fitq_prefill::Request::Auto,
+        fitq_decode: fitq_decode::Decode::EXACT,
+        trellis_scratch: None,
+        head_trellis_scratch: None,
+        mtp_trellis_scratch: None,
+        spark_exl3_workspaces: None,
+        partial_expert_cache: None,
+        dmabuf_kv: false,
+        kv_tier_host: None,
+    };
+
+    for rtx_gpus in [1usize, 2] {
+        for sparks in [1usize, 2, 4, 6] {
+            let cell = format!("{rtx_gpus}xRTX+{sparks}xSpark");
+            let inv = header_inventory_for(&cfg, &input, cat.core_mode, false, rtx_gpus, sparks)
+                .unwrap_or_else(|e| panic!("{cell} inventory: {e:#}"));
+            let mut budgets = Vec::with_capacity(rtx_gpus + sparks + 1);
+            for gpu in 0..rtx_gpus {
+                budgets.push(recipe::planned_budget(gpu as u8, PRO_TOTAL_BYTES));
+            }
+            for rank in 0..sparks {
+                budgets.push(recipe::spark_budget(rank as u8, 115u64 << 30));
+            }
+            budgets.push(host_budget.clone());
+
+            let local_inter = (cfg.moe.expert_hidden_dim / rtx_gpus) as u64;
+            let rtx_ws_parts = |rows: usize, compact: bool| {
+                assert!(!compact, "{cell}: no compact layer");
+                workspace::rtx_exl3_workspace_parts_for_backend(
+                    &cfg,
+                    local_inter,
+                    rows as u64,
+                    &inv.routed_backend,
+                    fitq_decode::Policy::Exact.into(),
+                )
+            };
+            let admitted = recipe::admit_with_boundary(
+                &cfg,
+                &cat,
+                &view,
+                &inv,
+                base_settings.clone(),
+                budgets,
+                ExpertTileOrder::InputMajor,
+                &recipe::ExpertSwapOptions {
+                    boundary: ExpertSwapBoundary::On,
+                    prefill_on_card: ExpertPrefillOnCard::None,
+                    budget_bytes: None,
+                    ranking: None,
+                },
+                rtx_ws_parts,
+            )
+            .unwrap_or_else(|e| panic!("{cell} EXPERT_SWAP_BOUNDARY=on failed: {e:#}"));
+
+            assert!(
+                admitted.partial_cache_fallback.is_none(),
+                "{cell} fell back unexpectedly: {:?}",
+                admitted.partial_cache_fallback
+            );
+            let cache = admitted
+                .partial_expert_cache
+                .as_ref()
+                .unwrap_or_else(|| panic!("{cell}: missing partial_expert_cache"));
+            let online = cache
+                .online
+                .as_ref()
+                .unwrap_or_else(|| panic!("{cell}: missing online cache admission"));
+            let expected_split =
+                cuteafd_core::tp_units::fitq_spark_split(sparks, cfg.moe.expert_hidden_dim)
+                    .unwrap();
+
+            assert_eq!(cache.rtx_world(), rtx_gpus, "{cell}: cache.rtx_world()");
+            assert_eq!(online.sizing.rtx_world(), rtx_gpus, "{cell}: sizing.rtx_world()");
+            assert_eq!(
+                cache.rtx_world(),
+                online.sizing.rtx_world(),
+                "{cell}: cache.rtx_world() must equal sizing.rtx_world()"
+            );
+            assert_eq!(online.sizing.spark_world, sparks, "{cell}: sizing.spark_world");
+            assert_eq!(online.sizing.routed_tp, expected_split.tp, "{cell}: sizing.routed_tp");
+            assert_eq!(
+                online.sizing.card1_pull.is_some(),
+                rtx_gpus == 2,
+                "{cell}: card1_pull presence"
+            );
+
+            // Verify exact per-card pull_area owners on rtx0..rtx{rtx_gpus} and zero stale card1 owner on 1xRTX.
+            for gpu in 0..2 {
+                let id = format!("nemochonk.expert_cache.{gpu}.pull_area");
+                let alloc = admitted.solved.facts.allocations.iter().find(|a| a.id == id);
+                if gpu < rtx_gpus {
+                    let expected_raw = online.sizing.card_pull(gpu).unwrap().pull_area_raw_bytes;
+                    assert_eq!(
+                        alloc.map(|a| a.bytes),
+                        Some(expected_raw),
+                        "{cell}: {id} bytes mismatch"
+                    );
+                } else {
+                    assert!(alloc.is_none(), "{cell}: unexpected {id} on 1xRTX");
+                }
+            }
+        }
+    }
+
+    // Fail-closed contract check: mismatched `online.rtx_world()` or `online.spark_world` MUST be
+    // rejected at admission/solve time rather than surviving until runtime startup!
+    let inv_1x2 = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 2).unwrap();
+    let budgets_1x2 = vec![
+        recipe::planned_budget(0, PRO_TOTAL_BYTES),
+        recipe::spark_budget(0, 115u64 << 30),
+        recipe::spark_budget(1, 115u64 << 30),
+        host_budget,
+    ];
+    let split = Fitq2SplitWorkSizing::compute(
+        64,
+        cfg.moe.expert_latent_dim,
+        cfg.moe.num_experts_per_tok,
+        cfg.moe.num_experts,
+        inv_1x2.routed.len(),
+    )
+    .unwrap();
+    let ws = workspace::rtx_exl3_workspace_parts_for_backend(
+        &cfg,
+        cfg.moe.expert_hidden_dim as u64,
+        64,
+        &inv_1x2.routed_backend,
+        fitq_decode::Policy::Exact.into(),
+    )
+    .unwrap();
+    let wrong_rtx_world = OnlinePullPlanSizing::compute_with_tp_for_cards(
+        &view,
+        cfg.moe.expert_latent_dim,
+        cfg.moe.expert_hidden_dim,
+        cfg.moe.num_experts,
+        false,
+        OnlinePullTopology {
+            rtx_world: 2,
+            spark_world: 2,
+            routed_tp: 2,
+        },
+        inv_1x2.routed.len(),
+    )
+    .unwrap();
+    let mut bad_rtx_settings = base_settings.clone();
+    bad_rtx_settings.partial_expert_cache = Some(recipe::PartialCacheContract {
+        pinned_layers: 0,
+        arena_layouts: vec![None],
+        workspace_rows: 64,
+        rtx_workspace: ws,
+        split,
+        online: Some(wrong_rtx_world),
+    });
+    let err_rtx = recipe::solve(&cfg, &inv_1x2, &bad_rtx_settings, budgets_1x2.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_rtx.contains("rtx_world (2) != coordinator GPUs (1)"),
+        "expected fail-closed rtx_world mismatch, got: {err_rtx}"
+    );
+
+    let wrong_spark_world = OnlinePullPlanSizing::compute_with_tp_for_cards(
+        &view,
+        cfg.moe.expert_latent_dim,
+        cfg.moe.expert_hidden_dim,
+        cfg.moe.num_experts,
+        false,
+        OnlinePullTopology {
+            rtx_world: 1,
+            spark_world: 4,
+            routed_tp: 4,
+        },
+        inv_1x2.routed.len(),
+    )
+    .unwrap();
+    let mut bad_spark_settings = base_settings;
+    bad_spark_settings.partial_expert_cache = Some(recipe::PartialCacheContract {
+        pinned_layers: 0,
+        arena_layouts: vec![None],
+        workspace_rows: 64,
+        rtx_workspace: ws,
+        split,
+        online: Some(wrong_spark_world),
+    });
+    let err_spark = recipe::solve(&cfg, &inv_1x2, &bad_spark_settings, budgets_1x2)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_spark.contains("spark_world (4) != Spark ranks (2)"),
+        "expected fail-closed spark_world mismatch, got: {err_spark}"
+    );
 }
 
 /// `#1521` PR 7: verifies NemoChonk `KV_TIER=off|host-ddr5|spark|spark-ddr5` planning & admission
@@ -12647,13 +13068,34 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
         "missing MTP dense policy must fail closed cleanly: {missing_mtp_err}"
     );
 
-    // 3. Fail-closed checks: EXPERT_SWAP_BOUNDARY=static|on needs one card, whatever the package.
+    // 3. Fail-closed checks: EXPERT_SWAP_BOUNDARY=static|on refuses ragged packages on 2 coordinator GPUs
+    //    (both with 0 Sparks and with active Sparks; 1-card ragged paging is covered by
+    //    `ragged_packages_page_only_their_full_width_layers`).
     for bad_swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-        let r = input
-            .plan(&make_opts(0, MediaMode::Off, bad_swap))
-            .unwrap();
-        assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on two cards must fail closed");
-        assert!(r.hints.iter().any(|h| h.what.contains("requires 1 coordinator GPU")), "{:?}", r.hints);
+        for sparks in [0usize, 2] {
+            let mut opts = plan_options(2, sparks, 16, 64);
+            opts.vision = MediaMode::Off;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+            if sparks > 0 {
+                layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+            }
+            layout.native_mtp_layers = 0;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.expert_swap_boundary = bad_swap;
+            layout.workspace_manifest = Some(bank_manifest.clone());
+            let r = input.plan(&opts).unwrap();
+            assert!(
+                !r.placement_supported,
+                "EXPERT_SWAP_BOUNDARY={bad_swap} on 2xRTX+{sparks}xSpark ragged package must fail closed"
+            );
+            assert!(
+                r.hints.iter().any(|h| h.what.contains("2 coordinator GPUs") && h.what.contains("ragged")),
+                "expected 2-card ragged refusal hint for {bad_swap} ({sparks} sparks), got {:?}",
+                r.hints
+            );
+        }
     }
 
     // 3b. Missing `-ragged` AOT exports must fail closed with a `--fitq-ragged` hint.

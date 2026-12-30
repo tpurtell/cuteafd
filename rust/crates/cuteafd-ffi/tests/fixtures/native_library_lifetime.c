@@ -1136,16 +1136,30 @@ int cuteafd_packed_head_pack(const void *source, void *const *planes,
 }
 
 struct upload { void *dst; const void *src; size_t bytes; void *stream; };
-struct upload_event { struct upload *copies; size_t count, fence; void *stream; };
+struct upload_event { struct upload *copies; size_t count, fence; void *stream; int held_device; };
 static pthread_mutex_t upload_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t upload_ready = PTHREAD_COND_INITIALIZER;
 static _Atomic size_t next_stream;
 static void *blocked_stream;
 static int block_first_stream;
+static int held_device_events[8];
+static size_t held_event_sync_waiting[8];
+static size_t held_event_sync_total[8];
 void fixture_block_first_stream(int block) {
     pthread_mutex_lock(&upload_mutex);
     block_first_stream = block;
     pthread_cond_broadcast(&upload_ready);
+    pthread_mutex_unlock(&upload_mutex);
+}
+void fixture_held_event_sync_stats(int device, size_t *waiting, size_t *total) {
+    pthread_mutex_lock(&upload_mutex);
+    if (device >= 0 && device < 8) {
+        if (waiting) *waiting = held_event_sync_waiting[device];
+        if (total) *total = held_event_sync_total[device];
+    } else {
+        if (waiting) *waiting = 0;
+        if (total) *total = 0;
+    }
     pthread_mutex_unlock(&upload_mutex);
 }
 
@@ -1299,13 +1313,28 @@ int cuteafd_cuda_event_create_ordering(void **out) {
     size_t slot = 0;
     while (slot < upload_event_count && slot < UPLOAD_EVENT_CAPACITY && upload_events[slot]) ++slot;
     if (slot == UPLOAD_EVENT_CAPACITY) { pthread_mutex_unlock(&upload_mutex); return 1; }
-    *out = calloc(1, sizeof(struct upload_event));
-    if (!*out) { pthread_mutex_unlock(&upload_mutex); return 1; }
+    struct upload_event *ev = calloc(1, sizeof(struct upload_event));
+    if (!ev) { pthread_mutex_unlock(&upload_mutex); return 1; }
+    ev->held_device = -1;
+    *out = ev;
     upload_events[slot] = *out;
     if (slot == upload_event_count) ++upload_event_count;
     pthread_mutex_unlock(&upload_mutex);
     event('C');
     return 0;
+}
+void fixture_hold_device_events(int device, int hold) {
+    if (device < 0 || device >= 8) return;
+    pthread_mutex_lock(&upload_mutex);
+    held_device_events[device] = hold ? 1 : 0;
+    if (!hold) {
+        for (size_t i = 0; i < upload_event_count && i < UPLOAD_EVENT_CAPACITY; ++i) {
+            struct upload_event *ev = upload_events[i];
+            if (ev && ev->held_device == device) ev->held_device = -1;
+        }
+        pthread_cond_broadcast(&upload_ready);
+    }
+    pthread_mutex_unlock(&upload_mutex);
 }
 int cuteafd_cuda_event_create_blocking(void **out) {
     return cuteafd_cuda_event_create_ordering(out);
@@ -1589,12 +1618,15 @@ int cuteafd_copy_h2d_batch_async(const struct device_buffer *dsts, const void *c
     return 0;
 }
 int cuteafd_cuda_event_record(void *handle, void *stream) {
-    (void)stream;
     struct upload_event *upload = handle;
     if (queued_experts) { upload->fence = queued_count; return 0; }
     pthread_mutex_lock(&upload_mutex);
     if (upload->count) { pthread_mutex_unlock(&upload_mutex); return 1; }
     upload->stream = stream;
+    uintptr_t sid = (uintptr_t)stream;
+    int sdev = (sid > 0 && sid < STREAM_DEVICE_CAPACITY && sid <= atomic_load(&next_stream))
+        ? stream_devices[sid] : current_device;
+    upload->held_device = (sdev >= 0 && sdev < 8 && held_device_events[sdev]) ? sdev : -1;
     upload->copies = malloc(pending_count * sizeof(struct upload));
     if (pending_count && !upload->copies) { pthread_mutex_unlock(&upload_mutex); return 1; }
     size_t retained = 0;
@@ -1617,7 +1649,11 @@ int cuteafd_cuda_event_record_external(void *handle, void *stream) {
 int cuteafd_cuda_event_query(void *handle, int *ready) {
     struct upload_event *upload = handle;
     pthread_mutex_lock(&upload_mutex);
-    *ready = queued_experts ? queued_done >= upload->fence : upload->count == 0;
+    if (upload->held_device >= 0) {
+        *ready = 0;
+    } else {
+        *ready = queued_experts ? queued_done >= upload->fence : upload->count == 0;
+    }
     pthread_mutex_unlock(&upload_mutex);
     return 0;
 }
@@ -1636,6 +1672,18 @@ int cuteafd_cuda_event_synchronize(void *handle) {
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 5;
+    if (upload->held_device >= 0) {
+        int hdev = upload->held_device;
+        ++held_event_sync_waiting[hdev];
+        ++held_event_sync_total[hdev];
+        while (upload->held_device >= 0) {
+            if (pthread_cond_timedwait(&upload_ready, &upload_mutex, &deadline)) {
+                upload->held_device = -1;
+                break;
+            }
+        }
+        --held_event_sync_waiting[hdev];
+    }
     while (block_first_stream && upload->stream == blocked_stream) {
         if (pthread_cond_timedwait(&upload_ready, &upload_mutex, &deadline)) {
             block_first_stream = 0;

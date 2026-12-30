@@ -50,6 +50,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::media::{MediaChunk, RequestMedia};
 use cuteafd_ffi::{
+    expert_usage::UsagePhase,
     nemochonk::{GdpCommitBatch, NemoChonkGdpCommit, NemoChonkMqaMode},
     programs::Programs,
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
@@ -586,7 +587,13 @@ impl<'a> NemoChonkExecution<'a> {
             .head_trellis_index()
             .is_some();
         let split = splits_head_with(cfg, num_ranks, resolved.core_mode, head_is_trellis);
-        let step_plan = StepPlan::build(cfg, num_ranks, split, |sublayer| experts.has_trunk(sublayer))?;
+        let step_plan = StepPlan::build_with_partial(
+            cfg,
+            num_ranks,
+            split,
+            |sublayer| experts.has_trunk(sublayer),
+            |sublayer| experts.partial_layer_state(sublayer).is_some(),
+        )?;
 
         let body_rows = unit_rows.max(decode_rows);
         let mut ranks = Vec::with_capacity(num_ranks);
@@ -1370,14 +1377,59 @@ impl<'a> NemoChonkExecution<'a> {
             let st1 = carve_ffn_stage(self.ranks[1].ws(decode, unit_slot), &self.cfg, shared_w, rows)?;
             let (shared_out_1, latent_sum_1) = (st1[1], st1[3]);
 
-            // 1. Rank 0 lands Spark RDMA wave into `latent_sum_0`, then pushes BF16 latent sum to Rank 1.
-            let wave = pending.take().expect("pending wave");
+            // 1. Rank 0 lands Spark RDMA wave into `latent_sum_0` (on 2×RTX split prefill,
+            //    first gathering GPU 1's FP32 hot partial over `attn` and reducing GPU 0 + GPU 1
+            //    into `prefill.hot_reduced`), then pushes BF16 latent sum to Rank 1.
             let r0_stream = self.ranks[0].stream.raw;
-            self.ranks[0].stream.device.run(|| {
-                // SAFETY: `device.run` selects rank 0; `latent_sum_0` is a disjoint carved stage
-                // view on rank 0 retained through completion of `land_spark`.
-                unsafe { self.experts.land_spark(wave, latent_sum_0, r0_stream) }
-            })?;
+            let hot_f32_0 = pending.as_mut().expect("pending wave").take_hot();
+            if let Some(hot_f32_0) = hot_f32_0 {
+                let latent_count = rows * latent;
+                let latent_f32_bytes = latent_count * 4;
+                let hot_f32_1 = self.experts.prefill_hot_slot_on_card(1, unit_slot, rows)?;
+                let peer = self.peer.as_ref().context("TP2 split prefill without PeerExchange")?;
+                peer.push(1, attn, hot_f32_1.ptr, latent_f32_bytes)?;
+                peer.wait(0, attn)?;
+                let peer_f32 = view(peer.recv_buffer(0, attn)?, 0, latent_f32_bytes)?;
+                let hot_reduced = self.experts.prefill_hot_reduced_slice(rows)?;
+                let ws0 = self.ranks[0].ws(decode, unit_slot);
+                let phase0 = self.ranks[0].phase(decode);
+                self.ranks[0].stream.device.run(|| {
+                    // SAFETY: `peer.wait` fenced `peer_f32` on rank 0; `hot_f32_0`, `peer_f32`,
+                    // and `hot_reduced` are disjoint bounds-checked views on rank 0's stream.
+                    unsafe {
+                        reduce_f32_to_bf16(
+                            phase0,
+                            ws0,
+                            0,
+                            hot_f32_0,
+                            peer_f32,
+                            hot_reduced,
+                            latent_count,
+                            r0_stream,
+                        )
+                    }
+                })?;
+                let wave = pending.take().expect("pending wave");
+                self.ranks[0].stream.device.run(|| {
+                    // SAFETY: `hot_reduced` and `latent_sum_0` are disjoint BF16 views on rank 0
+                    // ordered on `r0_stream`.
+                    unsafe {
+                        self.experts.land_spark_with_residual(
+                            wave,
+                            Some(hot_reduced),
+                            latent_sum_0,
+                            r0_stream,
+                        )
+                    }
+                })?;
+            } else {
+                let wave = pending.take().expect("pending wave");
+                self.ranks[0].stream.device.run(|| {
+                    // SAFETY: `device.run` selects rank 0; `latent_sum_0` is a disjoint carved stage
+                    // view on rank 0 retained through completion of `land_spark`.
+                    unsafe { self.experts.land_spark(wave, latent_sum_0, r0_stream) }
+                })?;
+            }
 
             let peer = self.peer.as_ref().context("TP2 Spark land without PeerExchange")?;
             peer.push(0, attn, latent_sum_0.ptr, latent_bytes)?;
@@ -1665,9 +1717,15 @@ impl<'a> NemoChonkExecution<'a> {
                         .signal(0, Self::attn_slot(unit.slot))?;
                 }
             }
+            let peer_ref = self.peer.as_ref();
+            let mut abort = || {
+                if let Some(peer) = peer_ref {
+                    let _ = peer.publish_abort();
+                }
+            };
             // SAFETY: `device.run` selects rank 0; `ctx0` owns unit `unit.slot`'s workspace on
             // rank 0 and `self.experts` retains the Spark link until `land_experts`/teardown.
-            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts) }
+            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts, &mut abort) }
         })
     }
 
@@ -2096,15 +2154,14 @@ impl<'a> NemoChonkExecution<'a> {
         let experts = &mut self.experts;
         let mut wave: Option<SparkWave> = None;
         let mut skip_spark_sublayer: Option<usize> = None;
+        let online_streams: Vec<*mut std::ffi::c_void> =
+            ranks.iter().map(|r| r.stream.raw).collect();
         let online_step_token = if !warming && experts.has_online_expert_cache() {
-            let r0 = &ranks[0];
             // Do not bare-`?` before the caller's error/teardown boundary: return immediately
             // so `verify` abandons graphs and shuts down/drains the execution cleanly.
-            match r0.stream.device.run(|| {
-                // SAFETY: `r0.stream` is GPU 0's permanent decode lane stream; paired with
-                // `end_online_expert_step` below (including on error) and drained in `terminal_teardown`.
-                unsafe { experts.begin_online_expert_step(r0.stream.raw) }
-            }) {
+            // SAFETY: `online_streams` are each card's permanent decode lane stream; paired with
+            // `end_online_expert_step_multi` below (including on error) and drained in `terminal_teardown`.
+            match unsafe { experts.begin_online_expert_step_multi(&online_streams) } {
                 Ok(token) => token,
                 Err(err) => return Err(err),
             }
@@ -2175,10 +2232,86 @@ impl<'a> NemoChonkExecution<'a> {
                                     (st0[2], st0[5], st0[6], st0[7]);
                                 if let Some((_, skip_spark)) = experts.partial_layer_state(sublayer) {
                                     ensure!(
-                                        ranks.len() == 1,
-                                        "NemoChonk partial expert cache supports 1 coordinator GPU"
+                                        matches!(ranks.len(), 1 | 2),
+                                        "NemoChonk partial expert cache supports 1 or 2 coordinator GPUs"
                                     );
-                                    if skip_spark {
+                                    if ranks.len() == 2 {
+                                        let peer_ref = peer.context("TP2 partial SparkDispatch without PeerExchange")?;
+                                        let mut abort = || {
+                                            let _ = peer_ref.publish_abort();
+                                        };
+                                        let latent = cfg.moe.expert_latent_dim;
+                                        if skip_spark {
+                                            r0.stream.device.run(|| {
+                                                // SAFETY: `device.run` selects GPU 0; `latent_down`,
+                                                // `ids`, `weights` are live stage views populated
+                                                // by `MoeRouteAndDown`, and `Exl3Tp2[0].output()`
+                                                // is independent of `stage` until `SparkLand`.
+                                                unsafe {
+                                                    let _ = experts.run_trunk_tp2_rank(
+                                                        0,
+                                                        UsagePhase::Decode,
+                                                        sublayer,
+                                                        rows,
+                                                        latent,
+                                                        latent_down,
+                                                        ids,
+                                                        weights,
+                                                        r0.stream.raw,
+                                                        &mut abort,
+                                                    )?;
+                                                    Ok(())
+                                                }
+                                            })?;
+                                            skip_spark_sublayer = Some(sublayer);
+                                        } else {
+                                            let dispatched = r0.stream.device.run(|| {
+                                                // SAFETY: `device.run` selects GPU 0; splits routes
+                                                // on card 0, dispatches masked Spark wave FIRST,
+                                                // then runs `Exl3Tp2[0]` into its FP32 output.
+                                                unsafe {
+                                                    let (rtx_ids, cold_masks) = experts
+                                                        .split_partial_routes_on_card(
+                                                            0,
+                                                            library,
+                                                            sublayer,
+                                                            rows,
+                                                            ids,
+                                                            r0.stream.raw,
+                                                        )?;
+                                                    let dispatched = experts.dispatch_spark_masked(
+                                                        &r0.decode.expert_input_quant,
+                                                        r0.sm_count,
+                                                        sublayer,
+                                                        rows,
+                                                        kind,
+                                                        latent_down,
+                                                        (ids, weights),
+                                                        cold_masks,
+                                                        wire_quant,
+                                                        r0.stream.raw,
+                                                    )?;
+                                                    if let Err(err) = experts.run_trunk_tp2_rank(
+                                                        0,
+                                                        UsagePhase::Decode,
+                                                        sublayer,
+                                                        rows,
+                                                        latent,
+                                                        latent_down,
+                                                        rtx_ids,
+                                                        weights,
+                                                        r0.stream.raw,
+                                                        &mut abort,
+                                                    ) {
+                                                        experts.abort_spark(dispatched);
+                                                        return Err(err);
+                                                    }
+                                                    Ok(dispatched)
+                                                }
+                                            })?;
+                                            wave = Some(dispatched);
+                                        }
+                                    } else if skip_spark {
                                         r0.stream.device.run(|| {
                                             // SAFETY: `device.run` selects GPU 0; `latent_down`, `ids`,
                                             // `weights` are live stage views populated by `MoeRouteAndDown`,
@@ -2264,14 +2397,139 @@ impl<'a> NemoChonkExecution<'a> {
                                     wave = Some(dispatched);
                                 }
                             }
-                            JoinOp::SparkLand { block, sublayer } => {
+                            JoinOp::PartialTp2Dispatch { sublayer, .. } => {
+                                ensure!(
+                                    ranks.len() == 2,
+                                    "NemoChonk PartialTp2Dispatch requires 2 coordinator GPUs"
+                                );
+                                let (_, skip_spark) = experts.partial_layer_state(sublayer)
+                                    .with_context(|| {
+                                        format!("NemoChonk PartialTp2Dispatch sublayer {sublayer} lacks partial cache state")
+                                    })?;
+                                let r1 = &ranks[1];
+                                let ws1 = &r1.decode_ws;
+                                let shared_w = (cfg.moe.expert_hidden_dim
+                                    * cfg.moe.num_shared_experts)
+                                    / 2;
+                                let st1 = carve_ffn_stage(ws1, cfg, shared_w, rows)?;
+                                let (latent_down, ids, weights) = (st1[2], st1[5], st1[6]);
+                                let latent = cfg.moe.expert_latent_dim;
+                                let peer_ref = peer.context("TP2 PartialTp2Dispatch without PeerExchange")?;
+                                let mut abort = || {
+                                    let _ = peer_ref.publish_abort();
+                                };
+                                r1.stream.device.run(|| {
+                                    // SAFETY: `device.run` selects GPU 1; `latent_down`, `ids`, and
+                                    // `weights` are live stage views populated by rank 1's
+                                    // `MoeRouteAndDown`, and `Exl3Tp2[1].output()` is independent
+                                    // of `stage` until `PeerPush(1, Attn, Tp2RoutedLatent)`.
+                                    unsafe {
+                                        let rtx_ids = if skip_spark {
+                                            ids
+                                        } else {
+                                            experts
+                                                .split_partial_routes_on_card(
+                                                    1,
+                                                    library,
+                                                    sublayer,
+                                                    rows,
+                                                    ids,
+                                                    r1.stream.raw,
+                                                )?
+                                                .0
+                                        };
+                                        let _ = experts.run_trunk_tp2_rank(
+                                            1,
+                                            UsagePhase::Decode,
+                                            sublayer,
+                                            rows,
+                                            latent,
+                                            latent_down,
+                                            rtx_ids,
+                                            weights,
+                                            r1.stream.raw,
+                                            &mut abort,
+                                        )?;
+                                        Ok(())
+                                    }
+                                })?;
+                            }
+                            JoinOp::SparkLand {
+                                block,
+                                sublayer,
+                                partial_tp2,
+                            } => {
                                 let r0 = &ranks[0];
                                 let ws0 = &r0.decode_ws;
                                 let shared_w = (cfg.moe.expert_hidden_dim
                                     * cfg.moe.num_shared_experts)
                                     / ranks.len();
                                 let latent_sum = carve_ffn_stage(ws0, cfg, shared_w, rows)?[3];
-                                if let Some(skipped) = skip_spark_sublayer.take() {
+                                if partial_tp2 {
+                                    let peer = peer.context("TP2 partial SparkLand without PeerExchange")?;
+                                    let latent = cfg.moe.expert_latent_dim;
+                                    let latent_count = rows * latent;
+                                    let local_out = experts.trunk_tp2_output(0, rows, latent)?;
+                                    let peer_f32 =
+                                        view(peer.recv_buffer(0, attn)?, 0, latent_count * 4)?;
+                                    if let Some(skipped) = skip_spark_sublayer.take() {
+                                        ensure!(
+                                            skipped == sublayer && wave.is_none(),
+                                            "NemoChonk complete cached TP2 sublayer {skipped} landed on block {block} sublayer {sublayer}"
+                                        );
+                                        r0.stream.device.run(|| {
+                                            // SAFETY: `PeerWait(0, Attn)` fenced `peer_f32`; `local_out`,
+                                            // `peer_f32`, and `latent_sum` are disjoint buffers on GPU 0.
+                                            unsafe {
+                                                reduce_f32_to_bf16(
+                                                    &r0.decode,
+                                                    ws0,
+                                                    0,
+                                                    local_out,
+                                                    peer_f32,
+                                                    latent_sum,
+                                                    latent_count,
+                                                    r0.stream.raw,
+                                                )
+                                            }
+                                        })?;
+                                    } else {
+                                        let landed = wave.as_ref().with_context(|| {
+                                            format!("NemoChonk TP2 partial SparkLand block {block} sublayer {sublayer} without wave")
+                                        })?;
+                                        ensure!(
+                                            landed.layer == sublayer && landed.rows == rows,
+                                            "NemoChonk Spark wave (sublayer={}, rows={}) differs from block {block} (sublayer={sublayer}, rows={rows})",
+                                            landed.layer,
+                                            landed.rows
+                                        );
+                                        let hot = experts.hot_latent_slice(rows)?;
+                                        r0.stream.device.run(|| {
+                                            // SAFETY: `PeerWait(0, Attn)` fenced `peer_f32`; `hot`
+                                            // (`partial.hot_latent`) and `latent_sum` (`stage[3]`)
+                                            // are disjoint BF16 buffers on GPU 0 ordered on `r0.stream`.
+                                            unsafe {
+                                                reduce_f32_to_bf16(
+                                                    &r0.decode,
+                                                    ws0,
+                                                    0,
+                                                    local_out,
+                                                    peer_f32,
+                                                    hot,
+                                                    latent_count,
+                                                    r0.stream.raw,
+                                                )?;
+                                                let landed = wave.take().expect("checked wave present above");
+                                                experts.land_spark_with_hot_latent(
+                                                    landed,
+                                                    rows,
+                                                    latent_sum,
+                                                    r0.stream.raw,
+                                                )
+                                            }
+                                        })?;
+                                    }
+                                } else if let Some(skipped) = skip_spark_sublayer.take() {
                                     ensure!(
                                         skipped == sublayer && wave.is_none(),
                                         "NemoChonk complete cached sublayer {skipped} landed on block {block} sublayer {sublayer}"
@@ -2359,11 +2617,9 @@ impl<'a> NemoChonkExecution<'a> {
             }
         }
         if online_step_token.is_some() {
-            let r0 = &ranks[0];
-            let end_res = r0.stream.device.run(|| {
-                // SAFETY: paired with `begin_online_expert_step` on the exact same GPU 0 lane stream.
-                unsafe { experts.end_online_expert_step(online_step_token, r0.stream.raw) }
-            });
+            // SAFETY: paired with `begin_online_expert_step_multi` on the exact same card streams.
+            let end_res =
+                unsafe { experts.end_online_expert_step_multi(online_step_token, &online_streams) };
             if result.is_ok() {
                 end_res?;
             }
@@ -2944,6 +3200,54 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
                 self.experts.abort_spark(wave);
                 return Err(err);
             }
+            // When 2×RTX split prefill ran GPU 0's TP2 hot-expert half during dispatch, run GPU 1's
+            // matching TP2 hot-expert half here while the Spark wave is in flight; `run_moe_route_and_down`
+            // writes only `stage[2,4,5,6]` so `stage[1]` (`shared_out_1`) stays intact until `land_experts`.
+            if wave.has_hot() {
+                let d = self.cfg.dim;
+                let card1_res = (|| -> Result<()> {
+                    let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
+                        self.ranks[1].units[unit.slot].rows("update", 0, rows, d, 2)?
+                    } else {
+                        self.ranks[1].units[unit.slot].rows("x", 0, rows, d, 2)?
+                    };
+                    let (latent_down, ids, weights, _) = {
+                        let ctx1 = self.step_ctx(1, false, unit.slot, rows);
+                        self.ranks[1].stream.device.run(|| {
+                            // SAFETY: rank 1 owns `routed_in`, its unit workspace, and weights on its stream.
+                            unsafe { ctx1.run_moe_route_and_down(sublayer, routed_in) }
+                        })?
+                    };
+                    let r1_stream = self.ranks[1].stream.raw;
+                    let lib = self.library;
+                    let peer_ref = self.peer.as_ref().context("TP2 split prefill without PeerExchange")?;
+                    let mut abort = || {
+                        let _ = peer_ref.publish_abort();
+                    };
+                    let experts = &mut self.experts;
+                    self.ranks[1].stream.device.run(|| {
+                        // SAFETY: rank 1 is active; `latent_down`, `ids`, `weights` were populated
+                        // above on `r1_stream`, and `prefill.hot[1][unit.slot]` is live until land.
+                        unsafe {
+                            let _ = experts.run_partial_prefill_tp2_card1(
+                                lib,
+                                sublayer,
+                                unit.slot,
+                                rows,
+                                latent_down,
+                                (ids, weights),
+                                r1_stream,
+                                &mut abort,
+                            )?;
+                            Ok(())
+                        }
+                    })
+                })();
+                if let Err(err) = card1_res {
+                    self.experts.abort_spark(wave);
+                    return Err(err);
+                }
+            }
         }
         Ok(Ticket {
             slot: unit.slot,
@@ -3246,9 +3550,16 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         if !self.experts.splits_prefill() {
             return run(self);
         }
-        let (device, stream) = (self.ranks[0].stream.device, self.ranks[0].stream.raw);
-        // SAFETY: `stream` is GPU 0's permanent lane stream, and `terminal_teardown` drains it.
-        unsafe { super::experts::in_online_expert_step(self, |this| &mut this.experts, device, stream, run) }
+        let streams: Vec<*mut std::ffi::c_void> = self.ranks.iter().map(|r| r.stream.raw).collect();
+        // SAFETY: `streams` are each card's permanent lane stream, and `terminal_teardown` drains them.
+        unsafe {
+            super::experts::in_online_expert_step_multi(
+                self,
+                |this| &mut this.experts,
+                &streams,
+                run,
+            )
+        }
     }
 
     fn exact_row_graphs(&self) -> bool {
@@ -3570,13 +3881,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 }
 
 impl NemoChonkExecution<'_> {
-    /// The online expert map for diagnosis. With `card` it drains and reads the tables on the card too.
+    /// The online expert map for diagnosis. With `card` it drains and reads the tables on every card too.
     pub fn expert_map_state(&mut self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
         if card {
             self.drain()?;
         }
-        let device = self.ranks[0].stream.device;
-        device.run(|| self.experts.expert_map_state(card))
+        self.experts.expert_map_state(card)
     }
 
     /// Whether prefill computes on the online expert map (`EXPERT_PREFILL_ON_CARD`).
@@ -4202,6 +4512,74 @@ pub(super) mod tests {
             }
         }
         sim.verify();
+    }
+
+    #[test]
+    fn tp2_split_prefill_partial_protocol_sim_is_deadlock_and_reuse_race_free() {
+        use crate::families::nemochonk::options::tests::{flash_config, nano_config};
+
+        // Simulates 2×RTX `EXPERT_SWAP_BOUNDARY=static|on` + `EXPERT_PREFILL_ON_CARD=all` across
+        // 2 interleaved prefill waves (partial layers run `run_tp2_shared_all` on `ffn`, then
+        // `finish_spark_tp2` gathers GPU 1's FP32 hot partial on `attn` -> reduces on GPU 0 ->
+        // lands Spark -> pushes BF16 `latent_sum` back on `attn` -> `signal(1, ffn)` / `wait_ack(0, ffn)`)
+        // followed by decode + 3× MTP!
+        for (cfg, onboard) in [(nano_config(), 0usize), (flash_config(), 12usize)] {
+            let mut sim = Tp2ProtocolSim::new(2);
+            for _ in 0..2 {
+                sim.emit_entry(0);
+                sim.emit_entry(1);
+                for b in 0..cfg.blocks.len() {
+                    let is_partial_or_spark = matches!(cfg.blocks[b].ffn, BlockFfn::Moe { sublayer } if {
+                        let ord = cfg
+                            .moe_blocks()
+                            .iter()
+                            .position(|&mb| cfg.blocks[mb].mixer_sublayer == sublayer)
+                            .unwrap();
+                        ord >= onboard
+                    });
+                    if is_partial_or_spark {
+                        for lane in 0..2 {
+                            sim.emit_mixer(&cfg, b, lane);
+                            let ffn = NemoChonkExecution::ffn_slot(lane);
+                            sim.push(0, ffn);
+                            sim.push(1, ffn);
+                            sim.wait_read(0, ffn);
+                            sim.wait_read(1, ffn);
+                        }
+                        for lane in 0..2 {
+                            let attn = NemoChonkExecution::attn_slot(lane);
+                            let ffn = NemoChonkExecution::ffn_slot(lane);
+                            // 2×RTX split prefill gather of GPU 1's FP32 hot partial into GPU 0
+                            // before GPU 0 lands the masked Spark wave and pushes `latent_sum` to GPU 1.
+                            sim.push(1, attn);
+                            sim.wait_read(0, attn);
+                            sim.push(0, attn);
+                            sim.wait_read(1, attn);
+                            sim.signal(1, ffn);
+                            sim.wait_ack(0, ffn);
+                        }
+                    } else {
+                        for lane in 0..2 {
+                            sim.emit_mixer(&cfg, b, lane);
+                            sim.emit_ffn(&cfg, b, lane, onboard);
+                        }
+                    }
+                }
+                sim.emit_exit(0);
+                sim.emit_exit(1);
+                // Decode + MTP on decode lane 2
+                sim.emit_entry(2);
+                for b in 0..cfg.blocks.len() {
+                    sim.emit_mixer(&cfg, b, 2);
+                    sim.emit_ffn(&cfg, b, 2, onboard);
+                }
+                sim.emit_exit(2);
+                for _ in 0..=3 {
+                    sim.emit_mtp_embed(2);
+                }
+            }
+            sim.verify();
+        }
     }
 
     #[test]

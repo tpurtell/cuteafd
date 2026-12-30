@@ -1082,6 +1082,8 @@ pub struct LocalLatentCoord<'r, 'a, FCombine> {
     pub combine: FCombine,
     // Split prefill must retain the exact request-plane slot and packed reply origins.
     prefill: Option<(usize, Option<ReplyOrigins>)>,
+    // Optional peer-abort hook published if a TP2 routed expert enqueue fails.
+    peer_abort: Option<&'r mut dyn FnMut()>,
     // Disjoint staging views carved once up front.
     act: Buffer,
     latent_down: Buffer,
@@ -1162,6 +1164,66 @@ where
         stream: *mut c_void,
         combine: FCombine,
     ) -> Result<T> {
+        // SAFETY: forwarded caller contract with no peer abort hook.
+        unsafe {
+            Self::with_coord_with_abort(
+                cfg,
+                phase,
+                clamped_relu2_shared,
+                shared_w,
+                weights,
+                compact,
+                ws,
+                moe,
+                experts,
+                is_mtp,
+                kind,
+                slot,
+                None,
+                drive,
+                routed_in,
+                shared_in,
+                routed_out,
+                shared_out_override,
+                rows,
+                sm_count,
+                stream,
+                combine,
+            )
+        }
+    }
+
+    /// Internal implementation of [`Self::with_coord`] that also threads an optional TP2 peer
+    /// abort hook for routed expert enqueue errors.
+    ///
+    /// # Safety
+    /// Inherits the full safety contract of [`Self::with_coord`]; if `peer_abort` is supplied, it
+    /// must satisfy `RtxExpertLayer::enqueue`'s non-blocking abort publication contract.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn with_coord_with_abort<T>(
+        cfg: &'r NemoChonkConfig,
+        phase: &'r PhasePrograms<'a>,
+        clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
+        shared_w: usize,
+        weights: &'r RankWeights<'a>,
+        compact: CompactOverrides<'r, 'a>,
+        ws: &'r Workspace<'a>,
+        moe: MoeCoreWeights,
+        experts: &'r mut RoutedExperts<'a>,
+        is_mtp: bool,
+        kind: ExpertV2SourceKind,
+        slot: Option<usize>,
+        peer_abort: Option<&'r mut dyn FnMut()>,
+        drive: impl FnOnce(&mut Self) -> Result<T>,
+        routed_in: Buffer,
+        shared_in: Buffer,
+        routed_out: Buffer,
+        shared_out_override: Option<Buffer>,
+        rows: usize,
+        sm_count: usize,
+        stream: *mut c_void,
+        combine: FCombine,
+    ) -> Result<T> {
         let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
         let shared_out = shared_out_override.unwrap_or(st[1]);
         let mut coord = Self {
@@ -1185,6 +1247,7 @@ where
             stream,
             combine,
             prefill: None,
+            peer_abort,
             act: st[0],
             latent_down: st[2],
             latent_sum: st[3],
@@ -1317,6 +1380,11 @@ where
         // in `self.ws` on `self.stream`'s device; `LocalLatentCoord::with_coord` retains `self.ws` through drain.
         let wave = unsafe {
             if let Some((slot, origins)) = self.prefill.take() {
+                let mut noop = || {};
+                let abort: &mut dyn FnMut() = match self.peer_abort.as_deref_mut() {
+                    Some(abort) => abort,
+                    None => &mut noop,
+                };
                 self.experts.send_spark_prefill(
                     &self.phase.expert_input_quant,
                     self.sm_count,
@@ -1328,6 +1396,7 @@ where
                     self.wire_quant,
                     origins,
                     self.stream,
+                    abort,
                 )?
             } else {
                 self.experts.dispatch_spark(
@@ -2330,7 +2399,7 @@ impl<'a> StepCtx<'_, 'a> {
                 // SAFETY: the caller retains the unit workspace and weights through completion.
                 unsafe {
                     self.run_moe_wide_read(sublayer)?;
-                    self.with_trunk(block_idx, sublayer, kind, slot, experts, |coord| {
+                    self.with_trunk(block_idx, sublayer, kind, slot, experts, None, |coord| {
                         run_latent_moe_layer(coord, sublayer, |_| Ok(()))
                     })
                 }
@@ -2343,6 +2412,7 @@ impl<'a> StepCtx<'_, 'a> {
     /// # Safety
     /// The caller must satisfy `run_ffn`'s lifetime and ordering contract across both phases,
     /// and populate the shared input before finish (after dispatch for shortcut prefill).
+    #[allow(clippy::too_many_arguments)]
     unsafe fn with_trunk<T>(
         &self,
         block_idx: usize,
@@ -2350,6 +2420,7 @@ impl<'a> StepCtx<'_, 'a> {
         kind: ExpertV2SourceKind,
         slot: Option<usize>,
         experts: &mut RoutedExperts<'a>,
+        mut peer_abort: Option<&mut dyn FnMut()>,
         drive: impl FnOnce(&mut LocalLatentCoord<'_, 'a, &mut dyn FnMut(Buffer, Buffer) -> Result<()>>) -> Result<T>,
     ) -> Result<T> {
         let x = self.ws.rows("x", 0, self.rows, self.cfg.dim, 2)?;
@@ -2364,14 +2435,20 @@ impl<'a> StepCtx<'_, 'a> {
             // stream. The FP32 wide write combines them with a single final BF16 cast.
             unsafe { self.wide_write_ffn(block_idx, routed, Some(shared)) }
         };
+        let mut forward_abort = || {
+            if let Some(abort) = peer_abort.as_deref_mut() {
+                abort();
+            }
+        };
+        let peer_abort_ref: Option<&mut dyn FnMut()> = Some(&mut forward_abort);
         // SAFETY: update (or read-only alias of x), x (SLOT_X), and delta are named planes
         // disjoint from stage, scratch and rotated_inputs. Caller retains the slot, weights
         // and experts on this stream through both phases and orders the wide reads.
         unsafe {
-            LocalLatentCoord::with_coord(
+            LocalLatentCoord::with_coord_with_abort(
                 self.cfg, self.phase, &self.phase.clamped_relu2_shared, self.ffn_act_width(false)?,
                 self.weights, CompactOverrides::default(), self.ws,
-                self.weights.moe_core(self.cfg, sublayer)?, experts, false, kind, slot, drive,
+                self.weights.moe_core(self.cfg, sublayer)?, experts, false, kind, slot, peer_abort_ref, drive,
                 routed_in, x, delta, None, self.rows, self.sm_count, self.stream,
                 &mut combine as &mut dyn FnMut(Buffer, Buffer) -> Result<()>,
             )
@@ -2395,6 +2472,7 @@ impl<'a> StepCtx<'_, 'a> {
         slot: usize,
         origins: Option<ReplyOrigins>,
         experts: &mut RoutedExperts<'a>,
+        peer_abort: &mut dyn FnMut(),
     ) -> Result<SparkWave> {
         let block = self
             .cfg
@@ -2415,7 +2493,7 @@ impl<'a> StepCtx<'_, 'a> {
                 self.run_moe_wide_read(sublayer)?;
             }
             self.with_trunk(
-                block_idx, sublayer, ExpertV2SourceKind::Prefill, Some(slot), experts,
+                block_idx, sublayer, ExpertV2SourceKind::Prefill, Some(slot), experts, Some(peer_abort),
                 |coord| {
                     coord.prefill = Some((slot, origins));
                     match begin_latent_routed(coord, sublayer)?.kind {
@@ -2456,7 +2534,7 @@ impl<'a> StepCtx<'_, 'a> {
                 self.run_moe_wide_read(sublayer)?;
             }
             self.with_trunk(
-                block_idx, sublayer, ExpertV2SourceKind::Prefill, wave.slot, pending.experts,
+                block_idx, sublayer, ExpertV2SourceKind::Prefill, wave.slot, pending.experts, None,
                 |coord| {
                     let wave = pending.wave.take().expect("checked Spark prefill wave");
                     let ticket = LatentWaveTicket {
