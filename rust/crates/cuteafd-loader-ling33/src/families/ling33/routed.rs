@@ -23,7 +23,7 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::formats::{
     exl3_storage::Exl3Codebook,
-    fitq2::slots::{SlotClass, SlotKernel},
+    fitq2::slots::SlotKernel,
 };
 use cuteafd_loader_placement::formats::fitq2::{
     plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms,
@@ -675,30 +675,23 @@ pub fn startup_fill_specs(
 /// Ling-3.3-flash in a combination that has not run.
 ///
 /// `1×RTX + 2×Sparks` ran `static` with and without `dSpark` and `on` without it in `#1571`. `on + dSpark` ran in `#1651`
-/// with the 2-bit package, whose expert programs are of `class` `M`: every kept row of a verify step had the bits of
-/// serial decode on the expert map of that step. The 4-bit package (`X`) waits for `#1659`.
+/// with the 2-bit package and in `#1659` with the 4-bit one: every kept row of a verify step had the bits of serial
+/// decode on the expert map of that step.
 pub fn expert_swap_unqualified_warning(
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     gpus: usize,
     sparks: usize,
     dspark: bool,
-    class: Option<SlotClass>,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
-    if !boundary.is_enabled() {
+    if !boundary.is_enabled() || (gpus == 1 && sparks == 2) {
         return None;
     }
-    let detail = match gpus == 1 && sparks == 2 {
-        true if boundary.is_online() && dspark && class != Some(SlotClass::M) =>
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on + dSpark is qualified on 1xRTX+2xSpark with the 2-bit package only (#1651); the 4-bit package waits for #1659",
-        true => return None,
-        false => "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark only (#1571, #1651); this topology is unmeasured",
-    };
     let suffix = if dspark { "+dspark" } else { "" };
     Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         crate::plan::ID,
         format!("boundary={boundary}/{gpus}xRTX+{sparks}xSpark{suffix}"),
-        detail,
+        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark only (#1571, #1651, #1659); this topology is unmeasured",
     ))
 }
 

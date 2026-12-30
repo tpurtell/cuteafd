@@ -617,8 +617,8 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
 }
 
 /// `#1571`: verifies real `Planned::publish(&args)` startup `[UNQUALIFIED_WORK]` tracing emission
-/// across qualified (`1×RTX + 2×Sparks`; `on+dSpark` with the 2-bit package since `#1651`) and still-unqualified
-/// (`on+dSpark` with the 4-bit package, `1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`) cells, keeping startup in exact parity with `cuteafd plan --layout`.
+/// across qualified (`1×RTX + 2×Sparks`; `on+dSpark` since `#1651` with the 2-bit package, since `#1659` with the 4-bit
+/// one) and still-unqualified (`1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`) cells, keeping startup in exact parity with `cuteafd plan --layout`.
 #[test]
 fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Result<()> {
     startup::tests::registered();
@@ -706,15 +706,10 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
         );
     }
 
-    // 1xRTX+2xSpark `on + dSpark`: the 2-bit package has run, the 4-bit one has not.
-    assert_eq!(run_publish_with(true, 2, "on", true)?, []);
-    let events = run_publish(2, "on", true)?;
-    assert_eq!(events.len(), 1, "{events:?}");
-    for (field, value) in [("marker", UNQUALIFIED_WORK_MARKER), ("area", "expert_swap_boundary"), ("family", "ling33"),
-        ("cell", "boundary=on/1xRTX+2xSpark+dspark")] {
-        assert_eq!(events[0].get(field).map(String::as_str), Some(value));
+    // 1xRTX+2xSpark `on + dSpark`: both packages have run.
+    for two_bit in [true, false] {
+        assert_eq!(run_publish_with(two_bit, 2, "on", true)?, [], "two_bit={two_bit}");
     }
-    assert!(events[0].get("detail").is_some_and(|detail| detail.contains("#1651") && detail.contains("#1659")), "{events:?}");
 
     // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
     for sparks in [3usize, 4] {
