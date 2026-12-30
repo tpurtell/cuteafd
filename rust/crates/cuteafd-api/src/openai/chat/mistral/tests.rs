@@ -137,7 +137,6 @@ fn empty_assistant_in_history_is_dropped_while_reasoning_and_trailing_stay_stric
             // Malformed assistant messages must still fail closed.
             ("assistant_image_url", vec![user("Q1"), json!({"role": "assistant", "content": [img.clone()]}), user("Q2")]),
             ("assistant_non_string_content", vec![user("Q1"), json!({"role": "assistant", "content": 42}), user("Q2")]),
-            ("assistant_bad_thinking_chunk", vec![user("Q1"), json!({"role": "assistant", "content": [{"type": "thinking", "thinking": 42}]}), user("Q2")]),
             ("assistant_bad_tool_calls", vec![user("Q1"), json!({"role": "assistant", "content": "", "tool_calls": "bad"}), user("Q2")]),
         ] {
             assert!(render(&history).is_err(), "{kind}/{name} must be rejected");
@@ -150,6 +149,7 @@ fn empty_assistant_in_history_is_dropped_while_reasoning_and_trailing_stay_stric
         ("trailing_nonempty", vec![user("Q1"), json!({"role": "assistant", "content": "Hello"})]),
         ("trailing_nonempty_plus_empty", vec![user("Q1"), json!({"role": "assistant", "content": "Hello"}), json!({"role": "assistant", "content": ""})]),
         ("reasoning_conflict_empty_content", vec![user("Q1"), json!({"role": "assistant", "content": "", "reasoning": "hi", "reasoning_content": "bye"}), user("Q2")]),
+        ("assistant_bad_thinking_chunk", vec![user("Q1"), json!({"role": "assistant", "content": [{"type": "thinking", "thinking": 42}]}), user("Q2")]),
     ] {
         let body = json!({"messages": history});
         assert!(tekken.render(&body, &options(&body)).is_err(), "tekken/{name} must be rejected");
