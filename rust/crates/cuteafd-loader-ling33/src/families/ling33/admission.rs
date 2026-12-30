@@ -69,15 +69,8 @@ pub struct FactsRequest<'a> {
     pub kv_tier: cuteafd_core::prefix::KvTierPlanMode,
 }
 
-/// Provisional decode-graph working set for Ling-3.3-flash (scaled from Ling-3.2's measured SM120
-/// W1 working set of 402 MiB @ 64 rows until Ling-3.3's W1 graph census lands in T10b).
-///
-/// It is the same with a drafter, and nothing has shown that it is enough then (#1396). A launch that drafts makes a
-/// second graph for every section with a launch that is told of rows that may be rejected: for one bucket 68 more
-/// beside 77 on one card, with 994 launches beside 1,093, and 70 beside 149 on the first of two cards
-/// (`the_graphs_of_the_official_launch_are_counted` in the family's start tests). What they take only a card
-/// measures. Until one has, the start logs each bucket the reserve has no room for and runs its other sections as
-/// single launches, at the same results.
+/// W1 remains the provisional Ling-3.2 estimate. Single-capture growth is independent
+/// of the number of buckets and uses the largest observed jump on either rank.
 pub fn graph_working_set(gpus: usize, decode_rows: usize) -> WorkingSet {
     const MIB: u64 = 1 << 20;
     let base_mib = if gpus == 1 { 402u64 } else { 440u64 };
@@ -86,7 +79,24 @@ pub fn graph_working_set(gpus: usize, decode_rows: usize) -> WorkingSet {
             .div_ceil(64)
             .next_multiple_of(2 * MIB)
     };
-    WorkingSet { w1: scaled(base_mib), step_growth: 0, capture_growth: 20 * MIB }
+    // Two RTXs reached 22 MiB each (#41049) and 26 MiB each with speculation
+    // (#41610). Keep the one-card estimate until measured on that layout.
+    let capture_growth = if gpus == 2 { 26 } else { 20 } * MIB;
+    WorkingSet { w1: scaled(base_mib), step_growth: 0, capture_growth }
+}
+
+#[test]
+fn graph_reserve_covers_capture_growth_without_moving_the_soft_cap() {
+    const MIB: u64 = 1 << 20;
+    for (gpus, soft, growth) in [(1, 498, 20), (2, 536, 26)] {
+        for rank in 0..gpus {
+            let set = graph_working_set(gpus, 64);
+            let policy = graph_reserve::resolve_working_set(None, None, None, rank, set).unwrap();
+            assert_eq!(policy.base_bytes, soft * MIB);
+            assert_eq!(policy.growth_headroom, Some(2 * growth * MIB));
+            assert_eq!(policy.bytes, (soft + 2 * growth) * MIB);
+        }
+    }
 }
 
 pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
