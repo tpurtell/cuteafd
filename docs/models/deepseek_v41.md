@@ -197,8 +197,8 @@ serves without.
     --revision 8108c1f477ea07125394e8be834696f6f9b13cfe
   ```
 
-- A missing file refuses the launch by name, before a restart stops anything. A drafter of another geometry is refused;
-  one whose norms differ from the package's own copy is reported in the log, since it was not trained for this target.
+- A missing file, an incomplete drafter or one of another geometry refuses the launch before a restart stops anything.
+  One whose norms differ from the package's own copy is reported in the log, since it was not trained for this target.
 - The drafter reads the target's embedding and vocabulary head, which these packages quantize, so its accept length can
   differ from the official checkpoint's.
 - It loads by the route of its own snapshot, pushed or from the mount, whatever the package does.

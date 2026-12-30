@@ -506,12 +506,11 @@ fn ensure_inactive_spark_engram_admission_with(
 /// The checkpoint a launch serves, with the Engram source of an EXL3 one. The quant's own projections are not
 /// loaded, so the source's must hold the same values.
 fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
-    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::{drafter, exl3};
     let mut catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
-    if catalog.fitq2().is_some() && args.dspark {
-        attach_drafter(&mut catalog, args.drafter_snapshot.as_deref())?;
-    } else {
-        anyhow::ensure!(args.drafter_snapshot.is_none(), "--drafter-snapshot needs a V4.1 FITQ 2.0 checkpoint and --dspark");
+    let named = drafter::Named { snapshot: args.drafter_snapshot.as_deref(), ..Default::default() };
+    if let Some(snapshot) = drafter::choose(catalog.snapshot(), catalog.fitq2().is_some(), args.dspark, named)? {
+        attach_drafter(&mut catalog, &snapshot)?;
     }
     if catalog.fitq2().is_some() {
         cuteafd_core::unqualified_work::warn_unqualified_work("serving", "deepseek_v41", "fitq2",
@@ -530,11 +529,10 @@ fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_pla
     Ok(catalog)
 }
 
-/// Gives a FITQ 2.0 target the drafter of `explicit`, or of the pinned official checkpoint.
-fn attach_drafter(catalog: &mut cuteafd_loader_placement::OfficialV41Catalog, explicit: Option<&std::path::Path>) -> Result<()> {
+/// Gives a FITQ 2.0 target the drafter of `snapshot`.
+fn attach_drafter(catalog: &mut cuteafd_loader_placement::OfficialV41Catalog, snapshot: &std::path::Path) -> Result<()> {
     use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::drafter, plan::checkpoint::companion::source_label};
-    let drafter = drafter::open(&drafter::select(catalog.snapshot(), explicit)?)?;
-    drafter::check_fit(catalog.config().text(), drafter.config().text())?;
+    let drafter = drafter::open_for(catalog.config().text(), snapshot)?;
     let source = source_label(drafter.snapshot());
     // A retrained drafter is a valid choice: greedy verification keeps the target's text with any drafter.
     if let Some(name) = drafter::first_difference(catalog, &drafter)? {

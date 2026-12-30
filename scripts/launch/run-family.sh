@@ -321,21 +321,12 @@ engram_source_select() {
 # SPECULATOR_MODEL_ID / SPECULATOR_MODEL_REVISION name the checkpoint a V4.1 FITQ 2.0 target takes its dSpark from.
 v41_drafter_args=() v41_drafter=""
 v41_drafter_select() {
-  local files=" or set" missing="" file shards
+  local files=" or set"
   if [[ "$(get SPECULATOR_MODEL_ID "$V41_FITQ_DSPARK_MODEL")" == "$V41_FITQ_DSPARK_MODEL" ]]; then
     files=", or only the drafter's files (hf download $V41_FITQ_DSPARK_MODEL config.json model.safetensors.index.json ${V41_FITQ_DSPARK_SHARDS[*]} --revision $(get SPECULATOR_MODEL_REVISION "$V41_FITQ_DSPARK_MODEL_REVISION")), or set SPECULATOR=off or"
   fi
   companion_select SPECULATOR "$V41_FITQ_DSPARK_MODEL" "$V41_FITQ_DSPARK_MODEL_REVISION" "the dSpark drafter of $1 comes" "$files SPECULATOR_MODEL_ID"
-  # The shards of a snapshot with only the drafter's files; the planner names the rest of what is wrong with one.
-  shards="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" jq -r \
-    '[.weight_map | to_entries[] | select(.key | startswith("mtp.")) | .value] | unique[]' \
-    "$RELEASE_HUB_SNAPSHOT/model.safetensors.index.json")" && [[ -n "$shards" ]] ||
-    release_die "the drafter $companion_model@$companion_revision has no readable model.safetensors.index.json with dSpark tensors: download it (nest hf download $companion_model --revision $companion_revision)$files SPECULATOR_MODEL_ID"
-  for file in config.json $shards; do
-    timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -f "$RELEASE_HUB_SNAPSHOT/$file" || missing+=" $file"
-  done
-  [[ -z "$missing" ]] ||
-    release_die "the drafter $companion_model@$companion_revision lacks$missing: download it (nest hf download $companion_model --revision $companion_revision)$files SPECULATOR_MODEL_ID"
+  # The planner opens and checks it, before a restart stops anything and again with the whole plan.
   v41_drafter="$companion_model@$companion_revision"
   v41_drafter_args=(--drafter-snapshot "$RELEASE_HUB_SNAPSHOT")
 }
@@ -2265,6 +2256,7 @@ done
 spark_memory_samples=""
 restart_stopped=""
 # Check FITQ settings before stopping the old instance, including default precision modes.
+# The plan also opens the drafter of a FITQ 2.0 package: a stage that is missing or another geometry is refused here.
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.
@@ -2272,7 +2264,7 @@ if ((restart)) && [[ "$v41_quant_method" == fitq || "$fitq_prefill$fitq_decode" 
   v41_check_label="${exl3_request[*]}"
   if [[ "$v41_quant_method" == fitq ]]; then v41_check_label="V4.1 FITQ checkpoint"; fi
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
-    --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
+    --resolve-settings-only --speculator "$SPECULATOR" ${v41_drafter_args[@]+"${v41_drafter_args[@]}"} "${exl3_plan_args[@]}" >/dev/null ||
     release_die "$v41_check_label: refused by the plan above; nothing was stopped"
 fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)

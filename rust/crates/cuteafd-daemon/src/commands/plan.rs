@@ -2038,6 +2038,13 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if family == "kimi_k3" { check_kimi_record(&args, &snapshot, &family_config, true)?; }
         if family == "hy4_flash" { check_hy4_flash_record(&args, &cfg, &family_config)?; }
         if family == "hy4" { check_hy4_record(&args, &cfg, &family_config)?; }
+        if family == "deepseek_v41" {
+            // The launcher asks before a restart stops anything. This reads configs and headers and needs no GPU.
+            resolve_v41_drafter(&mut args, &snapshot, &family_config, &cfg)?;
+            if let Some(drafter) = &args.drafter_snapshot {
+                cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::check(&family_config, drafter)?;
+            }
+        }
         let output = settings_only_output(family, &args, settings, &cfg, replay_explicit);
         println!("{}", serde_json::to_string(&output)?);
         return Ok(());
@@ -2103,6 +2110,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let tp2_dflash = tp2_dflash(&args, family, &cfg)?;
     options.draft_ownership = Some(draft_ownership(family, &args.speculator, &checkpoint.config));
     let v41_drafter = drafts_from_official_v41(family, &args.speculator, &checkpoint.config);
+    // A plan without a layout sizes no drafter; one that names a drafter for a target with its own is refused all the same.
+    if family == "deepseek_v41" && (args.layout || !v41_drafter) { resolve_v41_drafter(&mut args, &snapshot, &checkpoint.config, &cfg)?; }
     if let Some(layout) = &mut options.layout {
         layout.tp2_dspark_experts = tp2_dspark_experts;
         layout.tp2_dflash = tp2_dflash;
@@ -2111,8 +2120,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                 args.rtx, args.spark_ranks.unwrap_or(args.available_sparks), args.speculator == "dspark", tp2_dflash);
         }
         if v41_drafter {
-            layout.v41_drafter_snapshot = Some(file_args(args.clone(), &snapshot)?.drafter_snapshot
-                .context("V4.1 FITQ 2.0's plan with dSpark needs its drafter checkpoint (--drafter-snapshot)")?);
+            layout.v41_drafter_snapshot = args.drafter_snapshot.clone();
         } else if !options.qwen_auto_mtp && !options.draft_ownership.unwrap().uses_checkpoint() { layout.native_mtp_layers = 0; }
         layout.glmf_drafter_disabled = args.speculator == "off";
         layout.glm5_drafter_disabled = args.speculator == "off";
@@ -2832,25 +2840,22 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     Ok(())
 }
 
-/// Resolve the release defaults or the launcher's plain KEY=VALUE config.
-/// Never execute a shell configuration while constructing a file inventory.
-/// The dSpark of a V4.1 FITQ 2.0 target: the launcher's snapshot, the one `SPECULATOR_MODEL_ID` names, or the pinned
-/// official checkpoint. Every other V4.1 checkpoint of `config` runs its own.
+/// Sets the snapshot a V4.1 target of `config` drafts from, as the server chooses it, from the arguments and the launch
+/// config. A file list of a role that does not load the drafter leaves it out.
 fn resolve_v41_drafter(args: &mut PlanArgs, snapshot: &std::path::Path, config: &serde_json::Value,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog;
     let named = |key: &str| cfg.get(key).filter(|v| !v.is_empty()).map(String::as_str);
-    let (model, revision) = (named("SPECULATOR_MODEL_ID"), named("SPECULATOR_MODEL_REVISION"));
-    if args.speculator == "off" { return Ok(()); }
-    if !drafts_from_official_v41("deepseek_v41", &args.speculator, config) {
-        anyhow::ensure!(args.drafter_snapshot.is_none() && model.is_none() && revision.is_none(),
-            "{} drafts with its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION", snapshot.display());
-    } else if needs_drafter(args)? && args.drafter_snapshot.is_none() {
-        args.drafter_snapshot = Some(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::resolve(
-            model, revision, Some(&args.hf_home.clone().unwrap_or_else(default_hf_home)))?);
-    }
+    let fitq2 = v41_catalog::fitq2::is_v41_fitq2(config);
+    if fitq2 && !needs_drafter(args)? { return Ok(()); }
+    args.drafter_snapshot = v41_catalog::drafter::choose(snapshot, fitq2, args.speculator == "dspark", v41_catalog::drafter::Named {
+        snapshot: args.drafter_snapshot.as_deref(), model: named("SPECULATOR_MODEL_ID"),
+        revision: named("SPECULATOR_MODEL_REVISION"), hf_home: args.hf_home.as_deref() })?;
     Ok(())
 }
 
+/// Resolve the release defaults or the launcher's plain KEY=VALUE config.
+/// Never execute a shell configuration while constructing a file inventory.
 fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
     use cuteafd_loader_plan::plan::MediaMode;
     let cfg = launch_config(args.config.as_deref())?;
@@ -6127,7 +6132,12 @@ mod tests {
             resolve_speculator(&mut candidate, dir.path(), "deepseek_v41", &cfg).unwrap();
             assert_eq!(candidate.speculator, if spec == Some("off") { "off" } else { "dspark" }, "{spec:?}");
         }
-        // The launcher's check before a restart needs no drafter: a missing one is the full plan's to report.
+        // The launcher's check before a restart opens the drafter too, unless nothing drafts.
+        let home = tempfile::tempdir().unwrap();
+        request.hf_home = Some(home.path().into());
+        let missing = run_plan(request.clone()).map_err(|error| format!("{error:#}")).unwrap_err();
+        assert!(missing.contains("is unavailable") && missing.contains("nest hf download"), "{missing}");
+        testing::write_v41_snapshot(&v41_drafter_hub(home.path()));
         for speculator in ["auto", "dspark", "off"] {
             request.speculator = speculator.into();
             run_plan(request.clone()).unwrap();
@@ -6137,6 +6147,86 @@ mod tests {
         run_plan(request.clone()).unwrap();
         request.rtx = 2;
         assert_eq!(run_plan(request).unwrap_err().to_string(), fitq2::TP2_REQUIRES_LOCAL);
+    }
+
+    fn v41_drafter_hub(home: &std::path::Path) -> PathBuf {
+        use cuteafd_core::launch_settings::{V41_FITQ_DSPARK, V41_FITQ_DSPARK_REVISION};
+        let snapshot = home.join(format!("hub/models--{}/snapshots/{V41_FITQ_DSPARK_REVISION}", V41_FITQ_DSPARK.replace('/', "--")));
+        std::fs::create_dir_all(&snapshot).unwrap();
+        snapshot
+    }
+
+    /// The launcher's check before a restart refuses a drafter that is there but cannot draft for the target.
+    #[test]
+    fn settings_only_refuses_a_present_but_unusable_v41_drafter() {
+        use cuteafd_loader_placement::plan::testing;
+        let target = tempfile::tempdir().unwrap();
+        let mut config = testing::v41_exl3_config(testing::V41_EXL3_MIN);
+        config["quantization_config"] = serde_json::json!({"quant_method": "fitq", "version": "2.0",
+            "tile_order": "input_major", "manifest": "fitq_manifest.json"});
+        std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
+        let read = |path: PathBuf| serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap();
+        // A fixture's files may be links to a template: replace them, never write into them.
+        let replace = |path: PathBuf, value: &serde_json::Value| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(path, value.to_string()).unwrap();
+        };
+        for (what, reason) in [("whole", ""), ("two stages", "inventory count mismatch"), ("geometry", "hidden_size"),
+            ("quantized", "is quantized"), ("a shard", "lacks ")] {
+            let drafter = tempfile::tempdir().unwrap();
+            testing::write_v41_snapshot(drafter.path());
+            let (index, config_path) = (drafter.path().join("model.safetensors.index.json"), drafter.path().join("config.json"));
+            match what {
+                "two stages" => {
+                    let mut value = read(index.clone());
+                    value["weight_map"].as_object_mut().unwrap().retain(|name, _| !name.starts_with("mtp.2."));
+                    replace(index, &value);
+                }
+                "geometry" => {
+                    let mut value = read(config_path.clone());
+                    let text = if value["text_config"].is_object() { &mut value["text_config"] } else { &mut value };
+                    assert!(text["hidden_size"].is_u64());
+                    text["hidden_size"] = 4096.into();
+                    replace(config_path, &value);
+                }
+                "quantized" => replace(config_path, &config),
+                "a shard" => {
+                    let shard = read(index)["weight_map"]["mtp.1.attn_norm.weight"].as_str().unwrap().to_owned();
+                    std::fs::remove_file(drafter.path().join(shard)).unwrap();
+                }
+                _ => {}
+            }
+            let mut request = args(target.path(), 0, false);
+            (request.layout, request.resolve_settings_only, request.speculator) = (false, true, "dspark".into());
+            request.drafter_snapshot = Some(drafter.path().into());
+            let result = run_plan(request).map_err(|error| format!("{error:#}"));
+            if reason.is_empty() { result.unwrap(); } else {
+                let error = result.unwrap_err();
+                assert!(error.contains(reason), "{what}: {error}");
+            }
+        }
+    }
+
+    /// `plan` refuses a drafter for a checkpoint with its own dSpark whichever way it plans, as the server does.
+    #[test]
+    fn every_way_to_plan_refuses_a_drafter_for_an_official_v41_checkpoint() {
+        let target = tempfile::tempdir().unwrap();
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(target.path());
+        let launch = target.path().join("launch.config");
+        std::fs::write(&launch, "SPECULATOR_MODEL_ID=someone/drafter\n").unwrap();
+        let ways: [(&str, fn(&mut PlanArgs)); 4] = [("layout", |_| ()), ("no layout", |plan| plan.layout = false),
+            ("files", |plan| (plan.layout, plan.files) = (false, true)),
+            ("settings", |plan| (plan.layout, plan.resolve_settings_only) = (false, true))];
+        for (way, select) in ways {
+            for named in ["path", "config"] {
+                let mut request = args(target.path(), 2, false);
+                request.speculator = "dspark".into();
+                if named == "path" { request.drafter_snapshot = Some("/drafter".into()); } else { request.config = Some(launch.clone()); }
+                select(&mut request);
+                let error = run_plan(request).map_err(|error| format!("{error:#}")).expect_err(&format!("{way}, {named}: accepted"));
+                assert!(error.contains("drafts with its own dSpark"), "{way}, {named}: {error}");
+            }
+        }
     }
 
     /// A FITQ 2.0 target takes its drafter from one snapshot: the launcher's, the configured one, or the pinned official
@@ -6184,6 +6274,16 @@ mod tests {
         assert_eq!(resolve("dspark", &fitq, &[], None).unwrap(), Some(pinned));
         assert_eq!(resolve("dspark", &fitq, &[model, revision], None).unwrap(), Some(other));
         assert_eq!(resolve("dspark", &fitq, &[model, revision], Some("/launcher")).unwrap(), Some("/launcher".into()));
+
+        // Without --hf-home the drafter beside the target counts, as for the server, not the one of the default home.
+        let ours = tempfile::tempdir().unwrap();
+        let target = ours.path().join("hub/models--someone--fitq/snapshots/rev");
+        std::fs::create_dir_all(&target).unwrap();
+        let expected = v41_drafter_hub(ours.path());
+        let mut request = args(&target, 2, false);
+        (request.speculator, request.hf_home) = ("dspark".into(), None);
+        resolve_v41_drafter(&mut request, &target, &fitq, &Default::default()).unwrap();
+        assert_eq!(request.drafter_snapshot, Some(expected));
     }
 
     /// Settings-only plans check checkpoint eligibility. The layout checks installed programs.

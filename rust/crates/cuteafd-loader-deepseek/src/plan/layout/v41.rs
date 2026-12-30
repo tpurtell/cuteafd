@@ -31,13 +31,8 @@ fn record_native_decode(report: &mut PlanReport, notes: &mut Vec<String>,
 fn open_drafter(target: &cuteafd_loader_placement::OfficialV41Catalog, dspark: bool, snapshot: Option<&std::path::Path>)
     -> Result<Option<cuteafd_loader_placement::OfficialV41Catalog>> {
     use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter;
-    if target.fitq2().is_none() || !dspark {
-        ensure!(snapshot.is_none(), "{} takes no separate drafter", target.snapshot().display());
-        return Ok(None);
-    }
-    let drafter = drafter::open(&drafter::select(target.snapshot(), snapshot)?)?;
-    drafter::check_fit(target.config().text(), drafter.config().text())?;
-    Ok(Some(drafter))
+    drafter::choose(target.snapshot(), target.fitq2().is_some(), dspark, drafter::Named { snapshot, ..Default::default() })?
+        .map(|snapshot| drafter::open_for(target.config().text(), &snapshot)).transpose()
 }
 
 pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,

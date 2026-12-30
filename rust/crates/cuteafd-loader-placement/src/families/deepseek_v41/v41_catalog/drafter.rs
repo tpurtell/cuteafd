@@ -37,12 +37,48 @@ pub fn resolve(model: Option<&str>, revision: Option<&str>, hf_home: Option<&Pat
         .with_context(|| format!("drafter {model}@{} is unavailable; {}", revision.unwrap_or("main"), remedy(model, revision)))
 }
 
-/// `explicit`, the snapshot the launcher resolved, else the default drafter in the hub cache of `target`.
-pub fn select(target: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
-    if let Some(snapshot) = explicit { return Ok(snapshot.to_path_buf()); }
+/// What a launch says about its drafter: the snapshot the launcher resolved, or a repository and revision by name, and
+/// the HF home to look them up in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Named<'a> {
+    pub snapshot: Option<&'a Path>,
+    pub model: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub hf_home: Option<&'a Path>,
+}
+
+/// The snapshot `target` drafts from, or `None` where it runs its own dSpark or does not draft. The planner, the
+/// launcher's check before a restart and the server all decide here. Without a named HF home the drafter comes from the
+/// hub cache that holds `target`.
+pub fn choose(target: &Path, fitq2: bool, drafts: bool, named: Named) -> Result<Option<PathBuf>> {
+    if !drafts {
+        ensure!(named.snapshot.is_none(), "--drafter-snapshot needs dSpark, and {} does not draft", target.display());
+        return Ok(None);
+    }
+    if !fitq2 {
+        ensure!(named.snapshot.is_none() && named.model.is_none() && named.revision.is_none(),
+            "{} drafts with its own dSpark; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION (--drafter-snapshot)",
+            target.display());
+        return Ok(None);
+    }
+    if let Some(snapshot) = named.snapshot { return Ok(Some(snapshot.to_path_buf())); }
     // A hub snapshot is HF_HOME/hub/models--ORG--NAME/snapshots/REVISION.
-    let home = crate::plan::checkpoint::companion::hub_source(target).and_then(|_| target.ancestors().nth(4));
-    resolve(None, None, home)
+    let own = || crate::plan::checkpoint::companion::hub_source(target).and_then(|_| target.ancestors().nth(4));
+    resolve(named.model, named.revision, named.hf_home.or_else(own)).map(Some)
+}
+
+/// Open drafter `snapshot` for `target`: complete, in a storage the draft programs run, and of the same geometry.
+/// Reads configs and headers only.
+pub fn open_for(target: &V41TextConfig, snapshot: &Path) -> Result<OfficialV41Catalog> {
+    let drafter = open(snapshot)?;
+    check_fit(target, drafter.config().text())?;
+    Ok(drafter)
+}
+
+/// [`open_for`] by the `config.json` of a FITQ 2.0 target, without opening the target itself.
+pub fn check(config: &serde_json::Value, snapshot: &Path) -> Result<()> {
+    let target = OfficialV41Config::from_fitq2_json(&serde_json::to_vec(config)?)?;
+    open_for(target.text(), snapshot).map(drop)
 }
 
 /// The files of drafter `snapshot` a launch reads.
@@ -242,6 +278,47 @@ mod tests {
         let other = format!("{:#}", resolve(Some("someone/drafter"), None, Some(home.path())).unwrap_err());
         assert!(other.contains("`nest hf download someone/drafter`") && !other.contains(V41_FITQ_DSPARK_REVISION)
             && !other.contains("model-00044"), "{other}");
+    }
+
+    /// Two hub caches: without a named home the target's own hub supplies the drafter, whatever the default home is.
+    #[test]
+    fn the_drafter_comes_from_the_target_s_hub_unless_something_is_named() -> Result<()> {
+        let (ours, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let hub = |home: &Path, model: &str, revision: &str| -> Result<PathBuf> {
+            let snapshot = home.join(format!("hub/models--{}/snapshots/{revision}", model.replace('/', "--")));
+            std::fs::create_dir_all(&snapshot)?;
+            Ok(snapshot)
+        };
+        let target = hub(ours.path(), "someone/fitq", "rev")?;
+        let default = |home: &Path| hub(home, V41_FITQ_DSPARK, V41_FITQ_DSPARK_REVISION);
+        let elsewhere = default(other.path())?;
+        let missing = format!("{:#}", choose(&target, true, true, Named::default()).unwrap_err());
+        assert!(missing.contains("is unavailable") && missing.contains("SPECULATOR=off"), "{missing}");
+        let beside = default(ours.path())?;
+        assert_eq!(choose(&target, true, true, Named::default())?, Some(beside));
+        let home = Named { hf_home: Some(other.path()), ..Default::default() };
+        assert_eq!(choose(&target, true, true, home)?, Some(elsewhere));
+        let named = hub(ours.path(), "someone/drafter", "abc")?;
+        assert_eq!(choose(&target, true, true, Named { model: Some("someone/drafter"), revision: Some("abc"), ..Default::default() })?,
+            Some(named));
+        let path = Path::new("/launcher");
+        assert_eq!(choose(&target, true, true, Named { snapshot: Some(path), ..home })?, Some(path.to_path_buf()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_with_its_own_dspark_or_without_one_takes_no_drafter() -> Result<()> {
+        let target = Path::new("target");
+        assert_eq!((choose(target, false, true, Named::default())?, choose(target, true, false, Named::default())?), (None, None));
+        for named in [Named { snapshot: Some(target), ..Default::default() }, Named { model: Some("a/b"), ..Default::default() },
+            Named { revision: Some("abc"), ..Default::default() }] {
+            assert!(choose(target, false, true, named).unwrap_err().to_string().contains("its own dSpark"), "{named:?}");
+        }
+        for fitq2 in [false, true] {
+            let named = Named { snapshot: Some(target), ..Default::default() };
+            assert!(choose(target, fitq2, false, named).unwrap_err().to_string().contains("does not draft"));
+        }
+        Ok(())
     }
 
     #[test]

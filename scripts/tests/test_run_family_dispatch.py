@@ -1516,7 +1516,19 @@ if "--resolve-settings-only" in args:
     from pathlib import Path
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if checkpoint.get("model_type") == "deepseek_v41" and checkpoint.get("quantization_config", {}).get("quant_method") == "fitq":
-        assert args[args.index("--speculator") + 1] == "off"
+        drafts = args[args.index("--speculator") + 1] == "dspark"
+        assert drafts == ("--drafter-snapshot" in args)
+        if drafts:  # what the planner checks of a drafter, in short
+            drafter = Path(args[args.index("--drafter-snapshot") + 1])
+            named = json.loads((drafter / "model.safetensors.index.json").read_text())["weight_map"] if (drafter / "model.safetensors.index.json").is_file() else {}
+            shards = {shard for name, shard in named.items() if name.startswith("mtp.")}
+            absent = sorted(file for file in {"config.json", "model.safetensors.index.json", *shards} if not (drafter / file).is_file())
+            stages = {name.split(".")[1] for name in named if name.startswith("mtp.")}
+            wrong = f"lacks {', '.join(absent)}" if absent else "inventory count mismatch" if stages != {"0", "1", "2"} else \
+                "pairing mismatch: hidden_size" if "hidden_size" in json.loads((drafter / "config.json").read_text()) else ""
+            if wrong:
+                print(f"Error: drafter {drafter} {wrong}", file=sys.stderr)
+                sys.exit(2)
         if "--exl3-prefill" not in args:
             print(json.dumps(dict(speculator="off")))
             sys.exit(0)
@@ -3667,22 +3679,33 @@ V41_DRAFTER_FILES = (f"hf download {V41_DRAFTER[0]} config.json model.safetensor
                      f"--revision {V41_DRAFTER[1]}")
 
 
-@pytest.mark.parametrize("config, keys, absent, error", [
+@pytest.mark.parametrize("config, keys, broken, error", [
     (V41_FITQ_CONFIG, "", None, f"comes from {V41_DRAFTER[0]}@{V41_DRAFTER[1]}, which is missing"),
-    (V41_FITQ_CONFIG, "", V41_DRAFTER_SHARDS[1], f"lacks {V41_DRAFTER_SHARDS[1]}: download it"),
-    (V41_FITQ_CONFIG, "", "config.json", "lacks config.json: download it"),
-    (V41_FITQ_CONFIG, "", "model.safetensors.index.json", "has no readable model.safetensors.index.json"),
+    (V41_FITQ_CONFIG, "", V41_DRAFTER_SHARDS[1], f"lacks {V41_DRAFTER_SHARDS[1]}"),
+    (V41_FITQ_CONFIG, "", "config.json", "lacks config.json"),
+    (V41_FITQ_CONFIG, "", "model.safetensors.index.json", "lacks model.safetensors.index.json"),
+    (V41_FITQ_CONFIG, "", "a stage", "inventory count mismatch"),
+    (V41_FITQ_CONFIG, "", "the geometry", "pairing mismatch: hidden_size"),
     (V41_FITQ_CONFIG, "SPECULATOR_MODEL_ID=../drafter\n", None, "SPECULATOR_MODEL_ID must be a Hugging Face repo id"),
     (V41_FITQ_CONFIG, "SPECULATOR_MODEL_REVISION=main\n", None, "SPECULATOR_MODEL_REVISION must be 40..64 lowercase hex"),
     ({"model_type": "deepseek_v41"}, "SPECULATOR_MODEL_ID=test/drafter\n", None, "has its own dSpark; unset SPECULATOR_MODEL_ID"),
 ])
-def test_v41_refuses_an_unusable_drafter_before_a_restart_stops_anything(tmp_path, config, keys, absent, error):
-    if absent:
-        (_v41_drafter(tmp_path) / absent).unlink()
+def test_v41_refuses_an_unusable_drafter_before_a_restart_stops_anything(tmp_path, config, keys, broken, error):
+    drafter = _v41_drafter(tmp_path) if broken else None
+    if broken == "a stage":
+        index = drafter / "model.safetensors.index.json"
+        weights = json.loads(index.read_text())["weight_map"]
+        index.write_text(json.dumps({"weight_map": {name: shard for name, shard in weights.items() if not name.startswith("mtp.2.")}}))
+    elif broken == "the geometry":
+        (drafter / "config.json").write_text(json.dumps({"model_type": "deepseek_v41", "hidden_size": 4096}))
+    elif broken:
+        (drafter / broken).unlink()
     result = _family_launch_result(tmp_path, config, "test/v41-fitq", f"SPARK_COUNT=2\nVISION=off\n{keys}",
                                    restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
     assert result.returncode != 0 and error in result.stderr, result.stderr
-    if config is V41_FITQ_CONFIG and not keys:
+    if broken:
+        assert "refused by the plan above; nothing was stopped" in result.stderr, result.stderr
+    elif config is V41_FITQ_CONFIG and not keys:
         assert f"nest hf download {V41_DRAFTER[0]} --revision {V41_DRAFTER[1]}" in result.stderr, result.stderr
         assert V41_DRAFTER_FILES in result.stderr and "SPECULATOR=off" in result.stderr, result.stderr
     assert not _deployment_plans(result)
