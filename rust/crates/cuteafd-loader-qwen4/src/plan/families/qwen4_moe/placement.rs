@@ -899,7 +899,6 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         return refused(report, format!("Qwen4 MoE encoder ledger refused: {error:#}"),
             "Report the solved encoder owners.");
     }
-    report.solver_placement = Some(exec.placement);
     if opts.inventory {
         report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&known));
     }
@@ -918,7 +917,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
             vision: report.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
         };
-        for warning in cell.unmeasured() {
+        for warning in cell.unmeasured_for_execution(&exec, opts.fitq_prefill) {
             // The note reaches a plan's output; `plan` logs the warning only with RUST_LOG set.
             notes.push(warning.format());
             report.unqualified_work_warnings.push(warning);
@@ -930,5 +929,6 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             }
         }
     }
+    report.solver_placement = Some(exec.placement);
     MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }
 }
