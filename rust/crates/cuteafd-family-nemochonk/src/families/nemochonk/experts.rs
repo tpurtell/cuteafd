@@ -3639,6 +3639,7 @@ mod tests {
                     let row_bytes = cfg.moe.expert_latent_dim * 2;
                     let slot_bytes = (ROWS * row_bytes).next_multiple_of(64 << 10);
                     let wire = Allocation::aligned_64k(device, 2 * slot_bytes, Tag::workspace("test"))?;
+                    let wire_region = wire.buffer;
                     // SAFETY: `SparkExperts` drops the exchange before `wire`.
                     let planes = unsafe { build_request_planes(wire.buffer, wire.backing_buffer(), slot_bytes, 2)? };
                     let mock = MockExchange::new_with_masks(
@@ -3651,15 +3652,20 @@ mod tests {
                         RoutedExperts { partial: Some(partial), trunk: Some(trunk), spark: Some(spark), mtp: None };
                     assert_eq!(experts.splits_prefill(), split, "{label}");
 
-                    // Sends both unit slots, with different rows and routes, before it lands either, and checks for each
-                    // who computes what.
+                    // Sends both unit slots, with different rows, routes and gate weights, before it lands either, and
+                    // checks for each who computes what, from where and to where.
                     let wave_of = |experts: &mut RoutedExperts<'_>, routes: [&[u32]; 2], card: &BTreeSet<usize>, label: &str| -> Result<()> {
                         assert_ne!(routes[0], routes[1], "{label}");
+                        let gates = |slot: usize| (0..ROWS * topk).map(|n| (1 + slot + 2 * (n % 8)) as f32 / 16.0).collect::<Vec<_>>();
                         let mut waves = Vec::new();
                         for (slot, routes) in routes.into_iter().enumerate() {
                             let label = format!("{label}, slot {slot}");
                             library.copy_h2d(latent.buffer, &vec![slot as u8 + 1; ROWS * row_bytes])?;
                             library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
+                            library.copy_h2d(weights.buffer, &gates(slot).iter().flat_map(|gate| gate.to_le_bytes()).collect::<Vec<_>>())?;
+                            if let Some(split) = &experts.partial.as_ref().unwrap().prefill {
+                                library.copy_h2d(split.hot.buffer, &vec![0xEE; split.hot.buffer.bytes])?;
+                            }
                             // SAFETY: live device buffers for `ROWS` rows on a stream without waits.
                             waves.push(device.run(|| unsafe {
                                 experts.send_spark_prefill(&quant, 1, sublayer, slot, ROWS, latent.buffer,
@@ -3678,6 +3684,13 @@ mod tests {
                             // The programs read the card's routes, never the full ones.
                             let reads = |ptr: *mut c_void| launched[0].1.iter().any(|l| l.ptrs.contains(&(ptr as usize)));
                             assert!(reads(split.rtx_ids.buffer.ptr) && !reads(ids.buffer.ptr), "{label}: {launched:?}");
+                            assert!(reads(latent.buffer.ptr) && reads(weights.buffer.ptr), "{label}: {launched:?}");
+                            // The card's sum goes to this slot's result, and no other slot's.
+                            for other in 0..2 {
+                                let mut sum = vec![0u8; ROWS * row_bytes];
+                                library.copy_d2h_quiescent(&mut sum, split.hot_slot(other, ROWS * row_bytes)?)?;
+                                assert!(sum.iter().all(|&byte| (byte != 0xEE) == (other == slot)), "{label}: result {other}");
+                            }
                             let mut card_ids = vec![0u8; routes.len() * 4];
                             library.copy_d2h_quiescent(&mut card_ids, row_view(split.rtx_ids.buffer, 0, routes.len(), 4)?)?;
                             for (id, sent) in card_ids.chunks_exact(4).zip(routes) {
@@ -3691,33 +3704,62 @@ mod tests {
                         assert_eq!(sent.len(), 2, "{label}");
                         for (slot, (sent, routes)) in sent.iter().zip(routes).enumerate() {
                             let label = format!("{label}, slot {slot}");
+                            assert_eq!((sent.header.layer_id as usize, sent.header.row_count as usize), (sublayer, ROWS), "{label}");
                             assert!(sent.rows.iter().all(|row| row.source_kind == ExpertV2SourceKind::Prefill), "{label}");
-                            // The NIC reads the rows from the card, or they go out with the request.
+                            // The NIC reads the rows from the slot's own part of the card's request planes, or they go out
+                            // with the request. Both waves are still out, so each part must hold its own rows.
+                            let rows = match sent.device_payload {
+                                Some(payload) => {
+                                    assert_eq!(
+                                        (payload.plane(), payload.plane_bytes(), payload.offset(), payload.bytes()),
+                                        (wire_region.ptr as u64, wire_region.bytes, slot * slot_bytes, ROWS * row_bytes),
+                                        "{label}"
+                                    );
+                                    let mut rows = vec![0u8; payload.bytes()];
+                                    library.copy_d2h_quiescent(&mut rows, super::view(wire_region, payload.offset(), payload.bytes())?)?;
+                                    rows
+                                }
+                                None => sent.hidden_payload.clone(),
+                            };
                             assert_eq!(sent.device_payload.is_some(), direct, "{label}");
-                            if !direct {
-                                assert!(sent.hidden_payload == vec![slot as u8 + 1; ROWS * row_bytes], "{label}: other rows");
-                            }
+                            assert!(rows == vec![slot as u8 + 1; ROWS * row_bytes], "{label}: other rows");
                             assert_eq!(sent.routes.iter().map(|sent| sent.expert_id).collect::<Vec<_>>(), routes, "{label}");
+                            assert_eq!(sent.routes.iter().map(|sent| sent.gate_weight).collect::<Vec<_>>(), gates(slot), "{label}");
+                            assert!(sent.routes.iter().enumerate().all(|(n, sent)| sent.row_index as usize == n / topk), "{label}");
                             let masks = (!card.is_empty()).then(|| routes.chunks(topk).map(|row| {
                                 row.iter().enumerate().filter(|(_, id)| !card.contains(&(**id as usize)))
                                     .fold(0u32, |mask, (k, _)| mask | 1 << k)
                             }).collect::<Vec<_>>());
                             assert_eq!(sent.route_masks, masks, "{label}");
                         }
+                        assert_ne!(sent[0].header.request_id, sent[1].header.request_id, "{label}");
+                        if routes.iter().any(|routes| routes.iter().any(|&id| card.contains(&(id as usize)))) {
+                            assert_ne!(sent[0].route_masks, sent[1].route_masks, "{label}: the routes do not tell the slots apart");
+                        }
+                        // Where the Sparks' sums land: one range per wave.
+                        let landing = sent.iter().map(|sent| sent.landing.as_ref().unwrap()[0]).collect::<Vec<_>>();
+                        assert!(landing.iter().all(|l| l.bytes == ROWS * row_bytes), "{label}: {landing:?}");
+                        assert!(landing[0].offset.abs_diff(landing[1].offset) >= ROWS * row_bytes, "{label}: {landing:?}");
                         if !card.is_empty() {
                             let hot = waves.iter().map(|w| w.hot.unwrap()).collect::<Vec<_>>();
                             assert!(hot.iter().all(|h| h.bytes == ROWS * row_bytes), "{label}");
                             assert!(hot[1].ptr as usize >= hot[0].ptr as usize + hot[0].bytes, "{label}: slots overlap");
                         }
-                        for wave in waves {
+                        let mut intake = BTreeSet::new();
+                        for (wave, landing) in waves.into_iter().zip(landing) {
                             let hot = wave.hot.map_or(0, |hot| hot.ptr as usize);
                             fixture.record_program_launches(&library)?;
                             // SAFETY: as above.
                             device.run(|| unsafe { experts.land_spark(wave, out.buffer, stream.raw) })?;
-                            // `expert_reply_reduce` adds the slot's own card result.
+                            // `expert_reply_reduce` adds the slot's own card result to the sum that landed for this wave.
                             let reduced = fixture.program_launches(&library)?;
-                            assert_eq!(reduced.iter().map(|l| (l.index, l.ptrs[8])).collect::<Vec<_>>(), [(1, hot)], "{label}");
+                            assert_eq!(
+                                reduced.iter().map(|l| (l.index, l.ptrs[8], l.ptrs[9])).collect::<Vec<_>>(),
+                                [(1, hot, out.buffer.ptr as usize)], "{label}"
+                            );
+                            intake.insert(reduced[0].ptrs[0] - landing.offset);
                         }
+                        assert_eq!(intake.len(), 1, "{label}: a sum was read where another wave landed");
                         stream.drain()
                     };
                     let reversed = routes.iter().rev().copied().collect::<Vec<_>>();
