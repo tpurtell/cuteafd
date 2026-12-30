@@ -10379,7 +10379,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
     };
     use crate::placement::families::nemochonk as recipe;
     use crate::plan::families::nemochonk::header_inventory_for;
-    use cuteafd_core::expert_cache::{ExpertSwapBoundary, PlanarProjectionKind};
+    use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary, PlanarProjectionKind};
     use cuteafd_loader_placement::{
         formats::fitq2::ExpertTileOrder,
         placement::{expert_cache::OnlinePullPlanSizing, planner as p, OnboardSetting},
@@ -10743,6 +10743,18 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 .unwrap();
             assert!(!r.placement_supported, "{label} TP2 must refuse {boundary}");
         }
+        // 6a'. EXPERT_PREFILL_ON_CARD=all needs partial layers.
+        for boundary in [ExpertSwapBoundary::Off, ExpertSwapBoundary::Static] {
+            let mut opts = make_opts(boundary, 1, sparks, 0, OnboardSetting::Layers(0), Some(262_144), &manifest);
+            opts.layout.as_mut().unwrap().expert_prefill_on_card = ExpertPrefillOnCard::All;
+            let r = input.plan(&opts).unwrap();
+            assert_eq!(r.placement_supported, boundary.is_enabled(), "{label} {boundary}: {:?}", r.hints);
+            assert_eq!(r.hints.iter().any(|h| h.what.contains("EXPERT_PREFILL_ON_CARD=all needs")), !boundary.is_enabled());
+            if boundary.is_enabled() {
+                assert_zero_other(&format!("{label} {boundary} all"), &r);
+                assert!(r.memory_layout.unwrap().notes.iter().any(|n| n.contains("prefill_on_card=all")), "{label}");
+            }
+        }
         // 6b. 0 Sparks refuses both `static` and `on`.
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
             let r = input
@@ -10957,7 +10969,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             "{label}: off with onboard_layers=0 must report zero peak_bytes"
         );
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            let partial_only = recipe::admit_with_boundary(
+            let [none, all] = [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All].map(|prefill_on_card| recipe::admit_with_boundary(
                 &cfg,
                 &cat,
                 &view,
@@ -10967,13 +10979,48 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 ExpertTileOrder::InputMajor,
                 &recipe::ExpertSwapOptions {
                     boundary,
-                    prefill_on_card: Default::default(),
+                    prefill_on_card,
                     budget_bytes: None,
                     ranking: None,
                 },
                 rtx_ws_parts,
             )
-            .unwrap();
+            .unwrap());
+            // Prefill on the card costs its workspace, a second bitset table and one card result per unit slot, and
+            // nothing else moves; without it nothing is charged (#1645).
+            let caches = [&none, &all].map(|admitted| admitted.partial_expert_cache.as_ref().unwrap());
+            let runs_prefill = caches.map(|cache| cache.rtx_layers.iter().filter(|(_, layer)| layer.is_partial_residency())
+                .map(|(_, layer)| layer.runs_ws_a8_prefill()).collect::<std::collections::BTreeSet<_>>());
+            assert!(!runs_prefill[0].contains(&true) && !runs_prefill[1].contains(&false), "{label} {boundary}: {runs_prefill:?}");
+            if label.starts_with("Flash") {
+                assert_eq!(runs_prefill.map(|runs| runs.len()), [1, 1], "{label} {boundary}");
+            }
+            let (rows, waves) = (settings.prefill.rows as usize, settings.prefill.waves as usize);
+            assert!(rows > 64);
+            assert_eq!(caches.map(|cache| cache.workspace_rows), [64, rows], "{label} {boundary}");
+            assert_eq!(caches[0].split.prefill, None, "{label} {boundary}");
+            let table = (cfg.moe_blocks().len() * e.div_ceil(64) * 8) as u64;
+            assert_eq!(caches.map(|cache| cache.split.bitset_bytes), [table.max(256), 2 * table], "{label} {boundary}");
+            let split = caches[1].split.prefill.unwrap();
+            assert_eq!((split.rows, split.slots, split.bitset_table_offset as u64), (rows, waves, table));
+            let charged = [&none, &all].map(|admitted| {
+                let bytes = |suffix: &str| admitted.solved.facts.allocations.iter()
+                    .filter(|a| a.id.ends_with(suffix)).map(|a| a.bytes).sum::<u64>();
+                [bytes(".prefill_rtx_ids"), bytes(".prefill_cold_masks"), bytes(".prefill_hot"), bytes(".lane_meta_stage")]
+            });
+            let topk = cfg.moe.num_experts_per_tok;
+            let stage = if boundary.is_online() { charged[0][3] + 8 * table } else { 0 };
+            assert_eq!(charged[0][..3], [0; 3], "{label} {boundary}");
+            assert_eq!(
+                charged[1],
+                [(rows * topk * 4) as u64, (rows * 4) as u64, (waves * rows * h * 2) as u64, stage],
+                "{label} {boundary}"
+            );
+            assert_eq!(none.solved.pool_tokens, all.solved.pool_tokens, "{label} {boundary}");
+            // The card holds all of Nano either way.
+            let [without, with] = caches.map(|cache| cache.plan.cached_expert_count);
+            assert_eq!(with < without, label.starts_with("Flash"), "{label} {boundary}: {with} of {without} experts");
+            let partial_only = none;
             let cache = partial_only
                 .partial_expert_cache
                 .as_ref()

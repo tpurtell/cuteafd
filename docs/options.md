@@ -1904,7 +1904,7 @@ default `off`) is a direct `cuteafd plan` and GLM-5.3-Flash / GLM-5.4 / Hy4-flas
 Ling-3.3-flash / Qwen4 MoE daemon CLI/environment option, not a `KEY=VALUE` launcher config key
 yet. `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer
 RTX expert caching overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 slot-ABI
-checkpoints (prefill stays unmasked on Sparks); `on` adds step-boundary lossless online
+checkpoints (prefill of such layers runs on the Sparks, see `EXPERT_PREFILL_ON_CARD` below); `on` adds step-boundary lossless online
 expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` supports 1×RTX + 1 to 8
 Sparks — including `EP×TP` — on Hy4-flash, NemoChonk, and Ling-3.3-flash, and 1×RTX + pure-TP
 (`EP=1`) Sparks on GLM-5.3-Flash, GLM-5.4, and Qwen4 MoE; speculative drafting is supported under
@@ -1929,6 +1929,19 @@ the step boundary, and for a quarter of the masked waves the experts on each sid
 part of the layer finished. While it is on, the first word of `FILE.mode` steers a running server: `run`, `hold` (no
 new swaps), `freeze` (no work at the boundary) or `pull` (transfers without publication); `run` and `pull` take a rate
 in swaps per second as a second word.
+
+`EXPERT_PREFILL_ON_CARD` (`--expert-prefill-on-card`, values `none`, `all`; default `none`) says who computes an expert of
+a partially cached layer in prefill when the card and the Sparks both hold it. It needs NemoChonk with
+`EXPERT_SWAP_BOUNDARY=static` or `on`; everything else is refused. It is an option of `cuteafd plan` and the daemon, like
+the one above.
+
+- `none`: the Sparks compute the whole prefill wave of these layers. The card uses its experts in decode only.
+- `all`: the card computes every expert it holds, the Sparks the others, and the two sums are added in FP32. This takes
+  card memory from the expert cache for an expert workspace of prefill size, and one buffer of
+  `PREFILL_ROWS` x latent width in BF16 for each prefill wave. With `on`, a prefill call counts as one step for the swaps.
+
+The two values may give logits that differ in the last bits, because the split rounds the card's part to BF16 once more.
+Which one is faster depends on the number of Sparks and has not been measured yet (#1645).
 
 ## Memory and pools
 

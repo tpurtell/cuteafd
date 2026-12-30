@@ -1374,6 +1374,21 @@ pub(super) mod tests {
         );
         assert!(matches!(budget_off, Err(OptionError::ExpertSwapBoundary(_))));
 
+        // 3b. Prefill on the card is off by default and needs partial layers.
+        for (named, boundary, resolved) in [
+            (None, "static", Some(ExpertPrefillOnCard::None)),
+            (Some("none"), "off", Some(ExpertPrefillOnCard::None)),
+            (Some("all"), "static", Some(ExpertPrefillOnCard::All)),
+            (Some("ALL"), "on", Some(ExpertPrefillOnCard::All)),
+            (Some("all"), "off", None),
+        ] {
+            let mut argv = vec!["--host-cache-bytes", "0", "--expert-swap-boundary", boundary];
+            argv.extend(named.into_iter().flat_map(|value| ["--expert-prefill-on-card", value]));
+            let got = resolve_for_checkpoint_view(&parse(&argv), &cfg, &view, true, 2, &slots_backend);
+            assert_eq!(got.ok().map(|r| r.expert_prefill_on_card), resolved, "{argv:?}");
+        }
+        assert!(try_parse(&["--expert-prefill-on-card", "some"]).is_err());
+
         // 4. Both `static` and `on` keep default MTP=3 and explicit `--mtp 0..=3` on 1xRTX + 2 Sparks
         //    (`#1520` Step 4 Option C3, Decision #455).
         let st = resolve_for_checkpoint_view(

@@ -856,10 +856,11 @@ impl<'a> SparkExperts<'a> {
                 let plane = &self.request_planes[slot];
                 let plane_offset = plane.offset();
                 let region_bytes = plane.region().bytes;
+                let (routes, source) = ([ids_slice, weights_slice], LatentSparkSource::InPlace(plane));
                 // SAFETY: `plane` is a 64 KiB-aligned retained `RequestPlane` owned by
                 // `self._wire_alloc` (quiesced before drop), `!slot_in_flight[slot]` holds, and
-                // `quant.launch` populated `plane` earlier on `stream` alongside `ids_slice`/`weights_slice`.
-                let (routes, source) = ([ids_slice, weights_slice], LatentSparkSource::InPlace(plane));
+                // `quant.launch` populated `plane` earlier on `stream` alongside `ids_slice`/`weights_slice`
+                // and the optional `masks`.
                 let ticket = unsafe {
                     match masks {
                         Some(masks) => send_latent_wave_masked(

@@ -3938,7 +3938,7 @@ fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Resu
         }
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            format!("{err:#}").contains("masked wave on a link bootstrapped without mask staging"),
             "unexpected error: {err:#}"
         );
 
@@ -3973,7 +3973,7 @@ fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Resu
         }
         .unwrap_err();
         assert!(
-            format!("{state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            format!("{state_err:#}").contains("masked wave on a link bootstrapped without mask staging"),
             "unexpected error: {state_err:#}"
         );
         let plane0 = planes.slot(0).context("slot 0 plane")?;
@@ -3992,7 +3992,7 @@ fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Resu
         }
         .unwrap_err();
         assert!(
-            format!("{from_state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            format!("{from_state_err:#}").contains("masked wave on a link bootstrapped without mask staging"),
             "unexpected error: {from_state_err:#}"
         );
         let dispatch_state_err = unsafe {
@@ -4014,7 +4014,7 @@ fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Resu
         }
         .unwrap_err();
         assert!(
-            format!("{dispatch_state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            format!("{dispatch_state_err:#}").contains("masked wave on a link bootstrapped without mask staging"),
             "unexpected error: {dispatch_state_err:#}"
         );
 

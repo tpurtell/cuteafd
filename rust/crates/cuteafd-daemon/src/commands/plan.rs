@@ -10918,6 +10918,10 @@ mod tests {
                 cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             );
         }
+        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--layout", "--expert-prefill-on-card", "all"]).unwrap();
+        let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
+        assert_eq!(options(&parsed).unwrap().layout.unwrap().expert_prefill_on_card,
+            cuteafd_core::expert_cache::ExpertPrefillOnCard::All);
 
         // CLI `--kv-decode-reserve-chunk` threads into `LayoutOptions` and rejects zero.
         for chunk in [1_024u64, 4_096, 32_768] {

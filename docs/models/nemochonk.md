@@ -159,7 +159,8 @@ ecology in six languages. No row is recorded user traffic, and the gain of `on` 
 - On 2 Sparks with MTP, `on` starts at the speed of `static` and reaches its own after about 25 seconds of load. An idle
   minute costs nothing. After a change of subject it needs about 15 seconds to adapt.
 - A start takes about 35 seconds instead of 18 (2 Sparks, MTP).
-- Layers with partial residency prefill on the Sparks, in INT8. The card runs only decode and MTP verification for them.
+- Layers with partial residency prefill on the Sparks, in INT8. The card runs only decode and MTP verification for them,
+  unless [`EXPERT_PREFILL_ON_CARD=all`](../options.md) gives it a share of their prefill. No row here was measured with it.
 - Drafting changes no result, on 2 and on 4 Sparks. With `static`, drafting and plain decode gave the same logits in every
   bit in 11 self-test cases and for 10 prompts through the server. With `on`, each step was compared with
   plain decode on the expert map of that step: all 1,260 rows were equal in every bit over 351 rounds and more than 6,000
