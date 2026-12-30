@@ -26,6 +26,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "moonshotai/Kimi-K3", siblings: &["moonshotai/Kimi-K3"], revision: dataset::KIMI_K3_REVISION, config: dataset::KIMI_K3_CONFIG },
     Publication { root: "moonshotai/Kimi-K3.1-Pro", siblings: &["moonshotai/Kimi-K3.1-Pro"], revision: dataset::KIMI_K31_REVISION, config: dataset::KIMI_K31_CONFIG },
     Publication { root: "meta-models/Muse-Spark-Open-816B-A42B", siblings: &["meta-models/Muse-Spark-Open-816B-A42B"], revision: dataset::MUSE_SPARK_REVISION, config: dataset::MUSE_SPARK_CONFIG },
+    Publication { root: dataset::MUSE_GLIMMER_ROOT, siblings: &[dataset::MUSE_GLIMMER_ROOT], revision: dataset::MUSE_GLIMMER_REVISION, config: dataset::MUSE_GLIMMER_CONFIG },
     // Official native NVFP4/MXFP8 release; MiniMax publishes no BF16 master.
     Publication { root: "MiniMaxAI/MiniMax-M3.1-Flash", siblings: &["MiniMaxAI/MiniMax-M3.1-Flash"], revision: dataset::MINIMAX_M3_REVISION, config: dataset::MINIMAX_M3_CONFIG },
     Publication { root: dataset::HY4_ROOT, siblings: &[dataset::HY4_ROOT], revision: dataset::HY4_REVISION, config: dataset::HY4_CONFIG },
@@ -58,6 +59,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     (dataset::QWEN4_MOE_ROOT, &[dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"]),
     ("Qwen/Qwen3.8-27B", &["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"]),
     ("meta-models/Muse-Spark-Open-816B-A42B", &["meta-models/Muse-Spark-Open-816B-A42B"]),
+    (dataset::MUSE_GLIMMER_ROOT, &[dataset::MUSE_GLIMMER_ROOT]),
     (dataset::NEMOCHONK_ROOT, &[dataset::NEMOCHONK_ROOT]),
     ("mistralai/Mistral-Large-4-1T-A52B", &["mistralai/Mistral-Large-4-1T-A52B"]),
     ("MiniMaxAI/MiniMax-M3.1-Flash", &["MiniMaxAI/MiniMax-M3.1-Flash"]),
@@ -494,6 +496,32 @@ mod tests {
         assert_eq!((r.reference_root.as_str(), r.revision.as_str(), r.config.as_str()),
             (root, dataset::MUSE_SPARK_REVISION, dataset::MUSE_SPARK_CONFIG));
         assert!(resolve_in("someone/Muse-Spark-Open-816B-A42B-EXL3", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn muse_glimmer_bf16_and_fitq2_resolve_to_official_f32_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dataset::MUSE_GLIMMER_ROOT;
+        let quant = "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6";
+        // Ancestry fields from the FITQ2-K6 model card at dddc184f6f81.
+        snapshot(tmp.path(), quant, Some("base_model: meta-models/Muse-Glimmer-1.5-30B\nbase_model_relation: quantized"),
+            json!({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fitq","version":"2.0-dev"}}));
+        assert_eq!(official_root(root), Some(root));
+        assert_eq!(official_root(quant), None);
+        assert!(!dataset::same_base_checkpoint("meta-models/Muse-Spark-Open-816B-A42B", root));
+        assert_eq!(lineage_in(quant, None, tmp.path()), [quant, root]);
+        for (id, how) in [(root, "name"), (quant, "base_model")] {
+            let resolved = resolve_in(id, None, tmp.path()).unwrap();
+            assert_eq!(resolved.reference_match, how);
+            assert_eq!((resolved.reference_root.as_str(), resolved.revision.as_str(), resolved.config.as_str()),
+                (root, dataset::MUSE_GLIMMER_REVISION, dataset::MUSE_GLIMMER_CONFIG));
+        }
+        assert!(resolve_in("someone/Muse-Glimmer-1.5-30B-FITQ2-K6", None, tmp.path()).is_err());
+        let drafter = snapshot(tmp.path(), "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+            Some("base_model: meta-models/Muse-Glimmer-1.5-30B"),
+            json!({"architectures":["DFlash2DraftModel"]}));
+        assert!(resolve_in("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", Some(&drafter), tmp.path())
+            .unwrap_err().to_string().contains("drafter checkpoint"));
     }
 
     #[test]
