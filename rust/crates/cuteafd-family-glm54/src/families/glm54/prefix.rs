@@ -189,7 +189,7 @@ impl<'a> Prefix<'a> {
             (host, host_bytes)
         };
         let config = PrefixConfig {
-            entries: args.prefix_cache_entries,
+            entries: args.table_entries(&layout),
             mark_slots: self.slots,
             keep_logits: true,
             min_tokens: args.prefix_cache_min_tokens,

@@ -624,7 +624,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
         let cache = PrefixCache::new(
             layout,
             PrefixConfig {
-                entries: args.prefix_cache_entries,
+                entries: args.table_entries(&layout),
                 mark_slots: slots,
                 keep_logits: true,
                 min_tokens: args.prefix_cache_min_tokens,

@@ -196,7 +196,7 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
         HostCopyEngine::registered_owned(engine.library, family.host_owners()).map(|copy| (config, copy))
     }).transpose()?;
     let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-    let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
+    let config = PrefixConfig { entries: args.table_entries(&layout), mark_slots: family.slots(), keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens };
     let cache = PrefixCache::new(layout, config, host)?;
     tracing::info!(entries, mark_slots = family.slots(), mark_bytes = family.mark_bytes(), page_bytes = layout.page_bytes,

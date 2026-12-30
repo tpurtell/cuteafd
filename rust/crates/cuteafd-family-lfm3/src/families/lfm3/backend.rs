@@ -1367,7 +1367,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
         let conf = PrefixConfig {
-            entries: args.prefix_cache_entries,
+            entries: args.table_entries(&layout),
             mark_slots: self.engine.ranks[0].cache.mark_slots,
             keep_logits: true,
             min_tokens: args.prefix_cache_min_tokens,

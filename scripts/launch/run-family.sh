@@ -4201,7 +4201,10 @@ case $family in
     esac
     host_cache_default=auto
     [[ "$family" != nemochonk ]] || host_cache_default=0
-    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
+    # The plan sizes marks for the automatic number. The server gets only a set one: without it, its table may hold more.
+    prefix_entries_set="$(get PREFIX_CACHE_ENTRIES auto)"
+    [[ "$prefix_entries_set" == auto ]] || family_args+=(--prefix-cache-entries "$effective_prefix_entries")
+    family_args+=(--host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
     # A set mark budget is served and planned as it is; without one the plan below decides.
     release_mark_args mark_args "$(get PREFIX_CACHE_MARK_MIB)"
     family_args+=("${mark_args[@]}")

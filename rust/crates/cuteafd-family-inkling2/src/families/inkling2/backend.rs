@@ -260,7 +260,7 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
         }).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let layout = self.family.layout();
-        let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
+        let cache = PrefixCache::new(layout, PrefixConfig { entries: args.table_entries(&layout),
             mark_slots: bank.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64,
             Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,

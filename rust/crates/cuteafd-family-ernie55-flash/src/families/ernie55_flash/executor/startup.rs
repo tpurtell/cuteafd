@@ -445,7 +445,7 @@ pub fn serving_cache<'a>(
             additional, &future, args.scoring_host_bytes, args.host_cache_headroom_bytes)?;
         Some((config, copy))
     } else { None };
-    let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
+    let cache = PrefixCache::new(layout, PrefixConfig { entries: args.table_entries(&layout),
         min_tokens: args.prefix_cache_min_tokens, mark_slots: admitted.marks, keep_logits: true }, host)?;
     cuteafd_bench::context::set_resolved("host-cache-bytes",
         &cache.host_config().map_or(0, |config| config.bytes).to_string());

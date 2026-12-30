@@ -556,7 +556,7 @@ fn prefix_cache<'e, 'a>(engine: &'e GlmEngine<'a>, args: &PrefixArgs, _concurren
     let layout = family.layout();
     // Arena slots only when snapshots carry a mark (the count admission charged).
     let mark_slots = if layout.mark_bytes > 0 { engine.prefix_mark_slots } else { 0 };
-    let config = PrefixConfig { entries, mark_slots, keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
+    let config = PrefixConfig { entries: args.table_entries(&layout), mark_slots, keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
     let cache = PrefixCache::new(layout, config, host)?;
     tracing::info!(entries, page_bytes = layout.page_bytes, pages = layout.pages, host_bytes,
         rule = ?layout.reuse(), points = ?args.points(), "GLM prefix cache");
