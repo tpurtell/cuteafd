@@ -15,11 +15,17 @@ use super::{
     execution::NemoChonkExecution,
     mtp::{Catchup, Propose},
     prefix::{NemoChonkPrefix, Placement},
-    scheduler::{self, Kept, NemoChonkDraft},
+    scheduler::{self, Execution as _, Kept, NemoChonkDraft},
     serve::{self, ServeArgs},
     startup,
 };
 use crate::shared::{
+    experts::cache::OnlineCacheTelemetry,
+    golden_identity::{
+        self,
+        map_lossless::{self, map_lossless, most_likely, Drafting},
+        Part, Route, Rows, Runner, Tier,
+    },
     prefill_packing::PackingMode,
     prefix::HostCopyEngine,
     qwen::scheduler::{Backend, PrefillSeq},
@@ -91,9 +97,9 @@ pub struct GoldenArgs {
     /// Number of generated tokens per prompt in `--spec-lossless` (default 16; min DRAFTS+2=5).
     #[arg(long, default_value_t = 16)]
     pub spec_steps: usize,
-    /// Prove per-step losslessness on a moving expert map (`EXPERT_SWAP_BOUNDARY=on`, #1520): every
-    /// round pins the map, drafts and verifies a batch, then decodes the kept tokens one row at a time
-    /// on the same map and compares all logit bits; swaps commit between rounds. Uses `--spec-steps`.
+    /// Prove per-step losslessness on a moving expert map (`EXPERT_SWAP_BOUNDARY=on`, #1520) via
+    /// the shared `map_lossless` driver: every prompt runs alone and in groups, pinning the map per
+    /// round while swaps commit between rounds. Uses `--spec-steps`.
     #[arg(long)]
     pub map_lossless: bool,
     /// Prove that a prefill split between card and Sparks (`EXPERT_PREFILL_ON_CARD=all`, `EXPERT_SWAP_BOUNDARY=on`) depends
@@ -176,35 +182,6 @@ struct SpecLosslessReport {
     graph_equals_eager_bitwise: bool,
     batched_c2_bitwise_equal: bool,
     prompts: Vec<SpecPromptReport>,
-}
-
-/// `--map-lossless`, one batch of sequences. `rows_compared` are the kept rows of verify steps, each
-/// equal in every bit to a serial one-row decode on the same map.
-#[derive(Debug, Default, Serialize)]
-struct MapLosslessBatch {
-    prompts: Vec<String>,
-    rounds: usize,
-    widest_verify: usize,
-    drafted: usize,
-    accepted: usize,
-    rows_compared: usize,
-    /// Rounds after which the map had changed.
-    map_changes: usize,
-    /// Control, one round per sequence: the first whose swaps changed the map. Its kept rows are decoded
-    /// again on the changed map from the same trunk state (compared by digest), so only the map differs.
-    control_sequences: usize,
-    control_sequences_different: usize,
-    control_rows: usize,
-    control_rows_different: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct MapLosslessReport {
-    spec_steps: usize,
-    swaps_requested: u64,
-    swaps_committed: u64,
-    swaps_deferred_by_pin: u64,
-    batches: Vec<MapLosslessBatch>,
 }
 
 #[derive(Debug, Serialize)]
@@ -291,7 +268,7 @@ struct GoldenReport {
     memory: MemoryReportSummary,
     prompts: Vec<PromptResult>,
     spec_lossless: Option<SpecLosslessReport>,
-    map_lossless: Option<MapLosslessReport>,
+    map_lossless: Option<golden_identity::Report>,
     map_prefill: Option<MapPrefillReport>,
     cache_exact: Option<CacheExactReport>,
     packed_check: Option<PackedCheckReport>,
@@ -945,240 +922,193 @@ fn load_prompts(path: &Path, filter: Option<&str>) -> Result<Vec<PromptEntry>> {
     Ok(out)
 }
 
-/// One sequence of `--map-lossless` in three copies: drafted and verified in a batch, decoded serially
-/// on the same map, and (control) decoded serially after the swaps that follow the round. The control
-/// ends with the first round whose swaps changed the map: from then on its state is its own.
-struct MapLane {
-    verify: Placement,
-    serial: Placement,
-    control: Option<Placement>,
-    anchor: u32,
-    produced: usize,
+fn map_draft_room(mtp: usize, bms: bool, len: usize) -> usize {
+    if bms {
+        mtp.min(PAGE_ROWS - len % PAGE_ROWS - 1)
+    } else {
+        mtp
+    }
+}
+
+impl Runner for Harness<'_, '_, '_> {
+    type Sequence = Placement;
+
+    fn open(&mut self, slot: usize, capacity: usize) -> Result<Placement> {
+        self.open_cold(slot, capacity)
+    }
+
+    fn prefill(&mut self, _: &mut Placement, _: &[u32], _: usize, _: usize) -> Result<Rows> {
+        anyhow::bail!("NemoChonk --map-lossless uses prefill_drafting")
+    }
+
+    fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
+        self.decode_host(s, false, route == Route::Eager)
+    }
+
+    fn replayed(&self) -> u64 {
+        self.adapter.replayed()
+    }
+
+    fn state(&mut self, s: &Placement) -> Result<Vec<Part>> {
+        Ok(self
+            .trunk_state_digest(s)?
+            .into_iter()
+            .map(|(name, sha256)| Part { name, sha256 })
+            .collect())
+    }
+
+    fn retain_on(&mut self, _: Tier) -> Result<()> {
+        anyhow::bail!("NemoChonk --map-lossless uses no snapshots")
+    }
+
+    fn retain(&mut self, _: &Placement, _: &[u32], _: &[f32]) -> Result<()> {
+        anyhow::bail!("NemoChonk --map-lossless uses no snapshots")
+    }
+
+    fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(Placement, usize, Option<Vec<f32>>)> {
+        anyhow::bail!("NemoChonk --map-lossless uses no snapshots")
+    }
+
+    fn close(&mut self, s: Placement) -> Result<()> {
+        Harness::close(self, s)
+    }
+}
+
+impl Drafting for Harness<'_, '_, '_> {
+    type Draft = Option<u32>;
+
+    fn prefill_drafting(
+        &mut self,
+        s: &mut Placement,
+        draft: &mut Option<u32>,
+        prompt: &[u32],
+    ) -> Result<Vec<f32>> {
+        let last = self.prefill_last_host(s, prompt)?;
+        *draft = Some(most_likely(&last)?);
+        Ok(last)
+    }
+
+    fn draft_room(&self, s: &Placement) -> Result<usize> {
+        Ok(map_draft_room(
+            self.adapter.shape().mtp,
+            self.adapter.bms_pages(),
+            s.len,
+        ))
+    }
+
+    fn draft(
+        &mut self,
+        s: &mut [(&Placement, &mut Option<u32>, usize)],
+    ) -> Result<Vec<Vec<u32>>> {
+        let proposals: Vec<Propose> = s
+            .iter()
+            .filter(|(_, _, depth)| *depth > 0)
+            .map(|(p, anchor, depth)| {
+                Ok(Propose {
+                    slot: p.slot,
+                    frontier: p.len,
+                    anchor: anchor.context("NemoChonk MTP chain without anchor")?,
+                    depth: *depth,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut chains = if proposals.is_empty() {
+            Vec::new()
+        } else {
+            self.adapter.propose_device_raw(&proposals)?
+        }
+        .into_iter();
+        s.iter()
+            .map(|(_, _, depth)| {
+                if *depth > 0 {
+                    chains.next().context("missing MTP chain")
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .collect()
+    }
+
+    fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
+        self.adapter.pump_expert_transfers()?;
+        self.decode_host(s, true, false)
+    }
+
+    fn commit_kept(
+        &mut self,
+        s: &mut [map_lossless::Kept<'_, Placement, Option<u32>>],
+    ) -> Result<()> {
+        let (mut kept, mut catchups) = (Vec::with_capacity(s.len()), Vec::with_capacity(s.len()));
+        let mut first_row = 0;
+        for item in s.iter() {
+            kept.push(Kept {
+                slot: item.sequence.slot,
+                first_row,
+                rows: item.rows.len(),
+                kept: Some(item.keep),
+            });
+            catchups.push(Catchup {
+                slot: item.sequence.slot,
+                start: item.sequence.len,
+                tokens: item.rows[..item.keep].to_vec(),
+                first: first_row,
+            });
+            first_row += item.rows.len();
+        }
+        self.adapter.accept_raw(&kept, &catchups)?;
+        for item in s.iter_mut() {
+            item.sequence.len += item.keep;
+            *item.draft = Some(item.next);
+        }
+        Ok(())
+    }
+
+    fn hold_map(&mut self, hold: bool) -> Result<()> {
+        if hold {
+            return self.adapter.begin_expert_round();
+        }
+        self.adapter.end_expert_round();
+        Ok(())
+    }
+
+    fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
+        if commit {
+            self.adapter.tick_experts()?
+        } else {
+            self.adapter.execution().borrow().online_expert_telemetry()
+        }
+        .context("--map-lossless: this start has no online expert swaps")
+    }
 }
 
 /// Every verify step against serial decode on the same expert map while real swaps commit between the
-/// steps. The copies keep their own GDP state and KV from round to round, so a state left wrong by a
-/// rejected draft shows up in the next round's bits. Rejected rows themselves aren't compared.
+/// steps, via the shared [`map_lossless`] driver (which judges single and grouped runs separately).
 fn run_map_lossless(
     harness: &mut Harness<'_, '_, '_>,
     base_prompts: &[PromptEntry],
     steps: usize,
-) -> Result<MapLosslessReport> {
+) -> Result<golden_identity::Report> {
     let mtp_depth = harness.adapter.shape().mtp;
     let topk = harness.adapter.config().dsa.topk;
-    let prompts = prepare_spec_lossless_suite(base_prompts, mtp_depth, steps, topk)?.prompts;
-    let start = harness
-        .adapter
-        .tick_experts()?
-        .context("--map-lossless: this start has no online expert swaps")?;
-    let mut epoch = start.current_epoch;
-    let mut last = start;
-    let mut batches = Vec::new();
-    // Every prompt alone, then all of them again in batches.
-    let groups = prompts.chunks(1).chain(prompts.chunks(MAP_LOSSLESS_BATCH));
-    for group in groups {
-        let width = group.len();
-        let mut batch = MapLosslessBatch {
-            prompts: group.iter().map(|p| p.id.clone()).collect(),
-            ..Default::default()
-        };
-        let mut lanes = Vec::with_capacity(width);
-        for (i, entry) in group.iter().enumerate() {
-            let cap = entry.input_ids.len() + steps + mtp_depth + PAGE_ROWS;
-            // Every prefill ends with a tick that may commit swaps, and a split prefill computes on the map
-            // (EXPERT_PREFILL_ON_CARD=all, #1645): the three copies need the same one.
-            harness.adapter.begin_expert_round()?;
-            let mut open = |slot| -> Result<(Placement, Vec<f32>)> {
-                let mut p = harness.open_cold(slot, cap)?;
-                let logits = harness.prefill_last_host(&mut p, &entry.input_ids)?;
-                Ok((p, logits))
-            };
-            let (verify, first) = open(i)?;
-            let (serial, same) = open(width + i)?;
-            let (control, also) = open(2 * width + i)?;
-            harness.adapter.end_expert_round();
-            ensure!(
-                logits_bitwise_equal(&first, &same).is_none() && logits_bitwise_equal(&first, &also).is_none(),
-                "map-lossless {}: prefill isn't repeatable, nothing after it can be compared",
-                entry.id
-            );
-            lanes.push(MapLane {
-                verify,
-                serial,
-                control: Some(control),
-                anchor: argmax_f32(&first)?.0,
-                produced: 1,
-            });
-        }
-        while lanes.iter().any(|l| l.produced < steps) {
-            let live: Vec<usize> = (0..width).filter(|&i| lanes[i].produced < steps).collect();
-            for &i in &live {
-                let l = &lanes[i];
-                if let Some(control) = &l.control {
-                    ensure!(
-                        harness.trunk_state_digest(control)? == harness.trunk_state_digest(&l.serial)?,
-                        "map-lossless {} round {}: the control's state differs before any map change",
-                        group[i].id,
-                        batch.rounds
-                    );
-                }
-            }
-            harness.adapter.begin_expert_round()?;
-            let proposals: Vec<Propose> = live
-                .iter()
-                .filter_map(|&i| {
-                    let l = &lanes[i];
-                    let depth = proposal_depth(mtp_depth, steps - l.produced);
-                    (depth > 0).then_some(Propose {
-                        slot: l.verify.slot,
-                        frontier: l.verify.len,
-                        anchor: l.anchor,
-                        depth,
-                    })
-                })
-                .collect();
-            let mut chains = if proposals.is_empty() {
-                Vec::new()
-            } else {
-                harness.adapter.propose_device_raw(&proposals)?
-            }
-            .into_iter();
-            let inputs: Vec<Vec<u32>> = live
-                .iter()
-                .map(|&i| {
-                    let l = &lanes[i];
-                    let mut tokens = vec![l.anchor];
-                    if proposal_depth(mtp_depth, steps - l.produced) > 0 {
-                        tokens.extend(chains.next().context("missing MTP chain")?);
-                    }
-                    Ok(tokens)
-                })
-                .collect::<Result<_>>()?;
-            harness.adapter.pump_expert_transfers()?;
-            let verified = {
-                let mut sequences: Vec<(&mut Placement, &[u32])> = lanes
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(i, _)| live.contains(i))
-                    .zip(&inputs)
-                    .map(|((_, l), t)| (&mut l.verify, t.as_slice()))
-                    .collect();
-                harness.decode_host(&mut sequences, true, false)?
-            };
-            batch.widest_verify = batch.widest_verify.max(verified.len());
-            let (mut kept, mut catchups, mut keeps) = (Vec::new(), Vec::new(), Vec::new());
-            let mut first_row = 0;
-            for (&i, tokens) in live.iter().zip(&inputs) {
-                let mut keep = 1;
-                while keep < tokens.len() && argmax_f32(&verified[first_row + keep - 1])?.0 == tokens[keep] {
-                    keep += 1;
-                }
-                let p = &lanes[i].verify;
-                kept.push(Kept { slot: p.slot, first_row, rows: tokens.len(), kept: Some(keep) });
-                catchups.push(Catchup { slot: p.slot, start: p.len, tokens: tokens[..keep].to_vec(), first: first_row });
-                keeps.push((first_row, keep));
-                batch.drafted += tokens.len() - 1;
-                batch.accepted += keep - 1;
-                first_row += tokens.len();
-            }
-            harness.adapter.accept_raw(&kept, &catchups)?;
-            // Still the pinned map: serial decode of the kept tokens.
-            for ((&i, tokens), &(first_row, keep)) in live.iter().zip(&inputs).zip(&keeps) {
-                lanes[i].verify.len += keep;
-                for (k, &token) in tokens[..keep].iter().enumerate() {
-                    let serial = harness.decode_host(&mut [(&mut lanes[i].serial, &[token])], false, false)?;
-                    if let Some((v, x, y)) = logits_bitwise_equal(&serial[0], &verified[first_row + k]) {
-                        anyhow::bail!(
-                            "MAP-LOSSLESS MISMATCH on {} token {} (round {}, map {epoch}, verify of {} rows) vocab {v}: decode={x} ({:#010x}) vs verify={y} ({:#010x})",
-                            group[i].id,
-                            lanes[i].produced + k,
-                            batch.rounds,
-                            verified.len(),
-                            x.to_bits(),
-                            y.to_bits()
-                        );
-                    }
-                    batch.rows_compared += 1;
-                }
-            }
-            harness.adapter.end_expert_round();
-            last = harness.adapter.tick_experts()?.context("online expert swaps ended")?;
-            ensure!(!last.transport_down, "--map-lossless: the expert pull transport went down");
-            let changed = last.current_epoch != epoch;
-            epoch = last.current_epoch;
-            batch.map_changes += usize::from(changed);
-            for ((&i, tokens), &(first_row, keep)) in live.iter().zip(&inputs).zip(&keeps) {
-                if let Some(mut control) = lanes[i].control.take() {
-                    let mut different = 0;
-                    for (k, &token) in tokens[..keep].iter().enumerate() {
-                        let other = harness.decode_host(&mut [(&mut control, &[token])], false, false)?;
-                        different +=
-                            usize::from(logits_bitwise_equal(&other[0], &verified[first_row + k]).is_some());
-                    }
-                    if changed {
-                        batch.control_sequences += 1;
-                        batch.control_sequences_different += usize::from(different > 0);
-                        batch.control_rows += keep;
-                        batch.control_rows_different += different;
-                        harness.close(control)?;
-                    } else {
-                        ensure!(
-                            different == 0,
-                            "map-lossless {} round {}: {different} rows differ on an unchanged map",
-                            group[i].id,
-                            batch.rounds
-                        );
-                        lanes[i].control = Some(control);
-                    }
-                }
-                lanes[i].anchor = argmax_f32(&verified[first_row + keep - 1])?.0;
-                lanes[i].produced += keep;
-            }
-            batch.rounds += 1;
-        }
-        for l in lanes {
-            harness.close(l.verify)?;
-            harness.close(l.serial)?;
-            if let Some(control) = l.control {
-                harness.close(control)?;
-            }
-        }
-        println!("nemochonk-golden map-lossless [PASS] {}", serde_json::to_string(&batch)?);
-        batches.push(batch);
-    }
-    let report = MapLosslessReport {
-        spec_steps: steps,
-        swaps_requested: last.swaps_requested - start.swaps_requested,
-        swaps_committed: last.swaps_committed - start.swaps_committed,
-        swaps_deferred_by_pin: last.swaps_deferred_by_pin - start.swaps_deferred_by_pin,
-        batches,
-    };
-    let sum = |f: fn(&MapLosslessBatch) -> usize| report.batches.iter().map(f).sum::<usize>();
-    let (drafted, accepted) = (sum(|b| b.drafted), sum(|b| b.accepted));
-    ensure!(
-        0 < accepted && accepted < drafted,
-        "--map-lossless needs kept and rejected drafts: {accepted} of {drafted} accepted"
-    );
-    ensure!(
-        report.swaps_committed > 0 && sum(|b| b.map_changes) > 0 && sum(|b| b.control_sequences_different) > 0,
-        "--map-lossless proves nothing: {} swaps, {} map changes, other bits after the first change in {} of {} sequences",
-        report.swaps_committed,
-        sum(|b| b.map_changes),
-        sum(|b| b.control_sequences_different),
-        sum(|b| b.control_sequences)
-    );
-    println!(
-        "nemochonk-golden map-lossless [PASS]: {} rows equal in every bit over {} rounds, map changed after {}, {} swaps ({} held back by the pin); control, each sequence's first round with a map change decoded again from the same state on the changed map: other bits in {} of {} sequences, {} of {} rows",
-        sum(|b| b.rows_compared),
-        sum(|b| b.rounds),
-        sum(|b| b.map_changes),
-        report.swaps_committed,
-        report.swaps_deferred_by_pin,
-        sum(|b| b.control_sequences_different),
-        sum(|b| b.control_sequences),
-        sum(|b| b.control_rows_different),
-        sum(|b| b.control_rows)
-    );
+    run_map_lossless_with(harness, base_prompts, mtp_depth, steps, topk)
+}
+
+fn run_map_lossless_with<R: Drafting>(
+    runner: &mut R,
+    base_prompts: &[PromptEntry],
+    mtp_depth: usize,
+    steps: usize,
+    sparse_topk: usize,
+) -> Result<golden_identity::Report> {
+    let prompts: Vec<Vec<u32>> =
+        prepare_spec_lossless_suite(base_prompts, mtp_depth, steps, sparse_topk)?
+            .prompts
+            .into_iter()
+            .map(|p| p.input_ids)
+            .collect();
+    let mut report = golden_identity::Report::new("nemochonk-golden");
+    map_lossless(runner, &prompts, steps - 1, MAP_LOSSLESS_BATCH, &mut report)?;
+    report.verdict()?;
     Ok(report)
 }
 
@@ -4110,5 +4040,290 @@ mod tests {
         assert!(!bad.top1_match);
         assert!(bad.kl_nats > 1.0);
         Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CoverageGap {
+        None,
+        NoSwaps,
+        NoChange,
+        Inert,
+        AllKept,
+        NoneKept,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct MapSeq {
+        fold: u64,
+        rows: Vec<u32>,
+        capacity: usize,
+    }
+
+    struct MapHost {
+        gap: CoverageGap,
+        /// `Some(true)`: inject the gap only in grouped runs; `Some(false)`: only in single runs.
+        only_grouped: Option<bool>,
+        map: u64,
+        telemetry: OnlineCacheTelemetry,
+        held: bool,
+        ticks: usize,
+        drafts: usize,
+        open: usize,
+        opened: usize,
+        verified: Vec<MapSeq>,
+    }
+
+    impl MapHost {
+        const VOCAB: u64 = 11;
+
+        fn new(gap: CoverageGap, only_grouped: Option<bool>) -> Self {
+            Self {
+                gap,
+                only_grouped,
+                map: 1,
+                telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() },
+                held: false,
+                ticks: 0,
+                drafts: 0,
+                open: 0,
+                opened: 0,
+                verified: Vec::new(),
+            }
+        }
+
+        fn mix(a: u64, b: u64) -> u64 {
+            (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .rotate_left(23)
+                .wrapping_mul(0x100_0000_01b3)
+        }
+
+        /// The 10 single runs open 30 sequences (3 copies per prompt); grouped runs follow.
+        fn has(&self, gap: CoverageGap) -> bool {
+            self.gap == gap
+                && self
+                    .only_grouped
+                    .is_none_or(|grouped| grouped == (self.opened > 3 * SPEC_QUALIFICATION_CASES))
+        }
+
+        fn row(&self, s: &mut MapSeq, token: u32) -> Vec<f32> {
+            let map = if self.has(CoverageGap::Inert) { 0 } else { self.map };
+            s.fold = Self::mix(Self::mix(s.fold, u64::from(token)), map);
+            s.rows.push(token);
+            assert!(s.rows.len() <= s.capacity, "rows past capacity");
+            (0..Self::VOCAB)
+                .map(|n| (Self::mix(s.fold, n) % 1009) as f32)
+                .collect()
+        }
+
+        fn tick(&mut self) {
+            self.ticks += 1;
+            if self.has(CoverageGap::NoSwaps) || self.ticks % 7 != 0 {
+                return;
+            }
+            if self.held {
+                self.telemetry.swaps_deferred_by_pin += 1;
+                self.ticks -= 1;
+                return;
+            }
+            self.telemetry.swaps_committed += 1;
+            if !self.has(CoverageGap::NoChange) {
+                self.map += 1;
+                self.telemetry.current_epoch += 1;
+            }
+        }
+    }
+
+    impl Runner for MapHost {
+        type Sequence = MapSeq;
+
+        fn open(&mut self, _: usize, capacity: usize) -> Result<MapSeq> {
+            self.open += 1;
+            self.opened += 1;
+            Ok(MapSeq { capacity, ..Default::default() })
+        }
+
+        fn prefill(&mut self, _: &mut MapSeq, _: &[u32], _: usize, _: usize) -> Result<Rows> {
+            anyhow::bail!("no plain prefill")
+        }
+
+        fn step(&mut self, s: &mut [(&mut MapSeq, &[u32])], route: Route) -> Result<Rows> {
+            assert!(route == Route::Served && s.len() == 1 && s[0].1.len() == 1);
+            let row = self.row(s[0].0, s[0].1[0]);
+            self.tick();
+            Ok(vec![row])
+        }
+
+        fn replayed(&self) -> u64 {
+            0
+        }
+
+        fn state(&mut self, s: &MapSeq) -> Result<Vec<Part>> {
+            Ok(vec![
+                Part { name: "fold".into(), sha256: s.fold.to_string() },
+                Part { name: "len".into(), sha256: s.rows.len().to_string() },
+            ])
+        }
+
+        fn retain_on(&mut self, _: Tier) -> Result<()> {
+            anyhow::bail!("no snapshots")
+        }
+
+        fn retain(&mut self, _: &MapSeq, _: &[u32], _: &[f32]) -> Result<()> {
+            anyhow::bail!("no snapshots")
+        }
+
+        fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(MapSeq, usize, Option<Vec<f32>>)> {
+            anyhow::bail!("no snapshots")
+        }
+
+        fn close(&mut self, _: MapSeq) -> Result<()> {
+            self.open -= 1;
+            Ok(())
+        }
+    }
+
+    impl Drafting for MapHost {
+        type Draft = Option<u32>;
+
+        fn prefill_drafting(&mut self, s: &mut MapSeq, draft: &mut Option<u32>, prompt: &[u32]) -> Result<Vec<f32>> {
+            let last = prompt
+                .iter()
+                .map(|&token| self.row(s, token))
+                .last()
+                .context("empty prompt")?;
+            *draft = Some(most_likely(&last)?);
+            self.tick();
+            Ok(last)
+        }
+
+        fn draft_room(&self, _: &MapSeq) -> Result<usize> {
+            Ok(SPEC_QUALIFICATION_MTP_DEPTH)
+        }
+
+        fn draft(&mut self, s: &mut [(&MapSeq, &mut Option<u32>, usize)]) -> Result<Vec<Vec<u32>>> {
+            assert!(self.held, "drafting on unheld map");
+            let mut out = Vec::with_capacity(s.len());
+            for (seq, anchor, depth) in s {
+                let mut ahead = (*seq).clone();
+                ahead.capacity += *depth;
+                let mut next = anchor.context("missing anchor")?;
+                let right = if self.has(CoverageGap::AllKept) {
+                    *depth
+                } else if self.has(CoverageGap::NoneKept) {
+                    0
+                } else {
+                    self.drafts % (SPEC_QUALIFICATION_MTP_DEPTH + 1)
+                };
+                let mut tokens = Vec::with_capacity(*depth);
+                for at in 0..*depth {
+                    next = most_likely(&self.row(&mut ahead, next))?;
+                    tokens.push(if at < right { next } else { (next + 1) % Self::VOCAB as u32 });
+                }
+                self.drafts += 1;
+                out.push(tokens);
+            }
+            Ok(out)
+        }
+
+        fn verify(&mut self, s: &mut [(&mut MapSeq, &[u32])]) -> Result<Rows> {
+            assert!(self.held, "verifying on unheld map");
+            self.verified = s.iter().map(|(seq, _)| (**seq).clone()).collect();
+            let mut out = Rows::new();
+            for (seq, tokens) in s.iter_mut() {
+                out.extend(tokens.iter().map(|&token| self.row(seq, token)));
+            }
+            Ok(out)
+        }
+
+        fn commit_kept(&mut self, s: &mut [map_lossless::Kept<'_, MapSeq, Option<u32>>]) -> Result<()> {
+            for (item, before) in s.iter_mut().zip(std::mem::take(&mut self.verified)) {
+                *item.sequence = before;
+                for &token in &item.rows[..item.keep] {
+                    self.row(item.sequence, token);
+                }
+                *item.draft = Some(item.next);
+            }
+            self.tick();
+            Ok(())
+        }
+
+        fn hold_map(&mut self, hold: bool) -> Result<()> {
+            assert_ne!(self.held, hold, "nested hold_map");
+            self.held = hold;
+            Ok(())
+        }
+
+        fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
+            if commit {
+                self.tick();
+            }
+            Ok(self.telemetry)
+        }
+    }
+
+    #[test]
+    fn map_lossless_judges_single_and_grouped_coverage_separately() -> Result<()> {
+        let base = valid_base_prompts();
+        // Full 10-prompt suite passes cleanly when both single and grouped runs cover all events.
+        let mut healthy = MapHost::new(CoverageGap::None, None);
+        let report = run_map_lossless_with(&mut healthy, &base, SPEC_QUALIFICATION_MTP_DEPTH, 16, 2048)?;
+        // 10 single runs + single coverage + 3 grouped runs (4 + 4 + 2) + grouped coverage = 15 checks.
+        assert_eq!((report.checks.len(), healthy.open, healthy.held), (15, 0, false));
+        assert!(report.checks.iter().all(|c| c.gated && c.pass));
+        assert!(report.checks[10].name.starts_with("the single runs had something to find"));
+        assert!(report.checks[10].name.contains("150 kept rows"));
+        assert!(report.checks[10].name.contains("rounds of up to 4 rows"));
+        assert!(report.checks[14].name.starts_with("the grouped runs had something to find"));
+        assert!(report.checks[14].name.contains("150 kept rows"));
+        assert!(report.checks[14].name.contains("rounds of up to 16 rows"));
+
+        // Minimum qualification steps=5 decodes 4 rows behind each prompt and still reaches full depth=3.
+        let mut min_steps = MapHost::new(CoverageGap::None, None);
+        let min_report = run_map_lossless_with(
+            &mut min_steps,
+            &base,
+            SPEC_QUALIFICATION_MTP_DEPTH,
+            SPEC_MIN_QUALIFICATION_STEPS,
+            2048,
+        )?;
+        assert!(min_report.checks[10].name.contains("40 kept rows") && min_report.checks[10].name.contains("rounds of up to 4 rows"));
+        assert!(min_report.checks[14].name.contains("40 kept rows") && min_report.checks[14].name.contains("rounds of up to 16 rows"));
+
+        // Single and grouped runs together cover every event, yet one kind alone is missing one:
+        // NemoChonk's old aggregate check would pass all 10 cases, while the shared driver fails each.
+        for gap in [
+            CoverageGap::NoSwaps,
+            CoverageGap::NoChange,
+            CoverageGap::Inert,
+            CoverageGap::AllKept,
+            CoverageGap::NoneKept,
+        ] {
+            for (only_grouped, expected_kind) in [(false, "the single runs"), (true, "the grouped runs")] {
+                let mut host = MapHost::new(gap, Some(only_grouped));
+                let err = run_map_lossless_with(&mut host, &base, SPEC_QUALIFICATION_MTP_DEPTH, 16, 2048)
+                    .expect_err(&format!("{gap:?} missing in {expected_kind} must fail"));
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(&format!("{expected_kind} had something to find")),
+                    "{gap:?} in {expected_kind}: unexpected error {msg}"
+                );
+                assert_eq!((host.open, host.held), (0, false), "{gap:?} in {expected_kind} leaked state");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn map_draft_room_clamps_to_bms_page_boundary() {
+        for len in [0, 1, 60, 61, 62, 63, 64, 127] {
+            assert_eq!(map_draft_room(3, false, len), 3);
+        }
+        assert_eq!(map_draft_room(3, true, 0), 3);
+        assert_eq!(map_draft_room(3, true, 60), 3);
+        assert_eq!(map_draft_room(3, true, 61), 2);
+        assert_eq!(map_draft_room(3, true, 62), 1);
+        assert_eq!(map_draft_room(3, true, 63), 0);
+        assert_eq!(map_draft_room(3, true, 64), 3);
+        assert_eq!(map_draft_room(3, true, 127), 0);
     }
 }
