@@ -65,6 +65,9 @@ pub const MUSE_GLIMMER_MANIFEST_SHA256: &str = "3796ceeb44bbe50f60b43e593d656eb7
 pub const NEMOCHONK_REVISION: &str = "66b91261e0ecf8ca6fd70165ef5657596fb8e43e";
 pub const NEMOCHONK_CONFIG: &str = "nemochonk-flash-v2_20261222_own-text-mxfp4-f32";
 pub const NEMOCHONK_MANIFEST_SHA256: &str = "1f1132ec0570ea5ef0671c01ffc2071392fa418543a94eae3972625d359f4931";
+pub const NEMOCHONK_NANO_REVISION: &str = "e6414089b5373c2cecf4fa58aa7a637b5831d686";
+pub const NEMOCHONK_NANO_CONFIG: &str = "nemochonk-nano-v2_20261230_own-text-mxfp4-f32";
+pub const NEMOCHONK_NANO_MANIFEST_SHA256: &str = "e788eaba28a82555d3f3ab710e2863aae22ab1a32de93782b81652d0a029e9c7";
 pub const GLM54_REVISION: &str = "662d576afa625bb1ba822b8bc27114dcfa8a429b";
 pub const GLM54_CONFIG: &str = "glm54-v2_20261224_own-text-bf16-f32";
 pub const GLM54_MANIFEST_SHA256: &str = "298ed90913f1c8c447718de1982261391701dd6aaf41864aa9da3c03dce7a9fa";
@@ -424,6 +427,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
         (MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG) => Some(MUSE_GLIMMER_MANIFEST_SHA256),
         (NEMOCHONK_REVISION, NEMOCHONK_CONFIG) => Some(NEMOCHONK_MANIFEST_SHA256),
+        (NEMOCHONK_NANO_REVISION, NEMOCHONK_NANO_CONFIG) => Some(NEMOCHONK_NANO_MANIFEST_SHA256),
         (GLM54_REVISION, GLM54_CONFIG) => Some(GLM54_MANIFEST_SHA256),
         (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG) => Some(MISTRAL_LARGE4_MANIFEST_SHA256),
         (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG) => Some(MINIMAX_M3_MANIFEST_SHA256),
@@ -3840,22 +3844,34 @@ mod tests {
     #[test]
     #[ignore = "requires the locally staged NemoChonk Flash reference"]
     fn prepared_nemochonk_reference() {
-        let root = PathBuf::from(std::env::var_os("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG").unwrap());
+        check_prepared_nemochonk("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG",
+            (NEMOCHONK_REVISION, NEMOCHONK_CONFIG, NEMOCHONK_MANIFEST_SHA256), 38, [13900, 13722]);
+    }
+
+    #[test]
+    #[ignore = "requires the locally staged NemoChonk Nano reference"]
+    fn prepared_nemochonk_nano_reference() {
+        check_prepared_nemochonk("CUTEAFD_NEMOCHONK_NANO_REFERENCE_CONFIG",
+            (NEMOCHONK_NANO_REVISION, NEMOCHONK_NANO_CONFIG, NEMOCHONK_NANO_MANIFEST_SHA256), 32, [10982, 10693]);
+    }
+
+    fn check_prepared_nemochonk(variable: &str, (revision, config, sha256): (&str, &str, &str), half: usize, generated: [usize; 2]) {
+        let root = PathBuf::from(std::env::var_os(variable).unwrap());
         let bytes = std::fs::read(root.join("manifest.json")).unwrap();
-        assert_eq!(digest(&bytes), NEMOCHONK_MANIFEST_SHA256);
-        assert_eq!(pinned_manifest_sha256(REPOSITORY, NEMOCHONK_REVISION, NEMOCHONK_CONFIG), Some(NEMOCHONK_MANIFEST_SHA256));
+        assert_eq!(digest(&bytes), sha256);
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, revision, config), Some(sha256));
         let manifest: Value = serde_json::from_slice(&bytes).unwrap();
         let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
         let reference = load(&root, &manifest).unwrap();
-        assert_eq!(reference.windows.len(), 76);
+        assert_eq!(reference.windows.len(), 2 * half);
         assert_eq!(quick_windows(&reference).unwrap().len(), 8);
-        for (shape, expected) in [("decode", 13900), ("prefill", 13722)] {
+        for (shape, expected) in ["decode", "prefill"].into_iter().zip(generated) {
             let windows = standard_windows(&reference, shape, true).unwrap();
-            assert_eq!(windows.len(), 38);
-            let generated = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
+            assert_eq!(windows.len(), half);
+            let rows = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
                 .filter(|role| *role == "gen").count();
-            assert_eq!(generated, expected);
+            assert_eq!(rows, expected);
         }
         for field in ["source_pin/shape_invariant_sha256", "gates/arithmetic/torch_matmul_tf32",
             "snapshot_identity/tokenizer_kind", "official_forward/passed", "harness_commit"] {
@@ -3863,6 +3879,11 @@ mod tests {
             *broken.pointer_mut(&format!("/reference_provenance/{field}")).unwrap() = Value::Null;
             assert!(qualification_label(&broken, &manifest).is_err(), "{field}");
         }
+        // One checkpoint's evidence must not pass for the other.
+        let mut other = manifest.clone();
+        let root_id = if manifest["checkpoint"] == NEMOCHONK_ROOT { NEMOCHONK_NANO_ROOT } else { NEMOCHONK_ROOT };
+        other["root_checkpoint"]["id"] = json!(root_id);
+        assert!(qualification_label(&qualification, &other).is_err());
     }
 
     #[test]
@@ -4469,6 +4490,7 @@ mod tests {
             (KIMI_K3_REVISION, KIMI_K3_CONFIG),
             (KIMI_K31_REVISION, KIMI_K31_CONFIG),
             (NEMOCHONK_REVISION, NEMOCHONK_CONFIG),
+            (NEMOCHONK_NANO_REVISION, NEMOCHONK_NANO_CONFIG),
             (GLM54_REVISION, GLM54_CONFIG),
             (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MUSE_GLIMMER_REVISION, MUSE_GLIMMER_CONFIG),
             (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),

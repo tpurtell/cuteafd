@@ -18,6 +18,11 @@ Quantized packages use `tekken.json` too, even with a `tokenizer.json` and a cha
 A coordinator build must include the Nano SM120 programs and the
 `fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
 
+The Standard-v2 fidelity reference is `nemochonk-nano-v2_20261230_own-text-mxfp4-f32` in
+`wrldsuksgo2mars/cuteafd-fidelity` at `e6414089b5373c2cecf4fa58aa7a637b5831d686`: own text from the original
+MXFP4 checkpoint, logits from PyTorch at F32. The engine with the original checkpoint on one RTX card, scored
+on 2026-12-30, agreed with it on 97.98% (decode) and 98.09% (prefill) of the answer rows, with a KL of 0.004.
+
 ## Flash
 
 The [min](../../examples/configs/nemochonk-flash-mxfp4-min.config) and

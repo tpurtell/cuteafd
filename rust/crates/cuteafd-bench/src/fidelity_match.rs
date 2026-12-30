@@ -37,6 +37,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: dataset::INKLING2_MINI_ROOT, siblings: &[dataset::INKLING2_MINI_ROOT], revision: dataset::INKLING2_MINI_REVISION, config: dataset::INKLING2_MINI_CONFIG },
     Publication { root: "thinkingmachines/Inkling-2-Small-MXFP8", siblings: &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"], revision: dataset::INKLING2_REVISION, config: dataset::INKLING2_CONFIG },
     Publication { root: dataset::NEMOCHONK_ROOT, siblings: &[dataset::NEMOCHONK_ROOT], revision: dataset::NEMOCHONK_REVISION, config: dataset::NEMOCHONK_CONFIG },
+    Publication { root: dataset::NEMOCHONK_NANO_ROOT, siblings: &[dataset::NEMOCHONK_NANO_ROOT], revision: dataset::NEMOCHONK_NANO_REVISION, config: dataset::NEMOCHONK_NANO_CONFIG },
     Publication { root: dataset::GLM54_ROOT, siblings: &[dataset::GLM54_ROOT, "zai-org/GLM-5.4"], revision: dataset::GLM54_REVISION, config: dataset::GLM54_CONFIG },
     // Official FP8 block-128 release; Mistral publishes no BF16 master.
     Publication { root: "mistralai/Mistral-Large-4-1T-A52B", siblings: &["mistralai/Mistral-Large-4-1T-A52B"], revision: dataset::MISTRAL_LARGE4_REVISION, config: dataset::MISTRAL_LARGE4_CONFIG },
@@ -61,6 +62,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("meta-models/Muse-Spark-Open-816B-A42B", &["meta-models/Muse-Spark-Open-816B-A42B"]),
     (dataset::MUSE_GLIMMER_ROOT, &[dataset::MUSE_GLIMMER_ROOT]),
     (dataset::NEMOCHONK_ROOT, &[dataset::NEMOCHONK_ROOT]),
+    (dataset::NEMOCHONK_NANO_ROOT, &[dataset::NEMOCHONK_NANO_ROOT]),
     ("mistralai/Mistral-Large-4-1T-A52B", &["mistralai/Mistral-Large-4-1T-A52B"]),
     ("MiniMaxAI/MiniMax-M3.1-Flash", &["MiniMaxAI/MiniMax-M3.1-Flash"]),
     ("moonshotai/Kimi-K3.1-Pro", &["moonshotai/Kimi-K3.1-Pro"]),
@@ -549,7 +551,11 @@ mod tests {
             json!({"quantization_config":{"quant_method":"fitq","version":"2.0-dev"}}));
         assert_eq!(official_root(root), Some(root));
         assert_eq!(official_root(quant), None);
-        assert_eq!(official_root("mistralai/NemoChonk-Nano-95B-A7B-Preview"), None);
+        let nano = dataset::NEMOCHONK_NANO_ROOT;
+        assert_eq!(official_root(nano), Some(nano));
+        let resolved = resolve_in(nano, None, tmp.path()).unwrap();
+        assert_eq!((resolved.reference_root.as_str(), resolved.revision.as_str(), resolved.config.as_str()),
+            (nano, dataset::NEMOCHONK_NANO_REVISION, dataset::NEMOCHONK_NANO_CONFIG));
         assert_eq!(lineage_in(quant, None, tmp.path()), [quant, root]);
         for (id, how) in [(root, "name"), (quant, "base_model")] {
             let resolved = resolve_in(id, None, tmp.path()).unwrap();
