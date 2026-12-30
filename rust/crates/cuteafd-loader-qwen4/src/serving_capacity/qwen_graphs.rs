@@ -420,7 +420,7 @@ impl Qwen4MoeHeadsGraphInputs {
         decode_rows: QWEN_DECODE_ROWS,
         drafts: true,
         max_context_tokens: QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_CONTEXT,
-        decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+        decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
     };
 }
 
@@ -446,7 +446,11 @@ const fn heads_exact_row_shape(rows: usize, anchors: usize) -> usize {
 ///   `4` (`64, 128, 256, 512`) from `16,385` onward (including `32K` and `1M`).
 /// - Custom `KV_DECODE_RESERVE_CHUNK` shifts the short-stride ceiling directly (including
 ///   `KvReserve::target_rows`'s half-chunk tail absorption `lifetime - target < chunk / 2`),
-///   capped at `131,072 / 64 = 2,048` pages (`6` rungs) by [`decode_allocation_units`].
+///   capped at `131,072` tokens (`2,048` pages -> `6` rungs) by [`decode_allocation_units`].
+/// - For `decode_rows <= 128` (in fact `< QWEN_UNIT_ROWS - 1`), any short-step top-up base
+///   `floor256(short + step - 1)` is `<= short = min(ctx - 1, 2050)`, so the reachable short
+///   extent collapses to
+///   `min(max(floor256(short + chunk), short + step) + (chunk / 2).saturating_sub(1), ctx, 131_072)`.
 ///
 /// Returns `0` when `decode_reserve_chunk == 0` or `decode_rows == 0` (invalid config).
 pub const fn qwen4_moe_heads_short_stride_rungs(
@@ -457,62 +461,24 @@ pub const fn qwen4_moe_heads_short_stride_rungs(
     if decode_reserve_chunk == 0 || decode_rows == 0 {
         return 0;
     }
-    let step = decode_rows as u64;
-    let max_short_committed = if max_context_tokens <= 1 {
-        0
-    } else if max_context_tokens - 1 < QWEN4_MOE_DENSE_CONTEXT_TOKENS - 1 {
-        max_context_tokens - 1
-    } else {
-        QWEN4_MOE_DENSE_CONTEXT_TOKENS - 1
-    };
+    let short_cap = QWEN4_MOE_DENSE_CONTEXT_TOKENS - 1;
+    let ctx_short = max_context_tokens.saturating_sub(1);
+    let short = if ctx_short < short_cap { ctx_short } else { short_cap };
     let unit_rows = QWEN_UNIT_ROWS as u64;
-    let unit_pages = QWEN_UNIT_PAGES as u64;
-    let need = {
-        let raw = max_short_committed.saturating_add(step);
-        if raw < max_context_tokens { raw } else { max_context_tokens }
-    };
-    // A short-step top-up at `held * unit_rows = top_up_base < need` can only occur if
-    // minimum admission (`prompt = 1`) does not already reserve past `top_up_base`.
-    let top_up_base = need.saturating_sub(1) / unit_rows * unit_rows;
-    let min_adm_raw = 1u64.saturating_add(decode_reserve_chunk) / unit_rows * unit_rows;
-    let min_adm_need = {
-        let raw = 1u64.saturating_add(step);
-        if raw < max_context_tokens { raw } else { max_context_tokens }
-    };
-    let min_adm = if min_adm_raw > min_adm_need { min_adm_raw } else { min_adm_need };
-    let max_base = if min_adm <= top_up_base && top_up_base > max_short_committed {
-        top_up_base
+    let chunk_target = short.saturating_add(decode_reserve_chunk) / unit_rows * unit_rows;
+    let step_target = short.saturating_add(decode_rows as u64);
+    let target = if chunk_target > step_target { chunk_target } else { step_target };
+    let with_tail = target.saturating_add((decode_reserve_chunk / 2).saturating_sub(1));
+    let capped = if with_tail < max_context_tokens { with_tail } else { max_context_tokens };
+    let rows = if capped < QWEN_DECODE_ALLOCATION_FLOOR_TOKENS {
+        capped
     } else {
-        max_short_committed
+        QWEN_DECODE_ALLOCATION_FLOOR_TOKENS
     };
-    let target_raw = max_base.saturating_add(decode_reserve_chunk) / unit_rows * unit_rows;
-    let max_target = if target_raw > need { target_raw } else { need };
-    // `KvReserve::target_rows` absorbs any remaining tail strictly below `chunk / 2` tokens.
-    let tail = (decode_reserve_chunk / 2).saturating_sub(1);
-    let with_tail = max_target.saturating_add(tail);
-    let max_short_rows = if with_tail < max_context_tokens {
-        with_tail
-    } else {
-        max_context_tokens
-    };
-    let max_units = {
-        let units = max_short_rows.div_ceil(unit_rows);
-        if units == 0 { 1 } else { units }
-    };
-    let raw_pages = max_units.saturating_mul(unit_pages);
-    let floor_cap_pages = QWEN_DECODE_ALLOCATION_FLOOR_TOKENS / QWEN4_MOE_PAGE_ROWS;
-    let max_pages = if raw_pages < floor_cap_pages {
-        raw_pages
-    } else {
-        floor_cap_pages
-    };
-    let mut stride = QWEN_MIN_PAGE_STRIDE as u64;
+    let mut limit = QWEN_MIN_PAGE_STRIDE as u64 * QWEN4_MOE_PAGE_ROWS;
     let mut rungs = 1usize;
-    while stride < max_pages {
-        match stride.checked_mul(2) {
-            Some(next) => stride = next,
-            None => break,
-        }
+    while limit < rows {
+        limit *= 2;
         rungs += 1;
     }
     rungs
@@ -611,7 +577,7 @@ pub fn qwen4_moe_heads_exact_unqualified_warning(
     {
         return None;
     }
-    let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
+    let default_chunk = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
     let cell = if inputs.decode_reserve_chunk == default_chunk {
         format!(
             "2xRTX/heads/exact/C={}/ctx={}/drafts={}",
@@ -979,7 +945,7 @@ mod owner_graph_tests {
 
     #[test]
     fn qwen4_moe_heads_exact_reserve_scales_with_concurrency_context_and_drafts() -> anyhow::Result<()> {
-        let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
+        let default_chunk = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
         let inputs_with_chunk = |sequences, drafts, max_context_tokens, decode_reserve_chunk| {
             Qwen4MoeHeadsGraphInputs {
                 sequences,
@@ -1026,16 +992,25 @@ mod owner_graph_tests {
                 "default chunk=16384 ctx={ctx}"
             );
         }
-        // Custom `KV_DECODE_RESERVE_CHUNK` values at 1M context (including half-chunk tail
-        // transitions `1533 -> 1534` and `20480 -> 20736`, and the 131K floor cap at 6 rungs).
+        // Custom `KV_DECODE_RESERVE_CHUNK` values at 1M context (including sub-page chunks
+        // `1, 2, 3, 255`, 256-row rounding boundary `1533 -> 1534`, exact half-chunk tail
+        // boundary `4098 / 4099 -> 4100` where `floor256(2050 + 4098) + 2048 = 8192` vs
+        // `+ 2049 = 8193` separates `(chunk / 2) - 1` from `chunk / 2`, `20480 -> 20736`,
+        // and the 131K floor cap at 6 rungs).
         for (chunk, exp_short) in [
             (1u64, 1usize),
+            (2, 1),
+            (3, 1),
+            (255, 1),
             (256, 1),
             (1_024, 1),
             (1_533, 1),
             (1_534, 2),
             (2_048, 2),
             (4_096, 2),
+            (4_098, 2),
+            (4_099, 2),
+            (4_100, 3),
             (8_192, 3),
             (16_384, 4),
             (20_480, 4),

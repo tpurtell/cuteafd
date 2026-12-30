@@ -7003,7 +7003,7 @@ mod tests {
             exchange_f32: false,
             attention_placement: "auto".into(),
             context_tokens: Some(262144),
-            kv_decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+            kv_decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             prefill_rows: 0, expert_usage: Some(false),
             prefill_waves: 0, prefill_span_rows: 0, decode_lanes: None,
             decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO, draft_length: None,
@@ -10761,7 +10761,7 @@ mod tests {
             assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, expected);
             assert_eq!(
                 opts.layout.as_ref().unwrap().kv_decode_reserve_chunk,
-                cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+                cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             );
         }
 

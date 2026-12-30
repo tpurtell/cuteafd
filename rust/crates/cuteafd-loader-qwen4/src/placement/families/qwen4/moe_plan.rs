@@ -122,7 +122,7 @@ fn is_default_attention_placement(attention: &AttentionPlacement) -> bool {
 }
 
 fn default_decode_reserve_chunk() -> u64 {
-    cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64
+    cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64
 }
 
 fn is_default_decode_reserve_chunk(chunk: &u64) -> bool {

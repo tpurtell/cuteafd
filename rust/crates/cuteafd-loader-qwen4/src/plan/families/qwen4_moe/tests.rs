@@ -521,7 +521,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
                 host_cache_bytes: Some(0),
                 mount_mode: crate::placement::families::qwen4::moe_plan::MountMode::DirectMount,
                 kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
-                decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+                decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             };
             let moe_budgets = || {
                 use cuteafd_loader_placement::placement::planner::{Baseline, Budget, Device, Domain, Location, Phase};

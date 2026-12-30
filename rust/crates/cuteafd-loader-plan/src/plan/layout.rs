@@ -766,7 +766,7 @@ impl Default for LayoutOptions {
             mimo_drafter_disabled: false,
             mimo_expert_manifest: None,
             context_tokens: 0,
-            kv_decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+            kv_decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             native_mtp_layers: 3,
             minimax_kv: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
             dense_qwen_kv: cuteafd_core::GqaRowServingLayout::I8,

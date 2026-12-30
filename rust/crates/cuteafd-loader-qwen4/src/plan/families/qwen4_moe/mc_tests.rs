@@ -1400,7 +1400,7 @@ fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyho
             host_cache_bytes: None,
             mount_mode: Default::default(),
             kv_format: GqaRowServingLayout::Fp8,
-            decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+            decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
         };
         let make_budgets = || {
             vec![

@@ -3554,10 +3554,18 @@ pub(super) mod tests {
         };
 
         // 1. Verify short-stride count derived from real `KvReserve` matches
-        //    `qwen4_moe_heads_short_stride_rungs` across context and chunk boundaries.
-        let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK;
-        for max_context in [2_051usize, 4_096, 4_097, 8_192, 16_384, 16_385, 32_768, 65_536, 131_072, 1_048_576] {
-            for chunk in [256usize, 1_024, 1_533, 1_534, 2_048, 4_096, 8_192, default_chunk, 24_576, 32_768, 65_536, 262_144] {
+        //    `qwen4_moe_heads_short_stride_rungs` across context and chunk boundaries
+        //    (including `chunk = 1, 2, 3, 255` and `4098 / 4099 / 4100`, where `4098` at
+        //    large context specifically distinguishes `(chunk / 2) - 1` from `chunk / 2`).
+        let default_chunk = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK;
+        for max_context in [
+            2usize, 256, 2_050, 2_051, 4_096, 4_097, 8_192, 16_384, 16_385, 32_768, 65_536, 131_072,
+            1_048_576,
+        ] {
+            for chunk in [
+                1usize, 2, 3, 255, 256, 1_024, 1_533, 1_534, 2_048, 4_096, 4_098, 4_099, 4_100,
+                8_192, default_chunk, 24_576, 32_768, 65_536, 262_144,
+            ] {
                 let geometries = derive_stride_geometries(max_context, chunk);
                 let real_short = geometries.iter().filter(|&&(long, _, _)| !long).count();
                 let planned_short = qwen4_moe_heads_short_stride_rungs(
@@ -3586,6 +3594,8 @@ pub(super) mod tests {
                 (32_768, 1_024),
                 (32_768, 2_048),
                 (32_768, 4_096),
+                (1_048_576, 4_098),
+                (1_048_576, 4_100),
                 (65_536, 32_768),
                 (1_048_576, 65_536),
                 (1_048_576, 262_144),
@@ -3720,7 +3730,7 @@ pub(super) mod tests {
             ]
         };
 
-        let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
+        let default_chunk = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
             for (sequences, ctx, chunk, mtp, exp_mib) in [
                 (8u32, 4_096u64, default_chunk, false, [372u64, 362]),

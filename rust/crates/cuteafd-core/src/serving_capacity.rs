@@ -75,11 +75,6 @@ pub fn default_prefill_unit_rows() -> u64 {
 /// Common layout-sizing target; the admitted pool can grow into remaining memory.
 pub const DEFAULT_GPU_KV_TOKENS: u64 = 2 << 20;
 
-/// Default `--kv-decode-reserve-chunk` / `KV_DECODE_RESERVE_CHUNK` (tokens), shared by
-/// `cuteafd-engine::reserve::KvReserve`, offline planning, and Qwen4 MoE heads exact-row
-/// decode-graph reserve sizing.
-pub const DEFAULT_KV_DECODE_RESERVE_CHUNK: usize = 16_384;
-
 /// Literal registry shared with the launcher's logical GPU profile resolver.
 pub const SMALL_CARD_CONCURRENCY_THRESHOLD_BYTES: u64 = 34359738368;
 pub const SMALL_CARD_DEFAULT_CONCURRENCY: u64 = 8;

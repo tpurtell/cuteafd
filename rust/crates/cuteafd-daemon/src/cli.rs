@@ -711,7 +711,7 @@ pub(crate) struct PlanArgs {
     #[arg(
         long,
         env = "CUTEAFD_KV_DECODE_RESERVE_CHUNK",
-        default_value_t = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+        default_value_t = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub(crate) kv_decode_reserve_chunk: u64,

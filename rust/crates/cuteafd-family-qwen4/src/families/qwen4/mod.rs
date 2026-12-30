@@ -740,7 +740,7 @@ fn validate_moe_startup_args_for(
         .planner_host_prefix
         .as_ref()
         .map_or(
-            cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+            cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             |(prefix, _)| prefix.reserve.kv_decode_reserve_chunk as u64,
         );
     ensure!(decode_reserve_chunk > 0, "--kv-decode-reserve-chunk must be positive");
@@ -1188,7 +1188,7 @@ mod weight_representation_tests {
                     host_cache_bytes: Some(0),
                     mount_mode: MountMode::PushGroup,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
-                    decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+                    decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
                 };
                 let host: QwenHost = host_owners(&cfg, &shape, &mapped, 0, memory, 32_768, sparks > 0)?;
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
@@ -5827,7 +5827,7 @@ mod head_split_launch_tests {
             assert_eq!(plan.shape.attention, AttentionPlacement::Heads, "{extra:?}");
             assert_eq!(
                 plan.shape.decode_reserve_chunk,
-                cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+                cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
                 "{extra:?}"
             );
         }

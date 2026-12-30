@@ -8293,7 +8293,13 @@ def test_fitq2_native_non128_forwards_to_plan_serve_and_spark_workers_for_ling33
 
 
 def test_qwen4_moe_forwards_kv_decode_reserve_chunk_to_plan_and_serve(tmp_path):
-    """#1641: KV_DECODE_RESERVE_CHUNK forwards identically to cuteafd plan and serve-qwen4."""
+    """#1641: run-family.sh forwards KV_DECODE_RESERVE_CHUNK identically to cuteafd plan and serve-qwen4.
+
+    Note: scripts/lib/attention-placement.sh currently refuses ATTENTION_PLACEMENT=heads for
+    qwen4_moe, so launcher runs stay on layers (where the chunk does not alter graph reserves)
+    and only direct `cuteafd plan` and `serve-qwen4` invocations reach `heads` short-stride
+    scaling today; this forwarding is harmless forward-compatibility prep.
+    """
     base_keys = QWEN_MOE_2RTX_LOCAL + "VISION=off\nSPECULATOR=mtp\n"
     custom = _family_launch_result(
         tmp_path / "custom",

@@ -8929,7 +8929,7 @@ mod tests {
                     host_cache_bytes: Some(0),
                     mount_mode: MountMode::DirectMount,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
-                    decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+                    decode_reserve_chunk: cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
                 };
                 let arch = ArchContext::coordinator(physical_card, None);
                 let budgets = vec![

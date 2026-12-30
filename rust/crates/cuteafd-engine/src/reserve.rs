@@ -29,7 +29,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 /// Default `--kv-decode-reserve-chunk` (tokens).
-pub const DEFAULT_CHUNK: usize = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK;
+pub const DEFAULT_CHUNK: usize = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK;
 
 /// The global options, validated against the server's effective maximum output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
