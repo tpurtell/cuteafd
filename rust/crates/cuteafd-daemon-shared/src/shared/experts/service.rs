@@ -2240,6 +2240,23 @@ mod tests {
     }
 
     #[test]
+    fn native_exl3_worker_uses_one_package_for_single_and_four_width_layers() -> Result<()> {
+        use cuteafd_loader_placement::plan::testing::{write_v41_exl3_hub, V41_EXL3_NATIVE};
+        let home = tempfile::tempdir()?;
+        let catalog = cuteafd_loader::read_expert_catalog(&write_v41_exl3_hub(home.path(), V41_EXL3_NATIVE))?;
+        let mut worker = config(2, 1);
+        worker.selected_layers = Some(vec![0, 1]);
+        let expected = worker.exl3_directory_for(&[2, 25, 3, 4, 5, 6], cuteafd_loader_io::Exl3Codebook::Mul1, "tp2-rank1");
+        assert_eq!(worker.exl3_directory(&catalog)?, expected);
+        for (layer, count) in [(0, 1), (1, 4)] {
+            let plan = crate::shared::experts::exl3::planned_residency(&catalog, worker.exl3_selection(layer)?)?;
+            assert_eq!(plan.tiers.len(), count);
+            assert_eq!(worker.exl3_resident_directory(&plan)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canonical_tp1_selects_whole_exl3_experts_and_rank_package() {
         let one = config(1, 0);
         assert_eq!(one.selection(7).unwrap(), ExpertLayer::BackboneExl3Tp { layer: 7, rank: 0, world: 1 });
@@ -3362,6 +3379,11 @@ impl NativeExpertServiceConfig {
             .context("EXL3 package selection requires a resident layer")?;
         let plan = crate::shared::experts::exl3::planned_residency(catalog,
             self.exl3_selection(layer)?)?;
+        self.exl3_resident_directory(&plan)
+    }
+
+    /// Warmup and execution use the same menu, independent of the first layer's active slots.
+    fn exl3_resident_directory(&self, plan: &cuteafd_loader_placement::V41Exl3Residency) -> Result<PathBuf> {
         Ok(self.exl3_directory_for(plan.package_tiers()?, plan.codebook, &plan.aot_layout()))
     }
 

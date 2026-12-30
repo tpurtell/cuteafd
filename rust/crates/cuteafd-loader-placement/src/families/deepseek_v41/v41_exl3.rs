@@ -295,6 +295,21 @@ impl V41Exl3Manifest {
         self.codebook
     }
 
+    /// Report each selected standalone package once. A separately packaged
+    /// drafter can need slots even when the target still uses a pair.
+    pub fn native_slot_warnings(&self, family: &'static str, draft: bool)
+        -> impl Iterator<Item = cuteafd_core::unqualified_work::UnqualifiedWorkWarning> + '_ {
+        use crate::formats::fitq2::Fitq2RoutedAbi::NativeSlots;
+        let active_draft = draft && self.experts.draft_stages != 0 && self.draft_decoder_tiers.is_some();
+        [("target", self.fitq2_abi == NativeSlots), ("draft", active_draft && self.draft_fitq2_abi == NativeSlots)]
+            .into_iter().filter_map(move |(role, active)| {
+                if !active { return None; }
+                let format = self.codebook.native_slot_format()?;
+                Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new("native_exl3_a16", family,
+                    format!("{role}/{format}"), "Native EXL3 A16 slots await full-model GPU qualification (#1479)"))
+            })
+    }
+
     pub fn decoder_tiers(&self) -> &[usize] {
         &self.decoder_tiers
     }

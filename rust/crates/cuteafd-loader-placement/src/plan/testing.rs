@@ -671,13 +671,59 @@ pub fn write_v41_exl3_snapshot(dir: &Path, bits: usize) {
 /// Routed-expert width keys of a V4.1 checkpoint quantized to EXL3 throughout, after the two
 /// published DeepSeek-V4.1-Flash-1214 ones; attention and shared experts are K5 in the target,
 /// the drafter's own width in the drafter, the head K6.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct V41Exl3Quant { pub name: &'static str, pub backbone: fn(usize) -> usize, pub draft: usize }
+#[derive(Debug, Clone, Copy)]
+pub struct V41Exl3Quant {
+    pub name: &'static str,
+    pub backbone: fn(usize, usize) -> usize,
+    pub draft: usize,
+    pub draft_experts: Option<fn(usize) -> usize>,
+}
 /// Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw.
 pub const V41_EXL3_MIN: V41Exl3Quant = V41Exl3Quant { name: "min",
-    backbone: |layer| if (18..=25).contains(&layer) { 25 } else { 3 }, draft: 4 };
+    backbone: |layer, _| if (18..=25).contains(&layer) { 25 } else { 3 }, draft: 4, draft_experts: None };
 /// Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000.
-pub const V41_EXL3_MAX: V41Exl3Quant = V41Exl3Quant { name: "max", backbone: |_| 25, draft: 3 };
+pub const V41_EXL3_MAX: V41Exl3Quant = V41Exl3Quant { name: "max", backbone: |_, _| 25, draft: 3, draft_experts: None };
+
+/// A single-width first layer, four widths in the next, all six across the target.
+pub const V41_EXL3_NATIVE: V41Exl3Quant = V41Exl3Quant {
+    name: "native", backbone: |layer, expert| match layer {
+        0 => 2,
+        1 => [2, 25, 3, 4][expert % 4],
+        2 => [4, 5, 6][expert % 3],
+        _ => [2, 25][expert % 2],
+    }, ..V41_EXL3_MIN
+};
+pub const V41_EXL3_NATIVE_DRAFT: V41Exl3Quant = V41Exl3Quant {
+    name: "native-draft", backbone: |_, _| 25, draft: 4,
+    draft_experts: Some(|expert| [2, 25, 3, 4][expert % 4]),
+};
+
+/// Give every capacity of a generated V4.1 rank the standalone native A16 contract.
+pub fn install_v41_native_slots(rank: &Path, spark: bool) {
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, SLOT_ABI_VERSION, SLOT_COUNT};
+    let menu = cuteafd_loader_io::Exl3Codebook::Mul1.native_slot_menu().unwrap();
+    for capacity in cuteafd_core::EXL3_CAPACITIES {
+        let path = rank.join(format!("m{capacity}/v41_exl3.json"));
+        let mut m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let prefill = capacity > 128;
+        let kernel = if prefill { SlotKernel::A16Prefill } else { SlotKernel::A16Decode };
+        m["bits"] = json!(menu);
+        m["native_info_version"] = json!(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
+        m["direct"] = false.into();
+        m["decode_capacity"] = (!prefill).into();
+        m["requires_route_preparation"] = true.into();
+        m["warp_specialized"] = prefill.into();
+        m["route_block"] = if prefill { 64 } else { 8 }.into();
+        m["compute"] = json!([12, i32::from(spark)]);
+        m["swiglu_limit"] = json!(10.0);
+        m["output_dtype"] = if spark { "bf16" } else { "fp32" }.into();
+        m["exl3_slots"] = json!({"abi_version": SLOT_ABI_VERSION, "slot_count": SLOT_COUNT,
+            "slot_class": "mul1", "menu": menu, "tile_order": "input_major",
+            "path": kernel.path(), "kernel": kernel.kernel()});
+        if spark { m["sms"] = 48.into(); m["physical_sms"] = 48.into(); }
+        fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+}
 
 fn official_v41_tensors() -> Vec<Tensor> {
     let templates: Vec<Value> = serde_json::from_str(include_str!(
@@ -707,7 +753,10 @@ pub fn v41_exl3_tensors(quant: V41Exl3Quant) -> Vec<Tensor> {
         let stem = name.strip_suffix(".weight").unwrap_or(&name);
         if name.contains(".ffn.experts.") {
             let (n, k) = if stem.ends_with(".w2") { (5120, 2304) } else { (2304, 5120) };
-            out.extend(exl3_mul1(stem, n, k, if draft { quant.draft } else { (quant.backbone)(layer.unwrap()) }));
+            let expert = stem.rsplit('.').nth(1).unwrap().parse().unwrap();
+            let bits = if draft { quant.draft_experts.map_or(quant.draft, |bits| bits(expert)) }
+                else { (quant.backbone)(layer.unwrap(), expert) };
+            out.extend(exl3_mul1(stem, n, k, bits));
         } else if name == "head.weight" || dtype == "F8_E4M3" && !name.contains(".engram.") {
             let bits = if draft { quant.draft } else if name == "head.weight" || name.contains(".indexer.") { 6 } else { 5 };
             if stem.ends_with(".wo_a") {
@@ -742,6 +791,9 @@ pub fn v41_exl3_config(quant: V41Exl3Quant) -> Value {
         "calibration": {"rows": 250, "cols": 2048}, "out_scales": "auto", "codebook": "mul1",
         "original_quantization_config": original, "mtp_bits": quant.draft,
         "avg_bits": if quant.draft == 4 { 2.92 } else { 2.53 }});
+    if quant.draft_experts.is_some() {
+        config["quantization_config"].as_object_mut().unwrap().remove("mtp_bits");
+    }
     config
 }
 

@@ -1950,7 +1950,15 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             layout_options.hy4_dfly2 = ownership == spec::DraftOwnership::BundledDfly2;
         }
         layout_options.weight_budget_bytes = options.coordinator_budget_bytes;
-        let memory = family_layout(model, input, &mut report, &mut layout_options, options.placement)?;
+        let mut memory = family_layout(model, input, &mut report, &mut layout_options, options.placement)?;
+        // Some families (including V4.1) open the catalog only during layout.
+        // Inspect exactly the catalog that sized the selected expert packages.
+        if let Some(exl3) = input.catalog.get().and_then(|catalog| catalog.as_ref().ok()?.exl3()) {
+            for warning in exl3.native_slot_warnings(family.id(), layout_options.native_mtp_layers > 0) {
+                memory.notes.push(warning.format());
+                report.unqualified_work_warnings.push(warning);
+            }
+        }
         report.prefill_unit_rows = layout_options.prefill_unit_rows;
         report.prefill_waves = Some(layout_options.prefill_waves);
         if let Some(placement) = &report.solver_placement {

@@ -288,8 +288,9 @@ pub fn has_exported_spark_package(package: &str) -> bool {
     !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{normalized}"))["native_layout"].is_null()
 }
 
-/// Exported recipes admitted for Spark serving execution. Unlike `spark_recipe`,
-/// provisional pre-export sizing policies are refused until package exports land.
+/// Header-level serving recipes. Native EXL3 menus have exact H128 cuts and
+/// are validated against installed rank manifests by placement and worker
+/// startup. Other provisional sizing policies still need an exported recipe.
 pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) -> Result<SparkRecipe, SparkRecipeRefusal> {
     if package.contains(" + ") {
         let mut packages = package.split(" + ");
@@ -304,8 +305,8 @@ pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) ->
         return Ok(first);
     }
     let recipe = spark_recipe(package, intermediate, world)?;
-    if !recipe.exported {
-        let key = package.split_whitespace().next().unwrap_or(package);
+    let key = package.split_whitespace().next().unwrap_or(package);
+    if !recipe.exported && key.split_once(':').and_then(|(_, format)| native_slot_codebook(format)).is_none() {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
     Ok(recipe)
@@ -541,7 +542,9 @@ mod tests {
             assert_eq!(recipe.required_layouts, ["tp2-rank0", "tp2-rank1"]);
             assert_eq!(recipe.widths, [intermediate / 2; 2]);
             assert!(!recipe.exported && !has_exported_spark_package(package));
-            assert!(matches!(spark_serving_recipe(package, intermediate, 2), Err(SparkRecipeRefusal::MissingPackage { .. })));
+            let serving = spark_serving_recipe(&format!("{package} (expertd-native)"), intermediate, 2).unwrap();
+            assert!(serving.same_ownership(&recipe) && !serving.exported);
+            assert!(spark_serving_recipe(package, intermediate, 5).is_err());
         }
         for package in ["glmf:exl3-k234", "glmf:exl3-k23456-mul1", "v41:exl3-k23456",
             "muse:exl3-k23456", "ernie55f:exl3-k22p53456-mul1"] {

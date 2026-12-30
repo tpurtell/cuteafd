@@ -906,7 +906,7 @@ pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
 }
 
 /// [`exl3_segment_width`] of the package `catalog` runs.
-fn exl3_catalog_segment_width(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+pub fn exl3_catalog_segment_width(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
     if catalog.exl3().is_some_and(|exl3| !exl3.fitq2_abi.is_paired() || exl3.codebook().is_fitq()
         || !exl3_tiers_have_segments(exl3.decoder_tiers())) { return None; }
@@ -1084,16 +1084,16 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
         _ => None,
     };
     let family = family.to_owned();
-    let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq());
+    let slots = catalog.exl3().is_some_and(|m| !m.fitq2_abi.is_paired() || m.codebook().is_fitq());
     Ok(move |extent| {
         if let Some(artifacts) = &artifacts {
             return mxfp4_owner_bytes(geometry, artifacts, coded, extent);
         }
         match (&groups, backend) {
             (Some((geometry, formats)), SparkBackend::Fp8) => fp8_owner_bytes(&family, *geometry, formats, extent),
-            (_, SparkBackend::Exl3(_)) if family == "muse_spark" => muse_owner_bytes(world, extent),
-            (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
-            _ if sized_from_package(&family, backend) || fitq =>
+            (_, SparkBackend::Exl3(_)) if family == "muse_spark" && !slots => muse_owner_bytes(world, extent),
+            (_, SparkBackend::Exl3(_)) if family == "mistral_large4" && !slots => ml4_owner_bytes(world, extent),
+            _ if sized_from_package(&family, backend) || slots =>
                 catalog_owner_bytes_with(catalog, &family, working, rank, extent,
                     prefill, manifest).map(|(bytes, _)| bytes),
             (_, SparkBackend::Exl3(_)) => exl3_owner_bytes(&family, geometry, extent, segment_width),
@@ -1248,8 +1248,10 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions,
     options: &LayoutOptions) -> anyhow::Result<()> {
     // Kimi placement validates both role manifests once before solving the layout.
-    if family == "kimi_k3" { return charge_executions(device, input, working, family, executions); }
     let catalog = input.expert_catalog()?;
+    if family == "kimi_k3" && catalog.exl3().is_none_or(|m| m.fitq2_abi.is_paired()) {
+        return charge_executions(device, input, working, family, executions);
+    }
     let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
     let installed_exl3 = catalog.exl3().is_some() && matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))

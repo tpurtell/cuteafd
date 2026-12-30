@@ -475,6 +475,11 @@ pub(super) fn prepare_preweight(
                 &package, &target_layout, catalog, rows as usize)?;
         Some(package)
     } else {
+        if let Some(exl3) = catalog.exl3() {
+            for warning in exl3.native_slot_warnings("deepseek_v41", args.dspark) {
+                warning.emit();
+            }
+        }
         if modes.int8() {
             families::deepseek_v41::mul1_decode_warning().emit();
         }

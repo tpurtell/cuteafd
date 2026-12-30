@@ -3113,6 +3113,18 @@ fn routed_exl3_multitier_selects_native_menu_and_names_overflow_tensors() {
             let layout = manifest.balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(1), 4, 1).unwrap();
             assert_eq!(layout.tiers, [2, 3, 4, 5]);
             assert_eq!(layout.package_tiers().unwrap(), [2, 3, 4, 5, 6]);
+            // All MCG menu codes are whole widths. Even then the standalone
+            // package has no row-addressed kernel or paired calibration.
+            let geometry = catalog.routed_experts().geometry().unwrap();
+            assert_eq!(layout::spark_slots::exl3_segment_width(geometry, 4), Some(512));
+            assert_eq!(layout::spark_slots::exl3_catalog_segment_width(&catalog, geometry, 4), None);
+            let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+                spark_ranks: 4, rtx_layers: vec![], spark_layers: vec![1], prefill_lanes: 2 };
+            let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
+                capacity: 1024, compiled: 1024, staging_rows: 1024, buffered_units: 2 };
+            let missing = layout::spark_slots::catalog_owner_bytes_with(&catalog, "glm5_flash", &working, 1,
+                extent, Default::default(), Some(&dir.path().join("PROGRAMS.json"))).unwrap_err();
+            assert!(format!("{missing:#}").contains("require installed exl3-glmf-k23456/tp4-rank1"), "{missing:#}");
             assert!(manifest.balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(1), 3, 1).is_err());
             continue;
         }
@@ -6230,6 +6242,57 @@ fn v41_exl3_two_rtx(manifest: &std::path::Path) -> PlanOptions {
     (layout.native_mtp_layers, layout.tp2_dspark_experts) = (3, true);
     (layout.host_embedding, layout.prefill_rows) = (true, 2048);
     options
+}
+
+#[test]
+fn native_exl3_plans_warn_for_the_selected_target_or_draft() -> anyhow::Result<()> {
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::exl3_draft_arenas;
+    let home = tempfile::tempdir()?;
+    let manifest = write_v41_workspaces(home.path());
+    let root = manifest.with_file_name("exl3");
+    let target = "exl3-v41-k22p53456-mul1";
+    let draft = "exl3-v41_dspark-k22p53456-mul1";
+    write_v41_exl3_packages(&manifest, &[V41_EXL3_PACKAGES[0], V41_EXL3_PACKAGES[1],
+        (target, 384, 6), (draft, 128, 3)]);
+    let draft_snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_NATIVE_DRAFT);
+    let catalog = crate::read_expert_catalog(&draft_snapshot)?;
+    let exl3 = catalog.exl3().unwrap();
+    assert_eq!(exl3.native_slot_warnings("deepseek_v41", false).count(), 0);
+    // The installed directory alone cannot attest that it contains a slot program.
+    let error = exl3_draft_arenas(&catalog, &manifest, 64, true).unwrap_err();
+    assert!(format!("{error:#}").contains("requires standalone native A16"), "{error:#}");
+    install_v41_native_slots(&root.join(draft).join("rtx-tp2"), false);
+    exl3_draft_arenas(&catalog, &manifest, 64, true)?;
+    let target_snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_NATIVE);
+    for tp in [1, 2] {
+        install_v41_native_slots(&root.join(target).join(format!("rtx-tp{tp}")), false);
+    }
+    for (snapshot, role, sparks) in [(&target_snapshot, "target", 0), (&target_snapshot, "target", 2),
+        (&draft_snapshot, "draft", 0)] {
+        let mut options = v41_exl3_two_rtx(&manifest);
+        if sparks > 0 {
+            options.placement = ExpertPlacement::Sparks { ranks: sparks };
+            options.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+            for rank in 0..sparks {
+                let dir = root.join(target).join(format!("tp2-rank{rank}"));
+                for cap in cuteafd_core::EXL3_CAPACITIES {
+                    let path = format!("m{cap}/v41_exl3.json");
+                    std::fs::create_dir_all(dir.join(format!("m{cap}")))?;
+                    std::fs::copy(root.join(target).join("rtx-tp2").join(&path), dir.join(path))?;
+                }
+                install_v41_native_slots(&dir, true);
+            }
+        }
+        let report = crate::plan::open(snapshot)?.plan(&options)?;
+        assert!(report.executable(), "{}", render(&report));
+        let warnings = report.unqualified_work_warnings.iter().filter(|w| w.area == "native_exl3_a16").collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1, "{role} with {sparks} Sparks: {:?}", report.unqualified_work_warnings);
+        assert_eq!(warnings[0].family, "deepseek_v41");
+        assert_eq!(warnings[0].cell, format!("{role}/exl3-k22p53456-mul1"));
+        assert!(report.memory_layout.as_ref().unwrap().notes.contains(&warnings[0].format()));
+        if sparks != 0 { assert_eq!(report.spark_expert_world(), sparks); }
+    }
+    Ok(())
 }
 
 #[test]
