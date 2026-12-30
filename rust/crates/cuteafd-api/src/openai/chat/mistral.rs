@@ -141,7 +141,8 @@ impl MistralEncoding {
     /// the shared shield to recover literal spans after rendering.
     pub(crate) fn render_prompt(&self, body: &Value, options: &MistralPromptOptions)
         -> Result<(String, Option<cuteafd_loader_io::LiteralSpans>), String> {
-        let body = &*prompt::seat_system_messages(body);
+        let body = prompt::drop_empty_assistants(body);
+        let body = &*prompt::seat_system_messages(&body);
         match &self.renderer {
             Renderer::Tekken(settings) => tekken::render(body, options, settings).map(|p| (p.text, Some(p.literals))),
             Renderer::Template { template, bos_token, eos_token } => {
@@ -197,6 +198,20 @@ pub(crate) mod fixtures {
         super::MistralEncoding::new(TEMPLATE, super::MistralTokenIds { eos: vec![2], think: [34, 35],
             tool_calls: 9, args: 32, turn_markers: vec![3, 4, 5, 6, 7, 8, 17, 18, 36, 37] },
             "<s>".into(), "</s>".into()).unwrap()
+    }
+
+    pub fn tekken_encoding() -> super::MistralEncoding {
+        let settings = serde_json::from_value(serde_json::json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": false,
+                "default": "high",
+                "values": ["low", "high", "max"]
+            },
+            "json_schema": {"type": "json_schema"}
+        }))
+        .unwrap();
+        super::MistralEncoding { renderer: super::Renderer::Tekken(settings), tokens: encoding().tokens }
     }
 }
 

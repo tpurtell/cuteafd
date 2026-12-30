@@ -33,6 +33,114 @@ pub fn effort(body: &Value) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether `message` is an assistant turn carrying no text, no reasoning, and no tool calls.
+/// Malformed fields (such as non-array `tool_calls`, non-string reasoning, or unsupported
+/// content chunks like `image_url`) return `false` so the renderer still rejects them.
+fn is_empty_assistant(message: &Value) -> bool {
+    if message["role"] != "assistant" {
+        return false;
+    }
+    let no_calls = match message.get("tool_calls") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(calls)) => calls.is_empty(),
+        _ => false,
+    };
+    let no_reasoning = ["reasoning", "reasoning_content"].into_iter().all(|key| match message.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        _ => false,
+    });
+    let no_content = match message.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Array(chunks)) => chunks.iter().all(|chunk| {
+            chunk["type"] == "text" && chunk["text"].as_str().is_some_and(str::is_empty)
+        }),
+        _ => false,
+    };
+    no_calls && no_reasoning && no_content
+}
+
+/// Drop empty assistant turns from conversation history before rendering.
+///
+/// Clients often record a cancelled or `max_tokens`-truncated assistant turn
+/// with empty content (and stripped reasoning) and send it back on every later
+/// turn, which both Tekken v15 and Mistral HF templates reject with HTTP 400.
+/// Dropping non-trailing empty assistant turns keeps the sequence valid (both
+/// renderers aggregate adjacent user turns into one `[INST]…[/INST]` block
+/// with `\n\n`), preserves trailing-assistant rejection, and refuses an empty
+/// assistant wedged between tool results of one call batch.
+pub fn drop_empty_assistants(body: &Value) -> Cow<'_, Value> {
+    let Some(messages) = body["messages"].as_array() else {
+        return Cow::Borrowed(body);
+    };
+    if messages.len() < 2 || !messages[..messages.len() - 1].iter().any(is_empty_assistant) {
+        return Cow::Borrowed(body);
+    }
+    let last = messages.len() - 1;
+    let mut kept = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        if index < last && is_empty_assistant(message) {
+            let between_tools = kept.last().is_some_and(|prev: &Value| prev["role"] == "tool")
+                && messages[index + 1..]
+                    .iter()
+                    .find(|next| !is_empty_assistant(next))
+                    .is_some_and(|next| next["role"] == "tool");
+            if !between_tools {
+                continue;
+            }
+        }
+        kept.push(message.clone());
+    }
+    if kept.len() == messages.len() {
+        return Cow::Borrowed(body);
+    }
+    let mut body = body.clone();
+    body["messages"] = Value::Array(kept);
+    Cow::Owned(body)
+}
+
+/// Normalize Mistral message shapes on the shared protocol adapter's validation
+/// copy (`deepseek-recipe` rejects `content: null` without `tool_calls`, empty
+/// `tool_calls: []`, `thinking` content chunks, and adjacent assistant messages
+/// before tool results). The renderer uses the untouched original request.
+pub(crate) fn prepare_adapter_messages(body: &mut Value, map_developer: bool) -> Result<(), String> {
+    let messages = body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or("messages must be an array")?;
+    for group in messages.chunk_by_mut(|a, b| a["role"] == "assistant" && b["role"] == "assistant") {
+        if map_developer && group[0]["role"] == "developer" {
+            group[0]["role"] = json!("system");
+        }
+        if group[0]["role"] != "assistant" {
+            continue;
+        }
+        // The adapter expects results immediately after each call batch.
+        // Mistral templates and Tekken group adjacent assistant messages into one batch.
+        let mut calls = vec![];
+        for message in group.iter_mut() {
+            if let Some(chunks) = message["content"].as_array_mut() {
+                chunks.retain(|c| c["type"] != "thinking");
+            }
+            if message["content"].is_null() {
+                message["content"] = json!("");
+            }
+            if let Some(value) = message.get_mut("tool_calls") {
+                match value.take() {
+                    Value::Null => {}
+                    Value::Array(list) => calls.extend(list),
+                    _ => return Err("tool_calls must be an array".into()),
+                }
+            }
+        }
+        if !calls.is_empty() {
+            group.last_mut().unwrap()["tool_calls"] = Value::Array(calls);
+        }
+    }
+    Ok(())
+}
+
 /// Every Mistral generation refuses a system message right after an answer or a
 /// tool result, but takes one after a user turn. An empty user turn in front
 /// keeps the text between its own `[SYSTEM_PROMPT]` control tokens, which

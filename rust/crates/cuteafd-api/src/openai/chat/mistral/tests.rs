@@ -21,14 +21,267 @@ fn own_template_matches_transformers_and_mistral_common_goldens() {
 }
 
 #[test]
-fn reasoning_only_retained_turn_obeys_official_v15_nonempty_constraint() {
-    let mut body = json!({"messages": [{"role": "user", "content": "Reply OK"},
-        {"role": "assistant", "content": ""}, {"role": "user", "content": "Next"}]});
-    // mistral_common 1.13.1 InstructTokenizerV15 rejects the same empty turn.
-    assert!(encoding().render(&body, &options(&body)).unwrap_err().contains("Assistant message must have"));
-    body["messages"][1]["reasoning_content"] = json!("Let me check");
-    assert_eq!(encoding().render(&body, &options(&body)).unwrap(),
-        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Reply OK[/INST][THINK]Let me check[/THINK]</s>[INST]Next[/INST]");
+fn empty_assistant_in_history_is_dropped_while_reasoning_and_trailing_stay_strict() {
+    let settings_head = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let system = |text: &str| json!({"role": "system", "content": text});
+    let call_msg = |ids: &[&str]| json!({"role": "assistant", "content": null, "tool_calls": ids.iter()
+        .map(|id| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}}))
+        .collect::<Vec<_>>()});
+    let tool_msg = |id: &str, text: &str| json!({"role": "tool", "tool_call_id": id, "content": text});
+    let img = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+
+    let empty_forms = [
+        ("empty_str", json!({"role": "assistant", "content": ""})),
+        ("null", json!({"role": "assistant", "content": null})),
+        ("missing_content", json!({"role": "assistant"})),
+        ("empty_array", json!({"role": "assistant", "content": []})),
+        ("empty_text_chunk", json!({"role": "assistant", "content": [{"type": "text", "text": ""}]})),
+        ("empty_reasoning_content", json!({"role": "assistant", "content": "", "reasoning_content": ""})),
+        ("empty_reasoning_and_calls", json!({"role": "assistant", "content": null, "reasoning": "", "reasoning_content": null, "tool_calls": []})),
+    ];
+
+    for (kind, enc) in [("template", encoding()), ("tekken", fixtures::tekken_encoding())] {
+        let render = |messages: &[Value]| {
+            let body = json!({"messages": messages});
+            enc.render_prompt(&body, &options(&body))
+        };
+
+        // 1. Reasoning-only assistant turns (empty/null/chunked content, no tool calls) are never dropped.
+        for (name, msg) in [
+            ("empty_str+reasoning_content", json!({"role": "assistant", "content": "", "reasoning_content": "Let me check"})),
+            ("null+reasoning_content", json!({"role": "assistant", "content": null, "reasoning_content": "Let me check"})),
+            ("empty_str+reasoning", json!({"role": "assistant", "content": "", "reasoning": "Let me check"})),
+            ("null+reasoning", json!({"role": "assistant", "content": null, "reasoning": "Let me check"})),
+            ("empty_array+reasoning_content", json!({"role": "assistant", "content": [], "reasoning_content": "Let me check"})),
+            ("empty_text_chunk+reasoning_content", json!({"role": "assistant", "content": [{"type": "text", "text": ""}], "reasoning_content": "Let me check"})),
+            ("thinking_chunk", json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "Let me check"}]})),
+        ] {
+            let (prompt, _) = render(&[user("Reply OK"), msg, user("Next")])
+                .unwrap_or_else(|e| panic!("{kind}/{name}: {e}"));
+            assert_eq!(
+                prompt,
+                format!("{settings_head}[INST]Reply OK[/INST][THINK]Let me check[/THINK]</s>[INST]Next[/INST]"),
+                "{kind}/{name}"
+            );
+        }
+
+        // 2. Truly empty non-trailing assistant turns drop cleanly across every history shape.
+        for (form_name, empty) in &empty_forms {
+            let (prompt, spans) = render(&[user("Reply OK"), empty.clone(), user("Next")])
+                .unwrap_or_else(|e| panic!("{kind}/{form_name}: {e}"));
+            assert_eq!(prompt, format!("{settings_head}[INST]Reply OK\n\nNext[/INST]"), "{kind}/{form_name}");
+            if let Some(spans) = spans {
+                let merged = "Reply OK\n\nNext";
+                let at = prompt.find(merged).unwrap();
+                assert!(spans.iter().any(|r| r.start <= at && r.end >= at + merged.len()),
+                    "{kind}/{form_name}: merged user text must stay one literal span: {spans:?}");
+            }
+        }
+
+        let empty = json!({"role": "assistant", "content": ""});
+        for (name, history, expected) in [
+            ("system+user+empty+user",
+                vec![system("Be terse."), user("Q1"), empty.clone(), user("Q2")],
+                "<s>[SYSTEM_PROMPT]Be terse.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Q1\n\nQ2[/INST]".to_owned()),
+            ("system+empty+user",
+                vec![system("Be terse."), empty.clone(), user("Q1")],
+                "<s>[SYSTEM_PROMPT]Be terse.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Q1[/INST]".to_owned()),
+            ("leading_empty+user",
+                vec![empty.clone(), user("Q1")],
+                format!("{settings_head}[INST]Q1[/INST]")),
+            ("multiple_consecutive_empty",
+                vec![user("Q1"), empty.clone(), json!({"role": "assistant", "content": null}), user("Q2")],
+                format!("{settings_head}[INST]Q1\n\nQ2[/INST]")),
+            ("after_tool_result",
+                vec![user("Q1"), call_msg(&["a"]), tool_msg("a", "ok"), empty.clone(), user("Q2")],
+                format!("{settings_head}[INST]Q1[/INST][TOOL_CALLS]f[ARGS]{{}}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][INST]Q2[/INST]")),
+            ("before_system_after_user",
+                vec![user("Q1"), empty.clone(), system("Note"), user("Q2")],
+                format!("{settings_head}[INST]Q1[/INST][SYSTEM_PROMPT]Note[/SYSTEM_PROMPT][INST]Q2[/INST]")),
+            ("before_system_after_tool",
+                vec![user("Q1"), call_msg(&["a"]), tool_msg("a", "ok"), empty.clone(), system("Note"), user("Q2")],
+                format!("{settings_head}[INST]Q1[/INST][TOOL_CALLS]f[ARGS]{{}}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][INST][/INST][SYSTEM_PROMPT]Note[/SYSTEM_PROMPT][INST]Q2[/INST]")),
+            ("adjacent_after_nonempty_assistant",
+                vec![user("Q1"), json!({"role": "assistant", "content": "A1"}), empty.clone(), user("Q2")],
+                format!("{settings_head}[INST]Q1[/INST]A1</s>[INST]Q2[/INST]")),
+            ("adjacent_before_nonempty_assistant",
+                vec![user("Q1"), empty.clone(), json!({"role": "assistant", "content": "A1"}), user("Q2")],
+                format!("{settings_head}[INST]Q1[/INST]A1</s>[INST]Q2[/INST]")),
+            ("multimodal_user_then_empty_then_user",
+                vec![json!({"role": "user", "content": [img.clone(), {"type": "text", "text": "Q1"}]}), empty.clone(), user("Q2")],
+                format!("{settings_head}[INST][IMG]Q1\n\nQ2[/INST]")),
+            ("whitespace_only_preserved",
+                vec![user("Q1"), json!({"role": "assistant", "content": "   "}), user("Q2")],
+                format!("{settings_head}[INST]Q1[/INST]   </s>[INST]Q2[/INST]")),
+            ("tool_calls_with_empty_content_unchanged",
+                vec![user("Q1"), json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}), tool_msg("a", "ok")],
+                format!("{settings_head}[INST]Q1[/INST][TOOL_CALLS]f[ARGS]{{}}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]")),
+        ] {
+            let (prompt, _) = render(&history).unwrap_or_else(|e| panic!("{kind}/{name}: {e}"));
+            assert_eq!(prompt, expected, "{kind}/{name}");
+        }
+
+        // 3. Trailing empty assistant turns stay rejected (no silent prefill or acceptance).
+        for (name, history) in [
+            ("trailing_empty_str", vec![user("Q1"), empty.clone()]),
+            ("trailing_null", vec![user("Q1"), json!({"role": "assistant", "content": null})]),
+            ("trailing_double_empty", vec![user("Q1"), empty.clone(), empty.clone()]),
+            ("only_empty_assistant", vec![empty.clone()]),
+            ("trailing_empty_after_tool", vec![user("Q1"), call_msg(&["a"]), tool_msg("a", "ok"), empty.clone()]),
+            // Empty assistant between tool results of one call batch is refused, not dropped.
+            ("between_parallel_tool_results", vec![user("Q1"), call_msg(&["a", "b"]), tool_msg("a", "1"), empty.clone(), tool_msg("b", "2"), user("Q2")]),
+            ("before_orphan_tool_result", vec![user("Q1"), empty.clone(), tool_msg("a", "1")]),
+            // Malformed assistant messages must still fail closed.
+            ("assistant_image_url", vec![user("Q1"), json!({"role": "assistant", "content": [img.clone()]}), user("Q2")]),
+            ("assistant_non_string_content", vec![user("Q1"), json!({"role": "assistant", "content": 42}), user("Q2")]),
+            ("assistant_bad_tool_calls", vec![user("Q1"), json!({"role": "assistant", "content": "", "tool_calls": "bad"}), user("Q2")]),
+        ] {
+            assert!(render(&history).is_err(), "{kind}/{name} must be rejected");
+        }
+    }
+
+    // Tekken keeps strict rejection on trailing non-empty assistant and reasoning conflict.
+    let tekken = fixtures::tekken_encoding();
+    for (name, history) in [
+        ("trailing_nonempty", vec![user("Q1"), json!({"role": "assistant", "content": "Hello"})]),
+        ("trailing_nonempty_plus_empty", vec![user("Q1"), json!({"role": "assistant", "content": "Hello"}), json!({"role": "assistant", "content": ""})]),
+        ("reasoning_conflict_empty_content", vec![user("Q1"), json!({"role": "assistant", "content": "", "reasoning": "hi", "reasoning_content": "bye"}), user("Q2")]),
+    ] {
+        let body = json!({"messages": history});
+        assert!(tekken.render(&body, &options(&body)).is_err(), "tekken/{name} must be rejected");
+    }
+}
+
+#[test]
+fn openai_build_accepts_historical_empty_and_reasoning_only_assistants_for_all_mistral_renderers() {
+    use crate::openai::{build, ModelEncoding, ModelProfile, NativeLimits};
+    use cuteafd_loader_io::LoadedTokenizer;
+    use std::sync::Arc;
+
+    // Build a portable Tekken v15 tokenizer from the loader fixture to verify exact control-token IDs.
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader-io/src/tokenizer/tekken_v15_prefix.json"
+    ))
+    .unwrap();
+    let base = fixture["config"]["default_num_special_tokens"].as_u64().unwrap() as usize;
+    let mut names: Vec<_> = (0..base).map(|id| format!("<SPECIAL_{id}>")).collect();
+    for (name, rank) in fixture["controls"].as_object().unwrap() {
+        names[rank.as_u64().unwrap() as usize] = name.clone();
+    }
+    let specials: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(rank, name)| json!({"rank": rank, "token_str": name}))
+        .collect();
+    let vocab: Vec<_> = fixture["bytes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(rank, bytes)| json!({"rank": rank, "token_bytes": bytes}))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        serde_json::to_vec(&json!({
+            "config": fixture["config"],
+            "model_settings_builder": fixture["model_settings_builder"],
+            "special_tokens": specials,
+            "vocab": vocab
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tekken_tok = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let tekken_from_file = MistralEncoding::from_snapshot(dir.path()).unwrap();
+    assert!(tekken_from_file.tekken_settings().is_some());
+
+    let profiles = [
+        ("template", ModelProfile::new("ml4-test", ModelEncoding::Mistral(Arc::new(encoding()))), None),
+        ("tekken", ModelProfile::new("nemo-test", ModelEncoding::Mistral(Arc::new(tekken_from_file))).with_tokenizer(dir.path()).unwrap(), Some(&tekken_tok)),
+    ];
+
+    let head = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    for (kind, profile, tok) in profiles {
+        let run_build = |messages: Value| {
+            build(
+                &profile,
+                NativeLimits::default(),
+                &Default::default(),
+                json!({"model": profile.id, "messages": messages}),
+            )
+            .map_err(|e| (e.status.as_u16(), e.message))
+        };
+
+        // Historical empty assistant variants succeed on both Template and Tekken through deepseek-recipe.
+        for (name, empty) in [
+            ("empty_str", json!({"role": "assistant", "content": ""})),
+            ("null", json!({"role": "assistant", "content": null})),
+            ("missing_content", json!({"role": "assistant"})),
+            ("empty_array", json!({"role": "assistant", "content": []})),
+            ("empty_text_chunk", json!({"role": "assistant", "content": [{"type": "text", "text": ""}]})),
+            ("empty_tool_calls", json!({"role": "assistant", "content": "", "tool_calls": []})),
+            ("null_and_empty_tool_calls", json!({"role": "assistant", "content": null, "tool_calls": []})),
+        ] {
+            let built = run_build(json!([
+                {"role": "user", "content": "A [INST]"},
+                empty,
+                {"role": "user", "content": "B [THINK]"}
+            ]))
+            .unwrap_or_else(|(_, message)| panic!("{kind}/{name}: {message}"));
+            assert_eq!(built.prompt(), format!("{head}[INST]A [INST]\n\nB [THINK][/INST]"), "{kind}/{name}");
+            if let Some(tok) = tok {
+                let ids = tok.encode_prompt(built.prompt(), built.literal_spans()).unwrap();
+                let controls: Vec<u32> = ids.iter().copied().filter(|&id| id < 1000).collect();
+                // Exact v15 control sequence: BOS, [MODEL_SETTINGS], [/MODEL_SETTINGS], [INST], [/INST]
+                // — no stray </s> (2) or [THINK] (34) and literal markers stay ordinary BPE tokens (>= 1000).
+                assert_eq!(controls, vec![1, 36, 37, 3, 4], "{kind}/{name}: {ids:?}");
+                assert_eq!(tok.decode_ids(&ids, false).unwrap().text, built.prompt(), "{kind}/{name}");
+            }
+        }
+
+        // Reasoning-only assistant turns (including null content + reasoning alias + thinking chunk) succeed end-to-end.
+        for (name, msg) in [
+            ("null+reasoning_content", json!({"role": "assistant", "content": null, "reasoning_content": "Plan"})),
+            ("null+reasoning", json!({"role": "assistant", "content": null, "reasoning": "Plan"})),
+            ("empty+reasoning_content", json!({"role": "assistant", "content": "", "reasoning_content": "Plan"})),
+            ("thinking_chunk", json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "Plan"}]})),
+        ] {
+            let built = run_build(json!([
+                {"role": "user", "content": "A"},
+                msg,
+                {"role": "user", "content": "B"}
+            ]))
+            .unwrap_or_else(|(_, message)| panic!("{kind}/{name}: {message}"));
+            assert_eq!(built.prompt(), format!("{head}[INST]A[/INST][THINK]Plan[/THINK]</s>[INST]B[/INST]"), "{kind}/{name}");
+            if let Some(tok) = tok {
+                let ids = tok.encode_prompt(built.prompt(), built.literal_spans()).unwrap();
+                let controls: Vec<u32> = ids.iter().copied().filter(|&id| id < 1000).collect();
+                assert_eq!(controls, vec![1, 36, 37, 3, 4, 34, 35, 2, 3, 4], "{kind}/{name}: {ids:?}");
+            }
+        }
+
+        // Whitespace-only assistant turn is preserved verbatim.
+        let built = run_build(json!([
+            {"role": "user", "content": "A"},
+            {"role": "assistant", "content": "   "},
+            {"role": "user", "content": "B"}
+        ]))
+        .unwrap_or_else(|(_, message)| panic!("{kind}/whitespace: {message}"));
+        assert_eq!(built.prompt(), format!("{head}[INST]A[/INST]   </s>[INST]B[/INST]"), "{kind}/whitespace");
+
+        // Trailing empty assistant still returns 400.
+        for (name, trailing) in [
+            ("trailing_empty", json!({"role": "assistant", "content": ""})),
+            ("trailing_null", json!({"role": "assistant", "content": null})),
+        ] {
+            let (status, message) = run_build(json!([{"role": "user", "content": "A"}, trailing]))
+                .err()
+                .unwrap_or_else(|| panic!("{kind}/{name} must be rejected"));
+            assert_eq!(status, 400, "{kind}/{name}: {message}");
+        }
+    }
 }
 
 #[test]

@@ -2864,6 +2864,152 @@ async fn aliases_do_not_change_where_a_conversation_starts_without_tools() {
     assert!(prompts[1].starts_with(one), "{one}\n{}", prompts[1]);
 }
 
+#[tokio::test]
+async fn mistral_gateway_handles_empty_and_reasoning_only_assistant_history_across_all_apis() {
+    use crate::openai::chat::mistral;
+
+    let head = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    for (kind, encoding) in [
+        ("template", mistral::fixtures::encoding()),
+        ("tekken", mistral::fixtures::tekken_encoding()),
+    ] {
+        let profile = ModelProfile::new(format!("test-mistral-{kind}"), ModelEncoding::Mistral(Arc::new(encoding)));
+        let (app, worker) = serve(profile.clone(), None, vec![], false);
+
+        // 1. Empty historical assistant turn across Chat Completions, Anthropic Messages, and OpenAI Responses.
+        let chat_empty = json!({
+            "model": profile.id, "stream": true, "max_tokens": 32,
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": "Second question"}
+            ]
+        });
+        let messages_empty = json!({
+            "model": "claude-sonnet-5", "stream": true, "max_tokens": 32,
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"},
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": "Second question"}
+            ]
+        });
+        let messages_redacted = json!({
+            "model": "claude-sonnet-5", "stream": true, "max_tokens": 32,
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"},
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "opaque"}]},
+                {"role": "user", "content": "Second question"}
+            ]
+        });
+        let responses_empty = json!({
+            "model": "gpt-6.1-sol", "stream": true, "max_output_tokens": 32, "store": false,
+            "reasoning": {"effort": "high"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First question"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second question"}]}
+            ]
+        });
+        let responses_empty_reasoning = json!({
+            "model": "gpt-6.1-sol", "stream": true, "max_output_tokens": 32, "store": false,
+            "reasoning": {"effort": "high"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First question"}]},
+                {"type": "reasoning", "summary": []},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second question"}]}
+            ]
+        });
+        for (label, path, body) in [
+            ("chat_empty", "/v1/chat/completions", chat_empty),
+            ("messages_empty", "/v1/messages", messages_empty),
+            ("messages_redacted", "/v1/messages", messages_redacted),
+            ("responses_empty", "/v1/responses", responses_empty),
+            ("responses_empty_reasoning", "/v1/responses", responses_empty_reasoning),
+        ] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::OK, "{kind}/{label}: {text}");
+        }
+        let expected_empty = format!("{head}[INST]First question\n\nSecond question[/INST]");
+        {
+            let prompts = worker.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 5, "{kind}");
+            for (idx, prompt) in prompts.iter().enumerate() {
+                assert_eq!(prompt, &expected_empty, "{kind} prompt[{idx}]");
+            }
+        }
+
+        // 2. Reasoning-only historical assistant turn (cut off while thinking) renders identically on all three APIs.
+        let chat_reasoning = json!({
+            "model": profile.id, "stream": true, "max_tokens": 32,
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "", "reasoning_content": "Still thinking..."},
+                {"role": "user", "content": "Second question"}
+            ]
+        });
+        let messages_reasoning = json!({
+            "model": "claude-sonnet-5", "stream": true, "max_tokens": 32,
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"},
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "Still thinking...", "signature": "sig"}]},
+                {"role": "user", "content": "Second question"}
+            ]
+        });
+        let responses_reasoning = json!({
+            "model": "gpt-6.1-sol", "stream": true, "max_output_tokens": 32, "store": false,
+            "reasoning": {"effort": "high"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First question"}]},
+                {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "Still thinking..."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second question"}]}
+            ]
+        });
+        for (label, path, body) in [
+            ("chat_reasoning", "/v1/chat/completions", chat_reasoning),
+            ("messages_reasoning", "/v1/messages", messages_reasoning),
+            ("responses_reasoning", "/v1/responses", responses_reasoning),
+        ] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::OK, "{kind}/{label}: {text}");
+        }
+        let expected_reasoning = format!("{head}[INST]First question[/INST][THINK]Still thinking...[/THINK]</s>[INST]Second question[/INST]");
+        {
+            let prompts = worker.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 8, "{kind}");
+            for idx in 5..8 {
+                assert_eq!(&prompts[idx], &expected_reasoning, "{kind} prompt[{idx}]");
+            }
+        }
+
+        // 3. Trailing empty assistant turn still returns 400 on all three APIs.
+        for (label, path, body) in [
+            ("chat_trailing_empty", "/v1/chat/completions", json!({
+                "model": profile.id, "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": ""}]
+            })),
+            ("messages_trailing_empty", "/v1/messages", json!({
+                "model": "claude-sonnet-5", "max_tokens": 32,
+                "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"},
+                "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": ""}]
+            })),
+            ("responses_trailing_empty", "/v1/responses", json!({
+                "model": "gpt-6.1-sol", "max_output_tokens": 32, "store": false,
+                "reasoning": {"effort": "high"},
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}
+                ]
+            })),
+        ] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}/{label}: {text}");
+        }
+    }
+}
+
 /// Two consecutive requests captured from Claude Code, texts shortened: the
 /// first ends with a system notification after two parallel tool results.
 #[tokio::test]
