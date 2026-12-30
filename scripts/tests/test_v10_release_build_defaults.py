@@ -134,7 +134,7 @@ def _run_build_dry_run(
         env=env,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=300,  # The full v10 scope takes about 63 s on an idle host and far longer beside other suites.
     )
 
 
