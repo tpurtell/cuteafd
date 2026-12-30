@@ -6,7 +6,8 @@ pub const DRAFT_MARK_BYTES: usize = 3 * cuteafd_ffi::V41DsparkCache::SLOT_BYTES;
 use crate::families::deepseek_v41::v41_experts::dspark::{DsparkChain, DsparkMainContext, DsparkWeights};
 use crate::families::deepseek_v41::v41_requests::RequestBatch;
 use crate::families::deepseek_v41::v41_backbone_lane::Capture;
-use crate::shared::draft::history::{self, Policy, Proposal};
+use crate::shared::draft::history::{self, Policy};
+use crate::shared::qwen::scheduler::{plan_verification, VerifyBackend, VerifyMember};
 mod chain;
 
 /// One verified request of a lane round, in lane order.
@@ -260,59 +261,28 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         self.lanes[lane].selected = selected;
         depths
     }
-    /// Fit the lane's proposals to their plan after the draft pass: keep the
-    /// calibrated prefix and its explore, extend an agreeing copy, truncate
-    /// against request grammars before settlement, and fit the verifier row
-    /// budget. `members` are `(identity, tokens with anchor last, copies
-    /// allowed, optional grammar state)` in lane order; `inputs` are each
-    /// member's anchor followed by its drafts.
-    pub fn shape(
-        &mut self,
-        members: &[(u64, &[u32], bool, Option<&crate::shared::constraints::State<'_>>)],
-        inputs: &mut [Vec<u32>],
-    ) -> history::ShapedRound {
-        let Some(policy) = self.policy.as_mut() else {
-            let mut shaped = history::ShapedRound::empty(inputs.len());
-            for (i, (input, &(_, _, _, constraint))) in inputs.iter_mut().zip(members).enumerate() {
-                let raw = input.get(1..).unwrap_or_default().to_vec();
-                shaped.raw_draft_len[i] = raw.len();
-                shaped.pre_truncation[i] = raw;
-                if let Some(state) = constraint {
-                    let report = state.truncate_proposal_report(input);
-                    if report.truncated_at.is_some() {
-                        shaped.truncated_sources[i] = cuteafd_core::TruncatedSource::Neural;
-                    }
-                    shaped.truncations[i] = report;
+    /// Keep the confidence head and copy boundary keyed by request, even
+    /// when a width-limited drafter skipped some members of the lane.
+    pub(super) fn shape<'r, 'c: 'r>(
+        &mut self, backend: impl VerifyBackend<'a>,
+        members: impl ExactSizeIterator<Item = VerifyMember<'r, 'c>> + Clone,
+        drafts: &mut [Vec<u32>],
+    ) -> Result<history::ShapedRound> {
+        let confidence = &self.confidence_trace;
+        let (shaped, _) = plan_verification(backend, self.policy.as_mut(), self.verify_rows, None,
+            members.clone().map(|m| VerifyMember {
+                head: confidence.get(&m.id).map(Vec::as_slice), ..m
+            }), drafts)?;
+        if self.policy.is_some() {
+            for ((member, input), &neural) in members.zip(drafts).zip(&shaped.neural) {
+                if input.len() - 1 > neural {
+                    self.neural_lengths.insert(member.id, neural);
+                } else {
+                    self.neural_lengths.remove(&member.id);
                 }
-                shaped.neural[i] = input.len().saturating_sub(1);
             }
-            return shaped;
-        };
-        let mut drafts: Vec<Vec<u32>> = inputs.iter().map(|input| input[1..].to_vec()).collect();
-        let mut proposals: Vec<_> = members.iter().zip(drafts.iter_mut())
-            .map(|(&(id, history, greedy, constraint), tokens)| Proposal {
-                id,
-                tokens,
-                head: self.confidence_trace.get(&id).map(Vec::as_slice),
-                history,
-                greedy,
-                constraint,
-            })
-            .collect();
-        let shaped = policy.shape(&mut proposals, self.verify_rows);
-        drop(proposals);
-        for (((input, draft), &neural), &(id, _, _, _)) in
-            inputs.iter_mut().zip(drafts).zip(&shaped.neural).zip(members)
-        {
-            if draft.len() > neural {
-                self.neural_lengths.insert(id, neural);
-            } else {
-                self.neural_lengths.remove(&id);
-            }
-            input.truncate(1);
-            input.extend(draft);
         }
-        shaped
+        Ok(shaped)
     }
     /// Feed one completed lane round to the policy; `requests` are in lane order.
     pub fn observe_round(&mut self, requests: &[LaneRequest], timing: Option<history::RoundTiming>) {
@@ -1131,7 +1101,13 @@ mod anchor_fallback_tests {
             let mut inputs = runtime.anchor_fallback(0, &round, &error)?;
             assert_eq!(inputs, vec![vec![11], vec![12]]);
             // The anchor-only round shapes and observes as undrafted.
-            runtime.shape(&[(1, &[11], true, None), (2, &[12], true, None)], &mut inputs);
+            let members = [(1, &[11][..]), (2, &[12][..])].into_iter().map(|(id, history)| VerifyMember {
+                id, history, anchor: history[0], greedy: true, head: None, constraint: None,
+                draft_cap: usize::MAX, live: true,
+            });
+            for input in &mut inputs { input.clear(); }
+            runtime.shape(super::super::scheduler::V41Verify::new(|_| panic!("anchor hint already issued")),
+                members, &mut inputs)?;
             assert_eq!(inputs, vec![vec![11], vec![12]]);
             runtime.observe_round(&[LaneRequest { id: 1, rows: 1, accepted: 1, censored: false },
                 LaneRequest { id: 2, rows: 1, accepted: 1, censored: false }], None);
