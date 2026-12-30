@@ -294,7 +294,11 @@ def _lineage_allows_holder(holder: Mapping[str, object]) -> bool:
     return False
 
 
-def _status_resources(env: Mapping[str, str] | None = None) -> dict[str, dict[str, object]] | None:
+def _status_resources(
+    env: Mapping[str, str] | None = None,
+    *,
+    runner=None,
+) -> dict[str, dict[str, object]] | None:
     """Query `peerswarm --json resource status` and return a map of resource name -> row, or None."""
     source = os.environ if env is None else env
     sub_env = _base_env()
@@ -306,27 +310,31 @@ def _status_resources(env: Mapping[str, str] | None = None) -> dict[str, dict[st
         sub_env['PEERSWARM_STATE_DIR'] = source['CUTEAFD_LOCK_DIR']
     root_val = sub_env.get('PEERSWARM_ROOT')
     root_path = Path(root_val).resolve() if root_val and (Path(root_val) / 'peerswarm.toml').is_file() else repo_root()
-    ps_bin = sub_env.get('PEERSWARM_BIN')
+    ps_bin = env.get('PEERSWARM_BIN') if env is not None else None
     if not (ps_bin and os.access(ps_bin, os.X_OK)):
         try:
             ps_bin = peerswarm_bin()
         except FileNotFoundError:
             return None
+    argv = [ps_bin, '--root', str(root_path), '--json', 'resource', 'status']
     try:
-        res = subprocess.run(
-            [ps_bin, '--root', str(root_path), '--json', 'resource', 'status'],
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
+        if runner is not None:
+            res = runner(argv, env=sub_env, timeout=30)
+        else:
+            res = subprocess.run(
+                argv,
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
         payload = json.loads(res.stdout)
         rows = payload.get('resources')
         if not isinstance(rows, list):
             return None
         return {str(row['name']): row for row in rows if isinstance(row, Mapping) and 'name' in row}
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -347,6 +355,7 @@ def _holder_exclusively_owns_resource(
     ticket: str,
     *,
     check_lineage: bool = True,
+    require_exclusive_flag: bool = False,
 ) -> bool:
     """True iff `ticket` is the sole holder owning every slot `0..capacity-1` of `row`."""
     cap = row.get('capacity')
@@ -360,18 +369,27 @@ def _holder_exclusively_owns_resource(
         return False
     if str(holder.get('seq')) != ticket:
         return False
+    if require_exclusive_flag and holder.get('exclusive') is not True:
+        return False
     if check_lineage and not _lineage_allows_holder(holder):
         return False
     return _is_full_slot_list(holder.get('slots'), cap)
 
 
-def verified_exclusive_seeds(env: Mapping[str, str] | None = None) -> set[str]:
+def verified_exclusive_seeds(
+    env: Mapping[str, str] | None = None,
+    *,
+    runner=None,
+    require_exclusive_flag: bool = False,
+) -> set[str]:
     """Return dual-use LAN seeds (`kakapo`/`cassowary`) verified as all-slot exclusive serving leases.
 
     Holding `kakapo` + `kakapo-gpu` by name alone can still be a 1/3 build slot + GPU
     (leaving 2 build slots open to concurrent builds). Verify against `peerswarm resource status`
     that our enclosing ticket holds ALL slots (`0..capacity-1`) of both `seed` and `seed-gpu`
     exclusively (which holds for both `--exclusive --locks seed,seed-gpu` and `sparks:N`).
+    When `require_exclusive_flag=True`, also requires `holder["exclusive"] is True` (used by
+    timed SM121 LAN seed runs requiring an explicit `--exclusive` ticket).
     Fails closed (`set()`) whenever no live exclusive ticket can be verified.
     """
     source = os.environ if env is None else env
@@ -382,7 +400,7 @@ def verified_exclusive_seeds(env: Mapping[str, str] | None = None) -> set[str]:
     ticket = (source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
     if not re.fullmatch(r'[1-9][0-9]*', ticket):
         return set()
-    resources = _status_resources(source)
+    resources = _status_resources(env, runner=runner)
     if not resources:
         return set()
     verified: set[str] = set()
@@ -392,8 +410,12 @@ def verified_exclusive_seeds(env: Mapping[str, str] | None = None) -> set[str]:
         if (
             seed_row is not None
             and gpu_row is not None
-            and _holder_exclusively_owns_resource(seed_row, ticket)
-            and _holder_exclusively_owns_resource(gpu_row, ticket)
+            and _holder_exclusively_owns_resource(
+                seed_row, ticket, require_exclusive_flag=require_exclusive_flag
+            )
+            and _holder_exclusively_owns_resource(
+                gpu_row, ticket, require_exclusive_flag=require_exclusive_flag
+            )
         ):
             verified.add(seed)
     return verified
@@ -404,13 +426,16 @@ def require_exclusive_enclosing_locks(
     *,
     env: Mapping[str, str] | None = None,
     spark_hosts: Iterable[str] = (),
+    runner=None,
+    require_exclusive_flag: bool = False,
 ) -> None:
     """Verify the enclosing PeerSwarm ticket exclusively holds all slots of every lock in `locks`.
 
     For any dual-use seed (`kakapo`/`cassowary`) in `locks` or `spark_hosts`, requires all slots
     of both `seed` (`0..capacity-1`) and its companion `seed-gpu`. Accepts both explicit
     `--exclusive` leases and `sparks:N` counted pool leases (which allocate all 3/3 slots + `-gpu`),
-    while rejecting 1/3 build-slot + GPU leases fail-closed.
+    while rejecting 1/3 build-slot + GPU leases fail-closed. When `require_exclusive_flag=True`,
+    additionally requires `holder["exclusive"] is True` on every checked resource.
     """
     source = os.environ if env is None else env
     lock_list: list[str] = []
@@ -433,7 +458,7 @@ def require_exclusive_enclosing_locks(
     ticket = (source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
     if not re.fullmatch(r'[1-9][0-9]*', ticket):
         raise ValueError(hint)
-    resources = _status_resources(source)
+    resources = _status_resources(env, runner=runner)
     if resources is None:
         raise ValueError(f'{hint} (failed to query peerswarm resource status)')
 
@@ -449,7 +474,9 @@ def require_exclusive_enclosing_locks(
 
     for lock in check_locks:
         row = resources.get(lock)
-        if row is None or not _holder_exclusively_owns_resource(row, ticket):
+        if row is None or not _holder_exclusively_owns_resource(
+            row, ticket, require_exclusive_flag=require_exclusive_flag
+        ):
             raise ValueError(f'{hint} (ticket {ticket} does not exclusively hold all slots of {lock} for this process)')
 
 
@@ -481,7 +508,7 @@ def _grant_exclusive_seeds(
     return verified
 
 
-def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None:
+def leased_spark_hosts(env: Mapping[str, str] | None = None, *, runner=None) -> list[str] | None:
     """Resolve leased serving Spark hostnames under managed PeerSwarm execution, else None.
 
     Dual-use LAN seeds (`kakapo`/`cassowary`) are included ONLY when all-slot exclusivity
@@ -499,7 +526,7 @@ def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None
         raw = source['PEERSWARM_SPARK_HOSTS'].strip()
         parsed = [h.strip() for h in raw.split(',') if h.strip()] if raw else []
         if any(h in LAN_SEEDS for h in parsed):
-            excl = verified_exclusive_seeds(source)
+            excl = verified_exclusive_seeds(env, runner=runner)
             return [h for h in parsed if h not in LAN_SEEDS or h in excl]
         return parsed
     hosts: list[str] = []
@@ -514,7 +541,7 @@ def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None
             hosts.append(tok)
         elif tok in LAN_SEEDS:
             if excl_seeds is None:
-                excl_seeds = verified_exclusive_seeds(source)
+                excl_seeds = verified_exclusive_seeds(env, runner=runner)
             if tok in excl_seeds and tok not in hosts:
                 hosts.append(tok)
     return hosts

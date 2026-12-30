@@ -1427,26 +1427,33 @@ def enclosing_lease_missing(state, env=None):
     from lock names alone.
     """
     held = hwlock.held_locks(env)
-    excl_seeds = hwlock.verified_exclusive_seeds(env)
     if state.get('sm121'):
         host = state['sm121'].get('host')
         if host is None and state['sm121'].get('pool_spec') == 'sparks:1':
+            excl_seeds = hwlock.verified_exclusive_seeds(env, runner=run)
             return hwlock.locks_cover_layout(held, spark_count=1, exclusive_seeds=excl_seeds)
         if host not in hwlock.LAN_SEEDS:
-            return hwlock.locks_cover_layout(held, spark_hosts=(host,), exclusive_seeds=excl_seeds)
+            return hwlock.locks_cover_layout(held, spark_hosts=(host,))
         if state.get('timing'):
+            excl_seeds = hwlock.verified_exclusive_seeds(
+                env,
+                runner=run,
+                require_exclusive_flag=True,
+            )
             return hwlock.locks_cover_layout(
                 held,
                 spark_hosts=(host,),
                 extra_locks=state['locks'],
                 exclusive_seeds=excl_seeds,
             )
-        return hwlock.locks_cover_layout(held, extra_locks=state['locks'], exclusive_seeds=excl_seeds)
+        return hwlock.locks_cover_layout(held, extra_locks=state['locks'])
     gpus = state.get('gpus') or ()
     gpu_count = state.get('gpu_count') if not gpus else None
     sparks = state.get('sparks')
     spark_hosts = sparks['hosts'] if (sparks and sparks.get('hosts')) else ()
     spark_count = sparks.get('requested_count') if (sparks and not sparks.get('hosts')) else None
+    needs_seed_excl = bool(spark_count is not None or any(h in hwlock.LAN_SEEDS for h in spark_hosts))
+    excl_seeds = hwlock.verified_exclusive_seeds(env, runner=run) if needs_seed_excl else ()
     return hwlock.locks_cover_layout(
         held,
         gpus=gpus,
@@ -1523,7 +1530,7 @@ def bind_granted_resources(state, arms, grant=None, *, env=None, from_hold=False
         if grant is not None:
             granted_hosts = hwlock.granted_spark_hosts(grant, expected_count=need_sparks)
         else:
-            leased_hosts = hwlock.leased_spark_hosts(env) or []
+            leased_hosts = hwlock.leased_spark_hosts(env, runner=run) or []
             if len(leased_hosts) < need_sparks:
                 raise ValueError(
                     f'enclosing lease exposes {len(leased_hosts)} Spark host(s) ({leased_hosts!r}), '
@@ -1546,7 +1553,7 @@ def bind_granted_resources(state, arms, grant=None, *, env=None, from_hold=False
         if grant is not None:
             granted_hosts = hwlock.granted_spark_hosts(grant, expected_count=1)
         else:
-            leased_hosts = hwlock.leased_spark_hosts(env) or []
+            leased_hosts = hwlock.leased_spark_hosts(env, runner=run) or []
             if len(leased_hosts) < 1:
                 raise ValueError('enclosing lease exposes no Spark host for --sm121-host sparks:1')
             granted_hosts = list(leased_hosts[:1])
@@ -1622,9 +1629,15 @@ def ensure_rtx_power_mode(state):
         raise
 
 
-def require_exclusive_parent(locks, *, spark_hosts=(), env=None):
+def require_exclusive_parent(locks, *, spark_hosts=(), env=None, require_exclusive_flag=False):
     """A lock name alone cannot distinguish a shared build slot from an exclusive seed."""
-    hwlock.require_exclusive_enclosing_locks(locks, env=env, spark_hosts=spark_hosts)
+    hwlock.require_exclusive_enclosing_locks(
+        locks,
+        env=env,
+        spark_hosts=spark_hosts,
+        runner=run,
+        require_exclusive_flag=require_exclusive_flag,
+    )
 
 
 def timed_memory(hosts, limits, samples=None):
@@ -3834,7 +3847,11 @@ def main(argv=None):
                     state['sparks']['hosts'] if state.get('sparks')
                     else ((state['sm121']['host'],) if state.get('sm121') else ())
                 )
-                require_exclusive_parent(state['locks'], spark_hosts=spark_hosts)
+                require_exclusive_parent(
+                    state['locks'],
+                    spark_hosts=spark_hosts,
+                    require_exclusive_flag=bool(timing and args.sm121_host in hwlock.LAN_SEEDS),
+                )
             body()  # an enclosing hwlock already holds our locks
         else:
             with hwlock.hold(state['locks'], args.wait, f'golden-run {args.task}', preflight=args.preflight,
