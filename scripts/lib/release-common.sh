@@ -1740,6 +1740,7 @@ release_load_config() {
   MODEL_REVISION="$RELEASE_DEFAULT_MODEL_REVISION"
   SERVED_MODEL_ID=
   SPECULATOR=dspark
+  RELEASE_SPECULATOR_EXPLICIT=0
   TP2_ATTENTION=off
   TP2_QUERY_PROJECTION=off
   TP2_OUTPUT_PROJECTION=off
@@ -1871,6 +1872,7 @@ release_load_config() {
     printf -v "$key" '%s' "$value"
     [[ "$key" != WIP_BUILD_SEED ]] || RELEASE_WIP_BUILD_SEED_EXPLICIT=1
     [[ "$key" != CONCURRENCY ]] || RELEASE_CONCURRENCY_EXPLICIT=1
+    [[ "$key" != SPECULATOR ]] || RELEASE_SPECULATOR_EXPLICIT=1
     [[ "$key" != PREFILL_BATCH_TOKENS || -z "$value" ]] || RELEASE_PREFILL_EXPLICIT=1
     if [[ ( "$key" == SPARK_COUNT || "$key" == SPARK_HOSTS ) && -n "$value" ]]; then
       RELEASE_SPARK_COUNT_EXPLICIT=1

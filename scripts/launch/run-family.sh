@@ -1924,7 +1924,7 @@ case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CA
 release_kv_tier_normalize "$(get KV_TIER off)" v41_kv_tier
 [[ "$v41_kv_tier" != spark && "$v41_kv_tier" != spark-ddr5 || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "KV_TIER=$v41_kv_tier requires at least one Spark peer"
-case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
+case "$SPECULATOR" in auto|dspark|off) ;; *) release_die "SPECULATOR must be auto, dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
 [[ -z "$draft_length" || "$draft_length" =~ ^[1-9][0-9]*$ ]] ||
@@ -2033,6 +2033,16 @@ nest_snapshots_available "$v41_snapshot"
 v41_quant_method="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
   jq -r '.quantization_config.quant_method // empty' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
+if [[ "$v41_quant_method" == fitq ]]; then
+  if (( !RELEASE_SPECULATOR_EXPLICIT )) || [[ "$SPECULATOR" == auto ]]; then
+    SPECULATOR=off
+    echo "note: DeepSeek V4.1 FITQ 2.0 defaults to SPECULATOR=off because dSpark is unsupported" >&2
+  elif [[ "$SPECULATOR" == dspark ]]; then
+    release_die "DeepSeek V4.1 FITQ 2.0 does not support dSpark. Set SPECULATOR=off"
+  fi
+elif [[ "$SPECULATOR" == auto ]]; then
+  SPECULATOR=dspark
+fi
 # An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
 if [[ "$v41_quant_method" == exl3 ]]; then
   # The planner's refusal (v41_catalog/exl3.rs), before --restart stops anything.
@@ -2049,8 +2059,8 @@ spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 RELEASE_RECLAIM_ARGS=()
 ((restart == 0)) || release_coordinator_reclaim_args "$coordinator"
 minimum_expert_layers=1
-# The card check knows the sizes of native layers only; the plan admits a requested EXL3 count exactly.
-[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_quant_method" == exl3 ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
+# The card check knows the sizes of native layers only; the plan admits EXL3 and FITQ counts exactly.
+[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_quant_method" == exl3 || "$v41_quant_method" == fitq ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
@@ -2077,6 +2087,9 @@ gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --expert-format "$expert_format" \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
+if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ ]]; then
+  release_die "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
+fi
 release_resolve_tp2_dspark_experts deepseek_v41 "$RELEASE_RTX_GPUS"
 if release_tp2_enabled; then
   ((RELEASE_RTX_GPUS == 2)) || release_die "TP2 options require two selected RTX GPUs; use --rtx-gpus 2"
@@ -2208,7 +2221,7 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
-# FITQ serving is gated even with default modes. Check it before stopping the old instance.
+# Check FITQ settings before stopping the old instance, including default precision modes.
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.

@@ -508,14 +508,16 @@ fn ensure_inactive_spark_engram_admission_with(
 fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
     use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::{exl3, fitq2},
         plan::checkpoint::{CheckpointView, CoreView}};
-    // Until #1563 enables serving, refuse before opening shards or recommending a prefill mode.
-    if fitq2::is_v41_fitq2(&CheckpointView::select_config(&args.snapshot, CoreView::Original)?) {
-        if args.dspark { anyhow::bail!(fitq2::DSPARK_UNSUPPORTED); }
-        anyhow::bail!(fitq2::ROUTED_UNSUPPORTED);
+    if args.dspark && fitq2::is_v41_fitq2(&CheckpointView::select_config(&args.snapshot, CoreView::Original)?) {
+        anyhow::bail!(fitq2::DSPARK_UNSUPPORTED);
     }
     let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
     // The snapshot may have changed since config selection.
-    anyhow::ensure!(catalog.fitq2().is_none(), fitq2::ROUTED_UNSUPPORTED);
+    if catalog.fitq2().is_some() {
+        anyhow::ensure!(!args.dspark, fitq2::DSPARK_UNSUPPORTED);
+        cuteafd_core::unqualified_work::warn_unqualified_work("serving", "deepseek_v41", "fitq2",
+            "V4.1 FITQ 2.0 target serving awaits generated-row fidelity and live memory reconciliation (#1535)");
+    }
     args.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
     anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
         exl3::SPARK_ENGRAM_UNSUPPORTED);

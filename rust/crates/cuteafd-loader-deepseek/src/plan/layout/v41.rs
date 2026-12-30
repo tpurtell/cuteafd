@@ -113,7 +113,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         options.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
         let decode = options.fitq_decode.v41_fitq2();
         report.exl3_decode = Some(Decision { decode, why_exact: None });
-        report.sizing_admitted = true;
         let programs = slots.routed_programs()?;
         let package = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("v41", programs.class.menu())
             .replacen("exl3-v41-", "v41:exl3-", 1);
@@ -151,7 +150,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         "Spark host, wave residual and native runtime: Estimated pending qualified worker inventory; explicit rank I/O remains formula-derived.".into(),
         "Lazy graph/runtime growth is a typed post-ready reserve, not part of the ready residency claim.".into()];
     if fitq2_core {
-        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. Serving remains disabled.",
+        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. Live qualification is pending.",
             v41::dense_precision(launch), launch.v41_fitq2_routed(), options.fitq_decode.v41_fitq2()));
     }
     if options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding) {
@@ -212,7 +211,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         else { options.resolve_onboard(routed).unwrap_or(Onboard::Auto) };
     // TP2 FFN storage always binds an OwnerPair with a nonempty local prefix.
     if fitq2_core && ranks == 2 && matches!(onboard, Onboard::Layers(0)) {
-        anyhow::bail!("V4.1 FITQ TP2 FFN execution requires at least one local routed layer");
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL);
     }
     // With an explicitly empty local prefix, there is no RTX execution
     // bank. The solver still needs each layer's immutable placement facts.
@@ -637,6 +636,9 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     report.encoder = Some(encoder.clone());
     report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&admitted.solved));
     let placement = admitted.placement;
+    // Auto can also exhaust the local budget after the final Spark/Engram solve.
+    ensure!(!fitq2_core || ranks != 2 || placement.onboard_layers > 0,
+        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL);
     working = admitted.spark;
     report.solver_placement = Some(placement.clone());
     report.attention_placement = placement.attention_placement;

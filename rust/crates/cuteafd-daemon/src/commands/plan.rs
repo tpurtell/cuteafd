@@ -1845,13 +1845,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         Some(view) => view.config()?,
         None => cuteafd_loader_placement::plan::checkpoint::read_plain_config(&snapshot)?,
     };
-    // Restart checks serving support before teardown. Keep inventory and layout diagnostics available.
-    if args.resolve_settings_only {
-        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
-        if fitq2::is_v41_fitq2(&family_config) {
-            anyhow::bail!(fitq2::ROUTED_UNSUPPORTED);
-        }
-    }
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
         || family_config["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Glm5NextForConditionalGeneration"))) {
         "glm5_flash"
@@ -1926,6 +1919,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
+    if args.rtx == 2 && matches!(args.rtx_expert_layers, Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0))) {
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
+        anyhow::ensure!(!fitq2::is_v41_fitq2(&family_config), fitq2::TP2_REQUIRES_LOCAL);
+    }
     validate_plan_kv_tier(&args, family)?;
     if family == "lfm3" {
         if args.kv.lfm3.full.bms_layout().is_some() {
@@ -2627,7 +2624,13 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     // --include-speculator asks for the drafter by name: where it does not run, its own refusal gives the reason.
     let lfm3_without = (family == "lfm3" && !args.include_speculator).then(|| cuteafd_loader_lfm3::families::lfm3::draft::auto_without(
         args.rtx, args.kv.lfm3.full.bms_layout().is_some())).flatten();
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
+    let v41_fitq = family == "deepseek_v41" && !args.no_speculator
+        && (args.speculator != "off" || args.include_speculator || args.drafter_snapshot.is_some())
+        && fitq2::is_v41_fitq2(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_config(
+            snapshot, args.attention.core_view)?);
     let default = match family {
+        "deepseek_v41" if v41_fitq => "off",
         "minimax_m3" | "inkling2" | "ergo" | "ling33" => "dspark",
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
@@ -2704,6 +2707,9 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             else { default.into() }
         });
     }
+    if v41_fitq && automatic && !args.include_speculator && !cfg.contains_key("DSPARK") {
+        eprintln!("note: DeepSeek V4.1 FITQ 2.0 defaults to SPECULATOR=off because dSpark is unsupported");
+    }
     if let Some(reason) = lfm3_without.filter(|_| automatic) { eprintln!("note: LFM3 serves without a drafter: {reason}"); }
     if args.speculator == "auto" && family != "qwen4" { args.speculator = default.into(); }
     anyhow::ensure!(["auto", "off", "mtp", "dspark", "dflash2", "dfly2"].contains(&args.speculator.as_str()), "unknown SPECULATOR={}", args.speculator);
@@ -2717,6 +2723,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
+    anyhow::ensure!(!v41_fitq || args.speculator != "dspark", fitq2::DSPARK_UNSUPPORTED);
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini" | "lfm3", "dflash2") | ("glm5" | "glm54", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("ling33", "dspark") | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
@@ -5975,16 +5982,38 @@ mod tests {
     }
 
     #[test]
-    fn settings_only_refuses_v41_fitq2_before_opening_shards() {
+    fn settings_only_accepts_v41_fitq2_target_and_refuses_dspark() {
         use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::fitq2, plan::testing};
         let dir = tempfile::tempdir().unwrap();
         let mut config = testing::v41_exl3_config(testing::V41_EXL3_MIN);
-        config["quantization_config"] = serde_json::json!({"quant_method": "fitq"});
+        config["quantization_config"] = serde_json::json!({
+            "quant_method": "fitq", "version": "2.0",
+            "tile_order": "input_major", "manifest": "fitq_manifest.json",
+        });
         std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         let mut request = args(dir.path(), 0, false);
         (request.layout, request.resolve_settings_only) = (false, true);
+        for spec in [None, Some("auto"), Some("off"), Some("dspark")] {
+            let mut candidate = request.clone();
+            let cfg = spec.map(|value| std::collections::BTreeMap::from([("SPECULATOR".into(), value.into())]))
+                .unwrap_or_default();
+            let result = resolve_speculator(&mut candidate, dir.path(), "deepseek_v41", &cfg);
+            if spec == Some("dspark") {
+                assert_eq!(result.unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
+            } else {
+                result.unwrap();
+                assert_eq!(candidate.speculator, "off");
+            }
+        }
+        run_plan(request.clone()).unwrap();
+        request.speculator = "dspark".into();
+        assert_eq!(run_plan(request.clone()).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
         request.speculator = "off".into();
-        assert_eq!(run_plan(request).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED);
+        request.rtx_expert_layers = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+        request.rtx = 1;
+        run_plan(request.clone()).unwrap();
+        request.rtx = 2;
+        assert_eq!(run_plan(request).unwrap_err().to_string(), fitq2::TP2_REQUIRES_LOCAL);
     }
 
     /// Settings-only plans check checkpoint eligibility. The layout checks installed programs.
