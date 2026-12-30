@@ -216,6 +216,8 @@ pub struct MuseDrafter {
     pub representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation,
     /// Shared immutable recipe requests, selector/head logical rank first.
     pub arena_requests: Vec<Vec<(String, usize)>>,
+    /// Device requests behind the single-rank nonweight charge. TP2 uses its rank layouts.
+    single_requests: Vec<u64>,
     pub owned: u64,
     pub weights: ResidentWeights,
     pub scratch: u64,
@@ -277,14 +279,18 @@ pub fn drafter_inventory(cfg: &MuseSparkConfig, config: &serde_json::Value, slot
     let draft_config = cuteafd_loader_plan::draft_physical::GlmDflashConfig::from_value(config)?;
     let arena_requests = vec![cuteafd_loader_plan::draft_physical::gqa_arena_requests(
         &draft_config, representation, 0, 1)?];
+    let kv_cache = kv_cache.into();
     let residency = draft_resident_bytes_with_mode(config, capacity.context_slots, capacity.max_batch_sequences,
         sms, representation, 2, kv_cache).map_err(|error| anyhow::anyhow!("Muse drafter: {error}"))?;
+    let (mut single_requests, scratch) = cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout::new(
+        &draft_config, representation, capacity, usize::try_from(sms)?, 2, kv_cache)?.device_requests();
+    single_requests.extend(scratch);
     // Stored-width F32 rows of the K6 head and the trimmed F32 rows, per draft row.
     ensure!(stored >= cfg.vocab_size, "Muse head stored width below the vocabulary");
     let rows = capacity.max_batch_sequences * block;
     let head_scratch = u64::try_from(rows * (stored + cfg.vocab_size) * 4)?;
     let runtime = u64::try_from(rows * 4)?;
-    Ok(MuseDrafter { representation, arena_requests, owned: residency.owned, weights: residency.weights, scratch: residency.scratch,
+    Ok(MuseDrafter { representation, arena_requests, single_requests, owned: residency.owned, weights: residency.weights, scratch: residency.scratch,
         head_scratch, runtime, context_slots: capacity.context_slots,
         sequences: capacity.max_batch_sequences, block, head_dim: geometry.head_dim as usize, tp2: Vec::new() })
 }
