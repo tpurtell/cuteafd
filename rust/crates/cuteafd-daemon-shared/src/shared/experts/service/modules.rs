@@ -464,7 +464,7 @@ mod tests {
         let context = worker.split("census.sample(\"before_context\", None)?;").nth(1).unwrap();
         let first_statement = context.lines().map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with("//")).unwrap();
-        assert_eq!(first_statement, "library.cuda_set_device(library.cuda_get_device()?)?;");
+        assert_eq!(first_statement, "library.cuda_bind_first_context(library.cuda_get_device()?)?;");
         let modules = context.find("super::modules::WarmModules::load(").unwrap();
         let execution = context.find("weights.execution(&library").unwrap();
         // Warm-up and execution stay on the synchronous GPU owner, not a
@@ -473,6 +473,17 @@ mod tests {
         assert!(modules < execution);
         for handoff in [".spawn(", "spawn_blocking(", ".await"] {
             assert!(!owner.contains(handoff), "CUDA owner handed off through {handoff}");
+        }
+    }
+
+    /// The sidecar-only and encoder-only workers create their first context in `run` itself.
+    #[test]
+    fn every_other_worker_mode_retries_its_first_context() {
+        let run = include_str!("../service.rs").split("pub async fn run(").nth(1)
+            .and_then(|text| text.split("pub struct NativeExpertServiceConfig").next()).expect("worker entry");
+        assert!(!run.contains(".cuda_set_device("));
+        for encoders in run.split("start_encoders(").take(2) {
+            assert_eq!(encoders.matches(".cuda_bind_first_context(").count(), 1);
         }
     }
 

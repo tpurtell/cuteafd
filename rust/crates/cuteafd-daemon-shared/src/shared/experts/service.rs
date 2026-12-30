@@ -222,7 +222,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
             // SAFETY: NativeLibrary stays alive for the --sidecar-only worker's lifetime.
             let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
             let device = library.cuda_get_device()?;
-            library.cuda_set_device(device)?;
+            library.cuda_bind_first_context(device)?;
             library.cuda_device_synchronize()?;
             let session_id = cuteafd_transport::worker_selection::generate_worker_session_id();
             let info = library.cuda_device_info(device)?;
@@ -377,6 +377,9 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         return tokio::task::spawn_blocking(move || -> Result<()> {
             let view = args.attention.select(&snapshot)?;
             args.attention.validate_view(&view)?;
+            // SAFETY: NativeLibrary stays alive while the encoders run.
+            let library = unsafe { NativeLibrary::load(&args.native_lib)? };
+            library.cuda_bind_first_context(library.cuda_get_device()?)?;
             let (_vision, _audio, _) = crate::shared::vision::worker::start_encoders(
                 encoder.as_ref(),
                 audio_encoder.as_ref(),

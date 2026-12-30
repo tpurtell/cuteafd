@@ -64,8 +64,10 @@ size_t fixture_device_free_mismatch(int *owner, int *current) {
     *current = free_current;
     return device_free_mismatches;
 }
-static int bind_after = -1, bind_calls;
+static int bind_after = -1, bind_calls, bind_status = 1;
 void fixture_configure_bind_after(int after) { bind_after = after; bind_calls = 0; }
+void fixture_configure_bind_status(int status) { bind_status = status; }
+int fixture_bind_calls(void) { return bind_calls; }
 static size_t memory_total[8], memory_used[8], graph_bytes;
 static size_t memory_queries;
 size_t fixture_memory_queries(void) { return memory_queries; }
@@ -1697,7 +1699,7 @@ int cuteafd_cuda_stream_destroy(void *stream) {
 }
 
 int cuteafd_cuda_set_device(int device) {
-    if (bind_after >= 0 && bind_calls++ >= bind_after) return 1;
+    if (bind_after >= 0 && bind_calls++ >= bind_after) return bind_status;
     current_device = device;
     return 0;
 }

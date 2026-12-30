@@ -57,6 +57,7 @@ pub use shared::v41_experts::{
 pub use shared::rtx_combine::{RtxPartialDtype, RtxTp2Combine};
 pub use shared::expert_usage;
 mod cuda_runtime;
+mod first_context;
 mod graph_source;
 pub use graph_source::{GraphSource, GraphUpdateResult};
 pub mod host_isa;
@@ -3048,6 +3049,17 @@ impl NativeLibrary {
     pub fn cuda_set_device(&self, device: i32) -> Result<()> {
         let call: unsafe extern "C" fn(i32) -> CuteafdStatus = self.cuteafd_cuda_set_device()?;
         self.status_to_result("cuteafd_cuda_set_device", unsafe { call(device) })
+    }
+
+    /// [`Self::cuda_set_device`] for the call that creates a worker's first CUDA context, before it
+    /// allocates anything: tries again for a short time when CUDA is out of memory.
+    pub fn cuda_bind_first_context(&self, device: i32) -> Result<()> {
+        let call: unsafe extern "C" fn(i32) -> CuteafdStatus = self.cuteafd_cuda_set_device()?;
+        first_context::bind(
+            || self.status_error("cuteafd_cuda_set_device", unsafe { call(device) }).map_or(Ok(()), Err),
+            |line| tracing::warn!("{line}"),
+            std::thread::sleep,
+        ).map_err(|error| memory_ledger::capture_failure(error.into()))
     }
 
     pub fn cuda_enable_peer(&self, peer: i32) -> Result<()> {
@@ -6150,17 +6162,16 @@ impl NativeLibrary {
     }
 
     fn status_to_result(&self, context: &str, status: CuteafdStatus) -> Result<()> {
-        if status == CUTEAFD_STATUS_OK {
-            return Ok(());
-        }
-        let last_error = self
-            .last_error()
-            .unwrap_or_else(|err| format!("last error unavailable: {err}"));
-        Err(memory_ledger::capture_failure(anyhow::Error::new(NativeStatusError {
+        self.status_error(context, status)
+            .map_or(Ok(()), |error| Err(memory_ledger::capture_failure(error.into())))
+    }
+
+    fn status_error(&self, context: &str, status: CuteafdStatus) -> Option<NativeStatusError> {
+        (status != CUTEAFD_STATUS_OK).then(|| NativeStatusError {
             context: context.to_string(),
             status,
-            detail: last_error,
-        })))
+            detail: self.last_error().unwrap_or_else(|err| format!("last error unavailable: {err}")),
+        })
     }
 }
 

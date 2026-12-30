@@ -950,7 +950,8 @@ extern "C" cuteafd_status_t cuteafd_cuda_stream_device(void* cuda_stream, int* d
 extern "C" cuteafd_status_t cuteafd_cuda_set_device(int device_id) {
   if (device_id < 0) return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "negative CUDA device");
 #if CUTEAFD_NATIVE_ENABLE_CUDA
-  const auto err = cudaSetDevice(device_id);
+  // A worker may try again: a later kernel launch must not find this call's error.
+  const auto err = cuteafd::diagnostic_cuda(cudaSetDevice(device_id));
   if (err != cudaSuccess) return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaSetDevice failed", err);
   return ok();
 #else

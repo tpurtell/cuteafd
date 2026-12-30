@@ -914,7 +914,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // cudaGetDevice can report the default ordinal with no context current.
     // Bind its runtime primary context on this execution owner before warming
     // any backend's modules, even when the optional census is disabled.
-    library.cuda_set_device(library.cuda_get_device()?)?;
+    library.cuda_bind_first_context(library.cuda_get_device()?)?;
     library.cuda_device_synchronize()?;
     let worker_device_id = library.cuda_get_device()?;
     media_probe.device = Some(worker_device_id);
