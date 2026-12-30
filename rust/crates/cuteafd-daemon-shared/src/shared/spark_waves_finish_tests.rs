@@ -176,6 +176,46 @@ fn a_late_worker_still_tells_a_certain_order() {
     assert!(bounded[0] > 0 && bounded[1] > 0, "{bounded:?}");
 }
 
+/// The worker loses its core between publishing the landing and reading the clock.
+#[test]
+fn a_worker_off_its_core_after_a_publication_tells_no_wrong_time_or_order() {
+    let (mut sparks_last, mut unordered) = (0, 0);
+    let (result, _) = with_worker(World::new(1), |engine| {
+        // A loaded machine can spoil a round, but no round may tell a wrong order or a time after the landing.
+        for round in 0..200 {
+            let sequence = 2 * round + 1;
+            let started = Instant::now();
+            engine.hold(true);
+            engine.send(sequence, wave(3, 4));
+            engine.card_done(sequence, 0, 0);
+            std::thread::sleep(2 * MS);
+            engine.world.publish_ms.store(20, Ordering::Release);
+            engine.hold(false);
+            wait(engine.world, Counter::Landed, sequence).unwrap();
+            let visible = started.elapsed().as_nanos() as u64;
+            let closed = engine.finished(sequence as usize);
+            if let Finish::Both { card_ns, spark_ns } = closed.wave.finish {
+                assert!(card_ns <= spark_ns && (closed.told == Told::Tied || spark_ns <= visible), "visible after {visible}: {closed:?}");
+            }
+            sparks_last += usize::from(closed.told == Told::Bounded);
+
+            engine.hold(true);
+            engine.send(sequence + 1, wave(3, 4));
+            std::thread::sleep(2 * MS);
+            engine.world.publish_ms.store(20, Ordering::Release);
+            engine.hold(false);
+            wait(engine.world, Counter::Landed, sequence + 1).unwrap();
+            engine.card_done(sequence + 1, 0, 0);
+            let closed = engine.finished(sequence as usize + 1);
+            if let Finish::Both { card_ns, spark_ns } = closed.wave.finish { assert!(card_ns >= spark_ns, "{closed:?}"); }
+            unordered += usize::from(closed.told == Told::Unordered);
+            if sparks_last > 0 && unordered > 0 { break; }
+        }
+    });
+    result.unwrap();
+    assert!(sparks_last > 0 && unordered > 0, "Sparks last {sparks_last}, unordered {unordered}");
+}
+
 /// The slot's word still holds an older sequence, or gets it late, also across the wraparound.
 #[test]
 fn an_old_waves_word_is_never_taken_for_the_slots_new_wave() {

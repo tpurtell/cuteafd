@@ -8,7 +8,7 @@
 //!
 //! Where that interval is long (the worker came late or was off its core), the order of the two is often certain all the
 //! same. Then the observation says so with the end of the interval that is nearer to the landing: the distance between
-//! card and Sparks is too small, but never on the wrong side. Leaving such waves out would favour one side, as a pause of
+//! card and Sparks is too small, but never on the wrong side. The landing has such an interval too, around its publication. Leaving such waves out would favour one side, as a pause of
 //! the worker delays its landings.
 //!
 //! [`Waves::card_done`]: crate::shared::spark_waves::Waves::card_done
@@ -45,7 +45,7 @@ pub enum Told {
     Measured,
     /// Both came within one short interval: equal times.
     Tied,
-    /// The order is certain and the card's time only a bound, on the landing's side.
+    /// The order is certain, but a time is only a bound: the one nearer to the other side.
     Bounded,
     /// Both came between two looks that lie far apart: missing.
     Unordered,
@@ -85,7 +85,8 @@ struct Open {
     sequence: u32,
     /// The card had handed over its routes.
     start_ns: u64,
-    landed_ns: Option<u64>,
+    /// Right before and right after the landing was published.
+    landed_ns: Option<(u64, u64)>,
     /// The last look at which a card wasn't done. `None`: it was done at the first, maybe before the start.
     looked_ns: Option<u64>,
     /// The first look at which every card was.
@@ -106,16 +107,23 @@ impl Open {
             // Such a wave goes through the exchange too, but its landing belongs to no expert.
             return Some(if short(done_ns) { (Finish::NoSparkRoute { card_ns }, Told::Measured) } else { (Finish::Missing, Told::Lost) });
         }
-        let landed_ns = self.landed_ns?;
-        let spark_ns = since(landed_ns);
-        // A card that was still out after the landing is last; Sparks that were after the card's word are.
-        let card_out_ns = self.looked_ns.filter(|looked_ns| *looked_ns >= landed_ns);
-        let ordered = card_out_ns.is_some() || self.unanswered;
-        Some(if !ordered && short(done_ns.max(landed_ns)) {
-            (Finish::Both { card_ns: spark_ns, spark_ns }, Told::Tied)
-        } else if !ordered {
-            (Finish::Missing, Told::Unordered)
-        } else if self.looked_ns.is_some_and(|looked_ns| (done_ns - looked_ns) * EXACT_PART <= card_ns.max(spark_ns)) {
+        // The card can see the landing from some moment between these two on. So the card is last if it was still out at a
+        // look after `after_ns`, and the Sparks are if its word was there at a look before `before_ns`; the worker never
+        // looks in between, and a word it first finds afterwards proves nothing.
+        let (before_ns, after_ns) = self.landed_ns?;
+        let card_out_ns = self.looked_ns.filter(|looked_ns| *looked_ns >= after_ns);
+        if card_out_ns.is_none() && !self.unanswered {
+            // From the last look without the word to the first with it or the landing, whichever is later.
+            return Some(if short(done_ns.max(after_ns)) {
+                (Finish::Both { card_ns: since(after_ns), spark_ns: since(after_ns) }, Told::Tied)
+            } else {
+                (Finish::Missing, Told::Unordered)
+            });
+        }
+        // Always the end of the publication that is nearer to the card.
+        let spark_ns = since(if card_out_ns.is_some() { after_ns } else { before_ns });
+        let exact = |from_ns: u64, to_ns: u64| (to_ns - from_ns) * EXACT_PART <= card_ns.max(spark_ns);
+        Some(if self.looked_ns.is_some_and(|looked_ns| exact(looked_ns, done_ns)) && exact(before_ns, after_ns) {
             (Finish::Both { card_ns, spark_ns }, Told::Measured)
         } else {
             (Finish::Both { card_ns: card_out_ns.map_or(card_ns, since), spark_ns }, Told::Bounded)
@@ -161,7 +169,7 @@ impl FinishClock {
             }
         }
         self.settle(now);
-        self.give_up(now, Told::Overdue, |open| open.landed_ns.is_some_and(|landed_ns| now.saturating_sub(landed_ns) > LATEST_NS));
+        self.give_up(now, Told::Overdue, |open| open.landed_ns.is_some_and(|(_, after_ns)| now.saturating_sub(after_ns) > LATEST_NS));
     }
 
     /// The worker asked for the replies of `sequence` after its last look, and not all were there.
@@ -171,18 +179,23 @@ impl FinishClock {
         }
     }
 
+    /// The time for [`Self::landed`], right before a landing is published; no clock is read while no wave is open.
+    pub fn publishing(&self) -> u64 {
+        if self.open.is_empty() { 0 } else { now_ns() }
+    }
+
     /// Right after the landing of `sequence` was published.
-    pub fn landed(&mut self, sequence: u32) {
+    pub fn landed(&mut self, sequence: u32, before_ns: u64) {
         if !self.open.is_empty() {
-            self.landed_at(sequence, now_ns());
+            self.landed_at(sequence, before_ns, now_ns());
         }
     }
 
-    fn landed_at(&mut self, sequence: u32, now: u64) {
+    fn landed_at(&mut self, sequence: u32, before_ns: u64, after_ns: u64) {
         if let Some(open) = self.open.iter_mut().find(|open| open.sequence == sequence) {
-            open.landed_ns = Some(now);
+            open.landed_ns = Some((before_ns, after_ns));
         }
-        self.settle(now);
+        self.settle(after_ns);
     }
 
     /// How long the worker keeps looking without a sleep although nothing is queued: a step's last layer has no wave

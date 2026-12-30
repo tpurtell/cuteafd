@@ -1136,8 +1136,9 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     done.times.received = done.posted.elapsed().as_secs_f64();
                     Pace::add(&mut pace.round_trip, done.times.received);
                     last_landed = Instant::now();
+                    let before_ns = finish.publishing();
                     backend.publish(done.info.sequence);
-                    finish.landed(done.info.sequence);
+                    finish.landed(done.info.sequence, before_ns);
                     if let Some(stamps) = pull_stamps() { stamps.landed(super::experts::pull::now_ns()); }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.

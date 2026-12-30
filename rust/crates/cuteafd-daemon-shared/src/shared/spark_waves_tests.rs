@@ -413,6 +413,8 @@ struct World {
     hold: AtomicBool,
     /// Milliseconds the worker is off its core in its next look at the Sparks.
     stall_ms: AtomicU32,
+    /// Milliseconds it is off its core right after its next landing became visible.
+    publish_ms: AtomicU32,
     /// Looks at a card's word.
     looks: AtomicUsize,
 }
@@ -424,7 +426,7 @@ impl World {
             released: AtomicBool::new(false), polls: AtomicUsize::new(0),
             stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD],
             decode: Mutex::default(), finished: Mutex::default(), hold: AtomicBool::new(false), stall_ms: AtomicU32::new(0),
-            looks: AtomicUsize::new(0) })
+            publish_ms: AtomicU32::new(0), looks: AtomicUsize::new(0) })
     }
     fn load(&self, counter: Counter) -> u32 { self.words[counter.offset(self.slots) / 4].load(Ordering::Acquire) }
     fn store(&self, counter: Counter, value: u32) { self.words[counter.offset(self.slots) / 4].store(value, Ordering::Release) }
@@ -473,6 +475,7 @@ impl Backend for Fake {
     fn publish(&mut self, sequence: u32) {
         if !reached(self.world.load(Counter::Landed), sequence) { self.world.store(Counter::Landed, sequence); }
         self.world.released.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(self.world.publish_ms.swap(0, Ordering::AcqRel).into()));
     }
 }
 

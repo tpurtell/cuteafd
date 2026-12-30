@@ -12,6 +12,11 @@ const POLL: u64 = 100;
 /// A worker whose passes start at the given times, for a card that is done at `card` and replies that are there at
 /// `replied`, both counted from the start of the wave at 1 ms.
 fn play(wave: DecodeWave, card: u64, replied: u64, passes: impl IntoIterator<Item = u64>) -> Vec<Finished> {
+    play_slow(wave, card, replied, 0, passes)
+}
+
+/// The same with a worker that is off its core for `slow` around the publication of the landing.
+fn play_slow(wave: DecodeWave, card: u64, replied: u64, slow: u64, passes: impl IntoIterator<Item = u64>) -> Vec<Finished> {
     let (start, mut clock) = (1_000 * US, FinishClock::default());
     clock.posted(wave, 0, 7, start);
     let mut waiting = true;
@@ -21,7 +26,7 @@ fn play(wave: DecodeWave, card: u64, replied: u64, passes: impl IntoIterator<Ite
             at >= card
         });
         if waiting && at + POLL >= replied {
-            clock.landed_at(7, start + at + POLL);
+            clock.landed_at(7, start + at + POLL, start + at + POLL + slow);
             waiting = false;
         } else if waiting {
             clock.unanswered(7);
@@ -64,6 +69,22 @@ fn a_certain_order_is_told_even_when_the_worker_came_late() {
         let seen = told(&play(wave(5, 9), card * US, replied * US, passes.iter().map(|at| at * US)));
         assert_eq!(seen, expected, "card {card}, replies {replied}, passes {passes:?}");
     }
+}
+
+/// The card can see the landing before the worker reads the clock again.
+#[test]
+fn a_slow_publication_never_lengthens_the_sparks_part_or_turns_the_order() {
+    let passes = |slow: u64| (0..=700).chain(701 + slow..6_000 + slow).map(|at| at * US);
+    let play = |card: u64, slow: u64| told(&play_slow(wave(5, 9), card * US, 700 * US, slow * US, passes(slow)));
+    // The card's word was seen before: Sparks last, at the latest known moment before the landing.
+    assert_eq!(play(300, 10), (both(300, 700), Told::Measured));
+    assert_eq!(play(300, 900), (both(300, 700), Told::Bounded));
+    // The card finished during the publication, before or after the landing.
+    assert_eq!(play(750, 100), (Finish::Both { card_ns: 800 * US + POLL, spark_ns: 800 * US + POLL }, Told::Tied));
+    assert_eq!(play(750, 900), (Finish::Missing, Told::Unordered));
+    // The card was still out after it: card last, counted from the end of the publication.
+    assert_eq!(play(2_000, 900), (both(1_999, 1_600), Told::Bounded));
+    assert_eq!(play(5_000, 900), (both(5_000, 1_600), Told::Measured));
 }
 
 #[test]
