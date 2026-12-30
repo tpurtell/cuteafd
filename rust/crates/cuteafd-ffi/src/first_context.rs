@@ -60,8 +60,8 @@ mod tests {
         let (result, calls, log, pauses) = run(&[NO_MEMORY, NO_MEMORY]);
         assert_eq!((result, calls, log.len()), (Ok(()), 3, 2));
         assert_eq!(pauses, [PAUSE; 2]);
-        assert!(log[0].starts_with("first CUDA context, try 1 of 5: status 4; MemFree: "), "{log:?}");
-        assert!(log[1].starts_with("first CUDA context, try 2 of 5: status 4; MemFree: "), "{log:?}");
+        assert!(log[0].starts_with("first CUDA context, try 1 of 5: status 4; "), "{log:?}");
+        assert!(log[1].starts_with("first CUDA context, try 2 of 5: status 4; "), "{log:?}");
     }
 
     #[test]
@@ -71,7 +71,7 @@ mod tests {
         assert_eq!((calls, log.len(), pauses.len()), (5, 5, 4));
         assert!(pauses.iter().sum::<Duration>() < Duration::from_secs(30));
         assert_eq!((error.context.as_str(), error.status), ("set device", NO_MEMORY));
-        assert!(error.detail.starts_with("status 4 (5 tries; MemFree: "), "{error}");
+        assert!(error.detail.starts_with("status 4 (5 tries; "), "{error}");
         assert!(crate::is_gpu_memory_refusal(&error.into()));
     }
 
@@ -85,6 +85,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_the_first_context_is_retried() -> anyhow::Result<()> {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;

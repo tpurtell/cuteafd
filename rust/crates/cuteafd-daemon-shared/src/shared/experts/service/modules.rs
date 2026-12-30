@@ -482,8 +482,10 @@ mod tests {
         let run = include_str!("../service.rs").split("pub async fn run(").nth(1)
             .and_then(|text| text.split("pub struct NativeExpertServiceConfig").next()).expect("worker entry");
         assert!(!run.contains(".cuda_set_device("));
-        for encoders in run.split("start_encoders(").take(2) {
-            assert_eq!(encoders.matches(".cuda_bind_first_context(").count(), 1);
+        let starts: Vec<_> = run.split("start_encoders(").collect();
+        assert_eq!(starts.len(), 3, "sidecar-only and encoder-only each start the encoders once");
+        for before in &starts[..2] {
+            assert_eq!(before.matches(".cuda_bind_first_context(").count(), 1);
         }
     }
 
