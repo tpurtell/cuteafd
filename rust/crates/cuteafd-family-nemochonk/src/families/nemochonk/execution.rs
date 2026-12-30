@@ -32,6 +32,7 @@ use super::{
     weights::RankWeights,
     workspace::{self, Workspace},
 };
+use crate::shared::experts::cache::OnlineCacheTelemetry;
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
@@ -3549,6 +3550,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         self.experts.tick_online_expert_cache()
+    }
+
+    fn online_expert_telemetry(&self) -> Option<OnlineCacheTelemetry> {
+        self.experts.online_expert_cache_telemetry()
     }
 }
 
