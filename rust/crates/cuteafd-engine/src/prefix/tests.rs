@@ -4138,6 +4138,20 @@ fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() 
     pc.retain_pages_for_dma(&victim.pages[3..4]).unwrap();
     assert!(plan(&pc, 2).is_none(), "DMA pins the private suffix");
     pc.release_dma_pages(&fake, &victim.pages[3..4]).unwrap();
+    // Protect against an exact recapture during a store, even with spare bank slots.
+    pc.set_kv_tier_active_eviction(Some(owner));
+    pc.set_kv_tier_eviction_anchor(Some(sibling));
+    assert!(!pc.capture(&fake, SnapshotKind::Prompt, &b, &pb, After::default()).unwrap());
+    assert!(pc.has_vault_prefix(sibling, 2));
+    pc.set_kv_tier_active_eviction(None);
+    let frames: Vec<_> = pb.pages[..2].iter().map(|&p| (p, pc.pool().generation(p))).collect();
+    assert!(pc.find_vault_prefix(&frames).is_some());
+    let mut stale = frames.clone();
+    stale[1].1 = stale[1].1.wrapping_add(1);
+    assert_eq!(pc.find_vault_prefix(&stale), None, "every generation must match");
+    stale = frames.clone();
+    stale.reverse();
+    assert_eq!(pc.find_vault_prefix(&stale), None, "page order must match");
     // Equal-sized siblings compete by recency, including traffic through the vault.
     let third = [a[..2 * ROWS].to_vec(), seq(300, 2 * ROWS)].concat();
     let (_, _, third_p) = serve(&mut pc, &fake, 2, &third, &[], third.len());

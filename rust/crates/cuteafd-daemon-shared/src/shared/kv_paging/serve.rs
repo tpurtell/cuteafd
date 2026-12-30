@@ -1154,7 +1154,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .iter()
             .filter(|(id, s)| !s.pinned_by_restore && self.vaulted_marks.contains_key(id))
             .min_by_key(|(&id, s)| {
-                let live = s.shared_prefix.is_none_or(|(owner, n)| cache.has_vault_prefix(owner, n));
+                let live = s.prefix_available(cache);
                 (live, s.last_use, s.kind == SnapshotKind::Turn, id)
             })
             .map(|(&id, s)| (id, s.tier));
@@ -1532,11 +1532,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.ensure_free_halves(cache, family, need_halves, keep)
     }
 
-    /// True iff `kind`'s bank is full, the exact oldest entry that `PrefixCache::prepare_capture`
-    /// will evict from `kind`'s bank is NOT the currently active eviction (or one of its deferred
-    /// superseded prompts), is freeable (not pinned by any live/deferred request), frees a mark
-    /// slot if the GPU `MarkArena` is full, AND is guaranteed non-vaultable (shares complete-unit
-    /// pages with another retained snapshot and is not exclusively vaultable).
+    /// Can a full bank make room without a vault transfer? Protect the active
+    /// victim and its anchor during the store. A shared prefix still allows a
+    /// transfer if the victim has complete private units behind it.
     ///
     /// Used by the scheduler when the tick's single vault-eviction step was already spent (or an
     /// eviction of another snapshot is in flight) so a capture that only requires a zero-DMA
@@ -2259,10 +2257,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             if resume == 0 || resume > tokens.len() || !tokens.starts_with(&snap.tokens) {
                 continue;
             }
-            if let Some((owner, count)) = snap.shared_prefix {
-                if !cache.is_some_and(|c| c.has_vault_prefix(owner, count)) {
-                    continue;
-                }
+            if snap.shared_prefix.is_some() && !cache.is_some_and(|c| snap.prefix_available(c)) {
+                continue;
             }
             let exact_whole_prompt = resume == tokens.len();
             // Review #5381 I12: fail closed if metadata is missing — never serve a vaulted
@@ -2416,10 +2412,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.coordinator
             .check_single_context_fits_card(lease.prompt(), hot_card_tokens)?;
 
-        let Some(snap) = self.coordinator.vaulted_snapshots().get(&snapshot_id) else {
+        let Some(snap) = self.coordinator.resolve_snapshot(snapshot_id, cache) else {
             return Ok(BeginRestoreOutcome::SnapshotUnavailable);
         };
-        let shared_prefix = snap.shared_prefix;
+        let shared_prefix = snap.binding();
         let restore_tier = snap.tier;
         let first = shared_prefix.map_or(0, |(_, count)| count);
         let keep = shared_prefix.map(|(owner, _)| owner);
@@ -2653,7 +2649,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 let quiescent = !matches!(state, Some((_, RestoreState::Failed { quiescent: false, .. })));
                 let _ = self.coordinator.finish_restore(conversation_id);
                 let outcome = if quiescent && self.coordinator.fences().all_recyclable(&tracked_frames) {
-                    cache.release(family, &card_pages).map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                    if let Err(error) = cache.release(family, &card_pages) {
+                        self.record_quarantined_state_slot(slot);
+                        self.prune_stale_meta();
+                        self.sync_pending_flag(cache);
+                        self.refresh_accounting(cache);
+                        return Err(KvPagingError::Prefix(error.to_string()));
+                    }
                     CancelOutcome::DrainedClean
                 } else {
                     self.record_quarantined_state_slot(slot);

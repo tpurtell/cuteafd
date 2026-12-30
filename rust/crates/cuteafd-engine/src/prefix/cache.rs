@@ -2120,6 +2120,23 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .map(|(&id, _)| Some((id, count)))
     }
 
+    /// Find another retained snapshot owning every complete leading page of a
+    /// vaulted prefix. Tokens or recycled page numbers alone cannot establish identity.
+    pub fn find_vault_prefix(&self, frames: &[(u32, u32)]) -> Option<EntryId> {
+        if frames.is_empty() || frames.iter().any(|&(page, generation)| {
+            page as usize >= self.pool.capacity() || self.pool.refs(page) == 0
+                || self.pool.generation(page) != generation
+        }) {
+            return None;
+        }
+        self.entries.iter()
+            .filter(|(_, e)| self.pool.full_pages(e.tokens.len()) >= frames.len()
+                && e.pages.len() >= frames.len()
+                && e.pages.iter().zip(frames).all(|(&page, &(expected, _))| page == expected))
+            .min_by_key(|(_, e)| (e.pages.len(), std::cmp::Reverse(e.last_use)))
+            .map(|(&id, _)| id)
+    }
+
     pub fn has_vault_prefix(&self, owner: EntryId, count: usize) -> bool {
         self.entries.get(&owner).is_some_and(|e| {
             e.pages.len() >= count && count <= self.pool.full_pages(e.tokens.len())

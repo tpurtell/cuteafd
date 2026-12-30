@@ -7271,7 +7271,7 @@ mod mark_side_payload_tests {
     #[test]
     fn shared_system_prompt_vaults_only_private_units_and_restores_exact_marks() -> anyhow::Result<()> {
         // Drop the anchor during the store, before admission, or after admission.
-        for drop_at in ["store", "match", "fetch", "cancel", "parity", "pinned", "unproven", "pending"] {
+        for drop_at in ["store", "match", "replace", "fetch", "cancel", "parity", "pinned", "unproven", "pending"] {
             let mut family = MarkSimFamily::new(8, 3, 2, OpenPageRows::CarriedByMark);
             let need = if drop_at == "parity" {
                 family.layout.page_owners = PageOwners::Parity;
@@ -7310,7 +7310,7 @@ mod mark_side_payload_tests {
                 &p,
                 After::default()
             )?);
-            let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+            let mut anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
             p.len = tokens.len();
             family.write_live_snapshot(0, &p.pages, &tokens);
             let logits = [1.25f32, -3.5];
@@ -7340,12 +7340,14 @@ mod mark_side_payload_tests {
             assert!(!rt.bank_victim_is_unvaultable(&cache, SnapshotKind::Prompt));
             assert!(!cache.make_room(&family, 8, None)?);
             assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
+            let victim = active.entry_id;
             if drop_at == "store" {
                 assert!(cache.evict_snapshot(&family, anchor)?);
                 assert!(matches!(
                     rt.ensure_free_halves_step(&mut cache, &family, need, None)?,
                     EvictStepResult::RolledBack { .. }
                 ));
+                assert_eq!(rt.evict_store_failure_count(victim), 0, "missing anchor is a card race");
                 assert!(rt.coordinator().vaulted_snapshots().is_empty());
                 assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
                 assert_eq!(cache.peek(&tokens, true), tokens.len());
@@ -7382,6 +7384,24 @@ mod mark_side_payload_tests {
                         None
                     )
                     .is_none());
+            }
+            if drop_at == "replace" {
+                // A retry takes over the same complete page after lookup but before admission.
+                let mut branch = tokens[..PAGE_ROWS].to_vec();
+                branch.push(999);
+                let fork = cache.admit(&family, &branch, branch.len(), false, build)?;
+                assert_eq!(fork.resume, PAGE_ROWS);
+                assert_eq!(fork.placement.pages[0], root);
+                assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens[..PAGE_ROWS],
+                    &fork.placement, After::default())?);
+                cache.release(&family, &fork.placement.pages)?;
+                let replacement = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+                assert_ne!(replacement, anchor);
+                anchor = replacement;
+                let rebound = rt.match_available_vaulted_prefix(
+                    Some(&cache), &tokens, &[], true, &family.record_format(), None,
+                ).expect("replacement holds the original complete page");
+                assert_eq!(rebound.snapshot_id, hit.snapshot_id);
             }
             // Destroy the released device bytes so success requires actual suffix transfers.
             for page in 0..8 {
@@ -10079,7 +10099,16 @@ mod mark_side_payload_tests {
                 );
             }
         }
+        // Disconnect after the transport has finished, with a dirty cache. A failed
+        // release must remove the state slot from admission even without a live copy.
+        assert!(cache.capture(&family, SnapshotKind::Turn, &t1, &p1_restored, After::default())?);
+        fail_next_drain.store(true, Ordering::SeqCst);
+        let cancelled = rt.cancel_restore(conv_id, 0, p1_restored.pages.clone(), &mut cache, &family);
+        assert!(matches!(cancelled, Err(KvPagingError::Prefix(_))));
+        assert_eq!(rt.quarantined_state_slot_count(), 1);
+        // The simulated failure is one-shot. Clean up after a successful retry.
         cache.release(&family, &p1_restored.pages)?;
+        cache.clear(&family)?;
         let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
         assert_eq!(cache.pool().free(), pages);
         Ok(())

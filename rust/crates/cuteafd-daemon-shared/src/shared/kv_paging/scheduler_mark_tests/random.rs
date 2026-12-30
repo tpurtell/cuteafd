@@ -111,7 +111,7 @@ struct Script {
 }
 
 impl Script {
-    fn random(seed: u64) -> Self {
+    fn random(seed: u64, common: bool) -> Self {
         let mut r = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
         let paged = r.chance(25);
         let slots = r.range(1, 4);
@@ -119,7 +119,9 @@ impl Script {
         let systems = [0, r.range(20, 200), r.range(64, 130)];
         let longest = number("CUTEAFD_KV_TIER_RANDOM_DELAY", 400) as usize;
         let delays = [0, 0, 1, 7, 12, 40, 200, 1500, 4000];
-        let conversations = (0..r.range(1, 6))
+        let system = common.then(|| r.range(64, 400));
+        let peers = if common { r.range(3, 7) } else { r.range(1, 6) };
+        let mut conversations: Vec<_> = (0..peers)
             .map(|_| {
                 let start = if r.chance(50) { 0 } else { r.range(0, 200) };
                 let turns = (0..r.range(1, 4))
@@ -152,15 +154,38 @@ impl Script {
                     })
                     .collect();
                 Conversation {
-                    system: r.pick(&systems),
+                    system: system.unwrap_or_else(|| r.pick(&systems)),
                     start,
                     turns,
                 }
             })
             .collect();
+        if let Some(system) = system {
+            // Publish a system-only Prompt before siblings branch from it.
+            for c in &mut conversations {
+                c.start += 12;
+                for t in &mut c.turns {
+                    t.user = t.user.min(120);
+                }
+                for _ in 0..2 {
+                    c.turns.push(Turn {
+                        ask: Ask::Next,
+                        user: r.range(1, 80),
+                        output: r.range(1, 60),
+                        think: r.range(0, 60),
+                        cancel: r.chance(15).then(|| r.range(0, 30)),
+                    });
+                }
+            }
+            conversations.insert(0, Conversation {
+                system,
+                start: 0,
+                turns: vec![Turn { ask: Ask::Next, user: 0, output: 2, think: 0, cancel: None }],
+            });
+        }
         Self {
             seed,
-            pages: r.range(8, 28),
+            pages: if common { r.range(12, 32) } else { r.range(8, 28) },
             marks: entries * 2 + r.range(0, 4),
             slots,
             entries,
@@ -1068,6 +1093,15 @@ fn smaller(script: &Script) -> Vec<Script> {
 
 #[test]
 fn random_sequences_keep_every_token_page_and_mark() -> anyhow::Result<()> {
+    check_random_sequences(false)
+}
+
+#[test]
+fn random_common_system_prompt_keeps_every_token_page_and_mark() -> anyhow::Result<()> {
+    check_random_sequences(true)
+}
+
+fn check_random_sequences(common: bool) -> anyhow::Result<()> {
     let first = number("CUTEAFD_KV_TIER_RANDOM_SEED", 1_521_000);
     let count = number("CUTEAFD_KV_TIER_RANDOM_COUNT", 40);
     let one = std::env::var("CUTEAFD_KV_TIER_RANDOM_ONE")
@@ -1107,7 +1141,7 @@ fn random_sequences_keep_every_token_page_and_mark() -> anyhow::Result<()> {
             .collect(),
     };
     for seed in seeds {
-        let script = Script::random(seed);
+        let script = Script::random(seed, common);
         if one.is_some() {
             println!("{script:#?}");
         }

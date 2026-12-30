@@ -88,13 +88,48 @@ pub struct VaultedSnapshot {
     pub last_use: u64,
     pub tokens: Vec<u32>,
     pub tier: BackingTier,
-    /// Weak reference to the retained entry and leading page count. Only suffix units
-    /// occupy slots. Losing this entry makes the snapshot a miss, never a stale read.
-    pub shared_prefix: Option<(EntryId, usize)>,
+    /// The anchor is protected during the store only. Keep the complete leading
+    /// page identities without pinning them so another retained entry can take over.
+    pub shared_prefix: Option<(EntryId, Vec<(u32, u32)>)>,
     pub units: Vec<VaultedUnit>,
     /// True while a returning conversation is actively restoring (or draining cancellation of)
     /// this snapshot, preventing LRU vault drops or duplicate restores from touching its slots.
     pub pinned_by_restore: bool,
+}
+
+impl VaultedSnapshot {
+    pub(super) fn binding(&self) -> Option<(EntryId, usize)> {
+        self.shared_prefix.as_ref().map(|(id, frames)| (*id, frames.len()))
+    }
+
+    fn prefix_owner<E: CopyEngine, M: Clone + Default>(
+        &self, cache: &PrefixCache<E, M>,
+    ) -> Option<EntryId> {
+        let (id, frames) = self.shared_prefix.as_ref()?;
+        // IDs are immutable and never reused. Only a replacement needs a frame scan.
+        if cache.has_vault_prefix(*id, frames.len()) {
+            Some(*id)
+        } else {
+            cache.find_vault_prefix(frames)
+        }
+    }
+
+    pub(super) fn prefix_available<E: CopyEngine, M: Clone + Default>(
+        &self, cache: &PrefixCache<E, M>,
+    ) -> bool {
+        self.shared_prefix.is_none() || self.prefix_owner(cache).is_some()
+    }
+
+    fn rebind_prefix<E: CopyEngine, M: Clone + Default>(&mut self, cache: &PrefixCache<E, M>) -> bool {
+        if self.shared_prefix.is_none() {
+            return true;
+        }
+        let Some(owner) = self.prefix_owner(cache) else { return false };
+        if let Some((id, _)) = &mut self.shared_prefix {
+            *id = owner;
+        }
+        true
+    }
 }
 
 /// State of a returning conversation restoring its vaulted units without blocking active requests.
@@ -371,6 +406,7 @@ pub struct KvTierCoordinator {
     fences: FrameFenceTracker,
     tier_health: BTreeMap<BackingTier, TierHealth>,
     vaulted: BTreeMap<u64, VaultedSnapshot>,
+    last_retained_ids: Vec<EntryId>,
     restoring: BTreeMap<u64, RestoringConversation>,
     active_eviction: Option<ActiveEviction>,
     pending_cleanup: Vec<PendingCleanupItem>,
@@ -391,6 +427,7 @@ impl KvTierCoordinator {
             fences: FrameFenceTracker::new(),
             tier_health,
             vaulted: BTreeMap::new(),
+            last_retained_ids: Vec::new(),
             restoring: BTreeMap::new(),
             active_eviction: None,
             pending_cleanup: Vec::new(),
@@ -1687,9 +1724,17 @@ impl KvTierCoordinator {
             });
         }
 
-        // Vault handles borrow the cache during submission. Snapshot the small retained
-        // entry index once per step so full-vault retries can prefer dead bindings.
-        let live_entries: Vec<_> = cache.retained_entry_ids().collect();
+        // Vault handles borrow the cache during submission. Refresh stale anchors
+        // before ranking orphans, but never rescan the vault on every poll of a
+        // parked store. Only changes in retained entries can supply a new anchor.
+        if !cache.retained_entry_ids().eq(self.last_retained_ids.iter().copied()) {
+            self.last_retained_ids.clear();
+            self.last_retained_ids.extend(cache.retained_entry_ids());
+            for snapshot in self.vaulted.values_mut().filter(|s| !s.pinned_by_restore) {
+                snapshot.rebind_prefix(cache);
+            }
+        }
+        let live_entries = self.last_retained_ids.clone();
         let mut units_moved_this_step = 0usize;
         let mut lru_dropped_this_step = 0usize;
 
@@ -1745,8 +1790,8 @@ impl KvTierCoordinator {
                         ) {
                             Ok(tx) => break tx,
                             Err(KvPagingError::VaultFull { .. }) => {
-                                let orphan = |s: &VaultedSnapshot| s.shared_prefix
-                                    .is_some_and(|(owner, _)| live_entries.binary_search(&owner).is_err());
+                                let orphan = |s: &VaultedSnapshot| s.shared_prefix.as_ref()
+                                    .is_some_and(|(owner, _)| live_entries.binary_search(owner).is_err());
                                 let dropped = self.drop_lru_vault_snapshot_matching(v, orphan)
                                     .and_then(|id| match id {
                                         Some(_) => Ok(id),
@@ -2105,7 +2150,11 @@ impl KvTierCoordinator {
                         last_use: self.clock,
                         tokens: active.tokens,
                         tier: active.tier,
-                        shared_prefix: active.shared_prefix,
+                        shared_prefix: active.shared_prefix.map(|(id, count)| {
+                            let frames = active.unit_pages[..count].iter()
+                                .map(|&p| (p, cache.pool().generation(p))).collect();
+                            (id, frames)
+                        }),
                         units: active.moved_units,
                         pinned_by_restore: false,
                     },
@@ -2200,6 +2249,17 @@ impl KvTierCoordinator {
         let id = snapshot.snapshot_id;
         self.vaulted.insert(id, snapshot);
         Ok(id)
+    }
+
+    /// Resolve again at admission because the anchor can change after lookup.
+    pub(super) fn resolve_snapshot<E: CopyEngine, M: Clone + Default>(
+        &mut self, snapshot_id: u64, cache: &PrefixCache<E, M>,
+    ) -> Option<&VaultedSnapshot> {
+        let snapshot = self.vaulted.get_mut(&snapshot_id)?;
+        if !snapshot.pinned_by_restore && !snapshot.rebind_prefix(cache) {
+            return None;
+        }
+        Some(snapshot)
     }
 
     /// Pre-admission validation shared by `admit_returning_restore` and `restore_then_fork_step`.
@@ -2297,7 +2357,7 @@ impl KvTierCoordinator {
         snapshot_id: u64,
         destination_frames: Vec<(u32, u64)>,
     ) -> Result<RestoreAdmission, KvPagingError> {
-        if self.vaulted.get(&snapshot_id).and_then(|s| s.shared_prefix) != shared_prefix {
+        if self.vaulted.get(&snapshot_id).and_then(VaultedSnapshot::binding) != shared_prefix {
             return Err(KvPagingError::Rejected("missing retained prefix binding".into()));
         }
         let (tier, total_units, pages_per_unit) = self.validate_restore_admission_preconditions(
@@ -2987,7 +3047,10 @@ impl KvTierCoordinator {
             )));
         }
         let native_rows = usize::from(self.config.native_unit_rows);
-        let shared_prefix = self.vaulted[&snapshot_id].shared_prefix;
+        let Some(snapshot) = self.resolve_snapshot(snapshot_id, cache) else {
+            return Ok(None);
+        };
+        let shared_prefix = snapshot.binding();
         let first = shared_prefix.map_or(0, |(_, count)| count);
         if shared_prefix.is_some_and(|(id, n)| !cache.has_vault_prefix(id, n)
             || n > cache.pool().full_pages(family.write_frontier(self.vaulted[&snapshot_id].tokens.len())))

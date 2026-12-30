@@ -8494,7 +8494,7 @@ fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanl
         let snap = &coord.vaulted_snapshots()[&snapshot_id];
         assert_eq!(snap.kind, SnapshotKind::Turn);
         assert_eq!(snap.tokens, turn);
-        assert_eq!(snap.shared_prefix, Some((anchor, 1)));
+        assert_eq!(snap.binding(), Some((anchor, 1)));
         assert_eq!(snap.units.len(), 1);
         assert_eq!(snap.units[0].logical_unit_idx, 1);
         assert_eq!(vault.total_writes_submitted, 1);
@@ -8583,7 +8583,7 @@ fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanl
             &mut cache, &family, &mut vault, Some(SnapshotKind::Turn), Some(anchor), &leg_specs, mk_store, 8,
         )?;
         let EvictOutcome::MovedToVault { snapshot_id, units_moved: 1, .. } = ev else { panic!("{ev:?}") };
-        assert_eq!(coord.vaulted_snapshots()[&snapshot_id].shared_prefix, Some((anchor, 2)));
+        assert_eq!(coord.vaulted_snapshots()[&snapshot_id].binding(), Some((anchor, 2)));
         assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 2);
         assert_eq!(cache.pool().free(), 4);
 
