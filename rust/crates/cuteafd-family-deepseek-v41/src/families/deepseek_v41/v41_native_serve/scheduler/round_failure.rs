@@ -106,8 +106,11 @@ pub(super) fn resets() -> u64 { RESETS.load(std::sync::atomic::Ordering::Relaxed
 
 /// Reset only after a round-wide fault; callers invoke this after both lanes
 /// drain. The callback keeps the classification and reset decision inseparable.
-pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: &anyhow::Error,
+pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: anyhow::Error,
     reset: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    // A typed request fault can carry a failed drain as context. Leave every
+    // member for terminal cleanup after the RemoteArena failure fence.
+    if error.is::<crate::shared::serve::lanes::UnprovenDrain>() { return Err(error); }
     if let Some(failure) = error.downcast_ref::<crate::shared::serve::RequestFailure>() {
         if fail_request(active, failure) { return Ok(()); }
     }
@@ -117,8 +120,8 @@ pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: &anyhow::E
             return Ok(());
         }
     }
-    fail_round(active, error);
-    reset()
+    fail_round(active, &error);
+    reset().map_err(|reset| error.context(format!("resetting expert links failed: {reset:#}")))
 }
 
 /// Take every done member out of the round and release it. A release error is
@@ -406,9 +409,9 @@ pub(super) mod tests {
         let (bad, mut bo, _) = active_fixture(11, 0);
         let (c, mut co, _) = active_fixture(12, 1);
         let mut active = [Some(a), Some(bad), Some(c)];
-        let failure = anyhow::Error::new(crate::shared::serve::RequestFailure::new(11, "member shape differs"))
+        let failure = || anyhow::Error::new(crate::shared::serve::RequestFailure::new(11, "member shape differs"))
             .context("decode validation");
-        for _ in 0..2 { handle(&mut active, &failure, || panic!("request fault must not reset links")).unwrap(); }
+        for _ in 0..2 { handle(&mut active, failure(), || panic!("request fault must not reset links")).unwrap(); }
         assert!(matches!(bo.try_recv(), Ok(Err(cuteafd_api::openai::NativeFailure::Retry(message)))
             if message.contains("11") && message.contains("retry")));
         assert!(bo.try_recv().is_err());
@@ -437,7 +440,7 @@ pub(super) mod tests {
         let errors = ErrorLog::default();
         let mut active = round(3, 0, &errors);
         let mut resets = 0;
-        handle(&mut active, &fault("retained frontier download extent differs"), || { resets += 1; Ok(()) }).unwrap();
+        handle(&mut active, fault("retained frontier download extent differs"), || { resets += 1; Ok(()) }).unwrap();
         assert_eq!(resets, 1);
         assert_eq!(errors.lock().unwrap().len(), 3);
         let mut releaser = FakeReleaser { leases: leases(3), retired: 0, fail_on: None };
@@ -460,10 +463,27 @@ pub(super) mod tests {
             assert!(format!("{error:#}").contains("member shape differs"));
             assert!(!error.is::<RequestFailure>(), "local fault is context text, not a downcastable cause");
             let mut resets = 0;
-            handle(&mut active, &error, || { resets += 1; Ok(()) }).unwrap();
+            handle(&mut active, error, || { resets += 1; Ok(()) }).unwrap();
             assert_eq!(resets, 1);
             assert_eq!(errors.lock().unwrap().len(), 3);
         }
+    }
+
+    #[test]
+    fn failed_cleanup_does_not_retry_a_request_or_reset_links() {
+        use crate::shared::serve::{lanes, RequestFailure};
+        let (member, mut rx, _) = active_fixture(10, 0);
+        let mut active = [Some(member)];
+        let original = RequestFailure::new(10, "verification mask failed");
+        let error = lanes::after_cleanup(Err(original.into()), Err(fault("discard failed"))).unwrap_err();
+        let error = handle(&mut active, error, || panic!("unsafe reset")).unwrap_err();
+        assert!(error.is::<lanes::UnprovenDrain>() && error.is::<RequestFailure>());
+        assert!(format!("{error:#}").contains("discard failed"));
+        assert!(rx.try_recv().is_err(), "terminal drain must precede client completion");
+        assert!(!active[0].as_ref().unwrap().is_done());
+        fail_round(&mut active, &error);
+        assert!(rx.try_recv().unwrap().is_err());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -475,7 +495,7 @@ pub(super) mod tests {
         let error = runtime.block_on(LaneSet::default().join(
             async { Err(RequestFailure::new(0, "shape").into()) },
             async { Err(RequestFailure::new(1, "capacity").into()) })).unwrap_err();
-        handle(&mut active, &error, || panic!("local faults must not reset links")).unwrap();
+        handle(&mut active, error, || panic!("local faults must not reset links")).unwrap();
         assert_eq!(errors.lock().unwrap().len(), 2);
         assert!(!active[2].as_ref().unwrap().done);
     }
@@ -614,7 +634,7 @@ pub(super) mod tests {
     fn serve_admission_releases_never_propagate() {
         let source = include_str!("../scheduler.rs");
         let start = source.find(concat!("pub(super) fn ", "serve<")).expect("serve");
-        let end = start + source[start..].find(concat!("media.stop(", "requests")).expect("end of serve");
+        let end = start + source[start..].find(concat!("media.stop(", "&mut release")).expect("end of serve");
         let body = &source[start..end];
         assert!(!body.contains(concat!("release_if_present(lease)", "?")), "KV release `?` in serve");
         assert!(!body.contains(concat!("draft.release(id)", "?")), "draft release `?` in serve");

@@ -1125,6 +1125,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let mut times = super::prefill_target::V41PrefillTimes::default();
     // Keep pending owners outside the fallible loop so every fatal exit can drain them.
     let mut admitted = std::collections::VecDeque::<PackedAdmission>::new();
+    let mut fatal_admission = None;
     let mut media_ready = std::collections::VecDeque::new();
     // Validate the final startup owner before publishing a healthy front door.
     let gpu_turn = crate::shared::gpu_turn::process_paired_turn();
@@ -1376,6 +1377,12 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             })();
             let (hit, restore, resume) = match admitted {
                 Ok(value) => value,
+                Err(error) if error.is::<crate::shared::serve::lanes::UnprovenDrain>() => {
+                    // Keep the binding and its lease pinned. Notify after both
+                    // RemoteArena owners complete terminal shutdown.
+                    fatal_admission = Some(events);
+                    return Err(error);
+                }
                 Err(error) => {
                     round_failure::release_admission(&mut *requests, draft.as_deref_mut(), lease, id);
                     if error.downcast_ref::<crate::families::deepseek_v41::v41_compressor::SourcePoolExhausted>().is_some() {
@@ -1585,7 +1592,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             tracing::error!(error=%format!("{error:#}"), "native decode round failed");
             stall::mark(stall::Phase::Failed, active.iter().flatten().count());
             // RV3-4: answer and mark the members before a reset `?` can leave `serve`.
-            round_failure::handle(&mut active, &error, || {
+            if lib.is_quarantined_after_failed_drain() { return Err(error); }
+            round_failure::handle(&mut active, error, || {
                 round_failure::count_reset();
                 P::reset_connections(first_transport)?;
                 if let Some(second) = second_transport.as_deref_mut() { P::reset_connections(second)?; }
@@ -1601,6 +1609,9 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     // every active RemoteArena engine BEFORE draining/waking client requests so pending RDMA ops
     // abort cleanly and `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) is
     // strictly emitted before clients observe terminal completion.
+    let quarantine = lib.is_quarantined_after_failed_drain()
+        || result.as_ref().is_err_and(|e| e.is::<crate::shared::serve::lanes::UnprovenDrain>());
+    if quarantine { lib.quarantine_module_after_failed_drain(); }
     let terminal_reason = match &result {
         Err(error) => Some(cuteafd_transport::health::failure_reason().unwrap_or_else(|| {
             let reason = format!("scheduler stopped: {error:#}");
@@ -1614,9 +1625,14 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         prefixes.fail_and_drain_remote_arena(reason);
     }
     // A fatal target/transport error must not orphan encoder tickets or cache owners.
-    {
-        let message = match &result { Ok(()) => "serve loop stopped".to_owned(),
-            Err(error) => format!("serve loop stopped: {error:#}") };
+    let message = match &result { Ok(()) => "serve loop stopped".to_owned(),
+        Err(error) => format!("serve loop stopped: {error:#}") };
+    if let Some(events) = fatal_admission { let _ = events.send(Err(message.clone().into())); }
+    if quarantine {
+        // No more device operations or captures on these request/draft banks.
+        round_failure::fail_round(&mut active, &anyhow::anyhow!("{message}"));
+        for member in active.iter_mut().flatten() { member.console_retire(); }
+    } else {
         let mut releaser = round_failure::RetireAdapter { requests: &mut *requests,
             prefixes: &mut prefixes, draft: draft.as_deref_mut() };
         let report = round_failure::drain_on_exit(&mut active, &mut releaser, &message);
@@ -1625,17 +1641,16 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         }
     }
     admitted.extend(media_ready.drain(..).map(admission::Leased::into_admitted));
-    let message = match &result { Ok(()) => "serve loop stopped".to_owned(),
-        Err(error) => format!("serve loop stopped: {error:#}") };
-    round_failure::drain_admissions(&mut admitted, &message, |lease, id| {
-        round_failure::release_admission(requests, draft.as_deref_mut(), lease, id);
-    });
-    media.stop(requests, draft.as_deref_mut());
+    let mut release = |lease, id| {
+        if !quarantine { round_failure::release_admission(requests, draft.as_deref_mut(), lease, id); }
+    };
+    round_failure::drain_admissions(&mut admitted, &message, &mut release);
+    media.stop(&mut release);
     // Queued prompts (decode share) hold leases too: answer and release them.
     for mut waiting in prefills.drain().filter_map(|queued| queued.request) {
         let _ = waiting.prepared.job.events.send(Err(message.clone().into()));
         waiting.ticket.fail(0);
-        round_failure::release_admission(requests, draft.as_deref_mut(), waiting.lease, waiting.id);
+        release(waiting.lease, waiting.id);
     }
     result
 }
@@ -5676,7 +5691,7 @@ mod loop_abort_tests {
 
         use round_failure::handle as handle_round_failure;
         let mut resets = 0usize;
-        handle_round_failure(&mut active, &err, || {
+        handle_round_failure(&mut active, err, || {
             resets += 1;
             Ok(())
         })
@@ -5803,7 +5818,7 @@ mod loop_abort_tests {
         // Isolate member 1 and retry the round with surviving member 0 alone.
         use round_failure::handle as handle_round_failure;
         let mut resets = 0usize;
-        handle_round_failure(&mut active, &err, || {
+        handle_round_failure(&mut active, err, || {
             resets += 1;
             Ok(())
         })

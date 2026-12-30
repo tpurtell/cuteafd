@@ -450,11 +450,10 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 // commit must drain/discard this lane before the outer reset.
                 pass.discard(batch)
             } else { Ok(()) };
-            // A cleanup/device fault overrides a request-local validation
-            // failure: those links/owners are not safe to reuse without reset.
-            stopped_capture?;
-            discarded?;
-            operation?;
+            // Still attempt both cleanups. A failed discard must prevent
+            // reconnect even if the original failure named one request.
+            let operation = lanes::after_cleanup(operation, stopped_capture);
+            lanes::after_cleanup(operation, discarded)?;
             // Commit/discard settled this lane's host state; its graphs complete
             // by event on every stream they launched on (no host drain here).
             graph_cycles.complete()?;

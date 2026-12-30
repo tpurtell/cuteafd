@@ -594,7 +594,10 @@ impl<'a> V41Cache<'a> {
                 return Err(crate::families::deepseek_v41::v41_compressor::SourcePoolExhausted {
                     work_index: 0, needed: pages.needed, available: pages.free }.into());
             }
-            Err(error) => return Err(anyhow::anyhow!("{error}")),
+            Err(error) if error.requires_quarantine() => {
+                return Err(anyhow::Error::new(error).context(crate::shared::serve::lanes::UnprovenDrain));
+            }
+            Err(error) => return Err(error.into()),
         };
         // Hits attached their spans in restore_with. A cold retry has
         // discarded the failed attempt's state but kept the same lease.
