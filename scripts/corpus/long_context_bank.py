@@ -13,7 +13,8 @@ Subcommands:
 - ``validate``: run privacy/secret scanning, quality gates, Standard Fidelity exclusion
   checks, split disjointness checks, schema/hash checks, and Hugging Face
   ``apply_chat_template`` checks across local target tokenizers.
-- ``publish``: gated upload over HTTP LFS (``HF_HUB_DISABLE_XET=1``) using
+- ``publish``: gated upload over parallel HTTP LFS (``HF_HUB_DISABLE_XET=1``,
+  ``constants.HF_HUB_DISABLE_XET is True``, 16 workers) using
   ``huggingface-hub==1.33.0`` and the default HF token file. Requires ``--confirm-upload``.
 """
 from __future__ import annotations
@@ -58,6 +59,7 @@ DEFAULT_WORK_ROOT = Path.home() / "Developer/cuteafd/peerswarm.state/caches/buil
 HF_V2_REPO = "wrldsuksgo2mars/agentic-quant-panel-v2"
 HF_V2_REVISION = "54683731eb01c7c2fa5b801a0888e029a0e1b1c7"
 HF_DATASET_REPO = "wrldsuksgo2mars/agentic-quant-panel-v3"
+HTTP_LFS_WORKERS = 16
 
 # Secret & credential patterns that must never appear in any trace or metadata.
 SECRET_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1099,10 +1101,15 @@ def cmd_publish(args: argparse.Namespace) -> int:
         raise SystemExit("Refusing to publish unless HF_HUB_DISABLE_XET=1 is set in environment.")
 
     import huggingface_hub
-    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub import CommitOperationAdd, HfApi, constants
 
     if huggingface_hub.__version__ != "1.33.0":
         raise SystemExit(f"Require huggingface-hub==1.33.0, got {huggingface_hub.__version__}")
+    if constants.HF_HUB_DISABLE_XET is not True:
+        raise SystemExit(
+            "Refusing to publish: huggingface_hub.constants.HF_HUB_DISABLE_XET must be True "
+            "(set HF_HUB_DISABLE_XET=1 before importing huggingface_hub)."
+        )
 
     work_root = Path(args.work_root).expanduser().resolve()
     stage_dir = work_root / "staged_dataset"
@@ -1139,6 +1146,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
     ]
     batch_size = 160
     info = api.repo_info(args.repo_id, repo_type="dataset")
+    if bool(info.private) != bool(v2_info.private):
+        raise SystemExit(
+            f"Refusing to publish: target visibility private={bool(info.private)} "
+            f"differs from {HF_V2_REPO} private={bool(v2_info.private)}"
+        )
     head = info.sha
     for idx in range(0, len(ordered), batch_size):
         batch = ordered[idx : idx + batch_size]
@@ -1153,6 +1165,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             repo_type="dataset",
             operations=ops,
             parent_commit=head,
+            num_threads=HTTP_LFS_WORKERS,
             commit_message=(
                 f"Publish agentic-quant-panel-v3 (batch {batch_num}/{total_batches}: "
                 "agentic + exl3_standard byte-identical to v2@54683731eb + long_context 16K/32K)"

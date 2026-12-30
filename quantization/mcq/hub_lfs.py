@@ -1,4 +1,7 @@
-"""Parallel, resumable HTTP LFS publication for MCQ's publisher and release.
+"""Parallel, resumable HTTP LFS publication for HuggingFace model and dataset repos.
+
+Supports both MCQ's publisher/release pipeline and standalone CLI uploads
+(``python -m quantization.mcq.hub_lfs --repo ORG/NAME --repo-type dataset|model --folder DIR``).
 
 Each batch is one parent-guarded ``create_commit``. The caller checks its
 sources before and after the transfer and verifies the new revision against
@@ -24,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 
@@ -34,6 +38,13 @@ DEFAULT_BATCH_FILES = 48
 MAX_WORKERS = 64
 MAX_BATCH_FILES = 256  # One LFS batch-info request (SDK UPLOAD_BATCH_MAX_NUM_FILES).
 MAX_GIT_BYTES = 64 << 20  # Larger regular (non-LFS) Git uploads are refused.
+REPO_TYPES = ('model', 'dataset')
+
+
+def _validate_repo_type(repo_type):
+    if repo_type not in REPO_TYPES:
+        raise ValueError(f'unsupported repo_type {repo_type!r}; expected one of {REPO_TYPES}')
+    return repo_type
 
 
 class UploadOptions:
@@ -152,12 +163,13 @@ def check_fingerprints(files, names):
             raise ValueError('publication source changed since receipt: ' + name)
 
 
-def remote_tree(api, repo_id, revision):
+def remote_tree(api, repo_id, revision, *, repo_type='model'):
     """Pinned Hub tree as {name: {bytes, blob}}; blob is the LFS SHA256 or Git id."""
+    _validate_repo_type(repo_type)
     from huggingface_hub.hf_api import RepoFile
 
     return {entry.path: dict(bytes=entry.size, blob=entry.lfs.sha256 if entry.lfs else entry.blob_id)
-            for entry in api.list_repo_tree(repo_id, revision=revision, recursive=True, repo_type='model')
+            for entry in api.list_repo_tree(repo_id, revision=revision, recursive=True, repo_type=repo_type)
             if isinstance(entry, RepoFile)}
 
 
@@ -237,23 +249,24 @@ def folder_files(folder, ignore_patterns):
     return files
 
 
-def upload_files(api, repo_id, rows, *, commit_message, options=None, private=False):
+def upload_files(api, repo_id, rows, *, commit_message, options=None, private=False, repo_type='model', log=None):
     """Verified, resumable HTTP LFS upload of explicit rows; returns the head revision.
 
     ``rows`` maps names to dict(path, bytes, sha256[, git_blob, local]). The
     repository may hold only these files (plus the Hub's attributes); each
     committed file must match its row, and an interrupted run skips them.
     """
+    _validate_repo_type(repo_type)
     require_qualified_hub()
     options = options or UploadOptions()
     rows = {name: dict(row, path=str(row['path']), local=row.get('local') or fingerprint(row['path']))
             for name, row in rows.items()}
     check_fingerprints(rows, rows)
-    info = api.repo_info(repo_id, repo_type='model')
+    info = api.repo_info(repo_id, repo_type=repo_type)
     if bool(info.private) != private:
-        raise ValueError('published model repository is not public' if info.private
-                         else 'published model repository is not private')
-    tree = remote_tree(api, repo_id, info.sha)
+        raise ValueError(f'published {repo_type} repository is not public' if info.private
+                         else f'published {repo_type} repository is not private')
+    tree = remote_tree(api, repo_id, info.sha, repo_type=repo_type)
     # The Hub rewrites attributes; ours ride the first batch with the largest shards.
     done = committed_names(tree, rows, ignore={'.gitattributes'})
     if '.gitattributes' in rows and (done or matches(tree.get('.gitattributes', {}), rows['.gitattributes'])):
@@ -261,7 +274,7 @@ def upload_files(api, repo_id, rows, *, commit_message, options=None, private=Fa
 
     def verify(commit, batch, operations):
         done.update(batch)
-        remote = remote_tree(api, repo_id, commit)
+        remote = remote_tree(api, repo_id, commit, repo_type=repo_type)
         if set(remote) - {'.gitattributes'} != done - {'.gitattributes'}:
             raise ValueError('HTTP LFS batch inventory differs from expected files')
         for name in done - {'.gitattributes'}:
@@ -272,7 +285,7 @@ def upload_files(api, repo_id, rows, *, commit_message, options=None, private=Fa
         return info.sha
     return commit_batches(api, repo_id, rows, pending, revision=info.sha, commit_message=commit_message,
                           options=options, check_sources=lambda batch: check_fingerprints(rows, batch),
-                          verify=verify)
+                          verify=verify, log=log, repo_type=repo_type)
 
 
 def core_rows(files):
@@ -281,27 +294,35 @@ def core_rows(files):
             for name, row in files.items()}
 
 
-def upload_folder(api, repo_id, folder, *, ignore_patterns, state, commit_message, digests=None, options=None,
-                  private=False):
+def upload_folder(api, repo_id, folder, *, ignore_patterns=(), state=None, commit_message, digests=None, options=None,
+                  private=False, repo_type='model', log=None):
     """Verified, resumable HTTP LFS replacement for ``upload_large_folder``.
 
     ``digests`` maps names to writer SHA256s (weights, never reread); other
-    files are hashed once into ``state`` and reused on resume.
+    files are hashed once into ``state`` and reused on resume (when ``state``
+    is None, hashes live in a temporary directory for this run only).
     """
+    _validate_repo_type(repo_type)
+    require_qualified_hub()
     options = options or UploadOptions()
     paths = folder_files(folder, ignore_patterns)
     digests = digests or {}
-    rows = hashed_rows({n: p for n, p in paths.items() if n not in digests}, Path(state) / 'upload-hashes.json',
-                       workers=options.workers)
+    to_hash = {n: p for n, p in paths.items() if n not in digests}
+    if state is None:
+        with tempfile.TemporaryDirectory(prefix='hub-lfs-state-') as temp_state:
+            rows = hashed_rows(to_hash, Path(temp_state) / 'upload-hashes.json', workers=options.workers)
+    else:
+        rows = hashed_rows(to_hash, Path(state) / 'upload-hashes.json', workers=options.workers)
     for name, digest in digests.items():
         if name not in paths:
             raise ValueError('receipt names a file outside the publication: ' + name)
         rows[name] = dict(path=str(paths[name]), bytes=paths[name].stat().st_size, sha256=digest)
-    return upload_files(api, repo_id, rows, commit_message=commit_message, options=options, private=private)
+    return upload_files(api, repo_id, rows, commit_message=commit_message, options=options, private=private,
+                        repo_type=repo_type, log=log)
 
 
 def commit_batches(api, repo_id, files, names, *, revision, commit_message, check_sources, verify,
-                   options, leading=(), log=None, operation=receipt_operation):
+                   options, leading=(), log=None, operation=receipt_operation, repo_type='model'):
     """Commit ``names`` in order as parent-guarded batches; return the last revision.
 
     ``check_sources(batch)`` runs before and after each transfer and must raise
@@ -310,6 +331,7 @@ def commit_batches(api, repo_id, files, names, *, revision, commit_message, chec
     ``leading`` operations (server-side copies) join the first commit.
     ``operation(name, row)`` builds each add (default: from the sealed receipt).
     """
+    _validate_repo_type(repo_type)
     require_qualified_hub()
     log = log or (lambda message: print(message, flush=True))
     names, leading = list(names), list(leading)
@@ -324,7 +346,7 @@ def commit_batches(api, repo_id, files, names, *, revision, commit_message, chec
         size = sum(files[name]['bytes'] for name in batch)
         log(f'HTTP LFS batch: {len(batch)} files, {size} bytes, {options.workers} workers')
         started = time.monotonic()
-        commit = api.create_commit(repo_id, operations, repo_type='model', revision='main',
+        commit = api.create_commit(repo_id, operations, repo_type=repo_type, revision='main',
                                    parent_commit=revision, num_threads=options.workers,
                                    commit_message=commit_message).oid
         elapsed = max(time.monotonic() - started, 1e-9)
@@ -334,3 +356,84 @@ def commit_batches(api, repo_id, files, names, *, revision, commit_message, chec
         log(f'HTTP LFS committed: {offset + len(batch)}/{len(names)} files, {done}/{total} bytes, '
             f'{elapsed:.0f} s, {size * 8 / elapsed / 1e6:.0f} Mbps, {revision}')
     return revision
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        prog='python -m quantization.mcq.hub_lfs',
+        description='Verified, resumable HuggingFace Hub upload over parallel HTTP LFS (never Xet).',
+    )
+    parser.add_argument('--repo', required=True, help='target Hub repository, ORG/NAME')
+    parser.add_argument('--repo-type', required=True, choices=REPO_TYPES,
+                        help='target Hub repository type (model or dataset)')
+    parser.add_argument('--folder', required=True, type=Path, help='local directory to upload')
+    parser.add_argument('--state', type=Path, default=None,
+                        help='optional persistent state directory for upload-hashes.json (must lie outside --folder)')
+    parser.add_argument('--workers', type=_bounded(MAX_WORKERS), default=DEFAULT_WORKERS,
+                        help=f'concurrent HTTP LFS file uploads per commit (default {DEFAULT_WORKERS})')
+    parser.add_argument('--batch-files', type=_bounded(MAX_BATCH_FILES), default=DEFAULT_BATCH_FILES,
+                        help=f'files per verified commit (default {DEFAULT_BATCH_FILES})')
+    parser.add_argument('--commit-message', default='Upload via HTTP LFS',
+                        help='commit message for each verified batch')
+    parser.add_argument('--ignore', action='append', default=[],
+                        help='additional glob pattern to ignore (repeatable)')
+    parser.add_argument('--private', action='store_true',
+                        help='create/require a private repository (default: public)')
+    return parser
+
+
+def main(argv=None, *, api=None):
+    """CLI entrypoint: enforce HTTP LFS, create/verify the repo, and upload --folder."""
+    args = _build_parser().parse_args(argv)
+    parts = args.repo.split('/')
+    if len(parts) != 2 or not all(parts) or any(part in ('.', '..') for part in parts):
+        raise ValueError(f'invalid Hub repository id (expected ORG/NAME): {args.repo!r}')
+    if os.environ.get('HF_HUB_OFFLINE'):
+        raise ValueError('HTTP LFS upload needs the network: unset HF_HUB_OFFLINE')
+    folder = Path(args.folder).resolve()
+    if not folder.is_dir():
+        raise ValueError(f'upload folder is not an existing directory: {folder}')
+    if args.state is not None:
+        state = Path(args.state).resolve()
+        if state == folder or folder in state.parents:
+            raise ValueError('upload state directory must lie outside --folder')
+    else:
+        state = None
+    use_http_lfs()
+    require_qualified_hub()
+    if not folder_files(folder, args.ignore):
+        raise ValueError(f'refusing to upload empty folder: {folder}')
+    if api is None:
+        from huggingface_hub import HfApi
+        api = HfApi()
+    private = bool(args.private)
+    api.create_repo(args.repo, repo_type=args.repo_type, exist_ok=True, private=private)
+    options = UploadOptions(args.workers, args.batch_files)
+    revision = upload_folder(
+        api,
+        args.repo,
+        folder,
+        ignore_patterns=list(args.ignore),
+        state=state,
+        commit_message=args.commit_message,
+        options=options,
+        private=private,
+        repo_type=args.repo_type,
+        log=lambda message: print(message, file=sys.stderr, flush=True),
+    )
+    result = dict(
+        status='passed',
+        repo=args.repo,
+        repo_type=args.repo_type,
+        private=private,
+        revision=revision,
+        workers=options.workers,
+        batch_files=options.batch_files,
+        xet=False,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return result
+
+
+if __name__ == '__main__':
+    main()
