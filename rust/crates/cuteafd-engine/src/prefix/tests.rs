@@ -1021,6 +1021,57 @@ fn a_follow_up_that_the_host_serves_counts_as_a_long_wait() {
 }
 
 #[test]
+fn a_follow_up_that_restored_nothing_is_no_quick_return() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 0);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    for base in [300, 100] { ask(&mut cache, &fake, &seq(base, 20), &[]); }
+    fake.fail_restore.set(true);
+    assert_eq!(ask(&mut cache, &fake, &next(100), &[]), 0);
+    fake.fail_restore.set(false);
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!(ask(&mut cache, &fake, &next(300), &[]), 20, "nobody came back yet, so no mark is known to be idle for long");
+}
+
+#[test]
+fn a_copy_from_the_host_of_a_mark_long_gone_is_no_quick_return() {
+    let fake = Fake::new(256, 4, 3);
+    let mut cache = cache(&fake, 3, 1 << 20);
+    let next = |base: u32| [seq(base, 20), seq(2000, 5)].concat();
+    // The cache remembers three evicted marks, so not the first one's.
+    for i in 1..=8 { ask(&mut cache, &fake, &seq(100 * i, 20), &[]); }
+    assert_eq!((ask(&mut cache, &fake, &next(100), &[]), cache.stats().host_promotions), (20, 1));
+    ask(&mut cache, &fake, &seq(900, 20), &[]);
+    assert_eq!((ask(&mut cache, &fake, &next(800), &[]), cache.stats().host_promotions), (20, 1), "still on the device");
+}
+
+#[test]
+fn equal_placeholders_of_other_images_are_no_older_turn() {
+    let (a, b) = colliding_keys();
+    // A longer prompt with the other image, and one that takes the place of an older turn.
+    for longer in [true, false] {
+        let fake = Fake::new(256, 4, 3);
+        let mut cache = patient(&fake, 3, 0);
+        let show = |cache: &mut PrefixCache<Shared>, key, n| {
+            let keys = media_keys(key, n);
+            let p = media_capture(cache, &fake, &keys, keys.tokens(), 0);
+            cache.release(&fake, &p.pages).unwrap();
+        };
+        ask(&mut cache, &fake, &seq(300, 20), &[]);
+        show(&mut cache, a, 8);
+        if longer {
+            show(&mut cache, b, 12);
+        } else {
+            show(&mut cache, a, 12);
+            show(&mut cache, b, 8);
+        }
+        ask(&mut cache, &fake, &seq(900, 20), &[]);
+        let next = media_keys(if longer { a } else { b }, 12);
+        assert_eq!(cache.peek_media(next.tokens(), next.spans(), false), 8, "longer: {longer}");
+    }
+}
+
+#[test]
 fn a_mark_that_two_conversations_use_is_not_an_older_turn() {
     let fake = Fake::new(256, 4, 3);
     let mut cache = cache(&fake, 3, 0);

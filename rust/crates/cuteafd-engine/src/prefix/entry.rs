@@ -88,8 +88,11 @@ pub(crate) struct Order {
     pub yields_to: Option<EntryId>,
     /// It yields to a newer prompt, not to the other one of its pair.
     pub older_turn: bool,
-    /// The longest it lay idle before a request resumed from it, until a prompt that goes on from it is stored.
-    pub idle: u64,
+    /// When it was stored or a request last resumed from it. Unknown for a copy from the host of a snapshot long gone.
+    pub since: Option<u64>,
+    /// The longest it lay idle before a request resumed from it, until a prompt that goes on from it is stored. `None`:
+    /// no request did.
+    pub idle: Option<u64>,
     /// A later prompt went on from here.
     pub continued: bool,
     /// More than one did (a system prompt, a fork, an edited message): never spare for being an older turn.
@@ -101,10 +104,9 @@ pub(crate) struct Order {
 }
 
 impl<M> Entry<M> {
-    /// A request resumes from it at `clock`.
+    /// A request resumed from it at `clock`.
     pub fn resumed(&mut self, clock: u64) {
-        self.order.idle = self.order.idle.max(clock - self.last_use);
-        self.last_use = clock;
+        if let Some(since) = self.order.since.replace(clock) { self.order.idle = self.order.idle.max(Some(clock - since)); }
     }
     /// The end of a request's prompt. A point inside one, or a cancelled prefill, has nothing that follows it.
     pub fn ends_prompt(&self) -> bool {

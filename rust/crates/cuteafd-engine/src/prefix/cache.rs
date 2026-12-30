@@ -47,7 +47,7 @@ use super::family::{BoxError, CaptureTicket, Eviction, FamilyLayout, MarkStore, 
     RestoreContext, RestoreFidelity, RestorePlan};
 use super::marks::{MarkArena, MarkSlot};
 use super::pages::{Need, PoolExhausted, RefPagePool};
-use super::returns::Returns;
+use super::returns::{begins, Returns};
 use cuteafd_core::prefix::{Retention, SnapshotKind};
 use cuteafd_core::PrefixIdentity;
 use cuteafd_hostcache::cache::{
@@ -841,7 +841,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             if let Some(hit) = hit {
                 if compatible.is_some() {
                     self.clock += 1;
-                    if let Some(entry) = self.entries.get_mut(&hit.id) { entry.resumed(self.clock); }
+                    if let Some(entry) = self.entries.get_mut(&hit.id) { entry.last_use = self.clock; }
                 }
                 let context = RestoreContext { native_tokens: native, media, approximate_from: None };
                 let result = self.restore_hit(family, &hit, tokens, &context, total, capacity.max(tokens.len()), promoted, &mut build);
@@ -963,7 +963,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             }
             if !verify_media(resume, &entry.media, &[]) { return None; }
             self.clock += 1;
-            entry.resumed(self.clock);
+            entry.last_use = self.clock;
             return Some(Hit { id, kind: entry.kind, resume, common: common.min(query.len()), frontier });
         }
     }
@@ -1064,7 +1064,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.stats.media_key_collisions += collisions;
         if let Some(hit) = hit {
             self.clock += 1;
-            self.entries.get_mut(&hit.id)?.resumed(self.clock);
+            self.entries.get_mut(&hit.id)?.last_use = self.clock;
         }
         hit
     }
@@ -1251,6 +1251,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             && self.entries.get(&hit.id).is_some_and(|e| e.mark.is_none() && e.host_mark.is_none()));
         self.stats.approximate_lineage_hits += u64::from(!replays && approximate_from.is_some());
         self.restored_session = session.clone();
+        let clock = self.clock;
+        if let Some(entry) = self.entries.get_mut(&hit.id) { entry.resumed(clock); }
         Ok(Some(Admitted {
             placement,
             resume,
@@ -1393,7 +1395,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return self.give_back(family, entry.mark);
         }
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(&entry.tokens) {
-            entry.order = self.order_of_copy(old);
+            entry.order = self.order_of_copy(old, &entry.media, &entry.identity);
             self.evict(family, old)?;
         }
         self.publish(family, kind, entry)
@@ -1453,7 +1455,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }
         let mut order = Order::default();
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(tokens) {
-            order = self.order_of_copy(old);
+            order = self.order_of_copy(old, &snapshot_media(len, media), &family.record_format());
             self.evict(family, old)?;
         }
         let pending = self.pending.iter().filter(|p| p.kind == kind).count();
@@ -1536,6 +1538,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }
         self.clock += 1;
         entry.last_use = self.clock;
+        entry.order.since = Some(self.clock);
         let id = self.next_id;
         self.next_id += 1;
         let tokens = entry.tokens.clone();
@@ -1544,7 +1547,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             self.evict(family, evicted)?;
         }
         if self.layout.mark_bytes > 0 {
-            self.returns.stored(&tokens);
+            self.returns.stored(&self.entries[&id]);
             self.relate(id);
         }
         match kind {
@@ -2439,8 +2442,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     /// What a snapshot that is stored again takes over from its earlier copy `old`. A point inside a prompt says nothing.
-    fn order_of_copy(&self, old: EntryId) -> Order {
-        self.entries.get(&old).filter(|e| e.kind == SnapshotKind::Turn || e.ends_prompt())
+    fn order_of_copy(&self, old: EntryId, media: &[MediaSpan], identity: &PrefixIdentity) -> Order {
+        self.entries.get(&old).filter(|e| (e.kind == SnapshotKind::Turn || e.ends_prompt()) && e.media == media && e.identity == *identity)
             .map_or_else(Order::default, |e| Order { replaces: Some(old), ..e.order })
     }
 
@@ -2460,13 +2463,13 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let ends_prompt = new.ends_prompt();
         if !ends_prompt && new.kind == SnapshotKind::Prompt { return; }
         let mut before: Vec<(usize, EntryId)> = self.entries.iter().filter(|(_, e)| e.len() < new.len()
-            && (e.ends_prompt() || (ends_prompt && e.kind == SnapshotKind::Turn)) && new.tokens.starts_with(&e.tokens))
+            && (e.ends_prompt() || (ends_prompt && e.kind == SnapshotKind::Turn)) && begins(&e.tokens, &e.media, &e.identity, new))
             .map(|(&id, e)| (e.len(), id)).collect();
         before.sort_unstable();
         if ends_prompt {
             // How long this conversation took to come back, also when its last snapshot was gone by then.
-            let gone = self.returns.longer(&new.tokens, before.last().map_or(0, |&(len, _)| len)).map(|last_use| self.clock - last_use);
-            let idle = gone.or_else(|| before.last().map(|(_, last)| std::mem::take(&mut self.entries.get_mut(last).expect("retained").order.idle)));
+            let gone = self.returns.longer(new, before.last().map_or(0, |&(len, _)| len)).map(|since| self.clock - since);
+            let idle = gone.or_else(|| before.last().and_then(|(_, last)| self.entries.get_mut(last).expect("retained").order.idle.take()));
             if let Some(idle) = idle { self.returns.came_back(idle, self.config.entries); }
         }
         let Some(&(_, last)) = before.last() else { return };
@@ -2804,16 +2807,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                     "host snapshot copy did not drain; retaining device pages and positional mark".into())),
             }
         }
-        let entry = self.entries.remove(&id).expect("checked before release barrier");
+        let mut entry = self.entries.remove(&id).expect("checked before release barrier");
         if let (Some(key), Some(host)) = (entry.host_mark, self.host.as_mut().filter(|h| h.enabled())) { host.release_pin(key); }
         self.retained.bank_mut(entry.kind).remove_exact(&entry.tokens);
         self.stats.evictions += 1;
         self.release(family, &entry.pages)?;
         self.release_draft(family, entry.draft.as_ref())?;
+        let mark = entry.mark.take();
         if self.layout.mark_bytes > 0 && (entry.kind == SnapshotKind::Turn || entry.ends_prompt()) {
-            self.returns.evicted(entry.tokens, entry.last_use, self.config.entries, self.layout.pages * self.layout.page_rows);
+            self.returns.evicted(entry, self.config.entries, self.layout.pages * self.layout.page_rows);
         }
-        self.give_back(family, entry.mark)
+        self.give_back(family, mark)
     }
 
     fn reconcile_draft<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
@@ -3181,9 +3185,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.next_id += 1;
         // Only a mark ties the entry to its host copy: a pages-only entry leaves it evictable.
         let host_mark = (self.layout.mark_bytes > 0).then_some(hit.key);
-        let idle = self.returns.stored(&snapshot_tokens).map_or(0, |last_use| self.clock - last_use);
-        self.entries.insert(id, Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
-            meta, approximate_from, draft, last_use: self.clock, order: Order { idle, ..Order::default() }, ticket: None, host_mark, host_mirrored: true, identity });
+        let mut entry = Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
+            meta, approximate_from, draft, last_use: self.clock, order: Order::default(), ticket: None, host_mark, host_mirrored: true, identity };
+        entry.order.since = self.returns.stored(&entry);
+        self.entries.insert(id, entry);
         if let Some(key) = host_mark { self.host.as_mut().expect("promoted from the host").pin(key); }
         if let Some(evicted) = self.retained.bank_mut(hit.kind).insert(&snapshot_tokens, id) {
             self.evict(family, evicted)?;
