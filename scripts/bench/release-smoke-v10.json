@@ -10,6 +10,205 @@
     },
     "fabric": true
   },
+  "export_glmf_fitq2": true,
+  "export_qwen4_moe_fitq": true,
+  "export_only_entries": [
+    {
+      "name": "v4-flash-export-max",
+      "family": "deepseek_v4",
+      "config": "examples/configs/deepseek-v4-flash-mxfp4-max.config"
+    },
+    {
+      "name": "lfm3-1.7b-export-max",
+      "family": "lfm3",
+      "config": "examples/configs/lfm3-1.7b-nvfp4-max.config"
+    },
+    {
+      "name": "qwen4-moe-k45-mul1-export-1rtx-1spark",
+      "family": "qwen4_moe",
+      "config": "scripts/lib/qwen4-moe-mul1-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "1",
+        "RTX_EXPERT_LAYERS": "0",
+        "CORE_VIEW": "k6-compact"
+      }
+    },
+    {
+      "name": "qwen4-moe-k45-mul1-export-2rtx",
+      "family": "qwen4_moe",
+      "config": "scripts/lib/qwen4-moe-mul1-export.config",
+      "set": {
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "0"
+      }
+    },
+    {
+      "name": "ergo-mxfp4-export-min",
+      "family": "ergo",
+      "config": "examples/configs/ergo-mxfp4-min.config"
+    },
+    {
+      "name": "ergo-mxfp4-export-max",
+      "family": "ergo",
+      "config": "examples/configs/ergo-mxfp4-max.config"
+    },
+    {
+      "name": "v41-flash-1214-exl3-export-min",
+      "family": "deepseek_v41",
+      "config": "examples/configs/v41-flash-1214-exl3-max.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "2"
+      }
+    },
+    {
+      "name": "glmf-exl3-k34-mul1-export-min",
+      "family": "glm5_flash",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config"
+    },
+    {
+      "name": "glmf-exl3-k34-mul1-export-max",
+      "family": "glm5_flash",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config"
+    },
+    {
+      "name": "hy4.1-flash-fitq2-export-1rtx-1spark",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config"
+    },
+    {
+      "name": "hy4.1-flash-fitq2-export-1rtx-2spark",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config",
+      "set": {
+        "SPARK_COUNT": "2"
+      }
+    },
+    {
+      "name": "hy4.1-flash-fitq2-export-1rtx-4spark",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config",
+      "set": {
+        "SPARK_COUNT": "4"
+      }
+    },
+    {
+      "name": "glm54-fitq2-2bpw-export-min",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-2bpw-min.config"
+    },
+    {
+      "name": "glm54-fitq2-2bpw-export-max",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-2bpw-max.config"
+    },
+    {
+      "name": "ling33-fp8-export-max",
+      "family": "ling33",
+      "config": "examples/configs/ling33-fitq2-4bpw-max.config",
+      "set": {
+        "MODEL_ID": "inclusionAI/Ling-3.3-flash",
+        "MODEL_REVISION": "dc830a57e4d00d675978946b7a48f33115a6af6c",
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "4",
+        "EXPERT_BACKEND": "spark",
+        "VISION": "auto",
+        "AUDIO": "off"
+      }
+    },
+    {
+      "name": "ling33-fitq2-2bpw-export-2spark",
+      "family": "ling33",
+      "config": "examples/configs/ling33-fitq2-2bpw-max.config"
+    },
+    {
+      "name": "nemochonk-flash-fitq2-2.75bpw-export-min",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-flash-mxfp4-min.config",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw",
+        "MODEL_REVISION": "6a2e33b5684de8168d2b7b1916f2088895a8d2af",
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "2",
+        "EXPERT_BACKEND": "spark",
+        "VISION": "off"
+      }
+    },
+    {
+      "name": "nemochonk-flash-fitq2-2.75bpw-export-max",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-mxfp4-2rtx.config",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw",
+        "MODEL_REVISION": "6a2e33b5684de8168d2b7b1916f2088895a8d2af",
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "0",
+        "EXPERT_BACKEND": "local",
+        "VISION": "off"
+      }
+    },
+    {
+      "name": "ml4-exl3-export-min",
+      "family": "mistral_large4",
+      "config": "scripts/lib/ml4-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "5",
+        "EXPERT_BACKEND": "spark"
+      }
+    },
+    {
+      "name": "ml4-exl3-export-max",
+      "family": "mistral_large4",
+      "config": "scripts/lib/ml4-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "6",
+        "EXPERT_BACKEND": "spark"
+      }
+    },
+    {
+      "name": "hy4-flash-exl3-export-min",
+      "family": "hy4_flash",
+      "config": "scripts/lib/hy4-flash-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "0",
+        "EXPERT_BACKEND": "local"
+      }
+    },
+    {
+      "name": "hy4-flash-exl3-export-max",
+      "family": "hy4_flash",
+      "config": "scripts/lib/hy4-flash-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "0",
+        "EXPERT_BACKEND": "local"
+      }
+    },
+    {
+      "name": "hy4-flash-exl3-export-1rtx-1spark",
+      "family": "hy4_flash",
+      "config": "scripts/lib/hy4-flash-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "1",
+        "EXPERT_BACKEND": "spark"
+      }
+    },
+    {
+      "name": "hy4-flash-exl3-export-1rtx-4spark",
+      "family": "hy4_flash",
+      "config": "scripts/lib/hy4-flash-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "4",
+        "EXPERT_BACKEND": "spark"
+      }
+    }
+  ],
   "entries": [
     {
       "name": "v41-flash-1214-min",
