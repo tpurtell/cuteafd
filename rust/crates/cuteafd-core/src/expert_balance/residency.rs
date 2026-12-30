@@ -1,0 +1,176 @@
+//! Which experts lie on the card. Every change moves bytes, so it takes a clear lead in use, and one pace holds
+//! for all of it.
+
+use super::{contains, Placement, UseWindow, SECOND_NS};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+
+/// Time between two plans: many times a transfer, and short against the seconds a new topic needs to show.
+const PLAN_EVERY_NS: u64 = 2 * SECOND_NS;
+/// Standard deviations a newcomer has to lead by. Pure statistics; their size is measured.
+const LEAD: f64 = 3.0;
+/// Fewest waves whose use can be compared with the plan before; a plan with fewer is joined to the next.
+const FEWEST_WAVES: u64 = 20;
+/// Weight of the newest plan in the spread: averages over the last few plans.
+const SPREAD_GAIN: f64 = 0.3;
+/// Bytes per second on one port: about a tenth of a 100 Gb/s port, so routes and replies keep the rest. In
+/// bytes, so it holds for experts of every size.
+const PACE: u64 = 1_200_000_000;
+
+/// Where one expert can lie, and what it costs to move there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expert {
+    /// Experts of one pool fit into each other's slots.
+    pub pool: usize,
+    /// Bytes through one port: the whole expert with one card, its half with two.
+    pub bytes: u64,
+}
+
+/// One expert replaces another of the same layer and pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swap {
+    pub layer: usize,
+    pub admit: usize,
+    pub evict: usize,
+    /// Earliest start of the transfer.
+    pub start_ns: u64,
+}
+
+pub(super) struct Layer {
+    experts: Vec<Expert>,
+    /// Waves since the last plan, and in how many of them each expert was used.
+    pub(super) waves: u64,
+    counts: Vec<u64>,
+    /// The same for the plan before.
+    pub(super) before: Option<(u64, Vec<u64>)>,
+}
+
+/// Decides which experts lie on the card, from their use in decode.
+pub struct Residency {
+    pub(super) window: UseWindow,
+    pub(super) layers: Vec<Layer>,
+    /// Variance of the use from plan to plan, relative to pure counting.
+    pub(super) spread: f64,
+    pub(super) plan_ns: Option<u64>,
+    pub(super) planned: VecDeque<Swap>,
+    moving: Vec<Swap>,
+    /// When the port is done with everything handed out.
+    port_free_ns: u64,
+}
+
+impl Residency {
+    /// `experts` per layer; every layer has the same number.
+    pub fn new(experts: Vec<Vec<Expert>>) -> Self {
+        let layers: Vec<Layer> = experts
+            .into_iter()
+            .map(|experts| Layer { waves: 0, counts: vec![0; experts.len()], before: None, experts })
+            .collect();
+        Self {
+            window: UseWindow::new(layers.len(), layers.first().map_or(0, |layer| layer.experts.len())),
+            layers,
+            spread: 1.0,
+            plan_ns: None,
+            planned: VecDeque::new(),
+            moving: Vec::new(),
+            port_free_ns: 0,
+        }
+    }
+
+    pub fn window(&self) -> &UseWindow {
+        &self.window
+    }
+
+    /// `waves` decode waves of a layer since the last call, and in how many of them each expert was used.
+    pub fn observe(&mut self, layer: usize, waves: u64, counts: &[(usize, u64)]) {
+        self.window.observe(layer, waves, counts);
+        let layer = &mut self.layers[layer];
+        layer.waves += waves;
+        for &(expert, count) in counts {
+            layer.counts[expert] += count;
+        }
+    }
+
+    /// Once per decode step. Every [`PLAN_EVERY_NS`] a new list of swaps replaces what is left of the last one.
+    pub fn plan(&mut self, now_ns: u64, layers: &[Placement]) {
+        if now_ns < *self.plan_ns.get_or_insert(now_ns + PLAN_EVERY_NS) {
+            return;
+        }
+        self.plan_ns = Some(now_ns + PLAN_EVERY_NS);
+        self.measure_spread();
+        let mut swaps = Vec::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let window = &self.window.layers[index];
+            let moving =
+                |expert| self.moving.iter().any(|s| s.layer == index && (s.admit == expert || s.evict == expert));
+            let (mut residents, mut newcomers): (Vec<usize>, Vec<usize>) = (0..layer.experts.len())
+                .filter(|&expert| !moving(expert))
+                .partition(|&expert| contains(layers[index].resident, expert));
+            residents.retain(|&expert| contains(layers[index].on_sparks, expert));
+            let by_use = |a: usize, b: usize| window.uses[a].total_cmp(&window.uses[b]);
+            let by_pool = |a: usize, b: usize| layer.experts[a].pool.cmp(&layer.experts[b].pool);
+            residents.sort_by(|&a, &b| by_pool(a, b).then(by_use(a, b)));
+            newcomers.retain(|&expert| window.uses[expert] > 0.0);
+            newcomers.sort_by(|&a, &b| by_pool(a, b).then(by_use(b, a)));
+            // Variance of a count over the window, at least that of a single use.
+            let variance = |uses: f64| (uses * (1.0 - (uses / window.waves).min(1.0))).max(1.0);
+            let same_pool = |a: &usize, b: &usize| by_pool(*a, *b) == Ordering::Equal;
+            for newcomers in newcomers.chunk_by(same_pool) {
+                let pool = layer.experts[newcomers[0]].pool;
+                let residents = residents.iter().filter(|&&expert| layer.experts[expert].pool == pool);
+                for (&admit, &evict) in newcomers.iter().zip(residents) {
+                    let (new, old) = (window.uses[admit], window.uses[evict]);
+                    if new - old <= LEAD * (self.spread * (variance(new) + variance(old))).sqrt() {
+                        break;
+                    }
+                    swaps.push((new - old, Swap { layer: index, admit, evict, start_ns: 0 }));
+                }
+            }
+        }
+        swaps.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.planned = swaps.into_iter().map(|(_, swap)| swap).collect();
+    }
+
+    /// Compares rates per wave, so that plans with unequal numbers of waves don't look like a change in use.
+    fn measure_spread(&mut self) {
+        let (mut seen, mut counting) = (0.0, 0.0);
+        for layer in self.layers.iter_mut().filter(|layer| layer.waves >= FEWEST_WAVES) {
+            let experts = layer.counts.len();
+            let counts = std::mem::replace(&mut layer.counts, vec![0; experts]);
+            let waves = std::mem::take(&mut layer.waves);
+            if let Some((waves_before, before)) = &layer.before {
+                let (n, m) = (waves as f64, *waves_before as f64);
+                for (&now, &before) in counts.iter().zip(before) {
+                    seen += (now as f64 / n - before as f64 / m).powi(2);
+                    counting += (now + before) as f64 / (n + m) * (1.0 / n + 1.0 / m);
+                }
+            }
+            layer.before = Some((waves, counts));
+        }
+        if counting > 0.0 {
+            self.spread += SPREAD_GAIN * ((seen / counting).max(1.0) - self.spread);
+        }
+    }
+
+    /// The swaps whose transfer may start before `until_ns`, when the caller comes back. The port is used one
+    /// transfer after another at [`PACE`]; of the time it stood idle, at most one transfer is made up for.
+    pub fn take(&mut self, now_ns: u64, until_ns: u64) -> Vec<Swap> {
+        let mut out = Vec::new();
+        while let Some(mut swap) = self.planned.front().copied() {
+            let transfer_ns = self.layers[swap.layer].experts[swap.admit].bytes * SECOND_NS / PACE;
+            swap.start_ns = self.port_free_ns.max(now_ns.saturating_sub(transfer_ns));
+            if swap.start_ns >= until_ns {
+                break;
+            }
+            self.port_free_ns = swap.start_ns + transfer_ns;
+            self.planned.pop_front();
+            self.moving.push(swap);
+            out.push(swap);
+        }
+        out
+    }
+
+    /// The swap that admits this expert is in the map now, or has failed.
+    pub fn finished(&mut self, layer: usize, admit: usize) {
+        self.moving.retain(|swap| swap.layer != layer || swap.admit != admit);
+    }
+}
