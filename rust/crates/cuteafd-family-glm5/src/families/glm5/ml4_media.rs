@@ -80,7 +80,7 @@ impl ReadyVision {
         let revision = args.snapshot.file_name().and_then(|v| v.to_str()).context("snapshot revision")?;
         let preparer = Arc::new(MediaPreparer::for_loaded_encoder(processor.clone(), spec.encoder_id(revision, sm), 4)?);
         let max_tokens = preparer.config().max_image_tokens;
-        let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
+        let ledger = crate::shared::vision::required_ledger(&args.native_lib, &spec)?;
         library.cuda_set_device(gpu)?;
         let admitted = ledger.total_bytes();
         let weight_bytes = spec.native.weight_bytes;

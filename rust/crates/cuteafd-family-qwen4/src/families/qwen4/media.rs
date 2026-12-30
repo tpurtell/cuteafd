@@ -205,7 +205,7 @@ impl ReadyVision {
         let Some((spec, _width)) = validated_tower_spec(&args.snapshot, arch, mode)? else {
             return Ok(None);
         };
-        let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
+        let ledger = crate::shared::vision::required_ledger(&args.native_lib, &spec)?;
         let (kind, replicas) = if let Some(remote) = remote {
             remote.placement(mode)?
         } else {
@@ -282,7 +282,7 @@ impl ReadyVision {
         anyhow::ensure!(preparer.config().max_image_tokens <= max_tokens,
             "Qwen tower capacity is {max_tokens} tokens per image");
         warn_cache_capacity(cache_bytes, preparer.config().max_image_tokens, width)?;
-        let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
+        let ledger = crate::shared::vision::required_ledger(&args.native_lib, &spec)?;
         let (weights, scratch) = tower_bytes(&spec.native, ledger)?;
         anyhow::ensure!((weights, scratch) == (admitted.weights, admitted.scratch),
             "Qwen vision allocation ({weights} weights / {scratch} scratch) differs from admitted physical owners ({} / {})",
