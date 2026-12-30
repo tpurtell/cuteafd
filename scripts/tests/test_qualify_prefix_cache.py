@@ -1,10 +1,13 @@
 import hashlib
+import io
 import importlib.util
 import json
 import re
 import threading
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 SCRIPT = Path(__file__).parents[1] / "qualify/qualify-prefix-cache.py"
 
@@ -243,3 +246,63 @@ def test_nemo_shared_start_uses_first_tekken_user_header():
     assert first != followup
     assert (qualifier.FIXTURE / "README.md").read_text() in system
     assert (qualifier.FIXTURE / "README.md").read_text() in followup
+
+
+@pytest.mark.parametrize("fault, expected", [
+    (None, None),
+    ("cut", "restore exactly to the first user header"),
+    ("hash", "differ at generated offset 63"),
+    ("drafts", "restored: no drafts proposed"),
+    ("online", "need a fixed expert map"),
+])
+def test_nemo_shared_qualification(tmp_path, fault, expected):
+    q = load()
+    fixture = SCRIPT.parents[2] / "rust/crates/cuteafd-api/src/openai/chat/mistral/fixtures/tekken_v15.json"
+    golden = json.loads(fixture.read_text())
+    cases = golden["cases"]
+    cut = cases["system"]["tokens"].index(golden["controls"]["[INST]"])
+    boundary = "on" if fault == "online" else "static"
+    requests = drafts = 0
+
+    def serve(req, timeout):
+        nonlocal requests, drafts
+        if req.selector == "/v1/console/snapshot":
+            return dict(config=dict(family="nemochonk", model="m", extra=dict(spark_routed_layers=1)))
+        if req.selector == "/v1/bench/status":
+            settings = {"mtp": "1", "prefill-waves": "2", "prefill-rows": "16", "expert-swap-boundary": boundary}
+            return dict(settings=[dict(source="resolved", name=k, value=v) for k, v in settings.items()])
+        if req.selector == "/v1/stats":
+            return dict(active=0, prefilling=0, requests=requests, verify=dict(drafted_tokens=drafts))
+        assert req.selector == "/v1/bench/probe"
+        requests += 1
+        spec = json.loads(req.data)["spec"]
+        restored = requests == 3
+        assert spec["cold"] == (requests == 2)
+        assert spec["record_rows"] == (1 if requests == 1 else 64)
+        ids = cases["system" if requests == 1 else "history"]["tokens"]
+        generated = cases["literal"]["tokens"][:spec["record_rows"]]
+        # Protocol-only digests derived from the fixture, no model logits required.
+        rows = [dict(position=len(ids) + i, finite=True, hash=hashlib.sha256(str(token).encode()).hexdigest()[:16])
+                for i, token in enumerate(generated)]
+        if restored and fault == "hash":
+            rows[-1]["hash"] = rows[-1]["hash"][::-1]
+        if requests > 1 and not (restored and fault == "drafts"):
+            drafts += 1
+        return dict(probe=dict(error=None, engine="nemochonk", cold=spec["cold"], no_speculation=spec["no_speculation"],
+                               prompt_ids=ids, generated=generated, rows=rows,
+                               cached_tokens=cut + (fault == "cut") if restored else 0,
+                               prefill_steps=([] if restored else [cut]) + [len(ids) - cut]))
+
+    output = tmp_path / "report.json"
+    with patch.object(q.urllib.request, "urlopen", lambda *a, **kw: io.StringIO(json.dumps(serve(*a, **kw)))):
+        result = q.main(["nemo-shared", "--base-url", "http://test", "--output", str(output)])
+    report = json.loads(output.read_text())
+    assert report["expert_swap_boundary"] == boundary
+    assert requests == (0 if fault == "online" else 3)
+    assert result == int(expected is not None)
+    assert report["passed"] == (expected is None)
+    if expected:
+        assert expected in report["problems"][0]
+    else:
+        assert report["restored"]["cached_tokens"] == cut
+        assert len(report["restored"]["hashes"]) == 64
