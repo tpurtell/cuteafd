@@ -168,6 +168,12 @@ impl Controls {
         };
         words.next().is_none().then_some(Self { interval_ns, ..base })
     }
+    /// When the next swap may be ordered, after one at `now` that was allowed from `due` on. An order less than
+    /// one interval late keeps the rate; a longer pause is not made up for.
+    pub fn next_order(&self, due: Option<u64>, now: u64) -> u64 {
+        let from = due.filter(|due| now.saturating_sub(*due) < self.interval_ns).unwrap_or(now);
+        from.saturating_add(self.interval_ns)
+    }
 }
 
 /// Reads the control file every [`MODE_EVERY_NS`].
@@ -188,23 +194,51 @@ impl ModeFile {
 
 /// CUDA timing events of one block of masked waves, on the engine's stream: three per wave. They sit outside
 /// every captured graph (the Spark exchange is never captured) and are read when the next block starts.
-pub struct WaveClock<'a> { library: &'a NativeLibrary, trace: &'static SwapTrace, events: Vec<*mut c_void>, block: Vec<(u32, bool)>, seen: u64 }
+/// The card's timing events as [`WaveClock`] uses them, so that it runs without a card in tests.
+pub trait CardEvents {
+    fn create(&self) -> Result<*mut c_void>;
+    fn record(&self, event: *mut c_void, stream: *mut c_void) -> Result<()>;
+    fn done(&self, event: *mut c_void) -> bool;
+    fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64>;
+    fn destroy(&self, event: *mut c_void);
+}
+impl CardEvents for NativeLibrary {
+    fn create(&self) -> Result<*mut c_void> { self.cuda_event_create() }
+    fn record(&self, event: *mut c_void, stream: *mut c_void) -> Result<()> {
+        // SAFETY: a live event of the clock and the exchange's live stream on the current device.
+        unsafe { self.cuda_event_record(event, stream) }
+    }
+    fn done(&self, event: *mut c_void) -> bool {
+        // SAFETY: a live event of the clock.
+        unsafe { self.cuda_event_query(event) }.unwrap_or(false)
+    }
+    fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64> {
+        // SAFETY: live events of the clock; one that was never recorded or is not complete gives an error.
+        unsafe { self.cuda_event_elapsed_ms(from, to) }.ok().map(|ms| f64::from(ms) * 1e3)
+    }
+    fn destroy(&self, event: *mut c_void) {
+        // SAFETY: created by the clock and destroyed once; CUDA completes a recorded event's release itself.
+        let _ = unsafe { self.cuda_event_destroy(event) };
+    }
+}
+
+pub struct WaveClock<'a> { events_of: &'a dyn CardEvents, trace: &'static SwapTrace, events: Vec<*mut c_void>, block: Vec<(u32, bool)>, seen: u64 }
 
 impl<'a> WaveClock<'a> {
-    pub fn new(library: &'a NativeLibrary, trace: &'static SwapTrace) -> Result<Self> {
-        let mut clock = Self { library, trace, events: Vec::new(), block: Vec::with_capacity(BLOCK), seen: 0 };
-        for _ in 0..3 * BLOCK { clock.events.push(library.cuda_event_create()?); }
+    pub fn new(events_of: &'a dyn CardEvents, trace: &'static SwapTrace) -> Result<Self> {
+        let mut clock = Self { events_of, trace, events: Vec::new(), block: Vec::with_capacity(BLOCK), seen: 0 };
+        for _ in 0..3 * BLOCK { clock.events.push(events_of.create()?); }
         Ok(clock)
     }
     fn mark(&self, wave: usize, point: usize, stream: *mut c_void) -> Result<()> {
-        // SAFETY: an event of this clock and the exchange's live stream on the current device.
-        unsafe { self.library.cuda_event_record(self.events[3 * wave + point], stream) }
+        self.events_of.record(self.events[3 * wave + point], stream)
     }
     /// A masked wave's staging copies are queued on `stream`.
     pub fn staged(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
         let at = self.seen % PERIOD;
         self.seen += 1;
-        if at == 0 { self.flush(); }
+        // Written as soon as the card is done with it: the writer may close before the clock is dropped.
+        if at == 0 || at >= BLOCK as u64 && self.block_done() { self.flush(); }
         if at < BLOCK as u64 {
             self.mark(self.block.len(), 0, stream)?;
             self.block.push((sequence, false));
@@ -222,14 +256,13 @@ impl<'a> WaveClock<'a> {
         self.block[wave].1 = true;
         self.mark(wave, 2, stream)
     }
+    fn block_done(&self) -> bool {
+        self.block.last().is_some_and(|wave| wave.1) && self.events_of.done(self.events[3 * self.block.len() - 1])
+    }
     fn flush(&mut self) {
         let block = std::mem::take(&mut self.block);
-        let us = |event: usize| {
-            // SAFETY: both events were recorded for this block and queried complete below.
-            unsafe { self.library.cuda_event_elapsed_ms(self.events[0], self.events[event]) }.ok().map(|ms| f64::from(ms) * 1e3)
-        };
-        // SAFETY: a live event of this clock.
-        let done = |event: usize| unsafe { self.library.cuda_event_query(self.events[event]) }.unwrap_or(false);
+        let us = |event: usize| self.events_of.elapsed_us(self.events[0], self.events[event]);
+        let done = |event: usize| self.events_of.done(self.events[event]);
         let rows: Vec<_> = block.iter().enumerate().filter(|(wave, (_, landed))| *landed && done(3 * wave + 2)).filter_map(|(wave, &(sequence, _))| {
             let stamp = &self.trace.waves[sequence as usize % STAMPS];
             if stamp.sequence.load(Acquire) != sequence { return None; }
@@ -248,9 +281,10 @@ impl<'a> WaveClock<'a> {
 }
 impl Drop for WaveClock<'_> {
     fn drop(&mut self) {
+        // The link's owner has drained its streams: the last block is complete.
+        self.flush();
         for event in self.events.drain(..) {
-            // SAFETY: created by this clock and destroyed once; CUDA completes a recorded event's release itself.
-            let _ = unsafe { self.library.cuda_event_destroy(event) };
+            self.events_of.destroy(event);
         }
     }
 }
@@ -265,6 +299,92 @@ mod tests {
         assert_eq!(Controls::parse("pull 50").map(|c| (c.publish, c.interval_ns)), Some((false, 20_000_000)));
         assert_eq!(Controls::parse("freeze").map(|c| (c.order, c.freeze)), Some((false, true)));
         for bad in ["", "stop", "run 0", "run x", "hold 5", "run 5 5"] { assert_eq!(Controls::parse(bad), None, "{bad}"); }
+    }
+
+    #[test]
+    fn a_rate_holds_from_the_first_order_and_never_overflows() {
+        const S: u64 = 1_000_000_000;
+        let controls = Controls::parse("run 1").unwrap();
+        assert_eq!(controls.next_order(None, 10 * S), 11 * S, "a second after the first order, whatever the clock says");
+        assert_eq!(controls.next_order(Some(11 * S), 11 * S + S / 5), 12 * S, "a late order keeps the rate");
+        assert_eq!(controls.next_order(Some(11 * S), 20 * S), 21 * S, "a pause is not made up for");
+        let slow = Controls::parse("pull 1e-30").unwrap();
+        assert_eq!(slow.next_order(None, 10 * S), u64::MAX);
+        assert_eq!(slow.next_order(Some(u64::MAX), u64::MAX), u64::MAX);
+        assert_eq!(Controls::default().next_order(None, 7), 7, "no rate, no wait");
+    }
+
+    /// Events that are complete when recorded, one microsecond after the one before.
+    #[derive(Default)]
+    struct FakeEvents { at: std::cell::RefCell<BTreeMap<usize, u64>>, clock: std::cell::Cell<u64>, made: std::cell::Cell<usize>, open: std::cell::Cell<usize> }
+    impl CardEvents for FakeEvents {
+        fn create(&self) -> Result<*mut c_void> {
+            self.made.set(self.made.get() + 1);
+            self.open.set(self.open.get() + 1);
+            Ok(self.made.get() as *mut c_void)
+        }
+        fn record(&self, event: *mut c_void, _: *mut c_void) -> Result<()> {
+            self.clock.set(self.clock.get() + 1);
+            self.at.borrow_mut().insert(event as usize, self.clock.get());
+            Ok(())
+        }
+        fn done(&self, event: *mut c_void) -> bool { self.at.borrow().contains_key(&(event as usize)) }
+        fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64> {
+            let at = self.at.borrow();
+            Some(at.get(&(to as usize))?.abs_diff(*at.get(&(from as usize))?) as f64)
+        }
+        fn destroy(&self, _: *mut c_void) { self.open.set(self.open.get() - 1); }
+    }
+
+    #[test]
+    fn a_run_shorter_than_one_period_keeps_its_wave_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
+        let events = FakeEvents::default();
+        let mut clock = WaveClock::new(&events, trace).unwrap();
+        for sequence in 1..=3 {
+            let route = ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 };
+            clock.staged(sequence, std::ptr::null_mut()).unwrap();
+            trace.posted(sequence, 7, 1, &[route], &[0], 5);
+            if sequence < 3 {
+                clock.waiting(sequence, std::ptr::null_mut()).unwrap();
+                clock.waited(sequence, std::ptr::null_mut()).unwrap();
+                trace.landed(sequence);
+            }
+        }
+        drop(clock);
+        assert_eq!(events.open.get(), 0, "every event is destroyed");
+        trace.out.close_for_test().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let waves: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap())
+            .filter(|record: &serde_json::Value| record["type"] == "waves").collect();
+        assert_eq!(waves.len(), 1);
+        let rows = waves[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|row| row[0].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2], "the open wave is left out");
+        assert_eq!(rows[1].as_array().unwrap()[10..13], [json!(3.0), json!(4.0), json!(5.0)]);
+    }
+
+    #[test]
+    fn a_full_block_is_written_once_the_card_is_done_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
+        let events = FakeEvents::default();
+        let mut clock = WaveClock::new(&events, trace).unwrap();
+        for sequence in 1..=BLOCK as u32 + 1 {
+            clock.staged(sequence, std::ptr::null_mut()).unwrap();
+            trace.posted(sequence, 7, 1, &[ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }], &[0], 5);
+            clock.waiting(sequence, std::ptr::null_mut()).unwrap();
+            clock.waited(sequence, std::ptr::null_mut()).unwrap();
+            trace.landed(sequence);
+        }
+        assert!(clock.block.is_empty(), "written at the first wave after it, not one period later");
+        trace.out.close_for_test().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let waves: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap())
+            .filter(|record: &serde_json::Value| record["type"] == "waves").collect();
+        assert_eq!(waves.iter().map(|record| record["rows"].as_array().unwrap().len()).collect::<Vec<_>>(), [BLOCK]);
     }
 
     #[test]

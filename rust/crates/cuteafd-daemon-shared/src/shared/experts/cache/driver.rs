@@ -288,6 +288,7 @@ impl<'a> OnlineStepDriver<'a> {
         // validation error allocates zero CUDA events, and wrap the ring in `StepEventRing` RAII
         // so partial event-creation failures destroy all previously created handles automatically.
         let observer = Arc::new(WaveRouteObserver::new(swappable_layer_ids, num_experts)?);
+        let coordinator = coordinator.with_observer(Arc::clone(&observer));
         let step_events = StepEventRing::new(library, ring_depth)?;
         Ok(Some(Self {
             family_label,

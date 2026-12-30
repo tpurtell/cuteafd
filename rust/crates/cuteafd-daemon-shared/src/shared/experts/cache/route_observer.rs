@@ -131,6 +131,16 @@ impl WaveRouteObserver {
         self.experts_per_layer
     }
 
+    /// Waves `expert_id` appeared in since the last drain: one load, for a count between two drains.
+    pub fn buffered(&self, layer_id: usize, expert_id: usize) -> u64 {
+        match self.layer_ids.binary_search(&layer_id) {
+            Ok(layer) if expert_id < self.experts_per_layer => {
+                self.distinct_hits[layer * self.experts_per_layer + expert_id].load(Relaxed)
+            }
+            _ => 0,
+        }
+    }
+
     /// Record one masked decode/verify wave **after** RDMA dispatch.
     ///
     /// Deduplicates expert appearances within the wave using a stack-allocated bitset so each

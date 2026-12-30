@@ -476,6 +476,9 @@ impl AdaptivePerLayerPolicy {
     ///
     /// The evicted expert stays marked `retiring = true` until its epoch drains (prevents
     /// re-promoting an expert whose rotation rows might still be read by an older epoch!).
+    ///
+    /// `buffered` holds the waves of the promoted and of the evicted expert that were posted before this commit
+    /// but not passed to [`Self::observe_layer`] yet: they count neither for nor against the swap.
     pub fn commit_swap(
         &mut self,
         layer_id: usize,
@@ -483,6 +486,7 @@ impl AdaptivePerLayerPolicy {
         evict_expert: usize,
         now_ns: u64,
         evicted_needs_retire: bool,
+        buffered: (u64, u64),
     ) {
         if let Some(layer) = self.layers.get_mut(&layer_id) {
             if let Some(p) = layer.experts.get_mut(promote_expert) {
@@ -502,24 +506,26 @@ impl AdaptivePerLayerPolicy {
                 promote_expert,
                 evict_expert,
                 committed_ns: now_ns,
-                hits_gained: count(promote_expert),
-                hits_lost: count(evict_expert),
+                hits_gained: count(promote_expert) + buffered.0,
+                hits_lost: count(evict_expert) + buffered.1,
             });
         }
     }
 
     /// The swaps whose watch time ended, with what each was worth. They drive the throttle.
-    pub fn mature_swaps(&mut self, now_ns: u64) -> Vec<SwapValue> {
+    /// `buffered` gives the waves of `(layer, expert)` not observed yet, as in [`Self::commit_swap`].
+    pub fn mature_swaps(&mut self, now_ns: u64, buffered: impl Fn(usize, usize) -> u64) -> Vec<SwapValue> {
         let mut matured = Vec::new();
         while let Some(&swap) = self.watched.front() {
             if now_ns < swap.committed_ns.saturating_add(self.config.swap_eval_ns) {
                 break;
             }
             self.watched.pop_front();
-            let count = |eid: usize| self.layers.get(&swap.layer_id).and_then(|l| l.experts.get(eid)).map_or(0, |e| e.appearances);
+            let count = |eid: usize| self.layers.get(&swap.layer_id).and_then(|l| l.experts.get(eid)).map_or(0, |e| e.appearances)
+                + buffered(swap.layer_id, eid);
             let value = SwapValue {
-                hits_gained: count(swap.promote_expert) - swap.hits_gained,
-                hits_lost: count(swap.evict_expert) - swap.hits_lost,
+                hits_gained: count(swap.promote_expert).saturating_sub(swap.hits_gained),
+                hits_lost: count(swap.evict_expert).saturating_sub(swap.hits_lost),
                 ..swap
             };
             self.throttle(&value);
@@ -591,12 +597,12 @@ mod value_tests {
     fn a_swap_is_worth_the_waves_of_its_experts_after_the_commit() {
         let mut p = policy(OnlinePolicyConfig::default(), 4, 2);
         p.observe_layer(0, S, 9, &[(1, 5), (2, 9)]);
-        p.commit_swap(0, 2, 1, S, false);
+        p.commit_swap(0, 2, 1, S, false, (0, 0));
         p.observe_layer(0, 2 * S, 3, &[(1, 1), (2, 3), (3, 2)]);
-        assert!(p.mature_swaps(5 * S - 1).is_empty());
+        assert!(p.mature_swaps(5 * S - 1, |_, _| 0).is_empty());
         let value = SwapValue { layer_id: 0, promote_expert: 2, evict_expert: 1, committed_ns: S, hits_gained: 3, hits_lost: 1 };
-        assert_eq!(p.mature_swaps(5 * S), [value]);
-        assert!(p.mature_swaps(9 * S).is_empty(), "each swap is counted once");
+        assert_eq!(p.mature_swaps(5 * S, |_, _| 0), [value]);
+        assert!(p.mature_swaps(9 * S, |_, _| 0).is_empty(), "each swap is counted once");
     }
 
     #[test]
@@ -619,11 +625,11 @@ mod value_tests {
         let (mut now, mut hot, mut cold) = (S, 1, 2);
         let mut swaps = |p: &mut AdaptivePerLayerPolicy, gained, lost| {
             for _ in 0..2 {
-                p.commit_swap(0, cold, hot, now, false);
+                p.commit_swap(0, cold, hot, now, false, (0, 0));
                 p.observe_layer(0, now, 9, &[(cold, gained), (hot, lost)]);
                 (hot, cold) = (cold, hot);
                 now += 4 * S;
-                p.mature_swaps(now);
+                p.mature_swaps(now, |_, _| 0);
             }
             (p.effective_hysteresis(), p.effective_hold_ns())
         };

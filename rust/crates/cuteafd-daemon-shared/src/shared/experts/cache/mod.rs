@@ -44,6 +44,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 /// Default timeout before an unresolved `State::Cancelling` staging slot is permanently
 /// quarantined (`5.5 s`, safely above `#1518`'s `LINK_DEADLINE_NS = 5.0 s`).
@@ -296,7 +297,8 @@ pub struct GpuRepackExecutor<'a> {
     repack_stream: *mut c_void,
     slot_events: Vec<*mut c_void>,
     /// Per slot, start and end of its repack; empty without the trace.
-    slot_timers: Vec<[*mut c_void; 2]>,
+    /// Start and end event of every slot, one after the other.
+    slot_timers: Vec<*mut c_void>,
     /// Retains both `experts/pull-area` AND owning destination weight-arena handles until
     /// `repack_stream` is proven quiescent in `Drop`.
     owners: Option<RepackOwnerHold<'a>>,
@@ -345,9 +347,8 @@ impl<'a> GpuRepackExecutor<'a> {
             active_fences: BTreeMap::new(),
         };
         if trace::get().is_some() {
-            for _ in 0..slot_count {
-                executor.slot_timers.push([library.cuda_event_create()?, library.cuda_event_create()?]);
-            }
+            // Each handle belongs to the executor at once, so a later failure destroys it.
+            for _ in 0..2 * slot_count { executor.slot_timers.push(library.cuda_event_create()?); }
         }
         Ok(executor)
     }
@@ -407,7 +408,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             bytes: plan.total_pull_bytes,
             ..base
         };
-        let timer = self.slot_timers.get(slot).copied();
+        let timer = self.slot_timers.get(2 * slot..2 * slot + 2).map(|pair| [pair[0], pair[1]]);
         if let Some([start, _]) = timer {
             // SAFETY: a live timing event and stream of this executor.
             if let Err(err) = unsafe { self.library.cuda_event_record(start, self.repack_stream) } {
@@ -451,7 +452,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
     }
 
     fn repack_us(&self, slot: usize) -> Option<f64> {
-        let [start, end] = *self.slot_timers.get(slot)?;
+        let &[start, end] = self.slot_timers.get(2 * slot..2 * slot + 2)? else { return None };
         // SAFETY: the slot's repack completed, so both events did.
         unsafe { self.library.cuda_event_elapsed_ms(start, end) }.ok().map(|ms| f64::from(ms) * 1e3)
     }
@@ -477,7 +478,7 @@ impl Drop for GpuRepackExecutor<'_> {
         if !owners_released {
             return;
         }
-        for event in self.slot_events.drain(..).chain(self.slot_timers.drain(..).flatten()) {
+        for event in self.slot_events.drain(..).chain(self.slot_timers.drain(..)) {
             // SAFETY: repack stream proven quiescent above.
             let _ = unsafe { self.library.cuda_event_destroy(event) };
         }
@@ -510,7 +511,10 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     times: BTreeMap<PromotionId, SwapTimes>,
     /// What serving does, unless the trace's control file says otherwise.
     controls: trace::Controls,
-    next_order_ns: u64,
+    /// Earliest time of the next order while the trace sets a rate; `None` before the first.
+    next_order_ns: Option<u64>,
+    /// Where the waves since the last drain are counted.
+    observer: Option<Arc<WaveRouteObserver>>,
     next_decision_ns: u64,
     spent: TickParts,
 }
@@ -599,7 +603,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             trace: trace::get(),
             times: BTreeMap::new(),
             controls: trace::Controls::default(),
-            next_order_ns: 0,
+            next_order_ns: None,
+            observer: None,
             next_decision_ns: 0,
             spent: TickParts::default(),
         })
@@ -654,7 +659,29 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     /// Steers the swaps for a measurement; the default is what serving does.
     pub fn set_controls(&mut self, controls: trace::Controls) {
         self.controls = controls;
-        self.next_order_ns = 0;
+        self.next_order_ns = None;
+    }
+
+    /// Counts what a swap was worth to the wave although the driver drains `observer` only for decisions.
+    pub fn with_observer(mut self, observer: Arc<WaveRouteObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn buffered(&self, layer_id: usize, expert_id: usize) -> u64 {
+        self.observer.as_ref().map_or(0, |observer| observer.buffered(layer_id, expert_id))
+    }
+
+    /// Ends a finished repack without publishing it (`pull`): the residency stays as it is.
+    fn discard_repack(&mut self, ready: ReadySwapCommit) -> Result<()> {
+        self.master.release_unused_bundle(ready.layer_id, ready.dst_bundle)?;
+        self.policy.abort_promotion(ready.layer_id, ready.promote_expert, ready.evict_expert, None);
+        if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&ready.promotion_id)) {
+            trace.write(serde_json::json!({"type": "unpublished", "layer": ready.layer_id, "promote": ready.promote_expert,
+                "ordered_ns": t.ordered_ns, "landed_ns": t.landed_ns, "repack_ns": t.repack_ns, "repack_us": t.repack_us,
+                "ready_ns": t.ready_ns, "bytes": t.bytes}));
+        }
+        Ok(())
     }
 
     /// Frozen by the trace, and every swap that was on its way has ended.
@@ -777,12 +804,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 &self.epochs,
             )?;
             let _ = self.ready_commits.pop_front();
+            let buffered = (self.buffered(ready.layer_id, ready.promote_expert), self.buffered(ready.layer_id, ready.evict_expert));
             self.policy.commit_swap(
                 ready.layer_id,
                 ready.promote_expert,
                 ready.evict_expert,
                 now_ns,
                 evicted_needs_retire,
+                buffered,
             );
             self.telemetry.swaps_committed += 1;
             committed += 1;
@@ -928,7 +957,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     .observe_layer(*layer_id, now_ns, *wave_delta, counts);
             }
         }
-        for value in self.policy.mature_swaps(now_ns) {
+        let observer = self.observer.as_deref();
+        for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
             self.telemetry.swaps_matured += 1;
             self.telemetry.swap_hits_gained += value.hits_gained;
             self.telemetry.swap_hits_lost += value.hits_lost;
@@ -943,6 +973,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
 
         // 2b. At an unpinned boundary, publish any repacks that completed during a pinned round
         //     in exact FIFO completion order before advancing newly finished repacks.
+        if !self.controls.publish {
+            // Completed before the mode changed, held back by a pin.
+            while let Some(ready) = self.ready_commits.pop_front() { self.discard_repack(ready)?; }
+        }
         if allow_commit && !self.ready_commits.is_empty() {
             summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
         }
@@ -1216,24 +1250,19 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         self.staging.release_free(slot)?;
                         let repack_us = self.repack.repack_us(slot);
                         self.note(promotion_id, |t| (t.repack_us, t.ready_ns) = (repack_us, now_ns));
-                        if !self.controls.publish {
-                            self.master.release_unused_bundle(layer_id, dst_bundle)?;
-                            self.policy.abort_promotion(layer_id, promote_expert, evict_expert, None);
-                            if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&promotion_id)) {
-                                trace.write(serde_json::json!({"type": "unpublished", "layer": layer_id, "promote": promote_expert,
-                                    "ordered_ns": t.ordered_ns, "landed_ns": t.landed_ns, "repack_ns": t.repack_ns, "repack_us": t.repack_us,
-                                    "ready_ns": now_ns, "bytes": t.bytes}));
-                            }
-                            continue;
-                        }
-                        self.ready_commits.push_back(ReadySwapCommit {
+                        let ready = ReadySwapCommit {
                             promotion_id,
                             layer_id,
                             promote_expert,
                             evict_expert,
                             dst_bundle,
                             completed_ns: now_ns,
-                        });
+                        };
+                        if !self.controls.publish {
+                            self.discard_repack(ready)?;
+                            continue;
+                        }
+                        self.ready_commits.push_back(ready);
                         if allow_commit {
                             summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
                         } else {
@@ -1325,7 +1354,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         // 4. Schedule new pulls if transport is live and staging/in-flight capacity allows.
         let due = self.decision_due(now_ns);
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
-        if due && !self.transport_down && self.pull.is_some() && self.controls.order && now_ns >= self.next_order_ns {
+        if due && !self.transport_down && self.pull.is_some() && self.controls.order
+            && self.next_order_ns.is_none_or(|at| now_ns >= at) {
             let max_in_flight = self.policy.config().max_in_flight;
             let budget = self
                 .staging
@@ -1455,9 +1485,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             );
                             self.telemetry.swaps_requested += 1;
                             summary.swaps_requested += 1;
-                            // Late ticks keep the rate, but a pause is not made up for.
-                            let interval = self.controls.interval_ns;
-                            self.next_order_ns = (self.next_order_ns + interval).max(now_ns.saturating_sub(interval));
+                            self.next_order_ns = Some(self.controls.next_order(self.next_order_ns, now_ns));
                             if self.trace.is_some() {
                                 self.times.insert(promo_id, SwapTimes { ordered_ns: now_ns, ..Default::default() });
                                 // Failed pulls leave their entry behind; the oldest go.
