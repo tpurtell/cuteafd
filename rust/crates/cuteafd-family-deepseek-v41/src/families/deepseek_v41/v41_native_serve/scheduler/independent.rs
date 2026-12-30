@@ -380,7 +380,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 }
                 let commit_timed = tracing::enabled!(target: "cuteafd::timing", tracing::Level::DEBUG).then(Instant::now);
                 lanes::commit(&mut Commit { lane, pass: &mut *pass, requests, draft, batch: batch.as_mut().unwrap(),
-                    accepted: &decision.accepted }).await?;
+                    accepted: &decision.plan.accepted }).await?;
                 if let Some(t) = commit_timed {
                     tracing::debug!(target: "cuteafd::timing", lane, commit_us=t.elapsed().as_micros() as u64,
                         decide_us=t.duration_since(started).as_micros() as u64 - prepared_us - verify_us,
