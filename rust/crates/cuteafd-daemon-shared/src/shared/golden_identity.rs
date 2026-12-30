@@ -5,6 +5,8 @@
 //! flight, then one served decode row per step). A mismatch is recorded with its first
 //! differing row or state part and the checks go on; only an engine error stops the run.
 //! The checks drive a [`Runner`]: the mounted adapter, or a host model in the tests.
+pub mod map_lossless;
+
 use super::{golden_scores::read_u32_bin, prefill_pipeline::prefill_units};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};

@@ -611,9 +611,8 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
 }
 
 /// `#1571`: verifies real `Planned::publish(&args)` startup `[UNQUALIFIED_WORK]` tracing emission
-/// across qualified (`1×RTX + 2×Sparks` `off`, `static`, `static+dSpark`, `on` without `dSpark`)
-/// and still-unqualified (`1×RTX + 2×Sparks` `on+dSpark`, `1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`)
-/// cells, keeping startup in exact parity with `cuteafd plan --layout`.
+/// across qualified (`1×RTX + 2×Sparks`; `on+dSpark` with the 2-bit package since `#1651`) and still-unqualified
+/// (`on+dSpark` with the 4-bit package, `1×RTX + 3×Sparks`, `1×RTX + 4×Sparks`) cells, keeping startup in exact parity with `cuteafd plan --layout`.
 #[test]
 fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Result<()> {
     startup::tests::registered();
@@ -621,12 +620,12 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
     super::draft::tests::snapshot(draft_dir.path())?;
     let draft_path = draft_dir.path().display().to_string();
 
-    let run_publish = |sparks: usize, mode: &str, dspark: bool| -> Result<Vec<BTreeMap<String, String>>> {
+    let run_publish_with = |two_bit: bool, sparks: usize, mode: &str, dspark: bool| -> Result<Vec<BTreeMap<String, String>>> {
         let dir = tempfile::tempdir()?;
         let programs = testing::write_planner_inputs(
             dir.path(),
             testing::dense_code_4bpw,
-            testing::expert_code_4bpw,
+            if two_bit { testing::expert_code_2bpw } else { testing::expert_code_4bpw },
         );
         if dspark {
             let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
@@ -684,8 +683,9 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
         });
         Ok(cap.take())
     };
+    let run_publish = |sparks, mode, dspark| run_publish_with(false, sparks, mode, dspark);
 
-    // Qualified 1xRTX+2xSpark cells (`off`, `static`, `static+dSpark`, `on` without `dSpark`): 0 events.
+    // Qualified 1xRTX+2xSpark cells: 0 events.
     for (mode, dspark) in [
         ("off", false),
         ("off", true),
@@ -700,21 +700,15 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
         );
     }
 
-    // 1xRTX+2xSpark `on + dSpark`: emits 1 `expert_swap_boundary` warning citing `#1520` Step 4 `R_t` + `#1571`.
-    let on_dspark = run_publish(2, "on", true)?;
-    assert_eq!(on_dspark.len(), 1, "1x2 on+dSpark must emit 1 warning: {on_dspark:?}");
-    assert_eq!(on_dspark[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
-    assert_eq!(on_dspark[0].get("area").map(String::as_str), Some("expert_swap_boundary"));
-    assert_eq!(on_dspark[0].get("family").map(String::as_str), Some("ling33"));
-    assert_eq!(
-        on_dspark[0].get("cell").map(String::as_str),
-        Some("boundary=on/1xRTX+2xSpark+dspark")
-    );
-    let detail = on_dspark[0].get("detail").map(String::as_str).unwrap_or("");
-    assert!(
-        detail.contains("#1520") && detail.contains("R_t") && detail.contains("#1571"),
-        "1x2 on+dSpark warning must cite #1520 Step 4 R_t and #1571: {detail}"
-    );
+    // 1xRTX+2xSpark `on + dSpark`: the 2-bit package has run, the 4-bit one has not.
+    assert_eq!(run_publish_with(true, 2, "on", true)?, []);
+    let events = run_publish(2, "on", true)?;
+    assert_eq!(events.len(), 1, "{events:?}");
+    for (field, value) in [("marker", UNQUALIFIED_WORK_MARKER), ("area", "expert_swap_boundary"), ("family", "ling33"),
+        ("cell", "boundary=on/1xRTX+2xSpark+dspark")] {
+        assert_eq!(events[0].get(field).map(String::as_str), Some(value));
+    }
+    assert!(events[0].get("detail").is_some_and(|detail| detail.contains("#1651") && detail.contains("#1659")), "{events:?}");
 
     // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
     for sparks in [3usize, 4] {
@@ -738,13 +732,7 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
                 );
                 assert_eq!(swap_events[0].get("cell").map(String::as_str), Some(expected_cell.as_str()));
                 let detail = swap_events[0].get("detail").map(String::as_str).unwrap_or("");
-                assert!(detail.contains("#1571"), "missing #1571: {detail}");
-                if mode == "on" && dspark {
-                    assert!(
-                        detail.contains("#1520") && detail.contains("R_t"),
-                        "on+dSpark must cite #1520 Step 4 R_t: {detail}"
-                    );
-                }
+                assert!(detail.contains("#1571") && detail.contains("#1651"), "{detail}");
                 if sparks == 4 {
                     assert_eq!(events.len(), 1, "1x4 is an auto Spark world so only expert_swap_boundary emits: {events:?}");
                 } else {

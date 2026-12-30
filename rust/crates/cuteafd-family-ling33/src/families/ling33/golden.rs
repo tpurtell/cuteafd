@@ -9,6 +9,9 @@
 //! from a snapshot is compared with the one that computed the rows itself: from the cards and from main memory, behind a
 //! prompt and behind an answer, alone and four at once. What a launch has no memory for is in the report as not run, and
 //! so is what the family refuses by design. How good the model's answers are is not its business.
+//!
+//! With `--map-lossless` it runs one check instead, on a launch with the drafter and online expert swaps
+//! ([`map_lossless`](crate::shared::golden_identity::map_lossless)).
 use super::{
     dump,
     engine::Engine,
@@ -23,10 +26,12 @@ use super::{
 use crate::shared::{
     bms_mla::open_pages::page_parts,
     bms_seal::append_pieces,
-    golden_identity::{hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
+    experts::cache::OnlineCacheTelemetry,
+    golden_identity::{map_lossless::{self, map_lossless, most_likely, Drafting},
+        hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
         Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
     prefix::{view, HostCopyEngine, PrefixArgs},
-    qwen::scheduler::{seal_appends, Backend as _, PrefillSeq, Verified},
+    qwen::scheduler::{seal_appends, Backend as _, DraftSeq, DraftTiming, PrefillSeq, Verified},
     token_io::DeviceLogits,
 };
 use anyhow::{ensure, Context, Result};
@@ -53,6 +58,10 @@ const BEFORE_INDEX_PAGE: usize = 250;
 /// Where snapshots are taken and requests go on from them: inside a unit of the cache, at its end, one row behind it, which
 /// is inside a block of four, and behind three units.
 const RESUME_AT: [usize; 4] = [100, 256, 257, 1000];
+/// Tokens of the prompts of `--map-lossless`, each a text of its own. Their decode rows begin inside a unit, cross its end and
+/// that of an index page, and run where the MLA layers read all blocks and where they select some (from 2,048 tokens on).
+/// The first group of [`BATCH`] has short ones, the second long ones.
+const MAP_PROMPTS: [usize; 2 * BATCH] = [40, 131, BEFORE_INDEX_PAGE, 700, 1000, 2030, 3000, 9000];
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
@@ -62,6 +71,13 @@ pub struct GoldenArgs {
     pub run: RunArgs,
     #[command(flatten)]
     pub dump: dump::DumpArgs,
+    /// Runs only this check: every row that a verify step of the drafter keeps equals plain decode on the expert map of that
+    /// step, bit for bit, while swaps change the map between the steps. Needs `--draft` and `--expert-swap-boundary on`.
+    #[arg(long)]
+    pub map_lossless: bool,
+    /// Rows that `--map-lossless` decodes behind every prompt, alone and in a group.
+    #[arg(long, default_value_t = 64, requires = "map_lossless")]
+    pub map_rows: usize,
 }
 
 /// What the engine keeps of a sequence between steps, layer by layer, so that the first part that differs is where a
@@ -131,6 +147,12 @@ fn check_args(args: &GoldenArgs) -> Result<()> {
         "ling33-golden does not support KV_TIER={} (golden verification runs without KV tiering; set KV_TIER=off; #1521)",
         args.engine.prefix.kv_tier.into_mode().label()
     );
+    if args.map_lossless {
+        ensure!(args.engine.draft.is_some() && args.engine.expert_swap_boundary.is_online(), "--map-lossless needs --draft and --expert-swap-boundary on");
+        ensure!(args.engine.max_sequences >= 3 * BATCH, "--map-lossless runs {} sequences at once: --max-sequences {} is too few", 3 * BATCH,
+            args.engine.max_sequences);
+        ensure!(args.map_rows > 1, "--map-rows {} leaves nothing to draft", args.map_rows);
+    }
     ensure!(args.engine.max_sequences >= BATCH, "ling33-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
     ensure!(args.run.prompt_rows.is_none_or(|rows| rows > BEFORE_INDEX_PAGE + 64), "--prompt-rows {} is no long prompt", args.run.prompt_rows.unwrap_or(0));
     Ok(())
@@ -422,6 +444,70 @@ impl Proposer for Mounted<'_, '_> {
     }
 }
 
+/// As the server drafts: prompts in its calls, the drafter's rings behind every kept row, and the map held from the draft on.
+impl Drafting for Mounted<'_, '_> {
+    type Draft = DraftState;
+
+    fn prefill_drafting(&mut self, s: &mut Placement, draft: &mut DraftState, prompt: &[u32]) -> Result<Vec<f32>> {
+        let (backend, limits, mut last) = (self.backend, self.backend.sizes().prefill, Rows::new());
+        for chunk in prompt.chunks(limits.rows * limits.waves) {
+            let start = s.len;
+            last = rows_of(backend, backend.prefill_device(s, chunk, 1, self.pool()?)?.context("a prefill call without logits")?)?;
+            let next = match prompt.get(s.len) { Some(&token) => token, None => most_likely(&last[0])? };
+            backend.prefill_draft(s, start, chunk, Some(next), draft)?;
+        }
+        last.pop().context("an empty prompt")
+    }
+
+    fn draft_room(&self, s: &Placement) -> Result<usize> {
+        let block = self.backend.drafter()?.common.cfg.block;
+        Ok(if self.backend.has_draft_block(s) { block.min(self.proposal_room(s) - 1) } else { 0 })
+    }
+
+    fn draft(&mut self, s: &mut [(&Placement, &mut DraftState, usize)]) -> Result<Vec<Vec<u32>>> {
+        let mut asks = s.iter_mut().map(|(placement, seq, depth)| DraftSeq { placement: *placement, seq: &mut **seq, depth: *depth }).collect::<Vec<_>>();
+        self.backend.drafter()?.draft(self.backend.engine(), &self.backend.host(), &mut asks, &mut DraftTiming::default())
+    }
+
+    fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
+        self.backend.pump_expert_transfers()?;
+        rows_of(self.backend, self.backend.verify_device(s, true, self.pool()?)?.context("a verify step without logits")?)
+    }
+
+    fn commit_kept(&mut self, s: &mut [map_lossless::Kept<'_, Placement, DraftState>]) -> Result<()> {
+        let mut first = 0;
+        let mut verified = s.iter_mut().map(|kept| {
+            let first_row = first;
+            first += kept.rows.len();
+            Verified { start: kept.sequence.len, placement: &mut *kept.sequence, seq: &mut *kept.draft, history: (), rows: kept.rows, first_row,
+                kept: Some((kept.keep, kept.next)), finished: false, neural: true }
+        }).collect::<Vec<_>>();
+        self.backend.accept(&mut verified, true)?;
+        self.seal(s.iter().map(|kept| (&*kept.sequence, kept.keep)))
+    }
+
+    fn hold_map(&mut self, hold: bool) -> Result<()> {
+        if hold { return self.backend.begin_expert_round(); }
+        self.backend.end_expert_round();
+        Ok(())
+    }
+
+    fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
+        if commit { self.backend.tick_experts()? } else { self.backend.host().online_expert_cache_telemetry() }.context("this launch swaps no experts")
+    }
+}
+
+/// The prompts of `--map-lossless`, one behind the other in `tokens`.
+fn map_prompts(tokens: &[u32]) -> Result<Vec<Vec<u32>>> {
+    let mut rest = tokens;
+    MAP_PROMPTS.iter().map(|&rows| {
+        let (prompt, behind) = rest.split_at_checked(rows).with_context(|| format!("--map-lossless needs {} tokens, not {}",
+            MAP_PROMPTS.iter().sum::<usize>(), tokens.len()))?;
+        rest = behind;
+        Ok(prompt.to_vec())
+    }).collect()
+}
+
 /// Runs the cases on a launch that is ready. `runs[0]` is the long prompt. A pack is gated with `same_bits`, and only if its
 /// unit has no more than `one_route` rows; if the usual one has more, a pack that fits is added, so that the gate covers one.
 pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, one_route: Option<usize>, baseline: Option<&Report>,
@@ -518,6 +604,10 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         runtime.check_ready_alone(&args.engine.prefix)?;
         let (backend, sizes) = (&runtime.backend, runtime.planned.sizes()?);
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
+        if args.map_lossless {
+            let mut mounted = Mounted::new(backend, &runtime.planned.prefix(&args.engine.prefix))?;
+            return map_lossless(&mut mounted, &map_prompts(&tokens)?, args.map_rows, BATCH, &mut report);
+        }
         let same_bits = sizes_give_the_same_bits(&runtime.planned.launch);
         let one_route = one_route_rows(backend, sizes.prefill.rows).filter(|_| same_bits);
         for note in gate_notes(same_bits, one_route, args.engine.mla_kv_cache) { println!("ling33-golden: {note}"); }
@@ -593,12 +683,58 @@ mod tests {
             (&["--kv-tier", "host-ddr5"][..], 1 << 16, 1 << 20, "ling33-golden does not support KV_TIER=host_ddr5"),
             (&["--max-sequences", "3"][..], 1 << 16, 1 << 20, "--max-sequences 3"),
             (&["--prompt-rows", "300"], 1 << 16, 1 << 20, "--prompt-rows 300"),
+            (&["--map-lossless", "--draft", "/d"], 1 << 16, 1 << 20, "--map-lossless needs --draft and --expert-swap-boundary on"),
+            (&["--map-lossless", "--expert-swap-boundary", "on"], 1 << 16, 1 << 20, "--map-lossless needs --draft and --expert-swap-boundary on"),
+            (&["--map-lossless", "--draft", "/d", "--expert-swap-boundary", "on", "--max-sequences", "11"], 1 << 16, 1 << 20, "--max-sequences 11"),
+            (&["--map-lossless", "--draft", "/d", "--expert-swap-boundary", "on", "--map-rows", "1"], 1 << 16, 1 << 20, "--map-rows 1"),
             (&[], 500, 1 << 20, "tokens, not 500"),
             (&[], 1 << 16, 4096, "this launch serves 4096"),
         ] {
             let error = planned(flags, tokens, Sizes { context, ..SIZES }).expect_err(message);
             assert!(format!("{error:#}").contains(message), "{error:#}");
         }
+    }
+
+    #[test]
+    fn the_map_check_runs_eight_texts_of_their_own() -> Result<()> {
+        let tokens = some_tokens(1 << 16);
+        let prompts = map_prompts(&tokens)?;
+        assert_eq!(prompts.iter().map(Vec::len).collect::<Vec<_>>(), MAP_PROMPTS);
+        assert_eq!(prompts.concat(), tokens[..MAP_PROMPTS.iter().sum()]);
+        assert!(map_prompts(&tokens[..16_000]).unwrap_err().to_string().contains("not 16000"));
+        Ok(())
+    }
+
+    /// The map check's side of the backend: the drafter's rings and its anchor follow the rows that were kept, whatever was
+    /// rejected, and a sequence without drafts decodes beside it. Without online swaps the check refuses to run.
+    #[test]
+    fn a_drafting_sequence_ends_where_its_kept_rows_do() -> Result<()> {
+        use cuteafd_core::MlaKvLayout::Fp8;
+        crate::families::ling33::draft::tests::drafting(1, Fp8, Fp8, |bench| {
+            let mut mounted = Mounted::new(&bench.rig.backend, &on_the_cards(MARKS))?;
+            let prompt = (0..300u32).map(|n| 9 + n % 100).collect::<Vec<_>>();
+            let (mut ours, mut plain) = (mounted.open(0, 400)?, mounted.open(1, 400)?);
+            let (mut draft, mut idle) = (DraftState::default(), DraftState::default());
+            let last = mounted.prefill_drafting(&mut ours, &mut draft, &prompt)?;
+            assert_eq!(mounted.prefill_drafting(&mut plain, &mut idle, &prompt)?, last);
+            assert_eq!((bench.frontier(0)?, ours.len, draft.anchor), ((0, 300), 300, Some(most_likely(&last)?)));
+            for keep in [1, 3, 6] {
+                let (start, room) = (ours.len, mounted.draft_room(&ours)?);
+                assert_eq!(room, 5);
+                let drafted = mounted.draft(&mut [(&ours, &mut draft, room)])?.remove(0);
+                let rows = [vec![draft.anchor.context("no anchor")?], drafted].concat();
+                assert_eq!(mounted.verify(&mut [(&mut ours, &rows)])?.len(), 6);
+                mounted.commit_kept(&mut [map_lossless::Kept { sequence: &mut ours, draft: &mut draft, rows: &rows, keep, next: 7 }])?;
+                assert_eq!((ours.len, bench.frontier(0)?, draft.anchor), (start + keep, (0, start + keep), Some(7)), "{keep} of 6 rows");
+                for &token in &rows[..keep] { mounted.step(&mut [(&mut plain, &[token])], Route::Served)?; }
+                assert_eq!(mounted.state(&ours)?, mounted.state(&plain)?);
+            }
+            mounted.close(ours)?;
+            mounted.close(plain)?;
+            let error = map_lossless(&mut mounted, &[prompt], 8, 1, &mut Report::new("ling33-golden")).expect_err("there are no swaps");
+            assert!(error.to_string().contains("swaps no experts"), "{error:#}");
+            Ok(())
+        })
     }
 
     /// The packed prompts fit one unit.

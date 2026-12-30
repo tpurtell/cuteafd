@@ -1,0 +1,325 @@
+//! The check on a model of a launch: an exact one passes, and each fault fails the verdict that exists for it.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// A verify step of several rows computes its kept rows differently.
+    Width,
+    /// A rejected row stays in the state and shows in the next row.
+    Reject,
+    /// A rejected row stays in the state, and no logits show it.
+    RejectQuiet,
+    /// The second sequence of a step is computed differently.
+    Neighbour,
+    /// A swap changes the map between a verify step and the serial decode.
+    Unheld,
+    /// The same, and the counters do not say so.
+    UnheldQuiet,
+    /// The same prompt gives other bits the second time.
+    Prefill,
+    /// The end of a prefill changes the map although it is held.
+    PrefillUnheld,
+    /// A sequence decoded again on the same map gives other bits.
+    Again,
+    NoSwaps,
+    /// Swaps are counted and the map stays the same.
+    NoChange,
+    /// The map changes and no bit depends on it.
+    Inert,
+    AllKept,
+    NoneKept,
+    TransportDown,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Sequence { third: bool, fold: u64, rows: Vec<u32>, capacity: usize }
+
+struct Host {
+    fault: Fault,
+    /// Whether only the grouped runs have the fault, or only the single ones.
+    only: Option<bool>,
+    /// What the experts compute with, and what the counters call it.
+    map: u64,
+    telemetry: OnlineCacheTelemetry,
+    held: bool,
+    ticks: usize,
+    prefills: usize,
+    /// The sequences of the last verify step before it.
+    verified: Vec<Sequence>,
+    drafts: usize,
+    open: usize,
+    opened: usize,
+    /// The call that fails, counted from 1. Every call behind it fails too, with another error.
+    fails: usize,
+    calls: usize,
+}
+
+const VOCAB: u64 = 11;
+
+fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(23).wrapping_mul(0x100_0000_01b3) }
+
+impl Host {
+    fn new(fault: Fault, only: Option<bool>) -> Self {
+        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+    }
+
+    fn call(&mut self) -> Result<()> {
+        self.calls += 1;
+        ensure!(self.calls != self.fails, "call {} fails", self.calls);
+        ensure!(self.calls < self.fails, "an error behind the first");
+        Ok(())
+    }
+
+    /// The single runs come first, with three sequences for each prompt.
+    fn has(&self, fault: Fault) -> bool {
+        self.fault == fault && self.only.is_none_or(|grouped| grouped == (self.opened > 3 * PROMPTS))
+    }
+
+    fn row(&self, s: &mut Sequence, token: u32) -> Vec<f32> {
+        let map = if self.has(Fault::Inert) { 0 } else { self.map };
+        s.fold = mix(mix(s.fold, u64::from(token)), map);
+        s.rows.push(token);
+        assert!(s.rows.len() <= s.capacity, "rows past the admitted pages");
+        (0..VOCAB).map(|n| (mix(s.fold, n) % 1009) as f32).collect()
+    }
+
+    fn change(&mut self) {
+        self.map += 1;
+        if !self.has(Fault::UnheldQuiet) || !self.held { self.telemetry.current_epoch += 1; }
+    }
+
+    /// The boundary of a step: every 17th has a swap that is ready, so some rounds change the map and some do not. A held map
+    /// makes it wait.
+    fn tick(&mut self) {
+        self.ticks += 1;
+        if self.has(Fault::NoSwaps) || self.ticks % 17 != 0 { return; }
+        if self.held { self.telemetry.swaps_deferred_by_pin += 1; self.ticks -= 1; return; }
+        self.telemetry.swaps_committed += 1;
+        if !self.has(Fault::NoChange) { self.change(); }
+    }
+}
+
+impl Runner for Host {
+    type Sequence = Sequence;
+    fn open(&mut self, _: usize, capacity: usize) -> Result<Sequence> {
+        self.call()?;
+        self.open += 1;
+        self.opened += 1;
+        // The check opens a control last.
+        Ok(Sequence { third: self.opened % 3 == 0, capacity, ..Default::default() })
+    }
+    fn prefill(&mut self, _: &mut Sequence, _: &[u32], _: usize, _: usize) -> Result<Rows> { anyhow::bail!("no plain prefill") }
+    fn step(&mut self, s: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> {
+        assert!(route == Route::Served && s.len() == 1 && s[0].1.len() == 1, "serial decode is one row per step");
+        self.call()?;
+        let row = self.row(s[0].0, s[0].1[0]);
+        if self.has(Fault::Again) && s[0].0.third { s[0].0.fold ^= 1; }
+        self.tick();
+        Ok(vec![row])
+    }
+    fn replayed(&self) -> u64 { 0 }
+    fn state(&mut self, s: &Sequence) -> Result<Vec<Part>> {
+        self.call()?;
+        let part = |name: &str, value: String| Part { name: name.into(), sha256: value };
+        Ok(vec![part("fold", s.fold.to_string()), part("records", format!("{:?}", s.rows))])
+    }
+    fn retain_on(&mut self, _: Tier) -> Result<()> { anyhow::bail!("no snapshots") }
+    fn retain(&mut self, _: &Sequence, _: &[u32], _: &[f32]) -> Result<()> { anyhow::bail!("no snapshots") }
+    fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> { anyhow::bail!("no snapshots") }
+    fn close(&mut self, _: Sequence) -> Result<()> { self.open -= 1; self.call() }
+}
+
+impl Drafting for Host {
+    type Draft = Option<u32>;
+    fn prefill_drafting(&mut self, s: &mut Sequence, draft: &mut Option<u32>, prompt: &[u32]) -> Result<Vec<f32>> {
+        self.call()?;
+        self.prefills += 1;
+        if self.has(Fault::Prefill) { s.fold = self.prefills as u64; }
+        let last = prompt.iter().map(|&token| self.row(s, token)).last().context("an empty prompt")?;
+        *draft = Some(most_likely(&last)?);
+        self.tick();
+        if self.has(Fault::PrefillUnheld) { self.change(); }
+        Ok(last)
+    }
+    fn draft_room(&self, _: &Sequence) -> Result<usize> { Ok(3) }
+    /// What the model will say, from the first token that a drafter gets wrong on replaced by another.
+    fn draft(&mut self, s: &mut [(&Sequence, &mut Option<u32>, usize)]) -> Result<Vec<Vec<u32>>> {
+        assert!(self.held, "a draft while the map may change");
+        self.call()?;
+        let mut out = Vec::new();
+        for (s, draft, depth) in s {
+            let (mut ahead, mut next, mut tokens) = ((*s).clone(), draft.context("no token to draft from")?, Vec::new());
+            ahead.capacity += *depth;
+            let right = if self.has(Fault::AllKept) { *depth } else if self.has(Fault::NoneKept) { 0 } else { self.drafts % 4 };
+            for at in 0..*depth {
+                next = most_likely(&self.row(&mut ahead, next))?;
+                tokens.push(if at < right { next } else { (next + 1) % VOCAB as u32 });
+            }
+            self.drafts += 1;
+            out.push(tokens);
+        }
+        Ok(out)
+    }
+    fn verify(&mut self, s: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
+        assert!(self.held, "a verify step while the map may change");
+        self.call()?;
+        self.verified = s.iter().map(|(s, _)| (**s).clone()).collect();
+        let mut out = Rows::new();
+        for (n, (s, tokens)) in s.iter_mut().enumerate() {
+            let mut rows = tokens.iter().map(|&token| self.row(s, token)).collect::<Rows>();
+            if self.has(Fault::Width) && tokens.len() > 1 || self.has(Fault::Neighbour) && n == 1 { rows[0][0] += 0.25; }
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+    fn commit_kept(&mut self, s: &mut [Kept<'_, Sequence, Option<u32>>]) -> Result<()> {
+        self.call()?;
+        for (kept, before) in s.iter_mut().zip(std::mem::take(&mut self.verified)) {
+            *kept.sequence = before;
+            for &token in &kept.rows[..kept.keep] { self.row(kept.sequence, token); }
+            if kept.keep < kept.rows.len() {
+                if self.has(Fault::Reject) { kept.sequence.fold ^= 1; }
+                if self.has(Fault::RejectQuiet) { kept.sequence.rows[0] ^= 1; }
+            }
+            *kept.draft = Some(kept.next);
+        }
+        self.tick();
+        if self.has(Fault::Unheld) || self.has(Fault::UnheldQuiet) { self.change(); }
+        Ok(())
+    }
+    fn hold_map(&mut self, hold: bool) -> Result<()> {
+        assert_ne!(self.held, hold, "holds do not nest here");
+        if hold { self.call()?; }
+        self.held = hold;
+        if hold { Ok(()) } else { self.call() }
+    }
+    fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
+        self.call()?;
+        if commit { self.tick(); }
+        self.telemetry.transport_down = self.has(Fault::TransportDown) && self.ticks > 20;
+        Ok(self.telemetry)
+    }
+}
+
+const PROMPTS: usize = 4;
+const GROUP: usize = 2;
+const ROWS: usize = 24;
+
+fn run(fault: Fault) -> Result<(Report, Host)> { run_with(fault, None, GROUP) }
+
+fn run_with(fault: Fault, only: Option<bool>, group: usize) -> Result<(Report, Host)> {
+    let (mut host, mut report) = (Host::new(fault, only), Report::new("test"));
+    map_lossless(&mut host, &prompts(), ROWS, group, &mut report)?;
+    Ok((report, host))
+}
+
+fn prompts() -> Vec<Vec<u32>> {
+    (0..PROMPTS as u32).map(|n| (0..9 + n).map(|at| (at * 5 + n) % VOCAB as u32).collect()).collect()
+}
+
+#[test]
+fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
+    let (report, host) = run(Fault::None)?;
+    report.verdict()?;
+    // Four prompts alone and whether that proves anything, then the same for two groups.
+    assert_eq!((report.checks.len(), host.open, host.held), (8, 0, false));
+    assert!(report.checks.iter().all(|check| check.gated && check.pass));
+    for (at, kind, widest) in [(4, "single", 4), (7, "grouped", 8)] {
+        let all = &report.checks[at].name;
+        // Some rounds change the map and some leave it, so that the controls meet both.
+        let number = |before: &str| all.split(before).nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<usize>().ok());
+        let (rounds, changes) = (number(" kept rows of ").context("rounds")?, number("map changed after ").context("changes")?);
+        assert!(0 < changes && changes < rounds, "{all}");
+        // Each of the four sequences has one control, whatever the number of map changes.
+        for part in [format!("the {kind} runs"), format!(" {} kept rows", PROMPTS * ROWS), "in 4 of 4 sequences".into(), format!("rounds of up to {widest} rows")] {
+            assert!(all.contains(&part), "{part}: {all}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_fault_fails_its_own_verdict() -> Result<()> {
+    for (fault, failed, detail) in [
+        (Fault::Width, 6..=6, "logits rows differ"),
+        (Fault::Reject, 6..=6, "state parts differ, first fold"),
+        (Fault::RejectQuiet, 6..=6, "1 of 2 state parts differ, first records"),
+        (Fault::Neighbour, 2..=2, "sequence 1, round 0"),
+        (Fault::Unheld, 6..=6, "the map changed while it was held"),
+        (Fault::UnheldQuiet, 6..=6, "logits rows differ"),
+        (Fault::Prefill, 6..=6, "the same prefill again"),
+        (Fault::PrefillUnheld, 6..=6, "the map changed while it was held for the prefills"),
+        // Only where a round leaves the map as it is: after its first change a control ends.
+        (Fault::Again, 1..=6, "again on the same map"),
+        (Fault::NoSwaps, 0..=0, "no swap was committed; the map never changed; a changed map never changed a bit"),
+        (Fault::NoChange, 0..=0, "the map never changed; a changed map never changed a bit"),
+        (Fault::Inert, 0..=0, "a changed map never changed a bit"),
+        (Fault::AllKept, 0..=0, "no draft was rejected"),
+        (Fault::NoneKept, 0..=0, "no draft was kept"),
+    ] {
+        let (report, host) = run(fault)?;
+        assert!(report.verdict().is_err(), "{fault:?} passed");
+        let (proof, groups) = report.checks.iter().partition::<Vec<_>, _>(|check| check.name.contains("had something to find"));
+        assert_eq!((groups.len(), proof.len()), (6, 2));
+        assert!(failed.contains(&groups.iter().filter(|check| !check.pass).count()), "{fault:?}: {groups:#?}");
+        let first = groups.iter().chain(&proof).find(|check| !check.pass).context("no failed check")?;
+        assert!(first.detail.contains(detail), "{fault:?}: {}", first.detail);
+        assert_eq!(host.open, 0, "{fault:?} left sequences open");
+    }
+    assert!(run(Fault::TransportDown).err().context("a broken transport passed")?.to_string().contains("transport"));
+    Ok(())
+}
+
+/// What only the single runs met says nothing about the grouped ones, and the other way round.
+#[test]
+fn single_and_grouped_runs_each_need_something_to_find() -> Result<()> {
+    for (fault, detail) in [
+        (Fault::NoSwaps, "no swap was committed; the map never changed; a changed map never changed a bit"),
+        (Fault::NoChange, "the map never changed; a changed map never changed a bit"),
+        (Fault::Inert, "a changed map never changed a bit"),
+        (Fault::AllKept, "no draft was rejected"),
+        (Fault::NoneKept, "no draft was kept"),
+    ] {
+        for (grouped, kind) in [(true, "the grouped runs"), (false, "the single runs")] {
+            let (report, _) = run_with(fault, Some(grouped), GROUP)?;
+            let failed = report.checks.iter().filter(|check| !check.pass).collect::<Vec<_>>();
+            assert!(failed.len() == 1 && failed[0].name.starts_with(kind) && failed[0].detail == detail, "{fault:?} in {kind}: {failed:#?}");
+            assert!(report.verdict().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_launch_without_a_group_says_so_and_fails() -> Result<()> {
+    let (report, _) = run_with(Fault::None, None, 1)?;
+    let (last, rest) = report.checks.split_last().context("no checks")?;
+    assert!(rest.len() == 5 && rest.iter().all(|check| check.pass) && !last.pass, "{:#?}", report.checks);
+    assert_eq!(last.detail, "no grouped run: nothing grouped was checked");
+    assert!(report.verdict().is_err());
+    Ok(())
+}
+
+/// Whatever call fails, the map is let go, every sequence is closed, and the first error is the one that is returned.
+#[test]
+fn an_error_leaves_no_held_map_and_no_open_sequence() {
+    let run = |fails| {
+        let mut host = Host { fails, ..Host::new(Fault::None, None) };
+        let result = map_lossless(&mut host, &prompts(), 6, GROUP, &mut Report::new("test"));
+        assert!(!host.held && host.open == 0, "call {fails}: held {}, {} open", host.held, host.open);
+        (result, host.calls)
+    };
+    let (whole, calls) = run(usize::MAX);
+    whole.unwrap();
+    assert!(calls > 200, "{calls} calls");
+    for fails in 1..=calls {
+        assert_eq!(run(fails).0.unwrap_err().root_cause().to_string(), format!("call {fails} fails"));
+    }
+}
+
+#[test]
+fn a_row_that_is_no_number_has_no_most_likely_token() {
+    assert_eq!(most_likely(&[1.0, 3.0, 3.0, -2.0]).unwrap(), 1);
+    assert!(most_likely(&[]).is_err() && most_likely(&[0.0, f32::NAN]).is_err() && most_likely(&[f32::INFINITY]).is_err());
+}

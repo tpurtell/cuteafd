@@ -1,0 +1,251 @@
+//! Drafting while the expert map changes (`EXPERT_SWAP_BOUNDARY=on`): the rows that a verify step keeps must be the bits of
+//! plain decode, one row per step, on the map that was live in that step (Ask #455). Two runs may still write different
+//! texts, because their swaps come at other times.
+//!
+//! Every prompt runs in three sequences. `verify` drafts and verifies, together with the other prompts of its group.
+//! `serial` decodes the kept tokens one by one while the map is still held. `control` decodes them once more after the swaps
+//! that follow the round. It counts only in the first round behind which the map has changed: up to there its state is
+//! compared with `serial`'s, so nothing but the map can make its bits differ. Without such a difference the map did not
+//! reach the logits, and equal rows would prove nothing.
+use super::*;
+use crate::shared::experts::cache::OnlineCacheTelemetry;
+
+/// A launch with a drafter whose expert map changes between steps.
+pub trait Drafting: Runner {
+    /// What a sequence keeps for its next draft.
+    type Draft: Default;
+    /// Prefills a whole prompt as the server does, after which `draft` can go on: the logits of its last row.
+    fn prefill_drafting(&mut self, s: &mut Self::Sequence, draft: &mut Self::Draft, prompt: &[u32]) -> Result<Vec<f32>>;
+    /// The most tokens that the next step may propose for `s`.
+    fn draft_room(&self, s: &Self::Sequence) -> Result<usize>;
+    /// Proposals for every sequence, at most the number beside it.
+    fn draft(&mut self, s: &mut [(&Self::Sequence, &mut Self::Draft, usize)]) -> Result<Vec<Vec<u32>>>;
+    /// One step over rows that may be rejected: the logits of every row, in the order of the sequences.
+    fn verify(&mut self, s: &mut [(&mut Self::Sequence, &[u32])]) -> Result<Rows>;
+    /// Of the rows of the last [`Self::verify`], the first ones of each sequence become final, and `next` follows them.
+    fn commit_kept(&mut self, s: &mut [Kept<'_, Self::Sequence, Self::Draft>]) -> Result<()>;
+    /// Holds the map as it is, or lets it go. A swap that is ready waits.
+    fn hold_map(&mut self, hold: bool) -> Result<()>;
+    /// The swap counters. With `commit`, after the boundary of a step, where the swaps that are ready change the map.
+    fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry>;
+}
+
+/// What becomes of a sequence's rows of a verify step.
+pub struct Kept<'s, S, D> {
+    pub sequence: &'s mut S,
+    pub draft: &'s mut D,
+    pub rows: &'s [u32],
+    pub keep: usize,
+    pub next: u32,
+}
+
+/// The first of the largest logits.
+pub fn most_likely(row: &[f32]) -> Result<u32> {
+    ensure!(!row.is_empty() && row.iter().all(|logit| logit.is_finite()), "a row of {} logits that are not all finite", row.len());
+    let best = (1..row.len()).fold(0, |best, at| if row[at] > row[best] { at } else { best });
+    Ok(u32::try_from(best)?)
+}
+
+struct Lane<S, D> {
+    verify: S,
+    serial: S,
+    /// Until the map has changed once.
+    control: Option<S>,
+    draft: D,
+    /// Of `serial`, behind its last row.
+    state: Vec<Part>,
+    next: u32,
+    /// Rows still to decode.
+    left: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Count { rounds: usize, rows: usize, widest: usize, drafted: usize, accepted: usize, changes: usize, controls: usize, different: usize }
+
+impl Count {
+    fn add(&mut self, other: Count) {
+        for (sum, more) in [(&mut self.rounds, other.rounds), (&mut self.rows, other.rows), (&mut self.drafted, other.drafted),
+            (&mut self.accepted, other.accepted), (&mut self.changes, other.changes), (&mut self.controls, other.controls),
+            (&mut self.different, other.different)] { *sum += more; }
+        self.widest = self.widest.max(other.widest);
+    }
+}
+
+impl std::fmt::Display for Count {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} kept rows of {} rounds of up to {} rows, {} of {} drafts accepted, map changed after {} rounds, other bits on the changed map in {} of {} sequences",
+            self.rows, self.rounds, self.widest, self.accepted, self.drafted, self.changes, self.different, self.controls)
+    }
+}
+
+/// Decodes `rows` rows behind every prompt: each prompt alone, then in groups of `group`. A launch needs three slots for
+/// each sequence of a group.
+pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, group: usize, report: &mut Report) -> Result<()> {
+    ensure!(!prompts.is_empty() && prompts.iter().all(|prompt| !prompt.is_empty()) && rows > 1 && group > 0, "nothing to draft for");
+    runner.swaps(true)?;
+    // Each kind has to show by itself that it had something to find: a step over several sequences takes paths that a single
+    // one never does.
+    let alone = prompts.chunks(1).collect::<Vec<_>>();
+    let grouped = prompts.chunks(group).filter(|group| group.len() > 1).collect::<Vec<_>>();
+    for (kind, groups) in [("single", alone), ("grouped", grouped)] {
+        let (before, mut all) = (runner.swaps(false)?, Count::default());
+        for prompts in &groups {
+            let mut count = Count::default();
+            let found = together(runner, prompts, rows, &mut count)?;
+            let lengths = prompts.iter().map(|prompt| prompt.len().to_string()).collect::<Vec<_>>().join(", ");
+            report.push(format!("drafting on a changing map equals serial decode on the map of each step, prompts of {lengths} tokens: {count}"), true, found);
+            all.add(count);
+        }
+        let after = runner.swaps(false)?;
+        let swaps = after.swaps_committed - before.swaps_committed;
+        let mut missing = Vec::new();
+        if groups.is_empty() { missing.push(format!("no {kind} run: nothing {kind} was checked")); } else {
+            for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
+                (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
+                (all.different > 0, "a changed map never changed a bit")] {
+                if !is_there { missing.push(what.to_owned()); }
+            }
+        }
+        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round",
+            after.swaps_deferred_by_pin - before.swaps_deferred_by_pin), true, missing);
+    }
+    Ok(())
+}
+
+/// `run` on a held map, which is let go after an error too. The first error is returned.
+fn held<R: Drafting, T>(runner: &mut R, run: impl FnOnce(&mut R) -> Result<T>) -> Result<T> {
+    runner.hold_map(true)?;
+    let result = run(runner);
+    let released = runner.hold_map(false);
+    result.and_then(|value| released.map(|()| value))
+}
+
+/// One group until every sequence has its rows or something differs, which is returned. Every sequence is closed, after an
+/// error too, and the first error is returned.
+fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, count: &mut Count) -> Result<Vec<String>> {
+    let (mut lanes, mut starting) = (Vec::new(), Vec::new());
+    let mut result = compared(runner, prompts, rows, count, &mut lanes, &mut starting);
+    let started = lanes.into_iter().flat_map(|lane| [Some(lane.verify), Some(lane.serial), lane.control]).flatten();
+    for s in started.chain(starting) {
+        let closed = runner.close(s);
+        result = result.and_then(|found| closed.map(|()| found));
+    }
+    result
+}
+
+/// `starting` has the sequences of a prompt that is not in `lanes` yet.
+fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, count: &mut Count, lanes: &mut Vec<Lane<R::Sequence, R::Draft>>,
+    starting: &mut Vec<R::Sequence>) -> Result<Vec<String>> {
+    let (width, mut found) = (prompts.len(), Vec::new());
+    for (n, prompt) in prompts.iter().enumerate() {
+        // The end of a prefill may commit swaps, and a prefill with experts on the card computes on the map (#1645): the
+        // three copies need the same one.
+        let [(draft, ours), (_, plain), (_, again)] = held(runner, |runner| {
+            let map = runner.swaps(false)?.current_epoch;
+            let mut start = |slot: usize| -> Result<(R::Draft, Outcome)> {
+                starting.push(runner.open(slot, prompt.len() + rows)?);
+                let (s, mut draft) = (starting.last_mut().context("no sequence")?, R::Draft::default());
+                let last = runner.prefill_drafting(s, &mut draft, prompt)?;
+                Ok((draft, Outcome { rows: vec![last], state: runner.state(s)? }))
+            };
+            let runs = [start(n)?, start(width + n)?, start(2 * width + n)?];
+            if runner.swaps(false)?.current_epoch != map { found.push(format!("sequence {n}: the map changed while it was held for the prefills")); }
+            Ok(runs)
+        })?;
+        for run in [&ours, &again] { found.extend(named(format!("sequence {n}, the same prefill again"), differences(run, &plain))); }
+        let next = most_likely(&plain.rows[0])?;
+        let mut copies = starting.drain(..);
+        let (Some(verify), Some(serial), control) = (copies.next(), copies.next(), copies.next()) else { anyhow::bail!("three sequences for each prompt") };
+        lanes.push(Lane { verify, serial, control, draft, next, state: plain.state, left: rows });
+    }
+    while found.is_empty() && lanes.iter().any(|lane| lane.left > 0) { round(runner, lanes, count, &mut found)?; }
+    Ok(found)
+}
+
+fn named(what: String, differences: Vec<String>) -> impl Iterator<Item = String> {
+    differences.into_iter().map(move |difference| format!("{what}: {difference}"))
+}
+
+/// `tokens` one row per step.
+fn one_by_one<R: Runner>(runner: &mut R, s: &mut R::Sequence, tokens: &[u32]) -> Result<Outcome> {
+    let rows = decode(runner, s, tokens, 1, Route::Served)?;
+    Ok(Outcome { rows, state: runner.state(s)? })
+}
+
+fn round<R: Drafting>(runner: &mut R, lanes: &mut [Lane<R::Sequence, R::Draft>], count: &mut Count, found: &mut Vec<String>) -> Result<()> {
+    let at = count.rounds;
+    count.rounds += 1;
+    let mut lanes = lanes.iter_mut().enumerate().filter(|(_, lane)| lane.left > 0).collect::<Vec<_>>();
+    let (map, again) = held(runner, |runner| drafted(runner, &mut lanes, at, count, found))?;
+    let now = runner.swaps(true)?;
+    ensure!(!now.transport_down, "the transport of the expert swaps is down");
+    let changed = now.current_epoch != map;
+    count.changes += usize::from(changed);
+    if !found.is_empty() { return Ok(()); }
+
+    // Held again, so that all rows of a control run on one map.
+    held(runner, |runner| {
+        for ((n, lane), (tokens, plain)) in lanes.iter_mut().zip(&again) {
+            let Some(control) = &mut lane.control else { continue };
+            let run = one_by_one(runner, control, tokens)?;
+            if changed {
+                count.controls += 1;
+                count.different += usize::from(!row_differences(&run.rows, &plain.rows).is_empty());
+                if let Some(control) = lane.control.take() { runner.close(control)?; }
+            } else {
+                // With this it stands where `serial` does when the map changes.
+                found.extend(named(format!("sequence {n}, round {at}, again on the same map {map}"), differences(&run, plain)));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The drafts of a round, their verify step and the serial decode of what it keeps, all on the held map: its number, and of
+/// every sequence the kept tokens and their serial decode.
+fn drafted<R: Drafting>(runner: &mut R, lanes: &mut [(usize, &mut Lane<R::Sequence, R::Draft>)], at: usize, count: &mut Count, found: &mut Vec<String>)
+    -> Result<(u64, Vec<(Vec<u32>, Outcome)>)> {
+    let map = runner.swaps(false)?.current_epoch;
+    let mut asks = Vec::with_capacity(lanes.len());
+    for (_, lane) in lanes.iter_mut() {
+        let depth = runner.draft_room(&lane.verify)?.min(lane.left - 1);
+        asks.push((&lane.verify, &mut lane.draft, depth));
+    }
+    let drafts = runner.draft(&mut asks)?;
+    ensure!(drafts.len() == asks.len() && drafts.iter().zip(&asks).all(|(draft, (_, _, depth))| draft.len() <= *depth), "drafts nobody asked for");
+    let inputs = lanes.iter().zip(drafts).map(|((_, lane), draft)| [vec![lane.next], draft].concat()).collect::<Vec<_>>();
+    let logits = runner.verify(&mut lanes.iter_mut().zip(&inputs).map(|((_, lane), rows)| (&mut lane.verify, rows.as_slice())).collect::<Vec<_>>())?;
+    ensure!(logits.len() == inputs.iter().map(Vec::len).sum::<usize>(), "a verify step returned {} logits rows", logits.len());
+    count.widest = count.widest.max(logits.len());
+
+    let (mut logits, mut verified, mut kept) = (logits.into_iter(), Vec::with_capacity(lanes.len()), Vec::with_capacity(lanes.len()));
+    for ((_, lane), rows) in lanes.iter_mut().zip(&inputs) {
+        let mut own = logits.by_ref().take(rows.len()).collect::<Vec<_>>();
+        let mut keep = 1;
+        while keep < rows.len() && most_likely(&own[keep - 1])? == rows[keep] { keep += 1; }
+        own.truncate(keep);
+        lane.next = most_likely(&own[keep - 1])?;
+        lane.left -= keep;
+        count.rows += keep;
+        count.drafted += rows.len() - 1;
+        count.accepted += keep - 1;
+        verified.push(own);
+        kept.push(Kept { sequence: &mut lane.verify, draft: &mut lane.draft, rows, keep, next: lane.next });
+    }
+    runner.commit_kept(&mut kept)?;
+    let mut again = Vec::with_capacity(lanes.len());
+    for (((n, lane), rows), own) in lanes.iter_mut().zip(&inputs).zip(&verified) {
+        let tokens = &rows[..own.len()];
+        let ours = Outcome { rows: own.clone(), state: runner.state(&lane.verify)? };
+        let plain = one_by_one(runner, &mut lane.serial, tokens)?;
+        found.extend(named(format!("sequence {n}, round {at}, map {map}"), differences(&ours, &plain)));
+        lane.state.clone_from(&plain.state);
+        again.push((tokens.to_vec(), plain));
+    }
+    if runner.swaps(false)?.current_epoch != map { found.push(format!("round {at}: the map changed while it was held")); }
+    Ok((map, again))
+}
+
+#[cfg(test)]
+#[path = "map_lossless_tests.rs"]
+mod tests;
