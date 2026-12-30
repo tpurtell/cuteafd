@@ -5,7 +5,7 @@ use super::{
     draft::{DraftRequest, LoopDrafter},
     launch::Launch,
     placement::{spark_links, spark_links_with_masks, spark_location, Admitted, Draft, Glm54Inputs, PartialCacheContract, PartialCacheFallback, Shortfall},
-    LayerPlan, MarkLayout,
+    MarkLayout,
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::spark_reply::SparkReplyFormats;
@@ -53,15 +53,21 @@ pub struct FactsRequest<'a> {
     pub kv_tier: cuteafd_core::prefix::KvTierPlanMode,
 }
 
-/// The decode graphs of one card. **Not measured on GLM-5.4:** GLM-5.3's measured graphs of exact rows, scaled from its
-/// 78 layers to the layers of a step and, above 64 decode rows, by the rows.
-pub fn graph_working_set(plan: &LayerPlan, gpus: usize, gpu: usize, decode_rows: usize) -> WorkingSet {
-    const MIB: u64 = 1 << 20;
-    const GLM5_LAYERS: u64 = 78;
-    let (first, step) = if gpus == 1 { (174, 24) } else { [(350, 38), (354, 40)][gpu] };
-    let scaled = |mib: u64| (mib * MIB * plan.layers.len() as u64 * decode_rows.max(64) as u64)
-        .div_ceil(GLM5_LAYERS * 64).next_multiple_of(2 * MIB);
-    WorkingSet { w1: scaled(first), step_growth: scaled(step), capture_growth: 4 * MIB }
+// SM120, FP8 KV, 64 rows. Use each rank's largest settled plateau across the
+// measured GLM-5.4 layouts. K3 1+2 (#38146, #38425) warmed long strides only
+// at one row, so its smaller plateau does not justify a lower reserve.
+// Growth is the largest settled step observed by the margin controller.
+// Per-key capture_bytes are apportioned shares and cannot reproduce it.
+pub(super) fn graph_working_set(gpus: usize, gpu: usize, rows: usize) -> WorkingSet {
+    let (w1, growth) = match (gpus, gpu) {
+        (1, 0) => (242, 34), // K4 1+4, none onboard (#38996)
+        (2, 0) => (418, 56), // K4 2+4, layers 26..37 (#40796)
+        (2, 1) => (416, 56),
+        _ => unreachable!("GLM-5.4 has one or two coordinator cards"),
+    };
+    graph_reserve::scale_working_set_for_rows(WorkingSet {
+        w1: w1 << 20, step_growth: growth << 20, capture_growth: growth << 20,
+    }, rows as u32)
 }
 
 pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
@@ -160,9 +166,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let (budgets, code) = budgets_and_code("glm54", "GLM-5.4", &request.cards,
         &request.sparks, request.host, &vec![launch.program_set(); gpus]);
 
-    let graph_reserve = (0..gpus).map(|gpu| Ok(if !request.decode_graphs { graph_reserve::disabled(gpu) } else {
-        graph_reserve::current_working_set(gpu, graph_working_set(&launch.plan, gpus, gpu, shape.decode_rows))?
-    })).collect::<Result<_>>()?;
+    let graph_reserve = (0..gpus).map(|gpu| if !request.decode_graphs { Ok(graph_reserve::disabled(gpu)) } else {
+        graph_reserve::current_working_set(gpu, graph_working_set(gpus, gpu, shape.decode_rows))
+    }).collect::<Result<Vec<_>, _>>()?;
     let vision = StillEncoder::planned(request.checkpoint, request.vision, request.vision_replicas, &budgets,
         request.media_cache_bytes.unwrap_or((8 << 30).min(host_total / 20))).context("the vision tower of GLM-5.4")?;
     let draft = request.draft.as_ref().map(|draft| {
