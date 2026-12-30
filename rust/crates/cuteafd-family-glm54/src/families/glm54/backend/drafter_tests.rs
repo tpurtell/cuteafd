@@ -139,6 +139,18 @@ fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
             ensure!(cycles() == expected);
             let ran = bench.backend.host.borrow().drafter.as_ref().unwrap().graphs.as_ref().context("no draft bank")?.bank.ran.get();
             ensure!(ran == [3, 2, 0], "draft replay, capture, eager: {ran:?}");
+            {
+                let drafter = bench.backend.drafter()?;
+                let cfg = &drafter.common.cfg;
+                let rows = drafter.common.gqa_graph_outputs(1)?;
+                let home = drafter.common.context_readers()?[0].device;
+                ensure!(rows.iter().all(|(_, view)| view.device_id == home));
+                ensure!(rows.map(|(_, view)| view.bytes) == [
+                    cfg.block * cfg.hidden * 2, cfg.block * cfg.vocab * 4,
+                    cfg.drafts() * 64, cfg.drafts() * 64, cfg.drafts() * 16,
+                ]);
+                ensure!(drafter.common.gqa_graph_outputs(3).is_err());
+            }
             bench.backend.terminate();
             ensure!(bench.backend.host.borrow().drafter.as_ref().unwrap().graphs.is_none());
             Ok(())

@@ -58,6 +58,29 @@ pub struct DraftGraphs<'a> {
 }
 
 impl<'a> DflashDrafter<'a> {
+    /// Live rows after a full GQA graph or eager step, for an ordered golden readback
+    /// before the next step. Exclude unused workspace rows and all scratch.
+    pub fn gqa_graph_outputs(&self, sequences: usize) -> Result<[(&'static str, cuteafd_ffi::CuteafdDeviceBuffer); 5]> {
+        let DraftContext::Gqa(context) = &self.context else { anyhow::bail!("expected GQA context") };
+        let profile = context.graph_profile.context("no GQA graph profile")?;
+        let work = self.workspace.borrow();
+        let work = work.as_ref().context("no draft workspace")?;
+        ensure!((1..=work.sequences).contains(&sequences) && work.sequences == profile.max_sequences,
+            "draft readback exceeds the graph workspace");
+        let head = work.head()?;
+        let rows = sequences * self.cfg.block;
+        let drafted = sequences * self.cfg.drafts();
+        // GQA DFlash2 admits a 16-way selector. Each position produces four FP32 features.
+        let top = drafted * 16 * 4;
+        Ok([
+            ("hidden", super::draft_view(work.n.buffer, 0, rows * self.cfg.hidden * 2)?),
+            ("logits", super::draft_view(head.logits.buffer, 0, rows * self.cfg.vocab * 4)?),
+            ("candidates", super::draft_view(head.candidates.as_ref().context("missing candidates")?.buffer, 0, top)?),
+            ("scores", super::draft_view(head.unary.as_ref().context("missing unary scores")?.buffer, 0, top)?),
+            ("features", super::draft_view(head.features.as_ref().context("missing features")?.buffer, 0, drafted * 4 * 4)?),
+        ])
+    }
+
     /// Opt in before either mount or push primes the rank. Other routes keep
     /// eager execution, including per-layer timing with its own event lifetime.
     pub fn enable_gqa_graphs(&mut self, home: usize) {

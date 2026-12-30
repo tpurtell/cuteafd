@@ -247,6 +247,12 @@ impl<'a, M> Backend<'a, M> {
 
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
 
+    /// Borrow the live drafter between golden steps. Release before the next submission.
+    pub(super) fn drafter(&self) -> Result<std::cell::Ref<'_, super::draft::Drafter<'a>>> {
+        std::cell::Ref::filter_map(self.host.borrow(), |host| host.drafter.as_ref())
+            .map_err(|_| anyhow::anyhow!("GLM-5.4 has no drafter"))
+    }
+
     /// How many pages of BMS records commits have completed since the last time.
     #[cfg(test)]
     pub(super) fn sealed(&self) -> usize { self.engine.lead().bms.as_ref().map_or(0, |bms| bms.committed.take()) }

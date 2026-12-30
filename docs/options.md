@@ -1120,6 +1120,11 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
 Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, including `off`, before deployment.
 
+For an additional `glm54-golden` check, pass `--check-draft-graphs --draft SNAPSHOT --decode-graphs true`.
+This uses four draft sequences and a spare ring slot. It restores real prefill rings into cleared slots and requires
+bitwise equality with eager drafts on replay, including the wrapped window, top-16 IDs, scores and confidence.
+The check exercises the drafter independently of the target prefix cache. Serving still starts the drafter cold after a prefix hit.
+
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
 tokens, and video is refused. For FITQ 2.0 native packed `kv_a` and vision execution (`--fitq2-native-non128` / `FITQ2_NATIVE_NON128`, daemon-only, default `off`, pending live SM120/SM121 GPU verification), see [Optional performance levers](#optional-performance-levers).
 
