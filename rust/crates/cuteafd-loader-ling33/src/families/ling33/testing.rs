@@ -144,7 +144,13 @@ pub fn write_stock_package(
     write_gated_package(dir, dense_code, expert_code, |_| false, edit);
 }
 
-/// As [`write_stock_package`], with those of KDA `f_proj` and `g_proj` in FP8 with block scales that `fp8` names (#1666).
+/// `f_proj` and `g_proj` of the KDA layers. Every eighth layer has MLA.
+pub fn kda_gate(name: &str) -> bool {
+    let layer = name.strip_prefix("model.layers.").and_then(|rest| rest.split('.').next()?.parse::<usize>().ok());
+    layer.is_some_and(|layer| layer % 8 != 7) && (name.ends_with(".attention.f_proj.weight") || name.ends_with(".attention.g_proj.weight"))
+}
+
+/// As [`write_stock_package`], with the BF16 matrices in FP8 with block scales that `fp8` names (#1666).
 pub fn write_gated_package(
     dir: &Path,
     dense_code: fn(&str) -> &'static str,
@@ -178,8 +184,9 @@ pub fn write_gated_package(
             }
             sign
         };
-        if tensor.forms == Forms::Bf16OrFp8 && fp8(&name) {
-            let &[n, k] = shape.as_slice() else { unreachable!("{name}") };
+        if fp8(&name) {
+            assert!(matches!(tensor.forms, Forms::Bf16 | Forms::Bf16OrFp8), "{name}");
+            let &[n, k] = shape.as_slice() else { panic!("{name} is no matrix") };
             records.extend(block_float_records(&name, [n, k], None).map(|(name, record)| (name, layer, record)));
             continue;
         }
@@ -2156,8 +2163,7 @@ mod tests {
     /// stored, the same programs as for the vendor's checkpoint run them, and all else in the plan stays.
     #[test]
     fn a_package_with_fp8_gates_is_charged_what_it_stores() {
-        let any = |name: &str| !name.is_empty();
-        let some = |name: &str| name.contains("layers.5.") || name == "model.layers.6.attention.g_proj.weight";
+        let some = |name: &str| kda_gate(name) && (name.contains("layers.5.") || name.contains("layers.6.attention.g_"));
         let build = |fp8: &dyn Fn(&str) -> bool| {
             let dir = tempfile::tempdir().unwrap();
             let programs = write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_4bpw);
@@ -2175,7 +2181,7 @@ mod tests {
             (Catalog::open(&view).unwrap(), view)
         };
         let (old, old_view) = open(&plain);
-        for (fp8, count) in [(&any as &dyn Fn(&str) -> bool, 126), (&some, 3)] {
+        for (fp8, count) in [(&kda_gate as &dyn Fn(&str) -> bool, 126), (&some, 3)] {
             let (gated, _) = build(fp8);
             let (catalog, view) = open(&gated);
             assert_eq!(catalog.format, catalog::Format::Fitq2);
@@ -2215,7 +2221,7 @@ mod tests {
         // The planner a user calls: a layer more on the card of 1 RTX + 2 Sparks.
         static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
         let host = SimulatedHost::raptor();
-        let (gated, gated_programs) = build(&any);
+        let (gated, gated_programs) = build(&kda_gate);
         for path in [&programs, &gated_programs] { std::fs::write(path, serde_json::to_vec(&with_fp8).unwrap()).unwrap(); }
         let held = [(&plain, &programs), (&gated, &gated_programs)].map(|(dir, programs)| {
             let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
@@ -2249,6 +2255,9 @@ mod tests {
         let gate = |name: &str| name == GATE;
         refuse(&gate, &|root| root["meta"]["required_features"] = json!(["exact_block_float", "unheard_of"]), "unsupported required_features");
         refuse(&gate, &|root| root["meta"]["required_features"] = json!([]), "block_float without");
+        // Another matrix with scales as they should be.
+        const BETA: &str = "model.layers.5.attention.b_proj.weight";
+        refuse(&|name| name == GATE || name == BETA, &|_| {}, &format!("{BETA}: Ling-3.3-flash has no program for this tensor stored as BlockFloat"));
         // FP8 without the key that says where its scales are.
         refuse(&|name| name == GATE || name == FREE, &|root| { root["tensors"][FREE].as_object_mut().unwrap().remove("block_float"); },
             &format!("{FREE}: expected Bf16, found F8E4M3"));

@@ -3326,7 +3326,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
             // With KDA f_proj and g_proj in BF16, and in FP8 as the original has them (#1666).
-            testing::write_gated_package(dir, testing::dense_code_4bpw, expert, |_| fp8, |manifest| {
+            testing::write_gated_package(dir, testing::dense_code_4bpw, expert, |name| fp8 && testing::kda_gate(name), |manifest| {
                 manifest["meta"]["weights_sha256"] = json!(weights);
             });
             std::fs::write(dir.join("tokenizer.json"), tok_bytes).unwrap();
