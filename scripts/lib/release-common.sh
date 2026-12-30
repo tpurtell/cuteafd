@@ -235,6 +235,11 @@ release_gib() { python3 -c 'import sys; print(int(sys.argv[1]) / 2**30)' "$1"; }
 # The Engram source of a V4.1 checkpoint without its own tables (V41_ENGRAM in launch_settings.rs).
 V41_ENGRAM_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214
 V41_ENGRAM_MODEL_REVISION=8108c1f477ea07125394e8be834696f6f9b13cfe
+# The dSpark source of a V4.1 FITQ 2.0 package (V41_FITQ_DSPARK in launch_settings.rs) and the shards that hold it
+# (v41_catalog/drafter.rs).
+V41_FITQ_DSPARK_MODEL=$V41_ENGRAM_MODEL
+V41_FITQ_DSPARK_MODEL_REVISION=$V41_ENGRAM_MODEL_REVISION
+V41_FITQ_DSPARK_SHARDS=(model-000{44,45,46}-of-00048.safetensors)
 # The same for a Hy4-flash FITQ 2.0 checkpoint (HY4_FLASH_ENGRAM).
 HY4_FLASH_ENGRAM_MODEL=wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC
 HY4_FLASH_ENGRAM_MODEL_REVISION=cc72179113573d751ed3245e3e58d3640694378d
@@ -1748,7 +1753,6 @@ release_load_config() {
   MODEL_REVISION="$RELEASE_DEFAULT_MODEL_REVISION"
   SERVED_MODEL_ID=
   SPECULATOR=dspark
-  RELEASE_SPECULATOR_EXPLICIT=0
   TP2_ATTENTION=off
   TP2_QUERY_PROJECTION=off
   TP2_OUTPUT_PROJECTION=off
@@ -1881,7 +1885,6 @@ release_load_config() {
     printf -v "$key" '%s' "$value"
     [[ "$key" != WIP_BUILD_SEED ]] || RELEASE_WIP_BUILD_SEED_EXPLICIT=1
     [[ "$key" != CONCURRENCY ]] || RELEASE_CONCURRENCY_EXPLICIT=1
-    [[ "$key" != SPECULATOR ]] || RELEASE_SPECULATOR_EXPLICIT=1
     [[ "$key" != PREFILL_BATCH_TOKENS || -z "$value" ]] || RELEASE_PREFILL_EXPLICIT=1
     if [[ ( "$key" == SPARK_COUNT || "$key" == SPARK_HOSTS ) && -n "$value" ]]; then
       RELEASE_SPARK_COUNT_EXPLICIT=1

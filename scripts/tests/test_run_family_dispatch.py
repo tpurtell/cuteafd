@@ -3609,18 +3609,84 @@ def test_v41_native_auto_keeps_dspark(tmp_path):
                                    "SPARK_COUNT=2\nVISION=off\nSPECULATOR=auto\n")
     assert result.returncode == 0, result.stderr
     plan, = _deployment_plans(result)
-    assert plan[plan.index("--speculator") + 1] == "dspark"
-    assert "defaults to SPECULATOR=off" not in result.stderr
+    assert plan[plan.index("--speculator") + 1] == "dspark" and "--drafter-snapshot" not in plan
 
 
-@pytest.mark.parametrize("setting", ["SPECULATOR=dspark", 'SPECULATOR = "dspark"'])
-def test_v41_fitq_restart_refuses_dspark_before_teardown(tmp_path, setting):
-    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
-    result = _family_launch_result(tmp_path, config, "test/v41-fitq", f"SPARK_COUNT=2\nVISION=off\n{setting}\n",
+V41_FITQ_CONFIG = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+V41_DRAFTER = ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "8108c1f477ea07125394e8be834696f6f9b13cfe")
+V41_DRAFTER_SHARDS = [f"model-000{shard}-of-00048.safetensors" for shard in (44, 45, 46)]
+
+
+def _v41_drafter(tmp_path: Path, model: str = V41_DRAFTER[0], revision: str = V41_DRAFTER[1]) -> Path:
+    """A snapshot with only the files of the dSpark drafter; its index names every shard of the checkpoint."""
+    _snapshot(tmp_path / "hf", model, {"model_type": "deepseek_v41"}, revision)
+    snapshot = tmp_path / "hf" / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / revision
+    weight_map = {"layers.0.attn.wq_a.weight": "model-00001-of-00048.safetensors"}
+    for stage, shard in enumerate(V41_DRAFTER_SHARDS):
+        weight_map[f"mtp.{stage}.attn.wkv.weight"] = shard
+        (snapshot / shard).write_bytes(b"")
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    return snapshot
+
+
+def test_v41_drafter_default_is_the_daemons() -> None:
+    settings = (ROOT / "rust/crates/cuteafd-core/src/launch_settings.rs").read_text()
+    drafter = (ROOT / "rust/crates/cuteafd-loader-placement/src/families/deepseek_v41/v41_catalog/drafter.rs").read_text()
+    assert "pub const V41_FITQ_DSPARK: &str = V41_ENGRAM;" in settings
+    assert "pub const V41_FITQ_DSPARK_REVISION: &str = V41_ENGRAM_REVISION;" in settings
+    shell = subprocess.run(["bash", "-c", f"source {ROOT}/scripts/lib/release-common.sh; "
+                            'printf "%s\\n" "$V41_FITQ_DSPARK_MODEL" "$V41_FITQ_DSPARK_MODEL_REVISION" "${V41_FITQ_DSPARK_SHARDS[@]}"'],
+                           capture_output=True, text=True, check=True).stdout.split()
+    assert shell == [*V41_DRAFTER, *V41_DRAFTER_SHARDS]
+    assert re.findall(r'"(model-\d+-of-\d+\.safetensors)"', drafter.split("SHARDS", 1)[1].split("];", 1)[0]) == V41_DRAFTER_SHARDS
+
+
+@pytest.mark.parametrize("keys, source", [
+    ("", V41_DRAFTER),
+    ("SPECULATOR=auto\n", V41_DRAFTER),
+    ('SPECULATOR = "dspark"\n', V41_DRAFTER),
+    (f"SPECULATOR_MODEL_ID={V41_DRAFTER[0]}\n", V41_DRAFTER),
+    (f"SPECULATOR_MODEL_REVISION={'c' * 40}\n", (V41_DRAFTER[0], "c" * 40)),
+    ("SPECULATOR_MODEL_ID=test/drafter\n", ("test/drafter", "d" * 40)),
+])
+@pytest.mark.parametrize("rtx", [1, 2])
+def test_v41_fitq_drafts_from_one_source_for_plan_and_serve(tmp_path, keys, source, rtx):
+    drafter = _v41_drafter(tmp_path, *source)
+    result = _family_launch_result(tmp_path, V41_FITQ_CONFIG, "test/v41-fitq", f"RTX_GPUS={rtx}\nSPARK_COUNT=2\nVISION=off\n{keys}",
+                                   tuple(range(rtx)), restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
+    assert result.returncode == 0, result.stderr
+    plan, = _deployment_plans(result)
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-native " in line))
+    assert plan[plan.index("--speculator") + 1] == "dspark" and "--dspark" in serve
+    assert ("--tp2-dspark-experts" in serve) == (rtx == 2)
+    assert {command[command.index("--drafter-snapshot") + 1] for command in (plan, serve)} == {str(drafter.resolve())}
+    assert f"dSpark drafter: {source[0]}@{source[1]}" in result.stdout
+
+
+V41_DRAFTER_FILES = (f"hf download {V41_DRAFTER[0]} config.json model.safetensors.index.json {' '.join(V41_DRAFTER_SHARDS)} "
+                     f"--revision {V41_DRAFTER[1]}")
+
+
+@pytest.mark.parametrize("config, keys, absent, error", [
+    (V41_FITQ_CONFIG, "", None, f"comes from {V41_DRAFTER[0]}@{V41_DRAFTER[1]}, which is missing"),
+    (V41_FITQ_CONFIG, "", V41_DRAFTER_SHARDS[1], f"lacks {V41_DRAFTER_SHARDS[1]}: download it"),
+    (V41_FITQ_CONFIG, "", "config.json", "lacks config.json: download it"),
+    (V41_FITQ_CONFIG, "", "model.safetensors.index.json", "has no readable model.safetensors.index.json"),
+    (V41_FITQ_CONFIG, "SPECULATOR_MODEL_ID=../drafter\n", None, "SPECULATOR_MODEL_ID must be a Hugging Face repo id"),
+    (V41_FITQ_CONFIG, "SPECULATOR_MODEL_REVISION=main\n", None, "SPECULATOR_MODEL_REVISION must be 40..64 lowercase hex"),
+    ({"model_type": "deepseek_v41"}, "SPECULATOR_MODEL_ID=test/drafter\n", None, "has its own dSpark; unset SPECULATOR_MODEL_ID"),
+])
+def test_v41_refuses_an_unusable_drafter_before_a_restart_stops_anything(tmp_path, config, keys, absent, error):
+    if absent:
+        (_v41_drafter(tmp_path) / absent).unlink()
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", f"SPARK_COUNT=2\nVISION=off\n{keys}",
                                    restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
-    assert result.returncode != 0 and "Set SPECULATOR=off" in result.stderr, result.stderr
+    assert result.returncode != 0 and error in result.stderr, result.stderr
+    if config is V41_FITQ_CONFIG and not keys:
+        assert f"nest hf download {V41_DRAFTER[0]} --revision {V41_DRAFTER[1]}" in result.stderr, result.stderr
+        assert V41_DRAFTER_FILES in result.stderr and "SPECULATOR=off" in result.stderr, result.stderr
     assert not _deployment_plans(result)
-    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+    _nothing_stopped(result)
 
 
 @pytest.mark.parametrize("fitq,rtx,rows", [(True, 1, 128), (True, 2, 65), (False, 1, 128)])
@@ -3628,9 +3694,7 @@ def test_v41_target_only_refuses_excess_decode_rows_before_teardown(tmp_path, fi
     config = {"model_type": "deepseek_v41"}
     if fitq:
         config["quantization_config"] = {"quant_method": "fitq"}
-    keys = f"RTX_GPUS={rtx}\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS={rows}\n"
-    if not fitq:
-        keys += "SPECULATOR=off\n"
+    keys = f"RTX_GPUS={rtx}\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS={rows}\nSPECULATOR=off\n"
     result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)), restart=True)
     assert result.returncode != 0 and "Lower DECODE_ROWS to 64" in result.stderr, result.stderr
     assert not _deployment_plans(result)
@@ -3642,6 +3706,7 @@ def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
     config = {"model_type": "deepseek_v41"}
     if fitq:
         config["quantization_config"] = {"quant_method": "fitq"}
+        _v41_drafter(tmp_path)
     keys = f"RTX_GPUS={rtx}\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\nDECODE_ROWS=64\n"
     result = _family_launch_result(tmp_path, config, "test/v41", keys, tuple(range(rtx)),
                                    extra_env={"STUB_SERVED_MODEL_ID": "test/v41"})
@@ -3651,6 +3716,7 @@ def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
 def test_v41_fitq_tp2_zero_refused_before_teardown(tmp_path):
     config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
     keys = "RTX_GPUS=2\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\n"
+    _v41_drafter(tmp_path)
     result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, (0, 1), restart=True)
     assert result.returncode != 0 and "RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1" in result.stderr, result.stderr
     assert not _deployment_plans(result)
@@ -3662,15 +3728,18 @@ def test_v41_fitq_tp2_zero_refused_before_teardown(tmp_path):
 def test_v41_fitq_target_restart(tmp_path, mode, spec):
     config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
     keys = spec + f"SPARK_COUNT=2\nVISION=off\nEXL3_PREFILL={mode}\nEXL3_DECODE={mode}\n"
+    drafts = "off" not in spec
+    if drafts:
+        _v41_drafter(tmp_path)
     result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, restart=True,
                                    extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
     assert result.returncode == 0, result.stderr
     assert "--resolve-settings-only" in result.stderr
-    assert result.stderr.count("note: DeepSeek V4.1 FITQ 2.0 defaults to SPECULATOR=off") == int("off" not in spec)
     plan, = _deployment_plans(result)
-    assert plan[plan.index("--speculator") + 1] == "off"
+    assert plan[plan.index("--speculator") + 1] == ("dspark" if drafts else "off")
     serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
-    assert "--dspark" not in serve and f"CUTEAFD_EXL3_PREFILL={mode}" in serve
+    assert ("--dspark" in serve) == ("--drafter-snapshot" in serve) == ("--drafter-snapshot" in plan) == drafts
+    assert f"CUTEAFD_EXL3_PREFILL={mode}" in serve
     if mode != "auto":
         for part in ("prefill", "decode"):
             assert plan[plan.index(f"--exl3-{part}") + 1] == mode
