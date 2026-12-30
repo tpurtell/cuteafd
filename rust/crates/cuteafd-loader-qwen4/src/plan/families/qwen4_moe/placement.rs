@@ -135,6 +135,7 @@ pub(super) fn build_shape(
         host_cache_bytes: opts.host_cache_bytes,
         mount_mode: MountMode::DirectMount,
         kv_format: opts.qwen_kv,
+        decode_reserve_chunk: opts.kv_decode_reserve_chunk,
     }
 }
 

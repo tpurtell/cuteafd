@@ -3377,37 +3377,220 @@ pub(super) mod tests {
         assert!(!head_split_needs_copy_streams(true, false));
     }
 
-    /// Cross-crate parity check for #5654 [IMPORTANT 1]: proves the planner's
+    /// Cross-crate parity check for #5654 [IMPORTANT 1] and #5659 (#1641): proves the planner's
     /// `qwen4_moe_heads_exact_key_count` equals the exact `BTreeSet<GraphKey>` count produced
-    /// by the runtime's real `GraphKey::heads(...)`, `scheduler::exact_row_shape`, and
-    /// `decode_allocation_units` across concurrencies, drafting modes, and context doublings.
+    /// by the runtime's real `GraphKey::heads(...)`, `scheduler::exact_row_shape`, real
+    /// `cuteafd_engine::reserve::KvReserve` (`lease`, `admission_pages`, and `round` top-ups),
+    /// and `decode_allocation_units` across concurrencies, drafting modes, context doublings,
+    /// and `KV_DECODE_RESERVE_CHUNK` values — with ZERO hardcoded stride lists.
     #[test]
     fn qwen4_moe_heads_exact_key_count_matches_real_graph_key_heads() {
+        use cuteafd_engine::reserve::{Demand, KvReserve, Ledger, Lease, ReserveConfig, Room};
         use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::{
-            qwen4_moe_heads_exact_key_count, Qwen4MoeHeadsGraphInputs,
+            qwen4_moe_heads_exact_key_count, qwen4_moe_heads_short_stride_rungs,
+            Qwen4MoeHeadsGraphInputs,
         };
         use std::collections::BTreeSet;
 
         const TOTAL_LAYERS: usize = 40;
+        const DENSE_CONTEXT: usize = 2_051;
         let attention = |layer: usize| {
             if layer % 4 == 3 { Qwen4Attention::Full } else { Qwen4Attention::Gdn }
         };
 
-        for drafts in [false, true] {
-            for max_context in [2_051usize, 4_096, 8_192, 32_768, 131_072, 1_048_576] {
-                let mut stride_geometries: Vec<(bool, usize, usize)> = vec![(false, QWEN_MIN_PAGE_STRIDE, 0)];
-                if max_context > 2_051 {
-                    let max_pages = max_context.div_ceil(PAGE_ROWS);
-                    let mut stride = QWEN_MIN_PAGE_STRIDE;
-                    loop {
-                        let pool_stride = stride / cuteafd_loader_qwen4::serving_capacity::QWEN_UNIT_PAGES;
-                        stride_geometries.push((true, stride, pool_stride));
-                        if stride >= max_pages {
-                            break;
+        struct SingleReqLedger {
+            lease: Lease,
+            held: usize,
+            committed: usize,
+            room: usize,
+        }
+        impl Ledger for SingleReqLedger {
+            fn room(&self) -> Room { Room::uniform(self.room) }
+            fn settled(&self) -> bool { true }
+            fn demands(&self) -> (Vec<Demand<'_>>, Vec<bool>) {
+                (
+                    vec![Demand {
+                        lease: self.lease,
+                        held: self.held,
+                        pages: &[],
+                        committed: self.committed,
+                        produced: 0,
+                        decoding: true,
+                        draft: None,
+                    }],
+                    vec![false],
+                )
+            }
+            fn end(&mut self, _: usize) { panic!("unlimited room must never terminate a request"); }
+            fn grow(&mut self, _: usize, pages: usize) -> bool { self.held = pages; true }
+            fn set_stalled(&mut self, _: usize, stalled: bool) { assert!(!stalled, "unlimited room must never stall"); }
+        }
+
+        // Derive every reachable `(long, page_stride, pool_stride)` directly from the real
+        // `KvReserve` policy + `verify_step`'s `decode_allocation_units` stride formula.
+        let derive_stride_geometries = |max_context: usize, chunk: usize| -> BTreeSet<(bool, usize, usize)> {
+            let mut reserve = KvReserve::new(
+                ReserveConfig::new(chunk, 0, -1, max_context).expect("valid ReserveConfig"),
+                UNIT_ROWS,
+            );
+            let pool_units = max_context.div_ceil(UNIT_ROWS).max(1);
+            let pool_pages = pool_units * UNIT_PAGES;
+            let observe = |held_units: usize, live_tokens: usize| -> (bool, usize, usize) {
+                let long = live_tokens > DENSE_CONTEXT;
+                let pages = held_units * UNIT_PAGES;
+                let page_stride = crate::shared::context::decode_allocation_units(pages, live_tokens, PAGE_ROWS)
+                    .next_power_of_two()
+                    .max(QWEN_MIN_PAGE_STRIDE)
+                    .min(pool_pages);
+                let pool_stride = crate::shared::context::decode_allocation_units(held_units, live_tokens, UNIT_ROWS)
+                    .next_power_of_two()
+                    .min(pool_units);
+                (long, page_stride, if long { pool_stride } else { 0 })
+            };
+
+            let mut geometries: BTreeSet<(bool, usize, usize)> = BTreeSet::new();
+            let max_short_prompt = (DENSE_CONTEXT - 1).min(max_context.saturating_sub(1));
+            let mut prompts: BTreeSet<usize> = BTreeSet::new();
+            for p in [1usize, 2, 255, 256, 500, 1_024, max_short_prompt.saturating_sub(1), max_short_prompt] {
+                if p >= 1 && p < max_context {
+                    prompts.insert(p);
+                }
+            }
+            if max_context > DENSE_CONTEXT {
+                prompts.insert(DENSE_CONTEXT);
+                let mut boundary = 4_096usize;
+                while boundary < max_context {
+                    prompts.insert(boundary.saturating_sub(1));
+                    prompts.insert(boundary);
+                    if boundary + 1 < max_context {
+                        prompts.insert(boundary + 1);
+                    }
+                    boundary = boundary.saturating_mul(2);
+                }
+                prompts.insert(max_context - 1);
+            }
+
+            let mut stride_targets: Vec<usize> = Vec::new();
+            let mut s = QWEN_MIN_PAGE_STRIDE;
+            while s <= pool_pages.next_power_of_two().max(QWEN_MIN_PAGE_STRIDE) {
+                let rows = s * PAGE_ROWS;
+                for delta in [-1isize, 0, 1] {
+                    if let Ok(v) = usize::try_from(rows as isize + delta) {
+                        if v >= 1 && v <= max_context {
+                            stride_targets.push(v);
                         }
-                        stride *= 2;
                     }
                 }
+                match s.checked_mul(2) {
+                    Some(next) => s = next,
+                    None => break,
+                }
+            }
+
+            for prompt in prompts {
+                let mut outputs: BTreeSet<usize> = BTreeSet::from([1, max_context - prompt]);
+                let base_target = (prompt.saturating_add(chunk) / UNIT_ROWS * UNIT_ROWS)
+                    .max((prompt + DECODE_ROWS).min(max_context));
+                for target_lt in [
+                    base_target,
+                    base_target.saturating_add((chunk / 2).saturating_sub(1)),
+                    base_target.saturating_add(chunk / 2),
+                ]
+                .into_iter()
+                .chain(stride_targets.iter().copied())
+                {
+                    // `lease.lifetime = (prompt + output + DECODE_ROWS).min(max_context)`.
+                    if let Some(end) = target_lt.checked_sub(DECODE_ROWS) {
+                        if end > prompt && end <= max_context {
+                            outputs.insert(end - prompt);
+                        }
+                    }
+                    if target_lt > prompt && target_lt <= max_context {
+                        outputs.insert(target_lt - prompt);
+                    }
+                }
+
+                for output in outputs {
+                    let lease = reserve.lease(prompt, output, DECODE_ROWS, max_context).unwrap();
+                    let mut ledger = SingleReqLedger {
+                        lease,
+                        held: reserve.admission_pages(&lease),
+                        committed: prompt,
+                        room: pool_units * 4,
+                    };
+                    // First decode step right after admission (`live_tokens = prompt + 1`).
+                    geometries.insert(observe(ledger.held, prompt + 1));
+                    // Drive top-ups through real `KvReserve::round` while still short (`committed <= 2050`),
+                    // plus across long decode milestones when `lease.end() > DENSE_CONTEXT`.
+                    if prompt <= max_short_prompt {
+                        let short_end = max_short_prompt.min(lease.end().saturating_sub(1));
+                        while ledger.committed <= short_end {
+                            let next_trigger = (ledger.held * UNIT_ROWS)
+                                .saturating_sub(DECODE_ROWS)
+                                .saturating_add(1)
+                                .max(ledger.committed + 1);
+                            if next_trigger > short_end {
+                                break;
+                            }
+                            ledger.committed = next_trigger;
+                            let prev_held = ledger.held;
+                            reserve.round(&mut ledger);
+                            geometries.insert(observe(ledger.held, ledger.committed + 1));
+                            if ledger.held == prev_held {
+                                break;
+                            }
+                        }
+                    }
+                    // Long decode observation at `lease.end()` when the request reaches `> 2,051`.
+                    if lease.end() > DENSE_CONTEXT {
+                        let target_committed = lease.end() - 1;
+                        ledger.committed = target_committed;
+                        reserve.round(&mut ledger);
+                        geometries.insert(observe(ledger.held, lease.end()));
+                    }
+                }
+            }
+            geometries
+        };
+
+        // 1. Verify short-stride count derived from real `KvReserve` matches
+        //    `qwen4_moe_heads_short_stride_rungs` across context and chunk boundaries.
+        let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK;
+        for max_context in [2_051usize, 4_096, 4_097, 8_192, 16_384, 16_385, 32_768, 65_536, 131_072, 1_048_576] {
+            for chunk in [256usize, 1_024, 1_533, 1_534, 2_048, 4_096, 8_192, default_chunk, 24_576, 32_768, 65_536, 262_144] {
+                let geometries = derive_stride_geometries(max_context, chunk);
+                let real_short = geometries.iter().filter(|&&(long, _, _)| !long).count();
+                let planned_short = qwen4_moe_heads_short_stride_rungs(
+                    max_context as u64,
+                    chunk as u64,
+                    DECODE_ROWS,
+                );
+                assert_eq!(
+                    real_short, planned_short,
+                    "short stride rungs mismatch at ctx={max_context} chunk={chunk}: geometries={geometries:?}"
+                );
+            }
+        }
+
+        // 2. Full `BTreeSet<GraphKey>` parity across drafts, contexts, chunks, and concurrencies.
+        for drafts in [false, true] {
+            for (max_context, chunk) in [
+                (2_051usize, default_chunk),
+                (4_096, default_chunk),
+                (8_192, default_chunk),
+                (16_384, default_chunk),
+                (32_768, default_chunk),
+                (65_536, default_chunk),
+                (131_072, default_chunk),
+                (1_048_576, default_chunk),
+                (32_768, 1_024),
+                (32_768, 2_048),
+                (32_768, 4_096),
+                (65_536, 32_768),
+                (1_048_576, 65_536),
+                (1_048_576, 262_144),
+            ] {
+                let stride_geometries = derive_stride_geometries(max_context, chunk);
                 for sequences in [1usize, 4, 8, 16, 32, 64] {
                     let mut row_specs: BTreeSet<(usize, bool)> = (1..=sequences).map(|r| (r, false)).collect();
                     if drafts {
@@ -3453,12 +3636,13 @@ pub(super) mod tests {
                             decode_rows: DECODE_ROWS,
                             drafts,
                             max_context_tokens: max_context as u64,
+                            decode_reserve_chunk: chunk as u64,
                         };
                         let planned = qwen4_moe_heads_exact_key_count(rank, inputs).unwrap();
                         assert_eq!(
                             real_keys.len() as u64,
                             planned,
-                            "real GraphKey::heads mismatch at rank={rank} C={sequences} drafts={drafts} ctx={max_context}"
+                            "real GraphKey::heads mismatch at rank={rank} C={sequences} drafts={drafts} ctx={max_context} chunk={chunk}"
                         );
                     }
                 }
@@ -3536,14 +3720,18 @@ pub(super) mod tests {
             ]
         };
 
+        let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
-            for (sequences, ctx, mtp, exp_mib) in [
-                (8u32, 4_096u64, false, [372u64, 362]),
-                (16, 4_096, true, [398, 386]),
-                (32, 4_096, false, [388, 376]),
-                (32, 4_096, true, [558, 542]),
-                (64, 4_096, false, [746, 726]),
-                (64, 32_768, true, [1_188, 1_164]),
+            for (sequences, ctx, chunk, mtp, exp_mib) in [
+                (8u32, 4_096u64, default_chunk, false, [372u64, 362]),
+                (16, 4_096, default_chunk, true, [398, 386]),
+                (16, 32_768, 1_024, true, [534, 522]),
+                (16, 32_768, default_chunk, true, [670, 656]),
+                (16, 65_536, 32_768, true, [760, 748]),
+                (32, 4_096, default_chunk, false, [388, 376]),
+                (32, 4_096, default_chunk, true, [558, 542]),
+                (64, 4_096, default_chunk, false, [746, 726]),
+                (64, 32_768, default_chunk, true, [1_498, 1_474]),
             ] {
                 let mut s = Shape {
                     embedding_home: cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0),
@@ -3568,6 +3756,7 @@ pub(super) mod tests {
                     host_cache_bytes: Some(0),
                     mount_mode: MountMode::DirectMount,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                    decode_reserve_chunk: chunk,
                 };
                 model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, false, &expert, &core)?;
                 assert!(!s.live_core, "auto resolves to exact rows");
@@ -3575,7 +3764,7 @@ pub(super) mod tests {
                 let solved = plan.admit()?;
                 let exec = plan.execution(&solved)?;
                 let admitted: Vec<u64> = exec.graph_reserves.iter().map(|r| r.bytes).collect();
-                assert_eq!(admitted, vec![exp_mib[0] << 20, exp_mib[1] << 20], "C={sequences} ctx={ctx} mtp={mtp}");
+                assert_eq!(admitted, vec![exp_mib[0] << 20, exp_mib[1] << 20], "C={sequences} ctx={ctx} chunk={chunk} mtp={mtp}");
 
                 // Feed the exact admitted reserves into the runtime engine (`mod.rs:2929` contract).
                 let halves = |rank: usize| {

@@ -121,6 +121,14 @@ fn is_default_attention_placement(attention: &AttentionPlacement) -> bool {
     *attention == default_attention_placement()
 }
 
+fn default_decode_reserve_chunk() -> u64 {
+    cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64
+}
+
+fn is_default_decode_reserve_chunk(chunk: &u64) -> bool {
+    *chunk == default_decode_reserve_chunk()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shape {
@@ -172,6 +180,10 @@ pub struct Shape {
     /// Full-attention KV record layout (`fp8`, `bf16`, `i8`, `i8:i4`, `i4`); index keys remain BF16.
     #[serde(default = "default_kv_format")]
     pub kv_format: GqaRowServingLayout,
+    /// KV decode reservation chunk in tokens (`--kv-decode-reserve-chunk`,
+    /// `KV_DECODE_RESERVE_CHUNK`; defaults to `DEFAULT_KV_DECODE_RESERVE_CHUNK = 16_384`).
+    #[serde(default = "default_decode_reserve_chunk", skip_serializing_if = "is_default_decode_reserve_chunk")]
+    pub decode_reserve_chunk: u64,
 }
 
 fn is_zero(bytes: &u64) -> bool { *bytes == 0 }
@@ -1801,6 +1813,7 @@ impl<'a> QwenMoe<'a> {
                 && s.decode_rows == DECODE_ROWS,
             "unsupported Qwen4 MoE study shape"
         );
+        ensure!(s.decode_reserve_chunk > 0, "--kv-decode-reserve-chunk must be positive");
         // The Spark service never holds the MTP layer (`service/qwen4_moe.rs::rank_plan`).
         ensure!(!s.mtp_on_sparks, "Qwen4 MoE Spark ranks never hold the MTP experts");
         if model.split_core().is_some() {
@@ -2117,6 +2130,7 @@ impl<'a> QwenMoe<'a> {
             decode_rows: self.shape.decode_rows,
             drafts: self.shape.mtp || self.drafter.is_some(),
             max_context_tokens: self.context.served(self.pool.ceiling()),
+            decode_reserve_chunk: self.shape.decode_reserve_chunk,
         }
     }
 
@@ -4295,6 +4309,7 @@ pub mod tests {
             host_cache_bytes: None,
             mount_mode: MountMode::DirectMount,
             kv_format: GqaRowServingLayout::Fp8,
+            decode_reserve_chunk: default_decode_reserve_chunk(),
         }
     }
 
@@ -4562,6 +4577,7 @@ pub mod tests {
                     retained_marks: 1, mark_ring_bytes: 0, pool_pin, resident_weight_limit: None,
                     host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
                     kv_format: kv,
+                    decode_reserve_chunk: default_decode_reserve_chunk(),
                 };
                 let recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?;
                 let solved = recipe.admit().with_context(|| format!("{kv} pool {pool_pin:?}"))?;
@@ -4649,6 +4665,7 @@ pub mod tests {
             decode_rows: DECODE_ROWS, separate_prefill_slot: true, context_pin: Some(32_768), sequences: 4,
             retained_marks: 4, mark_ring_bytes: 0, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
             mount_mode: MountMode::PushGroup, kv_format,
+            decode_reserve_chunk: default_decode_reserve_chunk(),
         }
     }
 
@@ -8325,29 +8342,35 @@ pub mod tests {
                 }
             }
 
-            // Concurrency (`C=8, 16, 32, 64`) and context (`2051, 4096, 32768`) scaling under
+            // Concurrency (`C=8, 16, 32, 64`), context (`2051, 4096, 32768, 65536`), and
+            // reservation-chunk (`1024, 4096, 16384, 32768`) scaling under
             // `ATTENTION_PLACEMENT=heads` exact rows (`off` and `auto`), verifying exact agreement
             // between `QwenMoe::admit()` and `qwen4_moe_heads_resolve_reserve`, zero `other_bytes`,
             // and `[UNQUALIFIED_WORK]` emitted iff `C > 16 || ctx > 4096`.
-            for (label, sequences, ctx, mtp, dflash2, exp_hard_mib, expect_warn) in [
-                ("C=8_off_4096", 8u32, 4_096u64, false, false, [372u64, 362], false),
-                ("C=16_off_4096", 16, 4_096, false, false, [372, 362], false),
-                ("C=16_dflash2_short", 16, 2_051, false, true, [372, 362], false),
-                ("C=16_dflash2_4096", 16, 4_096, false, true, [398, 386], false),
-                ("C=16_mtp_32768", 16, 32_768, true, false, [534, 522], true),
-                ("C=32_off_4096", 32, 4_096, false, false, [388, 376], true),
-                ("C=32_mtp_short", 32, 2_051, true, false, [494, 478], true),
-                ("C=32_dflash2_4096", 32, 4_096, false, true, [558, 542], true),
-                ("C=64_off_short", 64, 2_051, false, false, [668, 648], true),
-                ("C=64_off_4096", 64, 4_096, false, false, [746, 726], true),
-                ("C=64_mtp_4096", 64, 4_096, true, false, [878, 856], true),
-                ("C=64_mtp_32768", 64, 32_768, true, false, [1_188, 1_164], true),
+            let default_chunk = default_decode_reserve_chunk();
+            for (label, sequences, ctx, chunk, mtp, dflash2, exp_hard_mib, expect_warn) in [
+                ("C=8_off_4096", 8u32, 4_096u64, default_chunk, false, false, [372u64, 362], false),
+                ("C=16_off_4096", 16, 4_096, default_chunk, false, false, [372, 362], false),
+                ("C=16_dflash2_short", 16, 2_051, default_chunk, false, true, [372, 362], false),
+                ("C=16_dflash2_4096", 16, 4_096, default_chunk, false, true, [398, 386], false),
+                ("C=16_mtp_32768", 16, 32_768, default_chunk, true, false, [670, 656], true),
+                ("C=16_mtp_32768_chunk1024", 16, 32_768, 1_024, true, false, [534, 522], true),
+                ("C=16_mtp_32768_chunk4096", 16, 32_768, 4_096, true, false, [580, 566], true),
+                ("C=16_mtp_65536_chunk32768", 16, 65_536, 32_768, true, false, [760, 748], true),
+                ("C=32_off_4096", 32, 4_096, default_chunk, false, false, [388, 376], true),
+                ("C=32_mtp_short", 32, 2_051, default_chunk, true, false, [494, 478], true),
+                ("C=32_dflash2_4096", 32, 4_096, default_chunk, false, true, [558, 542], true),
+                ("C=64_off_short", 64, 2_051, default_chunk, false, false, [668, 648], true),
+                ("C=64_off_4096", 64, 4_096, default_chunk, false, false, [746, 726], true),
+                ("C=64_mtp_4096", 64, 4_096, default_chunk, true, false, [878, 856], true),
+                ("C=64_mtp_32768", 64, 32_768, default_chunk, true, false, [1_498, 1_474], true),
             ] {
                 let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
                 s.attention = AttentionPlacement::Heads;
                 s.graphs = true;
                 s.sequences = sequences;
                 s.context_pin = Some(ctx);
+                s.decode_reserve_chunk = chunk;
                 let reason = model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, dflash2, &expert, &core_live)?;
                 assert_eq!(reason, BucketReason::UnsupportedShape, "{label}");
                 assert!(!s.live_core, "{label}");
@@ -8362,6 +8385,7 @@ pub mod tests {
                     decode_rows: DECODE_ROWS,
                     drafts: mtp || dflash2,
                     max_context_tokens: ctx,
+                    decode_reserve_chunk: chunk,
                 };
                 for rank in 0..2 {
                     let expected = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, false, inputs)?;
@@ -8379,6 +8403,15 @@ pub mod tests {
                     assert_eq!(exec.graph_reserve_warnings[0].family, "qwen4_moe");
                 }
             }
+            // Zero decode_reserve_chunk must fail closed at recipe construction.
+            let mut s_zero = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+            s_zero.attention = AttentionPlacement::Heads;
+            s_zero.graphs = true;
+            s_zero.decode_reserve_chunk = 0;
+            let err = recipe(&model, &s_zero, sampled_budgets(&s_zero), &expert, &core_exact)
+                .err()
+                .expect("zero decode_reserve_chunk must fail closed");
+            assert!(err.to_string().contains("--kv-decode-reserve-chunk"), "{err:#}");
             Ok(())
         })
     }

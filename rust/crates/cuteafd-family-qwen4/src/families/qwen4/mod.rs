@@ -736,6 +736,14 @@ fn validate_moe_startup_args_for(
         None | Some(Onboard::Auto) => None,
         Some(Onboard::Layers(count)) => Some(count),
     };
+    let decode_reserve_chunk = args
+        .planner_host_prefix
+        .as_ref()
+        .map_or(
+            cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+            |(prefix, _)| prefix.reserve.kv_decode_reserve_chunk as u64,
+        );
+    ensure!(decode_reserve_chunk > 0, "--kv-decode-reserve-chunk must be positive");
     let limit = crate::shared::memory::budget::resident_weight_limit();
     let shape = moe_plan::Shape {
         embedding_home,
@@ -760,6 +768,7 @@ fn validate_moe_startup_args_for(
         host_cache_bytes,
         mount_mode,
         kv_format: args.kv_format,
+        decode_reserve_chunk,
     };
     Ok(MoeStartupPlan { shape, encoder, decode_rows, prefill, mtp, devices })
 }
@@ -1179,6 +1188,7 @@ mod weight_representation_tests {
                     host_cache_bytes: Some(0),
                     mount_mode: MountMode::PushGroup,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                    decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
                 };
                 let host: QwenHost = host_owners(&cfg, &shape, &mapped, 0, memory, 32_768, sparks > 0)?;
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
@@ -5815,7 +5825,30 @@ mod head_split_launch_tests {
             let args = parse(&argv)?;
             let plan = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount, MoeStartupMode::Public)?;
             assert_eq!(plan.shape.attention, AttentionPlacement::Heads, "{extra:?}");
+            assert_eq!(
+                plan.shape.decode_reserve_chunk,
+                cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
+                "{extra:?}"
+            );
         }
+
+        // 2b. Custom `KV_DECODE_RESERVE_CHUNK` propagates from `planner_host_prefix` into `Shape`
+        //     and rejects zero fail-closed.
+        let mut chunk_args = parse(&[
+            "serve", "--snapshot", "/absent", "--native-lib", "/absent/native.so",
+            "--split-device", "1", "--local-experts", "--attention-placement", "heads",
+        ])?;
+        let mut prefix = crate::shared::prefix::PrefixArgs::sidecar_device_only(16);
+        prefix.reserve.kv_decode_reserve_chunk = 32_768;
+        chunk_args.planner_host_prefix = Some((prefix.clone(), 16));
+        let chunk_plan = validate_moe_startup_args_for(&chunk_args, &cfg, MountMode::DirectMount, MoeStartupMode::Public)?;
+        assert_eq!(chunk_plan.shape.decode_reserve_chunk, 32_768);
+        prefix.reserve.kv_decode_reserve_chunk = 0;
+        chunk_args.planner_host_prefix = Some((prefix, 16));
+        let zero_err = validate_moe_startup_args_for(&chunk_args, &cfg, MountMode::DirectMount, MoeStartupMode::Public)
+            .err()
+            .expect("zero kv_decode_reserve_chunk must fail closed");
+        assert!(zero_err.to_string().contains("--kv-decode-reserve-chunk"), "{zero_err:#}");
 
         // 3. Fail-closed refusals: 1 RTX, compact core view, i4/i4mr KV.
         let single_args = parse(&[

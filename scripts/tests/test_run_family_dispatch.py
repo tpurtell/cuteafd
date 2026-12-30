@@ -8290,3 +8290,39 @@ def test_fitq2_native_non128_forwards_to_plan_serve_and_spark_workers_for_ling33
     )
     assert other.returncode != 0, other.stderr
     assert "FITQ2_NATIVE_NON128" in other.stderr, other.stderr
+
+
+def test_qwen4_moe_forwards_kv_decode_reserve_chunk_to_plan_and_serve(tmp_path):
+    """#1641: KV_DECODE_RESERVE_CHUNK forwards identically to cuteafd plan and serve-qwen4."""
+    base_keys = QWEN_MOE_2RTX_LOCAL + "VISION=off\nSPECULATOR=mtp\n"
+    custom = _family_launch_result(
+        tmp_path / "custom",
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        base_keys + "KV_DECODE_RESERVE_CHUNK=32768\n",
+        physical_gpus=(0, 1),
+        root_launcher=True,
+    )
+    assert custom.returncode == 0, custom.stderr
+    plans = _deployment_plans(custom)
+    assert plans and all(
+        "--kv-decode-reserve-chunk" in plan
+        and plan[plan.index("--kv-decode-reserve-chunk") + 1] == "32768"
+        for plan in plans
+    ), plans
+    serve = next(line for line in custom.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(serve, "--kv-decode-reserve-chunk") == "32768", serve
+
+    default = _family_launch_result(
+        tmp_path / "default",
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        base_keys,
+        physical_gpus=(0, 1),
+        root_launcher=True,
+    )
+    assert default.returncode == 0, default.stderr
+    default_plans = _deployment_plans(default)
+    assert default_plans and all("--kv-decode-reserve-chunk" not in plan for plan in default_plans), default_plans
+    default_serve = next(line for line in default.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert "--kv-decode-reserve-chunk" not in default_serve, default_serve

@@ -469,6 +469,9 @@ pub struct LayoutOptions {
     pub mimo_expert_manifest: Option<std::path::PathBuf>,
     /// Compiled context extent (RoPE and index workspaces).
     pub context_tokens: u64,
+    /// KV tokens a request reserves past its prompt at admission and per top-up
+    /// (`--kv-decode-reserve-chunk`, `KV_DECODE_RESERVE_CHUNK`; default `16_384`).
+    pub kv_decode_reserve_chunk: u64,
     /// Resident native drafter stages (zero disables optional native MTP).
     pub native_mtp_layers: usize,
     /// Qwen full-attention record format; index keys remain BF16.
@@ -763,6 +766,7 @@ impl Default for LayoutOptions {
             mimo_drafter_disabled: false,
             mimo_expert_manifest: None,
             context_tokens: 0,
+            kv_decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             native_mtp_layers: 3,
             minimax_kv: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
             dense_qwen_kv: cuteafd_core::GqaRowServingLayout::I8,

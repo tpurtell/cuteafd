@@ -5302,6 +5302,7 @@ audio_encoder_hash=""
     sample_generic_spark_memory
   fi
   [[ -z "$(get KV_POOL_SIZE)" ]] || deployment_args+=(--kv-pool-size "$(get KV_POOL_SIZE)")
+  [[ -z "$(get KV_DECODE_RESERVE_CHUNK)" ]] || deployment_args+=(--kv-decode-reserve-chunk "$(get KV_DECODE_RESERVE_CHUNK)")
   # Only unresolved settings enter the config channel. Every other serving
   # choice is already represented by the composed argv above.
   plan_config_dir="$(cuteafd_cache_root)/run-config"

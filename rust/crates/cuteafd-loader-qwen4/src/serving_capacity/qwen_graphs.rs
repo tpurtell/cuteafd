@@ -385,9 +385,12 @@ const QWEN4_MOE_FULL_LAYERS: usize = 10;
 const QWEN4_MOE_TOTAL_LAYERS: usize = QWEN4_MOE_GDN_LAYERS + QWEN4_MOE_FULL_LAYERS;
 const QWEN4_MOE_DENSE_CONTEXT_TOKENS: u64 = 2_051;
 const QWEN4_MOE_PAGE_ROWS: u64 = 64;
+/// Short-context floor in [`decode_allocation_units`]: allocations for steps with
+/// `live_tokens <= 131_072` are capped at `131_072 / 64 = 2,048` record pages.
+const QWEN_DECODE_ALLOCATION_FLOOR_TOKENS: u64 = 131_072;
 
-/// Planned concurrency, drafting, and context bounds used to size Qwen4 MoE
-/// `ATTENTION_PLACEMENT=heads` exact-row decode-graph working sets.
+/// Planned concurrency, drafting, context, and KV-reservation bounds used to size
+/// Qwen4 MoE `ATTENTION_PLACEMENT=heads` exact-row decode-graph working sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qwen4MoeHeadsGraphInputs {
     /// Planned concurrent decode sequences (`Shape::sequences` / `--max-sequences`).
@@ -400,16 +403,24 @@ pub struct Qwen4MoeHeadsGraphInputs {
     /// determining how many power-of-two full-attention page-stride rungs (`64, 128, ...`)
     /// are reachable above `QWEN_MIN_PAGE_STRIDE` (`4,096` tokens).
     pub max_context_tokens: u64,
+    /// KV decode reservation chunk in tokens (`KV_DECODE_RESERVE_CHUNK` /
+    /// `--kv-decode-reserve-chunk`, default `DEFAULT_KV_DECODE_RESERVE_CHUNK = 16_384`),
+    /// determining how many short-context (`live_tokens <= 2,051`) power-of-two
+    /// `page_stride` rungs (`64, 128, 256, 512, ...`) a short request can reach when
+    /// `max_tokens` is unset or large.
+    pub decode_reserve_chunk: u64,
 }
 
 impl Qwen4MoeHeadsGraphInputs {
     /// Representative `#42286`/`#42351` measured baseline (`C=8`, `64` decode rows, drafting on,
-    /// contexts up to `4,096` tokens -> exact `MOE_HEADS_EXACT_WORKING_SET`, `372 / 362 MiB`).
+    /// contexts up to `4,096` tokens, default `16,384`-token reservation chunk -> exact
+    /// `MOE_HEADS_EXACT_WORKING_SET`, `372 / 362 MiB`).
     pub const MEASURED_BASELINE: Self = Self {
         sequences: 8,
         decode_rows: QWEN_DECODE_ROWS,
         drafts: true,
         max_context_tokens: QWEN4_MOE_HEADS_EXACT_MEASURED_MAX_CONTEXT,
+        decode_reserve_chunk: cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
     };
 }
 
@@ -424,6 +435,87 @@ const fn heads_exact_row_shape(rows: usize, anchors: usize) -> usize {
         let with_anchors = if rounded >= anchors { rounded } else { anchors };
         if with_anchors >= 8 { with_anchors } else { 8 }
     }
+}
+
+/// Number of distinct short-context (`live_tokens <= 2,051`, `long = false`) full-attention
+/// `page_stride` rungs reachable under `KvReserve` (`KV_DECODE_RESERVE_CHUNK` tokens per
+/// admission/top-up chunk, `decode_rows` verify-step headroom, and `max_context_tokens`
+/// effective context limit) and [`decode_allocation_units`]:
+/// - Default `KV_DECODE_RESERVE_CHUNK = 16,384`: `1` (`64`) at `<= 4,096` tokens,
+///   `2` (`64, 128`) at `4,097..=8,192`, `3` (`64, 128, 256`) at `8,193..=16,384`, and
+///   `4` (`64, 128, 256, 512`) from `16,385` onward (including `32K` and `1M`).
+/// - Custom `KV_DECODE_RESERVE_CHUNK` shifts the short-stride ceiling directly (including
+///   `KvReserve::target_rows`'s half-chunk tail absorption `lifetime - target < chunk / 2`),
+///   capped at `131,072 / 64 = 2,048` pages (`6` rungs) by [`decode_allocation_units`].
+///
+/// Returns `0` when `decode_reserve_chunk == 0` or `decode_rows == 0` (invalid config).
+pub const fn qwen4_moe_heads_short_stride_rungs(
+    max_context_tokens: u64,
+    decode_reserve_chunk: u64,
+    decode_rows: usize,
+) -> usize {
+    if decode_reserve_chunk == 0 || decode_rows == 0 {
+        return 0;
+    }
+    let step = decode_rows as u64;
+    let max_short_committed = if max_context_tokens <= 1 {
+        0
+    } else if max_context_tokens - 1 < QWEN4_MOE_DENSE_CONTEXT_TOKENS - 1 {
+        max_context_tokens - 1
+    } else {
+        QWEN4_MOE_DENSE_CONTEXT_TOKENS - 1
+    };
+    let unit_rows = QWEN_UNIT_ROWS as u64;
+    let unit_pages = QWEN_UNIT_PAGES as u64;
+    let need = {
+        let raw = max_short_committed.saturating_add(step);
+        if raw < max_context_tokens { raw } else { max_context_tokens }
+    };
+    // A short-step top-up at `held * unit_rows = top_up_base < need` can only occur if
+    // minimum admission (`prompt = 1`) does not already reserve past `top_up_base`.
+    let top_up_base = need.saturating_sub(1) / unit_rows * unit_rows;
+    let min_adm_raw = 1u64.saturating_add(decode_reserve_chunk) / unit_rows * unit_rows;
+    let min_adm_need = {
+        let raw = 1u64.saturating_add(step);
+        if raw < max_context_tokens { raw } else { max_context_tokens }
+    };
+    let min_adm = if min_adm_raw > min_adm_need { min_adm_raw } else { min_adm_need };
+    let max_base = if min_adm <= top_up_base && top_up_base > max_short_committed {
+        top_up_base
+    } else {
+        max_short_committed
+    };
+    let target_raw = max_base.saturating_add(decode_reserve_chunk) / unit_rows * unit_rows;
+    let max_target = if target_raw > need { target_raw } else { need };
+    // `KvReserve::target_rows` absorbs any remaining tail strictly below `chunk / 2` tokens.
+    let tail = (decode_reserve_chunk / 2).saturating_sub(1);
+    let with_tail = max_target.saturating_add(tail);
+    let max_short_rows = if with_tail < max_context_tokens {
+        with_tail
+    } else {
+        max_context_tokens
+    };
+    let max_units = {
+        let units = max_short_rows.div_ceil(unit_rows);
+        if units == 0 { 1 } else { units }
+    };
+    let raw_pages = max_units.saturating_mul(unit_pages);
+    let floor_cap_pages = QWEN_DECODE_ALLOCATION_FLOOR_TOKENS / QWEN4_MOE_PAGE_ROWS;
+    let max_pages = if raw_pages < floor_cap_pages {
+        raw_pages
+    } else {
+        floor_cap_pages
+    };
+    let mut stride = QWEN_MIN_PAGE_STRIDE as u64;
+    let mut rungs = 1usize;
+    while stride < max_pages {
+        match stride.checked_mul(2) {
+            Some(next) => stride = next,
+            None => break,
+        }
+        rungs += 1;
+    }
+    rungs
 }
 
 /// Number of distinct long-context `(page_stride, pool_stride)` rungs reachable up to
@@ -448,14 +540,19 @@ pub const fn qwen4_moe_heads_long_stride_rungs(max_context_tokens: u64) -> usize
 
 /// Exact number of unique `GraphKey::heads` entries reachable on `rank` (`0` or `1`) for
 /// Qwen4-35B-A3B-FP8 (40 layers = 30 GDN + 10 full attention, PLE at layer 1, head after layer
-/// 40) under `scheduler::exact_row_shape` and `decode_allocation_units`:
+/// 40) under `scheduler::exact_row_shape`, `KvReserve`, and `decode_allocation_units`:
 /// - `Part::Ffn` (40 layers, both ranks): keyed by `rows` only (`union` of plain + verify widths).
 /// - `Part::Attention` GDN (30 layers, both ranks): keyed by `(rows, spec)`.
-/// - `Part::Attention` Full (10 layers, both ranks): keyed by `(rows, spec, short + long_rungs)`.
+/// - `Part::Attention` Full (10 layers, both ranks): keyed by `(rows, spec, short_rungs + long_rungs)`,
+///   where `short_rungs` reflects reservation-chunk short strides (`64..=512` at default
+///   `KV_DECODE_RESERVE_CHUNK = 16,384` when `max_context_tokens > 16,384`).
 /// - `Part::Finish` (rank 0 only): PLE at layer 1 keyed by `(rows, spec)` + head at layer 40
 ///   keyed by `rows` only (`attention == None` forces `spec = false`).
 pub fn qwen4_moe_heads_exact_key_count(rank: usize, inputs: Qwen4MoeHeadsGraphInputs) -> Option<u64> {
-    if rank >= crate::families::qwen4::head_split::RANKS || inputs.decode_rows == 0 {
+    if rank >= crate::families::qwen4::head_split::RANKS
+        || inputs.decode_rows == 0
+        || inputs.decode_reserve_chunk == 0
+    {
         return None;
     }
     let decode_rows = inputs.decode_rows;
@@ -490,10 +587,15 @@ pub fn qwen4_moe_heads_exact_key_count(rank: usize, inputs: Qwen4MoeHeadsGraphIn
         }
     }
     let row_spec = plain_rows + verify_rows;
+    let short_rungs = qwen4_moe_heads_short_stride_rungs(
+        inputs.max_context_tokens,
+        inputs.decode_reserve_chunk,
+        decode_rows,
+    );
     let long_rungs = qwen4_moe_heads_long_stride_rungs(inputs.max_context_tokens);
     let ffn = QWEN4_MOE_TOTAL_LAYERS * union_rows;
     let gdn = QWEN4_MOE_GDN_LAYERS * row_spec;
-    let full = QWEN4_MOE_FULL_LAYERS * (1 + long_rungs) * row_spec;
+    let full = QWEN4_MOE_FULL_LAYERS * (short_rungs + long_rungs) * row_spec;
     let finish = if rank == 0 { row_spec + union_rows } else { 0 };
     Some((ffn + gdn + full + finish) as u64)
 }
@@ -509,12 +611,23 @@ pub fn qwen4_moe_heads_exact_unqualified_warning(
     {
         return None;
     }
-    let cell = format!(
-        "2xRTX/heads/exact/C={}/ctx={}/drafts={}",
-        inputs.sequences,
-        inputs.max_context_tokens,
-        if inputs.drafts { "on" } else { "off" },
-    );
+    let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
+    let cell = if inputs.decode_reserve_chunk == default_chunk {
+        format!(
+            "2xRTX/heads/exact/C={}/ctx={}/drafts={}",
+            inputs.sequences,
+            inputs.max_context_tokens,
+            if inputs.drafts { "on" } else { "off" },
+        )
+    } else {
+        format!(
+            "2xRTX/heads/exact/C={}/ctx={}/drafts={}/chunk={}",
+            inputs.sequences,
+            inputs.max_context_tokens,
+            if inputs.drafts { "on" } else { "off" },
+            inputs.decode_reserve_chunk,
+        )
+    };
     Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "decode_graph_reserve",
         "qwen4_moe",
@@ -579,9 +692,10 @@ fn exact_w1_for_soft_at_least(target_bytes: u64, base_w1: u64, step_growth: u64)
 ///   accounting (same convention as `nemochonk_graphs.rs`), seeding `growth_headroom = 28 / 24 MiB`
 ///   so soft-cap margin never shrinks below `census_soft` (`344 / 338 MiB`; hard `372 / 362 MiB`).
 /// - Above this baseline (higher `sequences`, drafting at `C >= 16` up to `4,096` tokens, or
-///   contexts `> 4,096` adding power-of-two `page_stride` rungs), `qwen4_moe_heads_working_set`
-///   scales `W1` from `qwen4_moe_heads_exact_key_count * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH`
-///   so `soft_cap` covers the entire reachable `GraphKey::heads` key space.
+///   contexts `> 4,096` adding power-of-two short reservation-chunk and long `page_stride`
+///   rungs), `qwen4_moe_heads_working_set` scales `W1` from
+///   `qwen4_moe_heads_exact_key_count * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH` so `soft_cap`
+///   covers the entire reachable `GraphKey::heads` key space.
 const MOE_HEADS_EXACT_WORKING_SET: [cuteafd_loader_placement::placement::graph_reserve::WorkingSet; 2] = [
     cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
         w1: 248 << 20,
@@ -600,11 +714,13 @@ const MOE_HEADS_EXACT_WORKING_SET: [cuteafd_loader_placement::placement::graph_r
 ///   to exact rows): returns `MOE_HEADS_EXACT_WORKING_SET` (rank 0: `248/14/14 MiB` ->
 ///   `344/28/372 MiB` soft/headroom/hard; rank 1: `242/12/12 MiB` -> `338/24/362 MiB`) when the
 ///   reachable `GraphKey::heads` key space fits inside `344 / 338 MiB` soft (covering `C <= 8`
-///   with or without drafts up to `4,096` tokens, `C <= 16` plain decode up to `131K` tokens, and
-///   `C <= 16` drafting short `<= 2,051` tokens), and smoothly scales `W1` upward from
+///   with or without drafts up to `4,096` tokens, `C <= 16` plain decode up to `131K` tokens at
+///   default `KV_DECODE_RESERVE_CHUNK = 16,384`, and `C <= 16` drafting short `<= 2,051` tokens),
+///   and smoothly scales `W1` upward from
 ///   `qwen4_moe_heads_exact_key_count * QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH` whenever higher
-///   concurrency (`max_sequences`) or longer contexts (`> 4,096` tokens) require more room so
-///   `soft_cap` always covers the full reachable key space.
+///   concurrency (`max_sequences`), longer contexts (`> 4,096` tokens), or larger
+///   `KV_DECODE_RESERVE_CHUNK` require more room so `soft_cap` always covers the full reachable
+///   key space.
 /// - `live = true` (explicit `DECODE_GRAPH_BUCKETS=on` ONLY — `auto` stays on exact rows):
 ///   retains the unchanged 8-rung bucketed working set (`MOE_LIVE_SINGLE_WORKING_SET` scaled
 ///   `82/41 = 2x` -> `36 MiB` W1, `16 MiB` step, `4 MiB` capture -> `132/8/140 MiB`
@@ -740,7 +856,7 @@ impl std::error::Error for GraphCensusError {}
 /// Preserve the established short-context allocation buckets, but do not key a
 /// long decode by unused pages reserved beyond its live power-of-two bucket.
 pub fn decode_allocation_units(allocated: usize, live_tokens: usize, unit: usize) -> usize {
-    allocated.min(live_tokens.max(131_072).div_ceil(unit).next_power_of_two())
+    allocated.min(live_tokens.max(QWEN_DECODE_ALLOCATION_FLOOR_TOKENS as usize).div_ceil(unit).next_power_of_two())
 }
 
 /// Record pages of a pool of `pool_tokens` tokens.
@@ -863,11 +979,18 @@ mod owner_graph_tests {
 
     #[test]
     fn qwen4_moe_heads_exact_reserve_scales_with_concurrency_context_and_drafts() -> anyhow::Result<()> {
-        let inputs = |sequences, drafts, max_context_tokens| Qwen4MoeHeadsGraphInputs {
-            sequences,
-            decode_rows: QWEN_DECODE_ROWS,
-            drafts,
-            max_context_tokens,
+        let default_chunk = cuteafd_core::serving_capacity::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
+        let inputs_with_chunk = |sequences, drafts, max_context_tokens, decode_reserve_chunk| {
+            Qwen4MoeHeadsGraphInputs {
+                sequences,
+                decode_rows: QWEN_DECODE_ROWS,
+                drafts,
+                max_context_tokens,
+                decode_reserve_chunk,
+            }
+        };
+        let inputs = |sequences, drafts, max_context_tokens| {
+            inputs_with_chunk(sequences, drafts, max_context_tokens, default_chunk)
         };
         assert_eq!(qwen4_moe_heads_long_stride_rungs(2_051), 0);
         assert_eq!(qwen4_moe_heads_long_stride_rungs(2_052), 1);
@@ -877,6 +1000,58 @@ mod owner_graph_tests {
         assert_eq!(qwen4_moe_heads_long_stride_rungs(32_768), 4);
         assert_eq!(qwen4_moe_heads_long_stride_rungs(131_072), 6);
         assert_eq!(qwen4_moe_heads_long_stride_rungs(1_048_576), 9);
+
+        // Short stride rungs follow `KvReserve` (`KV_DECODE_RESERVE_CHUNK`, default 16,384)
+        // and `decode_allocation_units`'s 131,072-token floor cap (`2,048` pages -> 6 rungs).
+        assert_eq!(qwen4_moe_heads_short_stride_rungs(32_768, 0, QWEN_DECODE_ROWS), 0);
+        assert_eq!(qwen4_moe_heads_short_stride_rungs(32_768, default_chunk, 0), 0);
+        assert!(qwen4_moe_heads_exact_key_count(0, inputs_with_chunk(8, false, 32_768, 0)).is_none());
+        assert!(qwen4_moe_heads_working_set(0, false, inputs_with_chunk(8, false, 32_768, 0)).is_none());
+        for (ctx, exp_short) in [
+            (2_051u64, 1usize),
+            (4_096, 1),
+            (4_097, 2),
+            (8_192, 2),
+            (8_193, 3),
+            (16_384, 3),
+            (16_385, 4),
+            (32_768, 4),
+            (65_536, 4),
+            (131_072, 4),
+            (1_048_576, 4),
+        ] {
+            assert_eq!(
+                qwen4_moe_heads_short_stride_rungs(ctx, default_chunk, QWEN_DECODE_ROWS),
+                exp_short,
+                "default chunk=16384 ctx={ctx}"
+            );
+        }
+        // Custom `KV_DECODE_RESERVE_CHUNK` values at 1M context (including half-chunk tail
+        // transitions `1533 -> 1534` and `20480 -> 20736`, and the 131K floor cap at 6 rungs).
+        for (chunk, exp_short) in [
+            (1u64, 1usize),
+            (256, 1),
+            (1_024, 1),
+            (1_533, 1),
+            (1_534, 2),
+            (2_048, 2),
+            (4_096, 2),
+            (8_192, 3),
+            (16_384, 4),
+            (20_480, 4),
+            (20_736, 5),
+            (24_576, 5),
+            (32_768, 5),
+            (65_536, 6),
+            (131_072, 6),
+            (262_144, 6),
+        ] {
+            assert_eq!(
+                qwen4_moe_heads_short_stride_rungs(1_048_576, chunk, QWEN_DECODE_ROWS),
+                exp_short,
+                "ctx=1M chunk={chunk}"
+            );
+        }
 
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> anyhow::Result<()> {
             // 1. Measured baseline cases stay at exact #42286 248/242 W1 -> 344/338 soft -> 372/362 hard.
@@ -893,16 +1068,25 @@ mod owner_graph_tests {
                 assert!(qwen4_moe_heads_exact_unqualified_warning(cfg).is_none(), "{label} is inside measured regime");
             }
 
-            // 2. All four R1 review #5654 GraphKey coverage points fit strictly under soft_cap:
-            //    - no drafts C=64 short:   5,248 / 5,120 keys -> ~640 / 623 MiB
-            //    - no drafts C=32 <=4096:  2,944 / 2,880 keys -> ~359 / 350 MiB
-            //    - drafts C=16 <=4096:     3,035 / 2,970 keys -> ~370 / 361 MiB
-            //    - drafts C=32 short:      3,813 / 3,720 keys -> ~465 / 452 MiB
+            // 2. Review #5654 (<=4096) and Review #5659 (#1641, reservation-chunk short strides
+            //    64..512 at 32K/1M) GraphKey coverage points all fit strictly under soft_cap:
             let review_cases = [
                 ("no_drafts_C64_short", inputs(64, false, 2_051), [5_248u64, 5_120], [640u64, 624], [668u64, 648], true),
                 ("no_drafts_C32_4096", inputs(32, false, 4_096), [2_944, 2_880], [360, 352], [388, 376], true),
                 ("drafts_C16_4096", inputs(16, true, 4_096), [3_035, 2_970], [370, 362], [398, 386], false),
                 ("drafts_C32_short", inputs(32, true, 2_051), [3_813, 3_720], [466, 454], [494, 478], true),
+                // Review #5659 (#1641) CPU counts with default KV_DECODE_RESERVE_CHUNK = 16,384:
+                // drafts C=8 32K (~502 MiB), drafts C=16 32K (~640 MiB), drafts C=16 1M (~865 MiB),
+                // no drafts C=16 1M (~393 MiB), no drafts C=64 1M (~1575 MiB).
+                ("drafts_C8_32K", inputs(8, true, 32_768), [4_121, 4_070], [504, 496], [532, 520], true),
+                ("drafts_C16_32K", inputs(16, true, 32_768), [5_255, 5_190], [642, 632], [670, 656], true),
+                ("drafts_C16_1M", inputs(16, true, 1_048_576), [7_105, 7_040], [868, 858], [896, 882], true),
+                ("no_drafts_C16_1M", inputs(16, false, 1_048_576), [3_232, 3_200], [394, 390], [422, 414], true),
+                ("no_drafts_C64_1M", inputs(64, false, 1_048_576), [12_928, 12_800], [1_576, 1_558], [1_604, 1_582], true),
+                // Custom KV_DECODE_RESERVE_CHUNK scaling at 32K / 64K:
+                ("drafts_C16_32K_chunk1024", inputs_with_chunk(16, true, 32_768, 1_024), [4_145, 4_080], [506, 498], [534, 522], true),
+                ("drafts_C16_32K_chunk4096", inputs_with_chunk(16, true, 32_768, 4_096), [4_515, 4_450], [552, 542], [580, 566], true),
+                ("drafts_C16_64K_chunk32768", inputs_with_chunk(16, true, 65_536, 32_768), [5_995, 5_930], [732, 724], [760, 748], true),
             ];
             for (label, cfg, exp_keys, exp_soft_mib, exp_hard_mib, expect_warn) in review_cases {
                 for rank in 0..2 {
@@ -917,10 +1101,10 @@ mod owner_graph_tests {
                 assert_eq!(qwen4_moe_heads_exact_unqualified_warning(cfg).is_some(), expect_warn, "{label} warning");
             }
 
-            // 3. Monotonic scaling across C=8, 16, 32, 64 and context doublings, with soft_cap >= needed
-            //    everywhere and [UNQUALIFIED_WORK] warning iff C > 16 or max_context_tokens > 4096.
+            // 3. Monotonic scaling across C=8, 16, 32, 64, context doublings, and reserve chunks,
+            //    with soft_cap >= needed everywhere and [UNQUALIFIED_WORK] iff C > 16 or ctx > 4096.
             for drafts in [false, true] {
-                for ctx in [2_051u64, 4_096, 8_192, 32_768, 131_072, 1_048_576] {
+                for ctx in [2_051u64, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 1_048_576] {
                     let mut prev = [0u64; 2];
                     for c in [8usize, 16, 32, 64] {
                         let cfg = inputs(c, drafts, ctx);
@@ -951,6 +1135,24 @@ mod owner_graph_tests {
                         if drafts {
                             assert!(long.bytes > short.bytes, "drafts=true ctx={ctx} must scale above 4096");
                         }
+                    }
+                }
+            }
+            // Monotonicity across KV_DECODE_RESERVE_CHUNK at 64K / 1M context.
+            for ctx in [32_768u64, 65_536, 1_048_576] {
+                let mut prev = [0u64; 2];
+                for chunk in [256u64, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 262_144] {
+                    let cfg = inputs_with_chunk(16, true, ctx, chunk);
+                    let warn = qwen4_moe_heads_exact_unqualified_warning(cfg).unwrap();
+                    if chunk == default_chunk {
+                        assert!(!warn.cell.contains("/chunk="), "{}", warn.cell);
+                    } else {
+                        assert!(warn.cell.contains(&format!("/chunk={chunk}")), "{}", warn.cell);
+                    }
+                    for rank in 0..2 {
+                        let res = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, false, cfg)?;
+                        assert!(res.bytes >= prev[rank], "non-monotonic reserve at ctx={ctx} chunk={chunk} rank={rank}");
+                        prev[rank] = res.bytes;
                     }
                 }
             }
