@@ -1135,6 +1135,9 @@ Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, includi
 For an additional `glm54-golden` check, pass `--check-draft-graphs --draft SNAPSHOT --decode-graphs true`.
 This uses four draft sequences and a spare ring slot. It restores real prefill rings into cleared slots and requires
 bitwise equality with eager drafts on replay, including the wrapped window, top-16 IDs, scores and confidence.
+To check batches of 5 through 16, use `--check-draft-graphs=wide` with the same draft and graph options.
+Set `--max-sequences` and `--draft-sequences` to at least 16 and `--draft-context-slots` to at least 17 for a spare slot.
+Every wide batch includes a wrapped ring, so this checks the full window only. Use the four-sequence check for shorter bounds.
 The check exercises the drafter independently of the target prefix cache. Serving still starts the drafter cold after a prefix hit.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
