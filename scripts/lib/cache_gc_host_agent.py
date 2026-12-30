@@ -1278,6 +1278,63 @@ def _read_parent_comm(
     return pcomm
 
 
+_SSH_AGENT_BINS = frozenset({b'ssh-agent', b'/usr/bin/ssh-agent', b'/bin/ssh-agent', b'/usr/local/bin/ssh-agent'})
+_TMUX_BINS = frozenset({b'tmux', b'/usr/bin/tmux', b'/bin/tmux', b'/usr/local/bin/tmux'})
+_TMUX_SUBCMDS = {
+    **dict.fromkeys((b'new', b'new-session'), (b'AdDEPX', b'ceFfnstxy')),
+    **dict.fromkeys((b'attach', b'attach-session', b'a', b'at'), (b'dErx', b'cft')),
+}
+
+
+def _consume_short_opts(
+    argv: list[bytes], start: int, flag_opts: bytes, value_opts: bytes, *, allow_sep: bool = True,
+) -> tuple[int, bytes, bool] | None:
+    """Advance past POSIX short-option clusters starting at argv[start]."""
+    idx, seen = start, bytearray()
+    while idx < len(argv):
+        arg = argv[idx]
+        if allow_sep and arg == b'--':
+            return idx + 1, bytes(seen), True
+        if not arg.startswith(b'-') or arg == b'-':
+            break
+        for pos in range(1, len(arg)):
+            ch = arg[pos:pos + 1]
+            if ch in flag_opts:
+                seen.extend(ch)
+            elif ch in value_opts:
+                seen.extend(ch)
+                if pos + 1 == len(arg):
+                    idx += 1
+                    if idx >= len(argv):
+                        return None
+                break
+            else:
+                return None
+        idx += 1
+    return idx, bytes(seen), False
+
+
+def _is_known_ssh_agent_argv(nonempty: list[bytes]) -> bool:
+    """Allowlist genuine ssh-agent daemons and ssh-agent wrappers around tmux sessions."""
+    if not nonempty or nonempty[0] not in _SSH_AGENT_BINS:
+        return False
+    if (parsed := _consume_short_opts(nonempty, 1, b'cDdTsU', b'aEOPt')) is None:
+        return False
+    idx, seen, saw_sep = parsed
+    if idx == len(nonempty):
+        return not saw_sep
+    if any(ch in seen for ch in b'cDds') or nonempty[idx] not in _TMUX_BINS:
+        return False
+    if (tmux_client := _consume_short_opts(nonempty, idx + 1, b'2CDhlNuVv', b'fLST')) is None:
+        return False
+    tidx, _, tmux_sep = tmux_client
+    if tidx == len(nonempty):
+        return not tmux_sep
+    sub_spec = _TMUX_SUBCMDS.get(nonempty[tidx])
+    sub = _consume_short_opts(nonempty, tidx + 1, *sub_spec, allow_sep=False) if sub_spec else None
+    return sub is not None and sub[0] == len(nonempty)
+
+
 def _known_non_dumpable_infra_proc(
     proc: Path,
     comm: str,
@@ -1287,14 +1344,8 @@ def _known_non_dumpable_infra_proc(
 ) -> bool:
     """Allowlist ONLY known non-dumpable user infrastructure daemons that never touch build caches."""
     nonempty = [a for a in argv if a]
-    if comm == 'ssh-agent' and nonempty:
-        if nonempty[:2] in ([b'/usr/bin/ssh-agent', b'-D'], [b'ssh-agent', b'-D']):
-            return True
-        if (len(nonempty) >= 5 and nonempty[:4] == [b'ssh-agent', b'tmux', b'new', b'-s']
-                and re.fullmatch(rb'[A-Za-z0-9_.-]+', nonempty[4]) is not None):
-            return True
-        if len(nonempty) == 1 and nonempty[0].endswith(b'ssh-agent'):
-            return True
+    if comm == 'ssh-agent' and _is_known_ssh_agent_argv(nonempty):
+        return True
     if comm == 'gpg-agent' and nonempty and nonempty[0] in (b'/usr/bin/gpg-agent', b'gpg-agent'):
         if b'--supervised' in nonempty or b'--daemon' in nonempty:
             return True
