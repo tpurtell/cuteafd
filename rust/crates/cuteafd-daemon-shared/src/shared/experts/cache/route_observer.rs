@@ -10,6 +10,63 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const MAX_OBSERVED_EXPERTS: usize = 1024;
 const BITSET_WORDS: usize = MAX_OBSERVED_EXPERTS / 64;
 
+/// Route hits of every masked decode wave (`static` and `on`) since the start, for `/v1/stats` and the
+/// log, and the swap counters `on` publishes with them. A route is hot when its expert is on the card.
+#[derive(Default)]
+pub struct CacheStats {
+    hot: AtomicU64,
+    cold: AtomicU64,
+    waves: AtomicU64,
+    logged_ns: AtomicU64,
+    swaps_requested: AtomicU64,
+    swaps_committed: AtomicU64,
+}
+
+pub static CACHE_STATS: CacheStats = CacheStats::new();
+
+impl CacheStats {
+    const LOG_EVERY_NS: u64 = 10_000_000_000;
+
+    pub const fn new() -> Self {
+        const ZERO: AtomicU64 = AtomicU64::new(0);
+        Self { hot: ZERO, cold: ZERO, waves: ZERO, logged_ns: ZERO, swaps_requested: ZERO, swaps_committed: ZERO }
+    }
+
+    /// One posted wave with `topk` routes per mask; a set mask bit is a route the Sparks compute.
+    /// `log` writes the hit rate every 10 s (`static`, which has no other periodic line).
+    pub fn record(&self, topk: usize, masks: &[u32], log: bool) {
+        let cold: u64 = masks.iter().map(|mask| u64::from(mask.count_ones())).sum();
+        self.hot.fetch_add((masks.len() * topk) as u64 - cold, Relaxed);
+        self.cold.fetch_add(cold, Relaxed);
+        // The clock is read every 256 waves only.
+        if self.waves.fetch_add(1, Relaxed) % 256 == 0 && log {
+            let now = crate::shared::experts::pull::now_ns();
+            if now.saturating_sub(self.logged_ns.load(Relaxed)) >= Self::LOG_EVERY_NS {
+                self.logged_ns.store(now, Relaxed);
+                tracing::info!(hit_rate = self.hit_rate(), waves = self.waves.load(Relaxed), "expert cache hits");
+            }
+        }
+    }
+
+    pub fn swaps(&self, requested: u64, committed: u64) {
+        self.swaps_requested.store(requested, Relaxed);
+        self.swaps_committed.store(committed, Relaxed);
+    }
+
+    fn hit_rate(&self) -> Option<f64> {
+        let (hot, cold) = (self.hot.load(Relaxed), self.cold.load(Relaxed));
+        (hot + cold > 0).then(|| hot as f64 / (hot + cold) as f64)
+    }
+
+    /// `null` until a masked wave was posted (`EXPERT_SWAP_BOUNDARY=off`).
+    pub fn snapshot(&self) -> serde_json::Value {
+        let Some(hit_rate) = self.hit_rate() else { return serde_json::Value::Null };
+        let get = |counter: &AtomicU64| counter.load(Relaxed);
+        serde_json::json!({"hit_rate": hit_rate, "hot_routes": get(&self.hot), "cold_routes": get(&self.cold),
+            "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed)})
+    }
+}
+
 /// Reused scratch buffer populated by [`WaveRouteObserver::drain_deltas`].
 #[derive(Debug, Default)]
 pub struct RouteDeltaBatch {
@@ -72,6 +129,16 @@ impl WaveRouteObserver {
 
     pub fn experts_per_layer(&self) -> usize {
         self.experts_per_layer
+    }
+
+    /// Waves `expert_id` appeared in since the last drain: one load, for a count between two drains.
+    pub fn buffered(&self, layer_id: usize, expert_id: usize) -> u64 {
+        match self.layer_ids.binary_search(&layer_id) {
+            Ok(layer) if expert_id < self.experts_per_layer => {
+                self.distinct_hits[layer * self.experts_per_layer + expert_id].load(Relaxed)
+            }
+            _ => 0,
+        }
     }
 
     /// Record one masked decode/verify wave **after** RDMA dispatch.
@@ -140,7 +207,9 @@ impl WaveRouteObserver {
             let base = layer_idx * e;
             let mut counts = Vec::new();
             for eid in 0..e {
-                let c = self.distinct_hits[base + eid].swap(0, Relaxed);
+                // Most experts of a step are unused, and a plain load costs a tenth of the exchange.
+                let hits = &self.distinct_hits[base + eid];
+                let c = if hits.load(Relaxed) == 0 { 0 } else { hits.swap(0, Relaxed) };
                 if c > 0 {
                     counts.push((eid, c));
                 }

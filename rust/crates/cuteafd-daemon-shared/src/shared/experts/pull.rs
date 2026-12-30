@@ -134,9 +134,9 @@ impl Stamps {
 }
 
 /// What both sides of the seam see of the tickets.
-pub struct Board { places: [AtomicU64; PLACES], finished: AtomicU64, down: AtomicBool }
+pub struct Board { places: [AtomicU64; PLACES], ended_ns: [AtomicU64; PLACES], finished: AtomicU64, down: AtomicBool }
 impl Default for Board {
-    fn default() -> Self { Self { places: std::array::from_fn(|_| AtomicU64::new(0)), finished: AtomicU64::new(0), down: AtomicBool::new(false) } }
+    fn default() -> Self { Self { places: std::array::from_fn(|_| AtomicU64::new(0)), ended_ns: std::array::from_fn(|_| AtomicU64::new(0)), finished: AtomicU64::new(0), down: AtomicBool::new(false) } }
 }
 impl Board {
     pub fn state(&self, ticket: Ticket) -> State {
@@ -144,6 +144,8 @@ impl Board {
         if word >> 8 == ticket.serial { State::of(word & 0xff) } else { State::Closed }
     }
     pub fn finished(&self) -> u64 { self.finished.load(Acquire) }
+    /// When an ended ticket that is not closed yet reached its end.
+    pub fn ended_ns(&self, ticket: Ticket) -> u64 { self.ended_ns[ticket.place as usize].load(Relaxed) }
     pub fn down(&self) -> bool { self.down.load(Acquire) }
     /// Moves an open ticket on; a closed or ended one stays as it is.
     fn set(&self, ticket: Ticket, state: State) {
@@ -151,6 +153,7 @@ impl Board {
         let word = place.load(Acquire);
         // States only move forward: a later rank's first order does not take `Landing` back.
         if word >> 8 != ticket.serial || State::of(word & 0xff).ended() || state.code() <= word & 0xff { return; }
+        if state.ended() { self.ended_ns[ticket.place as usize].store(now_ns(), Relaxed); }
         place.store(ticket.serial << 8 | state.code(), Release);
         if state.ended() { self.finished.fetch_add(1, Release); }
     }

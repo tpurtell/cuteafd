@@ -122,7 +122,7 @@ fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_bre
     assert_eq!((picks[1].layer_id, picks[1].promote_expert, picks[1].evict_expert, picks[1].codes), (3, 5, 4, fq6));
 
     // Commit L4(2 -> evict 1) at t = 1s: expert 2 is now held until t = 3s.
-    pol.commit_swap(4, 2, 1, 1_000_000_000, false);
+    pol.commit_swap(4, 2, 1, 1_000_000_000, false, (0, 0));
     // Give resident 0 huge score so expert 2 is the lowest resident on L4, and make cold 3 huge at t=2s.
     pol.observe_layer(4, 2_000_000_000, 1, &[(0, 100), (3, 50)]);
     let during_hold = pol.select_swaps(2_000_000_000, 4, &BTreeSet::new());
@@ -499,6 +499,132 @@ fn make_coordinator(
         MockRepack::new(),
         0,
     )
+}
+
+#[test]
+fn a_decision_waits_for_its_interval_while_pulls_and_commits_go_on() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    let mut coord = make_coordinator(1, 2)?;
+    coord.policy_mut().set_decide_every_ns(20 * MS);
+    let hot = |layer, expert| RouteDeltaBatch { layers: vec![(layer, 1, vec![(expert, 9)])], ..Default::default() };
+    assert!(coord.decision_due(MS));
+    assert_eq!(coord.tick(MS, Some(&hot(3, 6)), |_| Ok(true))?.swaps_requested, 1);
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+    assert!(!coord.decision_due(20 * MS));
+    assert_eq!(coord.tick(5 * MS, Some(&hot(4, 6)), |_| Ok(true))?.swaps_requested, 0, "no decision yet");
+    coord.repack_mut().set_ready(1, Ok(true));
+    assert_eq!(coord.tick(6 * MS, None, |_| Ok(true))?.swaps_committed, 1, "a finished swap is published at once");
+    assert_eq!(coord.tick(21 * MS, None, |_| Ok(true))?.swaps_requested, 1, "layer 4 at the next decision");
+    Ok(())
+}
+
+/// Drives the swap of expert 6 on layer 3 to a finished repack at `now`; returns nothing published yet.
+fn finish_repack(coord: &mut OnlineSwapCoordinator<MockPullClient, MockRepack>, now: u64, fence: u64) -> Result<()> {
+    let hot = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)])], ..Default::default() };
+    assert_eq!(coord.tick(now, Some(&hot), |_| Ok(true))?.swaps_requested, 1);
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+    coord.tick(now + 1, None, |_| Ok(true))?;
+    coord.repack_mut().set_ready(fence, Ok(true));
+    Ok(())
+}
+
+#[test]
+fn a_swap_is_worth_only_the_waves_after_its_commit_and_up_to_its_end() -> Result<()> {
+    const S: u64 = 1_000_000_000;
+    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
+    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
+    let wave = |expert_id, times: usize| {
+        let route = [cuteafd_transport::ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 }];
+        for _ in 0..times { observer.record_masked_wave(3, 1, &route, &[0]); }
+    };
+    coord.policy_mut().set_decide_every_ns(100 * S);
+    finish_repack(&mut coord, S, 1)?;
+    // Five waves of the promoted expert are waiting for the next drain when the swap is published.
+    wave(6, 5);
+    assert_eq!(coord.tick(2 * S, None, |_| Ok(true))?.swaps_committed, 1);
+    let mut drained = RouteDeltaBatch::default();
+    wave(6, 2);
+    observer.drain_deltas(&mut drained);
+    coord.tick(3 * S, Some(&drained), |_| Ok(true))?;
+    // One more is not drained yet when the watch time ends.
+    wave(6, 1);
+    coord.tick(6 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 3, 0));
+    Ok(())
+}
+
+#[test]
+fn waves_buffered_at_both_ends_of_a_swap_are_counted_exactly_once_when_they_are_drained() -> Result<()> {
+    const S: u64 = 1_000_000_000;
+    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
+    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
+    let wave = |expert_id, times: usize| {
+        let route = [cuteafd_transport::ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 }];
+        for _ in 0..times { observer.record_masked_wave(3, 1, &route, &[0]); }
+    };
+    let drain = || { let mut deltas = RouteDeltaBatch::default(); observer.drain_deltas(&mut deltas); deltas };
+    coord.policy_mut().set_decide_every_ns(100 * S);
+    finish_repack(&mut coord, S, 1)?;
+    let evict = coord.staging().states().iter().find_map(|slot| match slot {
+        StagingSlotState::Repacking { evict_expert, .. } => Some(*evict_expert),
+        _ => None,
+    }).expect("the swap is in its repack");
+    // Before the commit: 5 waves of the promoted and 4 of the evicted expert, still buffered.
+    wave(6, 5);
+    wave(evict as u32, 4);
+    assert_eq!(coord.tick(2 * S, None, |_| Ok(true))?.swaps_committed, 1);
+    // Within the watch time: 7 and 2, drained together with those from before.
+    wave(6, 7);
+    wave(evict as u32, 2);
+    coord.tick(3 * S, Some(&drain()), |_| Ok(true))?;
+    // Still within it, and buffered when it ends: 3 and 1.
+    wave(6, 3);
+    wave(evict as u32, 1);
+    coord.tick(6 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 10, 3));
+    // The drain that brings those in counts them for no swap again.
+    coord.tick(7 * S, Some(&drain()), |_| Ok(true))?;
+    coord.tick(20 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 10, 3));
+    Ok(())
+}
+
+#[test]
+fn pull_only_publishes_nothing_that_a_pin_had_held_back() -> Result<()> {
+    let mut coord = make_coordinator(1, 2)?;
+    finish_repack(&mut coord, 1_000, 1)?;
+    let (pin, _) = coord.begin_spec_round();
+    assert_eq!(coord.tick(2_000, None, |_| Ok(true))?.swaps_deferred, 1);
+    assert_eq!(coord.ready_commits().len(), 1);
+    let before = coord.master().global_epoch();
+    // As `pull`, without a new order of the same expert in this tick.
+    coord.set_controls(trace::Controls { order: false, ..trace::Controls::parse("pull").unwrap() });
+    coord.end_spec_round(pin)?;
+    assert_eq!(coord.tick(3_000, None, |_| Ok(true))?.swaps_committed, 0);
+    assert!(coord.ready_commits().is_empty());
+    assert_eq!(coord.master().global_epoch(), before, "the residency did not change");
+    // Its bundle is free again: the same swap runs through once publishing is allowed.
+    coord.set_controls(trace::Controls::default());
+    finish_repack(&mut coord, 4_000, 2)?;
+    assert_eq!(coord.tick(5_000, None, |_| Ok(true))?.swaps_committed, 1);
+    Ok(())
+}
+
+#[test]
+fn a_rate_spaces_orders_from_the_first_one_on() -> Result<()> {
+    const S: u64 = 1_000_000_000;
+    let mut coord = make_coordinator(1, 2)?;
+    coord.set_controls(trace::Controls::parse("run 1").unwrap());
+    let hot = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)]), (4, 1, vec![(6, 9)])], ..Default::default() };
+    assert_eq!(coord.tick(10 * S, Some(&hot), |_| Ok(true))?.swaps_requested, 1);
+    assert_eq!(coord.tick(10 * S + S / 50, None, |_| Ok(true))?.swaps_requested, 0, "only 20 ms later");
+    assert_eq!(coord.tick(11 * S, None, |_| Ok(true))?.swaps_requested, 1);
+    Ok(())
 }
 
 #[test]

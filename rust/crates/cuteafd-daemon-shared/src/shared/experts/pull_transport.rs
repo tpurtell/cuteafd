@@ -144,6 +144,8 @@ impl<'a> PullTransport<'a> {
 
     /// One atomic load, never blocks; `Closed` for a ticket that was given back.
     pub fn state(&self, ticket: Ticket) -> State { self.board.state(ticket) }
+    /// When a ticket in Complete, Cancelled or Failed got there; before [`Self::close`].
+    pub fn ended_ns(&self, ticket: Ticket) -> u64 { self.board.ended_ns(ticket) }
     /// Counts tickets that reached Complete, Cancelled or Failed.
     pub fn finished(&self) -> u64 { self.board.finished() }
     /// Any state; returns at once.

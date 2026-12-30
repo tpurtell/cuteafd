@@ -86,7 +86,11 @@ impl Trace {
         Self::open_path(path)
     }
 
-    fn open_path(path: &Path) -> io::Result<Self> {
+    /// Writes everything handed over so far and closes this file.
+    #[cfg(test)]
+    pub fn close_for_test(&self) -> io::Result<()> { self.0.shutdown() }
+
+    pub fn open_path(path: &Path) -> io::Result<Self> {
         let mut writers = WRITERS.get_or_init(Mutex::default).lock()
             .map_err(|_| io::Error::other("speculation trace registry poisoned"))?;
         // Identity also unifies symlinks and hard links. Only this worker writes.

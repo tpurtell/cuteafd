@@ -27,6 +27,10 @@ use std::sync::Arc;
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
 
+/// Time between two decisions about swaps. The engine thread makes them, mostly while the card is idle. At
+/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648).
+const DECIDE_EVERY_NS: u64 = 20_000_000;
+
 /// RAII owner for the CUDA ordering event ring so any error or unwind during [`OnlineStepDriver::start`]
 /// or driver teardown destroys every created CUDA event handle with zero leaks.
 struct StepEventRing<'a> {
@@ -82,6 +86,7 @@ pub struct OnlineStepDriver<'a> {
     round_pins: Vec<MapPinId>,
     delta_scratch: RouteDeltaBatch,
     last_log_ns: u64,
+    trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
 }
 
 impl<'a> OnlineStepDriver<'a> {
@@ -263,6 +268,7 @@ impl<'a> OnlineStepDriver<'a> {
         let policy_cfg = OnlinePolicyConfig {
             max_in_flight: online.sizing.staging_slots,
             max_swaps_per_step: online.sizing.staging_slots,
+            decide_every_ns: DECIDE_EVERY_NS,
             ..Default::default()
         };
         let coordinator = OnlineSwapCoordinator::new(
@@ -282,6 +288,7 @@ impl<'a> OnlineStepDriver<'a> {
         // validation error allocates zero CUDA events, and wrap the ring in `StepEventRing` RAII
         // so partial event-creation failures destroy all previously created handles automatically.
         let observer = Arc::new(WaveRouteObserver::new(swappable_layer_ids, num_experts)?);
+        let coordinator = coordinator.with_observer(Arc::clone(&observer));
         let step_events = StepEventRing::new(library, ring_depth)?;
         Ok(Some(Self {
             family_label,
@@ -300,6 +307,7 @@ impl<'a> OnlineStepDriver<'a> {
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
             last_log_ns: start_ns,
+            trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
     }
 
@@ -391,8 +399,22 @@ impl<'a> OnlineStepDriver<'a> {
 
     fn tick_inner(&mut self, allow_commit: bool) -> Result<TickSummary> {
         let now = now_ns();
-        self.observer.drain_deltas(&mut self.delta_scratch);
-        let deltas = &self.delta_scratch;
+        if let Some((trace, mode)) = &mut self.trace {
+            if let Some(controls) = mode.poll(now) {
+                self.coordinator.set_controls(controls);
+                let map: BTreeMap<_, _> = self.coordinator.master().layers()
+                    .map(|(&layer, state)| (layer, state.resident_experts())).collect();
+                trace.write(serde_json::json!({"type": "map", "ns": now, "layers": map}));
+            }
+            if self.coordinator.is_frozen() {
+                return Ok(TickSummary::default());
+            }
+        }
+        let read = now_ns();
+        let due = self.coordinator.decision_due(now);
+        if due { self.observer.drain_deltas(&mut self.delta_scratch); }
+        let drained = now_ns();
+        let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
         let step_events = &self.step_events;
         let active_step_events = &mut self.active_step_events;
@@ -411,11 +433,22 @@ impl<'a> OnlineStepDriver<'a> {
             Ok(done)
         };
         let summary = if allow_commit {
-            self.coordinator.tick(now, Some(deltas), poll_fence)?
+            self.coordinator.tick(now, deltas, poll_fence)?
         } else {
             self.coordinator
-                .pump_transfers(now, Some(deltas), poll_fence)?
+                .pump_transfers(now, deltas, poll_fence)?
         };
+        if summary.swaps_requested + summary.swaps_committed > 0 {
+            let t = self.coordinator.telemetry();
+            super::route_observer::CACHE_STATS.swaps(t.swaps_requested, t.swaps_committed);
+        }
+        if let Some((trace, _)) = &self.trace {
+            let (parts, us) = (self.coordinator.spent(), |ns: u64| ns as f64 * 1e-3);
+            trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(drained - read),
+                "fences": us(parts.fences), "observe": us(parts.observe), "commit": us(parts.commit), "repack": us(parts.repack),
+                "advance": us(parts.advance), "select": us(parts.select), "publish": allow_commit,
+                "committed": summary.swaps_committed, "requested": summary.swaps_requested}));
+        }
         let should_log = summary.slots_quarantined > 0
             || (summary.transport_down && self.last_log_ns == 0)
             || now.saturating_sub(self.last_log_ns) >= ONLINE_TELEMETRY_LOG_INTERVAL_NS;
@@ -428,6 +461,11 @@ impl<'a> OnlineStepDriver<'a> {
                 swaps_requested = t.swaps_requested,
                 swaps_committed = t.swaps_committed,
                 swaps_deferred_by_pin = t.swaps_deferred_by_pin,
+                swaps_matured = t.swaps_matured,
+                swap_hits_gained = t.swap_hits_gained,
+                swap_hits_lost = t.swap_hits_lost,
+                hysteresis = self.coordinator.policy().effective_hysteresis(),
+                hold_ms = self.coordinator.policy().effective_hold_ns() / 1_000_000,
                 ready_commits_pending = t.ready_commits_pending,
                 pull_failed_link = t.pull_failed_link,
                 pull_failed_starved = t.pull_failed_starved,
@@ -488,6 +526,7 @@ impl<'a> OnlineStepDriver<'a> {
                 oldest_slot
             }
         };
+        let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_lane_step(0, synced)?;
         if !changed.is_empty() {
@@ -532,6 +571,9 @@ impl<'a> OnlineStepDriver<'a> {
                 }
             }
             self.lane_synced_epoch = epoch;
+        }
+        if let (Some((trace, _)), Some(started)) = (&self.trace, started) {
+            trace.write(serde_json::json!({"type": "step", "ns": started, "us": (now_ns() - started) as f64 * 1e-3, "changed_layers": changed.len()}));
         }
         Ok((epoch, ring_slot))
     }
