@@ -792,15 +792,7 @@ impl<'a> Engine<'a> {
         if paired {
             ensure!(!sequences.is_empty() && self.draft.is_none(),
                 "Kimi private BMS needs input without a draft");
-            if speculative {
-                ensure!(!graphed && sequences.iter().all(|(p, ids)|
-                    ids.len() <= cuteafd_core::max_verify_drafts(p.len) + 1),
-                    "Kimi private BMS verify requires one eager open page per sequence");
-            } else if self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Decode {
-                ensure!(!graphed && sequences.len() <= geometry.decode_rows
-                    && sequences.iter().all(|(_, ids)| ids.len() == 1),
-                    "Kimi private BMS decode requires one eager token per sequence");
-            } else {
+            if self.execution.usage_phase.get() != cuteafd_ffi::expert_usage::UsagePhase::Decode {
                 ensure!(sequences.len() == 1, "Kimi private BMS prefill requires one sequence");
             }
         }
@@ -824,8 +816,7 @@ impl<'a> Engine<'a> {
         // Preflight singleton and packed decode alike. A multi-unit prefill
         // may exceed the row descriptor capacity and validates per unit.
         if paired && self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Decode {
-            super::device::validate_sequence_pages_with_limit(&metadata, geometry.decode_rows, geometry.slots,
-                geometry.max_context, geometry.decode_rows, pool)?;
+            super::bms::validate_decode(&metadata, &geometry, pool, speculative, graphed)?;
         }
         if let Some(draft) = &self.draft { draft.prepare_target()?; }
         let output = submit_scoped(|| self.require_live(), || self.shutdown(), |scope| {

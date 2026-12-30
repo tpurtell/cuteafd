@@ -1082,6 +1082,52 @@ mod tests {
                     cache.release(&family, &right.units)?;
                 }
 
+                // A singleton takes run_units. Reject the last two proposed
+                // rows on rank 1, then score their replacements through the
+                // page seal and read the sealed page on the very next step.
+                let mut plain = Vec::new();
+                for verify in [false, true] {
+                    engine.reset_cold_state()?;
+                    let mut p = cache.admit(&family, &tokens, 132, false, build)?.placement;
+                    engine.prefill_packed(&mut [(&mut p, &tokens[..124])], cache.pool(), &mut |_, _| Ok(Ok(())))?
+                        .pop().context("missing singleton prefill")??;
+                    if !verify {
+                        for row in tokens[124..129].chunks_exact(1) {
+                            let logits = backend.verify_device(&mut [(&mut p, row)], false, cache.pool())?
+                                .context("missing singleton decode")?;
+                            let bits = logits.to_host(engine.library())?.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                            plain.push((bits, family.live_digest(&p)?));
+                        }
+                    } else {
+                        let before = family.live_digest(&p)?;
+                        let proposal = [&tokens[124..126], &tokens[60..62]].concat();
+                        let logits = backend.verify_device(&mut [(&mut p, &proposal)], true, cache.pool())?
+                            .context("missing singleton verify")?;
+                        assert_eq!(logits.rows, 4);
+                        let kept = plain[..2].iter().flat_map(|(bits, _)| bits.iter().copied());
+                        assert!(logits.to_host(engine.library())?.into_iter().take(2 * logits.vocab)
+                            .map(f32::to_bits).eq(kept), "Kimi singleton verify changed accepted logits");
+                        assert_eq!(family.live_digest(&p)?, before);
+                        p.len += 2;
+                        backend.accept(&mut [Verified { placement: &mut p, seq: &mut DraftState::default(),
+                            start: 124, history: (), rows: &proposal, first_row: 0, kept: Some((2, 0)),
+                            finished: false, neural: false }], true)?;
+                        assert_eq!(family.live_digest(&p)?, plain[1].1);
+                        assert!(backend.score_device(&mut [(&mut p, &tokens[126..129])], cache.pool()).is_err());
+                        assert_eq!((p.len, p.state_len), (126, 126));
+                        for (span, expected) in [(126..128, 2..4), (128..129, 4..5)] {
+                            let logits = crate::shared::qwen::scheduler::score_appended(
+                                &backend, &mut p, &tokens[span], cache.pool())?.context("missing singleton scores")?;
+                            let reference = &plain[expected];
+                            assert!(logits.to_host(engine.library())?.into_iter().map(f32::to_bits)
+                                .eq(reference.iter().flat_map(|(bits, _)| bits.iter().copied())),
+                                "Kimi singleton scoring changed decode logits");
+                            assert_eq!(family.live_digest(&p)?, reference.last().unwrap().1);
+                        }
+                    }
+                    cache.release(&family, &p.units)?;
+                }
+
                 // Complete opposite parity pages together. Immediately read
                 // both via packed decode, without a digest, host copy or
                 // synchronization between acceptance and the peer gathers.
