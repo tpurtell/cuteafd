@@ -738,10 +738,24 @@ pub(super) fn pages_without_whole_layers(resolved: &Resolved, sparks: usize, onb
 
 /// The packages of `entries` whose programs the card can run; `whole` says whether it can hold whole layers. Compact
 /// layers are never paged, so without whole layers their `-ragged` exports are neither needed nor charged. A package with
-/// compact layers alone pages nothing and keeps its entry. The start's check, preload and admission all ask here.
+/// compact layers alone pages nothing and keeps its entry.
 pub(super) fn packages_on_card(entries: &[cuteafd_core::ExpertPackage], whole: bool) -> Vec<cuteafd_core::ExpertPackage> {
     let whole = whole || entries.iter().all(|entry| entry.ragged);
     entries.iter().filter(|entry| whole || !entry.ragged).cloned().collect()
+}
+
+/// The program packages the start checks and loads for the trunk's experts, before the admission places a layer.
+pub(super) fn trunk_packages_at_start(
+    cfg: &NemoChonkConfig,
+    catalog: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
+    package: &std::path::Path,
+    resolved: &Resolved,
+    sparks: usize,
+    onboard: OnboardSetting,
+) -> Vec<cuteafd_core::ExpertPackage> {
+    let sublayers: Vec<usize> = cfg.moe_blocks().iter().map(|&block| cfg.blocks[block].mixer_sublayer).collect();
+    let whole = !pages_without_whole_layers(resolved, sparks, onboard);
+    packages_on_card(&catalog.trunk_expert_packages(cfg, package, &sublayers), whole)
 }
 
 /// Loads the trunk's EXL3/FITQ expert programs on one card before any weight: those of every package in `entries` (with
@@ -1210,7 +1224,7 @@ pub(super) fn with_runtime<T>(
         .filter(|_| onboard_may_run)
         .map(|fitq2_cat| {
             let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
-            packages_on_card(&fitq2_cat.trunk_expert_packages(cfg, pkg, &trunk_sublayers), !partial_only_zero_pin)
+            trunk_packages_at_start(cfg, fitq2_cat, pkg, &resolved, peers.len(), args.rtx_expert_layers)
         });
     let mut fitq2_startup = if let Some(fitq2_cat) = fitq2_catalog.as_ref() {
         Some(plan_fitq2_routed_startup_packages(

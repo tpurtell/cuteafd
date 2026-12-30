@@ -4016,13 +4016,11 @@ mod tests {
         let error = load(true, false).err().expect("a compact layer without ragged programs");
         assert!(format!("{error:#}").contains("-ragged"), "{error:#}");
         // The start checks and loads the programs before it knows which layers the card gets. Returns what it loaded.
-        let trunk: Vec<usize> = cfg.moe_blocks().iter().map(|&block| cfg.blocks[block].mixer_sublayer).collect();
         let start = |boundary: &str, sparks: usize, onboard: OnboardSetting| -> Result<Vec<std::path::PathBuf>> {
             let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0", "--exl3-prefill", "rtx:int8", "--exl3-decode", "rtx:int8",
                 "--expert-swap-boundary", boundary])?.args;
             let resolved = options::resolve_for_checkpoint_view(&args, &cfg, &view, false, sparks, &catalog.routed_backend())?;
-            let whole = !startup::pages_without_whole_layers(&resolved, sparks, onboard);
-            let entries = startup::packages_on_card(&catalog.trunk_expert_packages(&cfg, &root, &trunk), whole);
+            let entries = startup::trunk_packages_at_start(&cfg, &catalog, &root, &resolved, sparks, onboard);
             let plan = startup::plan_fitq2_routed_startup_packages(&resolved, geometry, 1, Some(&entries), ROWS, None, false)?;
             let order = plan.trunk.context("trunk plan")?.0;
             let loaded = startup::preload_trunk_exl3(device, &root, Some((&entries, order)), 1, ROWS, geometry, &resolved)?;
