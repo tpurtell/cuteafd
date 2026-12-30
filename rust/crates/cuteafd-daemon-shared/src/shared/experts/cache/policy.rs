@@ -7,7 +7,7 @@
 //! - Multiplicative hysteresis margin (`1.35`) + minimum residency hold (`2.0s`), both raised by the
 //!   net-benefit throttle (up to `2.5` and `4.0s`) while matured swaps are not worth their transfer.
 //! - Per-layer fixed slot quota (`SLOT_ABI_VERSION = 1`, `<= 511` local slots/layer, zero
-//!   `b12x` / SparkInfer ABI changes) with exact planar `(fc1_marker, fc2_marker)` pool matching.
+//!   `b12x` / SparkInfer ABI changes) with exact planar code and slot width matching.
 //! - Strictly deterministic tie-breaking (`f64::total_cmp` + `(layer_id, expert_id)`).
 //! - Retry cooldown after transient `#1518` `Failed(Link)` / `Failed(Starved)` / `Failed(Stalled)`
 //!   so a single expert's failed pull leaves that expert on Spark for now without taking the
@@ -22,6 +22,26 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct ExpertCodePair {
     pub fc1_marker: u32,
     pub fc2_marker: u32,
+}
+
+/// Physical capacity in H128 blocks, after rounding in the staging planner.
+/// A full-width slot and a compact slot have different layouts even at equal width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WidthClass {
+    Uniform,
+    Compact(std::num::NonZeroUsize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SwapPoolKey {
+    pub codes: ExpertCodePair,
+    pub width_class: WidthClass,
+}
+
+impl ExpertCodePair {
+    pub fn uniform(self) -> SwapPoolKey {
+        SwapPoolKey { codes: self, width_class: WidthClass::Uniform }
+    }
 }
 
 /// Configuration for the Arm 3 adaptive per-layer hot-expert controller.
@@ -119,12 +139,10 @@ impl OnlinePolicyConfig {
 pub struct LayerPolicySpec {
     pub layer_id: usize,
     pub total_experts: usize,
-    /// Per-expert planar `(fc1_marker, fc2_marker)` for all `0..total_experts`.
-    pub expert_codes: Vec<ExpertCodePair>,
+    /// None excludes both fixed residents and ineligible cold sources from selection.
+    pub expert_pools: Vec<Option<SwapPoolKey>>,
     /// Sorted unique expert IDs currently resident on the card after initial `k_stage` unmap.
     pub initial_resident: Vec<usize>,
-    /// Planar `(fc1_marker, fc2_marker)` pairs that have swappable RTX pools allocated in this layer.
-    pub swappable_codes: BTreeSet<ExpertCodePair>,
 }
 
 /// One deterministic online swap candidate selected by [`AdaptivePerLayerPolicy`].
@@ -134,9 +152,16 @@ pub struct SwapDecision {
     pub promote_expert: usize,
     pub evict_expert: usize,
     pub codes: ExpertCodePair,
+    pub width_class: WidthClass,
     pub promote_score: f64,
     pub evict_score: f64,
     pub ratio: f64,
+}
+
+impl SwapDecision {
+    pub fn pool(&self) -> SwapPoolKey {
+        SwapPoolKey { codes: self.codes, width_class: self.width_class }
+    }
 }
 
 /// What one swap was worth over [`OnlinePolicyConfig::swap_eval_ns`]: the waves its promoted expert
@@ -169,8 +194,8 @@ struct ExpertTrack {
 
 struct LayerTrack {
     layer_id: usize,
-    /// Code pairs with a pool on the card, ascending.
-    pools: Vec<ExpertCodePair>,
+    /// Swap keys with a pool on the card, ascending.
+    pools: Vec<SwapPoolKey>,
     experts: Vec<ExpertTrack>,
     last_update_ns: u64,
     total_waves: u64,
@@ -196,10 +221,10 @@ impl AdaptivePerLayerPolicy {
         let mut layers = BTreeMap::new();
         for spec in specs {
             ensure!(
-                spec.total_experts > 0 && spec.expert_codes.len() == spec.total_experts,
-                "layer {} invalid expert_codes length {} != {}",
+                spec.total_experts > 0 && spec.expert_pools.len() == spec.total_experts,
+                "layer {} invalid expert_pools length {} != {}",
                 spec.layer_id,
-                spec.expert_codes.len(),
+                spec.expert_pools.len(),
                 spec.total_experts
             );
             ensure!(
@@ -214,10 +239,12 @@ impl AdaptivePerLayerPolicy {
                 ensure!(eid < spec.total_experts && !resident_flags[eid], "layer {} invalid/dup resident {eid}", spec.layer_id);
                 resident_flags[eid] = true;
             }
-            let pools: Vec<ExpertCodePair> = spec.swappable_codes.iter().copied().collect();
+            let mut pools: Vec<_> = spec.expert_pools.iter().flatten().copied().collect();
+            pools.sort_unstable();
+            pools.dedup();
             let experts = (0..spec.total_experts)
                 .map(|eid| ExpertTrack {
-                    pool: pools.binary_search(&spec.expert_codes[eid]).unwrap_or(usize::MAX),
+                    pool: spec.expert_pools[eid].map_or(usize::MAX, |key| pools.binary_search(&key).unwrap()),
                     appearances: 0,
                     ema_short: 0.0,
                     ema_long: 0.0,
@@ -364,17 +391,17 @@ impl AdaptivePerLayerPolicy {
     /// Select up to `budget` deterministic swaps across all swappable layers.
     ///
     /// Guarantees:
-    /// - Every candidate matches exact planar `(fc1_marker, fc2_marker)` pool compatibility.
+    /// - Every candidate matches exact code pair and width class.
     /// - Neither `promote_expert` nor `evict_expert` is currently `in_flight` or `retiring`.
     /// - `promote_expert` is outside retry cooldown and exceeds `evict_score * effective_hysteresis`.
     /// - `evict_expert` has been on the card for the effective hold time.
-    /// - At most one candidate per `(layer_id, codes)` per call so victims never collide.
+    /// - At most one candidate per `(layer_id, codes, width_class)` per call so victims never collide.
     /// - Strictly deterministic ordering via `f64::total_cmp` + `(layer_id, promote_expert, evict_expert)`.
     pub fn select_swaps(
         &self,
         now_ns: u64,
         budget: usize,
-        blocked_pools: &BTreeSet<(usize, ExpertCodePair)>,
+        blocked_pools: &BTreeSet<(usize, SwapPoolKey)>,
     ) -> Vec<SwapDecision> {
         self.choose_swaps(now_ns, budget, blocked_pools).0
     }
@@ -384,7 +411,7 @@ impl AdaptivePerLayerPolicy {
         &self,
         now_ns: u64,
         budget: usize,
-        blocked_pools: &BTreeSet<(usize, ExpertCodePair)>,
+        blocked_pools: &BTreeSet<(usize, SwapPoolKey)>,
     ) -> (Vec<SwapDecision>, usize) {
         let limit = budget.min(self.config.max_swaps_per_step);
         if limit == 0 {
@@ -425,7 +452,7 @@ impl AdaptivePerLayerPolicy {
                     }
                 }
             }
-            for (&codes, pool) in layer.pools.iter().zip(&pools) {
+            for (&SwapPoolKey { codes, width_class }, pool) in layer.pools.iter().zip(&pools) {
                 let (Some((promote_expert, promote_score)), Some((evict_expert, evict_score))) = *pool else { continue };
                 let passes = if evict_score <= 0.0 {
                     promote_score >= min_cold
@@ -435,7 +462,7 @@ impl AdaptivePerLayerPolicy {
                 if passes {
                     let ratio = if evict_score <= 0.0 { f64::INFINITY } else { promote_score / evict_score };
                     candidates.push(SwapDecision {
-                        layer_id, promote_expert, evict_expert, codes, promote_score, evict_score, ratio,
+                        layer_id, promote_expert, evict_expert, codes, width_class, promote_score, evict_score, ratio,
                     });
                 }
             }
@@ -453,7 +480,7 @@ impl AdaptivePerLayerPolicy {
                 .then_with(|| a.promote_expert.cmp(&b.promote_expert))
                 .then_with(|| a.evict_expert.cmp(&b.evict_expert))
         });
-        let blocked = |d: &SwapDecision| blocked_pools.contains(&(d.layer_id, d.codes));
+        let blocked = |d: &SwapDecision| blocked_pools.contains(&(d.layer_id, d.pool()));
         let stalled = candidates.iter().take(limit).filter(|d| blocked(d)).count();
         candidates.retain(|d| !blocked(d));
         candidates.truncate(limit);
@@ -588,8 +615,8 @@ mod value_tests {
 
     fn policy(config: OnlinePolicyConfig, experts: usize, resident: usize) -> AdaptivePerLayerPolicy {
         let codes = ExpertCodePair { fc1_marker: 4, fc2_marker: 4 };
-        let spec = LayerPolicySpec { layer_id: 0, total_experts: experts, expert_codes: vec![codes; experts],
-            initial_resident: (0..resident).collect(), swappable_codes: [codes].into() };
+        let spec = LayerPolicySpec { layer_id: 0, total_experts: experts, expert_pools: vec![Some(codes.uniform()); experts],
+            initial_resident: (0..resident).collect() };
         AdaptivePerLayerPolicy::new(config, &[spec], 0).unwrap()
     }
 
@@ -646,8 +673,8 @@ mod value_tests {
     fn selection_microseconds() {
         for pairs in [1u32, 4, 9, 16] {
             let codes: Vec<_> = (0..512u32).map(|e| ExpertCodePair { fc1_marker: e % pairs, fc2_marker: 0 }).collect();
-            let specs: Vec<_> = (0..36).map(|layer_id| LayerPolicySpec { layer_id, total_experts: 512, expert_codes: codes.clone(),
-                initial_resident: (0..212).collect(), swappable_codes: codes.iter().copied().collect() }).collect();
+            let specs: Vec<_> = (0..36).map(|layer_id| LayerPolicySpec { layer_id, total_experts: 512, expert_pools: codes.iter().map(|c| Some(c.uniform())).collect(),
+                initial_resident: (0..212).collect() }).collect();
             let mut p = AdaptivePerLayerPolicy::new(OnlinePolicyConfig::default(), &specs, 0).unwrap();
             for layer in 0..36 { p.observe_layer(layer, S, 1, &(0..512).map(|e| (e, 1 + (e as u64 * 7) % 13)).collect::<Vec<_>>()); }
             let start = std::time::Instant::now();
