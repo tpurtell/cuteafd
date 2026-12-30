@@ -267,7 +267,9 @@ mod retirement_tests {
         let verify = v41_code.split_once("fn push_verify_rows(").expect("push_verify_rows").1
             .split_once("\n}").unwrap().0;
         assert!(verify.contains("batch.push_sequence_with_stop("), "v41 missing selection-time stop policy");
-        assert!(v41_code.contains("verify_dspark_greedy_policy("), "v41 missing verify_dspark_greedy_policy");
+        assert!(v41_code.contains("settle_verification(inputs,") && v41_code.contains("policy: request.job.stop_policy()"),
+            "v41 must settle with the request stop policy");
+        assert!(include_str!("qwen/scheduler.rs").contains("verify_dspark_greedy_policy("));
         assert!(!v41_code.contains("verify_dspark_greedy("), "v41 still has bare verify_dspark_greedy(");
     }
 }

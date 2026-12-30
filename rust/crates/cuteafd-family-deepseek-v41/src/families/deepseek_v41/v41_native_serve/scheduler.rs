@@ -16,7 +16,8 @@ use crate::families::deepseek_v41::v41_requests::RequestBatch;
 use super::prefix::{draft_id, keyed, ImageKeys, V41Cache as PrefixCache, SnapshotKind};
 use super::console;
 use crate::shared::loop_abort::LoopAbort;
-use crate::shared::qwen::scheduler::{plan_verification, Prompt, RoundSamplingPath, VerifyBackend, VerifyExecution, VerifyMember};
+use crate::shared::qwen::scheduler::{plan_verification, settle_verification, CommitPlan, SelectedMember, VerifiedMember,
+    Prompt, RoundSamplingPath, VerifyBackend, VerifyExecution, VerifyMember};
 use crate::shared::serve::lanes;
 use crate::shared::token_io::{RowSelect, SelectBatch, TracedSelectBatch};
 
@@ -3045,10 +3046,7 @@ pub fn frontier_retain(round: Option<&SamplingRound>,
 }
 
 struct CommitDecision {
-    accepted_drafts: u32,
-    emitted: usize,
-    accepted: Vec<u32>,
-    emissions: Vec<Vec<u32>>,
+    plan: CommitPlan,
     next_after_commit: Vec<Option<RetainedScores>>,
     /// Finishing frontier rows that need the one-row device D2H: retention is
     /// enabled and the row is not already on the host.
@@ -3173,6 +3171,7 @@ fn record_verification_rows_len(probe: &cuteafd_api::openai::probe::Probe,
 /// Per-member selection and verification inside [`prepare_commit_lane`].
 /// Separated so CPU tests can drive the exact production selection + stop-policy
 /// verification path with drafts ON vs drafts OFF.
+#[cfg(test)]
 fn verify_commit_member<'r>(
     request: &Active<'_>,
     input: &[u32],
@@ -3184,6 +3183,7 @@ fn verify_commit_member<'r>(
     Ok((selected, decision))
 }
 
+#[cfg(test)]
 fn verify_commit_member_traced<'r>(
     request: &Active<'_>,
     input: &[u32],
@@ -3192,7 +3192,19 @@ fn verify_commit_member_traced<'r>(
     round: Option<&'r SamplingRound>,
     want_forced_trace: bool,
 ) -> Result<(std::borrow::Cow<'r, [u32]>, cuteafd_core::GreedyVerification, bool, Vec<Option<u32>>)> {
-    let policy = request.job.stop_policy();
+    let (member, all_none, forced) = select_commit_member(request, input, next, offset, round, want_forced_trace)?;
+    let decision = member.verify(input, Some(1), VOCAB)?;
+    Ok((member.tokens, decision, all_none, forced))
+}
+
+fn select_commit_member<'r>(
+    request: &Active<'_>,
+    input: &[u32],
+    next: &'r ScoreRows,
+    offset: usize,
+    round: Option<&'r SamplingRound>,
+    want_forced_trace: bool,
+) -> Result<(SelectedMember<'r>, bool, Vec<Option<u32>>)> {
     let mut all_masks_none = true;
     let mut forced_tokens = Vec::new();
     let selected = select_routed(next, round, offset, offset, input.len(), || {
@@ -3212,17 +3224,8 @@ fn verify_commit_member_traced<'r>(
             }
         }).collect()
     })?;
-    let decision = cuteafd_core::verify_dspark_greedy_policy(
-        input,
-        &selected,
-        Some(1),
-        request.job.max_tokens - request.generated,
-        VOCAB,
-        request.generated,
-        policy,
-    )
-    .map_err(anyhow::Error::msg)?;
-    Ok((selected, decision, all_masks_none, forced_tokens))
+    Ok((SelectedMember { tokens: selected, generated: request.generated, max_tokens: request.job.max_tokens,
+        policy: request.job.stop_policy() }, all_masks_none, forced_tokens))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3231,11 +3234,7 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     next: &ScoreRows, draft: Option<&DraftRuntime<'_, 'a, C>>, verify_us: u64,
     round: Option<&SamplingRound>, retain_enabled: bool, want_forced_trace: bool,
 ) -> Result<CommitDecision> {
-    let mut accepted_drafts = 0u32;
-    let mut emitted = 0usize;
-    let mut offset = 0;
-    let mut accepted = Vec::new();
-    let mut emissions = Vec::new();
+    ensure!(members.len() == inputs.len(), "verification member count differs");
     let mut next_after_commit = Vec::new();
     let mut frontier_downloads = Vec::new();
     let mut frontier_packed = Vec::new();
@@ -3246,29 +3245,19 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     } else {
         Vec::new()
     };
-    for (&slot, input) in members.iter().zip(inputs) {
+    let plan = settle_verification(inputs, next.best.len(), Some(1), VOCAB, |member, offset| {
+        let request = active[members[member]].as_ref().unwrap();
+        let (selected, all_none, forced) =
+            select_commit_member(request, &inputs[member], next, offset, round, want_forced_trace)?;
+        raw_all_masks_none.push(all_none);
+        if want_forced_trace { raw_forced_tokens.push(forced); }
+        Ok(selected)
+    }, |VerifiedMember { member, offset, frontier, selected, decision }| {
+        let slot = members[member];
+        let input = &inputs[member];
         let request = active[slot].as_ref().unwrap();
         let params = request.job.sampling;
-        // Stochastic requests select a target sample per row. Reusing the same
-        // greedy verifier turns "draft equals target argmax" into the exact
-        // sample-and-match rule: a draft is accepted while it equals the target
-        // sample, and the first mismatch emits the target sample. The emitted
-        // token is always the target draw, so speculation cannot bias p.
-        //
-        // Chunk 4a: the source is per **row**, not per round. A device row (any
-        // route, greedy or stochastic) consumes the id the device published; a
-        // fallback row consumes the id `resolve_fallback_rows` re-sampled from
-        // its downloaded logits. The closure below is consulted only for a row
-        // with no device route at all (a whole-round CPU path), so the
-        // device-selection property stays testable rather than incidental.
         let policy = request.job.stop_policy();
-        let (selected, decision, member_all_none, member_forced) =
-            verify_commit_member_traced(request, input, next, offset, round, want_forced_trace)?;
-        raw_all_masks_none.push(member_all_none);
-        if want_forced_trace {
-            raw_forced_tokens.push(member_forced);
-        }
-        let selected: &[u32] = &selected;
         if tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG) {
             let top_two = (offset..offset + input.len())
                 .map(|row| next.top_two(row)).collect::<Result<Vec<_>>>()?;
@@ -3308,12 +3297,7 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         if request.job.probe.is_some() {
             pending_probes.push((slot, decision.emitted.len(), offset));
         }
-        accepted_drafts += decision.accepted_inputs - 1;
-        emitted += decision.emitted.len();
-        let finishing = decision.eos
-            || decision.length_limit
-            || request.generated + decision.emitted.len() >= request.job.max_tokens;
-        let frontier = offset + decision.accepted_inputs as usize - 1;
+        let finishing = decision.eos || decision.length_limit;
         // Chunk-4b retention gate. Retention is the only reader of a finishing
         // frontier row, so the one-row D2H is scheduled only when a snapshot will
         // actually store it. `whole_batch_has_logits` (a CPU round or a traced
@@ -3324,7 +3308,6 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         let action = frontier_download(next.has_full_logits(),
             next.has_row_logits(frontier), retain_enabled, finishing,
             !request.job.events.is_closed());
-        let member = next_after_commit.len();
         match action {
             FrontierDownload::Skip => {
                 if finishing && !next.has_full_logits() && !next.has_row_logits(frontier) {
@@ -3367,8 +3350,8 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
                 next_after_commit.push(None);
             }
         }
-        offset += input.len(); accepted.push(decision.accepted_inputs); emissions.push(decision.emitted);
-    }
+        Ok(())
+    })?;
     // Record probe rows only after every member has passed verification and
     // frontier-mask preparation, so a later member's `RequestFailure` retry
     // never records earlier members' probe rows twice.
@@ -3378,20 +3361,20 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
             record_verification_rows_len(probe, emitted_len, request.generated, request.tokens.len(), next, row_offset)?;
         }
     }
-    Ok(CommitDecision { accepted_drafts, emitted, accepted, emissions, next_after_commit,
+    Ok(CommitDecision { plan, next_after_commit,
         frontier_downloads, frontier_packed, raw_all_masks_none, raw_forced_tokens })
 }
 fn publish_commit_lane<'a>(active: &mut [Option<Active<'a>>],
     members: &[usize], owned_batch: &mut Option<RequestBatch>, decision: CommitDecision,
 ) -> Result<(u32, usize, Vec<Vec<u32>>, Vec<u32>, Vec<bool>, Vec<Vec<Option<u32>>>)> {
-    let CommitDecision { accepted_drafts, emitted, accepted, emissions, next_after_commit, frontier_downloads, frontier_packed, raw_all_masks_none, raw_forced_tokens } = decision;
+    let CommitDecision { plan, next_after_commit, frontier_downloads, frontier_packed, raw_all_masks_none, raw_forced_tokens } = decision;
     ensure!(frontier_downloads.is_empty(), "retained frontier downloads are incomplete");
     ensure!(frontier_packed.is_empty(), "retained packed frontier is incomplete");
     *owned_batch = None;
     for (&slot, next_token) in members.iter().zip(next_after_commit) {
         active[slot].as_mut().unwrap().next_after_commit = next_token;
     }
-    Ok((accepted_drafts, emitted, emissions, accepted, raw_all_masks_none, raw_forced_tokens))
+    Ok((plan.accepted_drafts, plan.emitted, plan.emissions, plan.accepted, raw_all_masks_none, raw_forced_tokens))
 }
 /// Feed a completed lane round's routes, layer timings and acceptance to the
 /// length policy. `started` is the round's draft start.
@@ -3528,8 +3511,8 @@ fn commit_lane<'w, 'a>(lib: &'a NativeLibrary, lane: usize,
                 next.retain_recorded_from_device(output.logits, output.stream, row)?,
         });
     }
-    if let Some(draft) = draft.as_deref_mut() { draft.commit_batch(pass, requests, batch, &decision.accepted, Step::Decode)?; }
-    else { pass.commit(requests, batch, &decision.accepted)?; }
+    if let Some(draft) = draft.as_deref_mut() { draft.commit_batch(pass, requests, batch, &decision.plan.accepted, Step::Decode)?; }
+    else { pass.commit(requests, batch, &decision.plan.accepted)?; }
     publish_commit_lane(active, members, owned_batch, decision)
 }
 
@@ -4558,7 +4541,8 @@ mod sampling_tests {
             (serial, "requests", "draft.propose(", "SerialVerify"),
             (independent, "requests.borrow()", "draft.poll_propose(", "IndependentVerify"),
         ] {
-            let body = source.split_once("\n}").unwrap().0;
+            let end = if target == "SerialVerify" { "fn sample_target_rows(" } else { "async fn retire<" };
+            let body = source.split_once(end).unwrap().0;
             let hint = format!("let backend = V41Verify::new(|batch| {bank}.prefetch_decode(lane, lane_rows, batch))");
             let execute = format!("terminal.execute({target}");
             let mut rest = body;
@@ -5777,26 +5761,59 @@ mod loop_abort_tests {
         assert_eq!(req2_reason, Some(InferenceFinishReason::Stop));
     }
 
+    fn make_scores(rows: &[Vec<f32>]) -> ScoreRows {
+        let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
+        for row in rows {
+            for &v in row {
+                bytes.extend_from_slice(&v.to_ne_bytes());
+            }
+        }
+        ScoreRows::new(VOCAB, bytes).unwrap()
+    }
+    fn make_row(top: usize) -> Vec<f32> {
+        let mut logits = vec![-10.0f32; VOCAB];
+        logits[top] = 6.0;
+        logits[(top + 1) % VOCAB] = 5.0;
+        logits
+    }
+
+    #[test]
+    fn v41_settlement_keeps_exact_rows_and_frontiers_in_lane_order() -> Result<()> {
+        let dir = byte_tokenizer();
+        let (mut stop, _stop_rx) = active(&dir, 8, shipped());
+        let (mut miss, _miss_rx) = active(&dir, 8, shipped());
+        let (mut bonus, _bonus_rx) = active_with_stop(&dir, 8, true, 0, shipped());
+        stop.emit(&[65])?;
+        miss.emit(&[68])?;
+        bonus.emit(&[71])?;
+        let mut slots = [Some(miss), Some(bonus), Some(stop)];
+        let members = [2, 0, 1];
+        let inputs = [vec![65, 66, 1], vec![68, 69, 70], vec![71, 1]];
+        // EOS is a matched input in both outer members. Only the first stops.
+        // The middle member rejects both draft rows after its correction.
+        let scores = make_scores(&[66, 1, 67, 72, 73, 74, 1, 75].map(make_row));
+        let prepare = |scores: &ScoreRows| prepare_commit_lane(0, None, &slots, &members, &inputs, scores,
+            None::<&DraftRuntime<'_, 'static>>, 0, None, true, true);
+        let short = ScoreRows::from_greedy(VOCAB, vec![(66, 1.0)])?;
+        assert!(prepare(&short).is_err());
+        let decision = prepare(&scores)?;
+        assert!(slots.iter().flatten().all(|r| r.next_after_commit.is_none() && r.generated == 1));
+        let (accepted, emitted, emissions, kept, masks, forced) =
+            publish_commit_lane(&mut slots, &members, &mut None, decision)?;
+        assert_eq!((accepted, emitted), (3, 5));
+        assert_eq!(kept, [3, 1, 2]);
+        assert_eq!(emissions, [vec![66, 1], vec![72], vec![1, 75]]);
+        assert_eq!(masks, [true; 3]);
+        assert_eq!(forced.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 2]);
+        assert_eq!(slots[2].as_ref().unwrap().next_after_commit.as_ref().unwrap().select(None)?, 67);
+        assert!(slots[..2].iter().flatten().all(|r| r.next_after_commit.is_none()));
+        Ok(())
+    }
+
     #[test]
     fn v41_prepare_commit_lane_records_probe_rows_once_after_member_failure_retry() {
         use cuteafd_api::openai::probe::{Probe, ProbeSpec};
         let dir = byte_tokenizer();
-        let make_scores = |rows: &[Vec<f32>]| -> ScoreRows {
-            let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
-            for row in rows {
-                for &v in row {
-                    bytes.extend_from_slice(&v.to_ne_bytes());
-                }
-            }
-            ScoreRows::new(VOCAB, bytes).unwrap()
-        };
-        let make_row = |top: usize| -> Vec<f32> {
-            let mut logits = vec![-10.0f32; VOCAB];
-            logits[top] = 6.0;
-            logits[(top + 1) % VOCAB] = 5.0;
-            logits
-        };
-
         let probe0 = Probe::new(ProbeSpec { record_rows: 4, ..Default::default() });
         let (mut req0, _rx0) = active_with_stop(&dir, 8, false, 0, shipped());
         req0.ticket = console::Ticket::new(301, 0, None);
@@ -5875,7 +5892,7 @@ mod loop_abort_tests {
             false,
         )
         .unwrap();
-        assert_eq!(decision.emissions, vec![vec![66]]);
+        assert_eq!(decision.plan.emissions, vec![vec![66]]);
         let recorded = probe0.record();
         assert_eq!(
             recorded.rows.len(),

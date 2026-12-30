@@ -5103,6 +5103,66 @@ impl<T> VerifyTerminal<T> {
     }
 }
 
+/// Target draws for one anchored sequence. Sampled and greedy rows use
+/// the same exact-match rule. A correction or bonus is the next anchor,
+/// never a row to publish to the target or drafter cache.
+pub struct SelectedMember<'r> {
+    pub tokens: std::borrow::Cow<'r, [u32]>,
+    pub generated: usize,
+    pub max_tokens: usize,
+    pub policy: cuteafd_core::StopPolicy,
+}
+
+impl SelectedMember<'_> {
+    pub fn verify(&self, input: &[u32], eos: Option<u32>, vocab: usize) -> Result<cuteafd_core::GreedyVerification> {
+        cuteafd_core::verify_dspark_greedy_policy(input, &self.tokens, eos,
+            self.max_tokens.saturating_sub(self.generated), vocab, self.generated, self.policy)
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+/// A terminal draft can add a committed input without another emission.
+/// Keep both counts in lane order until the native commit drains.
+pub struct CommitPlan {
+    pub accepted_drafts: u32,
+    pub emitted: usize,
+    pub accepted: Vec<u32>,
+    pub emissions: Vec<Vec<u32>>,
+}
+
+pub struct VerifiedMember<'r> {
+    pub member: usize,
+    pub offset: usize,
+    pub frontier: usize,
+    pub selected: &'r [u32],
+    pub decision: &'r cuteafd_core::GreedyVerification,
+}
+
+/// Settle the flattened target rows in request order. Stage each frontier
+/// immediately after selection to preserve first-error ordering. Probes,
+/// device commits and emission must wait for the complete plan.
+pub fn settle_verification<'r>(inputs: &[Vec<u32>], rows: usize, eos: Option<u32>, vocab: usize,
+    mut select: impl FnMut(usize, usize) -> Result<SelectedMember<'r>>,
+    mut stage: impl FnMut(VerifiedMember<'_>) -> Result<()>,
+) -> Result<CommitPlan> {
+    anyhow::ensure!(inputs.iter().map(Vec::len).sum::<usize>() == rows, "verification score extent differs");
+    let mut plan = CommitPlan { accepted_drafts: 0, emitted: 0,
+        accepted: Vec::with_capacity(inputs.len()), emissions: Vec::with_capacity(inputs.len()) };
+    let mut offset = 0;
+    for (member, input) in inputs.iter().enumerate() {
+        let selected = select(member, offset)?;
+        let decision = selected.verify(input, eos, vocab)?;
+        let frontier = offset + decision.accepted_inputs as usize - 1;
+        stage(VerifiedMember { member, offset, frontier, selected: &selected.tokens, decision: &decision })?;
+        plan.accepted_drafts += decision.accepted_inputs - 1;
+        plan.emitted += decision.emitted.len();
+        plan.accepted.push(decision.accepted_inputs);
+        plan.emissions.push(decision.emitted);
+        offset += input.len();
+    }
+    Ok(plan)
+}
+
 /// Facts needed between the neural pass and target execution. The history
 /// ends at the emitted anchor. The mutable proposals contain drafts only.
 pub struct VerifyMember<'r, 'c> {
