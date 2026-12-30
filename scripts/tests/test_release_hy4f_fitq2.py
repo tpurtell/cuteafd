@@ -79,25 +79,32 @@ def test_every_named_config_wants_every_program_of_its_experts(release, offline,
         if sparks:
             roles["expert"] = [f"tp{sparks}-rank{rank}" for rank in range(sparks)]
         assert bool(entry["spark_count"]) == ("expert" in roles) and entry["spark_experts"] == ([item] if sparks else [])
+        assert entry["fitq2_vision_group"] == "fitq2_hy4f"
+        vision_symbols = set(entry["fitq2_vision_symbols"])
+        assert len(vision_symbols) == 3
         for role, layouts in roles.items():
             # The dense programs have their own tests (test_fitq_a8_decode_defaults.py).
             alone = {**entry, "programs": []}
             alone.pop("fitq_dense_int8_decode")
             root = tmp_path / f"{number}-{role}"
             _package(root, item, contract, role, layouts)
-            release.check_inventory(root, role, [alone], symbols=set())
+            release.check_inventory(root, role, [alone], symbols=vision_symbols)
+            # Missing any single fitq2_hy4f vision AOT symbol is refused on both coordinator and Spark.
+            for sym in sorted(vision_symbols):
+                with pytest.raises(ValueError, match=rf"entry {config} .*{re.escape(sym)}"):
+                    release.check_inventory(root, role, [alone], symbols=vision_symbols - {sym})
             for layout in layouts:
                 for program in contract["programs"][role]:
                     seen.add((role, program))
                     _package(root, item, contract, role, layouts, without=f"{layout}/{program}")
                     with pytest.raises(ValueError, match=rf"entry {config} .*{layout}/{program}\b"):
-                        release.check_inventory(root, role, [alone], symbols=set())
+                        release.check_inventory(root, role, [alone], symbols=vision_symbols)
             path, manifest = _package(root, item, contract, role, layouts)
 
             def refused(match, **broken):
                 path.write_text(json.dumps({**manifest, **broken}))
                 with pytest.raises(ValueError, match=rf"entry {config} .*{match}"):
-                    release.check_inventory(root, role, [alone], symbols=set())
+                    release.check_inventory(root, role, [alone], symbols=vision_symbols)
 
             # GLM Flash has the same class: the same codes and program names.
             refused("wrong FITQ 2.0 slot geometry", geometry="glmf")
@@ -113,7 +120,7 @@ def test_every_named_config_wants_every_program_of_its_experts(release, offline,
                         {**v, **edit} if v["directory"] == name else v for v in manifest["variants"]])
             refused("wrong FITQ 2.0 slot ABI", variants=[{**v, "fitq_abi": 0} for v in manifest["variants"]])
             path.write_text(json.dumps(manifest))
-            release.check_inventory(root, role, [alone], symbols=set())
+            release.check_inventory(root, role, [alone], symbols=vision_symbols)
     # Decode and prefill, each in 16 bits and INT8, on both roles (#1246).
     programs = {f"m{rows}" for rows in release.EXL3_CAPACITIES} | {f"m{rows}-a8" for rows in release.EXL3_CAPACITIES if rows > 128}
     programs |= {f"m{rows}-a8-decode" for rows in release.FITQ_ROUTED_A8_DECODE_CAPACITIES}

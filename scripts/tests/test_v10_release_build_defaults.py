@@ -1,7 +1,9 @@
-"""#1625: v10 release build defaults (FITQ_RAGGED, FITQ_DENSE_CODES) and V4.1 FITQ 2.0 target-only roster."""
+"""#1625: v10 release build defaults (FITQ_RAGGED, FITQ_DENSE_CODES, FITQ2_VISION_AOT) and V4.1 FITQ 2.0 target-only roster."""
 from __future__ import annotations
 
 import base64
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,11 +20,30 @@ from hermetic_env import minimal_env  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 BUILD_SH = ROOT / "build.sh"
 BUILD_RELEASE_ARTIFACTS = ROOT / "scripts/build/build-release-artifacts.sh"
+RELEASE_SCOPE = ROOT / "scripts/build/release-scope.py"
 V10_MATRIX = ROOT / "scripts/bench/release-smoke-v10.json"
 V7_MATRIX = ROOT / "scripts/bench/release-smoke-v7.json"
 
 NEMOCHONK_FLASH_FITQ_X = (
     "nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
+HY4F_FITQ_X = (
+    "hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
+GLM54_FITQ_X = (
+    "glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
+LING33_FITQ_X = (
+    "ling33_clamp10:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    "4q3k4p5q3k5q3k5p5q4k6-fitq;"
+    "ling33_unclamped:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
+V41_FITQ_X = (
+    "v41:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq"
 )
 ALL_FITQ_DENSE_CODES = (
@@ -623,6 +644,561 @@ def test_cmake_accepts_resolved_release_fitq_flags_for_nemo_and_narrow_scopes(tm
     )
     assert r_narrow.returncode == 0, r_narrow.stderr
     assert (b_narrow / "out.txt").read_text(encoding="utf-8") == "ragged=\ndense=\n"
+
+
+def test_build_sh_dry_run_fitq2_vision_aot_defaults_and_overrides(tmp_path: Path) -> None:
+    """#1625 R2: build.sh defaults CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON for Hy4/GLM-5.4/Ling-3.3 FITQ2 scopes."""
+    offline_env = {
+        "HF_HOME": str(tmp_path / "empty-hf"),
+        "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "empty-ns"),
+        "HF_HUB_OFFLINE": "1",
+    }
+    # 1. Card scopes with native/fq6 FITQ2 vision towers default ON offline.
+    for scope in (
+        "hy4.1-flash-fitq2-4bpw-min",
+        "hy4.1-flash-fitq2-4bpw-max",
+        "glm54-fitq2-3.25bpw-min",
+        "ling33-fitq2-4bpw-min",
+        "ling33-fitq2-2bpw-max",
+    ):
+        res = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope=scope,
+            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None},
+        )
+        assert res.returncode == 0, f"{scope}: {res.stderr}"
+        assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "ON", scope
+        assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", scope
+
+    # 2. Explicit scope with each FITQ2 vision family defaults ON; explicit OFF and "" both opt out to OFF.
+    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X):
+        res_on = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope="explicit",
+            extra_env={"CUTEAFD_RELEASE_EXPERT_FAMILIES": experts, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None},
+        )
+        assert res_on.returncode == 0, res_on.stderr
+        assert _extract_exported_var(res_on.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", experts
+
+        for optout in ("OFF", ""):
+            res_off = _run_build_dry_run(
+                tmp_path,
+                matrix=V10_MATRIX,
+                scope="explicit",
+                extra_env={"CUTEAFD_RELEASE_EXPERT_FAMILIES": experts, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": optout},
+            )
+            assert res_off.returncode == 0, res_off.stderr
+            assert _extract_exported_var(res_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", (experts, optout)
+
+    # 3. Explicit OFF and "" also override a real v10 Hy4.1-flash card scope.
+    for optout in ("OFF", ""):
+        res_card_off = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope="hy4.1-flash-fitq2-4bpw-min",
+            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": optout},
+        )
+        assert res_card_off.returncode == 0, res_card_off.stderr
+        assert _extract_exported_var(res_card_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", optout
+
+    # 4. Narrowed scopes without Hy4/GLM-5.4/Ling-3.3 FITQ2 experts default OFF, while explicit ON opts in.
+    for scope, extra in (
+        ("lfm3-1.7b-nvfp4-min", {}),
+        ("nemochonk-flash-mxfp4-min", {}),
+        ("nemochonk-flash-fitq2-3.4bpw-no-zeros-min", {}),
+        ("qwen4-35b-a3b-fitq2-k3-cal-v5-min", {}),
+        ("explicit", {"CUTEAFD_RELEASE_EXPERT_FAMILIES": "hy4:exl3-k45-mul1;glmf:exl3-k34;v41:exl3-k2p53-mul1"}),
+    ):
+        res_narrow = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope=scope,
+            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None, **extra},
+        )
+        assert res_narrow.returncode == 0, f"{scope}: {res_narrow.stderr}"
+        assert _extract_exported_var(res_narrow.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", scope
+
+    res_force_on = _run_build_dry_run(
+        tmp_path,
+        matrix=V10_MATRIX,
+        scope="lfm3-1.7b-nvfp4-min",
+        extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": "ON"},
+    )
+    assert res_force_on.returncode == 0, res_force_on.stderr
+    assert _extract_exported_var(res_force_on.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
+
+    # 5. CUTEAFD_RELEASE_VISION_ATTENTION_AOT=OFF disables default FITQ2_VISION_AOT cleanly,
+    #    and refuses explicit FITQ2_VISION_AOT=ON fail-closed.
+    res_vis_off = _run_build_dry_run(
+        tmp_path,
+        matrix=V10_MATRIX,
+        scope="hy4.1-flash-fitq2-4bpw-min",
+        extra_env={**offline_env, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": "OFF", "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None},
+    )
+    assert res_vis_off.returncode == 0, res_vis_off.stderr
+    assert _extract_exported_var(res_vis_off.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "OFF"
+    assert _extract_exported_var(res_vis_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF"
+
+    res_conflict = _run_build_dry_run(
+        tmp_path,
+        matrix=V10_MATRIX,
+        scope="hy4.1-flash-fitq2-4bpw-min",
+        extra_env={**offline_env, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": "OFF", "CUTEAFD_RELEASE_FITQ2_VISION_AOT": "ON"},
+    )
+    assert res_conflict.returncode == 2
+    assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON requires CUTEAFD_RELEASE_VISION_ATTENTION_AOT=ON" in res_conflict.stderr
+
+    # 6. Invalid values fail closed.
+    for bad in ("YES", "1", "true", "bogus"):
+        res_bad = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope="lfm3-1.7b-nvfp4-min",
+            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": bad},
+        )
+        assert res_bad.returncode == 2, f"expected refusal for {bad!r}, got rc={res_bad.returncode}"
+        assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT" in res_bad.stderr, bad
+
+    # 7. Complete v10 release dry-run (`scope=all`) defaults FITQ2_VISION_AOT=ON when snapshots are mounted.
+    v41_snap = (
+        Path("/mnt/sparknest/hf-home/hub")
+        / "models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw"
+        / "snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1"
+    )
+    if v41_snap.is_dir():
+        res_all = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope="all",
+            extra_env={
+                "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
+                "HF_HOME": "/mnt/sparknest/hf-home",
+                "HF_HUB_OFFLINE": "1",
+                "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None,
+            },
+        )
+        assert res_all.returncode == 0, res_all.stderr
+        assert _extract_exported_var(res_all.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
+        assert _extract_exported_var(res_all.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == "nemochonk_flash"
+
+
+@pytest.mark.parametrize("vision_aot,fitq2_vision_aot", [("ON", "ON"), ("ON", "OFF"), ("OFF", "OFF")])
+def test_build_sh_forwards_fitq2_vision_aot_to_both_coordinator_and_spark_containers(
+    tmp_path: Path, vision_aot: str, fitq2_vision_aot: str
+) -> None:
+    """Execute build.sh's real coordinator docker run and Spark remote heredoc for FITQ2_VISION_AOT."""
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+
+    coord_start = build_text.index('timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_export_container"')
+    coord_end = build_text.index("coordinator_export_status=$?", coord_start) + len("coordinator_export_status=$?")
+    coord_block = build_text[coord_start:coord_end]
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir(parents=True, exist_ok=True)
+    docker_stub = stub_bin / "docker"
+    docker_stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    docker_stub.chmod(0o755)
+
+    coord_script = f"""set -euo pipefail
+export_timeout=30
+timeout() {{ shift 2; "$@"; }}
+coordinator_export_container=coord-vision-test
+PEERSWARM_EPHEMERAL_ARGS=()
+release_export_memory_args=()
+release_build_user_args=(--user 1000:1000)
+compiler_cache_args=()
+export_cache_args=()
+coordinator_experts="{HY4F_FITQ_X}"
+bf16_families=
+audio_aot=ON
+coordinator_native_build_env_args=()
+release_export_jobs_env_args=()
+release_build_root_args=()
+release_source_dir=/src
+artifact_dir=/out
+COORDINATOR_DOCKER_DEV=dev:coord
+coordinator_export_status=0
+{coord_block}
+"""
+    coord_env = {
+        **minimal_env(),
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": vision_aot,
+        "CUTEAFD_RELEASE_FITQ2_VISION_AOT": fitq2_vision_aot,
+        "CUTEAFD_RELEASE_HY4F_AOT": "ON",
+    }
+    coord_res = subprocess.run(["bash", "-c", coord_script], env=coord_env, capture_output=True, text=True, check=True)
+    coord_argv = coord_res.stdout.splitlines()
+    assert coord_argv.count(f"CUTEAFD_RELEASE_VISION_ATTENTION_AOT={vision_aot}") == 1
+    assert coord_argv.count(f"CUTEAFD_RELEASE_FITQ2_VISION_AOT={fitq2_vision_aot}") == 1
+
+    # Spark remote heredoc receives exports via base64 release_scope_exports (no host env leakage).
+    spark_fn_start = build_text.index("build_spark_release_leg() {")
+    remote_start = build_text.index("<<'REMOTE'\n", spark_fn_start) + len("<<'REMOTE'\n")
+    remote_end = build_text.index("\nREMOTE\n", remote_start)
+    remote_body = build_text[remote_start:remote_end]
+
+    fake_remote = tmp_path / "remote"
+    (fake_remote / "scripts/build").mkdir(parents=True)
+    (fake_remote / "scripts/build/build-caches.sh").write_text(
+        "cuteafd_build_cache_defaults() { :; }\n"
+        "cuteafd_build_cache_docker_args() { printf -- '-e\\nCACHE_STUB=1\\n'; }\n"
+        "cuteafd_export_cache_docker_args() { printf -- '-e\\nEXPORT_STUB=1\\n'; }\n",
+        encoding="utf-8",
+    )
+    (fake_remote / "scripts/build/select-dev-image.py").write_text("import sys; print('dev:spark')\n", encoding="utf-8")
+    (fake_remote / "scripts/build/dev-toolchain.py").write_text("print('deadbeef')\n", encoding="utf-8")
+
+    scope_exports = (
+        "export CUTEAFD_RELEASE_SCOPE=all\n"
+        "export CUTEAFD_RELEASE_MATRIX_SHA256=abc123\n"
+        "export CUTEAFD_RELEASE_HY4F_AOT=ON\n"
+        f"export CUTEAFD_RELEASE_VISION_ATTENTION_AOT={vision_aot}\n"
+        f"export CUTEAFD_RELEASE_FITQ2_VISION_AOT={fitq2_vision_aot}\n"
+    )
+    encoded_exports = base64.b64encode(scope_exports.encode("utf-8")).decode("ascii")
+
+    spark_args = [
+        str(fake_remote), "dev:spark", "inf:spark", "a" * 40, "b" * 40, "v10-test",
+        "__legacy__", "__legacy__", "__legacy__", HY4F_FITQ_X, "__legacy__",
+        "export", "spark-vision-export-test", "__legacy__", "__legacy__", "__legacy__", "__legacy__",
+        "0", "registry", "ON", "on", encoded_exports, str(tmp_path / "cache-root"),
+    ]
+    spark_res = subprocess.run(
+        ["bash", "-s", "--", *spark_args],
+        input=remote_body,
+        env={**minimal_env(), "PATH": f"{stub_bin}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    spark_argv = spark_res.stdout.splitlines()
+    assert spark_argv.count(f"CUTEAFD_RELEASE_VISION_ATTENTION_AOT={vision_aot}") == 1
+    assert spark_argv.count(f"CUTEAFD_RELEASE_FITQ2_VISION_AOT={fitq2_vision_aot}") == 1
+
+
+def _eval_release_artifacts_vision_flags(
+    role: str,
+    *,
+    expert_families: str,
+    vision_attention_aot: str | None = None,
+    fitq2_vision_aot: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute the real vision + FITQ2_VISION_AOT resolution and CMake flag lines from build-release-artifacts.sh."""
+    text = BUILD_RELEASE_ARTIFACTS.read_text(encoding="utf-8")
+    start = text.index('vision_attention_aot="${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}"')
+    end = text.index("\n# Package each supported checkpoint decoder family", start)
+    block = text[start:end]
+
+    vis_line, = [
+        line.strip().removesuffix("\\").strip()
+        for line in text.splitlines()
+        if "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=" in line
+    ]
+    fitq2_vis_line, = [
+        line.strip().removesuffix("\\").strip()
+        for line in text.splitlines()
+        if "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=" in line
+    ]
+    script = (
+        "set -euo pipefail\n"
+        'expert_families="${CUTEAFD_RELEASE_EXPERT_FAMILIES:-}"\n'
+        + block
+        + f"\nprintf '%s\\n' {vis_line} {fitq2_vis_line}\n"
+    )
+    env = {"PATH": "/usr/bin:/bin", "role": role, "CUTEAFD_RELEASE_EXPERT_FAMILIES": expert_families}
+    if vision_attention_aot is not None:
+        env["CUTEAFD_RELEASE_VISION_ATTENTION_AOT"] = vision_attention_aot
+    if fitq2_vision_aot is not None:
+        env["CUTEAFD_RELEASE_FITQ2_VISION_AOT"] = fitq2_vision_aot
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("role", ["coordinator", "expert"])
+def test_build_release_artifacts_fitq2_vision_aot_resolution(role: str) -> None:
+    """build-release-artifacts.sh resolves -DCUTEAFD_ENABLE_FITQ2_VISION_AOT identically for coordinator and Spark."""
+    # 1. Hy4-flash, GLM-5.4, and Ling-3.3 FITQ2 experts default ON on both roles.
+    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X):
+        res = _eval_release_artifacts_vision_flags(role, expert_families=experts)
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.splitlines() == [
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON",
+        ]
+
+    # 2. Explicit OFF and empty "" override to OFF on both roles.
+    for optout in ("OFF", ""):
+        res_off = _eval_release_artifacts_vision_flags(role, expert_families=HY4F_FITQ_X, fitq2_vision_aot=optout)
+        assert res_off.returncode == 0, res_off.stderr
+        assert res_off.stdout.splitlines() == [
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=OFF",
+        ]
+
+    # 3. Non-matching scopes default OFF; explicit ON opts in.
+    for experts in ("", "glm:fp8", "hy4:exl3-k45-mul1", NEMOCHONK_FLASH_FITQ_X, V41_FITQ_X):
+        res_other = _eval_release_artifacts_vision_flags(role, expert_families=experts)
+        assert res_other.returncode == 0, res_other.stderr
+        assert res_other.stdout.splitlines() == [
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=OFF",
+        ]
+
+    res_on = _eval_release_artifacts_vision_flags(role, expert_families="glm:fp8", fitq2_vision_aot="ON")
+    assert res_on.returncode == 0, res_on.stderr
+    assert res_on.stdout.splitlines() == [
+        "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON",
+        "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON",
+    ]
+
+    # 4. VISION_ATTENTION_AOT=OFF defaults FITQ2_VISION_AOT to OFF and rejects explicit ON.
+    res_vis_off = _eval_release_artifacts_vision_flags(
+        role, expert_families=HY4F_FITQ_X, vision_attention_aot="OFF"
+    )
+    assert res_vis_off.returncode == 0, res_vis_off.stderr
+    assert res_vis_off.stdout.splitlines() == [
+        "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF",
+        "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=OFF",
+    ]
+
+    res_bad = _eval_release_artifacts_vision_flags(
+        role, expert_families=HY4F_FITQ_X, vision_attention_aot="OFF", fitq2_vision_aot="ON"
+    )
+    assert res_bad.returncode == 2
+    assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON requires CUTEAFD_RELEASE_VISION_ATTENTION_AOT=ON" in res_bad.stderr
+
+    # 5. Invalid value fails closed.
+    res_invalid = _eval_release_artifacts_vision_flags(
+        role, expert_families=HY4F_FITQ_X, fitq2_vision_aot="invalid"
+    )
+    assert res_invalid.returncode == 2
+    assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT" in res_invalid.stderr
+
+
+def test_cmake_accepts_resolved_release_fitq2_vision_flags_and_v41_auto_geometry(tmp_path: Path) -> None:
+    """Real CMake configure validates FITQ2_VISION_AOT flags and proves V4.1 fitq2_fq6_vision is auto-enabled on SM120+SM121."""
+    cmake_bin = shutil.which("cmake")
+    if not cmake_bin:
+        pytest.skip("cmake not installed")
+    lists = (ROOT / "native/CMakeLists.txt").read_text(encoding="utf-8")
+    dsv4_cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text(encoding="utf-8")
+    vision_block, = re.findall(
+        r"^option\(CUTEAFD_ENABLE_VISION_ATTENTION_AOT .*?^endif\(\)\n",
+        lists,
+        flags=re.S | re.M,
+    )
+    v41_vision_block, = re.findall(
+        r"^# The packed vision tower can be placed on a Spark or on the coordinator\.\n"
+        r"if\(CUTEAFD_EXPERT_FAMILIES MATCHES .*?^endif\(\)\n",
+        dsv4_cmake,
+        flags=re.S | re.M,
+    )
+
+    src = tmp_path / "cmake-vision-src"
+    src.mkdir()
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.24)\n"
+        "project(test_release_fitq2_vision LANGUAGES NONE)\n"
+        'set(CUTEAFD_EXPERT_FAMILIES "" CACHE STRING "")\n'
+        'set(CUTEAFD_PROGRAM_GEOMETRY "")\n'
+        + vision_block
+        + v41_vision_block
+        + 'file(WRITE "${CMAKE_BINARY_DIR}/out.txt" '
+          '"vis=${CUTEAFD_ENABLE_VISION_ATTENTION_AOT}\\n'
+          'fitq2_vis=${CUTEAFD_ENABLE_FITQ2_VISION_AOT}\\n'
+          'geom=${CUTEAFD_PROGRAM_GEOMETRY}\\n")\n',
+        encoding="utf-8",
+    )
+
+    # 1. Hy4-flash FITQ2 defaults pass CMake on both coordinator and expert with FITQ2_VISION_AOT=ON.
+    for role in ("coordinator", "expert"):
+        flags = _eval_release_artifacts_vision_flags(role, expert_families=HY4F_FITQ_X).stdout.splitlines()
+        bdir = tmp_path / f"build-hy4-{role}"
+        res = subprocess.run([cmake_bin, "-S", str(src), "-B", str(bdir), *flags], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert (bdir / "out.txt").read_text(encoding="utf-8") == "vis=ON\nfitq2_vis=ON\ngeom=\n"
+
+    # 2. Explicit OFF opt-out passes CMake cleanly with FITQ2_VISION_AOT=OFF.
+    off_flags = _eval_release_artifacts_vision_flags(
+        "coordinator", expert_families=HY4F_FITQ_X, fitq2_vision_aot="OFF"
+    ).stdout.splitlines()
+    b_off = tmp_path / "build-hy4-off"
+    res_off = subprocess.run([cmake_bin, "-S", str(src), "-B", str(b_off), *off_flags], capture_output=True, text=True)
+    assert res_off.returncode == 0, res_off.stderr
+    assert (b_off / "out.txt").read_text(encoding="utf-8") == "vis=ON\nfitq2_vis=OFF\ngeom=\n"
+
+    # 3. V4.1 FITQ2 experts auto-append fitq2_fq6_vision to CUTEAFD_PROGRAM_GEOMETRY on BOTH SM120 and SM121
+    #    without CUTEAFD_ENABLE_FITQ2_NON128_AOT.
+    b_v41 = tmp_path / "build-v41-auto"
+    res_v41 = subprocess.run(
+        [cmake_bin, "-S", str(src), "-B", str(b_v41), f"-DCUTEAFD_EXPERT_FAMILIES={V41_FITQ_X}"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_v41.returncode == 0, res_v41.stderr
+    assert (b_v41 / "out.txt").read_text(encoding="utf-8") == "vis=OFF\nfitq2_vis=OFF\ngeom=fitq2_fq6_vision\n"
+
+
+def test_release_scope_requires_fitq2_vision_and_ragged_programs(tmp_path: Path, monkeypatch) -> None:
+    """#1625 R2 ([NIT 1] + #5705 [NIT 2]): release-scope.py catches missing fitq2_* vision and ragged programs."""
+    spec = importlib.util.spec_from_file_location("release_scope_r2", RELEASE_SCOPE)
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-hf"))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "empty-ns"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    # 1. Hy4.1-flash cal-v5 (1 RTX + 1 Spark) requires fitq2_hy4f symbols on BOTH coordinator and Spark;
+    #    VISION=off drops the requirement cleanly.
+    hy4_matrix = tmp_path / "hy4-matrix.json"
+    hy4_matrix.write_text(
+        json.dumps({
+            "entries": [
+                {
+                    "name": "hy4-1spark",
+                    "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config",
+                    "set": {},
+                },
+                {
+                    "name": "hy4-novision",
+                    "config": "examples/configs/hy4.1-flash-fitq2-4bpw-min.config",
+                    "set": {"VISION": "off"},
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    hy4_spark, hy4_novis = release.requirements(ROOT, hy4_matrix, "all")[:2]
+    assert hy4_spark["fitq2_vision_group"] == "fitq2_hy4f"
+    hy4_syms = set(hy4_spark["fitq2_vision_symbols"])
+    assert hy4_syms == {
+        "cuteafd_vision_fitq2_fq6_vision_k1152_n1152_r128_a8_bias_cuda_init",
+        "cuteafd_vision_fitq2_fq6_vision_k1152_n4304_r128_a8_bias_cuda_init",
+        "cuteafd_vision_fitq2_fq6_vision_k4304_n1152_r16_a8_bias_cuda_init",
+    }
+    assert "fitq2_vision_symbols" not in hy4_novis
+
+    # Check both coordinator and Spark fail closed when any single fitq2_hy4f symbol is missing.
+    vision_only = {**hy4_spark, "programs": [], "experts": [], "spark_experts": []}
+    for role in ("coordinator", "expert"):
+        release.check_inventory(tmp_path, role, [vision_only], symbols=hy4_syms)
+        for missing_sym in sorted(hy4_syms):
+            with pytest.raises(ValueError, match=rf"fitq2_hy4f.*{re.escape(missing_sym)}"):
+                release.check_inventory(tmp_path, role, [vision_only], symbols=hy4_syms - {missing_sym})
+
+    # 2. Scope `all` emits a `fitq2-vision-aot` Spark-checked union record even when Hy4 cards have 0 Sparks.
+    hy4_min_only = tmp_path / "hy4-min-only.json"
+    hy4_min_only.write_text(
+        json.dumps({"entries": [{"name": "hy4-min", "config": "examples/configs/hy4.1-flash-fitq2-4bpw-min.config", "set": {}}]}),
+        encoding="utf-8",
+    )
+    all_reqs = release.requirements(ROOT, hy4_min_only, "all")
+    union_rec, = [r for r in all_reqs if r["name"] == "fitq2-vision-aot"]
+    assert union_rec["spark_count"] == 1 and set(union_rec["fitq2_vision_symbols"]) == hy4_syms
+    with pytest.raises(ValueError, match="CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON"):
+        release.check_inventory(tmp_path, "expert", [union_rec], symbols=set())
+    release.check_inventory(tmp_path, "expert", [union_rec], symbols=hy4_syms)
+
+    # 3. GLM-5.4 and Ling-3.3 FITQ2 cards require fitq2_glm54 (7 symbols) and fitq2_ling33 (6 symbols).
+    glm_req, = release.requirements(ROOT, V10_MATRIX, "glm54-fitq2-3.25bpw-min")
+    ling_req, = release.requirements(ROOT, V10_MATRIX, "ling33-fitq2-4bpw-min")
+    assert glm_req["fitq2_vision_group"] == "fitq2_glm54" and len(glm_req["fitq2_vision_symbols"]) == 7
+    assert ling_req["fitq2_vision_group"] == "fitq2_ling33" and len(ling_req["fitq2_vision_symbols"]) == 6
+
+    # 4. NemoChonk-Flash 3.4bpw requires ragged FITQ 2.0 sibling variants on both coordinator and Spark (#5705 [NIT 2]).
+    nemo_req, = release.requirements(ROOT, V10_MATRIX, "nemochonk-flash-fitq2-3.4bpw-no-zeros-min")
+    slot_item = NEMOCHONK_FLASH_FITQ_X
+    slot_contract = nemo_req["fitq_slot_packages"][slot_item]
+    assert slot_contract["ragged"] is True
+    for role in ("coordinator", "expert"):
+        progs = set(slot_contract["programs"][role])
+        assert {"m1-ragged", "m1-a8-decode-ragged", "m64-a8-decode-ragged", "m4096-a8-ragged"} <= progs
+
+    def write_nemo_pkg(root: Path, role: str, layouts: list[str], *, fitq_ragged: bool = True,
+                       omit_program: str | None = None, drop_variant_ragged: bool = False) -> None:
+        pkg_dir = root / "lib/exl3" / ("exl3-" + slot_item.replace(":exl3-", "-"))
+        variants, files = [], {}
+        for layout in layouts:
+            for prog in slot_contract["programs"][role]:
+                if prog == omit_program:
+                    continue
+                directory = f"{layout}/{prog}"
+                variant = {"directory": directory, "bits": slot_contract["bits"], "codebook": "fitq", "fitq_abi": 1}
+                if prog.endswith("-ragged") and not drop_variant_ragged:
+                    variant["ragged"] = True
+                variants.append(variant)
+                for fname in release.FITQ_PROGRAM_FILES:
+                    f = pkg_dir / directory / fname
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(b"x")
+                    files[f"{directory}/{fname}"] = {"bytes": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
+        manifest = {
+            "schema": "cuteafd.exl3-package.v1",
+            "role": "spark" if role == "expert" else role,
+            "geometry": "nemochonk_flash",
+            "codebook": "fitq",
+            "fitq_abi": 1,
+            "variants": variants,
+            "files": files,
+        }
+        if fitq_ragged:
+            manifest["fitq_ragged"] = True
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    nemo_alone = {**nemo_req, "programs": []}
+    nemo_alone.pop("fitq_dense_int8_decode", None)
+    for role, layouts in (("coordinator", ["rtx-tp1"]), ("expert", ["tp2-rank0", "tp2-rank1"])):
+        rdir = tmp_path / f"nemo-{role}"
+        write_nemo_pkg(rdir, role, layouts)
+        release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+
+        # Missing top-level fitq_ragged=true fails closed.
+        write_nemo_pkg(rdir, role, layouts, fitq_ragged=False)
+        with pytest.raises(ValueError, match="missing FITQ 2.0 ragged sibling exports"):
+            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+
+        # Missing any -ragged variant fails closed.
+        write_nemo_pkg(rdir, role, layouts, omit_program="m64-a8-decode-ragged")
+        with pytest.raises(ValueError, match="m64-a8-decode-ragged"):
+            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+
+        # Missing per-variant ragged=true metadata fails closed.
+        write_nemo_pkg(rdir, role, layouts, drop_variant_ragged=True)
+        with pytest.raises(ValueError, match="missing ragged=true"):
+            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+
+    # 5. V4.1 FITQ 2.0 requires `fitq2_fq6_vision` in PROGRAMS.json on both coordinator and Spark (when mounted).
+    v41_snap = (
+        Path("/mnt/sparknest/hf-home/hub")
+        / "models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw"
+        / "snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1"
+    )
+    if v41_snap.is_dir():
+        monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", "/mnt/sparknest")
+        monkeypatch.setenv("HF_HOME", "/mnt/sparknest/hf-home")
+        v41_req, = release.requirements(ROOT, V10_MATRIX, "v41-flash-1214-fitq2-2.60bpw-min")
+        assert "fitq2_fq6_vision" in v41_req["programs"]
+        v41_spark_only = {**v41_req, "experts": [], "spark_experts": [], "roles": []}
+        spark_root = tmp_path / "v41-spark"
+        (spark_root / "share").mkdir(parents=True)
+        (spark_root / "share/V41_EXPERT_AOT.json").write_text('{"variants":["ok"]}', encoding="utf-8")
+        (spark_root / "share/V41_EXPERT_TP_AOT.json").write_text('{"spark_tp_roles":[]}', encoding="utf-8")
+        (spark_root / "share/PROGRAMS.json").write_text('{"programs":[]}', encoding="utf-8")
+        with pytest.raises(ValueError, match="fitq2_fq6_vision"):
+            release.check_inventory(
+                spark_root, "expert", [v41_spark_only], symbols={"cuteafd_v41_spark_tp3_expert_launch"}
+            )
+        (spark_root / "share/PROGRAMS.json").write_text(
+            '{"programs":[{"family":"fitq2_fq6_vision","name":"fitq2_fq6_vision_k1024_n3072_r128_a8_bias"}]}',
+            encoding="utf-8",
+        )
+        release.check_inventory(
+            spark_root, "expert", [v41_spark_only], symbols={"cuteafd_v41_spark_tp3_expert_launch"}
+        )
 
 
 def test_v10_release_fixes_have_zero_placement_sources_overlap() -> None:

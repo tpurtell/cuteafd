@@ -685,8 +685,8 @@
       ],
       "sparks": [],
       "set": {
-        "MODEL_ID": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw",
-        "MODEL_REVISION": "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779",
+        "MODEL_ID": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5",
+        "MODEL_REVISION": "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8",
         "RTX_GPUS": "1",
         "COORDINATOR_GPUS": "1",
         "SPARK_COUNT": "0",
@@ -707,8 +707,8 @@
       ],
       "sparks": [],
       "set": {
-        "MODEL_ID": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw",
-        "MODEL_REVISION": "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779",
+        "MODEL_ID": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5",
+        "MODEL_REVISION": "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8",
         "RTX_GPUS": "2",
         "COORDINATOR_GPUS": "0,1",
         "SPARK_COUNT": "0",

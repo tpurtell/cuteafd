@@ -134,6 +134,31 @@ fitq_ragged_pattern='^(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash
   echo "CUTEAFD_RELEASE_FITQ_RAGGED must be a semicolon or comma list of FITQ 2.0 routed geometries, got: $fitq_ragged" >&2
   exit 2
 }
+vision_attention_aot="${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}"
+case "$vision_attention_aot" in
+  ON|OFF) ;;
+  *) echo "CUTEAFD_RELEASE_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" >&2; exit 2 ;;
+esac
+# Default native FITQ 2.0 fq6 vision AOT (fitq2_{hy4f,glm54,ling33} in
+# libcuteafd_native.so) when Hy4-flash, GLM-5.4, or Ling-3.3 FITQ 2.0 experts
+# are in scope and vision attention AOT is enabled (both coordinator and Spark).
+# `${VAR-default}` preserves explicit caller overrides (`ON`, `OFF`, or empty
+# `""` normalized to `OFF`).
+default_fitq2_vision_aot="OFF"
+fitq2_vision_pattern=';(hy4f|glm|ling33_unclamped|ling33_clamp10):exl3-k[^;]*-fitq;'
+if [[ "$vision_attention_aot" == ON && ";$expert_families;" =~ $fitq2_vision_pattern ]]; then
+  default_fitq2_vision_aot="ON"
+fi
+fitq2_vision_aot="${CUTEAFD_RELEASE_FITQ2_VISION_AOT-$default_fitq2_vision_aot}"
+[[ -n "$fitq2_vision_aot" ]] || fitq2_vision_aot="OFF"
+case "$fitq2_vision_aot" in
+  ON|OFF) ;;
+  *) echo "CUTEAFD_RELEASE_FITQ2_VISION_AOT must be ON, OFF or empty, got: $fitq2_vision_aot" >&2; exit 2 ;;
+esac
+if [[ "$fitq2_vision_aot" == ON && "$vision_attention_aot" != ON ]]; then
+  echo "CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON requires CUTEAFD_RELEASE_VISION_ATTENTION_AOT=ON" >&2
+  exit 2
+fi
 # Package each supported checkpoint decoder family, including K4/K5.
 [[ "$cuda_arch" =~ ^[0-9]+$ ]] || {
   echo "CUDA_ARCH must be numeric" >&2
@@ -286,7 +311,8 @@ cmake \
   -DCMAKE_BUILD_TYPE=Release \
   -DCUTEAFD_BUILD_KIND=release \
   -DCUTEAFD_ENABLE_CUDA=ON \
-  -DCUTEAFD_ENABLE_VISION_ATTENTION_AOT="${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}" \
+  -DCUTEAFD_ENABLE_VISION_ATTENTION_AOT="$vision_attention_aot" \
+  -DCUTEAFD_ENABLE_FITQ2_VISION_AOT="$fitq2_vision_aot" \
   -DCUTEAFD_ENABLE_AUDIO_AOT="$audio_aot" \
   -DCUTEAFD_ENABLE_V41_EXPERT_AOT=ON \
   -DCUTEAFD_SPARK_TP_ROLES="$spark_tp_roles" \
