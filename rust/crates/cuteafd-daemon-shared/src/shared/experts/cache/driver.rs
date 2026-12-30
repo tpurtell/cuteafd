@@ -586,10 +586,7 @@ impl<'a> OnlineStepDriver<'a> {
         let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_lane_step(0, synced)?;
-        let mut shares: BTreeSet<usize> = share.as_ref().map_or_else(BTreeSet::new, |share| share.dirty().collect());
-        if share.is_some() {
-            shares.extend(changed.iter().copied());
-        }
+        let shares: BTreeSet<usize> = share.as_ref().map_or_else(BTreeSet::new, |share| share.due(&changed));
         if !changed.is_empty() || !shares.is_empty() {
             let mut regions: Vec<(*mut c_void, *const c_void, u64)> =
                 Vec::with_capacity(changed.len() * 2 + shares.len());

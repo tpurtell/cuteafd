@@ -5,6 +5,7 @@
 //! the device in the `begin_step` that also publishes the map.
 
 use super::*;
+use std::collections::BTreeSet;
 
 pub struct PrefillShare {
     /// Byte offset of this table in the bitset buffer; a layer keeps its offset from the resident table.
@@ -78,8 +79,10 @@ impl PrefillShare {
         Ok(())
     }
 
-    pub(super) fn dirty(&self) -> impl Iterator<Item = usize> + '_ {
-        self.layers.iter().filter(|(_, share)| share.dirty).map(|(&layer, _)| layer)
+    /// Layers whose table the next step boundary must publish: `changed` resident maps and new wanted sets.
+    pub(super) fn due(&self, changed: &[usize]) -> BTreeSet<usize> {
+        let dirty = self.layers.iter().filter(|(_, share)| share.dirty).map(|(&layer, _)| layer);
+        changed.iter().copied().chain(dirty).collect()
     }
 
     /// Writes `layer`'s new table for `resident` into `staged` and returns its device offset.

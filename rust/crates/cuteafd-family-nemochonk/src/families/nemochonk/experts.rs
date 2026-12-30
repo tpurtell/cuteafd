@@ -3643,15 +3643,21 @@ mod tests {
                             }).collect::<Vec<_>>());
                             assert_eq!(sent.route_masks, masks, "{label}");
                         }
-                        let launched = launches()?;
+                        let launched = modules.iter().zip(&directories)
+                            .map(|(module, directory)| (directory, Fixture::take_exl3_launches(module).unwrap()))
+                            .filter(|(_, launches)| !launches.is_empty())
+                            .collect::<Vec<_>>();
                         if card.is_empty() {
                             assert!(launched.is_empty() && waves.iter().all(|w| w.hot.is_none()), "{label}: {launched:?}");
                         } else {
-                            assert!(launched.len() == 1 && launched[0].ends_with(&prefill_export), "{label}: {launched:?}");
+                            assert!(launched.len() == 1 && launched[0].0.ends_with(&prefill_export), "{label}: {launched:?}");
                             let hot = waves.iter().map(|w| w.hot.unwrap()).collect::<Vec<_>>();
                             assert!(hot.iter().all(|h| h.bytes == ROWS * row_bytes), "{label}");
                             assert!(hot[1].ptr as usize >= hot[0].ptr as usize + hot[0].bytes, "{label}: slots overlap");
                             let split = experts.partial.as_ref().unwrap().prefill.as_ref().unwrap();
+                            // The programs read the card's routes, never the full ones.
+                            let reads = |ptr: *mut c_void| launched[0].1.iter().any(|l| l.ptrs.contains(&(ptr as usize)));
+                            assert!(reads(split.rtx_ids.buffer.ptr) && !reads(ids.buffer.ptr), "{label}: {launched:?}");
                             let mut card_ids = vec![0u8; routes.len() * 4];
                             library.copy_d2h_quiescent(&mut card_ids, row_view(split.rtx_ids.buffer, 0, routes.len(), 4)?)?;
                             for (id, sent) in card_ids.chunks_exact(4).zip(&routes) {
@@ -3660,8 +3666,13 @@ mod tests {
                             }
                         }
                         for wave in waves {
+                            let hot = wave.hot.map_or(0, |hot| hot.ptr as usize);
+                            fixture.record_program_launches(&library)?;
                             // SAFETY: as above.
                             device.run(|| unsafe { experts.land_spark(wave, out.buffer, stream.raw) })?;
+                            // `expert_reply_reduce` adds the slot's own card result.
+                            let reduced = fixture.program_launches(&library)?;
+                            assert_eq!(reduced.iter().map(|l| (l.index, l.ptrs[8])).collect::<Vec<_>>(), [(1, hot)], "{label}");
                         }
                         stream.drain()
                     };

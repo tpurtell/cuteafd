@@ -104,11 +104,12 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     // The set changes at the next publication, not before.
     share.set_wanted(3, &[0b0110, 0])?;
     assert_eq!(share.device_offset(3), Some(48));
-    assert_eq!(share.dirty().collect::<Vec<_>>(), [3]);
+    assert_eq!(share.due(&[]), BTreeSet::from([3]));
+    assert_eq!(share.due(&[4, 3]), BTreeSet::from([3, 4]), "a changed map brings its layer along");
     let mut staged = [0u8; 16];
     assert_eq!(share.publish(3, &resident[..2], &mut staged)?, 48);
     assert_eq!(table(&staged), [0b0010, 0]);
-    assert!(share.dirty().next().is_none());
+    assert!(share.due(&[]).is_empty());
     // An expert that leaves the card leaves the set, and one that arrives joins it if it is wanted.
     share.publish(3, &[0b1001, 0], &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0, 0], None));
@@ -118,7 +119,7 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     assert_eq!((table(&staged), share.device_offset(4)), (vec![1, 0], Some(64)));
 
     share.set_wanted(3, &[0b0110, 0])?;
-    assert!(share.dirty().next().is_none(), "the same set changes nothing");
+    assert!(share.due(&[]).is_empty(), "the same set changes nothing");
     for (layer, words) in [(3, 1), (9, 2), (5, 2)] {
         assert!(share.set_wanted(layer, &vec![0; words]).is_err(), "layer {layer}, {words} words");
     }
