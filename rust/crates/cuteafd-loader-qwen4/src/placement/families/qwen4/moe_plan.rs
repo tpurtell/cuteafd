@@ -1105,8 +1105,7 @@ impl Model {
                 // `DECODE_GRAPH_BUCKETS=auto` resolves to exact-row graphs (`live_core = false`,
                 // sizing via `qwen4_moe_heads_resolve_reserve(..., live = false)` -> `372/362 MiB`
                 // at measured `C<=8` / `C<=16` short / `off`, scaling upward with concurrency and
-                // context), NOT the `140 MiB` `buckets=on` reserve, until a dedicated `heads`
-                // bucket census promotes `auto`.
+                // context), NOT the `buckets=on` reserve, until Step 4 live GPU A/B promotes `auto`.
                 shape.live_core = false;
                 return Ok(BucketReason::UnsupportedShape);
             }
@@ -3293,12 +3292,14 @@ impl<'a> QwenMoe<'a> {
         }).collect::<Result<Vec<_>>>()?;
         let graph_reserve_warnings = if heads
             && s.graphs
-            && !s.live_core
             && matches!(self.graph_census, GraphReserveSource::Heads)
         {
-            crate::serving_capacity::qwen_graphs::qwen4_moe_heads_exact_unqualified_warning(
-                self.heads_graph_inputs(),
-            )
+            let inputs = self.heads_graph_inputs();
+            if s.live_core {
+                crate::serving_capacity::qwen_graphs::qwen4_moe_heads_live_unqualified_warning(inputs)
+            } else {
+                crate::serving_capacity::qwen_graphs::qwen4_moe_heads_exact_unqualified_warning(inputs)
+            }
             .into_iter()
             .collect()
         } else {
@@ -4002,8 +4003,18 @@ pub mod fixture {
 
         let spark_lib_sha = format!("{:x}", Sha256::digest(b"spark-aarch64-dso-v9-union"));
         let spark_manifest_sha = format!("{:x}", Sha256::digest(b"spark-manifest-v9-union"));
-        let rev = "f1f5206a06590cdc5c182ad56305a55727994936";
-        let tree = "2f76aea39aa1680ad2b0813f743e68384ac7e6127c6179e1c45810d7b2a1b0e5";
+        let (rev, tree): (String, String) = if include_head_split_live {
+            let lock: Value = serde_json::from_str(include_str!("../../../../../../../third_party/sparkinfer.lock.json"))?;
+            (
+                lock["revision"].as_str().unwrap().to_owned(),
+                lock["source_tree_sha256"].as_str().unwrap().to_owned(),
+            )
+        } else {
+            (
+                "f1f5206a06590cdc5c182ad56305a55727994936".to_owned(),
+                "2f76aea39aa1680ad2b0813f743e68384ac7e6127c6179e1c45810d7b2a1b0e5".to_owned(),
+            )
+        };
 
         let routed_record = |sm: u32, rows: usize, units: usize, owned: usize| -> Result<(Value, Value)> {
             let scratch: u64 = match (rows, units) {
@@ -4075,9 +4086,9 @@ pub mod fixture {
             let extra = compact_core_fixture(&core_fixture);
             core_fixture.extend(extra);
         }
-        let core_count = core_fixture.len();
         let mut manifest_programs = Vec::new();
         let mut core_bindings = Vec::new();
+        let mut core_records_by_name = std::collections::BTreeMap::<String, Value>::new();
         for row in &core_fixture {
             let name = row["name"].as_str().unwrap();
             let op = name.strip_prefix("qwen4moe_").unwrap();
@@ -4085,34 +4096,88 @@ pub mod fixture {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|p| json!({"name": p, "dtype": "bfloat16", "shape": "[rows]", "role": "in"}))
+                .map(|p| {
+                    let p = p.as_str().unwrap();
+                    let role = if p == "scratch" { "scratch" } else { "in" };
+                    json!({
+                        "name": p,
+                        "dtype": if p == "scratch" { "uint8" } else { "bfloat16" },
+                        "shape": "[rows]",
+                        "role": role,
+                    })
+                })
                 .collect();
             let scalars: Vec<Value> = (0..row["scalar_kinds"].as_str().unwrap().len())
                 .map(|i| json!({"name": format!("s{i}"), "type": "int32"}))
                 .collect();
             let scratch_bytes = row["scratch"].get("scratch").and_then(Value::as_u64).unwrap_or(0);
-            let record = json!({
+            let scratch_map = if scratch_bytes > 0 { json!({"scratch": scratch_bytes}) } else { json!({}) };
+            let mut record = json!({
                 "name": name,
                 "family": "qwen4moe",
                 "op": op,
                 "capacity_rows": row["capacity_rows"],
-                "scratch_bytes_at_capacity": row["scratch"],
+                "scratch_bytes_at_capacity": scratch_map,
                 "pointers": pointers,
                 "scalars": scalars,
                 "geometry": row["geometry"],
             });
-            core_bindings.push(json!({
-                "name": name,
-                "op": op,
-                "capacity_rows": row["capacity_rows"],
-                "scratch_bytes": scratch_bytes,
-                "pointers": pointers,
-                "scalars": scalars,
-                "geometry": row["geometry"],
-                "record_sha256": format!("{:x}", Sha256::digest(serde_json::to_vec(&record)?)),
-            }));
+            if include_head_split_live {
+                record["params"] = json!({"max_rows": row["capacity_rows"]});
+                record["entry"] = json!(format!("_mlir_cuteafd_{name}__entry"));
+                record["object_sha256"] = json!(format!("{:x}", Sha256::digest(format!("obj:{name}"))));
+                core_records_by_name.insert(name.to_owned(), record.clone());
+                let raw = serde_json::to_string(&record)?;
+                core_bindings.push(json!({
+                    "name": name,
+                    "record_json": raw,
+                    "record_sha256": format!("{:x}", Sha256::digest(raw.as_bytes())),
+                }));
+            } else {
+                core_bindings.push(json!({
+                    "name": name,
+                    "op": op,
+                    "capacity_rows": row["capacity_rows"],
+                    "scratch_bytes": scratch_bytes,
+                    "pointers": pointers,
+                    "scalars": scalars,
+                    "geometry": row["geometry"],
+                    "record_sha256": format!("{:x}", Sha256::digest(serde_json::to_vec(&record)?)),
+                }));
+            }
             manifest_programs.push(record);
         }
+        if include_head_split_live {
+            use cuteafd_core::PhysicalKvLayout;
+            let mut live_set = std::collections::BTreeSet::new();
+            for layout in cuteafd_core::GqaRowServingLayout::ALL.iter().copied().filter(|l| l.bms_layout().is_none()) {
+                for rows in [64usize, 128] {
+                    live_set.extend(core::live_names(layout, rows));
+                }
+            }
+            for live_name in live_set {
+                let base_name = live_name.strip_suffix("_live").unwrap();
+                let mut record = core_records_by_name[base_name].clone();
+                record["name"] = json!(live_name);
+                record["op"] = json!(live_name.strip_prefix("qwen4moe_").unwrap());
+                record["params"]["live_rows"] = json!(true);
+                record["geometry"]["live_rows"] = json!(true);
+                record["pointers"].as_array_mut().unwrap().push(
+                    json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}),
+                );
+                record["entry"] = json!(format!("_mlir_cuteafd_{live_name}__entry"));
+                record["object_sha256"] = json!(format!("{:x}", Sha256::digest(format!("obj:{live_name}"))));
+                let raw = serde_json::to_string(&record)?;
+                core_bindings.push(json!({
+                    "name": live_name,
+                    "record_json": raw,
+                    "record_sha256": format!("{:x}", Sha256::digest(raw.as_bytes())),
+                }));
+                manifest_programs.push(record);
+            }
+            core_bindings.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        }
+        let core_count = core_bindings.len();
 
         let mut coord_bindings = Vec::new();
         for (rows, units, owned) in expert::WIDENED_GEOMETRIES {
@@ -4188,7 +4253,7 @@ pub mod fixture {
         let coord_receipt_sha = format!("{:x}", Sha256::digest(&coord_receipt_bytes));
 
         let core_receipt_bytes = serde_json::to_vec_pretty(&json!({
-            "schema": core::CORE_RECEIPT_SCHEMA_V2,
+            "schema": if include_head_split_live { core::LIVE_CORE_SCHEMA } else { core::CORE_RECEIPT_SCHEMA_V2 },
             "role": "coordinator",
             "sm": 120,
             "manifest_sha256": manifest_sha,
@@ -8307,8 +8372,8 @@ pub mod tests {
 
         // Cover `heads` vs `layers` x `DECODE_GRAPH_BUCKETS={off, auto, on}` x `off` / `DFlash2` / `MTP`
         // at measured `C<=8, <=4096` tokens (proving `heads` + `auto` resolves to exact rows `372/362 MiB`,
-        // NOT `140 MiB`, while explicit `buckets=on` remains `140/140 MiB`), plus concurrency/context
-        // scaling across `C=8, 16, 32, 64` and `4096` vs `32768` tokens.
+        // while explicit `buckets=on` uses `132/24/156 MiB` at baseline and scales with concurrency/context),
+        // plus concurrency/context/chunk scaling across `C=8, 16, 32, 64` and `4096`..`1M` tokens.
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
             for attention in [AttentionPlacement::Heads, AttentionPlacement::Layers] {
                 for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
@@ -8378,9 +8443,9 @@ pub mod tests {
                                 assert!(exec.graph_reserve_warnings.is_empty(), "C=8 ctx=4096 is in measured regime");
                             }
                             (AttentionPlacement::Heads, BucketsMode::On) => {
-                                assert_eq!(actual, vec![140 << 20, 140 << 20], "heads live {label} must stay 140 MiB");
+                                assert_eq!(actual, vec![156 << 20, 156 << 20], "heads live baseline {label} must be 156 MiB (132 soft + 24 headroom)");
                                 assert_eq!(softs, vec![132 << 20, 132 << 20], "heads live soft {label}");
-                                assert_eq!(headrooms, vec![Some(8 << 20), Some(8 << 20)], "heads live headroom {label}");
+                                assert_eq!(headrooms, vec![Some(24 << 20), Some(24 << 20)], "heads live headroom {label}");
                                 assert!(exec.graph_reserve_warnings.is_empty());
                             }
                             (AttentionPlacement::Layers, BucketsMode::Off | BucketsMode::Auto) => {
@@ -8463,6 +8528,64 @@ pub mod tests {
                 if expect_warn {
                     assert_eq!(exec.graph_reserve_warnings[0].area, "decode_graph_reserve");
                     assert_eq!(exec.graph_reserve_warnings[0].family, "qwen4_moe");
+                }
+            }
+            // Explicit `DECODE_GRAPH_BUCKETS=on` (`live = true`, #1679) scaling under
+            // `ATTENTION_PLACEMENT=heads` across `C=8..64`, contexts `4096..1M`, and reserve
+            // chunks, verifying `capture_growth = 12 MiB` (`growth_headroom = 24 MiB`), exact
+            // agreement between `QwenMoe::admit()` and `qwen4_moe_heads_resolve_reserve`,
+            // zero `other_bytes`, and `[UNQUALIFIED_WORK]` emitted iff `C > 16 || ctx > 32768`.
+            for (label, sequences, ctx, chunk, mtp, dflash2, exp_hard_mib, expect_warn) in [
+                ("live_C=8_off_4096", 8u32, 4_096u64, default_chunk, false, false, [156u64, 156], false),
+                ("live_C=16_off_32768", 16, 32_768, default_chunk, false, false, [156, 156], false),
+                ("live_C=16_dflash2_32768_chunk1024", 16, 32_768, 1_024, false, true, [172, 174], false),
+                ("live_C=16_dflash2_32768", 16, 32_768, default_chunk, false, true, [212, 216], false),
+                ("live_C=16_mtp_32768", 16, 32_768, default_chunk, true, false, [212, 216], false),
+                ("live_C=16_mtp_65536_chunk32768", 16, 65_536, 32_768, true, false, [240, 242], true),
+                ("live_C=16_off_1M", 16, 1_048_576, default_chunk, false, false, [156, 156], true),
+                ("live_C=16_dflash2_1M", 16, 1_048_576, default_chunk, false, true, [280, 284], true),
+                ("live_C=32_mtp_32768", 32, 32_768, default_chunk, true, false, [240, 242], true),
+                ("live_C=64_off_1M", 64, 1_048_576, default_chunk, false, false, [220, 224], true),
+                ("live_C=64_mtp_1M", 64, 1_048_576, default_chunk, true, false, [358, 364], true),
+            ] {
+                let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
+                s.attention = AttentionPlacement::Heads;
+                s.graphs = true;
+                s.sequences = sequences;
+                s.context_pin = Some(ctx);
+                s.decode_reserve_chunk = chunk;
+                let reason = model.resolve_live_core(&mut s, BucketsMode::On, true, true, dflash2, &expert, &core_live)?;
+                assert_eq!(reason, BucketReason::Qualified, "{label}");
+                assert!(s.live_core, "{label}");
+                let mut plan = recipe(&model, &s, sampled_budgets(&s), &expert, &core_live)?;
+                if dflash2 {
+                    plan = plan.with_drafter(b15_test_drafter(&model, &s)?)?;
+                }
+                let solved = plan.admit()?;
+                let exec = plan.execution(&solved)?;
+                let inputs = Qwen4MoeHeadsGraphInputs {
+                    sequences: sequences as usize,
+                    decode_rows: DECODE_ROWS,
+                    drafts: mtp || dflash2,
+                    max_context_tokens: ctx,
+                    decode_reserve_chunk: chunk,
+                };
+                for rank in 0..2 {
+                    let expected = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, true, inputs)?;
+                    assert_eq!(exec.graph_reserves[rank], expected, "{label} rank {rank}");
+                    assert_eq!(exec.graph_reserves[rank].growth_headroom, Some(24 << 20), "{label} rank {rank} headroom");
+                    assert_eq!(exec.graph_reserves[rank].bytes, exp_hard_mib[rank] << 20, "{label} rank {rank} hard");
+                    let items = solved.items(Location::coordinator(rank as u8))?;
+                    let bd = cuteafd_loader_placement::placement::reserve::breakdown(
+                        format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+                    );
+                    assert_eq!(bd.other_bytes, 0, "{label} rtx{rank}");
+                }
+                assert_eq!(exec.graph_reserve_warnings.len(), usize::from(expect_warn), "{label} warnings");
+                if expect_warn {
+                    assert_eq!(exec.graph_reserve_warnings[0].area, "decode_graph_reserve");
+                    assert_eq!(exec.graph_reserve_warnings[0].family, "qwen4_moe");
+                    assert!(exec.graph_reserve_warnings[0].cell.starts_with("2xRTX/heads/live/"), "{}", exec.graph_reserve_warnings[0].cell);
                 }
             }
             // Zero decode_reserve_chunk must fail closed at recipe construction.
