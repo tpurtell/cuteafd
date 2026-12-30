@@ -3048,18 +3048,42 @@ v41_worker_start_pids=()
 ((v41_worker_start_failed == 0)) || exit 1
 release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index_csv"
 
+worker_ready_markers=()
 for i in "${spark_worker_ranks[@]}"; do
-  host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
   if [[ "$i" == "$sidecar_spark_asr_rank" || "$i" == "$sidecar_spark_tts_rank" ]] && ! release_spark_role_has_transport_worker "$count_plan" "$i"; then
-    ready_marker='sidecar-only worker ready'
+    worker_ready_markers[i]='sidecar-only worker ready'
   else
-    ready_marker="$(release_spark_role_ready_marker "$count_plan" "$i")"
+    worker_ready_markers[i]="$(release_spark_role_ready_marker "$count_plan" "$i")"
   fi
-  # A connect-and-close probe is an invalid selection frame and kills the worker.
-  until release_ssh "$host" "test \"\$(docker inspect -f '{{.State.Status}}' '$remote' 2>/dev/null)\" = running && docker logs '$remote' 2>&1 | grep -q '$ready_marker'" 2>/dev/null; do
-    ((SECONDS < deadline)) || { release_ssh "$host" "docker logs --tail 100 '$remote'" >&2 || true; release_die "$host native expert did not become ready"; }
-    sleep 1
+done
+
+# Check all pending ranks each round so a slow rank cannot mask another's exit.
+# A connect-and-close probe is an invalid selection frame and kills the worker.
+while ((${#worker_ready_markers[@]})); do
+  for i in "${!worker_ready_markers[@]}"; do
+    host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
+    # Only a successful inspect can establish terminal state. Retry transport
+    # and daemon failures under the same deadline as a still-loading worker.
+    if worker_state="$(release_ssh "$host" "
+      state=\$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' '$remote') || exit 1
+      case \$state in
+        running:*) docker logs '$remote' 2>&1 | grep -q '${worker_ready_markers[i]}' ;;
+        exited:*|dead:*) echo \"\$state\" ;;
+        *) exit 1 ;;
+      esac" 2>/dev/null)"; then
+      # Ignore any login banner preceding the probe's output.
+      if [[ "${worker_state##*$'\n'}" =~ ^(exited|dead):([0-9]+)$ ]]; then
+        worker_failure="$host native expert rank $i ${BASH_REMATCH[1]} during startup (exit code ${BASH_REMATCH[2]})"
+        release_ssh "$host" "docker logs --tail 100 '$remote'" >&2 || true
+        release_die "$worker_failure"
+      fi
+      unset 'worker_ready_markers[i]'
+    elif ((SECONDS >= deadline)); then
+      release_ssh "$host" "docker logs --tail 100 '$remote'" >&2 || true
+      release_die "$host native expert did not become ready"
+    fi
   done
+  ((${#worker_ready_markers[@]} == 0)) || sleep 1
 done
 
 start_coordinator
