@@ -41,7 +41,8 @@
 use super::*;
 use super::scores::RetainedScores;
 use crate::families::deepseek_v41::v41_backbone_cache::{BackboneMark, CacheLease, UNIT_BYTES, UNIT_TOKENS};
-use crate::families::deepseek_v41::v41_requests::RequestMark;
+use crate::families::deepseek_v41::v41_requests::{RequestImages, RequestMark};
+use crate::shared::qwen::scheduler::Prompt;
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::prefix::{cuda_copy::range, HostCopyEngine};
@@ -348,6 +349,12 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
     }
     fn restore_with(&self, mark: Option<&Mark>, saved: Option<&V41Meta>, placement: &mut V41Placement,
         plan: &RestorePlan, context: &RestoreContext<'_>) -> Result<(), BoxError> {
+        // Install barriers before restoring the Engram cursor. A hit may skip
+        // every encoder job, or start replay just after the last image.
+        if !context.media.is_empty() {
+            let images = RequestImages::from_media(context.media).map_err(boxed)?;
+            self.requests.borrow_mut().attach_images(placement.lease, images).map_err(boxed)?;
+        }
         self.bind_units(placement, plan.lag.source_end).map_err(boxed)?;
         let mut requests = self.requests.borrow_mut();
         if plan.restores_mark() {
@@ -569,21 +576,18 @@ impl<'a> V41Cache<'a> {
     }
 
     /// Admit a request leased at `lease` (fresh, its draft request admitted as `draft_id`):
-    /// look `keys` up (media-keyed copy of `native`), allocate units for `capacity` tokens
+    /// look up the prefill prefix of `prompt`, allocate units for `capacity` tokens
     /// (its reservation: prompt plus a decode chunk), restore. Pool pressure is
     /// `SourcePoolExhausted`; a restore that fails is a miss.
     #[allow(clippy::too_many_arguments)]
     pub fn admit<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, mut draft: Option<&mut DraftRuntime<'_, 'a, C>>,
-        lease: CacheLease, draft_id: Option<u64>, keys: &[u32], native: &[u32], media: &[MediaSpan], capacity: usize,
+        lease: CacheLease, draft_id: Option<u64>, prompt: &Prompt, prefill_end: usize, capacity: usize,
         cold: bool) -> Result<Restored> {
         self.reclaim(requests, draft.as_deref_mut())?;
         let family = V41Prefix::new(requests, draft, &self.arenas);
         let build = |units: Vec<u32>| V41Placement { units, lease, draft: draft_id, len: 0, plan: None };
-        let admitted = if cold || !self.cache.enabled() {
-            self.cache.admit_cold(&family, keys.len(), capacity, build)
-        } else {
-            self.cache.admit_native(&family, keys, native, media, capacity, true, build)
-        };
+        let cold = cold || !self.cache.enabled();
+        let admitted = prompt.admit_prefix(&mut self.cache, &family, prefill_end, capacity, cold, None, build);
         let admitted = match admitted {
             Ok(admitted) => admitted,
             Err(cuteafd_engine::prefix::PrefixError::Pages(pages)) => {
@@ -592,6 +596,11 @@ impl<'a> V41Cache<'a> {
             }
             Err(error) => return Err(anyhow::anyhow!("{error}")),
         };
+        // Hits attached their spans in restore_with. A cold retry has
+        // discarded the failed attempt's state but kept the same lease.
+        if admitted.resume == 0 && !prompt.keys.spans().is_empty() {
+            requests.attach_images(lease, RequestImages::from_media(prompt.keys.spans())?)?;
+        }
         let scores = match &admitted.after {
             Some(after) => {
                 let logits = after.logits.as_ref().context("exact prefix has no retained logits")?;

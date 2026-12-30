@@ -1,6 +1,7 @@
 //! Request-owned image layout and lazily prepared complete embedding spans.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_io::{V41ImageSpan, V41_MAX_IMAGES};
+use cuteafd_core::MediaSpan;
+use cuteafd_loader_io::V41_MAX_IMAGES;
 use std::borrow::Cow;
 
 const ROW_BYTES: usize = 5120 * 2;
@@ -14,19 +15,18 @@ pub struct RequestImages {
     spans: Vec<Span>,
 }
 impl RequestImages {
-    pub fn new(images: &[V41ImageSpan]) -> Result<Self> {
-        Self::from_ranges(
-            &images
-                .iter()
-                .map(|s| (s.start, s.image.grid().tokens()))
-                .collect::<Vec<_>>(),
-        )
+    /// Restore needs image barriers even when every image was a prefix
+    /// hit and its feature bytes will never be materialized.
+    pub fn from_media(media: &[MediaSpan]) -> Result<Self> {
+        ensure!(media.iter().all(|span| !span.key.is_audio()), "V4.1 requires image spans");
+        Self::from_ranges(media.iter().map(|s| (s.start, s.len)))
     }
-    fn from_ranges(ranges: &[(usize, usize)]) -> Result<Self> {
+
+    fn from_ranges(ranges: impl ExactSizeIterator<Item = (usize, usize)>) -> Result<Self> {
         ensure!(ranges.len() <= V41_MAX_IMAGES, "too many request images");
         let mut spans = Vec::with_capacity(ranges.len());
         let mut previous = 0;
-        for &(start, rows) in ranges {
+        for (start, rows) in ranges {
             let end = start
                 .checked_add(rows)
                 .context("request image span overflow")?;
@@ -138,7 +138,7 @@ mod tests {
     use super::*;
     #[test]
     fn chunk_and_replay_masks_include_every_image_delimiter() -> Result<()> {
-        let images = RequestImages::from_ranges(&[(63, 10), (128, 7)])?;
+        let images = RequestImages::from_ranges([(63, 10), (128, 7)].into_iter())?;
         assert_eq!(
             images.mask(60, 16)?.unwrap(),
             [vec![false; 3], vec![true; 10], vec![false; 3]].concat()
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn features_are_lazy_bounded_and_addressed_by_request_position() -> Result<()> {
         let mut images =
-            RequestImages::from_ranges(&(0..16).map(|i| (i * 1024, 1024)).collect::<Vec<_>>())?;
+            RequestImages::from_ranges((0..16).map(|i| (i * 1024, 1024)))?;
         assert_eq!(images.needed(16384, 16384)?, Vec::<usize>::new());
         assert_eq!(images.needed(16384, 16400)?, Vec::<usize>::new());
         assert_eq!(images.needed(1023, 1025)?, vec![0, 1]);
@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(images.needed(1023, 1025)?, vec![1]);
         assert!(images.install(0, vec![0; 1024 * ROW_BYTES]).is_err());
         assert!(images.install(16, Vec::new()).is_err());
-        assert!(RequestImages::from_ranges(&[(0, 1); 17]).is_err());
+        assert!(RequestImages::from_ranges([(0, 1); 17].into_iter()).is_err());
         for ranges in [
             vec![(usize::MAX, 1)],
             vec![(1, 0)],
@@ -184,7 +184,7 @@ mod tests {
             vec![(0, 5), (4, 5)],
             vec![(1_048_576, 1)],
         ] {
-            assert!(RequestImages::from_ranges(&ranges).is_err());
+            assert!(RequestImages::from_ranges(ranges.into_iter()).is_err());
         }
         Ok(())
     }

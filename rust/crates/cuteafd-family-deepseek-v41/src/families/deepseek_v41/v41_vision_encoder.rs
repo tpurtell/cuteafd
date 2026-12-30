@@ -431,17 +431,32 @@ impl Encoder {
             Self::Remote(e) => Some(e.health_handle()),
         }
     }
-    pub fn image_job(image: &V41Image) -> EncodeJob {
+    pub fn image_job(image: V41Image) -> EncodeJob {
         let grid = image.grid();
         EncodeJob::image(
             ImageKey(*image.identity()),
             [1, grid.vit_height as u32, grid.vit_width as u32],
-            image.patches().to_vec().into(),
+            image.into_patches(),
             grid.tokens(),
             5120,
         )
     }
+}
 
+impl crate::shared::qwen::scheduler::Encoder for Encoder {
+    fn available(&self) -> bool {
+        match self {
+            Self::Local(encoder) => encoder.healthy.load(Ordering::Acquire),
+            Self::Remote(encoder) => encoder.healthy(),
+            Self::Off | Self::Pending { .. } => false,
+        }
+    }
+
+    fn gpu_turn(&self) -> Option<Arc<crate::shared::gpu_turn::GpuTurn>> {
+        // This encoder has no private turn. The primary scheduler resolves
+        // its explicit or process-wide paired turn independently of vision.
+        None
+    }
 }
 
 impl EncoderClient for Encoder {
