@@ -2331,6 +2331,7 @@ hf_home="${12:?missing HF_HOME}"
 # This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
 cache_root="${13:?missing remote cache root}"
 dry_run_mode="${14:-0}"
+expected_exl3="${15:-none}"
 [[ "$wip_instance_arg" != __none__ ]] || wip_instance_arg=
 [[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$cache_root/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
 wip_cp() { # slot files come from the container when it exists, else from the WIP root
@@ -2381,6 +2382,11 @@ if [[ "$wip_slot" != __none__ ]]; then
     die "WIP slot $wip_slot has no spark-expert artifacts in $wip_spark_container or $wip_root_arg"
   wip_cp "slots/$wip_slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/" ||
     die "WIP slot $wip_slot lacks docker/release-entrypoint.sh"
+  if [[ "$expected_exl3" != none ]]; then
+    actual_exl3="$(LC_ALL=C; cat "$raw"/exl3/exl3-v41-k*-mul1/manifest.json | sha256sum)" ||
+      die "missing Spark MUL1 package inventory"
+    [[ "${actual_exl3%% *}" == "$expected_exl3" ]] || die "Spark MUL1 package differs from coordinator planning metadata"
+  fi
   mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
   mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
   [[ ! -f "$raw/libcuteafd_kernels.so" ]] || mv "$raw/libcuteafd_kernels.so" "$tmp_dir/lib/"
@@ -2407,9 +2413,14 @@ if [[ "$wip_slot" != __none__ ]]; then
 fi
 REMOTE
 )"
+expected_exl3=none
+if [[ -n "$wip_slot" && -d "$wip_layout/share/exl3" ]]; then
+  expected_exl3="$(LC_ALL=C; cat "$wip_layout"/share/exl3/exl3-v41-k*-mul1/manifest.json | sha256sum)"
+  expected_exl3="${expected_exl3%% *}"
+fi
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"
-  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" "$dry_run" <<<"$v41_spark_preflight_script")" || release_die "Spark host preflight failed on $host (see the messages above)"
+  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" "$dry_run" "$expected_exl3" <<<"$v41_spark_preflight_script")" || release_die "Spark host preflight failed on $host (see the messages above)"
   if [[ -n "$wip_slot" && "$dry_run" == 0 ]]; then
     mapfile -t staged_receipts < <(printf '%s\n' "$spark_manifest" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p')
     ((${#staged_receipts[@]} == 1)) ||

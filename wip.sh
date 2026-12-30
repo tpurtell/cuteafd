@@ -883,6 +883,10 @@ wip_build_resource_release() {
       holder_expired=1
     fi
   fi
+  if [[ -n "${wip_spark_exl3_tmp:-}" ]]; then
+    rm -f "$wip_spark_exl3_tmp"
+    wip_spark_exl3_tmp=""
+  fi
   if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
     rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
     wip_qwen4_spark_receipt_tmp=""
@@ -2703,7 +2707,8 @@ if [[ -n "$wip_build_key" && "$wip_reuse_mode" == on ]]; then
   seed_wip_root=""
   ((wip_spark_leg == 0 || wip_from_slot_nest_source == 1)) ||
     seed_wip_root="$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container'")"
-  if [[ "$role" != expert ]] && wip_reuse_role coordinator "" "$(realpath "$state_dir")" "$wip_coordinator_key"; then
+  # This opt-in coordinator must seal the current worker receipt, even on a native cache hit.
+  if [[ "$role" != expert && "${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" != ON ]] && wip_reuse_role coordinator "" "$(realpath "$state_dir")" "$wip_coordinator_key"; then
     wip_reused_coordinator=1
   fi
   if [[ "$role" != coordinator && -n "$seed_wip_root" ]]; then
@@ -3056,17 +3061,26 @@ build_coordinator() {
     ((rust_status == 0)) || release_die "coordinator WIP Rust phase failed (exit $rust_status)"
   fi
   [[ "$phase" != rust ]] || return 0
-  local -a qwen4_spark_finalize_env=()
+  local -a coordinator_finalize_env=()
+  local spark_exl3_rel=""
+  if [[ "${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" == ON && "${wip_spark_leg:-0}" == 1 ]]; then
+    spark_exl3_rel="incoming/spark-exl3.$slot.$wip_generation.json"
+    wip_spark_exl3_tmp="$state_dir/$spark_exl3_rel"
+    mkdir -p "$state_dir/incoming"
+    wip_read_seed_artifact "slots/$slot/spark-expert/workspace/.cuteafd-wip/spark-exl3.json" "$wip_spark_exl3_tmp" ||
+      release_die "missing Spark EXL3 planning receipt for $slot"
+    coordinator_finalize_env+=(-e "CUTEAFD_WIP_SPARK_EXL3_RECEIPT=/wip/$spark_exl3_rel")
+  fi
   local qwen4_spark_receipt_host=""
   if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
-    qwen4_spark_finalize_env=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
+    coordinator_finalize_env+=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
     if [[ "${wip_spark_leg:-0}" == 1 ]]; then
       local qwen4_spark_receipt_rel="incoming/qwen4moe-spark-role-receipt.${slot}.${wip_generation:-$$}.json"
       qwen4_spark_receipt_host="$state_dir/$qwen4_spark_receipt_rel"
       wip_qwen4_spark_receipt_tmp="$qwen4_spark_receipt_host"
       wip_fetch_qwen4_moe_spark_receipt "$qwen4_spark_receipt_host"
       coordinator_build=("${coordinator_build[@]:0:2}" -e "CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT=/wip/$qwen4_spark_receipt_rel" "${coordinator_build[@]:2}")
-      qwen4_spark_finalize_env+=(-e CUTEAFD_WIP_QWEN4_MOE_REQUIRE_SPARK=ON)
+      coordinator_finalize_env+=(-e CUTEAFD_WIP_QWEN4_MOE_REQUIRE_SPARK=ON)
     fi
   fi
   native_store_sync "" "${state_dir:-/nonexistent}" "$(uname -m)" coordinator import
@@ -3107,13 +3121,17 @@ build_coordinator() {
   fi
   native_store_sync "" "${state_dir:-/nonexistent}" "$(uname -m)" coordinator publish
   wip_exec docker exec -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_coordinator_key:-}" \
-    ${qwen4_spark_finalize_env[@]+"${qwen4_spark_finalize_env[@]}"} \
+    ${coordinator_finalize_env[@]+"${coordinator_finalize_env[@]}"} \
     -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" \
     -e "CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=$wip_coordinator_expert_families" "$coordinator_container" \
     python3 /wip/source/scripts/build/build-process.py --channel --timeout 300 -- \
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source coordinator "$slot" /wip/output/coordinator \
     "$COORDINATOR_DOCKER_DEV" "$image_id" "$image_layers"
+  if [[ -n "$spark_exl3_rel" ]]; then
+    rm -f "$wip_spark_exl3_tmp"
+    wip_spark_exl3_tmp=""
+  fi
   if [[ -n "$qwen4_spark_receipt_host" ]]; then
     rm -f "$qwen4_spark_receipt_host"
     wip_qwen4_spark_receipt_tmp=""
@@ -3176,7 +3194,7 @@ build_expert() (
     release_die "Spark WIP library linking on $seed_host failed"
   local qwen4_remote=()
   [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != ON ]] || qwen4_remote=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
-  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
+  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_V41_MUL1_A8_DECODE=${CUTEAFD_WIP_V41_MUL1_A8_DECODE:-OFF}" -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
     python3 /wip/source/scripts/build/build-process.py --channel --timeout 300 -- \
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source spark-expert "$slot" /wip/output/expert \

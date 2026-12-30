@@ -536,3 +536,48 @@ def test_exl3_m128_cooperative_decode_contract_across_sm120_and_sm121():
         assert tool.spark_decode_cell(geometry, 'spark', profile, 256, list(bits)) is None
 
 
+
+
+def test_spark_mul1_planning_metadata(tmp_path):
+    import hashlib
+    import runpy
+
+    package = load_tool()
+    helper = runpy.run_path(str(REPO / "scripts/build/spark-exl3-metadata.py"))
+    name = "exl3-v41-k2p53-mul1"
+    worker, coordinator, dest = (tmp_path / part for part in ("worker", "coordinator", "share"))
+    layouts, variants, files = [], [], {}
+    for _, width, _, _, _, names in package.profiles_for_role("spark", "v41"):
+        for layout in names:
+            if not layout.startswith("tp2-rank"):
+                continue
+            layouts.append(layout)
+            for rows, schedule, options in package.slot_exports(
+                    "v41", "spark", width, "mul1", [], a8_decode=True):
+                directory = f"{layout}/m{rows}-{schedule}"
+                variants.append({"directory": directory})
+                rel = f"{directory}/v41_exl3.json"
+                path = worker / name / rel
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(options))
+                files[rel] = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    common = dict(schema="cuteafd.exl3-package.v1", geometry="v41", codebook="mul1",
+                  sparkinfer_revision="shared", mul1_a8_decode=True)
+    (worker / name / "manifest.json").write_text(json.dumps(dict(
+        common, role="spark", compute=[12, 1], requested_layouts=layouts, variants=variants, files=files)))
+    (coordinator / name).mkdir(parents=True)
+    (coordinator / name / "manifest.json").write_text(json.dumps(dict(common, role="coordinator", compute=[12, 0])))
+    receipt = helper["pack"](worker)
+    helper["install"](receipt, coordinator, dest)
+    assert len(files) == 2 * len(package.FITQ_A8_DECODE_CAPACITIES)
+    for rel in [*files, "manifest.json"]:
+        assert (dest / name / rel).read_bytes() == (worker / name / rel).read_bytes()
+    assert not list(coordinator.rglob("tp2-rank*"))
+    receipt[name]["files"][next(iter(files))] += " "
+    with pytest.raises(ValueError, match="v41_exl3.json"):
+        helper["install"](receipt, coordinator, dest)
+    manifest = json.loads(receipt[name]["manifest"])
+    manifest["requested_layouts"].pop()
+    receipt[name]["manifest"] = json.dumps(manifest)
+    with pytest.raises(ValueError, match="tp2-rank"):
+        helper["install"](receipt, coordinator, dest)
