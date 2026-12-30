@@ -567,6 +567,11 @@ pub(crate) struct PlanArgs {
     /// Option C3 per-step lossless pinned-map invariance; other families and unknown values fail closed).
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
     pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Who computes an expert of a partially cached layer in prefill when card and Sparks hold it: `none` (the
+    /// Sparks) or `all` (the card). NemoChonk with `EXPERT_SWAP_BOUNDARY=static|on`.
+    #[arg(long, env = "EXPERT_PREFILL_ON_CARD", default_value = "none",
+        value_parser = |text: &str| text.parse::<cuteafd_core::expert_cache::ExpertPrefillOnCard>())]
+    pub(crate) expert_prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
     /// Removed whole-layer GPU1 placement flag.
     #[arg(long = "peer-expert-ranges", hide = true, value_parser = reject_peer_expert_ranges)]
     pub(crate) deprecated_peer_expert_ranges: bool,

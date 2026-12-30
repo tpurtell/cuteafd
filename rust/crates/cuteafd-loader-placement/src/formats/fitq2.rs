@@ -1159,6 +1159,9 @@ pub struct LayerWideFacts {
     pub one_input_sign: bool,
     /// Code marker and FP32 row scales of every expert's FC2, in expert order.
     pub fc2_scales: Vec<(u32, PhysicalPart)>,
+    /// Whether this start admitted split prefill for the layer: the card computes its resident experts, the Sparks the
+    /// rest. False unless the family's admission sets it; read it through `runs_ws_a8_prefill`.
+    pub split_prefill: bool,
 }
 
 /// FITQ splits the intermediate axis in whole H128 rotation blocks. Anchor the
@@ -1180,6 +1183,13 @@ impl RoutedLayerStaging {
     /// True iff this layer stages a strict subset of experts (`#1520` partial residency).
     pub fn is_partial_residency(&self) -> bool {
         self.resident_experts.is_some()
+    }
+
+    /// Whether the card may run FITQ WS A8 prefill on this layer: a complete layer always, a partial one only where
+    /// this start admitted split prefill (#1645). The launch guard and priming follow it, through the mounted weights;
+    /// a package without such a layer never runs its WS A8 programs.
+    pub fn runs_ws_a8_prefill(&self) -> bool {
+        !self.is_partial_residency() || self.layer_wide.as_ref().is_some_and(|facts| facts.split_prefill)
     }
 
     /// One-SUH programs read row 0 of `gate_suh` / `up_suh` for every route. True iff expert 0 is not resident
@@ -2504,6 +2514,7 @@ fn plan_routed_layer_staging_inner(
         snapshot: view.snapshot().to_owned(),
         one_input_sign: input_signs.len() == 1,
         fc2_scales,
+        split_prefill: false,
     });
 
     let arena = WeightArenaLayout::new(format!("fitq2/{layer_prefix}"), arena_regions.clone())?;

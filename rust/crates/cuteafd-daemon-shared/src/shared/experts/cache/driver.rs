@@ -8,7 +8,7 @@
 use super::{
     ExpertCodePair, Fitq2LayerDeviceTarget, GpuRepackExecutor, MapPinId, MasterLayerInit,
     MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig, OnlineSwapCoordinator,
-    PullTransportClient, RepackDestOwner, RouteDeltaBatch, SwapEpoch, TickSummary,
+    PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch, SwapEpoch, TickSummary,
     WaveRouteObserver,
 };
 use crate::shared::experts::{exl3::fitq2::residency_for_fitq2_layer, pull::now_ns, pull_attach};
@@ -19,7 +19,7 @@ use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
     V41Exl3Layer,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -76,6 +76,8 @@ pub struct OnlineStepDriver<'a> {
     lane_meta_stage: HostAllocation<'a>,
     lane_meta_stage_alias: *mut c_void,
     lane_meta_stage_frame_bytes: usize,
+    /// Per swappable layer: offset of its prefill bitset in a stage frame (#1645); empty without a prefill share.
+    prefill_stage: BTreeMap<usize, usize>,
     /// Per genuinely partial-residency layer: `(descriptor_stage_offset, bitset_stage_offset, descriptor_device_ptr)`.
     layer_stage_map: BTreeMap<usize, (usize, usize, *mut c_void)>,
     step_events: StepEventRing<'a>,
@@ -299,6 +301,7 @@ impl<'a> OnlineStepDriver<'a> {
             lane_meta_stage,
             lane_meta_stage_alias,
             lane_meta_stage_frame_bytes: frame_bytes,
+            prefill_stage: BTreeMap::new(),
             layer_stage_map,
             step_events,
             next_step_fence_id: 1,
@@ -309,6 +312,40 @@ impl<'a> OnlineStepDriver<'a> {
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
+    }
+
+    /// Before the first step and before [`Self::observer`] is handed out: also publish the experts the card computes
+    /// in prefill ([`Self::begin_step_with_prefill`]) and count split prefill waves.
+    pub fn enable_prefill_share(&mut self) -> Result<()> {
+        ensure!(
+            self.prefill_stage.is_empty() && self.next_step_fence_id == 1 && self.active_step_events.is_empty(),
+            "prefill share enabled after the first online step"
+        );
+        let mut cursor = self.lane_meta_stage_frame_bytes.next_multiple_of(8);
+        for (&layer, state) in self.coordinator.master().layers() {
+            self.prefill_stage.insert(layer, cursor);
+            cursor += state.bitset_bytes();
+        }
+        let ring_bytes = cursor
+            .checked_mul(cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING)
+            .context("online lane_meta_stage ring bytes overflow")?;
+        ensure!(
+            ring_bytes <= self.lane_meta_stage.buffer.bytes,
+            "{} online lane_meta_stage ring with prefill bitsets {ring_bytes} exceeds admitted {}",
+            self.family_label,
+            self.lane_meta_stage.buffer.bytes
+        );
+        self.lane_meta_stage_frame_bytes = cursor;
+        self.observer.enable_prefill()
+    }
+
+    /// The experts of `layer` in the current map; `None` for a layer that is not swapped.
+    pub fn resident_experts(&self, layer: usize) -> Option<Vec<usize>> {
+        self.coordinator.master().layer(layer).map(|state| state.resident_experts())
+    }
+
+    fn prefill_totals(&self) -> (u64, u64, u64) {
+        self.observer.prefill().map_or((0, 0, 0), WaveRouteObserver::totals)
     }
 
     pub fn observer(&self) -> Arc<WaveRouteObserver> {
@@ -455,6 +492,7 @@ impl<'a> OnlineStepDriver<'a> {
         if should_log {
             self.last_log_ns = now;
             let t = self.coordinator.telemetry();
+            let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
             tracing::info!(
                 family = self.family_label,
                 epoch = t.current_epoch,
@@ -473,6 +511,9 @@ impl<'a> OnlineStepDriver<'a> {
                 slots_quarantined = t.slots_quarantined,
                 k_stage_stalls = t.k_stage_stalls,
                 hit_rate = t.hit_rate(),
+                prefill_card_routes,
+                prefill_spark_routes,
+                prefill_waves,
                 step_boundary_stalls = t.step_boundary_stalls,
                 transport_down = t.transport_down,
                 "EXPERT_SWAP_BOUNDARY=on telemetry"
@@ -501,6 +542,22 @@ impl<'a> OnlineStepDriver<'a> {
         bitsets_base: *mut c_void,
         stream: *mut c_void,
     ) -> Result<(SwapEpoch, usize)> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_with_prefill(bitsets_base, None, stream) }
+    }
+
+    /// [`Self::begin_step`] that also publishes the prefill bitsets of `share`: of every layer whose resident map
+    /// changed, and of every layer with a new wanted set. A driver with an enabled share takes it in every step.
+    ///
+    /// # Safety
+    /// As [`Self::begin_step`]; `bitsets_base` also covers the table of `share`.
+    pub unsafe fn begin_step_with_prefill(
+        &mut self,
+        bitsets_base: *mut c_void,
+        mut share: Option<&mut PrefillShare>,
+        stream: *mut c_void,
+    ) -> Result<(SwapEpoch, usize)> {
+        ensure!(share.is_some() != self.prefill_stage.is_empty(), "online step with a mismatched prefill share");
         if self.free_step_event_slots.is_empty() {
             let active_ids: Vec<u64> = self.active_step_events.keys().copied().collect();
             for fid in active_ids {
@@ -529,9 +586,13 @@ impl<'a> OnlineStepDriver<'a> {
         let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_lane_step(0, synced)?;
-        if !changed.is_empty() {
+        let mut shares: BTreeSet<usize> = share.as_ref().map_or_else(BTreeSet::new, |share| share.dirty().collect());
+        if share.is_some() {
+            shares.extend(changed.iter().copied());
+        }
+        if !changed.is_empty() || !shares.is_empty() {
             let mut regions: Vec<(*mut c_void, *const c_void, u64)> =
-                Vec::with_capacity(changed.len() * 2);
+                Vec::with_capacity(changed.len() * 2 + shares.len());
             let frame_base = ring_slot * self.lane_meta_stage_frame_bytes;
             let alias_base = self.lane_meta_stage_alias.wrapping_byte_add(frame_base);
             let stage_bytes = &mut self.lane_meta_stage.bytes_mut()
@@ -560,6 +621,26 @@ impl<'a> OnlineStepDriver<'a> {
                     alias_base.wrapping_byte_add(bit_off) as *const c_void,
                     bit_len as u64,
                 ));
+            }
+            if let Some(share) = share.as_deref_mut() {
+                for &layer_id in &shares {
+                    let state = self
+                        .coordinator
+                        .master()
+                        .layer(layer_id)
+                        .with_context(|| format!("prefill share of layer {layer_id}, which has no online map"))?;
+                    let offset = *self
+                        .prefill_stage
+                        .get(&layer_id)
+                        .with_context(|| format!("missing prefill stage offset for layer {layer_id}"))?;
+                    let len = state.bitset_bytes();
+                    let device = share.publish(layer_id, &state.resident_bitset, &mut stage_bytes[offset..offset + len])?;
+                    regions.push((
+                        bitsets_base.wrapping_byte_add(device),
+                        alias_base.wrapping_byte_add(offset) as *const c_void,
+                        len as u64,
+                    ));
+                }
             }
             for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
                 // SAFETY: forwarded from caller's `begin_step` safety contract: mapped pinned
@@ -609,6 +690,7 @@ impl<'a> OnlineStepDriver<'a> {
 impl Drop for OnlineStepDriver<'_> {
     fn drop(&mut self) {
         let t = self.coordinator.telemetry();
+        let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
         tracing::info!(
             family = self.family_label,
             epoch = t.current_epoch,
@@ -619,6 +701,9 @@ impl Drop for OnlineStepDriver<'_> {
             pull_failed_link = t.pull_failed_link,
             slots_quarantined = t.slots_quarantined,
             hit_rate = t.hit_rate(),
+            prefill_card_routes,
+            prefill_spark_routes,
+            prefill_waves,
             step_boundary_stalls = t.step_boundary_stalls,
             transport_down = t.transport_down,
             "EXPERT_SWAP_BOUNDARY=on driver drop summary"

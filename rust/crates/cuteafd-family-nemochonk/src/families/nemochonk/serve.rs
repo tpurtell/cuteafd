@@ -290,6 +290,7 @@ pub(super) fn console_layout(
         "draft_kv_cache": resolved.kv.draft.label(),
         "exl3_decode": resolved.fitq_decode.to_string(),
         "expert_swap_boundary": resolved.expert_swap_boundary.to_string(),
+        "expert_prefill_on_card": resolved.expert_prefill_on_card.to_string(),
         "vision": vision_label(vision),
     });
     layout.lanes = 1;

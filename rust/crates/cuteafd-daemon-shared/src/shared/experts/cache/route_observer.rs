@@ -96,9 +96,34 @@ pub struct WaveRouteObserver {
     hot_routes: AtomicU64,
     cold_routes: AtomicU64,
     observed_waves: AtomicU64,
+    /// The same counters for prefill waves split between card and Sparks (#1645).
+    prefill: std::sync::OnceLock<Box<WaveRouteObserver>>,
 }
 
 impl WaveRouteObserver {
+    /// From now on counts split prefill waves as well, apart from decode. In place: the swap coordinator and the
+    /// exchange worker hold this same observer.
+    pub fn enable_prefill(&self) -> anyhow::Result<()> {
+        let prefill = Box::new(Self::new(self.layer_ids.clone(), self.experts_per_layer)?);
+        anyhow::ensure!(self.prefill.set(prefill).is_ok(), "prefill waves are counted already");
+        Ok(())
+    }
+
+    /// The counters of split prefill waves; they stay until someone drains them.
+    pub fn prefill(&self) -> Option<&WaveRouteObserver> {
+        self.prefill.get().map(Box::as_ref)
+    }
+
+    /// The counters a masked wave belongs to.
+    pub fn for_phase(&self, prefill: bool) -> Option<&WaveRouteObserver> {
+        if prefill { self.prefill() } else { Some(self) }
+    }
+
+    /// `(hot routes, cold routes, waves)` since the last drain.
+    pub fn totals(&self) -> (u64, u64, u64) {
+        (self.hot_routes.load(Relaxed), self.cold_routes.load(Relaxed), self.observed_waves.load(Relaxed))
+    }
+
     /// Create an observer tracking `layer_ids` (sorted, unique) with `experts_per_layer` experts.
     pub fn new(mut layer_ids: Vec<usize>, experts_per_layer: usize) -> anyhow::Result<Self> {
         layer_ids.sort_unstable();
@@ -120,6 +145,7 @@ impl WaveRouteObserver {
             hot_routes: AtomicU64::new(0),
             cold_routes: AtomicU64::new(0),
             observed_waves: AtomicU64::new(0),
+            prefill: std::sync::OnceLock::new(),
         })
     }
 
@@ -141,7 +167,7 @@ impl WaveRouteObserver {
         }
     }
 
-    /// Record one masked decode/verify wave **after** RDMA dispatch.
+    /// Record one masked wave of this observer's phase **after** RDMA dispatch.
     ///
     /// Deduplicates expert appearances within the wave using a stack-allocated bitset so each
     /// distinct expert appearing in the wave increments its per-layer counter by 1 (matching

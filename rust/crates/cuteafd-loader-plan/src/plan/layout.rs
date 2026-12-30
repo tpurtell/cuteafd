@@ -513,6 +513,8 @@ pub struct LayoutOptions {
     pub weight_budget_bytes: u64,
     /// Opt-in `#1520` expert residency boundary (`EXPERT_SWAP_BOUNDARY=off|static`, default `off`).
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Whether the card computes its experts of partially cached layers in prefill (`EXPERT_PREFILL_ON_CARD`).
+    pub expert_prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
 }
 
 impl LayoutOptions {
@@ -809,6 +811,7 @@ impl Default for LayoutOptions {
             workspace_manifest: None,
             weight_budget_bytes: u64::MAX,
             expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+            expert_prefill_on_card: Default::default(),
         }
     }
 }

@@ -2599,27 +2599,30 @@ impl<'a> NemoChonkExecution<'a> {
         let unit = Unit::single(0..rows, self.cfg.blocks.len());
         self.begin_prefill_unit(&unit, p, p.len + rows, tokens, &MediaChunk::default())?;
         let head = self.head_rank();
-        for block_idx in unit.layers.clone() {
-            self.attention(block_idx, &unit)?;
-            match self.route(block_idx) {
-                FfnRoute::Local => self.local_ffn(block_idx, &unit)?,
-                FfnRoute::Spark => {
-                    let ticket = self.send_experts(block_idx, &unit)?;
-                    self.land_experts(block_idx, &unit, ticket)?;
+        self.with_prefill_expert_step(|this| {
+            for block_idx in unit.layers.clone() {
+                this.attention(block_idx, &unit)?;
+                match this.route(block_idx) {
+                    FfnRoute::Local => this.local_ffn(block_idx, &unit)?,
+                    FfnRoute::Spark => {
+                        let ticket = this.send_experts(block_idx, &unit)?;
+                        this.land_experts(block_idx, &unit, ticket)?;
+                    }
+                }
+                if let Some(hook) = on_block.as_deref_mut() {
+                    this.drain_and_check_spark()?;
+                    let wr = this.ranks[head].units[0].rows(
+                        "wide_residual",
+                        0,
+                        rows,
+                        this.cfg.wide_residual.num_residuals * this.cfg.dim,
+                        2,
+                    )?;
+                    hook(block_idx, wr, rows)?;
                 }
             }
-            if let Some(hook) = on_block.as_deref_mut() {
-                self.drain_and_check_spark()?;
-                let wr = self.ranks[head].units[0].rows(
-                    "wide_residual",
-                    0,
-                    rows,
-                    self.cfg.wide_residual.num_residuals * self.cfg.dim,
-                    2,
-                )?;
-                hook(block_idx, wr, rows)?;
-            }
-        }
+            Ok(())
+        })?;
         let ctx = self.step_ctx(head, false, 0, rows);
         let last_x = ctx.ws.rows("x", rows - 1, 1, self.cfg.dim, 2)?;
         self.ranks[head].stream.device.run(|| {
@@ -3239,6 +3242,21 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 }
 
 impl<'a> Execution<'a> for NemoChonkExecution<'a> {
+    fn with_prefill_expert_step(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if !self.experts.splits_prefill() {
+            return run(self);
+        }
+        let device = self.ranks[0].stream.device;
+        let stream = self.ranks[0].stream.raw;
+        // SAFETY: `stream` is GPU 0's permanent lane stream; the step ends below on the same stream, also after an error,
+        // and `terminal_teardown` drains it.
+        let step = device.run(|| unsafe { self.experts.begin_online_expert_step(stream) })?;
+        let result = run(self);
+        // SAFETY: as above.
+        let ended = device.run(|| unsafe { self.experts.end_online_expert_step(step, stream) });
+        result.and(ended)
+    }
+
     fn exact_row_graphs(&self) -> bool {
         self.graphs.as_ref().is_some_and(JoinedGraphs::attached)
     }

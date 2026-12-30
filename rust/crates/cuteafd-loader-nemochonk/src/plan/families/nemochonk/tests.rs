@@ -10900,7 +10900,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let two_budgets = vec![recipe::planned_budget(0, PRO_TOTAL_BYTES), recipe::planned_budget(1, PRO_TOTAL_BYTES), budgets[3].clone()];
         let admit = |boundary| {
             recipe::place_dsa(&cfg, &movable, |cfg, inv| {
-                let swap = recipe::ExpertSwapOptions { boundary, budget_bytes: None, ranking: None };
+                let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card: Default::default(), budget_bytes: None, ranking: None };
                 recipe::admit_with_boundary(cfg, &cat, &view, inv, two_cards.clone(), two_budgets.clone(), ExpertTileOrder::InputMajor, &swap,
                     |_| unreachable!("no expert cache on two cards"))
             }, |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()))
@@ -10939,6 +10939,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             ExpertTileOrder::InputMajor,
             &recipe::ExpertSwapOptions {
                 boundary: ExpertSwapBoundary::Off,
+                prefill_on_card: Default::default(),
                 budget_bytes: None,
                 ranking: None,
             },
@@ -10966,6 +10967,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 ExpertTileOrder::InputMajor,
                 &recipe::ExpertSwapOptions {
                     boundary,
+                    prefill_on_card: Default::default(),
                     budget_bytes: None,
                     ranking: None,
                 },
@@ -10999,6 +11001,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         //     and NEVER return `Err`!
         let tiny_swap = recipe::ExpertSwapOptions {
             boundary: ExpertSwapBoundary::Static,
+            prefill_on_card: Default::default(),
             budget_bytes: Some(1024),
             ranking: None,
         };

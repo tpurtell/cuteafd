@@ -1542,14 +1542,18 @@ impl<T: Transport> Backend for Native<T> {
         let slices = (self.placed && self.landing != 0).then(|| vec![cuteafd_transport::LandingSlice {
             offset: job.slice.0, bytes: payload_bytes }; self.ranks]);
         let wave = self.transport.dispatch(&request, slices.as_deref())?;
-        // Record masked decode route telemetry AFTER RDMA dispatch (zero critical-path latency,
+        // Record masked route telemetry AFTER RDMA dispatch, prefill apart from decode (zero critical-path latency,
         // borrowing `request.route_masks` directly with zero per-wave allocation!).
+        let prefill = request.rows.first().is_some_and(|row| row.source_kind == cuteafd_transport::ExpertV2SourceKind::Prefill);
         if let Some(masks) = request.route_masks.as_deref() {
             let rows = request.header.row_count as usize;
             if rows > 0 && request.routes.len() % rows == 0 {
                 let topk = request.routes.len() / rows;
-                crate::shared::experts::cache::route_observer::CACHE_STATS.record(topk, masks, self.route_observer.is_none());
-                if let Some(observer) = &self.route_observer {
+                // The hit rate and the swap trace describe decode, whose waves the swaps are chosen by.
+                if !prefill {
+                    crate::shared::experts::cache::route_observer::CACHE_STATS.record(topk, masks, self.route_observer.is_none());
+                }
+                if let Some(observer) = self.route_observer.as_deref().and_then(|observer| observer.for_phase(prefill)) {
                     observer.record_masked_wave(
                         request.header.layer_id as usize,
                         topk,
@@ -1557,7 +1561,7 @@ impl<T: Transport> Backend for Native<T> {
                         masks,
                     );
                 }
-                if let Some(trace) = swap_trace {
+                if let Some(trace) = swap_trace.filter(|_| !prefill) {
                     trace.posted(job.sequence, request.header.layer_id as u32, topk, &request.routes, masks, staged_ns);
                 }
             }
@@ -1997,7 +2001,7 @@ impl<'a> Waves<'a> {
             if mask_source.is_some() || layout.has_masks() {
                 ensure!(
                     self.masked_routes,
-                    "masked decode wave on a link bootstrapped without mask staging"
+                    "masked wave on a link bootstrapped without mask staging"
                 );
             }
             ensure!(mask_source.is_some() == layout.has_masks(),
@@ -2090,7 +2094,7 @@ impl<'a> Waves<'a> {
         combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
         ensure!(
             self.masked_routes,
-            "masked decode wave on a link bootstrapped without mask staging"
+            "masked wave on a link bootstrapped without mask staging"
         );
         self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: None },
             Some((stream, layout, sources, Some(masks))))
@@ -2155,7 +2159,7 @@ impl<'a> Waves<'a> {
         stream: *mut c_void, combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
         ensure!(
             self.masked_routes,
-            "masked decode wave on a link bootstrapped without mask staging"
+            "masked wave on a link bootstrapped without mask staging"
         );
         // SAFETY: `RequestPlane::new_at`'s contract is `DevicePayload::at`'s; the fence is above.
         let (slice, payload) = unsafe { plane.prepare_send(self.in_place, layout.wire_bytes)? };

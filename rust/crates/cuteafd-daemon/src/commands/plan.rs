@@ -236,6 +236,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 force_gpu_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Gpu),
                 onboard: args.rtx_expert_layers,
                 expert_swap_boundary: args.expert_swap_boundary,
+                expert_prefill_on_card: args.expert_prefill_on_card,
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
                 kv_decode_reserve_chunk: args.kv_decode_reserve_chunk,
@@ -1152,6 +1153,11 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         if let Some(value) = get("EXPERT_SWAP_BOUNDARY") {
             let parsed: cuteafd_core::expert_cache::ExpertSwapBoundary = value.parse()?;
             args.expert_swap_boundary = parsed;
+        }
+    }
+    if !args.explicit_settings.contains("expert_prefill_on_card") {
+        if let Some(value) = get("EXPERT_PREFILL_ON_CARD") {
+            args.expert_prefill_on_card = value.parse()?;
         }
     }
     Ok(())
@@ -7122,6 +7128,7 @@ mod tests {
             drafter_gib: 0.0,
             rtx_expert_layers: None,
             expert_swap_boundary: Default::default(),
+            expert_prefill_on_card: Default::default(),
             deprecated_peer_expert_ranges: false,
             exchange_f32: false,
             attention_placement: "auto".into(),

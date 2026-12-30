@@ -25,6 +25,9 @@ use std::str::FromStr;
 /// Environment / config key controlling expert cache residency mode (`#1520` §5.2).
 pub const EXPERT_SWAP_BOUNDARY_KEY: &str = "EXPERT_SWAP_BOUNDARY";
 
+/// Environment key: whose turn an expert held on both sides is in a prefill wave (#1645).
+pub const EXPERT_PREFILL_ON_CARD_KEY: &str = "EXPERT_PREFILL_ON_CARD";
+
 /// Compact v1 per-layer local slot quota (`descriptor_bits = 9`, `SLOT_ABI_VERSION = 1`,
 /// zero SparkInfer / `b12x` ABI changes).
 pub const V1_MAX_LOCAL_SLOTS_PER_LAYER: usize = 511;
@@ -112,6 +115,43 @@ impl FromStr for ExpertSwapBoundary {
             "static" => Ok(Self::Static),
             "on" => Ok(Self::On),
             other => Err(ExpertSwapBoundaryError(other.to_owned())),
+        }
+    }
+}
+
+/// Which experts of partially cached layers the card computes in prefill, when a Spark holds them too (#1645).
+/// Decode always takes the card's copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExpertPrefillOnCard {
+    /// The Sparks compute the whole prefill wave of such a layer.
+    #[default]
+    None,
+    /// The card computes every expert it holds, the Sparks the others.
+    All,
+}
+
+impl fmt::Display for ExpertPrefillOnCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::All => "all",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unsupported {EXPERT_PREFILL_ON_CARD_KEY}={0:?}; expected none or all")]
+pub struct ExpertPrefillOnCardError(pub String);
+
+impl FromStr for ExpertPrefillOnCard {
+    type Err = ExpertPrefillOnCardError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "all" => Ok(Self::All),
+            other => Err(ExpertPrefillOnCardError(other.to_owned())),
         }
     }
 }

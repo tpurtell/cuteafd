@@ -32,7 +32,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_core::{
-    memory_policy::MemoryPolicy, spark_reply, ExpertGeometry,
+    expert_cache::ExpertPrefillOnCard, memory_policy::MemoryPolicy, spark_reply, ExpertGeometry,
     SparkIngress,
 };
 use cuteafd_ffi::NativeLibrary;
@@ -866,6 +866,24 @@ fn reconcile_admitted_expert_swap_boundary(
         );
     }
     resolved.expert_swap_boundary = effective;
+    // Both ways: placement may be solved again after a pass that fell back.
+    resolved.expert_prefill_on_card = match admitted.partial_expert_cache.as_ref().and_then(|cache| cache.split.prefill.as_ref()) {
+        Some(_) => ExpertPrefillOnCard::All,
+        None => ExpertPrefillOnCard::None,
+    };
+}
+
+/// One pass of the placement loop with expert paging. `requested` is what the operator asked for, in every pass: an
+/// earlier pass may have fallen back and left other values in `resolved`, which afterwards holds what this pass admitted.
+fn admit_requested_expert_swap(
+    resolved: &mut Resolved,
+    requested: &recipe::ExpertSwapOptions,
+    admit: impl FnOnce(&recipe::ExpertSwapOptions) -> Result<recipe::AdmittedFitq2Boundary>,
+) -> Result<recipe::AdmittedFitq2Boundary> {
+    resolved.expert_swap_boundary = requested.boundary;
+    let admitted = admit(requested)?;
+    reconcile_admitted_expert_swap_boundary(resolved, &admitted);
+    Ok(admitted)
 }
 
 pub(super) fn with_runtime<T>(
@@ -1047,7 +1065,7 @@ pub(super) fn with_runtime<T>(
     let partial_only_zero_pin = resolved.expert_swap_boundary.is_enabled()
         && !peers.is_empty()
         && matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
-    let trunk_preload_rows = if partial_only_zero_pin {
+    let trunk_preload_rows = if partial_only_zero_pin && resolved.expert_prefill_on_card == ExpertPrefillOnCard::None {
         resolved.decode_rows
     } else {
         max_expert_rows
@@ -1477,11 +1495,16 @@ pub(super) fn with_runtime<T>(
     );
     let kv_dsa = resolved.kv.dsa;
     let base_settings = settings;
-    let requested_expert_swap_boundary = resolved.expert_swap_boundary;
+    let requested_swap = recipe::ExpertSwapOptions {
+        boundary: resolved.expert_swap_boundary,
+        prefill_on_card: resolved.expert_prefill_on_card,
+        budget_bytes: args.engine.expert_static_budget_bytes,
+        ranking: args.engine.load_expert_static_ranking()?,
+    };
     let mut run_solve = |next_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>| -> Result<_> {
         let mut candidate = base_settings.clone();
         candidate.kv_tier_host = next_kv_tier_host;
-        resolved.expert_swap_boundary = requested_expert_swap_boundary;
+        resolved.expert_swap_boundary = requested_swap.boundary;
         if let Some(fitq2_cat) = fitq2_catalog
             .as_ref()
             .filter(|_| resolved.expert_swap_boundary.is_enabled())
@@ -1504,12 +1527,7 @@ pub(super) fn with_runtime<T>(
                 .as_deref()
                 .context("NemoChonk FITQ 2.0 expert paging requires RTX package directory")?;
             let routed_progs = routed_programs(&resolved);
-            let swap = recipe::ExpertSwapOptions {
-                boundary: resolved.expert_swap_boundary,
-                budget_bytes: args.engine.expert_static_budget_bytes,
-                ranking: args.engine.load_expert_static_ranking()?,
-            };
-            let admitted = recipe::admit_with_boundary(
+            let admitted = admit_requested_expert_swap(&mut resolved, &requested_swap, |swap| recipe::admit_with_boundary(
                 cfg,
                 fitq2_cat,
                 view,
@@ -1517,7 +1535,7 @@ pub(super) fn with_runtime<T>(
                 candidate.clone(),
                 solve_budgets.clone(),
                 tile_order,
-                &swap,
+                swap,
                 |ws_rows| {
                     let ws = RoutedExperts::plan_trunk_fitq2_workspace(
                         pkg,
@@ -1544,8 +1562,7 @@ pub(super) fn with_runtime<T>(
                 } else {
                     err
                 }
-            })?;
-            reconcile_admitted_expert_swap_boundary(&mut resolved, &admitted);
+            }))?;
             Ok((cfg.clone(), inv.clone(), (
                 admitted.settings,
                 admitted.solved,
@@ -1642,6 +1659,7 @@ pub(super) fn with_runtime<T>(
         .value("max-context-tokens", resolved.context)
         .value("prefix-cache-entries", prefix.prefix_cache_entries)
         .value("expert-swap-boundary", resolved.expert_swap_boundary.to_string())
+        .value("expert-prefill-on-card", resolved.expert_prefill_on_card.to_string())
         .publish();
 
     let onboard = placed.onboard_layers;
@@ -6374,6 +6392,7 @@ mod tests {
                 ExpertTileOrder::InputMajor,
                 &recipe::ExpertSwapOptions {
                     boundary,
+                    prefill_on_card: Default::default(),
                     budget_bytes: Some(1024),
                     ranking: None,
                 },
@@ -6449,6 +6468,7 @@ mod tests {
                 ExpertTileOrder::InputMajor,
                 &recipe::ExpertSwapOptions {
                     boundary,
+                    prefill_on_card: ExpertPrefillOnCard::All,
                     budget_bytes: None,
                     ranking: None,
                 },
@@ -6475,6 +6495,46 @@ mod tests {
             });
             assert_eq!(installed_resolved.expert_swap_boundary, boundary);
             assert!(no_warnings.lock().unwrap().is_empty());
+
+            // 3. The placement loop: a pass that falls back, then one that does not. Every pass admits what was requested,
+            //    and `resolved` holds what the last one admitted.
+            assert_eq!(fallback_resolved.expert_prefill_on_card, ExpertPrefillOnCard::None);
+            assert_eq!(installed_resolved.expert_prefill_on_card, ExpertPrefillOnCard::All);
+            let requested = recipe::ExpertSwapOptions { boundary, prefill_on_card: ExpertPrefillOnCard::All, ..Default::default() };
+            let mut resolved = installed_resolved;
+            for (budget_bytes, admits) in [
+                (Some(1024), (ExpertSwapBoundary::Off, ExpertPrefillOnCard::None)),
+                (None, (boundary, ExpertPrefillOnCard::All)),
+            ] {
+                let admitted = admit_requested_expert_swap(&mut resolved, &requested, |swap| {
+                    assert_eq!((swap.boundary, swap.prefill_on_card), (boundary, ExpertPrefillOnCard::All));
+                    recipe::admit_with_boundary(
+                        &cfg,
+                        &cat,
+                        &view,
+                        &inv,
+                        make_settings(),
+                        make_budgets(),
+                        ExpertTileOrder::InputMajor,
+                        &recipe::ExpertSwapOptions { budget_bytes, ..swap.clone() },
+                        |rows| {
+                            workspace::rtx_exl3_workspace_parts_for_backend(
+                                &cfg,
+                                cfg.moe.expert_hidden_dim as u64,
+                                rows as u64,
+                                &inv.routed_backend,
+                                cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
+                            )
+                        },
+                    )
+                })?;
+                assert_eq!(admitted.partial_expert_cache.is_some(), budget_bytes.is_none());
+                assert_eq!((resolved.expert_swap_boundary, resolved.expert_prefill_on_card), admits, "{mode_flag}");
+            }
+            let mut unsplit = installed_admitted;
+            unsplit.partial_expert_cache.as_mut().unwrap().split.prefill = None;
+            reconcile_admitted_expert_swap_boundary(&mut resolved, &unsplit);
+            assert_eq!(resolved.expert_prefill_on_card, ExpertPrefillOnCard::None);
         }
         Ok(())
     }

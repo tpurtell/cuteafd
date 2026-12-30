@@ -779,6 +779,11 @@ impl<'a> Exl3Weights<'a> {
         Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
     }
 
+    /// [`cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging::runs_ws_a8_prefill`] of the mounted layer.
+    pub(crate) fn runs_ws_a8_prefill(&self) -> bool {
+        !self.layout.partial_residency || self.layer_wide.as_ref().is_some_and(|facts| facts.split_prefill)
+    }
+
     fn fitq_ws_a8_layer_wide(&self) -> Result<Option<&cuteafd_loader_placement::formats::fitq2::LayerWideFacts>> {
         ensure!(self.layout.partial_residency == self.layer_wide.is_some(),
             "layer {:?}: FITQ WS A8 needs the facts of all experts exactly on a partial-residency layer", self.layout.layer);
@@ -809,7 +814,7 @@ impl<'a> Exl3Weights<'a> {
     /// rotation, #622, `shared`): verify once, from the resident tables, that every resident
     /// expert's rows equal it. On partial-residency layers the manifest must name one `sign_in`
     /// for all experts, resident or not (#1645), only the rows of `resident_bitset` are compared
-    /// with row 0, and `Exl3Execution` refuses launching FITQ WS A8. Ungated
+    /// with row 0, and `Exl3Execution` launches FITQ WS A8 only where split prefill was admitted. Ungated
     /// layers carry `up_suh` only and forbid `shared`. Precedes every graph capture: it runs
     /// at the first A8 bind.
     pub fn fitq_ws_a8_one_suh(
