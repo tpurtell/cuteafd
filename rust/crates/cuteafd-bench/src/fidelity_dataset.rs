@@ -3842,6 +3842,86 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_reference_refuses_the_other_checkpoints_evidence() {
+        // What the two published datasets record, each value under every path that repeats it.
+        const ID: &[&str] = &["/manifest/root_checkpoint/id", "/manifest/checkpoint",
+            "/qualification/reference_provenance/snapshot_identity/checkpoint",
+            "/qualification/prefix_qualification/snapshot_identity/checkpoint",
+            "/qualification/reference_provenance/source_pin/checkpoint"];
+        const REVISION: &[&str] = &["/manifest/root_checkpoint/revision",
+            "/qualification/reference_provenance/snapshot_identity/snapshot_revision",
+            "/qualification/prefix_qualification/snapshot_identity/snapshot_revision",
+            "/qualification/reference_provenance/source_pin/revision"];
+        const PARAMS: &[&str] = &["/qualification/reference_provenance/snapshot_identity/config_sha256",
+            "/qualification/prefix_qualification/snapshot_identity/config_sha256"];
+        const LAYERS: &[&str] = &["/qualification/reference_provenance/official_forward/layers",
+            "/qualification/reference_provenance/gates/official_forward/layers"];
+        const HARNESS: &[&str] = &["/qualification/reference_provenance/harness_commit"];
+        const GOLDEN: &[&str] = &["/qualification/reference_provenance/source_pin/golden_sha256"];
+        const LAYER_MAJOR: &[&str] = &["/qualification/reference_provenance/source_pin/layer_major_sha256"];
+        let layers = |n: usize| json!((0..n).map(|layer| json!({"layer": layer})).collect::<Vec<_>>());
+        let flash = [
+            (ID, json!("mistralai/NemoChonk-Flash-422B-A24B-Preview")),
+            (REVISION, json!("418b84aa0a1f4c912fe220f544f515a44b259389")),
+            (PARAMS, json!("3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65")),
+            (LAYERS, layers(52)),
+            (HARNESS, json!("a15d08b42a7141836e548e0e3550c6791dcc0b1e")),
+            (GOLDEN, json!("a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b")),
+            (LAYER_MAJOR, json!("2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d")),
+        ];
+        let nano = [
+            (ID, json!("mistralai/NemoChonk-Nano-95B-A7B-Preview")),
+            (REVISION, json!("734979ee6f2e51b194a223139ce58b00f7a6dde2")),
+            (PARAMS, json!("71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297")),
+            (LAYERS, layers(40)),
+            (HARNESS, json!("6e083d862e5292971f5f0d23a9460fa08c9f0678")),
+            (GOLDEN, json!("7d9ce4fada8f74d1907c0ac00bedc6b4ee5a21489dcd575cff56b5b6cc404bc9")),
+            (LAYER_MAJOR, json!("c3895c68bb873b1776fb202346cf09519ba26fa49037437217e33a2434b19588")),
+        ];
+        // The evidence that both references share.
+        let (mut qualification, mut manifest) = kimi_reference_qualification();
+        manifest["family"] = json!("nemochonk");
+        manifest["vocab"] = json!(262144);
+        qualification["prefix_qualification"]["vocab"] = json!(262144);
+        for path in ["reference_provenance", "prefix_qualification"] {
+            let identity = &mut qualification[path]["snapshot_identity"];
+            identity["tokenizer_kind"] = json!("tekken");
+            identity["tokenizer_sha256"] = json!("27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c");
+        }
+        let provenance = &mut qualification["reference_provenance"];
+        provenance["source_pin"] = json!({"checkpoint": null, "revision": null, "golden_sha256": null, "layer_major_sha256": null,
+            "config_sha256": "cbf5cbffefc5f4a2da0ce7c54ff6f325e19d23b4aa36a028c25d3697aae4cc70",
+            "model_sha256": "eea04ec470493ffba9be978fc979c516b55a16010d9eaa5ee000caf68ec01dd7",
+            "ops_sha256": "024d238fa163e4f86aadf3b531acc447017c3fdc998712a66d3a3a58027fc710",
+            "shape_invariant_sha256": "c53d3932e2cb4d1d010c984320dc9f39544923071bf6864db8468f40ea0eaf03"});
+        provenance["harness_commit"] = Value::Null;
+        provenance["official_forward"] = json!({"passed": true, "top1": 1.0, "kl": 1.0e-10, "relative_logit_l2": 2.3e-6, "layers": null});
+        provenance["gates"] = json!({"fixed_rows": 128, "official_forward": provenance["official_forward"],
+            "arithmetic": {"dtype": "float32", "matmul_precision": "highest", "torch_matmul_tf32": false, "cudnn_tf32": false}});
+        manifest["checkpoint"] = Value::Null;
+        let shared = json!({"manifest": manifest, "qualification": qualification});
+        let set = |evidence: &mut Value, paths: &[&str], value: &Value| for path in paths {
+            *evidence.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = value.clone();
+        };
+        let label = |evidence: &Value| qualification_label(&evidence["qualification"], &evidence["manifest"]);
+        for (own, other) in [(&flash, &nano), (&nano, &flash)] {
+            let mut evidence = shared.clone();
+            for (paths, value) in own { set(&mut evidence, paths, value); }
+            assert_eq!(label(&evidence).unwrap(), "reference", "{}", own[0].1);
+            let refused = |paths: &[&str], value: &Value| {
+                let mut changed = evidence.clone();
+                set(&mut changed, paths, value);
+                let error = label(&changed).expect_err(&format!("{} accepted {paths:?} of the other checkpoint", own[0].1));
+                // The checkpoint rule itself refused it, not a check of the evidence against itself.
+                assert_eq!(error.to_string(), "incomplete reference-only provenance", "{paths:?}");
+            };
+            for (paths, value) in other { refused(paths, value); }
+            // The source pin alone may name the other checkpoint, too.
+            for (paths, value) in &other[..2] { refused(&paths[paths.len() - 1..], value); }
+        }
+    }
+
+    #[test]
     #[ignore = "requires the locally staged NemoChonk Flash reference"]
     fn prepared_nemochonk_reference() {
         check_prepared_nemochonk("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG",
@@ -3879,11 +3959,6 @@ mod tests {
             *broken.pointer_mut(&format!("/reference_provenance/{field}")).unwrap() = Value::Null;
             assert!(qualification_label(&broken, &manifest).is_err(), "{field}");
         }
-        // One checkpoint's evidence must not pass for the other.
-        let mut other = manifest.clone();
-        let root_id = if manifest["checkpoint"] == NEMOCHONK_ROOT { NEMOCHONK_NANO_ROOT } else { NEMOCHONK_ROOT };
-        other["root_checkpoint"]["id"] = json!(root_id);
-        assert!(qualification_label(&qualification, &other).is_err());
     }
 
     #[test]
