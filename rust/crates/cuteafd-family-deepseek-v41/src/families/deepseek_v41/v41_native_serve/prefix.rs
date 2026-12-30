@@ -774,7 +774,7 @@ mod tests {
         let catalog = cuteafd_loader_placement::read_official_v41_catalog(home.path())?;
         let map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
         // SAFETY: the fixture snapshot remains immutable and outlives requests and the pipeline.
-        let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, EngramStagingShape::new(80, 2, 1)?, 0)? };
+        let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, EngramStagingShape::new(80, 2, 1)?, cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0))? };
         let mut requests = Requests::new(&lib, pipeline, 1, [4, 4, 4, 8], usize::MAX)?;
         requests.use_engine_pages()?;
         let lease = requests.admit(0, 7)?;

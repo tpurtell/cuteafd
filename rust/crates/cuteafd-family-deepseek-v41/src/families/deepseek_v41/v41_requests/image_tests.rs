@@ -13,7 +13,7 @@ fn native_request_image_masks_features_and_history() -> Result<()> {
     let catalog =
         cuteafd_loader_placement::read_official_v41_catalog(&model)?;
     let map = cuteafd_loader_io::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
-    let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, cuteafd_loader_placement::EngramStagingShape::new(4096, 2, 1)?, 0)? };
+    let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, cuteafd_loader_placement::EngramStagingShape::new(4096, 2, 1)?, cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0))? };
     let mut requests = Requests::new(
         &lib,
         pipeline,

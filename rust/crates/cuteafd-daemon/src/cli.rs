@@ -344,11 +344,14 @@ pub(crate) struct PlanArgs {
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[command(flatten)]
     pub attention: CoreViewArgs,
-    /// Host RAM cap for preloading mapped tables: every table (rows and scales)
-    /// when all fit and the runtime preloads rows (V4.1 Engram), else all separate
-    /// per-row scales when they fit; 0 keeps all mapped.
-    #[arg(long, default_value_t = 0.0, value_parser = parse_scale_preload_gib)]
-    pub mapped_scale_preload_gib: f64,
+    /// Host RAM preload policy for mapped tables: `auto` (default: applies an
+    /// 8 GiB cap to preload ONLY separate split per-row scale tensors when
+    /// mapped tables stay local and host RAM >= 64 GiB; never preloads full row
+    /// tables and lets `ENGRAM_PLACEMENT=auto` promote to Spark), `0` (disable
+    /// preload), or a positive GiB cap (every table when all fit and the runtime
+    /// preloads rows, else all separate per-row scales when they fit).
+    #[arg(long, default_value = "auto", value_parser = parse_scale_preload_gib)]
+    pub mapped_scale_preload_gib: cuteafd_loader_plan::plan::ScalePreloadSetting,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub(crate) vision_replicas: u32,
     /// Vision policy (auto does not imply an implemented encoder).
@@ -656,7 +659,7 @@ pub(crate) struct PlanArgs {
     /// naturally when Spark RAM is insufficient or the encoding is ABI-unsupported). Verified
     /// `1xRTX (96 GB) + 4xSpark` FP8/StridedPLE cells promote silently; unverified cells emit a
     /// structured `[UNQUALIFIED_WORK]` warning. `spark` plans Spark RemoteArena Engram and refuses
-    /// `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
+    /// `spark` refuses `--engram-warm` and explicit nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub(crate) engram_placement: EngramPlacementArg,
     /// V4.1 opt-in background Engram page-cache warming (`ENGRAM_WARM=on`) for --layout parity.
@@ -1085,24 +1088,41 @@ mod tests {
     }
 
     #[test]
-    fn mapped_scale_cap_defaults_to_zero_and_accepts_a_cap() {
+    fn mapped_scale_cap_defaults_to_auto_and_accepts_zero_or_cap() {
         use clap::Parser;
-        for (flags, cap) in [(vec![], 0.0), (vec!["--mapped-scale-preload-gib", "8"], 8.0),
-            (vec!["--mapped-scale-preload-gib", "0.5"], 0.5)] {
+        use cuteafd_loader_plan::plan::ScalePreloadSetting;
+        for (flags, expected) in [
+            (vec![], ScalePreloadSetting::Auto),
+            (vec!["--mapped-scale-preload-gib", "auto"], ScalePreloadSetting::Auto),
+            (vec!["--mapped-scale-preload-gib", "AUTO"], ScalePreloadSetting::Auto),
+            (vec!["--mapped-scale-preload-gib", "0"], ScalePreloadSetting::Gib(0.0)),
+            (vec!["--mapped-scale-preload-gib", "8"], ScalePreloadSetting::Gib(8.0)),
+            (vec!["--mapped-scale-preload-gib", "0.5"], ScalePreloadSetting::Gib(0.5)),
+            (vec!["--mapped-scale-preload-gib", "256"], ScalePreloadSetting::Gib(256.0)),
+        ] {
             let super::Commands::Plan(args) = super::Cli::try_parse_from(
                 ["cuteafd", "plan", "/model"].into_iter().chain(flags)).unwrap().command
                 else { panic!("expected plan"); };
-            assert_eq!(args.mapped_scale_preload_gib, cap);
+            assert_eq!(args.mapped_scale_preload_gib, expected);
         }
-        for value in ["-1", "NaN", "inf", "1e100", "invalid"] {
+        for value in ["-1", "-0", "-0.0", "NaN", "inf", "-inf", "1e100", "invalid", ""] {
             assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model",
                 "--mapped-scale-preload-gib", value]).is_err(), "{value}");
+            assert!(super::Cli::try_parse_from([
+                "cuteafd", "plan", "/model",
+                &format!("--mapped-scale-preload-gib={value}"),
+            ]).is_err(), "={value}");
         }
+        let super::Commands::ServeNative(default_serve) = super::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
+        ]).unwrap().command
+            else { panic!("expected native serve"); };
+        assert_eq!(default_serve.mapped_scale_preload_gib, ScalePreloadSetting::Auto);
         let super::Commands::ServeNative(args) = super::Cli::try_parse_from([
             "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
             "--mapped-scale-preload-gib", "0"]).unwrap().command
             else { panic!("expected native serve"); };
-        assert_eq!(args.mapped_scale_preload_gib, 0.0);
+        assert_eq!(args.mapped_scale_preload_gib, ScalePreloadSetting::Gib(0.0));
     }
 
     /// LD-01: the loop-abort run defaults to 512 (ON by default; the

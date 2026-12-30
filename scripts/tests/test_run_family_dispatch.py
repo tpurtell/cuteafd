@@ -5865,16 +5865,19 @@ def test_v41_refuses_explicit_spark_engram_with_nonzero_mapped_scale_preload(
     assert "docker run" not in refused.stderr
 
 
-@pytest.mark.parametrize("extra_keys", [
-    "ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=0\n",
-    "ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=0.0\n",
-    "ENGRAM_PLACEMENT=local\nMAPPED_SCALE_PRELOAD_GIB=189\n",
-    "ENGRAM_PLACEMENT=auto\nMAPPED_SCALE_PRELOAD_GIB=189\n",
+@pytest.mark.parametrize("extra_keys,expected_flag", [
+    ("ENGRAM_PLACEMENT=spark\n", "auto"),
+    ("ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=auto\n", "auto"),
+    ("ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=0\n", "0"),
+    ("ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=0.0\n", "0.0"),
+    ("ENGRAM_PLACEMENT=local\nMAPPED_SCALE_PRELOAD_GIB=189\n", "189"),
+    ("ENGRAM_PLACEMENT=auto\nMAPPED_SCALE_PRELOAD_GIB=189\n", "189"),
+    ("ENGRAM_PLACEMENT=auto\n", "auto"),
 ])
-def test_v41_allows_zero_preload_with_spark_and_full_preload_with_local_or_auto(
-    tmp_path: Path, extra_keys: str
+def test_v41_allows_auto_or_zero_preload_with_spark_and_full_preload_with_local_or_auto(
+    tmp_path: Path, extra_keys: str, expected_flag: str
 ) -> None:
-    """Item #570 PR 1a: preserves #16840 local/auto full-table preload and allows explicit 0/0.0 with spark."""
+    """Item #570 PR 1a & #1684: default/explicit auto and 0/0.0 work with spark; numeric caps forward cleanly."""
     ok = _family_launch_result(
         tmp_path,
         {"model_type": "deepseek_v41"},
@@ -5883,6 +5886,22 @@ def test_v41_allows_zero_preload_with_spark_and_full_preload_with_local_or_auto(
         extra_args=("--wip", "v41-preload-ok"),
     )
     assert ok.returncode == 0, ok.stderr
+    assert f"--mapped-scale-preload-gib {expected_flag}" in ok.stderr, ok.stderr
+
+
+@pytest.mark.parametrize("bad_preload", ["-1", "NaN", "bogus"])
+def test_v41_refuses_invalid_mapped_scale_preload_gib(tmp_path: Path, bad_preload: str) -> None:
+    """Item #1684: invalid MAPPED_SCALE_PRELOAD_GIB values fail closed in run-family.sh."""
+    refused = _family_launch_result(
+        tmp_path / f"bad-{bad_preload}",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"SPARK_COUNT=4\nVISION=off\nMAPPED_SCALE_PRELOAD_GIB={bad_preload}\n",
+        extra_args=("--wip", "v41-preload-bad"),
+    )
+    assert refused.returncode == 2, refused.stderr
+    assert "MAPPED_SCALE_PRELOAD_GIB must be auto or a non-negative number" in refused.stderr
+    assert "docker run" not in refused.stderr
 
 
 def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: Path) -> None:

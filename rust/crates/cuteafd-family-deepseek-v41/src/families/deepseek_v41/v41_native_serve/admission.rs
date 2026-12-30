@@ -1341,12 +1341,11 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     };
     let prefix_enabled = args.prefix.host_cache_bytes.enabled() && args.resolved_prefix_entries() > 0;
     let host_chunk = crate::shared::prefix::PrefixArgs::host_chunk_bytes(super::prefix::layout(1, args.dspark));
-    let preload_cap = cuteafd_loader_plan::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
-    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && preload_cap > 0 {
-        return Err(admission::SparkEngramPreloadConflict {
-            preload_cap_bytes: preload_cap,
+    let preload_policy = args.mapped_scale_preload_gib.to_policy()?;
+    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark {
+        if let Some(preload_cap_bytes) = preload_policy.explicit_nonzero_cap_bytes() {
+            return Err(admission::SparkEngramPreloadConflict { preload_cap_bytes }.into());
         }
-        .into());
     }
     // Verify single-endpoint coordinator RDMA routing BEFORE selecting Spark Remote Engram
     // (Review #2940 I1) and cache the resolved route ONCE so `ENGRAM_PLACEMENT` and
@@ -1469,7 +1468,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             local_prefix_enabled,
             host_chunk,
             host_memory,
-            preload_cap,
+            preload_policy,
             None,
             extra_host_bytes,
             host_cache_mode,
@@ -1632,10 +1631,11 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 prefix_enabled,
                 host_chunk,
                 host_memory,
-                preload_cap,
+                preload_policy,
                 None,
                 extra_host_bytes,
                 host_cache_mode,
+                engram_placement,
             )?;
             let probe_dmabuf_pad = if spark_host_cache_explicit {
                 dmabuf_pad_for_spark()?
@@ -3345,15 +3345,16 @@ mod admission_tests {
         //    - Full-table preloaded 1 TiB host RAM (`Auto`, `preload_gib = 256.0`) stays Local
         //      with zero `[UNQUALIFIED_WORK]` warning.
         //    - Explicit `Local` always stays Local with zero `[UNQUALIFIED_WORK]` warning.
-        for (mode, preload_gib, expected) in [
-            (EngramPlacementArg::Auto, 0.0, ResolvedEngramPlacement::Spark),
-            (EngramPlacementArg::Auto, 256.0, ResolvedEngramPlacement::Local),
-            (EngramPlacementArg::Local, 0.0, ResolvedEngramPlacement::Local),
+        for (mode, preload_setting, expected) in [
+            (EngramPlacementArg::Auto, cuteafd_loader_plan::plan::ScalePreloadSetting::Auto, ResolvedEngramPlacement::Spark),
+            (EngramPlacementArg::Auto, cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(0.0), ResolvedEngramPlacement::Spark),
+            (EngramPlacementArg::Auto, cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(256.0), ResolvedEngramPlacement::Local),
+            (EngramPlacementArg::Local, cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(0.0), ResolvedEngramPlacement::Local),
         ] {
             let mut ok_args = args(dir.path());
             ok_args.peers = six_peers.clone();
             ok_args.rtx_expert_layers = LocalLayers::Count(0);
-            ok_args.mapped_scale_preload_gib = preload_gib;
+            ok_args.mapped_scale_preload_gib = preload_setting;
             ok_args.engram_placement = mode;
             let admitted = resolve_cached(&ok_args)?;
             assert_eq!(admitted.host.engram_decision.resolved, expected);
@@ -3373,7 +3374,7 @@ mod admission_tests {
         let mut preloaded_auto = args(dir.path());
         preloaded_auto.peers = six_peers.clone();
         preloaded_auto.rtx_expert_layers = LocalLayers::Count(0);
-        preloaded_auto.mapped_scale_preload_gib = 256.0;
+        preloaded_auto.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(256.0);
         preloaded_auto.engram_placement = EngramPlacementArg::Auto;
         let preloaded_ok = resolve_with_owners_for_host_with_catalog(
             &preloaded_auto,
@@ -3665,7 +3666,7 @@ mod admission_tests {
             let mut preloaded_auto = make_base();
             preloaded_auto.prefix.host_cache_placement = HostCachePlacementArg::Auto;
             preloaded_auto.engram_placement = EngramPlacementArg::Auto;
-            preloaded_auto.mapped_scale_preload_gib = 256.0;
+            preloaded_auto.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(256.0);
             let preloaded = resolve_with_owners_for_host_with_catalog(
                 &preloaded_auto,
                 &memory,
@@ -4170,7 +4171,7 @@ mod admission_tests {
             };
             daemon_args.rtx_expert_layers = onboard;
             daemon_args.vision_peers = vision_peers.map(str::to_owned);
-            daemon_args.mapped_scale_preload_gib = 0.0;
+            daemon_args.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
 
             let policy = cuteafd_core::memory_policy::MemoryPolicy {
                 spark_cap,
@@ -4524,7 +4525,7 @@ mod admission_tests {
         let mut a = args(dir.path());
         a.peers = vec!["10.55.0.1:19441".parse().unwrap(); 4];
         a.engram_placement = crate::cli::EngramPlacementArg::Spark;
-        a.mapped_scale_preload_gib = 6.0;
+        a.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(6.0);
         let memory = vec![(80usize << 30, 96usize << 30)];
         let commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
         let err = resolve_with_owners_for_host_with_catalog(
@@ -4679,7 +4680,7 @@ mod admission_tests {
             .collect();
         a.rtx_expert_layers = LocalLayers::Count(10);
         a.engram_placement = crate::cli::EngramPlacementArg::Spark;
-        a.mapped_scale_preload_gib = 0.0;
+        a.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(0.0);
         let memory = vec![(80usize << 30, 96usize << 30)];
         let commit = RemoteArenaDecision::Commit;
         let mut pool = resolve_with_owners_for_host_with_catalog(
@@ -4735,7 +4736,7 @@ mod admission_tests {
             .collect();
         a.rtx_expert_layers = LocalLayers::Count(10);
         a.engram_placement = crate::cli::EngramPlacementArg::Auto;
-        a.mapped_scale_preload_gib = 8.0;
+        a.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(8.0);
         let memory = vec![(80usize << 30, 96usize << 30)];
         let commit = RemoteArenaDecision::Commit;
         let mut pool = resolve_with_owners_for_host_with_catalog(
@@ -4804,7 +4805,7 @@ mod admission_tests {
             a.engram_placement = crate::cli::EngramPlacementArg::Auto;
             // Nonzero scale preload cap (8 GiB > 5.72 GiB FP8 scale size) proves fallback stays
             // strictly mapped-only (`preloaded_bytes == 0`) instead of reviving uncharged preload.
-            a.mapped_scale_preload_gib = 8.0;
+            a.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(8.0);
             let memory = vec![(80usize << 30, 96usize << 30); rtx_gpus];
             let deferred = vec![0u64; rtx_gpus];
 
@@ -5251,7 +5252,7 @@ mod admission_tests {
                                rtx_card_bytes: usize,
                                spark_ranks: usize,
                                host_memory: (u64, u64),
-                               preload_gib: f64,
+                               preload_setting: cuteafd_loader_plan::plan::ScalePreloadSetting,
                                spark_cap: Option<u64>|
          -> Result<(Admitted, Vec<RecordedEvent>)> {
             let mut a = args(snapshot);
@@ -5271,7 +5272,7 @@ mod admission_tests {
             a.decode_lanes = Some(1);
             a.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(64);
             a.engram_placement = crate::cli::EngramPlacementArg::Auto;
-            a.mapped_scale_preload_gib = preload_gib;
+            a.mapped_scale_preload_gib = preload_setting;
             let free = rtx_card_bytes.saturating_sub(4usize << 30);
             let memory = vec![(free, rtx_card_bytes); rtx_gpus];
             let deferred = vec![0u64; rtx_gpus];
@@ -5314,7 +5315,7 @@ mod admission_tests {
                              rtx_gpus: usize,
                              rtx_card_bytes: u64,
                              spark_ranks: usize,
-                             preload_bytes: u64,
+                             preload_policy: cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy,
                              engram_mode: EngramPlacementMode,
                              spark_cap: Option<u64>|
          -> Result<(cuteafd_loader_plan::plan::PlanReport, Vec<RecordedEvent>)> {
@@ -5325,7 +5326,7 @@ mod admission_tests {
                 spark_budget_bytes: spark_cap,
                 coordinator_gpu_budget_bytes: rtx_card_bytes,
                 inventory_host_memory: Some(host_128g),
-                mapped_scale_preload_bytes: preload_bytes,
+                mapped_scale_preload: preload_policy,
                 layout: Some(LayoutOptions {
                     host_memory: Some(host_128g),
                     rtx_bytes: vec![rtx_card_bytes; rtx_gpus],
@@ -5377,6 +5378,8 @@ mod admission_tests {
 
         let card_96g = 96usize << 30;
         let card_32g = 32usize << 30;
+        let preload_auto = cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
+        let preload_policy_auto = cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::Auto;
 
         // 1. Hardware-verified Cell 1 (1xRTX 96 GB + 4xSpark, FP8 and StridedPLE): default build
         //    promotes ENGRAM_PLACEMENT=auto -> Spark silently (0 [UNQUALIFIED_WORK] warnings) in
@@ -5386,7 +5389,7 @@ mod admission_tests {
             ("cell1-strided-1x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, &strided_plan_input),
         ] {
             let (daemon, daemon_evs) =
-                run_daemon_auto(label, dir, catalog, 1, card_96g, 4, host_128g, 0.0, None)?;
+                run_daemon_auto(label, dir, catalog, 1, card_96g, 4, host_128g, preload_auto, None)?;
             assert_eq!(
                 daemon.host.engram_decision.resolved,
                 ResolvedEngramPlacement::Spark,
@@ -5401,7 +5404,7 @@ mod admission_tests {
             assert!(daemon.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
 
             let (plan_report, plan_evs) =
-                run_plan_auto(plan_input, manifest, 1, card_96g as u64, 4, 0, EngramPlacementMode::Auto, None)?;
+                run_plan_auto(plan_input, manifest, 1, card_96g as u64, 4, preload_policy_auto, EngramPlacementMode::Auto, None)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -5450,7 +5453,7 @@ mod admission_tests {
             );
 
             let (daemon, daemon_speculative_evs) =
-                run_daemon_auto(label, dir, catalog, rtx, card_bytes, sparks, host_128g, 0.0, spark_cap)?;
+                run_daemon_auto(label, dir, catalog, rtx, card_bytes, sparks, host_128g, preload_auto, spark_cap)?;
             assert_eq!(
                 daemon.host.engram_decision.resolved,
                 ResolvedEngramPlacement::Spark,
@@ -5472,7 +5475,7 @@ mod admission_tests {
             assert_eq!(daemon_warn.format(), expected_msg, "{label}");
 
             let (plan_report, plan_speculative_evs) =
-                run_plan_auto(plan_input, manifest, rtx, card_bytes as u64, sparks, 0, EngramPlacementMode::Auto, spark_cap)?;
+                run_plan_auto(plan_input, manifest, rtx, card_bytes as u64, sparks, preload_policy_auto, EngramPlacementMode::Auto, spark_cap)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -5517,9 +5520,11 @@ mod admission_tests {
             ("nvfp4-1x4-tight", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, &nvfp4_plan_input, 1, 4),
         ] {
             let (daemon, daemon_evs) =
-                run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_128g, 0.0, None)?;
+                run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_128g, preload_auto, None)?;
             assert_eq!(daemon.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
             assert!(!daemon.host.spark_engram_active, "{label}");
+            assert!(daemon.host.mapped.preloaded_bytes > 0, "{label} auto local scale preload on 128 GiB host");
+            assert!(!daemon.host.mapped.tables_preloaded(), "{label}");
             assert!(
                 matches!(
                     daemon.host.spark_remote_arena_plan.as_ref().map(|p| &p.engram),
@@ -5532,7 +5537,8 @@ mod admission_tests {
             assert!(daemon_evs.is_empty(), "{label} Local shortfall must emit 0 warnings: {daemon_evs:?}");
 
             let (plan_report, plan_evs) =
-                run_plan_auto(plan_input, manifest, rtx, card_96g as u64, sparks, 0, EngramPlacementMode::Auto, None)?;
+                run_plan_auto(plan_input, manifest, rtx, card_96g as u64, sparks, preload_policy_auto, EngramPlacementMode::Auto, None)?;
+            assert_eq!(plan_report.mapped_placement, daemon.host.mapped, "{label} mapped_placement parity");
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -5545,26 +5551,29 @@ mod admission_tests {
             assert!(plan_report.unqualified_work_warnings.is_empty(), "{label} plan warnings");
         }
 
-        // 4. 0 Sparks stays Local with "no Spark ranks available" and 0 warnings.
+        // 4. 0 Sparks stays Local with "no Spark ranks available" and 0 warnings, and auto-preloads scales on 128 GiB host.
         let (fp8_0, fp8_0_evs) =
-            run_daemon_auto("fp8-1x0", fp8_dir.path(), &fp8_catalog, 1, card_96g, 0, host_128g, 0.0, None)?;
+            run_daemon_auto("fp8-1x0", fp8_dir.path(), &fp8_catalog, 1, card_96g, 0, host_128g, preload_auto, None)?;
         assert_eq!(fp8_0.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert!(!fp8_0.host.spark_engram_active);
+        assert!(fp8_0.host.mapped.preloaded_bytes > 0);
+        assert!(!fp8_0.host.mapped.tables_preloaded());
         assert!(fp8_0.host.engram_unqualified_warning.is_none());
         assert!(fp8_0_evs.is_empty());
 
-        // 5. Locked operator #16840 MAPPED_SCALE_PRELOAD_GIB rules:
+        // 5. Locked operator #16840 & #1684 MAPPED_SCALE_PRELOAD_GIB rules:
         //    (a) Feasible Spark promotion (`1x4` verified & `2x4` unverified) + scale cap (8 GiB):
         //        Spark offload wins and forces preloaded_bytes == 0.
+        let gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Gib;
         let (cell1_scale_cap, cell1_scale_evs) =
-            run_daemon_auto("cell1-fp8-scale-cap", fp8_dir.path(), &fp8_catalog, 1, card_96g, 4, host_128g, 8.0, None)?;
+            run_daemon_auto("cell1-fp8-scale-cap", fp8_dir.path(), &fp8_catalog, 1, card_96g, 4, host_128g, gib(8.0), None)?;
         assert_eq!(cell1_scale_cap.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert_eq!(cell1_scale_cap.host.mapped.preloaded_bytes, 0);
         assert!(cell1_scale_cap.host.engram_unqualified_warning.is_none());
         assert!(cell1_scale_evs.is_empty());
 
         let (fp8_2x4_scale_cap, fp8_2x4_scale_evs) =
-            run_daemon_auto("fp8-2x4-scale-cap", fp8_dir.path(), &fp8_catalog, 2, card_96g, 4, host_128g, 8.0, None)?;
+            run_daemon_auto("fp8-2x4-scale-cap", fp8_dir.path(), &fp8_catalog, 2, card_96g, 4, host_128g, gib(8.0), None)?;
         assert_eq!(fp8_2x4_scale_cap.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert_eq!(fp8_2x4_scale_cap.host.mapped.preloaded_bytes, 0);
         assert!(fp8_2x4_scale_cap.host.engram_unqualified_warning.is_some());
@@ -5573,22 +5582,25 @@ mod admission_tests {
         //    (b) Non-strided naturally staying Local (`1x3` min on real 121 GiB Sparks) + scale cap
         //        (8 GiB): honors local scale preload with 0 [UNQUALIFIED_WORK] warnings!
         let (local_non_strided_scale, local_non_strided_evs) =
-            run_daemon_auto("fp8-1x3-scale-cap", fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, host_128g, 8.0, None)?;
+            run_daemon_auto("fp8-1x3-scale-cap", fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, host_128g, gib(8.0), None)?;
         assert_eq!(local_non_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert!(local_non_strided_scale.host.mapped.preloaded_bytes > 0);
         assert!(!local_non_strided_scale.host.mapped.tables_preloaded());
         assert!(local_non_strided_evs.is_empty());
 
         //    (c) Strided naturally staying Local (`1x3` min on real 121 GiB Sparks) + scale cap
-        //        (8 GiB): scale-only preload stays 0 with 0 [UNQUALIFIED_WORK] warnings!
-        let (local_strided_scale, local_strided_evs) =
-            run_daemon_auto("strided-1x3-scale-cap", strided_dir.path(), &strided_catalog, 1, card_96g, 3, host_128g, 8.0, None)?;
-        assert_eq!(local_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
-        assert_eq!(local_strided_scale.host.mapped.preloaded_bytes, 0);
-        assert!(local_strided_evs.is_empty());
+        //        (8 GiB) or `auto`: scale-only preload stays 0 with 0 [UNQUALIFIED_WORK] warnings!
+        for setting in [gib(8.0), preload_auto] {
+            let (local_strided_scale, local_strided_evs) =
+                run_daemon_auto("strided-1x3-scale-cap", strided_dir.path(), &strided_catalog, 1, card_96g, 3, host_128g, setting, None)?;
+            assert_eq!(local_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert_eq!(local_strided_scale.host.mapped.preloaded_bytes, 0);
+            assert!(local_strided_evs.is_empty());
+        }
 
         //    (d) Full-table preload (>= 189 GiB on ample 512 GiB host RAM) keeps auto Local on both
-        //        FP8 and StridedPLE (tables_preloaded() == true) with 0 warnings.
+        //        FP8 and StridedPLE (tables_preloaded() == true) with 0 warnings; whereas `auto`
+        //        on 512 GiB host NEVER promotes full row tables (only scales when local, Spark wins when Sparks fit).
         for (label, dir, catalog) in [
             ("cell1-fp8-full-preload", fp8_dir.path(), &fp8_catalog),
             ("cell1-strided-full-preload", strided_dir.path(), &strided_catalog),
@@ -5597,21 +5609,73 @@ mod admission_tests {
             let sparks = if label.contains("2x6") { 6 } else { 4 };
             let rtx = if label.contains("2x6") { 2 } else { 1 };
             let (full, full_evs) =
-                run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_512g, 200.0, None)?;
+                run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_512g, gib(200.0), None)?;
             assert_eq!(full.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
             assert!(!full.host.spark_engram_active, "{label}");
             assert!(full.host.mapped.tables_preloaded(), "{label}");
             assert!(full.host.engram_unqualified_warning.is_none(), "{label}");
             assert!(full_evs.is_empty(), "{label} full preload must emit 0 warnings");
         }
-        //    (e) Explicit ENGRAM_PLACEMENT=spark + nonzero MAPPED_SCALE_PRELOAD_GIB refuses in `cuteafd plan`!
+        //    (d2) Item #1684: 63.9 GiB off vs 64 GiB on, explicit =0 off on 512 GiB, and 512 GiB `auto`
+        //         local preloads ONLY scales (never 189 GiB full row tables)!
+        let host_63_9g = ((64u64 << 30) - (100 << 20), (64u64 << 30) - (200 << 20));
+        let host_64g = (64u64 << 30, 60u64 << 30);
+        let expected_fp8_scales = (cuteafd_core::ENGRAM_ROWS[0] + cuteafd_core::ENGRAM_ROWS[1]) * 8;
+        let (below_64g, _) =
+            run_daemon_auto("fp8-1x3-63.9g", fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, host_63_9g, preload_auto, None)?;
+        assert_eq!(below_64g.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(below_64g.host.mapped.preloaded_bytes, 0);
+        assert!(below_64g.host.mapped.reason.contains("64 GiB"));
+        for (lbl, h) in [("fp8-1x3-64g", host_64g), ("fp8-1x3-512g", host_512g)] {
+            let (admitted, _) =
+                run_daemon_auto(lbl, fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, h, preload_auto, None)?;
+            assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{lbl}");
+            assert_eq!(admitted.host.mapped.preloaded, 2, "{lbl}");
+            assert_eq!(admitted.host.mapped.preloaded_bytes, expected_fp8_scales, "{lbl}");
+            assert_eq!(
+                admitted.host.mapped.cap_bytes,
+                cuteafd_loader_io::formats::mapped_preload::AUTO_SCALE_PRELOAD_CAP_BYTES,
+                "{lbl}"
+            );
+            assert!(!admitted.host.mapped.tables_preloaded(), "{lbl}: auto must never preload full tables");
+            assert_eq!(
+                admitted
+                    .host_ledger
+                    .items
+                    .iter()
+                    .find(|i| i.group == "mapped-tables/preloaded (coordinator local)")
+                    .expect("host_ledger must charge preloaded scale tensors")
+                    .bytes,
+                expected_fp8_scales,
+                "{lbl}"
+            );
+        }
+        let (explicit_zero_512g, _) =
+            run_daemon_auto("fp8-1x3-zero-512g", fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, host_512g, gib(0.0), None)?;
+        assert_eq!(explicit_zero_512g.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(explicit_zero_512g.host.mapped.preloaded_bytes, 0);
+
+        //    (e) Explicit ENGRAM_PLACEMENT=spark + ScalePreloadPolicy::Auto succeeds with preloaded_bytes == 0,
+        //        while explicit ENGRAM_PLACEMENT=spark + explicit nonzero MAPPED_SCALE_PRELOAD_GIB refuses in `cuteafd plan`!
+        let (plan_spark_auto, _) = run_plan_auto(
+            &fp8_plan_input,
+            fp8_manifest.as_path(),
+            1,
+            card_96g as u64,
+            4,
+            preload_policy_auto,
+            EngramPlacementMode::Spark,
+            None,
+        )?;
+        assert!(plan_spark_auto.fits && plan_spark_auto.placement_supported);
+        assert_eq!(plan_spark_auto.mapped_placement.preloaded_bytes, 0);
         let (plan_conflict, _) = run_plan_auto(
             &fp8_plan_input,
             fp8_manifest.as_path(),
             1,
             card_96g as u64,
             4,
-            6u64 << 30,
+            cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(6u64 << 30),
             EngramPlacementMode::Spark,
             None,
         )?;
@@ -5664,7 +5728,7 @@ mod admission_tests {
             gid_index: 3,
         };
 
-        let make_args = |mode: crate::cli::EngramPlacementArg, preload_gib: f64| {
+        let make_args = |mode: crate::cli::EngramPlacementArg, preload_setting: cuteafd_loader_plan::plan::ScalePreloadSetting| {
             let mut a = args(dir.path());
             a.rtx_gpus = 2;
             a.peers = peers.clone();
@@ -5674,16 +5738,16 @@ mod admission_tests {
             a.decode_lanes = Some(2);
             a.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(64);
             a.engram_placement = mode;
-            a.mapped_scale_preload_gib = preload_gib;
+            a.mapped_scale_preload_gib = preload_setting;
             a
         };
 
-        // 1. Single-endpoint fabric: both `auto` and explicit `spark` resolve to Spark.
+        // 1. Single-endpoint fabric: both `auto` and explicit `spark` resolve to Spark (with `Auto` scale preload!).
         let single_endpoint = |ps: &[std::net::SocketAddr]| {
             resolve_coordinator_rdma_selection_with(ps, |_| Ok(sel_port1.clone())).map(|_| ())
         };
         let auto_ok = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
-            &make_args(crate::cli::EngramPlacementArg::Auto, 0.0),
+            &make_args(crate::cli::EngramPlacementArg::Auto, cuteafd_loader_plan::plan::ScalePreloadSetting::Auto),
             &memory,
             no_experts(),
             Vec::new(),
@@ -5701,10 +5765,11 @@ mod admission_tests {
         )?;
         assert_eq!(auto_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(auto_ok.host.spark_engram_active);
+        assert_eq!(auto_ok.host.mapped.preloaded_bytes, 0);
         assert!(auto_ok.host.engram_unqualified_warning.is_some());
 
         let spark_ok = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
-            &make_args(crate::cli::EngramPlacementArg::Spark, 0.0),
+            &make_args(crate::cli::EngramPlacementArg::Spark, cuteafd_loader_plan::plan::ScalePreloadSetting::Auto),
             &memory,
             no_experts(),
             Vec::new(),
@@ -5722,6 +5787,7 @@ mod admission_tests {
         )?;
         assert_eq!(spark_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(spark_ok.host.spark_engram_active);
+        assert_eq!(spark_ok.host.mapped.preloaded_bytes, 0);
         assert!(spark_ok.host.engram_unqualified_warning.is_none());
 
         // 2. Split dual-port NIC (ranks 0..3 on port 1, ranks 3..6 on port 2):
@@ -5735,44 +5801,49 @@ mod admission_tests {
             })
             .map(|_| ())
         };
-        // Under `auto`: stays cleanly `Local`, preserves local scale preload, zero unqualified warnings!
-        let auto_local = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
-            &make_args(crate::cli::EngramPlacementArg::Auto, 8.0),
-            &memory,
-            no_experts(),
-            Vec::new(),
-            &[0, 0],
-            0,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            host_128g,
-            SparkEngramCommitSelection::Policy,
-            Some(&catalog),
-            split_nic,
-        )?;
-        assert_eq!(auto_local.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
-        assert!(!auto_local.host.spark_engram_active);
-        assert!(auto_local.host.engram_unqualified_warning.is_none());
-        assert!(
-            auto_local.host.mapped.preloaded_bytes > 0,
-            "local fallback on split-NIC RDMA must preserve non-strided scale preload"
-        );
-        assert!(
-            auto_local
-                .host
-                .engram_decision
-                .reason
-                .contains("RemoteArena requires every Spark peer to share one coordinator RDMA endpoint"),
-            "unexpected reason: {}",
-            auto_local.host.engram_decision.reason
-        );
+        // Under `auto`: stays cleanly `Local`, preserves local scale preload (both `Auto` and explicit 8 GiB), zero unqualified warnings!
+        for setting in [
+            cuteafd_loader_plan::plan::ScalePreloadSetting::Auto,
+            cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(8.0),
+        ] {
+            let auto_local = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+                &make_args(crate::cli::EngramPlacementArg::Auto, setting),
+                &memory,
+                no_experts(),
+                Vec::new(),
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_128g,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                split_nic,
+            )?;
+            assert_eq!(auto_local.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert!(!auto_local.host.spark_engram_active);
+            assert!(auto_local.host.engram_unqualified_warning.is_none());
+            assert!(
+                auto_local.host.mapped.preloaded_bytes > 0,
+                "local fallback on split-NIC RDMA must preserve non-strided scale preload"
+            );
+            assert!(
+                auto_local
+                    .host
+                    .engram_decision
+                    .reason
+                    .contains("RemoteArena requires every Spark peer to share one coordinator RDMA endpoint"),
+                "unexpected reason: {}",
+                auto_local.host.engram_decision.reason
+            );
+        }
 
         // Under explicit `spark`: refuses fail-closed at admission with the exact routing error!
         let spark_err = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
-            &make_args(crate::cli::EngramPlacementArg::Spark, 0.0),
+            &make_args(crate::cli::EngramPlacementArg::Spark, cuteafd_loader_plan::plan::ScalePreloadSetting::Auto),
             &memory,
             no_experts(),
             Vec::new(),
@@ -6311,7 +6382,7 @@ mod admission_tests {
         daemon_args.engram_placement = crate::cli::EngramPlacementArg::Auto;
         daemon_args.rtx_expert_layers = LocalLayers::Auto;
         daemon_args.vision_peers = Some("10.55.0.1:19541".into());
-        daemon_args.mapped_scale_preload_gib = 0.0;
+        daemon_args.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
 
         let plan_report = run_plan(dir.path(), &plan_opts)?;
         let daemon = resolve_with_owners_for_host_with_catalog_policy(
@@ -6415,8 +6486,9 @@ mod admission_tests {
             .collect();
         a.rtx_expert_layers = LocalLayers::Count(10);
         a.engram_placement = crate::cli::EngramPlacementArg::Auto;
-        // Nonzero scale preload cap proves fallback stays strictly mapped-only (#16840 / #1712 I2).
-        a.mapped_scale_preload_gib = 8.0;
+        // Default `Auto` scale preload (which would preload 5.72 GiB if Local on 128 GiB host)
+        // proves fallback stays strictly mapped-only (`preloaded_bytes == 0`, #1684 / #1712 I2).
+        a.mapped_scale_preload_gib = cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
         let memory = vec![(80usize << 30, 96usize << 30)];
 
         // Transition 1: Default build `SparkEngramCommitSelection::Policy` selects Spark on Cell 1!
@@ -8356,7 +8428,12 @@ mod admission_tests {
                 a
             };
             let local_args = make_args(0);
-            let admitted_local = resolve_with_owners_for_host_with_catalog_and_preflight(
+            let expected_f16_scales = (r0 + r1) * 2;
+            let host_63_9g = ((64u64 << 30) - (100 << 20), (64u64 << 30) - (200 << 20));
+            let host_64g = (64u64 << 30, 60u64 << 30);
+
+            // Below 64 GiB: `auto` keeps FITQ 2.0 scales mapped-only (preloaded_bytes == 0).
+            let admitted_local_small = resolve_with_owners_for_host_with_catalog_and_preflight(
                 &local_args,
                 &memory_1rtx,
                 no_experts(),
@@ -8368,35 +8445,75 @@ mod admission_tests {
                 &[],
                 None,
                 &[],
-                host_192g,
+                host_63_9g,
                 SparkEngramCommitSelection::Policy,
                 Some(&catalog),
                 |_| Ok(()),
                 |_| Ok(()),
             )?;
-            assert_eq!(admitted_local.host.engram_row_bytes, expected_row_bytes, "{label}");
-            assert_eq!(
-                admitted_local.host.engram_decision.resolved,
-                ResolvedEngramPlacement::Local,
-                "{label}"
-            );
-            assert_eq!(
-                admitted_local.host.mapped.table_bytes,
-                (r0 + r1) * expected_row_bytes as u64,
-                "{label}"
-            );
-            assert_eq!(admitted_local.host.mapped.scale_bytes, (r0 + r1) * 2, "{label}");
-            assert!(
-                admitted_local
-                    .host
-                    .owners
-                    .iter()
-                    .any(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE
-                        && o.bytes == admitted_local.host.engram_shape.cache_bytes(expected_row_bytes) as u64),
-                "{label}: expected exact local RowCache host owner"
-            );
+            assert_eq!(admitted_local_small.host.mapped.preloaded, 0, "{label} <64 GiB");
+            assert_eq!(admitted_local_small.host.mapped.preloaded_bytes, 0, "{label} <64 GiB");
+            assert!(admitted_local_small.host.mapped.reason.contains("64 GiB"), "{label}");
 
-            // Spark Auto serving admission (4 Sparks) promotes with exact 258/194 widths & zero other_bytes.
+            // At 64 GiB and 192 GiB: `auto` preloads ONLY the ~1.43 GiB F16 separate scale tensors.
+            for (h_label, host_mem) in [("64g", host_64g), ("192g", host_192g)] {
+                let admitted_local = resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &local_args,
+                    &memory_1rtx,
+                    no_experts(),
+                    Vec::new(),
+                    &[0],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_mem,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )?;
+                assert_eq!(admitted_local.host.engram_row_bytes, expected_row_bytes, "{label}/{h_label}");
+                assert_eq!(
+                    admitted_local.host.engram_decision.resolved,
+                    ResolvedEngramPlacement::Local,
+                    "{label}/{h_label}"
+                );
+                assert_eq!(
+                    admitted_local.host.mapped.table_bytes,
+                    (r0 + r1) * expected_row_bytes as u64,
+                    "{label}/{h_label}"
+                );
+                assert_eq!(admitted_local.host.mapped.scale_bytes, expected_f16_scales, "{label}/{h_label}");
+                assert_eq!(admitted_local.host.mapped.preloaded, 2, "{label}/{h_label}");
+                assert_eq!(admitted_local.host.mapped.preloaded_bytes, expected_f16_scales, "{label}/{h_label}");
+                assert!(!admitted_local.host.mapped.tables_preloaded(), "{label}/{h_label}");
+                assert_eq!(
+                    admitted_local
+                        .host_ledger
+                        .items
+                        .iter()
+                        .find(|i| i.group == "mapped-tables/preloaded (coordinator local)")
+                        .expect("host_ledger must charge FITQ 2.0 auto preloaded scales")
+                        .bytes,
+                    expected_f16_scales,
+                    "{label}/{h_label}"
+                );
+                assert!(
+                    admitted_local
+                        .host
+                        .owners
+                        .iter()
+                        .any(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE
+                            && o.bytes == admitted_local.host.engram_shape.cache_bytes(expected_row_bytes) as u64),
+                    "{label}/{h_label}: expected exact local RowCache host owner"
+                );
+            }
+
+            // Spark Auto serving admission (4 Sparks) promotes with exact 258/194 widths, zero other_bytes,
+            // and suppresses auto local scale preload to 0.
             spark_policy.scoped(|| -> Result<()> {
                 let spark_args = make_args(4);
                 let admitted_spark = resolve_with_owners_for_host_with_catalog_and_preflight(
@@ -8422,6 +8539,15 @@ mod admission_tests {
                     admitted_spark.host.engram_decision.resolved,
                     ResolvedEngramPlacement::Spark,
                     "{label}"
+                );
+                assert_eq!(admitted_spark.host.mapped.preloaded_bytes, 0, "{label} spark suppresses auto preload");
+                assert!(
+                    admitted_spark
+                        .host_ledger
+                        .items
+                        .iter()
+                        .all(|i| i.group != "mapped-tables/preloaded (coordinator local)"),
+                    "{label}: spark offload must not charge local preloaded scales"
                 );
                 let plan = admitted_spark
                     .host

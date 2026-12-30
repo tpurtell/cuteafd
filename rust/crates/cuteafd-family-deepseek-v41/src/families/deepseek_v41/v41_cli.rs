@@ -34,11 +34,14 @@ pub struct NativeServeArgs {
     /// at boot before any allocation.
     #[arg(long, default_value = "auto")]
     pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
-    /// Host RAM cap for preloading mapped tables: every table (rows and scales)
-    /// when all fit and the runtime preloads rows (V4.1 Engram), else all separate
-    /// per-row scales when they fit; 0 keeps all mapped.
-    #[arg(long, default_value_t = 0.0, value_parser = crate::shared::cli::parse_scale_preload_gib)]
-    pub mapped_scale_preload_gib: f64,
+    /// Host RAM preload policy for mapped tables: `auto` (default: applies an
+    /// 8 GiB cap to preload ONLY separate split per-row scale tensors when
+    /// mapped tables stay local and host RAM >= 64 GiB; never preloads full row
+    /// tables and lets `ENGRAM_PLACEMENT=auto` promote to Spark), `0` (disable
+    /// preload), or a positive GiB cap (every table when all fit and the runtime
+    /// preloads rows, else all separate per-row scales when they fit).
+    #[arg(long, default_value = "auto", value_parser = crate::shared::cli::parse_scale_preload_gib)]
+    pub mapped_scale_preload_gib: cuteafd_loader_plan::plan::ScalePreloadSetting,
     /// After readiness, read both Engram tables once into the page cache on a
     /// background thread (skipped unless available host memory holds them plus
     /// 16 GiB). For checkpoint stores with slow random reads.
@@ -52,7 +55,7 @@ pub struct NativeServeArgs {
     /// naturally when Spark RAM or RDMA routing is unavailable, or falling back to mapped-only
     /// `local` if a Spark declines). Verified `1xRTX (96 GB) + 4xSpark` FP8/StridedPLE cells promote
     /// silently; unverified cells emit a structured `[UNQUALIFIED_WORK]` warning on live attach.
-    /// `spark` refuses `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
+    /// `spark` refuses `--engram-warm` and explicit nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub engram_placement: EngramPlacementArg,
     /// Local device resolved from the global --vision flag before admission.

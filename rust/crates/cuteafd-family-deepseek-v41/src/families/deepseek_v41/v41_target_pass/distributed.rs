@@ -1370,7 +1370,7 @@ mod tests {
             &std::path::Path::new(&snapshot).join("tokenizer.json"),
         )?;
         let pipeline =
-            unsafe { cuteafd_loader_placement::EngramPipeline::new(&lib, &catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(unit_rows as usize, 2, 1)?, 0)? };
+            unsafe { cuteafd_loader_placement::EngramPipeline::new(&lib, &catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(unit_rows as usize, 2, 1)?, cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0))? };
         let pages = if packed_check { BackboneCache::pages_for_context(2, 1024)? } else { [4, 4, 4, 8] };
         let mut requests = Requests::new_distributed(
             &lib,

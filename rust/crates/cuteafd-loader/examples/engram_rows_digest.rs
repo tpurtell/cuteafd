@@ -12,14 +12,17 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let snapshot = Path::new(args.get(1).context("missing snapshot")?);
     let waves: usize = args.get(2).map_or(Ok(24), |w| w.parse())?;
-    let cap = args.get(3).map_or(Ok(8.0), |value| value.parse::<f64>())?;
-    let cap = cuteafd_loader_plan::plan::mapped_scale_preload_bytes(cap)?;
+    let policy: cuteafd_loader_plan::plan::ScalePreloadSetting =
+        args.get(3).map_or(Ok(cuteafd_loader_plan::plan::ScalePreloadSetting::Gib(8.0)), |value| {
+            value.parse().map_err(anyhow::Error::msg)
+        })?;
+    let policy = policy.to_policy()?;
     let catalog = read_official_v41_catalog(snapshot)?;
     let map = EngramTokenMap::from_file(&snapshot.join("tokenizer.json"))?;
     // SAFETY: the configured native library and snapshot remain immutable.
     let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
     let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map,
-        cuteafd_loader_placement::EngramStagingShape::new(256, 2, 1)?, cap)? };
+        cuteafd_loader_placement::EngramStagingShape::new(256, 2, 1)?, policy)? };
     let mut histories = [pipeline.new_history()?, pipeline.new_history()?];
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = || {
