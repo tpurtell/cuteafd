@@ -4673,7 +4673,7 @@ pub mod tests {
     fn mul1_prefill_warnings_follow_admitted_owners() -> Result<()> {
         use crate::plan::{families::qwen4_moe::measured::ServingCell, testing};
         use cuteafd_loader_placement::{formats::mul1_prefill::Precision, plan::{checkpoint::{CheckpointView, CoreView},
-            fitq_decode, fitq_prefill::Request}};
+            fitq_decode, fitq_prefill::{self, Request}}};
         let dir = tempfile::tempdir()?;
         testing::write_qwen4_moe_mc_snapshot(dir.path(), "mul1", 4);
         let view = CoreView::K6Compact;
@@ -4689,14 +4689,17 @@ pub mod tests {
         testing::install_qwen4_moe_exl3_exports(&manifest, cuteafd_loader_io::Exl3Codebook::Mul1, [4, 5], true);
         let (expert, core) = ProgramKit::beside(&manifest).context("fixture kit")?.open_with_native_lib(true, Some(&lib))?;
         let catalog = input.expert_catalog()?;
-        for (mode, sparks, precision, routed) in [
-            ("auto", 0, Precision::A16, false),
-            ("core:int8,rtx:exact", 0, Precision::A8, false),
-            ("core:exact,rtx:int8", 0, Precision::A16, true),
-            ("core:exact,rtx:int8", 1, Precision::A16, false),
+        for (mode, onboard, precision, rtx_int8, spark_int8) in [
+            ("auto", 40, Precision::A16, false, false),
+            ("core:int8,rtx:exact", 40, Precision::A8, false, false),
+            ("core:exact,rtx:int8", 40, Precision::A16, true, false),
+            ("core:exact,rtx:int8", 0, Precision::A16, false, true),
+            ("core:exact,rtx:int8", 10, Precision::A16, true, true),
+            ("auto", 10, Precision::A16, false, true),
+            ("exact", 0, Precision::A16, false, false),
         ] {
             let request = mode.parse::<Request>().map_err(anyhow::Error::msg)?;
-            let onboard = if sparks == 0 { 40 } else { 0 };
+            let sparks = usize::from(onboard < 40);
             let mut s = text(1, sparks, Some(onboard), false, 2048, 1, GqaRowServingLayout::Fp8);
             s.mount_mode = MountMode::DirectMount;
             let compact = CompactCore::read(&model, &manifest, request.core_prefill(), vec![188], None, false)?.unwrap();
@@ -4706,18 +4709,23 @@ pub mod tests {
                 .with_exl3_experts(experts)?.with_compact_core(compact)?;
             let exec = recipe.execution(&recipe.admit()?)?;
             assert_eq!(exec.onboard_layers.len(), onboard);
+            assert_eq!(exec.exl3_spark.len(), sparks);
+            for rank in &exec.exl3_spark {
+                assert_eq!(rank.fitq_prefill == fitq_prefill::Policy::Int8, spark_int8);
+            }
             assert_eq!(exec.compact.as_ref().unwrap().ranks[0].projections[1].mul1().unwrap().precision, precision);
             let cell = ServingCell { config: &input.checkpoint().config, core: view, rtx: 1, sparks, speculator: "off",
                 kv: s.kv_format, fitq_prefill: request.fitq_core(), fitq_decode: fitq_decode::Decode::EXACT, vision: false };
             let warnings = cell.unmeasured_for_execution(&exec, request);
-            if mode == "auto" {
+            if mode == "auto" && sparks == 0 {
                 assert!(warnings.is_empty());
                 continue;
             }
             assert_eq!(warnings.iter().map(|w| w.area).collect::<Vec<_>>(), ["fidelity", "prefix_cache"]);
             for warning in warnings {
                 assert_eq!(warning.cell.contains("mul1-core-prefill=int8"), precision == Precision::A8);
-                assert_eq!(warning.cell.contains("mul1-rtx-prefill=int8"), routed);
+                assert_eq!(warning.cell.contains("mul1-rtx-prefill=int8"), rtx_int8);
+                assert_eq!(warning.cell.contains("mul1-spark-prefill=int8"), spark_int8);
             }
         }
         Ok(())

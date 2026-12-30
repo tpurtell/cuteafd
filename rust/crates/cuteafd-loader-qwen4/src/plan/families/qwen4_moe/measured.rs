@@ -98,18 +98,19 @@ impl ServingCell<'_> {
         use cuteafd_loader_placement::formats::mul1_prefill::Precision;
         let core = exec.compact.iter().flat_map(|core| &core.ranks)
             .any(|rank| rank.projections[1].mul1().is_some_and(|owner| owner.precision == Precision::A8));
-        // MUL1 routed auto is always A16 and explicit INT8 fails admission without the programs.
-        let routed = !exec.onboard_layers.is_empty() && request.routed() == fitq_prefill::Request::Int8
-            && fitq_prefill::declared_codebook(self.config) == Some(cuteafd_loader_io::Exl3Codebook::Mul1);
-        self.unmeasured_with_mul1(core, routed)
+        let mul1 = fitq_prefill::declared_codebook(self.config) == Some(cuteafd_loader_io::Exl3Codebook::Mul1);
+        // Qwen4 RTX MUL1 auto stays A16. Spark auto can select INT8 independently when the package ships it.
+        let rtx = mul1 && !exec.onboard_layers.is_empty() && request.routed() == fitq_prefill::Request::Int8;
+        let spark = mul1 && exec.exl3_spark.iter().any(|rank| rank.fitq_prefill == fitq_prefill::Policy::Int8);
+        self.unmeasured_with_mul1(core, rtx, spark)
     }
 
     /// One warning for each result this cell has none of.
     pub fn unmeasured(&self) -> Vec<UnqualifiedWorkWarning> {
-        self.unmeasured_with_mul1(false, false)
+        self.unmeasured_with_mul1(false, false, false)
     }
 
-    fn unmeasured_with_mul1(&self, core_int8: bool, routed_int8: bool) -> Vec<UnqualifiedWorkWarning> {
+    fn unmeasured_with_mul1(&self, core_int8: bool, rtx_int8: bool, spark_int8: bool) -> Vec<UnqualifiedWorkWarning> {
         let mut wanted = vec![Measurement::Fidelity, Measurement::PrefixCache];
         if self.speculator != "off" {
             wanted.push(Measurement::LosslessSpeculation);
@@ -119,9 +120,10 @@ impl ServingCell<'_> {
         }
         let mut settings = self.settings();
         if core_int8 { settings.push(("mul1-core-prefill", "int8".into())); }
-        if routed_int8 { settings.push(("mul1-rtx-prefill", "int8".into())); }
+        if rtx_int8 { settings.push(("mul1-rtx-prefill", "int8".into())); }
+        if spark_int8 { settings.push(("mul1-spark-prefill", "int8".into())); }
         // Every row was measured with 16-bit decode and every MUL1 row with 16-bit prefill.
-        let measured = if self.fitq_decode.int8() || core_int8 || routed_int8 { &[] } else { MEASURED };
+        let measured = if self.fitq_decode.int8() || core_int8 || rtx_int8 || spark_int8 { &[] } else { MEASURED };
         unmeasured("qwen4_moe", &settings, &wanted, measured)
     }
 }
@@ -161,14 +163,15 @@ mod tests {
         let cell = ServingCell { config: &config, core: CoreView::K6Compact, rtx: 1, sparks: 0, speculator: "dflash2",
             kv: GqaRowServingLayout::Fp8, fitq_prefill: fitq_prefill::Policy::Int8,
             fitq_decode: fitq_decode::Decode::EXACT, vision: false };
-        assert!(cell.unmeasured_with_mul1(false, false).is_empty());
-        for (core, routed) in [(true, false), (false, true), (true, true)] {
-            let warnings = cell.unmeasured_with_mul1(core, routed);
+        assert!(cell.unmeasured_with_mul1(false, false, false).is_empty());
+        for (core, rtx, spark) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+            let warnings = cell.unmeasured_with_mul1(core, rtx, spark);
             assert_eq!(warnings.iter().map(|w| w.area).collect::<Vec<_>>(),
                 ["fidelity", "prefix_cache", "lossless_speculation"]);
             for warning in warnings {
                 assert_eq!(warning.cell.contains("mul1-core-prefill=int8"), core);
-                assert_eq!(warning.cell.contains("mul1-rtx-prefill=int8"), routed);
+                assert_eq!(warning.cell.contains("mul1-rtx-prefill=int8"), rtx);
+                assert_eq!(warning.cell.contains("mul1-spark-prefill=int8"), spark);
             }
         }
     }
