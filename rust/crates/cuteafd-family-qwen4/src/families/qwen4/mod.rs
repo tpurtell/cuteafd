@@ -2927,6 +2927,9 @@ impl Opened {
         }
         engine.use_graphs = args.decode_graphs;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
+        for warning in &exec.graph_reserve_warnings {
+            warning.emit();
+        }
         engine.configure_buckets(args.decode_graph_buckets, plan.shape.live_core, Some(bucket_reason))?;
         ensure!(engine.bucketed == plan.shape.live_core,
             "Qwen4 MoE graph route differs from its admitted owner; use --decode-graph-buckets off to re-admit exact rows");
