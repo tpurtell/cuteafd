@@ -1413,10 +1413,12 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for &dsa in MlaKvLayout::ALL {
             for &swa in MlaKvLayout::ALL {
-                let identity = prefix_identity(KvFormats { dsa, swa }, 2, true);
-                assert_eq!((identity.kv, identity.swa),
-                    (cuteafd_core::KvRecords::mla(dsa), Some(cuteafd_core::KvRecords::mla(swa))));
-                assert!(seen.insert(identity.to_string()), "{identity}");
+                for parity in [false, true] {
+                    let identity = prefix_identity(KvFormats { dsa, swa }, 2, parity);
+                    assert_eq!((identity.kv, identity.swa),
+                        (cuteafd_core::KvRecords::mla(dsa), Some(cuteafd_core::KvRecords::mla(swa))));
+                    assert!(seen.insert(identity.to_string()), "{identity}");
+                }
             }
         }
     }
@@ -1624,6 +1626,8 @@ mod tests {
             (1, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
             (2, AttentionPlacement::Context, true, KvFormats { dsa: MlaKvLayout::I4mRopeI8, swa: MlaKvLayout::I8RopeI8 }),
             (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4RopeI8, swa: MlaKvLayout::I8RopeI8 }),
             (2, AttentionPlacement::Layers, false, KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 }),
         ];
         for (gpus, attention, parity, formats) in layout_cases {
@@ -2048,6 +2052,8 @@ mod tests {
             (2, AttentionPlacement::Layers, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
             (2, AttentionPlacement::Layers, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
             (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 }),
+            (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4RopeI8, swa: MlaKvLayout::I8RopeI8 }),
             (2, AttentionPlacement::Heads, false, KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 }),
             (2, AttentionPlacement::Context, true, KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 }),
             (2, AttentionPlacement::Context, true, KvFormats { dsa: MlaKvLayout::I4mRopeI8, swa: MlaKvLayout::I8RopeI8 }),

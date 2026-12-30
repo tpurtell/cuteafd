@@ -2867,18 +2867,11 @@ mod tests {
                 (&["--attention-placement", "heads"][..], "whole", Place::Heads),
                 (&["--split-device", "1", "--attention-placement", "auto"][..], "context", Place::Context),
                 (&["--split-device", "1", "--attention-placement", "context"][..], "context", Place::Context),
+                (&["--split-device", "1", "--attention-placement", "heads"][..], "heads", Place::Heads),
             ] {
                 let mut flags = vec!["--mla-kv-cache", mla, "--swa-kv-cache", swa];
                 flags.extend_from_slice(extra);
                 assert_eq!(parse(&flags)?, (expected, exp_label, exp_place), "MLA={mla} SWA={swa} {extra:?}");
-            }
-            // Refusal A: 2-GPU heads is allowed for matched BF16/FP8 and refused for integer KV.
-            let res = parse(&["--mla-kv-cache", mla, "--swa-kv-cache", swa, "--split-device", "1", "--attention-placement", "heads"]);
-            if expected.has_int() {
-                let err = res.unwrap_err().to_string();
-                assert!(err.contains("2-GPU ATTENTION_PLACEMENT=heads"), "MLA={mla} SWA={swa}: {err}");
-            } else {
-                assert_eq!(res?, (expected, "heads", Place::Heads), "2-GPU heads non-int MLA={mla} SWA={swa}");
             }
             // Refusal C: 2-GPU active DFly2 + TP2_DFLASH=off is allowed for BF16/FP8 and refused for integer KV;
             // SPECULATOR=off (--dfly2=false) and TP2_DFLASH=on stay accepted for every pair.

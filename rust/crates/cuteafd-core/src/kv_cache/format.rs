@@ -513,7 +513,7 @@ pub const HY4_K2_MLA_KV_SERVING: bool = true;
 /// integer pairs (`i8`, `i8:i8`, `i4`, `i4:i8` on full-history DSA layers paired with
 /// `SWA_KV_CACHE=i8`, where the SWA-512 ring keeps the MLA RoPE precision: `i8` or `i8:i8`;
 /// no windowed `i4`). The switch [`MlaKvLayout::hy4_flash`] reads. Untested mixed float
-/// (`fp8`/`bf16`), mixed integer/non-integer pairs, 2-GPU `ATTENTION_PLACEMENT=heads`, and
+/// (`fp8`/`bf16`), mixed integer/non-integer pairs, and
 /// 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV stay refused fail-closed; matched
 /// `fp8`/`fp8` and `bf16`/`bf16` serve either way, and `i8`/`i8` is the default.
 pub const HY4_FLASH_K2_MLA_KV_SERVING: bool = true;

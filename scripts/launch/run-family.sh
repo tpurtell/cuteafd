@@ -4796,8 +4796,6 @@ if [[ "$family" == hy4_flash ]]; then
   fi
   if ((hy4_kv_int || hy4_swa_int)); then
     if ((hy4_check_rtx == 2)); then
-      [[ "$attention_placement" != heads ]] ||
-        release_die "hy4_flash integer KV (MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv) is not qualified with 2-GPU ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU; nothing was stopped"
       [[ "$speculator" != dfly2 || "$tp2_dflash" != off ]] ||
         release_die "hy4_flash 2-GPU integer KV (MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv) with DFly2 does not support TP2_DFLASH=off; use default TP2_DFLASH=on, SPECULATOR=off, or fp8/bf16 KV; nothing was stopped"
     fi

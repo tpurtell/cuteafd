@@ -1758,7 +1758,7 @@ if "--resolve-settings-only" in args:
                     print("Error: Hy4 DFly2 requires shared full recall, slot0 fusion and hidden correction", file=sys.stderr)
                     sys.exit(2)
             if mla_int or swa_int:
-                if rtx == 2 and att in ("heads", "layers"):
+                if rtx == 2 and att == "layers":
                     print(f"Error: hy4_flash integer KV is not qualified with 2-GPU ATTENTION_PLACEMENT={att}", file=sys.stderr)
                     sys.exit(2)
                 if rtx == 2 and spec == "dfly2" and tp2 == "off":
@@ -3802,6 +3802,15 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
     return _family_launch_result(tmp_path, config, model, base + keys, physical_gpus=(0, 1),
                                  extra_args=("--wip", "kv"), encoder_plan=planned,
                                  deployment_overrides=overrides, **kwargs)
+
+
+@pytest.mark.parametrize("record", ["i8", "i8:i8", "i4", "i4:i8"])
+def test_hy4_flash_two_gpu_heads_forwards_integer_records(tmp_path, record):
+    result = _kv_lane_launch(tmp_path, "hy4_flash", f"ATTENTION_PLACEMENT=heads\nMLA_KV_CACHE={record}\nSWA_KV_CACHE=i8\n")
+    assert result.returncode == 0, result.stderr
+    launch = next(line for line in result.stderr.splitlines() if "serve-hy4f --snapshot" in line)
+    assert "CUTEAFD_ATTENTION_PLACEMENT=heads" in launch and "--split-device 1" in launch, launch
+    assert f"--mla-kv-cache {record}" in launch and "--swa-kv-cache i8" in launch, launch
 
 
 @pytest.mark.parametrize("record", ["i8", "fp8"])

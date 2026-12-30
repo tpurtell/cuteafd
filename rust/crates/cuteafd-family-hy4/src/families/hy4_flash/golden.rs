@@ -1413,13 +1413,13 @@ mod tests {
     }
 
     #[test]
-    fn golden_i8_heads_exception_is_limited_to_matched_flash_tp2() -> anyhow::Result<()> {
+    fn golden_and_serving_heads_share_integer_record_checks() -> anyhow::Result<()> {
         use super::{EnginePlacement::{Golden, Serving}, KvFormats, MlaKvLayout::*};
         use cuteafd_loader_placement::placement::AttentionPlacement::{Context, Heads, Layers};
 
         let i8 = KvFormats::launch(I8, None)?;
         assert!(!Golden(Heads).context_split(2, i8)?);
-        assert!(Serving(Heads).context_split(2, i8).is_err());
+        assert!(!Serving(Heads).context_split(2, i8)?);
         assert!(Golden(Context).context_split(2, i8)?);
         assert!(!Golden(Layers).context_split(2, i8)?);
         assert!(Golden(Layers).context_split(1, i8).is_err());
@@ -1428,14 +1428,15 @@ mod tests {
         assert!(i8.check_tp2_dflash(2, true, false).is_err());
         for dsa in [I4, I8RopeI8, I4RopeI8] {
             let pair = KvFormats::launch(dsa, Some(cuteafd_core::KvPrecision::I8))?;
-            assert!(Golden(Heads).context_split(2, pair).is_err());
+            assert!(!Golden(Heads).context_split(2, pair)?);
+            assert!(!Serving(Heads).context_split(2, pair)?);
         }
         assert!(Golden(Heads).context_split(2, KvFormats { dsa: I8, swa: Fp8 }).is_err());
-        // Layers does not trigger the integer heads check. BMS still requires ContextSplit.
+        // BMS still requires ContextSplit.
         let bms = KvFormats { dsa: I4m, swa: I8 };
-        assert!(bms.check_golden_attention_placement(2, Layers).is_err());
-        assert!(bms.check_golden_attention_placement(2, Heads).is_err());
-        bms.check_golden_attention_placement(2, Context)?;
+        assert!(bms.check_attention_placement(2, Layers).is_err());
+        assert!(bms.check_attention_placement(2, Heads).is_err());
+        bms.check_attention_placement(2, Context)?;
         Ok(())
     }
 
@@ -1451,10 +1452,10 @@ mod tests {
             ])?;
             let crate::cli::Commands::Hy4fGolden(mut args) = cli.command else { unreachable!() };
             super::run_golden(args.clone()).await?;
-            if kv != "i8" {
+            if kv == "i4m" {
                 args.check_headers = false;
                 let err = super::run_golden(args).await.unwrap_err();
-                assert!(err.to_string().contains("not qualified"), "{err}");
+                assert!(err.to_string().contains("ContextSplit only"), "{err}");
             }
         }
         Ok(())
@@ -1503,7 +1504,7 @@ mod tests {
         let cfg = Hy4FlashConfig::read(&snap)?;
         let model = hy4_plan::Model::open(&checkpoint)?;
         let formats = KvFormats::launch(MlaKvLayout::I8, Some(cuteafd_core::KvPrecision::I8))?;
-        formats.check_golden_attention_placement(2, Layers)?;
+        formats.check_attention_placement(2, Layers)?;
         for placement in [Layers, Heads] {
             let modes = layer_modes(&cfg, 2, placement);
             let ranks = target_arenas(&checkpoint, &cfg, &model.core, &modes, 2)?;

@@ -95,6 +95,20 @@ pub mod tests {
     }
 
     #[test]
+    fn installed_tp2_heads_integer_records_cover_target_and_draft() {
+        let heads = RecordScope { gpus: 2, context_split: false, draft_tp: Some(2) };
+        let mut programs = RecordPrograms::new();
+        for formats in pairs().into_iter().filter(|pair| pair.has_int()) {
+            for rows in [64, 128] {
+                programs.extend(record_programs_for_rows(formats, heads, rows));
+            }
+        }
+        // Twenty target and draft symbols plus both wide SWA decode variants.
+        assert_eq!(programs.len(), 22);
+        assert_published(&programs).unwrap();
+    }
+
+    #[test]
     fn only_storable_dsa_and_swa_pairs_resolve() {
         use MlaKvLayout::*;
         let expected = [
@@ -146,7 +160,7 @@ pub mod tests {
     }
 
     #[test]
-    fn attention_placement_and_tp2_dflash_refuse_unqualified_two_gpu_integer_kv() {
+    fn heads_accepts_non_bms_records_and_integer_drafts_require_tp2() {
         use cuteafd_loader_placement::{placement::AttentionPlacement::Context, placement::AttentionPlacement::Heads, placement::AttentionPlacement::Layers};
         // `pairs()` holds the qualified non-BMS pairs; the direct BMS pairs (#483) join them.
         let bms = [KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 },
@@ -164,14 +178,7 @@ pub mod tests {
             } else {
                 layers.unwrap();
             }
-            // 2 GPU heads is refused iff either layer kind is integer; BF16/FP8 stay allowed.
-            let res = formats.check_attention_placement(2, Heads);
-            if formats.has_int() {
-                let err = res.unwrap_err().to_string();
-                assert!(err.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{formats:?}: {err}");
-            } else {
-                res.unwrap();
-            }
+            assert_eq!(formats.check_attention_placement(2, Heads).is_ok(), !formats.dsa.is_bms(), "{formats:?}");
             // TP2_DFLASH=off with active DFly2 on 2 GPUs is refused iff integer KV;
             // 1 GPU, SPECULATOR=off, TP2_DFLASH=on, and BF16/FP8 stay allowed.
             formats.check_tp2_dflash(1, false, false).unwrap();
@@ -243,19 +250,18 @@ pub mod tests {
         ];
         let all_names: Vec<String> = integer_programs().into_keys().collect();
         assert_eq!(all_names, QUALIFIED_48);
-        // Qualified serving scopes (1-GPU whole + 2-GPU context with TP2 DFly2 or SPECULATOR=off,
-        // excluding refused 2-GPU heads and refused 2-GPU TP1 DFly2) cover the exact same 48 integer symbols.
-        let qualified_scopes = [(1, false, 1), (2, true, 2)].into_iter()
+        // Whole, Context and Heads share the same 48 integer symbols.
+        let serving_scopes = [(1, false, 1), (2, true, 2), (2, false, 2)].into_iter()
             .flat_map(|(gpus, context_split, tp)| [None, Some(tp)].map(|draft_tp| RecordScope { gpus, context_split, draft_tp }));
-        let qualified_names: Vec<String> = pairs().into_iter()
+        let serving_names: Vec<String> = pairs().into_iter()
             .filter(|f| f.has_int())
-            .flat_map(|formats| qualified_scopes.clone().flat_map(move |scope| record_programs(formats, scope)))
+            .flat_map(|formats| serving_scopes.clone().flat_map(move |scope| record_programs(formats, scope)))
             .filter(|(_, layout)| layout.int().is_some())
             .map(|(name, _)| name)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        assert_eq!(qualified_names, QUALIFIED_48);
+        assert_eq!(serving_names, QUALIFIED_48);
     }
 
     #[test]

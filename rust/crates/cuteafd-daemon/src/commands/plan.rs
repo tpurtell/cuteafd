@@ -549,7 +549,7 @@ fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config:
 }
 
 /// What a Hy4-flash launch needs whatever its memory: valid GPU count, serve placement (no
-/// single-GPU `context`/`layers`, no 2-GPU `heads`/`layers` with integer KV), decode width
+/// single-GPU `context`/`layers`, no 2-GPU `layers` with integer KV), decode width
 /// within compiled capacity, bundled DFly2 config when active (never checked when
 /// `SPECULATOR=off`), no 2-GPU DFly2 `TP2_DFLASH=off` with integer KV, and all of its integer
 /// target + active DFly2 programs in `PROGRAMS.json`. `run-family.sh` checks this
@@ -4322,12 +4322,13 @@ mod tests {
             (&[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "i8")], "requires integer records on both MLA and SWA layers"),
             (&[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "i8")], "requires integer records on both MLA and SWA layers"),
             (&[("MLA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers"),
-            (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers"),
-            (&[("MLA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "i8"), ("RTX_GPUS", "2"), ("ATTENTION_PLACEMENT", "heads")],
-                "2-GPU ATTENTION_PLACEMENT=heads"),
-            (&[("MLA_KV_CACHE", "i4:i8"), ("SWA_KV_CACHE", "i8"), ("RTX_GPUS", "2"), ("ATTENTION_PLACEMENT", "heads")],
-                "2-GPU ATTENTION_PLACEMENT=heads")] {
+            (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers")] {
             assert!(error("hy4_flash", config, on).contains(message), "{config:?}: {}", error("hy4_flash", config, on));
+        }
+        for (mla, layouts) in [("i8", (Mla::I8, Mla::I8)), ("i4:i8", (Mla::I4RopeI8, Mla::I8RopeI8))] {
+            let config = [("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", "i8"), ("RTX_GPUS", "2"), ("ATTENTION_PLACEMENT", "heads")];
+            let kv = resolved_kv_with("hy4_flash", &config, on).unwrap().kv.hy4_flash;
+            assert_eq!((kv.dsa, kv.swa), layouts, "{config:?}");
         }
         assert!(error("hy4_flash", &[("SWA_KV_CACHE", "i8")], off).contains("hy4_flash SWA-512 MLA KV cache i8 needs the K2 kernels"));
     }
@@ -6187,7 +6188,7 @@ mod tests {
     }
 
     #[test]
-    fn the_early_check_refuses_hy4_flash_integer_record_without_its_programs_or_on_2gpu_heads() {
+    fn the_early_check_refuses_hy4_flash_integer_record_without_its_programs() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
         use cuteafd_loader_hy4::{families::hy4_flash::records::record_programs, families::hy4_flash::records::KvFormats};
         use cuteafd_loader_hy4::families::hy4_records::RecordScope;
@@ -6269,9 +6270,9 @@ mod tests {
                 .unwrap_err().contains("draft_attention"));
             assert!(check(formats, 2, "context", "dfly2", Some("on"), None, Some(&manifest), &with_dfly)
                 .unwrap_err().contains("draft_attention"));
-            // Refusal A: 2-GPU heads is refused fail-closed.
-            assert!(check(formats, 2, "heads", "off", None, None, Some(&manifest), &without_dfly)
-                .unwrap_err().contains("2-GPU ATTENTION_PLACEMENT=heads"));
+            assert_eq!(check(formats, 2, "heads", "off", None, None, Some(&manifest), &without_dfly), Ok(()));
+            assert!(check(formats, 2, "heads", "dfly2", Some("on"), None, Some(&manifest), &with_dfly)
+                .unwrap_err().contains("draft_attention"));
             // Refusal C: 2-GPU active DFly2 with TP2_DFLASH=off is refused fail-closed.
             assert!(check(formats, 2, "context", "dfly2", Some("off"), None, Some(&manifest), &with_dfly)
                 .unwrap_err().contains("TP2_DFLASH=off"));
@@ -6281,7 +6282,7 @@ mod tests {
             assert!(check(formats, 2, "context", "off", None, Some(128), Some(&manifest), &without_dfly)
                 .unwrap_err().contains("128"));
         }
-        // End-to-end settings-only plan refuses Refusal A, Refusal B (including fp8/bf16), Refusal C
+        // End-to-end settings-only plan refuses Refusal B (including fp8/bf16), Refusal C
         // (2-GPU DFly2 + TP2_DFLASH=off), 1-GPU context, excessive DECODE_ROWS, and missing DFly2 programs.
         std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&with_dfly).unwrap()).unwrap();
         let run_early = |launch: &str, speculator: &str| {
@@ -6328,12 +6329,12 @@ mod tests {
         run_early("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2").unwrap();
         assert!(run_early("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2")
             .unwrap_err().contains("TP2_DFLASH=off"));
+        run_early("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "dfly2").unwrap();
+        run_early("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "dfly2").unwrap();
         for (launch, needle) in [
             ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\nRTX_GPUS=1\nATTENTION_PLACEMENT=auto\n", "non-integer sliding-window layers must match"),
             ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=1\nATTENTION_PLACEMENT=context\n", "requires two coordinator GPUs"),
             ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nDECODE_ROWS=128\n", "128"),
-            ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "2-GPU ATTENTION_PLACEMENT=heads"),
-            ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "2-GPU ATTENTION_PLACEMENT=heads"),
             ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\nRTX_GPUS=1\nATTENTION_PLACEMENT=auto\n", "requires integer records on both MLA and SWA layers"),
             ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\n", "requires integer records on both MLA and SWA layers"),
             ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\nRTX_GPUS=1\nATTENTION_PLACEMENT=auto\n", "requires integer records on both MLA and SWA layers"),
