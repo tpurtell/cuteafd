@@ -7,7 +7,10 @@ use cuteafd_core::{
     memory_layout::spark_arena_driver_overhead_bytes,
     tp_units::{fitq_expert_group, fitq_spark_split},
 };
-use cuteafd_loader_placement::placement::expert_cache::fitq2_spark_share_bytes_for_codes;
+use cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes;
+use cuteafd_loader_placement::{
+    formats::fitq2::fitq2_slot_tiers, placement::expert_cache::fitq2_spark_share_bytes_for_codes,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Expert = (usize, usize); // sublayer, global expert
@@ -55,9 +58,10 @@ impl Rank {
 struct Group {
     rank: Rank,
     repack: u64,
-    // Layer-local descriptor pools. Leave one cold clean victim per code pair,
-    // so no active tile or scale region ever changes its empty-tier guard.
-    clean: BTreeSet<Expert>,
+    // The compiled layer keeps its original tier bindings even if it loses
+    // every resident of one format. Track each plane's own empty transition.
+    counts: BTreeMap<(usize, PlanarPoolKey), usize>,
+    last_scale: Option<(usize, PlanarPoolKey)>,
     candidates: BTreeMap<usize, Vec<(usize, Pair)>>,
 }
 
@@ -73,7 +77,6 @@ pub struct SparkPool {
 pub struct Proposal {
     pub ranks: Vec<Rank>,
     pub card_only: BTreeSet<Expert>,
-    pub clean: BTreeSet<Expert>,
 }
 
 impl SparkPool {
@@ -109,10 +112,10 @@ impl SparkPool {
                 .iter()
                 .find(|l| l.layer_id == id)
                 .context("missing Spark pool layer")?;
-            let mut clean = BTreeSet::new();
+
             let order = ranking.and_then(|r| r.get(&id));
-            // Visit least used first. The next coldest candidates are removed
-            // before hot duplicates. Without statistics, use the fill order.
+            // All overlap goes to the hottest residents. Without statistics
+            // the startup fill order is the priority order.
             for index in (0..spec.experts.len()).rev() {
                 let e = order.map_or(index, |o| o[index]);
                 let ep = fitq_expert_group(e, layer.total_experts, split.ep)?.ep_rank;
@@ -148,25 +151,40 @@ impl SparkPool {
                         "inconsistent Spark slot size"
                     );
                     plane.slot_bytes = bytes;
+                    *group.counts.entry((id, key)).or_default() += 1;
                     plane.resident += 1;
                     plane.overlap += usize::from(overlap);
                 }
                 if overlap {
-                    if clean.insert((ep, pair)) {
-                        group.clean.insert((id, e));
-                    } else {
-                        group.candidates.entry(id).or_default().push((e, pair));
-                        group.repack = group.repack.max(fitq2_spark_share_bytes_for_codes(
-                            h,
-                            i,
-                            split.tp,
-                            false,
-                            up.code_marker,
-                            down.code_marker,
-                        )?);
-                    }
+                    group.candidates.entry(id).or_default().push((e, pair));
+                    group.repack = group.repack.max(fitq2_spark_share_bytes_for_codes(
+                        h,
+                        i,
+                        split.tp,
+                        false,
+                        up.code_marker,
+                        down.code_marker,
+                    )?);
                 }
             }
+        }
+        let last = remote.last().context("missing remote layer")?.sublayer;
+        for group in &mut groups {
+            let codes = group
+                .counts
+                .keys()
+                .filter_map(|&(id, key)| (id == last).then_some(key.code_marker as usize))
+                .collect();
+            let marker = *fitq2_slot_tiers(&codes)?
+                .last()
+                .context("missing final tier")?;
+            group.last_scale = Some((
+                last,
+                PlanarPoolKey {
+                    projection: PlanarProjectionKind::Down,
+                    code_marker: marker as u32,
+                },
+            ));
         }
         Ok(Self {
             tp: split.tp,
@@ -184,7 +202,6 @@ impl SparkPool {
         let mut result = Proposal {
             ranks: Vec::new(),
             card_only: BTreeSet::new(),
-            clean: BTreeSet::new(),
         };
         for (ep, (group, limits)) in self
             .groups
@@ -194,8 +211,9 @@ impl SparkPool {
         {
             let cap = *limits.iter().min().unwrap();
             let mut rank = group.rank.clone();
-            result.clean.extend(&group.clean);
+
             if cap < rank.backing_bytes {
+                let mut counts = group.counts.clone();
                 rank.repack_bytes = group.repack;
                 for (_, pair) in group.candidates.values().flatten() {
                     for key in pair {
@@ -221,9 +239,17 @@ impl SparkPool {
                             let plane = rank.planes.get_mut(&key).unwrap();
                             plane.resident -= 1;
                             plane.overlap -= 1;
+                            let count = counts.get_mut(&(id, key)).unwrap();
+                            *count -= 1;
+                            let guard = if *count == 0 {
+                                empty_plane_delta(key, group.last_scale == Some((id, key)))
+                            } else {
+                                0
+                            };
                             rank.logical_bytes = rank
                                 .logical_bytes
                                 .checked_sub(plane.slot_bytes)
+                                .and_then(|n| n.checked_add(guard))
                                 .context("Spark pool underflow")?;
                         }
                         rank.price()?;
@@ -235,11 +261,30 @@ impl SparkPool {
                         break;
                     }
                 }
-                ensure!(rank.backing_bytes <= cap, "Spark rank {} needs at least {} bytes including staging and clean overlap, cap {cap}",
-                    ep*self.tp+limits.iter().position(|&v| v==cap).unwrap(),rank.backing_bytes);
+                ensure!(
+                    rank.backing_bytes <= cap,
+                    "Spark rank {} needs at least {} bytes including staging and repack, cap {cap}",
+                    ep * self.tp + limits.iter().position(|&v| v == cap).unwrap(),
+                    rank.backing_bytes
+                );
             }
             result.ranks.extend(std::iter::repeat_n(rank, self.tp));
         }
         Ok(result)
     }
+}
+
+// Both the tile and scale buffers keep a 16 B guard when emptied. Their
+// nonempty payloads are multiples of 256 B. A scale header can absorb
+// the guard in its padding, except on the final unpadded scale region.
+fn empty_plane_delta(key: PlanarPoolKey, last_scale: bool) -> u64 {
+    let header = fitq_srow_header_bytes(key.code_marker as usize) as u64;
+    let extent = |n: u64| {
+        if last_scale {
+            n
+        } else {
+            n.next_multiple_of(256)
+        }
+    };
+    256 + extent(header + 16) - extent(header)
 }

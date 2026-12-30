@@ -11000,10 +11000,11 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             let capped = pool.propose(&[u64::MAX, full - 1]).unwrap();
             assert_eq!(capped.ranks[0], capped.ranks[1]);
             assert!(!capped.card_only.is_empty());
-            assert!(capped.clean.is_disjoint(&capped.card_only));
-            for &(id, expert) in capped.card_only.iter().chain(&capped.clean) {
-                let layer = cache.plan.layers.iter().find(|l| l.layer_id == id).unwrap();
-                assert!(layer.resident_experts.contains(&expert));
+            for layer in &cache.plan.layers {
+                let removed = capped.card_only.range((layer.layer_id, 0)..=(layer.layer_id, usize::MAX))
+                    .map(|&(_, e)| e).collect::<Vec<_>>();
+                // No cold duplicate is protected. Remove the least-used suffix first.
+                assert_eq!(removed, layer.resident_experts[layer.resident_count - removed.len()..]);
             }
             let rank = &capped.ranks[0];
             assert!(rank.backing_bytes < full && rank.repack_bytes > 0);
@@ -11015,7 +11016,6 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 assert_eq!(removed, old.overlap - new.overlap);
                 if removed > 0 {
                     assert_eq!(new.staging, 1);
-                    assert!(new.overlap > 0);
                 }
                 saved += removed as u64 * old.slot_bytes;
                 staged += new.staging as u64 * old.slot_bytes;
@@ -11043,10 +11043,15 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         if label.starts_with("Nano") {
             let six = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 6).unwrap();
             let mut six_budgets = budgets.clone();
+            // Exercise a fully duplicated start and a non-canonical heat order.
+            six_budgets[0] = recipe::planned_budget(0, 512u64 << 30);
+            let ranking = specs.iter().map(|s| (s.layer_id, (0..e).rev().collect())).collect();
             six_budgets.extend((2..6).map(|r| recipe::spark_budget(r, 115u64 << 30)));
             let admission = recipe::admit_with_boundary(
                 &cfg, &cat, &view, &six, settings.clone(), six_budgets, ExpertTileOrder::InputMajor,
-                &recipe::ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, ..Default::default() },
+                &recipe::ExpertSwapOptions {
+                    boundary: ExpertSwapBoundary::Static, ranking: Some(ranking), budget_bytes: None,
+                },
                 rtx_ws_parts,
             ).unwrap();
             let pool = admission.spark_pool.unwrap();
@@ -11057,9 +11062,55 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             assert!(!capped.card_only.is_empty());
             assert!(capped.card_only.iter().all(|&(_, e)| e % 3 == 1));
             assert_eq!(capped.ranks[2], capped.ranks[3]);
+            assert!(capped.card_only.contains(&(specs[0].layer_id, 1)));
             for r in [0, 1, 4, 5] {
                 assert_eq!(capped.ranks[r], complete.ranks[r]);
             }
+            // Independently repack the real rank's arena regions with every
+            // tile and row-scale buffer empty, including the final scale tail.
+            let plans = fitq2::plan_trunk_routed_staging(
+                &cfg, &cat, &view, 6, 3, true, ExpertTileOrder::InputMajor,
+            ).unwrap();
+            let repack = |resident: &dyn Fn(usize, usize) -> usize| {
+                let mut packed = crate::families::nemochonk::weights::Packed::default();
+                for (&id, layer) in &plans {
+                    assert_eq!(layer.tiers.len(), 1);
+                    let header = layer.tiers[0].srow_header_bytes;
+                    let count = resident(id, layer.experts);
+                    for (name, bytes) in &layer.arena_regions {
+                        let size = match name.as_str() {
+                            "tier0_w13" | "tier0_w2" => (*bytes / layer.experts * count).max(16),
+                            "tier0_w13_srow" | "tier0_w2_srow" => {
+                                header + ((*bytes - header) / layer.experts * count).max(16)
+                            }
+                            _ => *bytes,
+                        };
+                        packed.push(size as u64);
+                    }
+                }
+                packed
+            };
+            assert_eq!(repack(&|_, n| n).bytes(), complete.ranks[3].logical_bytes);
+            let empty = repack(&|_, _| 0);
+            let staging = capped.ranks[3].staging_bytes + capped.ranks[3].repack_bytes;
+            let minimum = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(
+                empty.padded + staging,
+            ).unwrap();
+            caps[3] = minimum - 1;
+            assert!(pool.propose(&caps).is_err());
+            caps[3] = minimum;
+            let tight = pool.propose(&caps).unwrap();
+            let rank = &tight.ranks[3];
+            assert_eq!(rank.backing_bytes, minimum);
+            // An attic slice may still have room for a final hot duplicate.
+            let remaining = rank.planes.values().map(|p| p.overlap).sum::<usize>() / 2;
+            assert!(remaining < specs.len());
+            assert_eq!(tight.card_only.len() + remaining, plans.values().map(|l| l.experts).sum::<usize>());
+            assert!(rank.planes.values().all(|p| p.staging == 1));
+            let exact = repack(&|id, n| {
+                n - tight.card_only.range((id, 0)..=(id, usize::MAX)).count()
+            });
+            assert_eq!(rank.logical_bytes, exact.bytes());
         }
 
         // 7b. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
