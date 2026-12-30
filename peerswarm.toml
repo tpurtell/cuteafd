@@ -69,6 +69,19 @@ idle_alert_mins = 15
 idle_util_threshold_pct = 10.0
 idle_alert_cooldown_mins = 30
 
+[alerts.storage]
+# Read telemetry.external_gpu_db. Monitor all local disks and each remote_hosts
+# primary_disk_paths entry (default /). Extra mount rules opt in additional disks.
+enabled = true
+default_gib = 400
+cooldown_secs = 900
+# host_gib = { maxq = 400 }
+[alerts.storage.mount_gib.raptor]
+"/mnt/fast8t" = 600
+"/" = 400
+"/mnt/slow8t" = 400
+"/mnt/scratch" = 400
+
 [summarizer]
 # Fast non-reasoning condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
 # Routing order: OpenRouter deepseek/deepseek-v4.1-flash-1017 (via ~/.ssh/open-router-peerswarm.apikey) ->
