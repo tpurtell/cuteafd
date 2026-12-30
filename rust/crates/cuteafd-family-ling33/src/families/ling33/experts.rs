@@ -6,14 +6,14 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::ExpertPackage;
 use cuteafd_loader_ling33::families::ling33::{launch::Bank, routed::{classes_for_layers, RoutedBank, GEOMETRY, GEOMETRY_CLAMP10}, routed_fp8::Fp8Bank, Ling33Config};
 use cuteafd_loader_placement::{
-    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
+    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView,
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
 
 use crate::shared::{
     experts::rtx::{
-        exl3::{fitq2::RtxRoutedPreflight, Exl3Tp2, Exl3Tp2Weights},
-        RtxExpertLayer, RtxShard,
+        exl3::{fitq2::{CardPackages, RtxRoutedPreflight}, Exl3Tp2, Exl3Tp2Weights},
+        RtxExpertLayer,
     },
     memory::{device::Device, weight_arena::ReadyArena},
     placement::{Fitq2RemoteSparkRankInput, Fitq2SparkPackagesRankInput, SparkAdmission},
@@ -114,18 +114,7 @@ pub fn check_cards(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank,
 /// every layer.
 pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &RoutedBank, cards: Vec<CardExperts>)
     -> Result<Vec<Option<Exl3Tp2<'a>>>> {
-    ensure!(devices.len() == bank.cards, "{} cards for expert programs of {}", devices.len(), bank.cards);
-    if cards.is_empty() { return Ok(devices.iter().map(|_| None).collect()); }
-    ensure!(cards.len() == bank.cards, "{} checked cards of {}", cards.len(), bank.cards);
-    devices.iter().zip(cards).enumerate().map(|(rank, (&device, card))| {
-        card.verify_mount(rank, bank.rows, bank.programs)?;
-        let CardExperts { layers, check } = card;
-        let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
-        let shard = if bank.cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
-        let weights = Exl3Tp2Weights::load_fitq2_packages(device, view, &check.packages, shard, plans, check.workspace,
-            check.required_budget_bytes)?;
-        Ok(Some(weights.execution()?))
-    }).collect()
+    CardPackages::ByLayer.mount_cards(devices, view, bank.cards, bank.rows, bank.programs, cards)
 }
 
 /// As [`mount_cards`] for weights that were pushed: `arenas[rank]` is the committed expert arena of card `rank`, which
@@ -190,22 +179,7 @@ pub fn mount_card_partial<'a>(
     workspace_rows: usize,
 ) -> Result<Exl3Tp2<'a>> {
     ensure!(bank.cards == 1, "Ling-3.3 partial expert cache requires 1 coordinator GPU");
-    card.verify_mount(0, workspace_rows, bank.programs)?;
-    let CardExperts { layers, check } = card;
-    let plans = layers
-        .into_iter()
-        .map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan))
-        .collect();
-    let weights = Exl3Tp2Weights::load_fitq2_packages(
-        device,
-        view,
-        &check.packages,
-        RtxShard::Whole,
-        plans,
-        check.workspace,
-        check.required_budget_bytes,
-    )?;
-    weights.execution()
+    CardPackages::ByLayer.mount_whole(device, view, workspace_rows, bank.programs, card)
 }
 
 /// Adopt a pushed `#1570` unified whole-pinned + partial-cached arena on single GPU 0.

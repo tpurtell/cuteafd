@@ -3,15 +3,12 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_glm54::families::glm54::{routed::{calls, RoutedBank, GEOMETRY, PROGRAMS}, LayerPlan};
 use cuteafd_loader_placement::{
-    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
+    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView,
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
 
 use crate::shared::{
-    experts::rtx::{
-        exl3::{fitq2::RtxRoutedPreflight, Exl3Tp2, Exl3Tp2Weights},
-        RtxShard,
-    },
+    experts::rtx::exl3::{fitq2::{CardPackages, RtxRoutedPreflight}, Exl3Tp2},
     memory::device::Device,
     placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
     prefill_pipeline::FfnRoute,
@@ -40,18 +37,7 @@ pub fn check_cards(view: &CheckpointView, bank: &RoutedBank, layers: &[usize], d
 /// Mount the checked experts, one lane per card; no lanes when the Sparks hold every layer.
 pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &RoutedBank, cards: Vec<CardExperts>)
     -> Result<Vec<Option<Exl3Tp2<'a>>>> {
-    ensure!(devices.len() == bank.cards, "{} cards for expert programs of {}", devices.len(), bank.cards);
-    if cards.is_empty() { return Ok(devices.iter().map(|_| None).collect()); }
-    ensure!(cards.len() == bank.cards, "{} checked cards of {}", cards.len(), bank.cards);
-    devices.iter().zip(cards).enumerate().map(|(rank, (&device, card))| {
-        card.verify_mount(rank, bank.rows, PROGRAMS)?;
-        let CardExperts { layers, check } = card;
-        let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
-        let shard = if bank.cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
-        let weights = Exl3Tp2Weights::load_fitq2(device, GEOMETRY, view, check.package()?, shard, plans, check.workspace,
-            check.required_budget_bytes)?;
-        Ok(Some(weights.execution()?))
-    }).collect()
+    CardPackages::Single(GEOMETRY).mount_cards(devices, view, bank.cards, bank.rows, PROGRAMS, cards)
 }
 
 /// Check preplanned `#1567` unified whole-pinned + partial-cached layers on single GPU 0 against
@@ -98,23 +84,7 @@ pub fn mount_card_partial<'a>(
     workspace_rows: usize,
 ) -> Result<Exl3Tp2<'a>> {
     ensure!(bank.cards == 1, "GLM-5.4 partial expert cache requires 1 coordinator GPU");
-    card.verify_mount(0, workspace_rows, PROGRAMS)?;
-    let CardExperts { layers, check } = card;
-    let plans = layers
-        .into_iter()
-        .map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan))
-        .collect();
-    let weights = Exl3Tp2Weights::load_fitq2(
-        device,
-        GEOMETRY,
-        view,
-        check.package()?,
-        RtxShard::Whole,
-        plans,
-        check.workspace,
-        check.required_budget_bytes,
-    )?;
-    weights.execution()
+    CardPackages::Single(GEOMETRY).mount_whole(device, view, workspace_rows, PROGRAMS, card)
 }
 
 /// The admission of the Sparks that hold physical `working.spark_layers`, each inside its budget. Every Spark derives

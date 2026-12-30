@@ -207,6 +207,48 @@ impl CardExperts {
     }
 }
 
+/// How a mounted backbone rank selects programs from its preflight.
+#[derive(Clone, Copy)]
+pub enum CardPackages {
+    /// Every layer shares the family's single package and geometry.
+    Single(ExpertGeometry),
+    /// Each layer uses its checked activation package.
+    ByLayer,
+}
+
+impl CardPackages {
+    /// Mount in rank order. A Spark-only placement still needs one empty entry per device.
+    pub fn mount_cards<'a>(self, devices: &[Device<'a>], view: &CheckpointView, world: usize,
+        rows: usize, programs: RoutedPrograms, cards: Vec<CardExperts>) -> Result<Vec<Option<Exl3Tp2<'a>>>> {
+        ensure!(devices.len() == world, "{} cards for expert programs of {}", devices.len(), world);
+        if cards.is_empty() { return Ok(devices.iter().map(|_| None).collect()); }
+        ensure!(cards.len() == world, "{} checked cards of {}", cards.len(), world);
+        devices.iter().zip(cards).enumerate().map(|(rank, (&device, card))| {
+            self.mount_rank(device, view, [rank, world], rows, programs, card).map(Some)
+        }).collect()
+    }
+
+    /// Partial caches mount a whole rank with their own admitted workspace row count.
+    pub fn mount_whole<'a>(self, device: Device<'a>, view: &CheckpointView, rows: usize,
+        programs: RoutedPrograms, card: CardExperts) -> Result<Exl3Tp2<'a>> {
+        self.mount_rank(device, view, [0, 1], rows, programs, card)
+    }
+
+    fn mount_rank<'a>(self, device: Device<'a>, view: &CheckpointView, [rank, world]: [usize; 2],
+        rows: usize, programs: RoutedPrograms, card: CardExperts) -> Result<Exl3Tp2<'a>> {
+        card.verify_mount(rank, rows, programs)?;
+        let CardExperts { layers, check } = card;
+        let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
+        let shard = if world == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
+        let packages = match self {
+            Self::Single(geometry) => Packages::One(geometry, check.package()?),
+            Self::ByLayer => Packages::Checked(&check.packages),
+        };
+        Exl3Tp2Weights::load_fitq2_tagged(device, packages, view, shard, plans, check.workspace,
+            check.required_budget_bytes, target_tag(), None)?.execution()
+    }
+}
+
 impl RtxRoutedPreflight {
     /// The directory of a deployment with one package.
     pub fn package(&self) -> Result<&Path> {
