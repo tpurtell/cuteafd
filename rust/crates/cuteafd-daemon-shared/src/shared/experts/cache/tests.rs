@@ -177,8 +177,8 @@ fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_bre
     // ahead of L3 fq4(2->1, gain 4)!
     let picks = pol.select_swaps(0, 4, &BTreeSet::new());
     assert_eq!(picks.len(), 2);
-    assert_eq!((picks[0].layer_id, picks[0].promote_expert, picks[0].evict_expert, picks[0].codes), (4, 2, 1, fq4));
-    assert_eq!((picks[1].layer_id, picks[1].promote_expert, picks[1].evict_expert, picks[1].codes), (3, 5, 4, fq6));
+    assert_eq!((picks[0].layer_id, picks[0].promote_expert, picks[0].evict_expert, picks[0].pool.codes), (4, 2, 1, fq4));
+    assert_eq!((picks[1].layer_id, picks[1].promote_expert, picks[1].evict_expert, picks[1].pool.codes), (3, 5, 4, fq6));
 
     // Commit L4(2 -> evict 1) at t = 1s: expert 2 is now held until t = 3s.
     pol.commit_swap(4, 2, 1, 1_000_000_000, false, (0, 0));
@@ -303,7 +303,7 @@ fn width_classes_partition_victims_and_stalls_even_with_identical_codes() -> Res
     policy.observe_layer(3, 0, 10, &[(3, 5), (4, 9), (5, 10), (7, 3)]);
     let (picks, stalls) = policy.choose_swaps(0, 3, &[(3, large)].into());
     assert_eq!(stalls, 1);
-    assert_eq!(picks.iter().map(|d| (d.pool(), d.promote_expert, d.evict_expert)).collect::<Vec<_>>(),
+    assert_eq!(picks.iter().map(|d| (d.pool, d.promote_expert, d.evict_expert)).collect::<Vec<_>>(),
         [(small, 3, 1), (codes.uniform(), 7, 6)]);
     let all_blocked = [(3, small), (3, large), (3, codes.uniform())].into();
     assert_eq!(policy.choose_swaps(0, 3, &all_blocked), (vec![], 3));

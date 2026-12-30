@@ -25,6 +25,7 @@ pub struct ExpertCodePair {
 }
 
 /// Physical capacity in H128 blocks, after rounding in the staging planner.
+/// Derived ordering keeps Uniform first, then Compact by increasing capacity for pool indexing.
 /// A full-width slot and a compact slot have different layouts even at equal width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WidthClass {
@@ -151,17 +152,10 @@ pub struct SwapDecision {
     pub layer_id: usize,
     pub promote_expert: usize,
     pub evict_expert: usize,
-    pub codes: ExpertCodePair,
-    pub width_class: WidthClass,
+    pub pool: SwapPoolKey,
     pub promote_score: f64,
     pub evict_score: f64,
     pub ratio: f64,
-}
-
-impl SwapDecision {
-    pub fn pool(&self) -> SwapPoolKey {
-        SwapPoolKey { codes: self.codes, width_class: self.width_class }
-    }
 }
 
 /// What one swap was worth over [`OnlinePolicyConfig::swap_eval_ns`]: the waves its promoted expert
@@ -244,7 +238,9 @@ impl AdaptivePerLayerPolicy {
             pools.dedup();
             let experts = (0..spec.total_experts)
                 .map(|eid| ExpertTrack {
-                    pool: spec.expert_pools[eid].map_or(usize::MAX, |key| pools.binary_search(&key).unwrap()),
+                    pool: spec.expert_pools[eid].map_or(usize::MAX, |key| {
+                        pools.binary_search(&key).expect("pool derived from expert_pools must be present")
+                    }),
                     appearances: 0,
                     ema_short: 0.0,
                     ema_long: 0.0,
@@ -452,7 +448,7 @@ impl AdaptivePerLayerPolicy {
                     }
                 }
             }
-            for (&SwapPoolKey { codes, width_class }, pool) in layer.pools.iter().zip(&pools) {
+            for (&key, pool) in layer.pools.iter().zip(&pools) {
                 let (Some((promote_expert, promote_score)), Some((evict_expert, evict_score))) = *pool else { continue };
                 let passes = if evict_score <= 0.0 {
                     promote_score >= min_cold
@@ -462,7 +458,7 @@ impl AdaptivePerLayerPolicy {
                 if passes {
                     let ratio = if evict_score <= 0.0 { f64::INFINITY } else { promote_score / evict_score };
                     candidates.push(SwapDecision {
-                        layer_id, promote_expert, evict_expert, codes, width_class, promote_score, evict_score, ratio,
+                        layer_id, promote_expert, evict_expert, pool: key, promote_score, evict_score, ratio,
                     });
                 }
             }
@@ -480,7 +476,7 @@ impl AdaptivePerLayerPolicy {
                 .then_with(|| a.promote_expert.cmp(&b.promote_expert))
                 .then_with(|| a.evict_expert.cmp(&b.evict_expert))
         });
-        let blocked = |d: &SwapDecision| blocked_pools.contains(&(d.layer_id, d.pool()));
+        let blocked = |d: &SwapDecision| blocked_pools.contains(&(d.layer_id, d.pool));
         let stalled = candidates.iter().take(limit).filter(|d| blocked(d)).count();
         candidates.retain(|d| !blocked(d));
         candidates.truncate(limit);
