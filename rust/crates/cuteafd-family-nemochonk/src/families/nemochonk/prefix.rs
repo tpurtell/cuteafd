@@ -904,6 +904,7 @@ mod tests {
         for (dsa, draft) in [
             (GqaRowServingLayout::Fp8, GqaPlaneKvLayout::Bf16),
             (GqaRowServingLayout::I8, GqaPlaneKvLayout::I8),
+            (GqaRowServingLayout::I8I4, GqaPlaneKvLayout::I8),
             (GqaRowServingLayout::I4m, GqaPlaneKvLayout::Bf16),
         ] {
             let kv = NemoChonkKvFormats { dsa, draft };
@@ -1029,9 +1030,11 @@ mod tests {
             (&splits[0], 1usize, GqaRowServingLayout::Fp8),
             (&splits[0], 2usize, GqaRowServingLayout::Fp8),
             (&splits[0], 2usize, GqaRowServingLayout::I8),
+            (&splits[0], 2usize, GqaRowServingLayout::I8I4),
             (&splits[0], 2usize, GqaRowServingLayout::I4m),
             (moved, 2usize, GqaRowServingLayout::Fp8),
             (moved, 2usize, GqaRowServingLayout::I8),
+            (moved, 2usize, GqaRowServingLayout::I8I4),
             (moved, 2usize, GqaRowServingLayout::I4m),
         ] {
             let kv = NemoChonkKvFormats {

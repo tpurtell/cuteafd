@@ -1,6 +1,6 @@
 //! NemoChonk state and cache owners, rankwise, in exact padded layouts (RFC §4.2B).
 //!
-//! Serving supports FP8, BF16 and uniform K1 i8. Four-bit layouts are offline only.
+//! Serving supports FP8, BF16 and K1 i8 or i8:i4 targets. MTP uses uniform rows.
 //!
 //! | Owner (per coordinator rank) | Sized by | Bytes |
 //! |---|---|---|

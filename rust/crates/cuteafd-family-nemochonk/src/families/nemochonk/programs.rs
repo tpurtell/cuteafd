@@ -202,19 +202,28 @@ impl RowKv {
 }
 
 /// Restart preflight checks the same symbols as serving. MTP catch-up uses no prefill reader.
-pub fn i8_program_names(heads: usize, rows: usize, target: bool) -> Result<Vec<String>> {
-    RowKv::new(heads, NemoChonkKvFormat::I8, rows)?.names(target)
+pub fn k1_program_names(
+    heads: usize, rows: usize, dsa: GqaRowServingLayout, i8_draft: bool,
+) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    if matches!(dsa, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4) {
+        names.extend(RowKv::new(heads, kv_format_dsa(dsa)?, rows)?.names(true)?);
+    }
+    if i8_draft {
+        names.extend(RowKv::new(heads, NemoChonkKvFormat::I8, rows)?.names(false)?);
+    }
+    Ok(names)
 }
 
 /// Validate every target rank before Spark admission, module loading or weight upload.
 pub(super) fn check_dsa_kv(
     programs: &Programs<'_>, cfg: &NemoChonkConfig, resolved: &Resolved, rank: usize,
 ) -> Result<()> {
-    if resolved.kv.dsa != GqaRowServingLayout::I8 {
+    if !matches!(resolved.kv.dsa, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4) {
         return Ok(());
     }
     let pages = cache::DsaPages::new(cfg, rank, resolved.ranks(), resolved.kv.dsa)?;
-    RowKv::new(cfg.n_heads, NemoChonkKvFormat::I8, resolved.decode_rows)?
+    RowKv::new(cfg.n_heads, kv_format_dsa(resolved.kv.dsa)?, resolved.decode_rows)?
         .validate(programs, usize::try_from(pages.kv_page_stride)?, true)
 }
 
@@ -2039,43 +2048,57 @@ pub(super) mod tests {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use serde_json::json;
         let cfg = nano_config();
-        let args = Cli::try_parse_from([
-            "nemochonk", "--mtp", "0", "--gqa-kv-cache", "i8", "--host-cache-bytes", "0",
-            "--split-device", "1",
-        ])?.args;
-        let mut resolved = options::resolve(&args, &cfg, true, 0)?;
-        assert_eq!(resolved.ranks(), 2);
-        let mut entries = Vec::new();
-        append_mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows, fixture_program_writer(&mut entries))?;
-        entries.retain(|entry| entry["geometry"]["kv_format"] == "i8");
-        assert_eq!(entries.len(), 3);
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        fixture.register_programs(&library, &entries[..2])?;
-        let decode_only = library.programs()?.with_manifest_value(json!({"programs": &entries[..2]}))?;
-        assert!(check_dsa_kv(&decode_only, &cfg, &resolved, 1).is_err());
-        let mut draft = resolved.clone();
-        draft.mtp = 3;
-        draft.kv.draft = GqaPlaneKvLayout::I8;
-        check_mtp_kv(&decode_only, &cfg, &draft)?;
-        fixture.register_programs(&library, &entries)?;
-        let load = |entries: &[serde_json::Value]| library.programs()?.with_manifest_value(json!({"programs": entries}));
-        let programs = load(&entries)?;
-        for rank in 0..2 {
-            check_dsa_kv(&programs, &cfg, &resolved, rank)?;
-        }
-        resolved.mtp = 3;
-        check_dsa_kv(&programs, &cfg, &resolved, 1)?;
-        for (index, path, wrong) in [
-            (0, "/geometry/page_bytes", json!(33792)), (0, "/capacity_rows", json!(64)),
-            (1, "/geometry/kv_format", json!("fp8")), (1, "/capacity_rows", json!(96)),
-            (2, "/geometry/store_lse", json!(true)), (2, "/geometry/page_bytes", json!(33792)),
-        ] {
-            let mut stale = entries.clone();
-            *stale[index].pointer_mut(path).unwrap() = wrong;
-            let bad = load(&stale)?;
-            assert!(check_dsa_kv(&bad, &cfg, &resolved, 1).is_err(), "{index} {path}");
-            assert_eq!(check_mtp_kv(&bad, &cfg, &draft).is_err(), index != 2, "{index} {path}");
+        for (target, page_bytes) in [("i8", 34_816), ("i8:i4", 26_624)] {
+            let args = Cli::try_parse_from([
+                "nemochonk", "--mtp", "0", "--gqa-kv-cache", target, "--host-cache-bytes", "0",
+                "--split-device", "1",
+            ])?.args;
+            let resolved = options::resolve(&args, &cfg, true, 0)?;
+            assert_eq!(resolved.ranks(), 2);
+            let mut entries = Vec::new();
+            append_mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows, fixture_program_writer(&mut entries))?;
+            let (mut entries, others): (Vec<_>, Vec<_>) = entries.into_iter()
+                .partition(|entry| entry["geometry"]["kv_format"] == target);
+            assert_eq!(entries.len(), 3);
+            assert!(entries.iter().all(|entry| entry["geometry"]["page_bytes"] == page_bytes));
+            // Mixed targets need separate i8 writer and decode exports for MTP.
+            entries.extend(others.into_iter().filter(|entry| {
+                entry["geometry"]["kv_format"] == "i8" && entry["geometry"]["mode"] != "prefill"
+            }));
+            let mut incomplete = entries.clone();
+            incomplete.remove(2); // target prefill
+            fixture.register_programs(&library, &incomplete)?;
+            let decode_only = library.programs()?.with_manifest_value(json!({"programs": incomplete}))?;
+            for rank in 0..2 {
+                assert!(check_dsa_kv(&decode_only, &cfg, &resolved, rank).is_err());
+            }
+            let mut draft = resolved.clone();
+            draft.mtp = 3;
+            draft.kv.draft = GqaPlaneKvLayout::I8;
+            check_mtp_kv(&decode_only, &cfg, &draft)?;
+            fixture.register_programs(&library, &entries)?;
+            let load = |entries: &[serde_json::Value]| library.programs()?.with_manifest_value(json!({"programs": entries}));
+            let programs = load(&entries)?;
+            for rank in 0..2 {
+                check_dsa_kv(&programs, &cfg, &resolved, rank)?;
+                check_dsa_kv(&programs, &cfg, &draft, rank)?;
+            }
+            for (index, path, wrong) in [
+                (0, "/geometry/page_bytes", json!(33792)), (0, "/capacity_rows", json!(64)),
+                (1, "/geometry/kv_format", json!("fp8")), (1, "/capacity_rows", json!(96)),
+                (2, "/geometry/store_lse", json!(true)), (2, "/geometry/page_bytes", json!(33792)),
+            ] {
+                let mut stale = entries.clone();
+                *stale[index].pointer_mut(path).unwrap() = wrong;
+                let bad = load(&stale)?;
+                for rank in 0..2 {
+                    assert!(check_dsa_kv(&bad, &cfg, &draft, rank).is_err(), "{target} {rank} {index} {path}");
+                }
+                assert_eq!(check_mtp_kv(&bad, &cfg, &draft).is_err(), target == "i8" && index != 2,
+                    "{target} {index} {path}");
+            }
         }
         Ok(())
     }
@@ -2084,11 +2107,11 @@ pub(super) mod tests {
     fn k1_programs_pair_each_writer_with_the_native_sparse_reader() -> Result<()> {
         let args = Cli::try_parse_from([
             "nemochonk", "--host-cache-bytes", "0", "--mtp", "3",
-            "--gqa-kv-cache", "i8", "--draft-kv-cache", "i8",
+            "--gqa-kv-cache", "i8:i4", "--draft-kv-cache", "i8",
         ])?.args;
         for (cfg, heads, sparks) in [(nano_config(), 16, 0), (options::tests::flash_config(), 32, 2)] {
             let mut resolved = options::resolve(&args, &cfg, true, sparks)?;
-            assert_eq!(resolved.kv.dsa, GqaRowServingLayout::I8);
+            assert_eq!(resolved.kv.dsa, GqaRowServingLayout::I8I4);
             assert_eq!(resolved.kv.draft, GqaPlaneKvLayout::I8);
             let pages = cache::MtpPages::new(&cfg, resolved.kv.draft)?.unwrap();
             assert_eq!(pages.kv_page_bytes(), 544 * 64);
@@ -2102,6 +2125,11 @@ pub(super) mod tests {
                 for rows in [64, 128] {
                     resolved.decode_rows = rows;
                     let names = required_program_names(&cfg, &resolved)?;
+                    if layout != GqaRowServingLayout::I4 {
+                        let restart = k1_program_names(heads, rows, layout, true)?;
+                        assert!(restart.is_subset(&names));
+                        assert_eq!(restart.len(), if tag == "i8" { 3 } else { 5 });
+                    }
                     for format in [tag, "i8"] {
                         assert!(names.contains(&format!("nemochonk_kv_cache_write_{format}_p64_i64")));
                         assert!(names.contains(&format!("nemochonk_sparse_mqa_{format}_decode_h{heads}_m{rows}")));

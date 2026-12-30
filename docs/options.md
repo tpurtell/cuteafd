@@ -557,9 +557,9 @@ Ergo supports a single GPU with no drafter. ERNIE Flash requires the private
 peers and eager decode. The placement planner keeps its default route.
 
 NemoChonk's [target and draft KV settings](#attention-and-kv) are independent.
-Each row uses 528 bytes for FP8, 544 for K1 `i8` or 1,024 for BF16, including
-scales and excluding the indexer. Serving speed and quality with `i8` remain
-unqualified.
+Each row uses 416 bytes for target-only `i8:i4`, 528 for FP8, 544 for `i8` or
+1,024 for BF16, including scales and excluding the indexer. Serving speed and
+quality with integer KV remain unqualified.
 
 NemoChonk Nano MXFP4 builds with release reply producers can set `SPARK_PREFILL_REPLY_FORMAT`
 and `SPARK_DECODE_REPLY_FORMAT` independently to `fp8` or `nvfp4`. This reduces
@@ -2106,9 +2106,10 @@ Each key is also a global `cuteafd` flag (`--gpu-memory-cap`, `--kv-max-tokens`,
 
 NemoChonk Nano and Flash accept `fp8`, `bf16` or `i8` independently for
 `GQA_KV_CACHE` (DSA target, default `fp8`) and `DRAFT_KV_CACHE` (native MTP,
-default `bf16`). Each cache requires matching K and V precision. Four-bit and
-BMS formats remain unsupported. Selecting `i8` requires the corresponding
-K1 writers and sparse attention programs in the installed build. Startup
+default `bf16`). The target also accepts `GQA_KV_CACHE=i8:i4` for eight-bit
+keys and four-bit values, including with `DRAFT_KV_CACHE=i8`. Uniform four-bit
+and BMS formats remain unsupported. Each active integer cache requires its
+own K1 writer and sparse attention programs in the installed build. Startup
 refuses incomplete packages and warns about unqualified serving settings.
 
 The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results remain in the [benchmark archive](../benchmarks/README.md#v5-hqa-comparison).

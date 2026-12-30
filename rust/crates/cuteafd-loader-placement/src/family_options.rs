@@ -88,12 +88,13 @@ impl NemoChonkKvFormats {
             None => Self::DEFAULT.dsa,
             Some(format) if format == GqaKvFormat::uniform(KvPrecision::Fp8) => GqaRowServingLayout::Fp8,
             Some(format) if format == GqaKvFormat::uniform(KvPrecision::I8) => GqaRowServingLayout::I8,
+            Some(GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4 }) => GqaRowServingLayout::I8I4,
             Some(format) if format == GqaKvFormat::uniform(KvPrecision::Bf16) => GqaRowServingLayout::Bf16,
             Some(format) => {
                 return Err(KvFormatError::Unsupported {
                     cache: "NemoChonk GQA_KV_CACHE",
                     choice: format.to_string(),
-                    supported: "fp8, bf16, i8",
+                    supported: "fp8, bf16, i8, i8:i4",
                 });
             }
         };
@@ -1103,6 +1104,7 @@ mod nemochonk_kv_tests {
             ("fp8:fp8", GqaRowServingLayout::Fp8),
             ("i8", GqaRowServingLayout::I8),
             ("i8:i8", GqaRowServingLayout::I8),
+            ("i8:i4", GqaRowServingLayout::I8I4),
         ] {
             let fmt: GqaKvFormat = raw.parse().unwrap();
             let resolved = NemoChonkKvFormats::resolve(Some(fmt), None).unwrap();
@@ -1110,9 +1112,7 @@ mod nemochonk_kv_tests {
             assert_eq!(resolved.draft, GqaPlaneKvLayout::Bf16, "DSA {raw} default draft");
         }
 
-        // Four-bit, BMS and mixed precision rows have no NemoChonk serving programs.
         for rejected in [
-            "i8:i4",
             "i4",
             "i4:i4",
             "i4m",

@@ -90,7 +90,7 @@ pub enum ServingRefusal {
     SplitDevice { gpus: usize },
     #[error("NemoChonk supports at most 8 Spark ranks (requested {sparks})")]
     TooManySparks { sparks: usize },
-    #[error("NemoChonk --gqa-kv-cache supports fp8 (528 B), bf16 (1024 B) or i8 (544 B), not {}", .0.label())]
+    #[error("NemoChonk --gqa-kv-cache supports fp8 (528 B), bf16 (1024 B), i8 (544 B) or i8:i4 (416 B), not {}", .0.label())]
     UnsupportedDsaKv(cuteafd_core::GqaRowServingLayout),
     #[error("NemoChonk decode programs are exported at DECODE_ROWS 64 and 128, not {decode_rows}")]
     UnsupportedDecodeRows { decode_rows: u64 },
@@ -116,7 +116,8 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
     let _ = req.has_vision;
     if !matches!(
         req.kv.dsa,
-        cuteafd_core::GqaRowServingLayout::Fp8 | cuteafd_core::GqaRowServingLayout::Bf16 | cuteafd_core::GqaRowServingLayout::I8
+        cuteafd_core::GqaRowServingLayout::Fp8 | cuteafd_core::GqaRowServingLayout::Bf16
+        | cuteafd_core::GqaRowServingLayout::I8 | cuteafd_core::GqaRowServingLayout::I8I4
     ) {
         return Err(ServingRefusal::UnsupportedDsaKv(req.kv.dsa));
     }

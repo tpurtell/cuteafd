@@ -1253,7 +1253,7 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
     def expected_names(include_live):
         plan = exporter.plan_programs(geometries=geometries, include_live=include_live)
         k1 = exporter.plan_programs(geometries=geometries, include_live=include_live, k1_only=True)
-        plan.extend(d for d in k1 if d.params["kv_format"] == "i8")
+        plan.extend(d for d in k1 if d.params["kv_format"] in ("i8", "i8:i4"))
         return sorted(d.name for d in plan)
 
     assert [f"{family}_{suffix}" for family, suffix, *_ in work] == expected_names(False)
@@ -1312,18 +1312,18 @@ def test_plain_k1_inventory(geometry, heads):
 
 
 @pytest.mark.parametrize("geometries", [("nano",), ("flash",), ("flash2",), ("nano", "flash", "flash2")])
-def test_serving_union_adds_only_sparse_i8_target_and_mtp(stubbed_sparkinfer, geometries):
+def test_serving_union_adds_sparse_k1_targets_and_i8_mtp(stubbed_sparkinfer, geometries):
     work = list(exporter.serving_programs(geometries))
     live_nemochonk.append_live_work(work, _context(tuple(f"nemochonk_{g}" for g in geometries)))
     expected = {
         d.name: d for d in exporter.plan_programs(geometries=geometries, k1_only=True)
-        if d.params["kv_format"] == "i8"
+        if d.params["kv_format"] in ("i8", "i8:i4")
     }
     assert {params["kv_format"] for _, _, _, params, _ in work if "kv_format" in params} == set(
         exporter.SERVING_KV_FORMATS
-    ) == {"bf16", "fp8", "i8"}
+    ) == {"bf16", "fp8", "i8", "i8:i4"}
     for family, suffix, op, params, factory in work:
-        if params.get("kv_format") != "i8":
+        if params.get("kv_format") not in ("i8", "i8:i4"):
             continue
         desc = expected.pop(f"{family}_{suffix}")
         assert (op, params) == (desc.op, desc.params)

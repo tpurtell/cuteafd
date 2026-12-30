@@ -2799,6 +2799,8 @@ mod tests {
         with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I8;
         with_int_kv.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
         assert_eq!(check(&with_int_kv, &base), Ok(()));
+        with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I8I4;
+        assert_eq!(check(&with_int_kv, &base), Ok(()));
         with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I4;
         assert_eq!(
             check(&with_int_kv, &base),
