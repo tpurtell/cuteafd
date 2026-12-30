@@ -132,7 +132,7 @@ The gain depends on how alike the requests are. The coding rows are different te
 subjects are history, literature, medicine and ecology in six languages. No row is recorded user traffic.
 
 - `on` pays off with several requests. A single request gains nothing from swaps: with MTP it is as fast as with `static`,
-  and without MTP it is about 11 to 15% slower than with `off`.
+  and without MTP it is about 11 to 15% slower than with `off`. The cause has not been measured yet (#1648).
 - After a start, `on` runs at the speed of `static` and reaches its own after about 25 seconds of load. An idle minute costs
   nothing. After a change of subject it needs about 15 seconds to adapt.
 - A start takes 35 seconds instead of 18.
