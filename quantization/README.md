@@ -29,7 +29,7 @@ Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.p
 | `engram_fp8.py` | FP8 Engram tables for a Hy4-flash FITQ 2.0 package ([format](../docs/mc-checkpoints.md#fp8-engram-tables-in-a-fitq-20-package)) |
 | `verify.py`, `fitq_reference.py` | Verification from the packed bytes |
 | `fitq2.py`, `fitq2_verify.py`, `width_map.py` | FITQ 2.0 packages (`codebook = "fitq2"`): the safetensors container plus `cuteafd.json`, written from the encoder's 2.0 records; `verify-fitq2`; external `qf-widthmap/1` per-module allocation (`width_map` / `--width-map`), `int8row` embeddings, and weight-only quantized vision linears. Named `<Model>-FITQ2-<bpw>bpw` for a mix of codes (`3bpw`, `2.75bpw`, `1.5bpw`) or `<Model>-FITQ2-K<width>` for one code (`K4`, `K1.25`, `K0.5`); never `-MC` or `-REFIT` |
-| `publish.py`, `hub_lfs.py`, `hub_requirements.py`, `postpublish_inputs.py`, `mc_postpublish.py`, `release.py` | HTTP LFS publication, SparkNest stage and import, the one-command release |
+| `publish.py`, `hub_lfs.py`, `hub_requirements.py`, `postpublish_inputs.py`, `mc_postpublish.py`, `release.py` | HTTP LFS publication (models and datasets via `python -m quantization.mcq.hub_lfs`), SparkNest stage and import, the one-command release |
 
 ## The recipe
 
@@ -275,6 +275,14 @@ Compare the next-token loss at the last boundary instead, and the activations on
 - **Scratch.** Run roots and outputs go under `peerswarm.state/work/scratch/<run>/` on the quant host, never under a checkout.
 
 ## Publishing
+
+All HuggingFace Hub uploads — models, datasets, FITQ sensitivity/`H_out` exports, calibration panels, and ad-hoc scripts — must use parallel HTTP LFS (`HF_HUB_DISABLE_XET=1`, `constants.HF_HUB_DISABLE_XET = True`, 16 workers, pinned `huggingface-hub==1.33.0`, never Xet) via `quantization.mcq.hub_lfs`. For datasets or standalone directory uploads outside a full MCQ package release:
+
+```bash
+peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq.hub_lfs \
+    --repo wrldsuksgo2mars/<REPO> --repo-type dataset --folder <DIR> \
+    [--state <STATE_DIR>] [--workers 16] [--batch-files 48] [--commit-message "..."] [--private]
+```
 
 One command takes a finished package to a public, verified, imported and pinned release and removes what the run owns.
 It needs the approved model card (brief template §4) and the coordinator's authorization for the repository and the
