@@ -13,11 +13,10 @@ use super::scores::{ScoreRows, VOCAB};
 use crate::families::deepseek_v41::v41_backbone_cache::{CacheLease, UNIT_TOKENS};
 use cuteafd_engine::reserve::{Demand, KvReserve, Ledger, Lease, Room};
 use crate::families::deepseek_v41::v41_requests::RequestBatch;
-use crate::families::deepseek_v41::v41_backbone_lane::Capture;
 use super::prefix::{draft_id, keyed, ImageKeys, V41Cache as PrefixCache, SnapshotKind};
 use super::console;
 use crate::shared::loop_abort::LoopAbort;
-use crate::shared::qwen::scheduler::{plan_verification, Prompt, VerifyBackend, VerifyMember};
+use crate::shared::qwen::scheduler::{plan_verification, Prompt, RoundSamplingPath, VerifyBackend, VerifyExecution, VerifyMember};
 use crate::shared::serve::lanes;
 use crate::shared::token_io::{RowSelect, SelectBatch, TracedSelectBatch};
 
@@ -2281,15 +2280,6 @@ pub(super) fn probe_rows_wanted<'a>(active: &[Option<Active<'a>>], members: &[us
 ///   row unservable such as `top_k >= 257`, `probe_rows_wanted` requiring raw
 ///   decode logits, or a layout without the sampled terminal). Downloads full
 ///   logits for CPU selection and increments `cpu_fallback_rounds`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RoundSamplingPath {
-    CompactGreedy,
-    DeviceSampled,
-    CpuFallback,
-}
-
-/// Pure round-level terminal classifier shared by `single_lane_round` and
-/// `independent::lane`.
 pub(super) fn classify_round_sampling(
     supports_sampled_terminal: bool,
     logit_trace: bool,
@@ -2562,25 +2552,38 @@ pub fn admit_device_rows(round: &SamplingRound,
     Ok((admitted, refused))
 }
 
-async fn execute_logits<'a>(lib: &'a NativeLibrary, pass: &mut TargetPass<'_, 'a>,
-    requests: &Requests<'a>, batch: &mut Option<RequestBatch>, transport: &mut NativeTp4Wave<'a>,
-    capture: Capture, compact: bool,
-) -> Result<ScoreRows> {
-    let Some(batch) = batch else { return ScoreRows::new(VOCAB, Vec::new()); };
-    pass.set_capture(capture);
-    let result = async {
-        let selected: Vec<_> = (0..batch.cache()?.positions().len()).collect();
-        if compact {
-            return ScoreRows::from_greedy(VOCAB, unsafe { pass.execute_greedy(requests, batch, transport, 0, &selected).await? });
-        }
-        let logits = unsafe { pass.execute_decode(requests, batch, transport, 0, &selected).await? };
+type PreparedSampling = (SamplingRound, Vec<bool>, Vec<Vec<Option<u32>>>);
+
+struct SerialVerify<'r, 'w, 'a> {
+    pass: &'r mut TargetPass<'w, 'a>,
+    requests: &'r Requests<'a>,
+    batch: &'r mut RequestBatch,
+    transport: &'r mut NativeTp4Wave<'a>,
+}
+
+impl VerifyExecution for SerialVerify<'_, '_, '_> {
+    type Sampling = PreparedSampling;
+    type Scores = ScoreRows;
+
+    async fn greedy(self) -> Result<ScoreRows> {
+        let selected: Vec<_> = (0..self.batch.cache()?.positions().len()).collect();
+        // SAFETY: this lane owns the reserved batch and pass through commit or discard.
+        let greedy = unsafe { self.pass.execute_greedy(self.requests, self.batch, self.transport, 0, &selected).await? };
+        ScoreRows::from_greedy(VOCAB, greedy)
+    }
+
+    async fn sampled(self, sampling: &PreparedSampling) -> Result<ScoreRows> {
+        execute_sampled_rows(self.pass, self.requests, self.batch, self.transport, &sampling.0).await
+    }
+
+    async fn full_logits(self) -> Result<ScoreRows> {
+        let selected: Vec<_> = (0..self.batch.cache()?.positions().len()).collect();
+        // SAFETY: the reserved batch stays live through the stream-ordered readback.
+        let logits = unsafe { self.pass.execute_decode(self.requests, self.batch, self.transport, 0, &selected).await? };
         let mut bytes = vec![0; logits.logits.bytes];
         logits.stream.copy_d2h(&mut bytes, logits.logits)?;
         ScoreRows::new(VOCAB, bytes)
-    }.await;
-    let result = lanes::check_drain(lib, result);
-    if !lib.is_quarantined_after_failed_drain() { pass.set_route_capture(false); }
-    result
+    }
 }
 
 /// Lane loads at a drained admission boundary: rebalance the active cohort
@@ -2839,31 +2842,21 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         members,
         logit_trace,
     );
-    let sampling_round = match path {
-        RoundSamplingPath::DeviceSampled => {
-            Some(build_sampling_round(active, members, &inputs, logit_trace, want_forced_trace)?)
-        }
-        RoundSamplingPath::CompactGreedy | RoundSamplingPath::CpuFallback => None,
-    };
+    let terminal = path.prepare(|| build_sampling_round(active, members, &inputs, logit_trace, want_forced_trace))?;
     let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative)?);
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
     let result = (|| -> Result<()> {
         let batch_id = batch.as_ref().unwrap().cache()?.identity();
-        let round = sampling_round.as_ref().map(|(round, ..)| round);
-        let next = if let Some(round) = round {
-            pass.set_capture(capture);
-            let next = runtime.block_on(execute_sampled_rows(pass, requests,
-                batch.as_mut().unwrap(), transport, round));
-            let next = lanes::check_drain(lib, next);
-            if !lib.is_quarantined_after_failed_drain() { pass.set_route_capture(false); }
-            next?
-        } else {
-            // Compact greedy runs checked argmax; only CpuFallback downloads logits.
-            sampling_stats::record_logits_path(path);
-            runtime.block_on(execute_logits(lib, pass, requests, &mut batch, transport, capture,
-                path == RoundSamplingPath::CompactGreedy))?
-        };
+        if path != RoundSamplingPath::DeviceSampled { sampling_stats::record_logits_path(path); }
+        pass.set_capture(capture);
+        let next = runtime.block_on(terminal.execute(SerialVerify {
+            pass, requests, batch: batch.as_mut().unwrap(), transport,
+        }));
+        let next = lanes::check_drain(lib, next);
+        if !lib.is_quarantined_after_failed_drain() { pass.set_route_capture(false); }
+        let (next, sampling_round) = next?;
+        let round = sampling_round.map(|(round, ..)| round);
         let verify_us = started.elapsed().as_micros() as u64 - prepared_us;
         tracing::debug!(target: "cuteafd::cost_model", batch=batch_id, lane,
             requests=members.len(), rows=inputs.iter().map(Vec::len).sum::<usize>(),
@@ -2872,7 +2865,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             pass, requests, active, members, &inputs, &mut batch, &next, draft.as_deref_mut(),
             if round.is_some() { 0 } else { verify_us }, round, retain_enabled,
             round.is_none() && want_forced_trace)?;
-        let (raw_all_masks_none, raw_forced) = sampling_round.as_ref()
+        let (raw_all_masks_none, raw_forced) = sampling_round
             .map(|(_, masks, forced)| (masks, forced)).unwrap_or((&cpu_masks, &cpu_forced));
         let live = console::live();
         // A loop abort can cut a round's emission short: count only what was
@@ -3766,8 +3759,7 @@ mod sampling_tests {
         let single = code.split_once("fn single_lane_round<").unwrap().1
             .split_once("\n}\n").unwrap().0;
         let measured = single.find("let verify_us = started.elapsed().as_micros() as u64 - prepared_us;").unwrap();
-        assert!(single.find("execute_sampled_rows(").unwrap() < measured);
-        assert!(single.find("execute_logits(").unwrap() < measured);
+        assert!(single.find("terminal.execute(SerialVerify").unwrap() < measured);
         let tail = &single[measured..];
         assert_eq!(tail.matches("|| lane_timing(lane, started, draft_us, verify_us, &seeds)").count(), 1);
         assert!(tail.contains("console_round(tally, lane, false, started, draft_us, prepare_us, verify_us,"));
@@ -4545,47 +4537,37 @@ mod sampling_tests {
         assert!(sampled_nonfinite.check_status(&device_rows).is_err());
     }
 
-    /// Both `single_lane_round` and `independent::lane` must route through the
-    /// shared `round_sampling_path` + `sampling_stats::record_logits_path`
-    /// helpers and never call `sampling_stats::record_round(false, ...)`
-    /// directly — otherwise compact single-lane rounds silently drift back
-    /// into incrementing `cpu_fallback_rounds`.
     #[test]
     fn single_lane_and_independent_share_round_sampling_accounting() {
-        let scheduler = include_str!("scheduler.rs");
-        let code = scheduler.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
-        let single = code
-            .split_once("\nfn single_lane_round<")
-            .expect("single_lane_round")
-            .1
-            .split_once("\nfn sample_target_rows(")
-            .expect("end of single_lane_round")
-            .0;
-        assert!(single.contains("let path = round_sampling_path("));
-        assert!(single.contains("sampling_stats::record_logits_path(path);"));
-        assert!(single.contains("path == RoundSamplingPath::CompactGreedy"));
-        assert!(
-            !single.contains("sampling_stats::record_round(false"),
-            "single_lane_round must route through record_logits_path, never unconditional record_round(false, ...)"
-        );
+        let serial = include_str!("scheduler.rs").split_once("\nfn single_lane_round<").unwrap().1
+            .split_once("\n}").unwrap().0;
+        assert!(serial.contains("sampling_stats::record_logits_path(path)"));
+        let independent = include_str!("scheduler/independent.rs").split_once("VerifyExecution for IndependentVerify").unwrap().1
+            .split_once("\n}").unwrap().0;
+        let (compact, fallback) = independent.split_once("async fn full_logits(").unwrap();
+        assert!(compact.contains("execute_shared_greedy("));
+        assert!(!compact.contains("record_logits_path") && !compact.contains("record_round"));
+        assert!(fallback.contains("sampling_stats::record_logits_path(RoundSamplingPath::CpuFallback)"));
+    }
 
-        let independent = include_str!("scheduler/independent.rs");
-        let independent_code = independent.split("#[cfg(test)]").next().unwrap();
-        assert!(independent_code.contains("let path = round_sampling_path("));
-        assert!(independent_code.contains("sampling_stats::record_logits_path(path);"));
-        assert!(
-            !independent_code.contains("sampling_stats::record_round(false"),
-            "independent::lane must route through record_logits_path"
-        );
-        let compact_arm = independent_code
-            .split_once("RoundSamplingPath::CompactGreedy => {")
-            .expect("independent compact arm")
-            .1
-            .split_once("RoundSamplingPath::DeviceSampled => {")
-            .expect("independent sampled arm")
-            .0;
-        assert!(compact_arm.contains("execute_shared_greedy("));
-        assert!(!compact_arm.contains("record_logits_path") && !compact_arm.contains("record_round"));
+    #[test]
+    fn both_decode_loops_prefetch_anchors_and_settled_rows_before_verification() {
+        let serial = include_str!("scheduler.rs").split_once("\nfn single_lane_round<").unwrap().1;
+        let independent = include_str!("scheduler/independent.rs").split_once("\nasync fn lane<").unwrap().1;
+        for (source, bank, proposal, target) in [
+            (serial, "requests", "draft.propose(", "SerialVerify"),
+            (independent, "requests.borrow()", "draft.poll_propose(", "IndependentVerify"),
+        ] {
+            let body = source.split_once("\n}").unwrap().0;
+            let hint = format!("let backend = V41Verify::new(|batch| {bank}.prefetch_decode(lane, lane_rows, batch))");
+            let execute = format!("terminal.execute({target}");
+            let mut rest = body;
+            for call in [hint.as_str(), "prefetch_anchors(&backend,", proposal, "shape_inputs(",
+                "&mut inputs, backend)?", "round_sampling_path(", "path.prepare(", execute.as_str()] {
+                rest = rest.split_once(call).unwrap_or_else(|| panic!("{target} missing {call}")).1;
+            }
+            assert!(!body.contains("sampling_stats::record_round(false"));
+        }
     }
 
     /// Chunk-4b retention gate: a finishing frontier is downloaded **only** when
@@ -5169,8 +5151,20 @@ mod loop_abort_tests {
         fallback.generated = 7;
         fallback.job.sampling = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(300), 0.05, 42).unwrap();
         let [greedy] = active_slots;
-        let (round, raw_none, forced) = build_sampling_round(&[greedy, Some(fallback)], &[0, 1],
-            &[vec![65, 66, 67], vec![79, 80]], false, true).unwrap();
+        let mixed = [greedy, Some(fallback)];
+        let terminal = round_sampling_path(true, &mixed, &[0, 1], false).prepare(|| {
+            build_sampling_round(&mixed, &[0, 1], &[vec![65, 66, 67], vec![79, 80]], false, true)
+        }).unwrap();
+        use crate::shared::qwen::scheduler::VerifyTerminal;
+        let VerifyTerminal::Sampled((round, raw_none, forced)) = terminal else {
+            panic!("mixed round lost its sampled terminal");
+        };
+        for path in [RoundSamplingPath::CompactGreedy, RoundSamplingPath::CpuFallback] {
+            let prepared = path.prepare::<()>(|| panic!("unexpected mask preparation")).unwrap();
+            assert!(matches!((path, prepared),
+                (RoundSamplingPath::CompactGreedy, VerifyTerminal::Greedy) |
+                (RoundSamplingPath::CpuFallback, VerifyTerminal::FullLogits)));
+        }
         assert_eq!(raw_none, [true, true], "stop masks are not grammar constraints");
         assert_eq!(forced, [vec![None; 3], vec![None; 2]]);
         assert_eq!(round.plan.position, [1, 2, 3, 7, 8]);

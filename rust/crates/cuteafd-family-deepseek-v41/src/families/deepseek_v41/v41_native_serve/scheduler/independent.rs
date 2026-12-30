@@ -147,6 +147,41 @@ async fn retire_completed<M: round_failure::RoundMember, F: std::future::Future<
     Ok(())
 }
 
+struct IndependentVerify<'r, 'b, 'a, P: VerificationTarget<'a>> {
+    pass: &'r mut P,
+    requests: &'r RefCell<&'b mut Requests<'a>>,
+    batch: &'r mut RequestBatch,
+    transport: &'r mut P::Transport,
+    selected: &'r [usize],
+    lane: usize,
+    started: Instant,
+    prepared_us: u64,
+}
+
+impl<'a, P: VerificationTarget<'a>> VerifyExecution for IndependentVerify<'_, '_, 'a, P> {
+    type Sampling = PreparedSampling;
+    type Scores = ScoreRows;
+
+    async fn greedy(self) -> Result<ScoreRows> {
+        // SAFETY: this lane owns its pass, transport and batch until the completed boundary.
+        let greedy = unsafe { self.pass.execute_shared_greedy(self.requests, self.batch, self.transport, 0, self.selected).await? };
+        tracing::debug!(target: "cuteafd::timing", lane=self.lane,
+            pass_us=self.started.elapsed().as_micros() as u64 - self.prepared_us, "independent greedy pass returned");
+        ScoreRows::from_greedy(scores::VOCAB, greedy)
+    }
+
+    async fn sampled(self, sampling: &PreparedSampling) -> Result<ScoreRows> {
+        execute_shared_sampled_rows(self.pass, self.requests, self.batch, self.transport, &sampling.0).await
+    }
+
+    async fn full_logits(self) -> Result<ScoreRows> {
+        sampling_stats::record_logits_path(RoundSamplingPath::CpuFallback);
+        // SAFETY: this lane retains the batch through its logits download.
+        unsafe { self.pass.execute_shared(self.requests, self.batch, self.transport, 0, self.selected).await?; }
+        ScoreRows::new(scores::VOCAB, self.pass.download_logits(self.batch, self.selected).await?)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease<'_>, mut control: LaneControl,
     lanes: usize, pass: &mut P, transport: &mut P::Transport, requests: &RefCell<&mut Requests<'a>>,
@@ -304,40 +339,13 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                     &members,
                     logit_trace,
                 );
-                // Chunk 4a: a lane round is classified once by
-                // `round_sampling_path` (shared with `single_lane_round`):
-                // compact greedy runs device checked argmax without touching
-                // `cpu_fallback_rounds`, device-sampled rounds run the sampler
-                // terminal with per-row fallback, and only `CpuFallback`
-                // downloads full logits and increments `cpu_fallback_rounds`.
-                let mut round = None;
-                let mut sampled_raw_none: Option<Vec<bool>> = None;
-                let mut sampled_raw_forced: Option<Vec<Vec<Option<u32>>>> = None;
-                let next = match path {
-                    RoundSamplingPath::CompactGreedy => {
-                        let greedy = unsafe { pass.execute_shared_greedy(requests, current, transport, 0, &selected).await? };
-                        if tracing::enabled!(target: "cuteafd::timing", tracing::Level::DEBUG) {
-                            tracing::debug!(target: "cuteafd::timing", lane,
-                                pass_us=started.elapsed().as_micros() as u64 - prepared_us, "independent greedy pass returned");
-                        }
-                        ScoreRows::from_greedy(scores::VOCAB, greedy)?
-                    }
-                    RoundSamplingPath::DeviceSampled => {
-                        let (built, raw_none, raw_forced) =
-                            build_sampling_round(&active.borrow(), &members, &inputs, logit_trace, want_forced_trace)?;
-                        let scored = execute_shared_sampled_rows(pass, requests, current,
-                            transport, &built).await?;
-                        round = Some(built);
-                        sampled_raw_none = Some(raw_none);
-                        sampled_raw_forced = Some(raw_forced);
-                        scored
-                    }
-                    RoundSamplingPath::CpuFallback => {
-                        sampling_stats::record_logits_path(path);
-                        unsafe { pass.execute_shared(requests, current, transport, 0, &selected).await?; }
-                        ScoreRows::new(scores::VOCAB, pass.download_logits(current, &selected).await?)?
-                    }
-                };
+                let terminal = path.prepare(|| {
+                    build_sampling_round(&active.borrow(), &members, &inputs, logit_trace, want_forced_trace)
+                })?;
+                let (next, sampling_round) = terminal.execute(IndependentVerify {
+                    pass, requests, batch: current, transport, selected: &selected, lane, started, prepared_us,
+                }).await?;
+                let round = sampling_round.map(|(round, ..)| round);
                 let verify_us = started.elapsed().as_micros() as u64 - prepared_us;
                 tracing::debug!(target: "cuteafd::cost_model", batch=batch_id, lane, round_id,
                     requests=members.len(), rows=selected.len(), prepared_us, verify_us,
@@ -345,7 +353,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 let retain_enabled = prefixes.borrow().turn_bank_enabled();
                 let mut decision = prepare_commit_lane(lane, Some(&requests.borrow()),
                     &active.borrow(), &members, &inputs, &next, draft.borrow().as_deref(),
-                    verify_us, round.as_ref(), retain_enabled, round.is_none() && want_forced_trace)?;
+                    verify_us, round, retain_enabled, round.is_none() && want_forced_trace)?;
                 // A frontier row whose bytes are already packed (a fallback row
                 // the CPU re-sampled) is retained in place: the pre-chunk-4b
                 // code downloaded it here a second time even though it was
@@ -380,8 +388,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 }
                 let (accepted, emitted, emissions, accepted_inputs, cpu_raw_none, cpu_raw_forced) =
                     publish_commit_lane(&mut active.borrow_mut(), &members, &mut batch, decision)?;
-                let raw_all_masks_none = sampled_raw_none.unwrap_or(cpu_raw_none);
-                let raw_forced = sampled_raw_forced.unwrap_or(cpu_raw_forced);
+                let (raw_all_masks_none, raw_forced) = sampling_round
+                    .map(|(_, masks, forced)| (masks, forced)).unwrap_or((&cpu_raw_none, &cpu_raw_forced));
                 let live = console::live();
                 // A loop abort can cut a round's emission short: count only what
                 // was actually emitted, not the accepted-but-unemitted tail.
@@ -426,12 +434,12 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 observe_lane_round(draft.borrow_mut().as_deref_mut(), &active.borrow(), &members, &inputs,
                     &accepted_inputs, &emissions, || lane_timing(lane, started, draft_us, verify_us, &drafting));
                 super::record_v41_constrained_round(lane, &active.borrow(), &members, &inputs, &emissions,
-                    &shaped, &round_meta, &raw_all_masks_none, &raw_forced);
+                    &shaped, &round_meta, raw_all_masks_none, raw_forced);
                 if let Some(live) = live {
                     let active = active.borrow();
                     live.push(console_round(tally, lane, shared, started, draft_us,
                         prepared_us.saturating_sub(draft_us), verify_us, &layer_us, pass.captured_ffn_split(),
-                        &active, &members, &inputs, round.as_ref()));
+                        &active, &members, &inputs, round));
                     if live.gauges_due() {
                         live.push(console_gauges(&active, &requests.borrow(), &prefixes.borrow(), receive.len(), None));
                     }

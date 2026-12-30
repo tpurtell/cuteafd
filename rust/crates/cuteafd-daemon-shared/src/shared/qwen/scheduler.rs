@@ -5054,6 +5054,55 @@ pub fn prefetch_anchors<'a, 't>(engine: &impl VerifyBackend<'a>, members: impl I
     if !batch.is_empty() { engine.on_draft_tokens(&batch); }
 }
 
+/// Selection happens before target scratch is reused. A sharded target may
+/// return compact scores and keep its frontier on the owning device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundSamplingPath {
+    CompactGreedy,
+    DeviceSampled,
+    CpuFallback,
+}
+
+/// One lane's exclusive access to its target and transport for this step.
+/// Shared request banks must remain borrowable by other lanes across awaits.
+#[allow(async_fn_in_trait)]
+pub trait VerifyExecution {
+    type Sampling;
+    type Scores;
+    async fn greedy(self) -> Result<Self::Scores>;
+    async fn sampled(self, sampling: &Self::Sampling) -> Result<Self::Scores>;
+    async fn full_logits(self) -> Result<Self::Scores>;
+}
+
+/// Prepare the masks synchronously at the layout's reservation boundary.
+/// Only a sampled step can retain a sampling plan through commit.
+pub enum VerifyTerminal<T> {
+    Greedy,
+    Sampled(T),
+    FullLogits,
+}
+
+impl RoundSamplingPath {
+    pub fn prepare<T>(self, sampling: impl FnOnce() -> Result<T>) -> Result<VerifyTerminal<T>> {
+        Ok(match self {
+            Self::CompactGreedy => VerifyTerminal::Greedy,
+            Self::DeviceSampled => VerifyTerminal::Sampled(sampling()?),
+            Self::CpuFallback => VerifyTerminal::FullLogits,
+        })
+    }
+}
+
+impl<T> VerifyTerminal<T> {
+    pub async fn execute<B: VerifyExecution<Sampling = T>>(&self, backend: B)
+        -> Result<(B::Scores, Option<&T>)> {
+        Ok(match self {
+            Self::Greedy => (backend.greedy().await?, None),
+            Self::Sampled(plan) => (backend.sampled(plan).await?, Some(plan)),
+            Self::FullLogits => (backend.full_logits().await?, None),
+        })
+    }
+}
+
 /// Facts needed between the neural pass and target execution. The history
 /// ends at the emitted anchor. The mutable proposals contain drafts only.
 pub struct VerifyMember<'r, 'c> {
