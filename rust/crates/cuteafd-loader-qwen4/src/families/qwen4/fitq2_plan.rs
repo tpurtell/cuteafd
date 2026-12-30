@@ -9315,8 +9315,6 @@ mod tests {
         Ok(())
     }
 
-    /// `EXL3_DECODE` over every kind of launch (#1128): what decodes, why it's 16 bits where `auto` can't run int8, and
-    /// that partial builds are refused. A setting by name starts or is refused.
     // Until the whole MoE decode slot supports two INT8 launches, reject a wide
     // request before auto can retry the core or the routed experts at 16 bits.
     #[test]
@@ -9350,6 +9348,8 @@ mod tests {
         Ok(())
     }
 
+    /// `EXL3_DECODE` over every kind of launch (#1128): what decodes, why it's 16 bits where `auto` can't run int8, and
+    /// that partial builds are refused. A setting by name starts or is refused.
     #[test]
     fn exl3_decode_runs_int8_by_default_and_refuses_partial_builds() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::{add_int8_decode_cores, add_int8_decode_experts,
