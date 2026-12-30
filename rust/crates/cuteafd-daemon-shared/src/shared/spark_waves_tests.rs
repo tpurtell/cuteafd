@@ -406,20 +406,28 @@ struct World {
     stats: exchange_stats::ExchangeStats,
     /// The unit pace every landed wave's replies carry, per rank.
     pace: [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WORLD],
+    /// Per posted wave what it asks of card and Sparks, as the native backend finds out from its routes.
+    decode: Mutex<std::collections::BTreeMap<u32, DecodeWave>>,
+    finished: Mutex<Vec<Finished>>,
+    /// While set, no wave lands.
+    hold: AtomicBool,
+    /// Milliseconds the worker is off its core in its next look at the Sparks.
+    stall_ms: AtomicU32,
 }
 
 impl World {
     fn new(slots: usize) -> Arc<Self> {
-        Arc::new(Self { words: (0..Counter::words(slots)).map(|_| AtomicU32::new(0)).collect(), slots,
+        Arc::new(Self { words: (0..Counter::words(slots) * LINE / 4).map(|_| AtomicU32::new(0)).collect(), slots,
             posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]), fail_post: None, fail_poll: None, stall_poll: None,
             released: AtomicBool::new(false), polls: AtomicUsize::new(0),
-            stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD] })
+            stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD],
+            decode: Mutex::default(), finished: Mutex::default(), hold: AtomicBool::new(false), stall_ms: AtomicU32::new(0) })
     }
-    fn load(&self, counter: Counter) -> u32 { self.words[counter.index(self.slots)].load(Ordering::Acquire) }
-    fn store(&self, counter: Counter, value: u32) { self.words[counter.index(self.slots)].store(value, Ordering::Release) }
+    fn load(&self, counter: Counter) -> u32 { self.words[counter.offset(self.slots) / 4].load(Ordering::Acquire) }
+    fn store(&self, counter: Counter, value: u32) { self.words[counter.offset(self.slots) / 4].store(value, Ordering::Release) }
 }
 
-struct Fake { world: Arc<World> }
+struct Fake { world: Arc<World>, last: u32 }
 struct FakeWave { sequence: u32, slot: usize, polls: usize }
 
 impl Backend for Fake {
@@ -438,6 +446,7 @@ impl Backend for Fake {
         if let Some(&(previous, _)) = posted.last() { assert_eq!(job.sequence, previous.wrapping_add(1), "posts out of order"); }
         posted.push((job.sequence, job.slot));
         occupied[job.slot] = Some(job.sequence);
+        self.last = job.sequence;
         Ok(FakeWave { sequence: job.sequence, slot: job.slot, polls: 0 })
     }
     fn poll(&mut self, wave: &mut FakeWave, _info: &WaveInfo) -> Result<bool> {
@@ -445,12 +454,16 @@ impl Backend for Fake {
         self.world.polls.fetch_add(1, Ordering::Relaxed);
         wave.polls += 1;
         if self.world.fail_poll == Some(wave.sequence) && wave.polls == 2 { anyhow::bail!("injected receive failure"); }
+        std::thread::sleep(Duration::from_millis(self.world.stall_ms.swap(0, Ordering::AcqRel).into()));
+        if self.world.hold.load(Ordering::Acquire) { return Ok(false); }
         if wave.polls < 3 || self.world.stall_poll == Some(wave.sequence) { return Ok(false); }
         self.world.occupied.lock().unwrap()[slot] = None;
         Ok(true)
     }
     fn unit_pace(&self, _wave: &FakeWave) -> [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WORLD] { self.world.pace }
     fn stats(&self) -> &exchange_stats::ExchangeStats { &self.world.stats }
+    fn decode_wave(&mut self) -> Option<DecodeWave> { self.world.decode.lock().unwrap().remove(&self.last) }
+    fn finished(&mut self, closed: &Finished) { self.world.finished.lock().unwrap().push(*closed); }
     fn publish(&mut self, sequence: u32) {
         if !reached(self.world.load(Counter::Landed), sequence) { self.world.store(Counter::Landed, sequence); }
         self.world.released.store(true, Ordering::Release);
@@ -536,7 +549,7 @@ fn worker_census_reports_actual_mock_views_without_post_poll_or_retry() -> Resul
 #[test]
 fn worker_census_marks_busy_and_missing_backend_unclassified() -> Result<()> {
     let world = World::new(1);
-    let mut backend = Fake { world: world.clone() };
+    let mut backend = Fake { world: world.clone(), last: 0 };
     let (jobs, inbox) = mpsc::channel();
     jobs.send(Command::Wave(job(1, 0, 0))).map_err(|_| anyhow::anyhow!("worker command channel closed"))?;
     let (reply, answer) = mpsc::sync_channel(1);
@@ -582,7 +595,7 @@ fn drive(world: &Arc<World>, slots: usize, layers: u32, timeout: Duration)
     let (jobs, inbox) = mpsc::channel();
     let (ops, queue) = mpsc::channel::<Op>();
     std::thread::scope(|scope| {
-        let mut backend = Fake { world: world.clone() };
+        let mut backend = Fake { world: world.clone(), last: 0 };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, timeout, false));
         let stream = scope.spawn(|| -> Result<()> {
             for op in queue {
@@ -633,7 +646,7 @@ fn a_wave_waits_for_its_staged_copies_and_its_slots_previous_reduce() {
     let world = World::new(1);
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| {
-        let mut backend = Fake { world: world.clone() };
+        let mut backend = Fake { world: world.clone(), last: 0 };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
         // Wave 2 reuses slot 0, whose wave 1 is landed but not yet reduced.
         world.store(Counter::Staged(0), 1);
@@ -663,7 +676,7 @@ fn a_failure_releases_every_queued_and_later_wait() {
         std::thread::scope(|scope| {
             let world2 = world.clone();
             let worker = scope.spawn(move || {
-                let mut backend = Fake { world: world2 };
+                let mut backend = Fake { world: world2, last: 0 };
                 let (result, highest) = run_worker(&mut backend, &inbox, HANG, false);
                 assert!(result.is_err());
                 release_until_closed(&mut backend, &inbox, highest);
@@ -692,7 +705,7 @@ fn closing_with_waves_in_flight_fails_instead_of_hanging() {
     let world = World::new(2);
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| {
-        let mut backend = Fake { world: world.clone() };
+        let mut backend = Fake { world: world.clone(), last: 0 };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
         // Wave 2's copies never complete: the engine errored before.
         world.store(Counter::Staged(0), 1);
@@ -736,7 +749,7 @@ fn a_cancelled_unit_chain_releases_its_spark_waits_before_draining() {
     let (unit, dropped, took, worker) = std::thread::scope(|scope| {
         let world2 = world.clone();
         let worker = scope.spawn(move || {
-            let mut backend = Fake { world: world2 };
+            let mut backend = Fake { world: world2, last: 0 };
             let (result, highest) = run_worker(&mut backend, &inbox, 2 * HANG, false);
             // As `finish_worker`: a cancel or a failure releases every wait until the channel closes.
             release_until_closed(&mut backend, &inbox, highest);
@@ -768,7 +781,7 @@ fn a_stalled_gpu_times_out_instead_of_hanging() {
     let world = World::new(1);
     let (jobs, inbox) = mpsc::channel();
     let (result, _) = std::thread::scope(|scope| {
-        let mut backend = Fake { world: world.clone() };
+        let mut backend = Fake { world: world.clone(), last: 0 };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_millis(50), false));
         jobs.send(Command::Wave(job(1, 0, 0))).unwrap();
         let joined = worker.join().unwrap();
@@ -783,7 +796,7 @@ fn an_idle_worker_blocks_instead_of_spinning() {
     let world = World::new(1);
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| {
-        let mut backend = Fake { world: world.clone() };
+        let mut backend = Fake { world: world.clone(), last: 0 };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
         world.store(Counter::Staged(0), 1);
         jobs.send(Command::Wave(job(1, 0, 0))).unwrap();
@@ -1492,7 +1505,7 @@ fn ring_backend(ring: Ring, slots: usize) -> (Native<Ring>, Vec<u8>, Vec<u8>) {
     let row_bytes = ring.row_bytes;
     (Native { transport: ring, reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(), reply_payloads: vec![0; slots],
         prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), unstaged_rows: bytes::Bytes::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
-        placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(), route_observer: None },
+        placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(), route_observer: None, decode_wave: None },
         control, pulls)
 }
 
@@ -2264,7 +2277,7 @@ fn land_waves(waves: u32, pace: [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WOR
     Arc::get_mut(&mut world).unwrap().pace = pace;
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| -> Result<()> {
-        let mut backend = Fake { world: world.clone() };
+        let mut backend = Fake { world: world.clone(), last: 0 };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
         for sequence in 1..=waves {
             world.store(Counter::Staged(0), sequence);
@@ -2457,6 +2470,7 @@ fn guarded_ring_backend(ring: GuardedRing, slots: usize) -> (Native<GuardedRing>
             receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(),
             retained: VecDeque::new(),
             route_observer: None,
+            decode_wave: None,
         },
         control,
         pulls,
@@ -2947,6 +2961,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             words, pulls: Pulls { base: 0 }, slots, ranks: 1, row_bytes: reply_row, landing: 1,
             placed: true, receiving: vec![(0, Vec::new(), Vec::new())], retained: VecDeque::new(),
             route_observer: None,
+            decode_wave: None,
         };
         let (jobs, inbox) = mpsc::channel();
         let worker = std::thread::Builder::new().name("test-send-from".into()).spawn(move || {
@@ -2962,6 +2977,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             unread: vec![false; slots], uses: vec![0; slots], ranks: 1, row_bytes: reply_row,
             next_slot: 0, sequence: 0, outstanding: VecDeque::new(), grouping: Vec::new(),
             released: false, in_place: sends_device, masked_routes: false, sent_from: Vec::new(), clock: None,
+            timed: false,
         };
         let wait_captured = |expected_len: usize| -> Result<()> {
             let started = Instant::now();
@@ -4196,3 +4212,6 @@ fn gpu_adds_the_replies_of_glm54_sparks() -> Result<()> {
     ensure!(wrong.is_empty(), "wrong: {}", wrong.join("; "));
     Ok(())
 }
+
+#[path = "spark_waves_finish_tests.rs"]
+mod finish_times;

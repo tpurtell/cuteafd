@@ -36,6 +36,10 @@
 //!   Each rank's reply is one frame, and a link has at most its admitted slots
 //!   of waves between post and consumed, so a receive ring at least that deep
 //!   never runs dry ([`Waves::start`] checks it).
+//! - `card_done[slot][card]`: only with a route observer (`EXPERT_SWAP_BOUNDARY=on`). Before its first wait for a
+//!   masked wave's Sparks, a card's stream writes the wave's sequence ([`Waves::card_done`]). Nothing waits for it:
+//!   the worker looks when it is there ([`FinishClock`]). The words lie behind `consumed[slot]` on its line, which
+//!   only cards write. One per slot, as waves of different slots may land on different streams.
 //!
 //! Every copy the engine queues around these waits (the staging copies in
 //! [`Waves::send`], the pinned ranks' pulls in [`Waves::land`]) is an SM
@@ -82,6 +86,7 @@
 //! fails instead of producing tokens.
 //!
 //! [`health`]: cuteafd_transport::health
+use crate::shared::experts::cache::finish::{DecodeWave, Finished, FinishClock};
 use crate::shared::experts::staging::RouteStaging;
 use crate::shared::wave_geometry::SlotGeometry;
 use crate::shared::memory::HostAllocation;
@@ -637,6 +642,8 @@ pub struct WaveTicket {
     slot: usize,
     rows: usize,
     payload_bytes: usize,
+    /// Its cards write down when they are done ([`Waves::card_done`]).
+    timed: bool,
 }
 
 impl WaveTicket {
@@ -693,6 +700,8 @@ pub fn healthy() -> Result<()> {
 
 /// One cache line per counter (written by different agents).
 const LINE: usize = 64;
+/// Cards that may compute a part of one wave.
+pub const MAX_CARDS: usize = 2;
 /// A wave whose pinned ranks carry more than this lands rank by rank (a wait
 /// and a pull each, overlapping the later ranks' replies); a smaller (decode)
 /// wave pulls all its ranks in one launch behind `landed`.
@@ -700,7 +709,7 @@ const PULL_PER_RANK_BYTES: usize = 1 << 20;
 
 /// A counter word of the control block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Counter { Landed, Staged(usize), Consumed(usize), Arrived(usize), ReplyFormat(usize) }
+pub enum Counter { Landed, Staged(usize), Consumed(usize), Arrived(usize), ReplyFormat(usize), CardDone { slot: usize, card: usize } }
 
 impl Counter {
     fn index(self, slots: usize) -> usize {
@@ -710,7 +719,16 @@ impl Counter {
             Self::Consumed(slot) => { assert!(slot < slots, "consumed counter of slot {slot} past {slots}"); 2 + 2 * slot }
             Self::ReplyFormat(slot) => { assert!(slot < slots); 1 + 2 * slots + MAX_INTAKE_RANKS + slot }
             Self::Arrived(rank) => { assert!(rank < MAX_INTAKE_RANKS, "arrived counter of rank {rank}"); 1 + 2 * slots + rank }
+            Self::CardDone { slot, .. } => Self::Consumed(slot).index(slots),
         }
+    }
+    /// Byte offset in the control block.
+    fn offset(self, slots: usize) -> usize {
+        let word = match self {
+            Self::CardDone { card, .. } => { assert!(card < MAX_CARDS, "word of card {card}"); 1 + card }
+            _ => 0,
+        };
+        self.index(slots) * LINE + word * size_of::<u32>()
     }
     fn words(slots: usize) -> usize { 1 + 3 * slots + MAX_INTAKE_RANKS }
 }
@@ -722,7 +740,7 @@ pub struct Words { base: usize, slots: usize }
 
 impl Words {
     pub fn ptr(self, counter: Counter) -> *mut u32 {
-        (self.base + counter.index(self.slots) * LINE) as *mut u32
+        (self.base + counter.offset(self.slots)) as *mut u32
     }
     pub fn load(self, counter: Counter) -> u32 {
         // SAFETY: an aligned u32 of the live control block, accessed only
@@ -934,6 +952,9 @@ pub trait Backend {
     }
     /// Where this backend's landed waves are counted.
     fn stats(&self) -> &exchange_stats::ExchangeStats { &exchange_stats::GLOBAL }
+    /// What the wave just posted asks of card and Sparks, if its finish times are wanted.
+    fn decode_wave(&mut self) -> Option<DecodeWave> { None }
+    fn finished(&mut self, _closed: &Finished) {}
     /// Stores `landed = sequence`.
     fn publish(&mut self, sequence: u32);
     /// Returns retained reply frames whose wave's reduce was consumed; true
@@ -1031,21 +1052,31 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
     let mut last_landed = Instant::now();
     // Sleeps taken and seconds slept (the CPU the pacing saved).
     let mut sleeps = (0u64, 0.0f64);
+    let mut finish = FinishClock::default();
     let result = (|| -> Result<Stop> {
         loop {
+            finish.look(|slot, sequence, cards| (0..cards).all(|card| reached(backend.counter(Counter::CardDone { slot, card }), sequence)));
+            for closed in finish.ready.drain(..) { backend.finished(&closed); }
             let mut progressed = false;
             let mut closed = false;
             let empty = queued.is_empty() && inflight.is_empty();
             if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
-                // Nothing outstanding: block until the engine sends.
-                match inbox.recv() {
-                    Ok(Command::Wave(job)) => {
+                // Nothing outstanding: block until the engine sends, and look for a card that isn't done yet now and then.
+                let command = match finish.nap() {
+                    Some(nap) => match inbox.recv_timeout(nap) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        command => command.ok(),
+                    },
+                    None => inbox.recv().ok(),
+                };
+                match command {
+                    Some(Command::Wave(job)) => {
                         if let Some(stamps) = pull_stamps() { stamps.queued(); }
                         highest = Some(job.sequence); queued.push_back(job); progressed = true;
                     }
-                    Ok(Command::Cancel) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
-                    Ok(Command::Census(reply)) => answer_census(backend, true, reply),
-                    Err(_) => {
+                    Some(Command::Cancel) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
+                    Some(Command::Census(reply)) => answer_census(backend, true, reply),
+                    None => {
                         // At rest: the frames of reduces already consumed go back now.
                         backend.release_consumed();
                         return Ok(Stop::Closed);
@@ -1090,6 +1121,10 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     let wave = backend.post(job)?;
                     info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
                     times.posted = started.elapsed().as_secs_f64();
+                    if let Some(wave) = backend.decode_wave() {
+                        let start_ns = super::experts::pull::now_ns().saturating_sub(started.elapsed().as_nanos() as u64);
+                        finish.posted(wave, info.slot, info.sequence, start_ns);
+                    }
                     inflight.push_back(Inflight { info, wave, posted: Instant::now(), times });
                     progressed = true;
                 }
@@ -1102,6 +1137,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     Pace::add(&mut pace.round_trip, done.times.received);
                     last_landed = Instant::now();
                     backend.publish(done.info.sequence);
+                    finish.landed(done.info.sequence);
                     if let Some(stamps) = pull_stamps() { stamps.landed(super::experts::pull::now_ns()); }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
@@ -1161,6 +1197,8 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
             } else { std::hint::spin_loop(); }
         }
     })();
+    finish.stop();
+    for closed in finish.ready.drain(..) { backend.finished(&closed); }
     tracing::debug!(sleeps = sleeps.0, slept_ms = sleeps.1 * 1e3, round_trip_us = pace.round_trip.map(|m| m * 1e6),
         staging_us = pace.staging.map(|m| m * 1e6), "Spark exchange worker pacing");
     #[cfg(any(test, feature = "test-support"))]
@@ -1421,6 +1459,8 @@ struct Native<T: Transport> {
     retained: VecDeque<Retained<T::Frame>>,
     /// Optional `#1520` Step 3 lock-free route observer (present only when `EXPERT_SWAP_BOUNDARY=on`).
     route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
+    /// The decode wave just posted, until the worker takes it.
+    decode_wave: Option<DecodeWave>,
 }
 
 impl<T: Transport> Native<T> {
@@ -1554,12 +1594,13 @@ impl<T: Transport> Backend for Native<T> {
                     crate::shared::experts::cache::route_observer::CACHE_STATS.record(topk, masks, self.route_observer.is_none());
                 }
                 if let Some(observer) = self.route_observer.as_deref().and_then(|observer| observer.for_phase(prefill)) {
-                    observer.record_masked_wave(
+                    let wave = observer.record_masked_wave(
                         request.header.layer_id as usize,
                         topk,
                         &request.routes,
                         masks,
                     );
+                    self.decode_wave = wave.filter(|_| !prefill);
                 }
                 if let Some(trace) = swap_trace.filter(|_| !prefill) {
                     trace.posted(job.sequence, request.header.layer_id as u32, topk, &request.routes, masks, staged_ns);
@@ -1629,6 +1670,14 @@ impl<T: Transport> Backend for Native<T> {
         }
         self.retained.push_back(Retained { slot: info.slot, release: info.release, frames });
         Ok(true)
+    }
+
+    fn decode_wave(&mut self) -> Option<DecodeWave> { self.decode_wave.take() }
+
+    fn finished(&mut self, closed: &Finished) {
+        crate::shared::experts::cache::route_observer::CACHE_STATS.finished(closed);
+        if let Some(observer) = &self.route_observer { observer.finished(closed); }
+        if let Some(trace) = crate::shared::experts::cache::trace::get() { trace.finished(closed.sequence, closed.wave.finish); }
     }
 
     fn publish(&mut self, sequence: u32) {
@@ -1834,6 +1883,8 @@ pub struct Waves<'a> {
     in_place: bool,
     /// Whether this exchange's link was bootstrapped with mask staging (#1520 §5.4).
     masked_routes: bool,
+    /// Masked waves are timed: the link has a route observer.
+    timed: bool,
     /// Per wave out in place: its sequence and its plane's mark ([`RequestPlane`]).
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
     /// Card times of masked waves, only under the expert swap trace.
@@ -1923,13 +1974,14 @@ impl<'a> Waves<'a> {
         let reply_format = intake.reply_format();
         ensure!(storage.reply_reduce.is_some() == combined_codec_enabled(&intake, reply_format),
             "reply reducer does not match physical link policy");
+        let timed = route_observer.is_some();
         let mut native = Native { transport, reply_formats: cuteafd_core::spark_reply::requested(), reply_payloads: vec![0; slots],
             prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing, arenas: arenas.clone(), words,
             unstaged_rows: bytes::Bytes::from(vec![0u8; if in_place { arenas.first().map_or(0, StagingArena::bytes) } else { 0 }]),
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
             receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
-            route_observer };
+            route_observer, decode_wave: None };
         let cut = intake.geometry.cut();
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,
@@ -1957,7 +2009,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, sent_from: Vec::new(), clock })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, timed, sent_from: Vec::new(), clock })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -2062,7 +2114,7 @@ impl<'a> Waves<'a> {
         self.sequence = sequence;
         self.outstanding.push_back((sequence, slot, 0));
         self.next_slot = (slot + 1) % cut.waves;
-        Ok(WaveTicket { sequence, slot, rows, payload_bytes })
+        Ok(WaveTicket { sequence, slot, rows, payload_bytes, timed: self.timed && masked.is_some() })
     }
 
     /// Queues a `rows`-row wave with exactly `payload_bytes` per rank into the next return slot: its route ids, gate
@@ -2197,6 +2249,7 @@ impl<'a> Waves<'a> {
             WaveError::Order { expected, found: ticket.sequence });
         let cut = self.geometry.cut();
         ensure!(ticket.rows <= cut.rows, "Spark wave of {} rows lands past its {}-row planes", ticket.rows, cut.rows);
+        self.card_done(&ticket, 0, stream)?;
         let rest = self.pinned & !pulled;
         if rest != 0 && self.wide(ticket.payload_bytes, rest) {
             for rank in (0..self.ranks).filter(|rank| rest & (1 << rank) != 0) {
@@ -2222,6 +2275,16 @@ impl<'a> Waves<'a> {
             *sequence != ticket.sequence
         });
         Ok(())
+    }
+
+    /// Queues on `stream` the note that `card` is done with its own part of `ticket`'s layer, if the wave is timed: at the
+    /// point where the card would next wait for the Sparks. [`Self::land`] does it for card 0; a second card does it on
+    /// its own stream, before the landing is queued.
+    pub fn card_done(&self, ticket: &WaveTicket, card: usize, stream: *mut c_void) -> Result<()> {
+        if !ticket.timed { return Ok(()); }
+        let word = self.words.ptr(Counter::CardDone { slot: ticket.slot, card });
+        // SAFETY: as `submit`'s writes.
+        unsafe { self.library.cuda_stream_write_value32(stream, word, ticket.sequence) }
     }
 
     /// Whether `ranks` of a `payload_bytes`-byte plane carry enough to pull rank by rank.
@@ -2615,6 +2678,27 @@ pub mod test_support {
             sends_device: bool,
             reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
         ) -> Result<Self> {
+            Self::new_observed(
+                library, device_id, slots, unit_rows, reply_row_bytes, topk, wire_row_bytes, masked_routes, sends_device,
+                reply_reduce, None,
+            )
+        }
+
+        /// With the route observer of `EXPERT_SWAP_BOUNDARY=on`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_observed(
+            library: &'a Arc<NativeLibrary>,
+            device_id: i32,
+            slots: usize,
+            unit_rows: usize,
+            reply_row_bytes: usize,
+            topk: usize,
+            wire_row_bytes: usize,
+            masked_routes: bool,
+            sends_device: bool,
+            reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
+            route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
+        ) -> Result<Self> {
             let geometry = SlotGeometry::new(slots, unit_rows)?;
             let intake_bytes = slots.checked_mul(unit_rows)
                 .and_then(|rows| rows.checked_mul(reply_row_bytes))
@@ -2659,6 +2743,7 @@ pub mod test_support {
                 base: storage.control.buffer.ptr as usize,
                 slots,
             };
+            let timed = route_observer.is_some();
             let mut native = Native {
                 transport: CaptureTransport {
                     sends_device,
@@ -2684,7 +2769,8 @@ pub mod test_support {
                 placed: true,
                 receiving: vec![(0, Vec::new(), Vec::new())],
                 retained: VecDeque::new(),
-                route_observer: None,
+                route_observer,
+                decode_wave: None,
             };
             let (jobs, inbox) = mpsc::channel();
             let worker = std::thread::Builder::new()
@@ -2723,6 +2809,7 @@ pub mod test_support {
                 released: false,
                 in_place: sends_device,
                 masked_routes,
+                timed,
                 sent_from: Vec::new(), clock: None,
             };
             Ok(Self {

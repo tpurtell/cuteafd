@@ -3,6 +3,7 @@
 //! Coordinates:
 //! - [`route_observer::WaveRouteObserver`]: lock-free distinct-expert & hot/cold telemetry recorded
 //!   on the Spark exchange worker thread after RDMA dispatch.
+//! - [`finish::FinishClock`]: when card and Sparks were done with each decode wave, for the balancing loop.
 //! - [`policy::AdaptivePerLayerPolicy`]: proven Arm 3 adaptive per-layer hot-expert controller
 //!   (dual-timescale EWMA, hysteresis, hold age, `SLOT_ABI_VERSION = 1` `<= 511` cap, planar pool
 //!   matching, deterministic tie-breaking).
@@ -14,6 +15,7 @@
 
 pub mod driver;
 pub mod epoch;
+pub mod finish;
 pub mod fitq2_repack;
 mod partial;
 mod prefill_share;
