@@ -99,8 +99,9 @@ mod tests {
         let baseline = plan(&layout, 1, None).unwrap();
         let shapes = plan(&layout, 1, Some((4, 0))).unwrap();
         // #38980 first encountered (16, 256) during packed waves, once.
+        // #42545 replayed (1, 256) as the long packed cohort drained.
         let measured = [(8, 128), (4, 128), (16, 128), (32, 128), (64, 256), (64, 128),
-            (1, 128), (4, 256), (8, 256), (16, 256)];
+            (1, 128), (4, 256), (8, 256), (16, 256), (1, 256)];
         assert_eq!(shapes, [baseline.as_slice(), &measured].concat());
         assert_eq!(plan(&layout, 1, Some((4, 1))).unwrap(), baseline);
         assert_eq!(plan(&layout, 2, Some((4, 0))).unwrap(), plan(&layout, 2, None).unwrap());
