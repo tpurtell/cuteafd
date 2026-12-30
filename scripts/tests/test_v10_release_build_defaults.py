@@ -108,7 +108,7 @@ def _dry_run_config(tmp_path: Path) -> Path:
 def _run_build_dry_run(
     tmp_path: Path,
     *,
-    matrix: Path,
+    matrix: Path | None,
     scope: str,
     extra_env: dict[str, str | None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -120,7 +120,8 @@ def _run_build_dry_run(
         if not k.startswith("CUTEAFD_RELEASE_")
     }
     env["PATH"] = f"{stub_bin}:{os.environ['PATH']}"
-    env["CUTEAFD_RELEASE_MATRIX"] = str(matrix)
+    if matrix is not None:
+        env["CUTEAFD_RELEASE_MATRIX"] = str(matrix)
     if extra_env:
         for key, value in extra_env.items():
             if value is None:
@@ -1215,20 +1216,29 @@ def test_release_scope_requires_fitq2_vision_and_ragged_programs(tmp_path: Path,
         )
 
 
-def test_v10_release_fixes_have_zero_placement_sources_overlap() -> None:
-    """Every file touched by #1625 release readiness fixes stays completely outside placement-sources.json."""
+def test_v10_release_fixes_have_zero_compiled_placement_sources_overlap() -> None:
+    """#1625 / #1662 files stay completely outside placement-sources.json `compiled` (zero AOT rebuild).
+
+    `scripts/build/release-scope.py` is listed under `selection.all.files` (Tier-2 selection metadata,
+    re-attestable via `--reattest-from` without recompiling), and is not in `compiled.all`, `compiled.v4`,
+    or `selection.v4.files`. All other touched files stay outside both `compiled` and `selection`.
+    """
     placement = json.loads((ROOT / "scripts/build/placement-sources.json").read_text(encoding="utf-8"))
-    tracked = (
-        set(placement["compiled"]["all"])
-        | set(placement["compiled"]["v4"])
-        | set(placement["selection"]["all"]["files"])
-        | set(placement["selection"]["v4"]["files"])
-    )
+    compiled = set(placement["compiled"]["all"]) | set(placement["compiled"]["v4"])
+    selection_all = set(placement["selection"]["all"]["files"])
+    selection_v4 = set(placement["selection"]["v4"]["files"])
+
+    assert "scripts/build/release-scope.py" not in compiled
+    assert "scripts/build/release-scope.py" in selection_all
+    assert "scripts/build/release-scope.py" not in selection_v4
+
+    tracked = compiled | selection_all | selection_v4
     for rel in (
         "scripts/bench/release-smoke-v10.json",
         "build.sh",
         "scripts/build/build-release-artifacts.sh",
         "scripts/tests/test_example_configs.py",
+        "scripts/tests/test_fitq_a8_decode_defaults.py",
         "scripts/tests/test_v10_release_build_defaults.py",
     ):
         assert rel not in tracked, f"{rel} unexpectedly overlaps placement-sources.json"
@@ -1535,3 +1545,252 @@ def test_nemochonk_nano_dual_rtx_coordinator_inventory_accepts_tp1_only_package(
     (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match=r"fp8/fp8-nemochonk_nano: missing layouts \['tp1'\]"):
         release.check_inventory(tmp_path / "image", "coordinator", [nano_pkg_only], symbols=set())
+
+
+def test_nemochonk_flash_dual_rtx_coordinator_inventory_refuses_tp1_only_package(tmp_path: Path, monkeypatch) -> None:
+    """#1662 / #5723 [NIT]: only TP1-only coordinator families (e.g. nemochonk_nano) skip tp2; 2-RTX NemoChonk-Flash must refuse tp1-only."""
+    release = _load_release_scope()
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(empty_ns))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    flash_max, = release.requirements(ROOT, V10_MATRIX, "nemochonk-flash-mxfp4-max")
+    assert flash_max["dual"] is True
+    assert flash_max["experts"] == ["nemochonk_flash:mxfp4"]
+
+    intermediate = release.flash_reply_geometry(ROOT)["intermediate"]
+    pkg_dir = tmp_path / "image/lib/fp8/fp8-nemochonk_flash"
+
+    def write_pkg(layouts: tuple[str, ...]) -> None:
+        files = {}
+        layout_map = {}
+        for layout in layouts:
+            so = pkg_dir / layout / "libcuteafd_fp8moe.so"
+            so.parent.mkdir(parents=True, exist_ok=True)
+            so.write_bytes(b"flash")
+            files[f"{layout}/libcuteafd_fp8moe.so"] = {
+                "bytes": 5,
+                "sha256": hashlib.sha256(b"flash").hexdigest(),
+            }
+            layout_map[layout] = {"intermediate": intermediate}
+        manifest = {
+            "schema": "cuteafd.fp8moe-package.v1",
+            "role": "coordinator",
+            "geometry": "nemochonk_flash",
+            "layouts": layout_map,
+            "files": files,
+        }
+        (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    flash_pkg_only = {**flash_max, "programs": [], "spark_experts": []}
+    flash_pkg_only.pop("fitq_dense_int8_decode", None)
+
+    write_pkg(("tp1",))
+    with pytest.raises(ValueError, match=r"fp8/fp8-nemochonk_flash: missing layouts \['tp2'\]"):
+        release.check_inventory(tmp_path / "image", "coordinator", [flash_pkg_only], symbols=set())
+
+    write_pkg(("tp1", "tp2"))
+    release.check_inventory(tmp_path / "image", "coordinator", [flash_pkg_only], symbols=set())
+
+
+def test_nemochonk_34bpw_empirically_alive_offline_pin_and_fail_closed(tmp_path: Path) -> None:
+    """#1662 / #5723 [NIT]: explicitly guard the 3.4bpw-empirically-alive offline pin even without SparkNest mounted."""
+    release = _load_release_scope()
+    supp = json.loads(V10_SUPPLEMENTAL_MATRIX.read_text(encoding="utf-8"))
+    alive_entry = next(e for e in supp["entries"] if e["name"] == "nemochonk-flash-fitq2-3.4bpw-empirically-alive-max")
+    model_id = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive"
+    revision = "b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6"
+    assert alive_entry["set"]["MODEL_ID"] == model_id
+    assert alive_entry["set"]["MODEL_REVISION"] == revision
+    assert release.FITQ2_OFFLINE_PACKAGES[(model_id, revision)] == ("nemochonk", NEMOCHONK_FLASH_FITQ_X)
+    assert release.FITQ2_RAGGED_OFFLINE_PACKAGES[(model_id, revision)] == "nemochonk_flash"
+
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    off_env = {
+        "HF_HOME": str(empty_hf),
+        "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+        "HF_HUB_OFFLINE": "1",
+    }
+    family, _, scopes = release.entry_scopes(ROOT, alive_entry, off_env)
+    assert family == "nemochonk"
+    assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
+    assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == NEMOCHONK_FLASH_FITQ_X
+    assert scopes["CUTEAFD_WIP_FITQ_RAGGED"] == "nemochonk_flash"
+
+    # Unpinned revision for the same model must fail closed offline.
+    bad_entry = {**alive_entry, "set": {**alive_entry["set"], "MODEL_REVISION": "0" * 40}}
+    with pytest.raises(ValueError, match="checkpoint snapshot with config.json and fitq_manifest.json is missing"):
+        release.entry_scopes(ROOT, bad_entry, off_env)
+
+
+def test_v41_fitq_coordinator_inventory_requires_v41_fitq_dense_a8_decode(tmp_path: Path, monkeypatch) -> None:
+    """#1662 / #5723 [NIT]: deepseek_v41 FITQ 2.0 entries enforce v41_fitq dense INT8 decode without breaking Mia MUL1."""
+    from unittest.mock import MagicMock
+
+    release = _load_release_scope()
+    assert release.FITQ_DENSE_A8_DECODE_INVENTORY["deepseek_v41"] == "v41_fitq"
+
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(empty_ns))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    v41_fitq_req, = release.requirements(ROOT, V10_MATRIX, "v41-flash-1214-fitq2-2.60bpw-min")
+    v41_mul1_req, = release.requirements(ROOT, V10_MATRIX, "v41-flash-1214-exl3-max")
+    v41_mxfp4_req, = release.requirements(ROOT, V10_MATRIX, "v41-flash-1214-min")
+
+    expected_needs = release.fitq_dense_int8_decode(ROOT)["v41_fitq"]
+    assert "dense_trellis_k6" in v41_fitq_req["programs"]
+    assert "fitq2_fq6_vision" in v41_fitq_req["programs"]
+    assert v41_fitq_req["fitq_dense_int8_decode"] == {"v41_fitq": expected_needs}
+    assert "dense_trellis_k6" in v41_mul1_req["programs"]
+    assert "fitq_dense_int8_decode" not in v41_mul1_req
+    assert "dense_trellis_k6" not in v41_mxfp4_req["programs"]
+    assert "fitq_dense_int8_decode" not in v41_mxfp4_req
+
+    # Build a synthetic dense PROGRAMS.json (without compiling) for glmf-only vs v41_fitq-only.
+    for mod in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + mod, MagicMock())
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    dense_spec = importlib.util.spec_from_file_location(
+        "v41_fitq_dense_test", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
+    )
+    dense = importlib.util.module_from_spec(dense_spec)
+    dense_spec.loader.exec_module(dense)
+
+    def build_dense(fams: tuple[str, ...]):
+        codes = tuple(c for c in release.FITQ_DENSE_CODES if any(c in dense.fitq_extra_codes(f) for f in fams))
+        header = {"architectures": list(fams), "row_policies": dense.row_policies(fams), "fitq_abi": 1}
+        work: list = []
+        dense.add_fitq_extra_codes(work, header, fams, codes)
+        dense.add_fitq_a8_decode(work, header, fams)
+        names = {item[1] for item in work} | {
+            row[k] for row in header["row_policies"] for k in ("native_input", "output_program")
+        }
+        progs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + n} for n in sorted(names)]
+        progs.append({"family": "fitq2_fq6_vision", "name": "fitq2_fq6_vision_k1024_n3072_r128_a8_bias"})
+        return {"programs": progs, "families": {"dense_trellis_k6": header}}
+
+    inv = tmp_path / "v41-coord-inv"
+    (inv / "share/V41_EXPERT_WORKSPACES").mkdir(parents=True)
+    for stub in ("V41_EXPERT_AOT.json", "V41_FP8_AOT.json", "V41_EXPERT_WORKSPACES/mxfp4_rtx_backbone.json"):
+        (inv / "share" / stub).write_text('{"variants":[1]}', encoding="utf-8")
+
+    # Strip routed expert packages so only dense_trellis_k6 + fitq2_fq6_vision checks execute.
+    v41_fitq_dense_only = {**v41_fitq_req, "experts": [], "spark_experts": []}
+
+    # An image with only glmf dense programs (missing v41_fitq) must FAIL closed.
+    (inv / "share/PROGRAMS.json").write_text(json.dumps(build_dense(("glmf",))), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"lacks dense INT8 decode programs that its families need: v41_fitq"):
+        release.check_inventory(inv, "coordinator", [v41_fitq_dense_only], symbols=set())
+
+    # An image with v41_fitq dense programs (and no Mia MUL1 v41 shapes) PASSES.
+    (inv / "share/PROGRAMS.json").write_text(json.dumps(build_dense(("v41_fitq",))), encoding="utf-8")
+    release.check_inventory(inv, "coordinator", [v41_fitq_dense_only], symbols=set())
+
+
+def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: Path) -> None:
+    """#1662: DEFAULT_MATRIX flips to release-smoke-v10.json for release-scope.py and plain build.sh --scope all."""
+    release = _load_release_scope()
+    assert release.DEFAULT_MATRIX == "scripts/bench/release-smoke-v10.json"
+    assert release.V7_MATRIX in release.COMPLETE_RELEASE_MATRICES
+
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    off_env = {
+        k: v
+        for k, v in minimal_env().items()
+        if not k.startswith(("CUTEAFD_RELEASE_", "HF_")) and k != "CUTEAFD_NAMESPACE_ROOT"
+    }
+    off_env.update({
+        "HF_HOME": str(empty_hf),
+        "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+        "HF_HUB_OFFLINE": "1",
+    })
+
+    # 1. `release-scope.py default-matrix` reports scripts/bench/release-smoke-v10.json.
+    dm = subprocess.run(
+        [sys.executable, str(RELEASE_SCOPE), "default-matrix"],
+        cwd=ROOT,
+        env=off_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert dm.stdout.strip() == "scripts/bench/release-smoke-v10.json"
+
+    # 2. `derive` and `requirements` with no `--matrix` match explicit `--matrix release-smoke-v10.json` byte-for-byte.
+    for action, extra in (("derive", ["--shell"]), ("requirements", [])):
+        default_res = subprocess.run(
+            [sys.executable, str(RELEASE_SCOPE), action, "--scope", "all", *extra],
+            cwd=ROOT,
+            env=off_env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        explicit_res = subprocess.run(
+            [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(V10_MATRIX), "--scope", "all", *extra],
+            cwd=ROOT,
+            env=off_env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        assert default_res.stdout == explicit_res.stdout, action
+
+    # 3. Plain `build.sh --scope all --dry-run` (no CUTEAFD_RELEASE_MATRIX) matches explicit v10 byte-for-byte.
+    plain_res = _run_build_dry_run(
+        tmp_path,
+        matrix=None,
+        scope="all",
+        extra_env={
+            "HF_HOME": str(empty_hf),
+            "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+            "HF_HUB_OFFLINE": "1",
+        },
+    )
+    assert plain_res.returncode == 0, plain_res.stderr
+    explicit_build_res = _run_build_dry_run(
+        tmp_path,
+        matrix=V10_MATRIX,
+        scope="all",
+        extra_env={
+            "HF_HOME": str(empty_hf),
+            "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+            "HF_HUB_OFFLINE": "1",
+        },
+    )
+    assert explicit_build_res.returncode == 0, explicit_build_res.stderr
+    assert plain_res.stdout == explicit_build_res.stdout
+    expected_sha = hashlib.sha256(V10_MATRIX.read_bytes()).hexdigest()
+    assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_MATRIX_SHA256") == expected_sha
+    assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == "nemochonk_flash"
+    assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
+    assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_NEMOCHONK_AOT") == "ON"
+    assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_LING33_AOT") == "ON"
+    assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_MUSE_GLIMMER_AOT") == "ON"
+
+    # 4. `revision_requirements` (used by push-containers.sh publish check) resolves v10 entries at HEAD.
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    rev_names = {entry["name"] for entry in release.revision_requirements(ROOT, head)}
+    assert {
+        "v41-flash-1214-fitq2-2.60bpw-min",
+        "nemochonk-flash-fitq2-3.4bpw-no-zeros-min",
+        "ling33-fitq2-4bpw-min",
+        "muse-glimmer-1.5-30b-fitq2-k6-min",
+    } <= rev_names

@@ -512,9 +512,10 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     """All families: each program that the engine takes from a PROGRAMS.json for INT8 decode, removed one at a time."""
     release = _load_module("fitq_a8_decode_release_removal", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_removal_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    needs, families = release.fitq_dense_int8_decode(ROOT), ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33")
+    needs, families = release.fitq_dense_int8_decode(ROOT), (
+        "glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33", "v41_fitq")
     alone = {name: family for family, name in release.FITQ_DENSE_A8_DECODE_INVENTORY.items()}
-    assert set(alone) == set(families) == set(needs) - {"v41_fitq"}
+    assert set(alone) == set(families) == set(needs)
     # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
     companions = {name for names in dense.A8_DECODE_STACK_COMPANIONS.values() for name in names}
     assert _engine_program_constants() == companions == {name for need in needs.values() for name in need["companions"]}
@@ -599,8 +600,8 @@ def test_every_fitq_config_says_so_in_its_name():
 @pytest.mark.parametrize("config", ["all", "nemochonk-nano-mxfp4-min", *FITQ_CONFIGS])
 def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, monkeypatch, config, ling33_programs):
     """From the release entry to the image check, for every FITQ config named by itself: the entry brings its own
-    family's part of the list, and no other (#1241). `all`: the entries of the full release; GLM Flash has no FITQ
-    config of its own yet, and NemoChonk neither FITQ config nor release entry."""
+    family's part of the list, and no other (#1241). `all`: every FITQ dense INT8 decode family in DEFAULT_MATRIX (v10),
+    excluding non-FITQ entries such as Ling-3.3 FP8 and DeepSeek V4.1 MXFP4 / Mia MUL1."""
     release = _load_module("fitq_a8_decode_release_alone", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_alone_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
     matrix = ROOT / release.DEFAULT_MATRIX
@@ -609,13 +610,22 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
         monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
         matrix = tmp_path / "matrix.json"
         matrix.write_text(json.dumps({"entries": [{"name": config, "config": f"examples/configs/{config}.config"}]}))
-    entries = [entry for entry in release.requirements(ROOT, matrix, config)
-               if entry["family"] in release.FITQ_DENSE_A8_DECODE_INVENTORY]
+    all_reqs = release.requirements(ROOT, matrix, config)
+    entries = [entry for entry in all_reqs
+               if entry["family"] in release.FITQ_DENSE_A8_DECODE_INVENTORY
+               and "dense_trellis_k6" in entry["programs"]
+               and (entry["family"] != "deepseek_v41" or any(item.endswith("-fitq") for item in entry["experts"]))]
     found = {entry["family"] for entry in entries}
-    assert found == {"glm5_flash", "glm54", "hy4_flash", "qwen4_moe"} if config == "all" else len(entries) == 1
+    assert found == set(release.FITQ_DENSE_A8_DECODE_INVENTORY) if config == "all" else len(entries) == 1
+    if config == "all":
+        non_fitq = [entry for entry in all_reqs if entry not in entries
+                    and entry["family"] in release.FITQ_DENSE_A8_DECODE_INVENTORY]
+        assert non_fitq and all("fitq_dense_int8_decode" not in entry for entry in non_fitq)
     monkeypatch.setattr(release, "check_qwen4_moe_kit", lambda *_: None)
     needs = release.fitq_dense_int8_decode(ROOT)
-    (tmp_path / "share").mkdir()
+    (tmp_path / "share/V41_EXPERT_WORKSPACES").mkdir(parents=True)
+    for stub in ("V41_EXPERT_AOT.json", "V41_FP8_AOT.json", "V41_EXPERT_WORKSPACES/mxfp4_rtx_backbone.json"):
+        (tmp_path / "share" / stub).write_text('{"variants":[1]}')
 
     def check(entry, header, programs):
         if entry["family"] == "ling33":
@@ -631,10 +641,11 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
         header, programs = _build_of(dense, (name,), monkeypatch)
         missing = "qwen4moe_shared_act_joined" if name == "qwen4moe" else next(
             row["a8_decode_program"] for row in header["row_policies"] if "a8_decode_program" in row)
+        orig_experts = entry["experts"]
         # The entry's other packages and programs have their own tests.
         entry = dict(name=entry["name"], family=entry["family"], programs=["dense_trellis_k6"], experts=[],
-                     spark_experts=[], spark_count=0, context_split=False, audio=False, dual=False, qwen4_moe_kit={},
-                     fitq_dense_int8_decode=entry["fitq_dense_int8_decode"])
+                     spark_experts=[], spark_count=0, context_split=False, audio=False, dual=False, nvfp4=False,
+                     qwen4_moe_kit={}, fitq_dense_int8_decode=entry["fitq_dense_int8_decode"])
         check(entry, header, programs)
         with pytest.raises(ValueError, match=rf"need: {name} \(\d+\)"):
             check(entry, header, [p for p in programs if p["name"] != "dense_trellis_k6_" + missing])
@@ -643,8 +654,11 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
             check(entry, {"architectures": [], "fitq_abi": 1, "row_policies": []}, programs)
         with pytest.raises(ValueError, match="FITQ ABI mismatch"):
             check(entry, {**header, "fitq_abi": 0}, programs)
+        without_decode = {key: value for key, value in entry.items() if key != "fitq_dense_int8_decode"}
+        if entry["family"] == "deepseek_v41":
+            without_decode["experts"] = orig_experts
         with pytest.raises(ValueError, match="'fitq_dense_int8_decode'$"):
-            check({key: value for key, value in entry.items() if key != "fitq_dense_int8_decode"}, header, programs)
+            check(without_decode, header, programs)
 
 
 @pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe", "nemochonk", "glimmer"])
@@ -735,7 +749,7 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
         assert derived("explicit", **{name: "ON", key: "fq5"})[key] == "fq5"
 
 
-@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe", "nemochonk", "glimmer"])
+@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe", "nemochonk", "glimmer", "v41_fitq"])
 def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, name):
     release = _load_module("fitq_dense_codes_image", RELEASE_SCOPE)
     dense = _load_module("fitq_dense_codes_image_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
@@ -752,10 +766,12 @@ def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, na
                 check(*build)
     # The 16-bit and the INT8 prefill program of each matrix.
     header, programs = _build_of(dense, (name,), monkeypatch)
+    probe_code = "fq1p5" if "fq1p5" in codes else codes[0]
+    probe_book = dense.FITQ_EXTRA_CODES[probe_code][0]
     for row in header["row_policies"]:
-        if row["codebook"] == "fitq_fq1p5" and "a8_program" in row:
+        if row["codebook"] == probe_book and "a8_program" in row:
             for key in ("native_program", "a8_program"):
-                with pytest.raises(ValueError, match=rf"lacks programs of {row['shape']} in fitq_fq1p5: .*{row[key]}"):
+                with pytest.raises(ValueError, match=rf"lacks programs of {row['shape']} in {probe_book}: .*{row[key]}"):
                     checks[0](header, [p for p in programs if p["name"] != "dense_trellis_k6_" + row[key]])
 
 
@@ -765,12 +781,13 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     layouts = {
         "examples/configs/glm54-fitq2-2bpw-min.config": ("M", False, 2),
+        "examples/configs/glm54-fitq2-2bpw-max.config": ("M", True, 4),
         "examples/configs/glm54-fitq2-3.25bpw-1rtx-4spark.config": ("X", False, 4),
         "examples/configs/glm54-fitq2-3.25bpw-max.config": ("X", True, 4),
-        "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("X", False, 4),
-        "examples/configs/glm54-fitq2-k4-max.config": ("X", True, 4),
     }
-    exports = {entry["name"]: entry["config"] for entry in json.loads(matrix.read_text())["export_only_entries"]
+    payload = json.loads(matrix.read_text())
+    exports = {entry["name"]: entry["config"]
+               for entry in (*payload["entries"], *payload["export_only_entries"])
                if entry["family"] == "glm54"}
     assert set(exports.values()) == set(layouts)
     packages = set()
