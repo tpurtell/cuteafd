@@ -60,7 +60,7 @@ pub struct DraftGraphs<'a> {
 impl<'a> DflashDrafter<'a> {
     /// Live rows after a full GQA graph or eager step, for an ordered golden readback
     /// before the next step. Exclude unused workspace rows and all scratch.
-    pub fn gqa_graph_outputs(&self, sequences: usize) -> Result<[(&'static str, cuteafd_ffi::CuteafdDeviceBuffer); 5]> {
+    pub fn gqa_graph_outputs(&self, sequences: usize) -> Result<[(&'static str, cuteafd_ffi::CuteafdDeviceBuffer); 6]> {
         let DraftContext::Gqa(context) = &self.context else { anyhow::bail!("expected GQA context") };
         let profile = context.graph_profile.context("no GQA graph profile")?;
         let work = self.workspace.borrow();
@@ -78,6 +78,7 @@ impl<'a> DflashDrafter<'a> {
             ("candidates", super::draft_view(head.candidates.as_ref().context("missing candidates")?.buffer, 0, top)?),
             ("scores", super::draft_view(head.unary.as_ref().context("missing unary scores")?.buffer, 0, top)?),
             ("features", super::draft_view(head.features.as_ref().context("missing features")?.buffer, 0, drafted * 4 * 4)?),
+            ("tokens", super::draft_view(head.tokens.buffer, 0, drafted * 4)?),
         ])
     }
 

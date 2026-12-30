@@ -1421,6 +1421,11 @@ impl<'a> DflashDrafter<'a> {
         Ok(())
     }
 
+    /// The trace and policy settings to restore after a diagnostic override.
+    pub fn selector_readback(&self) -> (bool, bool) {
+        (self.trace_features.get(), self.policy_scores.get())
+    }
+
     pub fn set_selector_readback(&self, traced: bool, scored: bool) {
         self.trace_features.set(traced);
         self.policy_scores.set(scored);

@@ -24,6 +24,44 @@ struct Output {
 }
 
 impl Output {
+    /// Identical bad data on the two routes must fail before the bitwise comparison.
+    fn validate(&self, vocab: usize) -> Result<()> {
+        fn floats(name: &str, values: impl Iterator<Item = f32>) -> Result<()> {
+            let mut nonzero = false;
+            for (i, value) in values.enumerate() {
+                ensure!(value.is_finite(), "non-finite draft {name} at {i}");
+                nonzero |= value != 0.0;
+            }
+            ensure!(nonzero, "empty or all-zero draft {name}");
+            Ok(())
+        }
+        ensure!(self.tokens.iter().flatten().all(|&id| (id as usize) < vocab), "draft token outside vocabulary");
+        floats("confidence", self.confidence.iter().copied().map(f32::from_bits))?;
+        ensure!(self.rows.iter().map(|(name, _)| *name).eq(["hidden", "logits", "candidates", "scores", "features", "tokens"]),
+            "incomplete draft readback");
+        for &(name, ref bytes) in &self.rows {
+            if name == "hidden" {
+                let (words, tail) = bytes.as_chunks::<2>();
+                ensure!(tail.is_empty(), "truncated draft hidden row");
+                floats(name, words.iter().map(|&word| f32::from_bits(u32::from(u16::from_le_bytes(word)) << 16)))?;
+                continue;
+            }
+            let (words, tail) = bytes.as_chunks::<4>();
+            ensure!(tail.is_empty(), "truncated draft {name} row");
+            let values = words.iter().copied().map(u32::from_le_bytes);
+            if matches!(name, "candidates" | "tokens") {
+                ensure!(values.clone().any(|id| id != 0), "empty or all-zero draft {name}");
+                ensure!(values.clone().all(|id| (id as usize) < vocab), "draft {name} outside vocabulary");
+                if name == "tokens" {
+                    ensure!(values.eq(self.tokens.iter().flatten().copied()), "device and landed draft tokens differ");
+                }
+            } else {
+                floats(name, values.map(f32::from_bits))?;
+            }
+        }
+        Ok(())
+    }
+
     fn compare(&self, actual: &Self) -> Result<()> {
         ensure!(self.tokens == actual.tokens, "draft tokens differ");
         ensure!(self.confidence == actual.confidence, "draft confidence bits differ");
@@ -42,15 +80,20 @@ impl Output {
 impl Mounted<'_, '_> {
     fn draft_step(&self, copies: &PrefixCopies<'_>, selector: &mut TokenSelector<'_>, batch: &mut [Member]) -> Result<Output> {
         let depth = self.backend.drafter()?.common.cfg.drafts();
+        // Clear every active output before each route, including the first graph launch.
+        let outputs = self.backend.drafter()?.common.gqa_graph_outputs(batch.len())?;
+        // SAFETY: disjoint scratch outputs on the fenced drafter stream, fixed through teardown.
+        unsafe { copies.zero(&outputs.map(|(_, view)| view))? };
         let mut seqs = batch.iter_mut().map(|(placement, seq)| DraftSeq { placement, seq, depth }).collect::<Vec<_>>();
         let mut timing = DraftTiming::default();
         let tokens = self.backend.draft(&mut seqs, &mut timing, selector)?;
         ensure!(timing.steps == 1 && tokens.len() == batch.len() && tokens.iter().all(|t| t.len() == depth)
             && batch.iter().all(|(_, state)| state.confidence.len() == depth), "expected one complete, scored DFlash2 batch");
         let confidence = batch.iter().flat_map(|(_, state)| state.confidence.iter().map(|v| v.to_bits())).collect();
-        let outputs = self.backend.drafter()?.common.gqa_graph_outputs(batch.len())?;
         let rows = outputs.into_iter().map(|(name, view)| Ok((name, copies.read(&[view])?))).collect::<Result<_>>()?;
-        Ok(Output { tokens, confidence, rows })
+        let output = Output { tokens, confidence, rows };
+        output.validate(self.backend.geometry().vocab_size)?;
+        Ok(output)
     }
 
     fn draft_counts(&self) -> Result<[usize; 3]> {
@@ -100,7 +143,7 @@ pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: Select
     let geometry = backend.geometry();
     let mut selector = TokenSelector::new(backend.library(), select, geometry.vocab_size, geometry.decode_rows)?;
     backend.selector_ready(&mut selector)?;
-    backend.configure_draft_scores(true, true);
+    let _scores = backend.trace_draft_scores()?;
     let mut members = Vec::new();
     let mut rings = Vec::new();
     for (i, at) in LENGTHS.into_iter().enumerate() {
@@ -133,10 +176,6 @@ pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: Select
             ensure!(mounted.draft_counts()? == before, "eager draft used the graph bank");
             eager.compare(&mounted.draft_step(&copies, &mut selector, &mut members)?)?;
             mounted.restore_ring(&copies, &mut members[i], width, &rings[i])?;
-            // Reusing the last step's hidden rows could otherwise pass without executing the body.
-            let outputs = backend.drafter()?.common.gqa_graph_outputs(width)?.map(|(_, view)| view);
-            // SAFETY: these are disjoint scratch outputs on the same fenced stream, live until teardown.
-            unsafe { copies.zero(&outputs)? };
             let [hits, records, fallbacks] = mounted.draft_counts()?;
             let replay = mounted.draft_step(&copies, &mut selector, &mut members)?;
             ensure!(mounted.draft_counts()? == [hits + 1, records, fallbacks], "restored draft did not replay");
@@ -149,4 +188,78 @@ pub(super) fn check(mounted: &mut Mounted<'_, '_>, cases: &Cases, select: Select
         result.context(name)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::golden_identity::some_tokens;
+
+    const VOCAB: usize = 100_001;
+
+    // Two words per field suffice to mutate one while the other remains valid and nonzero.
+    fn sample() -> Output {
+        let tokens = some_tokens(2);
+        let words = |words: &[u32]| words.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let confidence = vec![0.0f32.to_bits(), 0.5f32.to_bits()];
+        let rows = vec![
+            ("hidden", vec![0, 0, 0x80, 0x3f]), ("logits", words(&confidence)),
+            ("candidates", words(&tokens)), ("scores", words(&confidence)),
+            ("features", words(&confidence)), ("tokens", words(&tokens)),
+        ];
+        Output { tokens: vec![tokens], confidence, rows }
+    }
+
+    #[test]
+    fn comparisons_preserve_every_bit() -> Result<()> {
+        let expected = sample();
+        expected.validate(VOCAB)?;
+        expected.compare(&sample())?;
+        for i in 0..expected.rows.len() {
+            let mut changed = sample();
+            changed.rows[i].1[0] ^= 1;
+            assert!(expected.compare(&changed).is_err());
+        }
+        let mut changed = sample();
+        changed.confidence[1] += 1; // one ULP
+        changed.validate(VOCAB)?;
+        assert!(expected.compare(&changed).is_err());
+        let mut changed = sample();
+        changed.rows[1].1[..4].copy_from_slice(&(-0.0f32).to_le_bytes());
+        changed.validate(VOCAB)?;
+        assert!(expected.compare(&changed).is_err());
+        let mut changed = sample();
+        changed.tokens[0][0] += 1;
+        assert!(expected.compare(&changed).is_err());
+        assert!(changed.validate(VOCAB).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn identical_invalid_readbacks_are_rejected() {
+        for i in 0..sample().rows.len() {
+            let mut output = sample();
+            output.rows[i].1.fill(0);
+            assert!(output.validate(VOCAB).is_err(), "zero {}", output.rows[i].0);
+            for value in [f32::NAN, f32::NEG_INFINITY] {
+                let mut output = sample();
+                let (name, bytes) = &mut output.rows[i];
+                match *name {
+                    "hidden" => bytes[..2].copy_from_slice(&value.to_le_bytes()[2..]),
+                    "candidates" | "tokens" => bytes[..4].copy_from_slice(&(VOCAB as u32).to_le_bytes()),
+                    _ => bytes[..4].copy_from_slice(&value.to_le_bytes()),
+                }
+                assert!(output.validate(VOCAB).is_err(), "invalid {}", output.rows[i].0);
+            }
+        }
+        for value in [0.0f32, f32::NAN, f32::INFINITY] {
+            let mut output = sample();
+            output.confidence[1] = value.to_bits();
+            assert!(output.validate(VOCAB).is_err());
+        }
+        let mut output = sample();
+        output.tokens[0][0] = VOCAB as u32;
+        output.rows[5].1[..4].copy_from_slice(&(VOCAB as u32).to_le_bytes());
+        assert!(output.validate(VOCAB).is_err());
+    }
 }

@@ -147,8 +147,9 @@ fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
                 ensure!(rows.iter().all(|(_, view)| view.device_id == home));
                 ensure!(rows.map(|(_, view)| view.bytes) == [
                     cfg.block * cfg.hidden * 2, cfg.block * cfg.vocab * 4,
-                    cfg.drafts() * 64, cfg.drafts() * 64, cfg.drafts() * 16,
+                    cfg.drafts() * 64, cfg.drafts() * 64, cfg.drafts() * 16, cfg.drafts() * 4,
                 ]);
+                ensure!(drafter.common.gqa_graph_outputs(0).is_err());
                 ensure!(drafter.common.gqa_graph_outputs(3).is_err());
             }
             bench.backend.terminate();
@@ -232,6 +233,15 @@ fn nothing_runs_after_a_failed_draft() -> Result<()> {
 #[test]
 fn one_gpu_goes_on_after_a_failed_update() -> Result<()> {
     bench(1, |bench| {
+        ensure!(bench.backend.drafter()?.common.gqa_graph_outputs(1).is_err());
+        bench.backend.configure_draft_scores(false, true);
+        let fail = || -> Result<()> {
+            let _scores = bench.backend.trace_draft_scores()?;
+            assert_eq!(bench.backend.drafter()?.common.selector_readback(), (true, true));
+            anyhow::bail!("early exit")
+        };
+        assert_eq!(fail().unwrap_err().to_string(), "early exit");
+        assert_eq!(bench.backend.drafter()?.common.selector_readback(), (false, true));
         let lost = Placement { slot: 99, len: 5, ..Default::default() };
         bench.backend.prefill_draft(&lost, 0, &[9; 5], Some(9), &mut DraftState::default()).err().context("the drafter has no slot 99")?;
         bench.backend.require_live()

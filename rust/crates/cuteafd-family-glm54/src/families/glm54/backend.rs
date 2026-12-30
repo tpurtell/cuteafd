@@ -453,6 +453,21 @@ impl<'a, M> Backend<'a, M> {
 }
 
 impl<'a, M: Media> Backend<'a, M> {
+    /// Enable both selector readbacks for the golden check without borrowing the host across submissions.
+    pub(super) fn trace_draft_scores(&self) -> Result<impl Drop + use<'_, 'a, M>> {
+        use scheduler::Backend as _;
+        struct Restore<'r, 'a, M: Media>(&'r Backend<'a, M>, (bool, bool));
+        impl<M: Media> Drop for Restore<'_, '_, M> {
+            fn drop(&mut self) {
+                let (traced, scored) = self.1;
+                self.0.configure_draft_scores(traced, scored);
+            }
+        }
+        let restore = Restore(self, self.drafter()?.common.selector_readback());
+        self.configure_draft_scores(true, true);
+        Ok(restore)
+    }
+
     /// Prefills `tokens` and hands over the logits of all of them, in parts, each with the number of its first row.
     pub(super) fn prefill_scored(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool,
         mut each: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {

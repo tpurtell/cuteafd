@@ -309,8 +309,10 @@ mod tests {
 
     #[test]
     fn draft_graph_check_needs_a_drafter_replay_capacity_and_a_wrapped_ring() -> Result<()> {
-        let base = ["glm54-golden", "--snapshot", "/s", "--native-lib", "/n.so", "--check-draft-graphs"];
+        let base = ["glm54-golden", "--snapshot", "/s", "--native-lib", "/n.so", "--check-draft-graphs",
+            "--peers", "192.0.2.1:19441,192.0.2.2:19441"];
         let draft = ["--draft", "/d", "--decode-graphs", "true"];
+        check_golden_args(&mut Line::try_parse_from(base.iter().chain(&draft))?.args)?;
         for flags in [
             vec!["--draft", "/d"], vec!["--decode-graphs", "true"],
             [&draft[..], &["--draft-sequences", "3"]].concat(),
